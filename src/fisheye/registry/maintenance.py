@@ -30,6 +30,7 @@ from .extractors.masks import (
 from .extractors.quality import _extract_detect_quality_rows, _extract_keypoint_quality_rows
 from .recording_identity_authority import recording_directory_for_source_target
 from .registered_geometry_readiness import project_registered_geometry_stages
+from .training_set_counts import record as _record_training_set_counts
 from .zarr_open import import_zarr as _import_zarr
 from fisheye.shared.experiment_setup import subdish_required
 from fisheye.shared.recording_manifest_context import PRODUCER_CONTEXT_SOURCE
@@ -2521,6 +2522,7 @@ def _remap_training_set_dataset_ids(registry: Registry, *, dry_run: bool) -> Dic
                     """,
                     (dataset_ids_json, set_id),
                 )
+                _record_training_set_counts(registry.conn, set_id=set_id, dataset_ids=json.loads(dataset_ids_json))
     return summary
 
 
