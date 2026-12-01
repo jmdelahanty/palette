@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 
 import fisheye.shared.run_provenance as run_provenance_module
 from fisheye.shared.run_provenance import append_input_artifacts
@@ -536,3 +537,169 @@ def test_container_block_detects_runtimes_without_an_image_identity(
         "PALETTE_IMAGE_DIGEST": "sha256:" + "f" * 64,
         "PALETTE_IMAGE_REF": "registry.example/palette:tag",
     }
+
+
+def _unrelated_checkout(tmp_path: Path) -> tuple[Path, str]:
+    """A real git repository that is not Palette, with one commit."""
+
+    repo = tmp_path / "groups" / "someone_elses_checkout"
+    repo.mkdir(parents=True)
+    git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+    subprocess.run([*git, "init", "-q"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "unrelated"], cwd=repo, check=True)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return repo, sha
+
+
+def _hide_this_checkout(monkeypatch) -> None:
+    """Make the module's own file look like it is not in a git checkout."""
+
+    for module in (run_provenance_module, run_provenance_module.system_metadata):
+        real = module._find_git_root
+        own_file = Path(module.__file__).resolve()
+        monkeypatch.setattr(
+            module,
+            "_find_git_root",
+            lambda start, *args, _real=real, _own=own_file, **kwargs: (
+                None if Path(start).resolve() == _own else _real(start, *args, **kwargs)
+            ),
+        )
+
+
+def test_image_identity_wins_over_a_checkout_found_from_the_working_directory(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _image_source_root(tmp_path, monkeypatch, _image_identity())
+    repo, unrelated_sha = _unrelated_checkout(tmp_path)
+    _hide_this_checkout(monkeypatch)
+    monkeypatch.chdir(repo)
+    asked: list[object] = []
+    real_run_git = run_provenance_module._run_git
+    monkeypatch.setattr(
+        run_provenance_module,
+        "_run_git",
+        lambda args, cwd: asked.append(cwd) or real_run_git(args, cwd=cwd),
+    )
+
+    identity = run_provenance_module.git_identity()
+    payload = build_writer_run_provenance(command="unit", params={})
+
+    assert identity == {
+        "git_sha": IMAGE_COMMIT,
+        "git_short_sha": IMAGE_COMMIT[:9],
+        "git_dirty": False,
+        "code_identity_source": "image_identity",
+    }
+    assert identity["git_sha"] != unrelated_sha
+    assert payload["git_sha"] == IMAGE_COMMIT
+    assert validate_run_provenance(payload).valid is True
+    # git was not consulted at all.
+    assert asked == []
+
+
+def test_malformed_identity_keeps_the_working_directory_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, None)
+    (root / "IDENTITY.json").write_text(
+        json.dumps(_image_identity(palette_commit=IMAGE_COMMIT[:12])), encoding="utf-8"
+    )
+    repo, unrelated_sha = _unrelated_checkout(tmp_path)
+    _hide_this_checkout(monkeypatch)
+    monkeypatch.chdir(repo)
+
+    identity = run_provenance_module.git_identity()
+
+    # Today's behaviour, unchanged: git answers for the working directory.
+    assert identity["git_sha"] == unrelated_sha
+    assert identity["git_root"] == str(repo.resolve())
+    assert identity["code_identity_source"] == "git"
+
+
+def test_explicit_directory_outside_the_image_tree_asks_git_about_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, _image_identity())
+    repo, unrelated_sha = _unrelated_checkout(tmp_path)
+    nested = root / "third_party" / "model"
+    nested.mkdir(parents=True)
+    (nested / ".git").mkdir()
+
+    assert run_provenance_module.git_identity(cwd=repo)["git_sha"] == unrelated_sha
+    assert run_provenance_module.git_identity(cwd=repo)["code_identity_source"] == "git"
+    # A repository nested below the image tree is its own repository.
+    assert run_provenance_module.system_metadata.image_identity_for(nested) is None
+    assert run_provenance_module.git_identity(cwd=root / "src")["git_sha"] == IMAGE_COMMIT
+
+
+GIT_INFO_KEYS = {
+    "top_level", "commit_hash", "short_hash", "branch", "is_dirty", "dirty_files", "remote_url",
+}
+
+
+def test_get_git_info_keeps_its_keys_when_git_answers() -> None:
+    info = get_git_info()
+
+    assert set(info) == GIT_INFO_KEYS
+    assert info["short_hash"] == info["commit_hash"][:8]
+
+
+def test_get_git_info_reports_the_image_identity(tmp_path: Path, monkeypatch) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, _image_identity())
+    repo, unrelated_sha = _unrelated_checkout(tmp_path)
+    _hide_this_checkout(monkeypatch)
+    monkeypatch.chdir(repo)
+    expected = {
+        "top_level": str(root),
+        "commit_hash": IMAGE_COMMIT,
+        "short_hash": IMAGE_COMMIT[:8],
+        "branch": "DETACHED",
+        "is_dirty": False,
+        "dirty_files": [],
+        "remote_url": "unknown",
+        "code_identity_source": "image_identity",
+    }
+
+    # No directory requested: the working directory's checkout is not consulted.
+    assert get_git_info() == expected
+    # The usual caller form, Path(__file__).resolve().parents[3] or below it.
+    assert get_git_info(root) == expected
+    assert get_git_info(repo_path=root / "src") == expected
+    assert "error" not in expected
+
+    # Another repository is still described by git, never by the image.
+    other = get_git_info(repo)
+    assert other["commit_hash"] == unrelated_sha
+    assert set(other) == GIT_INFO_KEYS
+
+
+def test_get_git_info_is_unchanged_when_the_identity_is_malformed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, None)
+    (root / "IDENTITY.json").write_text(
+        json.dumps(_image_identity(schema="something.else")), encoding="utf-8"
+    )
+    repo, unrelated_sha = _unrelated_checkout(tmp_path)
+    _hide_this_checkout(monkeypatch)
+
+    monkeypatch.chdir(repo)
+    from_cwd = get_git_info()
+    assert from_cwd["commit_hash"] == unrelated_sha
+    assert set(from_cwd) == GIT_INFO_KEYS
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.chdir(plain)
+    assert get_git_info() == {
+        "commit_hash": "N/A",
+        "branch": "N/A",
+        "is_dirty": False,
+        "error": "Not a git repository or git not found",
+    }
+    explicit = get_git_info(root)
+    assert explicit["commit_hash"] == "N/A"
+    assert explicit["short_hash"] == "N/A"
+    assert "code_identity_source" not in explicit

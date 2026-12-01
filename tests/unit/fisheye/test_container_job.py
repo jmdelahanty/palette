@@ -16,6 +16,9 @@ from fisheye.cluster.container_job import CONTAINER_INVOCATION_SCHEMA
 from fisheye.cluster.container_job import EXIT_IMAGE_SHA256_MISMATCH
 from fisheye.cluster.container_job import EXIT_RUNTIME_NOT_FOUND
 from fisheye.cluster.container_job import EXIT_SCRATCH_UNAVAILABLE
+from fisheye.cluster.container_job import exit_code_filename
+from fisheye.cluster.container_job import job_scratch_name
+from fisheye.cluster.container_job import record_filename
 from fisheye.cluster.container_job import render_container_job_script
 
 IMAGE_BYTES = b"not really a sif"
@@ -119,7 +122,7 @@ def test_rendered_script_is_valid_bash_and_uses_a_scratch_home(tmp_path: Path) -
         output_dir="/records/run",
     )
     assert 'SCRATCH_ROOT="/scratch/${USER:-$(id -un)}"' in default
-    assert 'SCRATCH="$SCRATCH_ROOT/$LSB_JOBID"' in default
+    assert 'SCRATCH="$SCRATCH_ROOT/$WORK_UNIT"' in default
     assert "--nv" not in default
     assert "--no-home" not in default
 
@@ -141,7 +144,7 @@ def test_script_runs_the_command_and_records_the_invocation(tmp_path: Path) -> N
     )
 
     assert done.returncode == 7, done.stderr
-    assert (out / "exit_code").read_text() == "7\n"
+    assert (out / "exit_code.4242.0").read_text() == "7\n"
     # Nothing a caller supplied was executed by the shell.
     assert not list(tmp_path.rglob("INJECTED"))
     # Job scratch is removed on exit.
@@ -182,7 +185,7 @@ def test_script_runs_the_command_and_records_the_invocation(tmp_path: Path) -> N
         "OMP_NUM_THREADS": "4",
     }
 
-    record = json.loads((out / "container_invocation.json").read_text())
+    record = json.loads((out / "container_invocation.4242.0.json").read_text())
     assert set(record) == {
         "schema", "written_utc", "runtime", "image", "command", "mounts", "home",
         "passed_variable_names", "environment_set", "scheduler", "host", "gpu", "user",
@@ -235,8 +238,8 @@ def test_script_refuses_an_image_with_another_sha256(tmp_path: Path) -> None:
     assert done.returncode == EXIT_IMAGE_SHA256_MISMATCH == 92
     assert "sha256 mismatch" in done.stderr
     assert not (tmp_path / "runtime.json").exists()
-    assert not (out / "exit_code").exists()
-    record = json.loads((out / "container_invocation.json").read_text())
+    assert not list(out.glob("exit_code*"))
+    record = json.loads((out / "container_invocation.5.0.json").read_text())
     assert record["image"]["sha256"] == IMAGE_SHA256
     assert record["image"]["expected_sha256"] == "0" * 64
     assert record["image"]["sha256_matches"] is False
@@ -252,15 +255,15 @@ def test_script_reports_a_missing_runtime_and_falls_back_to_singularity(tmp_path
 
     assert missing.returncode == EXIT_RUNTIME_NOT_FOUND == 91
     assert "no apptainer or singularity" in missing.stderr
-    assert not (out / "exit_code").exists()
+    assert not out.exists() or not list(out.glob("exit_code*"))
 
     legacy = tmp_path / "legacy"
     legacy.mkdir()
     done = _run(script, tmp_path, path=_node_path(legacy, runtime="singularity"), LSB_JOBID="6")
 
     assert done.returncode == 0, done.stderr
-    assert (out / "exit_code").read_text() == "0\n"
-    record = json.loads((out / "container_invocation.json").read_text())
+    assert (out / "exit_code.6.0").read_text() == "0\n"
+    record = json.loads((out / "container_invocation.6.0.json").read_text())
     assert record["runtime"]["name"] == "singularity"
     assert record["gpu"]["requested"] is False
     assert "--nv" not in record["command"]
@@ -274,6 +277,107 @@ def test_script_needs_a_job_id_for_its_scratch(tmp_path: Path) -> None:
     assert done.returncode == EXIT_SCRATCH_UNAVAILABLE == 90
     assert not scratch_root.exists()
     assert not out.exists()
+
+
+def test_names_follow_the_job_id_and_array_index() -> None:
+    assert job_scratch_name(155987856) == job_scratch_name("155987856", "0") == "155987856"
+    assert job_scratch_name(155987856, 3) == "155987856_3"
+    assert record_filename(155987856) == "container_invocation.155987856.0.json"
+    assert record_filename(155987856, 3) == "container_invocation.155987856.3.json"
+    assert exit_code_filename(155987856) == "exit_code.155987856.0"
+    assert exit_code_filename(155987856, 3) == "exit_code.155987856.3"
+    for bad in ("", "1/2", "..", "-1", "1 2"):
+        with pytest.raises(ValueError):
+            record_filename(bad)
+        with pytest.raises(ValueError):
+            job_scratch_name(1, bad)
+
+
+@pytest.mark.parametrize("job_index", [None, "", "0"])
+def test_a_job_that_is_not_an_array_element_uses_the_plain_job_id(
+    tmp_path: Path, job_index: str | None
+) -> None:
+    script, _work, _image, out, scratch_root = _awkward_job(tmp_path)
+    env = {"LSB_JOBID": "700"} if job_index is None else {"LSB_JOBID": "700", "LSB_JOBINDEX": job_index}
+
+    done = _run(script, tmp_path, path=_node_path(tmp_path, runtime="apptainer"), **env)
+
+    assert done.returncode == 0, done.stderr
+    assert sorted(path.name for path in out.iterdir()) == [
+        record_filename(700), exit_code_filename(700),
+    ]
+    record = json.loads((out / record_filename(700)).read_text())
+    assert record["mounts"][0]["source"] == str(scratch_root / job_scratch_name(700))
+    assert record["mounts"][0]["source"] == str(scratch_root / "700")
+
+
+def test_array_elements_and_resubmissions_never_share_scratch_or_files(tmp_path: Path) -> None:
+    script, _work, _image, out, scratch_root = _awkward_job(tmp_path)
+    path = _node_path(tmp_path, runtime="apptainer")
+
+    runs = [("800", "1", "3"), ("800", "2", "4"), ("801", "1", "5")]
+    for job_id, job_index, exit_code in runs:
+        done = _run(
+            script, tmp_path, path=path,
+            LSB_JOBID=job_id, LSB_JOBINDEX=job_index, FAKE_RUNTIME_EXIT=exit_code,
+        )
+        assert done.returncode == int(exit_code), done.stderr
+
+    assert sorted(path.name for path in out.iterdir()) == sorted(
+        [
+            "container_invocation.800.1.json", "exit_code.800.1",
+            "container_invocation.800.2.json", "exit_code.800.2",
+            "container_invocation.801.1.json", "exit_code.801.1",
+        ]
+    )
+    scratch_sources = set()
+    for job_id, job_index, exit_code in runs:
+        assert (out / exit_code_filename(job_id, job_index)).read_text() == f"{exit_code}\n"
+        record = json.loads((out / record_filename(job_id, job_index)).read_text())
+        assert record["scheduler"]["LSB_JOBINDEX"] == job_index
+        assert record["mounts"][0]["source"] == str(
+            scratch_root / job_scratch_name(job_id, job_index)
+        )
+        assert record["home"]["source"] == record["mounts"][0]["source"] + "/home"
+        scratch_sources.add(record["mounts"][0]["source"])
+    assert scratch_sources == {
+        str(scratch_root / "800_1"), str(scratch_root / "800_2"), str(scratch_root / "801_1"),
+    }
+    assert not list(scratch_root.iterdir())
+
+
+def test_one_element_exiting_leaves_another_elements_scratch_alone(tmp_path: Path) -> None:
+    script, _work, _image, _out, scratch_root = _awkward_job(tmp_path)
+    neighbour = scratch_root / "900_2" / "home"
+    neighbour.mkdir(parents=True)
+    (neighbour / "in use").write_text("x")
+
+    done = _run(
+        script, tmp_path, path=_node_path(tmp_path, runtime="apptainer"),
+        LSB_JOBID="900", LSB_JOBINDEX="1",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert (neighbour / "in use").read_text() == "x"
+    assert not (scratch_root / "900_1").exists()
+
+
+@pytest.mark.parametrize(
+    ("job_id", "job_index"), [("12; touch INJECTED", "0"), ("../..", "0"), ("12", "1/../.."), ("12", "x")]
+)
+def test_script_refuses_a_job_id_or_index_that_is_not_a_number(
+    tmp_path: Path, job_id: str, job_index: str
+) -> None:
+    script, _work, _image, out, scratch_root = _awkward_job(tmp_path)
+
+    done = _run(
+        script, tmp_path, path=_node_path(tmp_path, runtime="apptainer"),
+        LSB_JOBID=job_id, LSB_JOBINDEX=job_index,
+    )
+
+    assert done.returncode == EXIT_SCRATCH_UNAVAILABLE
+    assert not scratch_root.exists() and not out.exists()
+    assert not list(tmp_path.rglob("INJECTED"))
 
 
 @pytest.mark.parametrize(
@@ -338,8 +442,8 @@ def test_rendered_script_runs_the_real_image_without_gpu(tmp_path: Path) -> None
 
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().splitlines()[-1] == "1"
-    assert (out / "exit_code").read_text() == "0\n"
-    record = json.loads((out / "container_invocation.json").read_text())
+    assert (out / exit_code_filename(424242)).read_text() == "0\n"
+    record = json.loads((out / record_filename(424242)).read_text())
     assert record["schema"] == CONTAINER_INVOCATION_SCHEMA
     assert record["image"]["sha256"] == REAL_IMAGE_SHA256
     assert record["image"]["sha256_matches"] is True

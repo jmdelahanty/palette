@@ -153,6 +153,37 @@ def load_image_identity() -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
+
+def image_identity_for(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """
+    Return the image identity when ``path`` asks about this image's source tree.
+
+    ``path=None`` means "Palette's own code". The process working directory is
+    deliberately not consulted: inside the image it is often a bound host path
+    within some unrelated checkout, whose commit is not Palette's.
+
+    A ``path`` outside the source root, or inside a nested repository below it,
+    names another repository and gets None, so the caller asks git about it.
+    None as well whenever the identity is not accepted, which includes every
+    source root that has a ``.git``. Never raises.
+    """
+    try:
+        identity = load_image_identity()
+        if identity is None or path is None:
+            return identity
+        source_root = palette_source_root()
+        requested = Path(path).expanduser().resolve()
+        if requested != source_root and source_root not in requested.parents:
+            return None
+        candidate = requested
+        while candidate != source_root:
+            if (candidate / ".git").exists():
+                return None
+            candidate = candidate.parent
+        return identity
+    except Exception:
+        return None
+
 # === Git Information ===
 
 def get_git_info(repo_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -165,7 +196,29 @@ def get_git_info(repo_path: Optional[Path] = None) -> Dict[str, Any]:
         
     Returns:
         Dict containing commit hash and dirty status
+
+    In a container image (source tree without ``.git`` and an accepted
+    ``IDENTITY.json``) the baked commit is returned for Palette's own tree and
+    git is not consulted, neither there nor in the working directory.
+    ``code_identity_source`` is ``"image_identity"`` on that path only; a git
+    answer keeps its existing keys. An image has no branch and no remote, so
+    ``branch`` and ``remote_url`` carry this function's existing "no value"
+    strings, ``DETACHED`` and ``unknown``.
     """
+    identity = image_identity_for(repo_path)
+    if identity is not None:
+        commit_hash = identity['palette_commit']
+        return {
+            'top_level': str(palette_source_root()),
+            'commit_hash': commit_hash,
+            'short_hash': commit_hash[:8],
+            'branch': 'DETACHED',
+            'is_dirty': False,
+            'dirty_files': [],
+            'remote_url': 'unknown',
+            'code_identity_source': 'image_identity',
+        }
+
     if repo_path is None:
         repo_path = _find_git_root(Path(__file__).resolve())
         if repo_path is None:

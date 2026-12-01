@@ -8,19 +8,32 @@ no launcher uses it yet.
 
 What the script does, in order:
 
-1. creates job scratch ``<scratch root>/$LSB_JOBID`` with ``yolo``, ``mpl`` and
+1. creates job scratch ``<scratch root>/<work unit>`` with ``yolo``, ``mpl`` and
    ``home``, and removes it on exit;
 2. finds ``apptainer`` or ``singularity`` and hashes the image;
-3. writes ``container_invocation.json`` (``palette.container_invocation.v1``)
-   into the output directory;
+3. writes the record (``palette.container_invocation.v1``) into the output
+   directory;
 4. refuses to run when the image sha256 differs from the expected one;
 5. runs the command with ``--cleanenv`` and a scratch home, writes its exit
-   code to ``exit_code`` and exits with it.
+   code to the exit-code file and exits with it.
+
+Names depend on the LSF job, so array elements and re-submissions never share
+them. With ``<id>`` = ``$LSB_JOBID`` and ``<index>`` = ``$LSB_JOBINDEX`` (LSF
+sets it to ``0`` for a job that is not an array element; unset counts as 0):
+
+- scratch work unit: ``<id>`` for index 0, ``<id>_<index>`` for an array
+  element, as ``fisheye.cluster.lsf.runtime`` names job scratch;
+- record: ``<output_dir>/container_invocation.<id>.<index>.json``;
+- exit code: ``<output_dir>/exit_code.<id>.<index>``.
+
+:func:`job_scratch_name`, :func:`record_filename` and
+:func:`exit_code_filename` return the same names. An LSF requeue keeps the job
+id, so a requeued attempt replaces that job's record and exit code.
 
 Exit codes of the script itself are :data:`EXIT_SCRATCH_UNAVAILABLE`,
 :data:`EXIT_RUNTIME_NOT_FOUND`, :data:`EXIT_IMAGE_SHA256_MISMATCH` and
 :data:`EXIT_RECORD_FAILED`. The in-container command can return the same
-numbers; ``exit_code`` exists only when the command ran.
+numbers; the exit-code file exists only when the command ran.
 
 The record is runtime-neutral. ``runtime.name`` and ``image.kind`` say which
 runtime and which kind of image; a podman invocation would use
@@ -45,8 +58,8 @@ EXIT_RUNTIME_NOT_FOUND = 91
 EXIT_IMAGE_SHA256_MISMATCH = 92
 EXIT_RECORD_FAILED = 93
 
-RECORD_FILENAME = "container_invocation.json"
-EXIT_CODE_FILENAME = "exit_code"
+RECORD_BASENAME = "container_invocation"
+EXIT_CODE_BASENAME = "exit_code"
 
 CONTAINER_SCRATCH = "/scratchtmp"
 CONTAINER_HOME = "/home/palette"
@@ -74,6 +87,34 @@ class BindMount:
     source: str
     target: str | None = None
     mode: str = "ro"
+
+
+def _job_numbers(job_id: object, job_index: object) -> tuple[str, str]:
+    numbers = (str(job_id), str(job_index))
+    if not all(number.isascii() and number.isdigit() for number in numbers):
+        raise ValueError("job id and job index must be non-negative integers")
+    return numbers
+
+
+def job_scratch_name(job_id: int | str, job_index: int | str = 0) -> str:
+    """Name of the scratch directory below the scratch root for one job."""
+
+    job, index = _job_numbers(job_id, job_index)
+    return job if index == "0" else f"{job}_{index}"
+
+
+def record_filename(job_id: int | str, job_index: int | str = 0) -> str:
+    """Name of the invocation record the script writes for one job."""
+
+    job, index = _job_numbers(job_id, job_index)
+    return f"{RECORD_BASENAME}.{job}.{index}.json"
+
+
+def exit_code_filename(job_id: int | str, job_index: int | str = 0) -> str:
+    """Name of the exit-code file the script writes for one job."""
+
+    job, index = _job_numbers(job_id, job_index)
+    return f"{EXIT_CODE_BASENAME}.{job}.{index}"
 
 
 def _text(value: object, label: str) -> str:
@@ -215,8 +256,9 @@ def render_container_job_script(
         mounts: Host paths to bind. Job scratch is always bound read-write at
             ``/scratchtmp`` in addition to these.
         command: The argv to run inside the container.
-        output_dir: Absolute host directory for ``container_invocation.json``
-            and ``exit_code``. It is not bound into the container unless a
+        output_dir: Absolute host directory for the record and the exit-code
+            file (see the module docstring for their names). It may be shared
+            by array elements. It is not bound into the container unless a
             mount covers it.
         extra_env: Variables to set inside the container, as literal values.
         gpu: Pass ``--nv`` only when true.
@@ -287,18 +329,26 @@ def render_container_job_script(
         f"IMAGE={q(image)}",
         f"EXPECTED_SHA256={q(expected_sha256)}",
         scratch_root_line,
-        f'RECORD="$OUT"/{q(RECORD_FILENAME)}',
-        f'EXIT_CODE_FILE="$OUT"/{q(EXIT_CODE_FILENAME)}',
         "",
-        '[ -n "${LSB_JOBID:-}" ] || { echo "LSB_JOBID is not set" >&2; '
-        f"exit {EXIT_SCRATCH_UNAVAILABLE}; }}",
-        'SCRATCH="$SCRATCH_ROOT/$LSB_JOBID"',
+        'JOB_ID="${LSB_JOBID:-}"',
+        'JOB_INDEX="${LSB_JOBINDEX:-0}"',
+        'case "$JOB_ID" in \'\'|*[!0-9]*) echo "LSB_JOBID is not a job id: \'$JOB_ID\'" >&2; '
+        f"exit {EXIT_SCRATCH_UNAVAILABLE};; esac",
+        'case "$JOB_INDEX" in \'\'|*[!0-9]*) '
+        'echo "LSB_JOBINDEX is not an array index: \'$JOB_INDEX\'" >&2; '
+        f"exit {EXIT_SCRATCH_UNAVAILABLE};; esac",
+        "# LSF sets LSB_JOBINDEX=0 for a job that is not an array element.",
+        'WORK_UNIT="$JOB_ID"',
+        '[ "$JOB_INDEX" = 0 ] || WORK_UNIT="${JOB_ID}_${JOB_INDEX}"',
+        'SCRATCH="$SCRATCH_ROOT/$WORK_UNIT"',
+        f'RECORD="$OUT"/{q(RECORD_BASENAME)}".$JOB_ID.$JOB_INDEX.json"',
+        f'EXIT_CODE_FILE="$OUT"/{q(EXIT_CODE_BASENAME)}".$JOB_ID.$JOB_INDEX"',
         'mkdir -p "$SCRATCH/yolo" "$SCRATCH/mpl" "$SCRATCH/home" || '
         f'{{ echo "cannot create $SCRATCH" >&2; exit {EXIT_SCRATCH_UNAVAILABLE}; }}',
         "trap 'rm -rf \"$SCRATCH\"' EXIT",
         'mkdir -p "$OUT" || '
         f'{{ echo "cannot create $OUT" >&2; exit {EXIT_RECORD_FAILED}; }}',
-        "# exit_code exists only when this attempt's command ran.",
+        "# The exit-code file exists only when this attempt's command ran.",
         'rm -f "$EXIT_CODE_FILE"',
         "",
         'RUNTIME_BIN="$(command -v apptainer || command -v singularity || true)"',

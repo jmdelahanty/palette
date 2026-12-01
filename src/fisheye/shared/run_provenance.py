@@ -125,44 +125,40 @@ def _run_git(args: Sequence[str], *, cwd: Path | None) -> tuple[str | None, str 
     return completed.stdout.strip(), None
 
 
-def _image_identity_for(cwd: Path | None) -> dict[str, Any] | None:
-    """Return the image identity when ``cwd`` asks about this source tree.
-
-    A caller that passes another repository's directory (for example a model
-    checkout) is asking about that repository, so the image's Palette commit
-    must not be reported for it.
-    """
-
-    try:
-        identity = system_metadata.load_image_identity()
-        if identity is None:
-            return None
-        if cwd is not None:
-            source_root = system_metadata.palette_source_root()
-            requested = Path(cwd).expanduser().resolve()
-            if requested != source_root and source_root not in requested.parents:
-                return None
-        return identity
-    except Exception:
-        return None
-
-
 def git_identity(*, cwd: Path | None = None) -> dict[str, Any]:
     """Return the code identity visible to this process.
 
-    Git answers whenever it can. When it cannot report a commit and this source
-    tree is a container image's ``git archive`` with an accepted
-    ``IDENTITY.json``, the baked commit is reported instead and
-    ``code_identity_source`` says so. An archive of a commit is clean by
-    construction.
+    In a container image (source tree without ``.git`` and an accepted
+    ``IDENTITY.json``) the baked commit is reported and git is not consulted:
+    not in the source tree, and not in the working directory, which inside the
+    image is often a bound host path within an unrelated checkout. An archive
+    of a commit is clean by construction. ``code_identity_source`` says which
+    of the two answered.
+
+    Everywhere else git answers as before. A source root with ``.git`` never
+    reads the identity file, and an explicit ``cwd`` outside the source tree
+    asks git about that directory.
     """
+
+    identity = system_metadata.image_identity_for(cwd)
+    if identity is not None:
+        commit = identity["palette_commit"]
+        out: dict[str, Any] = {
+            "git_sha": commit,
+            "git_short_sha": commit[:IMAGE_IDENTITY_SHORT_SHA_LENGTH],
+            "git_dirty": False,
+        }
+        if cwd is not None:
+            out["git_root"] = str(Path(cwd).expanduser().resolve())
+        out["code_identity_source"] = CODE_IDENTITY_SOURCE_IMAGE
+        return out
 
     git_cwd = _git_command_cwd(cwd)
     sha, sha_error = _run_git(["rev-parse", "HEAD"], cwd=git_cwd)
     short, _short_error = _run_git(["rev-parse", "--short", "HEAD"], cwd=git_cwd)
     status, dirty_error = _run_git(["status", "--porcelain"], cwd=git_cwd)
     dirty = None if status is None else bool(status.strip())
-    out: dict[str, Any] = {
+    out = {
         "git_sha": sha,
         "git_short_sha": short,
         "git_dirty": dirty,
@@ -171,15 +167,6 @@ def git_identity(*, cwd: Path | None = None) -> dict[str, Any]:
         out["git_root"] = str(git_cwd)
     if sha is not None:
         out["code_identity_source"] = CODE_IDENTITY_SOURCE_GIT
-    else:
-        identity = _image_identity_for(cwd)
-        if identity is not None:
-            commit = identity["palette_commit"]
-            out["git_sha"] = commit
-            out["git_short_sha"] = commit[:IMAGE_IDENTITY_SHORT_SHA_LENGTH]
-            out["git_dirty"] = False
-            out["code_identity_source"] = CODE_IDENTITY_SOURCE_IMAGE
-            return out
     if sha_error:
         out["git_unavailable_reason"] = sha_error
     elif dirty_error:
