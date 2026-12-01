@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "orange.yolo_event.v4",
-  "title": "Orange detector event log line (orange.yolo_event, version 4)",
-  "description": "One JSON object per line of Cam<serial>_yolo_events.jsonl (v4, 2026-12-01: version 3 plus the Orange target filter, agent-contracts citrus-orange/target_filter_v1_2026-12-01.md). Orange writes v4 only for a recording whose target filter is on (audit or enforce); every other recording keeps v3. Differences from v3: the session_header carries target_filter (the filter as armed for this camera, policy_generation shared with the spatial mask, which it rides on); a target_filter_policy line is written whenever that generation changes, right after the spatial_mask_policy line; every yolo_result line carries target_filter, the filter's output for that frame: state, the decision on the frame's selected box (highest score after the spatial mask), its distance to the target and the gate radius in mm (when the filter was locked and there was a box), and the published position with its source frame (states fresh, relocated, held, lost). In audit mode detections, crops, pose and SHAMAN are unchanged by the filter. The first line is a session_header carrying the session-constant blocks: recording_id, camera, the detector model identity (engine sha256 computed over the bytes that ran, weights/onnx sha256 from the engine manifest), the spatial-mask policy and the Citrus live-IPC queue. A spatial_mask_policy line is written whenever the policy generation changes. Every other line is a yolo_result frame line carrying frame identity (frame.recording_frame_id is the join key), timestamps, the detector status, the detections (source-frame pixels, rounded to 0.001 px; confidences to 1e-4) and the per-frame spatial-mask result naming its policy_generation. event_sequence numbers frame lines only, from 1, so frame line i pairs with crop ledger row i. Header and policy lines carry no event_sequence.",
+  "$id": "orange.yolo_event.v5",
+  "title": "Orange detector event log line (orange.yolo_event, version 5)",
+  "description": "One JSON object per line of Cam<serial>_yolo_events.jsonl (v5, 2026-12-01): version 4 with one change - the spatial_mask block of the session_header and of spatial_mask_policy lines is the orange.analytics.spatial_mask_runtime policy of version 1 or 2 (version 2: a dish top-rim observation v2 or v3). Orange writes v5 for a recording whose spatial mask or target filter is on (target_filter in the session_header and on frame lines, and target_filter_policy lines, are present exactly when the filter is on); every other recording keeps v3. v4 is never written (its mask block admitted only policy v1, which cannot describe a current daily registration). Orange writes v4 only for a recording whose target filter is on (audit or enforce); every other recording keeps v3. Differences from v3: the session_header carries target_filter (the filter as armed for this camera, policy_generation shared with the spatial mask, which it rides on); a target_filter_policy line is written whenever that generation changes, right after the spatial_mask_policy line; every yolo_result line carries target_filter, the filter's output for that frame: state, the decision on the frame's selected box (highest score after the spatial mask), its distance to the target and the gate radius in mm (when the filter was locked and there was a box), and the published position with its source frame (states fresh, relocated, held, lost). In audit mode detections, crops, pose and SHAMAN are unchanged by the filter. The first line is a session_header carrying the session-constant blocks: recording_id, camera, the detector model identity (engine sha256 computed over the bytes that ran, weights/onnx sha256 from the engine manifest), the spatial-mask policy and the Citrus live-IPC queue. A spatial_mask_policy line is written whenever the policy generation changes. Every other line is a yolo_result frame line carrying frame identity (frame.recording_frame_id is the join key), timestamps, the detector status, the detections (source-frame pixels, rounded to 0.001 px; confidences to 1e-4) and the per-frame spatial-mask result naming its policy_generation. event_sequence numbers frame lines only, from 1, so frame line i pairs with crop ledger row i. Header and policy lines carry no event_sequence.",
   "type": "object",
   "required": [
     "schema_id",
@@ -27,15 +27,14 @@
         "yolo",
         "spatial_mask",
         "citrus_live_ipc",
-        "line_format",
-        "target_filter"
+        "line_format"
       ],
       "properties": {
         "schema_id": {
           "const": "orange.yolo_event"
         },
         "schema_version": {
-          "const": 4
+          "const": 5
         },
         "event_kind": {
           "const": "session_header"
@@ -160,7 +159,7 @@
         },
         "spatial_mask": {
           "type": "object",
-          "description": "The orange.analytics.spatial_mask_runtime policy as the worker holds it (open: its own schema), plus policy_generation. Frame lines name the generation they were evaluated under.",
+          "description": "The orange.analytics.spatial_mask_runtime policy (version 1 or 2) as the worker holds it (open: its own schema), plus policy_generation. Frame lines name the generation they were evaluated under.",
           "required": [
             "schema_id",
             "schema_version",
@@ -172,7 +171,8 @@
               "const": "orange.analytics.spatial_mask_runtime"
             },
             "schema_version": {
-              "const": 1
+              "minimum": 1,
+              "maximum": 2
             },
             "mode": {
               "enum": [
@@ -226,7 +226,7 @@
           "const": "orange.yolo_event"
         },
         "schema_version": {
-          "const": 4
+          "const": 5
         },
         "event_kind": {
           "const": "spatial_mask_policy"
@@ -249,7 +249,7 @@
         },
         "spatial_mask": {
           "type": "object",
-          "description": "The orange.analytics.spatial_mask_runtime policy as the worker holds it (open: its own schema), plus policy_generation. Frame lines name the generation they were evaluated under.",
+          "description": "The orange.analytics.spatial_mask_runtime policy (version 1 or 2) as the worker holds it (open: its own schema), plus policy_generation. Frame lines name the generation they were evaluated under.",
           "required": [
             "schema_id",
             "schema_version",
@@ -261,7 +261,8 @@
               "const": "orange.analytics.spatial_mask_runtime"
             },
             "schema_version": {
-              "const": 1
+              "minimum": 1,
+              "maximum": 2
             },
             "mode": {
               "enum": [
@@ -296,7 +297,7 @@
           "const": "orange.yolo_event"
         },
         "schema_version": {
-          "const": 4
+          "const": 5
         },
         "event_kind": {
           "const": "target_filter_policy"
@@ -337,15 +338,14 @@
         "yolo",
         "spatial_mask",
         "detections",
-        "citrus_live_ipc",
-        "target_filter"
+        "citrus_live_ipc"
       ],
       "properties": {
         "schema_id": {
           "const": "orange.yolo_event"
         },
         "schema_version": {
-          "const": 4
+          "const": 5
         },
         "event_sequence": {
           "type": "integer",

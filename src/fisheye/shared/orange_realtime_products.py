@@ -9,9 +9,10 @@ writes nothing. Design: docs/design/2026-10-09-realtime-products-intake.
 
 Orange's v2+ event logs are the per-frame source of record for what the models
 produced. Version-1 logs (before Orange d99e759) have no line schema, so only
-their line count is checked. Detection logs are v4 when the recording's target
-filter is on (Orange f3a63f91, agent-contracts citrus-orange/target_filter_v1);
-otherwise v3.
+their line count is checked. Detection logs are v5 when the recording's
+spatial mask or target filter is on (Orange ca8c94f9, agent-contracts
+citrus-orange/target_filter_v1); otherwise v3. Orange never wrote v4, and it is
+not read.
 """
 
 from __future__ import annotations
@@ -33,7 +34,8 @@ FRAME_EVENT_KIND = {"detections": "yolo_result", "pose": "pose_result"}
 STATUS_BLOCK = {"detections": "yolo", "pose": "pose"}
 # Header-type lines a v2+ log may carry besides its first session_header line.
 # Each line schema decides which of these its version admits:
-# target_filter_policy exists only in detections v4.
+# target_filter_policy exists only in detections v5, and only when the
+# recording's filter is on (checked across lines, see TARGET_FILTER_OPTIONAL).
 EXTRA_HEADER_KINDS = {"detections": {"spatial_mask_policy", "target_filter_policy"}, "pose": set()}
 # Orange's mapping of a frame line's status to rows_by_kind
 # (orange_recording_realtime_products_v1 description).
@@ -77,11 +79,12 @@ _SCHEMAS = {
         "orange_pose_event_v3.schema.json",
         "722df9391304475dae2495777b6c7212b2dbeb6f0a722f790ee73f76d66eb92e",
     ),
-    # Orange f3a63f91 (agent-contracts citrus-orange/target_filter_v1): v3 plus the
-    # target filter, written only when the recording's filter is on.
-    "yolo_event_v4": (
-        "orange_yolo_event_v4.schema.json",
-        "4c0dd029294302f6d907e406763b08bfe9f4754e9b0fdc4a4fc59c6c165a08a6",
+    # Orange ca8c94f9 (agent-contracts citrus-orange/target_filter_v1): v3 plus the
+    # optional target filter, and a spatial-mask block of policy v1 or v2. Written
+    # when the recording's spatial mask or target filter is on.
+    "yolo_event_v5": (
+        "orange_yolo_event_v5.schema.json",
+        "a492dfd1a58de120b14d8910b0d82de209c811114efea72c3f12e97465ecb61c",
     ),
     # recording_geometry_contract.json analytics_runtime.target_filter, the same
     # filter as armed (status "off" on every recording that does not run it).
@@ -89,12 +92,24 @@ _SCHEMAS = {
         "orange_analytics_target_filter_recording_arm_v1.schema.json",
         "860c91edba432641ddd72d9d1963ed53e9d35e62e00b169fc6e2d95005760069",
     ),
+    # Orange ca8c94f9: the spatial-mask policy (a dish top-rim observation v2 or
+    # v3) and recording_geometry_contract.json analytics_runtime.yolo_spatial_mask.
+    "spatial_mask_runtime_v2": (
+        "orange_analytics_spatial_mask_runtime_v2.schema.json",
+        "6a51fa2c4e5662081b96df8edee0c83ca0f506fd79c6a24acb7bab0e73fbe959",
+    ),
+    "spatial_mask_arm_v2": (
+        "orange_analytics_spatial_mask_recording_arm_v2.schema.json",
+        "1facaf8727472b6a308e2184635a87b67dccb6a9d36d5c119214f556efea7e7a",
+    ),
 }
+# Pinned schemas another pinned schema refers to by file name.
+_SCHEMA_REFS = {"spatial_mask_arm_v2": ("spatial_mask_runtime_v2",)}
 # Line schema by (product, declared line schema_version); v1 logs are only counted.
 LINE_SCHEMAS = {
     ("detections", 2): "yolo_event_v2",
     ("detections", 3): "yolo_event_v3",
-    ("detections", 4): "yolo_event_v4",
+    ("detections", 5): "yolo_event_v5",
     ("pose", 2): "pose_event_v2",
     ("pose", 3): "pose_event_v3",
 }
@@ -102,21 +117,35 @@ LINE_SCHEMAS = {
 # validates it, or with none (a block that predates Orange's schemas).
 MODEL_SCHEMAS = {"detect": ("detect_model_v1",), "pose": ("pose_model_v2", "pose_model_v1")}
 MODEL_DIGEST_FIELDS = ("engine_sha256", "weights_sha256", "onnx_sha256")
+# Line schemas whose target_filter is optional per line: it must be on the
+# session_header and every frame line, or on none, and target_filter_policy
+# lines appear only when it is on.
+TARGET_FILTER_OPTIONAL = {("detections", 5)}
 
 
 class RealtimeProductsError(ValueError):
     """A realtime-products declaration, model block or event log contradicts itself."""
 
 
-@lru_cache(maxsize=None)
-def _validator(name: str):
-    from jsonschema import Draft202012Validator
-
+def _pinned_bytes(name: str) -> bytes:
     file_name, digest = _SCHEMAS[name]
     data = resource_files("fisheye.shared").joinpath("contracts").joinpath(file_name).read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise RealtimeProductsError("packaged_contract_drift:" + file_name)
-    return Draft202012Validator(json.loads(data))
+    return data
+
+
+@lru_cache(maxsize=None)
+def _validator(name: str):
+    from jsonschema import Draft202012Validator
+    from referencing import Registry, Resource
+
+    schema = json.loads(_pinned_bytes(name))
+    registry = Registry().with_resources(
+        (_SCHEMAS[ref][0], Resource.from_contents(json.loads(_pinned_bytes(ref))))
+        for ref in _SCHEMA_REFS.get(name, ())
+    )
+    return Draft202012Validator(schema, registry=registry)
 
 
 @lru_cache(maxsize=None)
@@ -235,8 +264,9 @@ def scan_event_log(path: Path, *, product: str, line_schema_version: int) -> Eve
     """Scan one event log, validating every line of a version-2+ log.
 
     A v2+ log starts with one ``session_header`` line; detection logs may also
-    carry ``spatial_mask_policy`` lines and, from v4, ``target_filter_policy``
-    lines. Both count as header rows. Frame lines must validate against
+    carry ``spatial_mask_policy`` lines and, in v5 with the filter on,
+    ``target_filter_policy`` lines. Both count as header rows. In v5 the target
+    filter is on the session_header and every frame line, or on none. Frame lines must validate against
     Orange's line schema, number ``event_sequence`` 1..N without a gap, and
     have strictly increasing ``frame.recording_frame_id``. A v1 log is only
     counted: every line is a frame line.
@@ -251,6 +281,8 @@ def scan_event_log(path: Path, *, product: str, line_schema_version: int) -> Eve
         raise RealtimeProductsError(f"{path.name}: unsupported line schema version {line_schema_version}")
 
     is_valid, line_validator = _line_validator(schema_name)
+    filter_optional = (product, line_schema_version) in TARGET_FILTER_OPTIONAL
+    filter_on = False
     frame_kind = FRAME_EVENT_KIND[product]
     status_block = STATUS_BLOCK[product]
     header: dict | None = None
@@ -274,13 +306,24 @@ def scan_event_log(path: Path, *, product: str, line_schema_version: int) -> Eve
                     raise RealtimeProductsError(f"{path.name}: first line is not a session_header")
                 header = line
                 header_rows += 1
+                filter_on = "target_filter" in line
                 continue
             if kind in EXTRA_HEADER_KINDS[product]:
+                if filter_optional and kind == "target_filter_policy" and not filter_on:
+                    raise RealtimeProductsError(
+                        f"{path.name}:{number}: target_filter_policy line but the session_header has no target_filter"
+                    )
                 header_rows += 1
                 continue
             if kind != frame_kind:
                 raise RealtimeProductsError(f"{path.name}:{number}: unexpected event_kind {kind!r}")
             frame_rows += 1
+            if filter_optional and ("target_filter" in line) != filter_on:
+                raise RealtimeProductsError(
+                    f"{path.name}:{number}: target_filter is "
+                    + ("missing from this frame line but on the session_header" if filter_on
+                       else "on this frame line but not on the session_header")
+                )
             if line.get("event_sequence") != frame_rows:
                 raise RealtimeProductsError(
                     f"{path.name}:{number}: event_sequence {line.get('event_sequence')} is not {frame_rows}"
@@ -351,6 +394,7 @@ __all__ = [
     "PRODUCT_MODEL_KEY",
     "REALTIME_PRODUCTS_SCHEMA_ID",
     "RealtimeProductsError",
+    "TARGET_FILTER_OPTIONAL",
     "check_product",
     "model_block_schema",
     "model_digests",
