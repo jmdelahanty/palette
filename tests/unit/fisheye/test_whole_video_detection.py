@@ -435,3 +435,91 @@ def test_registry_video_query_filters_current_authority(tmp_path: Path) -> None:
     assert len(rows) == 1
     assert rows[0]["camera_id"] == "2010093"
     assert missing == []
+
+
+# Preservation: digests of the materialized legacy plan bundle (plan.json and
+# lsf_plan.json, temporary root normalized to "<TMP>") captured from origin/main
+# 82e692ab, before registry clip-collection targets existed. Legacy role plus
+# video_path streams must keep producing byte-identical plans.
+LEGACY_PLAN_GOLDEN_SHA256 = {
+    "raw": "007b885f5d219235419ee03d37a2109d366a63c16bac2dd996b2c0e0d2be975d",
+    "geometry_required": "8109f456ae16dd413501fe72f4da19028d0de4377d7f612c2811eb4fe45d7462",
+}
+
+
+def _legacy_plan_bundle_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    variant: str,
+) -> str:
+    import hashlib
+
+    registry_path = tmp_path / "registry.sqlite"
+    registry = Registry(registry_path)
+    try:
+        _seed_recording(
+            registry,
+            tmp_path / "recordings",
+            recording_id="2026-08-10T19-38-32Z_arena_1_goodbatbadbat",
+            camera_id="2010093",
+        )
+        _seed_recording(
+            registry,
+            tmp_path / "recordings",
+            recording_id="2026-08-10T19-38-32Z_arena_2_goodbatbadbat",
+            camera_id="2010094",
+        )
+    finally:
+        registry.close()
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "py").write_text("#!/bin/sh\n", encoding="utf-8")
+    model_path = tmp_path / "models" / "detect.pt"
+    model_path.parent.mkdir()
+    model_path.write_bytes(b"model")
+    model = DetectionModelSpec(
+        set_id="detect_set",
+        run_id="detect_model_run",
+        path=model_path,
+        sha256="d" * 64,
+    )
+    monkeypatch.setattr(
+        "fisheye.cluster.whole_video_detection.resolve_detection_model_for_targets",
+        lambda *_args, **_kwargs: model,
+    )
+    _patch_native_authority(monkeypatch)
+    gate = (
+        {"registered_gate_requirement": "required", "registered_gate_run": "gate_v1"}
+        if variant == "geometry_required"
+        else {}
+    )
+    plan = build_plan(
+        registry_path=registry_path,
+        repo=repo,
+        run_root=tmp_path / "run",
+        run_label=f"legacy_{variant}",
+        detection_set_id=model.set_id,
+        detection_run_id=model.run_id,
+        path_contains="goodbatbadbat",
+        max_concurrent=4,
+        **gate,
+    )
+    materialize_plan_bundle(plan)
+    digest = hashlib.sha256()
+    for name in ("plan.json", "lsf_plan.json"):
+        text = (tmp_path / "run" / name).read_text(encoding="utf-8")
+        digest.update(text.replace(str(tmp_path.resolve()), "<TMP>").encode("utf-8"))
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("variant", sorted(LEGACY_PLAN_GOLDEN_SHA256))
+def test_legacy_whole_video_plan_bundle_bytes_are_preserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    assert (
+        _legacy_plan_bundle_digest(tmp_path, monkeypatch, variant=variant)
+        == LEGACY_PLAN_GOLDEN_SHA256[variant]
+    )

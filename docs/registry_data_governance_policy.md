@@ -58,6 +58,24 @@ as recording analysis datasets. Training merges may remain recording-agnostic.
 Registries beneath temporary roots remain isolated test/development registries
 and are exempt from these production guardrails.
 
+### Field ownership
+
+Each recording fact has one registry owner (restored from the archived
+`docs/archive/registry_metadata_ownership_refactor_design.md`):
+
+- Recording context (rig, arena, camera id, canvas, protocol, dish design)
+  belongs to `recordings`. The matching `provenance` columns are legacy
+  compatibility copies, written only for datasets without a `recordings` row.
+- Camera technical settings (camera model and serial, exposure in µs, raw
+  gain, frame rate, pixel format) belong to `provenance`. Legacy imports fill
+  them from the zarr `analysis_metadata.camera_metadata` blob; current-source
+  (Orange/Citrus v2) imports fill them from the camera's
+  `orange.camera.config` block in the sealed start snapshot, with the same
+  meanings and units (`src/fisheye/registry/extractors/snapshot_camera.py`).
+- Encoder settings belong to `acquisition_video_stream_encoders`. The legacy
+  `provenance.encoder_*` columns are read from zarr attrs only; nothing copies
+  the encoder table into them.
+
 ## Immutable vs Mutable
 
 ### Immutable (must not be updated in normal operations)
