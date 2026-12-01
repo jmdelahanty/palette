@@ -1388,7 +1388,7 @@ def test_the_refusal_names_each_repeated_fish_and_its_arenas(monkeypatch) -> Non
     with pytest.raises(IntakeRefused) as refused:
         importing._require_distinct_individual_fish({"parents": parents})
     assert refused.value.code == "delivery_duplicate_individual_fish"
-    assert refused.value.details == {"repeated_fish": {"z5": ["rec_0", "rec_1"]}}
+    assert refused.value.details["repeated_fish"] == {"z5": ["rec_0", "rec_1"]}
 
     fish["a1"] = "z6"
     importing._require_distinct_individual_fish({"parents": parents})  # distinct: admitted
@@ -1446,8 +1446,8 @@ def test_a_group_member_in_two_arenas_is_refused(monkeypatch) -> None:
     with pytest.raises(IntakeRefused) as refused:
         importing._require_distinct_individual_fish({"parents": parents})
     assert refused.value.code == "delivery_duplicate_individual_fish"
-    assert refused.value.details == {
-        "repeated_fish": {"m2": ["rec_0", "rec_1"], "z9": ["rec_2", "rec_3"]}
+    assert refused.value.details["repeated_fish"] == {
+        "m2": ["rec_0", "rec_1"], "z9": ["rec_2", "rec_3"]
     }
 
     members["a1"] = ("m3", "m5")
@@ -1468,3 +1468,201 @@ def test_groups_that_declare_no_members_are_not_compared(monkeypatch) -> None:
     monkeypatch.setattr(importing, "_individual_fish", lambda zarr_path: None)
     monkeypatch.setattr(importing, "_group_member_fish", lambda zarr_path: ())
     importing._require_distinct_individual_fish({"parents": parents})
+
+
+# ------------------------------- one fish in two arenas, after corrections
+
+
+def _corrected_delivery(monkeypatch, sealed, resolutions):
+    """Parents ``a0..``: sealed fish per parent and what resolving each finds."""
+
+    from fisheye.intake import importing
+    from fisheye.utils import organize_transfer_recordings
+
+    parents = [{"identity": {"recording_id": f"rec_{i}"}} for i in range(len(sealed))]
+    monkeypatch.setattr(
+        organize_transfer_recordings, "parent_zarr_paths",
+        lambda plan: [Path(f"a{i}") for i in range(len(sealed))],
+    )
+    monkeypatch.setattr(importing, "_individual_fish", lambda zarr_path: sealed[str(zarr_path)])
+    monkeypatch.setattr(importing, "_group_member_fish", lambda zarr_path: ())
+
+    def resolve(zarr_path):
+        found = resolutions[str(zarr_path)]
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    monkeypatch.setattr(importing, "_resolve_parent_fish", resolve)
+    return {"parents": parents}
+
+
+def _found(outcome, fish=None):
+    from fisheye.utils.subject_fish_resolution import ParentFishResolution
+
+    return ParentFishResolution(
+        outcome, "test", None if fish is None else tuple(fish), None if fish is None else "d" * 64
+    )
+
+
+def test_a_correction_that_separates_a_repeated_fish_admits_the_delivery(monkeypatch) -> None:
+    from fisheye.intake import importing
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z5"},
+        {"a0": _found("resolved", ["z5"]), "a1": _found("resolved", ["z6"])},
+    )
+    summary = importing._require_distinct_individual_fish(plan)
+    assert summary["rec_1"]["effective_fish"] == ["z6"]
+
+
+def test_a_repeat_that_corrections_do_not_separate_is_refused(monkeypatch) -> None:
+    from fisheye.intake import importing
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z5"},
+        {"a0": _found("resolved", ["z5"]), "a1": _found("resolved", ["z5"])},
+    )
+    with pytest.raises(IntakeRefused) as refused:
+        importing._require_distinct_individual_fish(plan)
+    assert refused.value.code == "delivery_duplicate_individual_fish"
+    assert refused.value.details["fish_resolution"]["rec_1"]["outcome"] == "resolved"
+
+
+def test_a_correction_can_create_a_repeat(monkeypatch) -> None:
+    from fisheye.intake import importing
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z6"},
+        {"a0": _found("resolved", ["z5"]), "a1": _found("resolved", ["z5"])},
+    )
+    with pytest.raises(IntakeRefused) as refused:
+        importing._require_distinct_individual_fish(plan)
+    assert refused.value.details["repeated_fish"] == {"z5": ["rec_0", "rec_1"]}
+
+
+def test_fish_unknown_in_both_arenas_admits_the_delivery(monkeypatch) -> None:
+    """The 10-17 case: corrections say neither arena's fish can be known."""
+
+    from fisheye.intake import importing
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z5"},
+        {"a0": _found("resolved", []), "a1": _found("resolved", [])},
+    )
+    importing._require_distinct_individual_fish(plan)
+
+
+def test_a_sealed_repeat_waits_for_metazebrobot(monkeypatch) -> None:
+    from fisheye.intake import importing
+    from fisheye.intake.outcomes import IntakeTransient
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z5", "a2": "z7"},
+        {"a0": _found("resolved", ["z5"]), "a1": _found("unresolved"), "a2": _found("unresolved")},
+    )
+    with pytest.raises(IntakeTransient, match="delivery_duplicate_fish_unresolved") as waiting:
+        importing._require_distinct_individual_fish(plan)
+    assert "rec_1" in str(waiting.value) and "rec_2" not in str(waiting.value)
+
+
+def test_without_a_sealed_repeat_nothing_waits_for_metazebrobot(monkeypatch) -> None:
+    from fisheye.intake import importing
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z6"},
+        {"a0": _found("unresolved"), "a1": _found("unresolved")},
+    )
+    summary = importing._require_distinct_individual_fish(plan)
+    assert {found["outcome"] for found in summary.values()} == {"unresolved"}
+
+
+def test_a_sealed_repeat_without_a_link_stays_refused(monkeypatch) -> None:
+    from fisheye.intake import importing
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z5"}, {"a0": _found("no_link"), "a1": _found("no_link")}
+    )
+    with pytest.raises(IntakeRefused) as refused:
+        importing._require_distinct_individual_fish(plan)
+    assert refused.value.code == "delivery_duplicate_individual_fish"
+
+
+def test_a_contradicting_correction_refuses_the_delivery(monkeypatch) -> None:
+    from fisheye.intake import importing
+    from fisheye.shared.zebrobot_usage_link_correction import UsageLinkCorrectionRefused
+
+    plan = _corrected_delivery(
+        monkeypatch, {"a0": "z5", "a1": "z6"},
+        {"a0": _found("resolved", ["z5"]), "a1": UsageLinkCorrectionRefused("did not seal")},
+    )
+    with pytest.raises(IntakeRefused) as refused:
+        importing._require_distinct_individual_fish(plan)
+    assert refused.value.code == "usage_link_correction_refused"
+    assert refused.value.details == {"recording_id": "rec_1"}
+
+
+@needs_media_tools
+def test_a_corrected_delivery_imports_and_its_receipts_still_verify(tmp_path, monkeypatch) -> None:
+    """The resolution run is added after import; retirement re-verifies every receipt."""
+
+    import zarr
+
+    from fisheye.intake import importing
+    from fisheye.registry.recording_identity_authority import load_verified_recording_import_receipt
+    from fisheye.shared import zebrobot_usage_link_correction as ulc
+    from fisheye.utils import subject_fish_resolution as sfr
+
+    z5, z6 = "5a50397a-55fc-4c5b-931f-221d679e96ad", "a21ac2c1-6f7c-45e6-9ce8-bfaadf7398db"
+
+    def ref(zarr_path):
+        return "obsctx_" + hashlib.sha256(Path(zarr_path).name.encode()).hexdigest()
+
+    def source(zarr_path):
+        body = {"recording_ref": ref(zarr_path), "ref_kind": "observation_context",
+                "dish_id": "19498_4", "fish_id": z5, "fish_revision": 2}
+        return sfr.SealedLinkSource(
+            sealed=ulc.SealedUsageLink.from_snapshot(
+                {"schema_version": 4, "usage_link_request": {"body": body}}),
+            native_run="unified_run", unified_reference_sha256="ab" * 32, base_url="http://mzb.test",
+        )
+
+    zarr_paths = []
+
+    def fetch(url):
+        if url.endswith("/version"):
+            return 200, {"service_commit": "f" * 40, "service_commit_dirty": False,
+                         "consumer_schema_sha256": "c" * 64}
+        recording_ref = url.rsplit("/", 1)[1]
+        correction = None
+        if len(zarr_paths) == 2 and recording_ref == ref(zarr_paths[1]):  # the second arena
+            correction = {
+                "id": 1, "recording_ref": recording_ref, "member_fish_id": None,
+                "recorded_fish_id": z5, "recorded_fish_revision": 2, "fish_id": z6,
+                "fish_revision": 2, "dish_id": "19498_4", "unit_id": None, "supersedes": None,
+                "attested_by": "delahantyj", "evidence": "test",
+                "corrected_at": "2026-11-30T22:20:01.123456Z",
+            }
+        return 200, {"recording_ref": recording_ref, "ref_kind": "observation_context",
+                     "dish_id": "19498_4", "fish_id": z5, "fish_revision": 2,
+                     "correction": correction, "members": []}
+
+    def resolve(zarr_path):
+        if zarr_path not in zarr_paths:
+            zarr_paths.append(zarr_path)
+        return sfr.resolve_parent_fish(zarr_path, fetch=fetch)
+
+    monkeypatch.setattr(importing, "_individual_fish", lambda zarr_path: z5)
+    monkeypatch.setattr(importing, "_group_member_fish", lambda zarr_path: ())
+    monkeypatch.setattr(sfr, "sealed_link_source", source)
+    monkeypatch.setattr(importing, "_resolve_parent_fish", resolve)
+    _, _, _, result = _import(tmp_path, monkeypatch)
+    assert result.verdict
+    status = json.loads((tmp_path / "runs" / "attempt-1" / "citrus_session_import.status.json").read_text())
+    effective = [found["effective_fish"] for found in status["fish_resolution"].values()]
+    assert sorted(map(tuple, effective)) == [(z5,), (z6,)]
+    assert len(zarr_paths) == 2
+    for zarr_path in zarr_paths:
+        load_verified_recording_import_receipt(zarr_path)  # still verifies
+        current = sfr.current_resolution(zarr.open_group(str(zarr_path), mode="r", use_consolidated=True))
+        assert current is not None and current.record["places"][0]["sealed_fish_id"] == z5
