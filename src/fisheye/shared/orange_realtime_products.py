@@ -7,9 +7,11 @@ validates those declarations against Orange's pinned schemas and checks each
 event log against what its declaration claims. It reads files and raises; it
 writes nothing. Design: docs/design/2026-10-09-realtime-products-intake.
 
-Orange's v2 event logs are the per-frame source of record for what the models
+Orange's v2+ event logs are the per-frame source of record for what the models
 produced. Version-1 logs (before Orange d99e759) have no line schema, so only
-their line count is checked.
+their line count is checked. Detection logs are v4 when the recording's target
+filter is on (Orange f3a63f91, agent-contracts citrus-orange/target_filter_v1);
+otherwise v3.
 """
 
 from __future__ import annotations
@@ -29,8 +31,10 @@ PRODUCT_MODEL_KEY = {"detections": "detect", "pose": "pose"}
 LINE_SCHEMA_ID = {"detections": "orange.yolo_event", "pose": "orange.pose_event"}
 FRAME_EVENT_KIND = {"detections": "yolo_result", "pose": "pose_result"}
 STATUS_BLOCK = {"detections": "yolo", "pose": "pose"}
-# Header-type lines a v2 log may carry besides its first session_header line.
-EXTRA_HEADER_KINDS = {"detections": {"spatial_mask_policy"}, "pose": set()}
+# Header-type lines a v2+ log may carry besides its first session_header line.
+# Each line schema decides which of these its version admits:
+# target_filter_policy exists only in detections v4.
+EXTRA_HEADER_KINDS = {"detections": {"spatial_mask_policy", "target_filter_policy"}, "pose": set()}
 # Orange's mapping of a frame line's status to rows_by_kind
 # (orange_recording_realtime_products_v1 description).
 RESULT_STATUSES = {"detections": {"detections", "zero_detections"}, "pose": {"poses"}}
@@ -73,11 +77,24 @@ _SCHEMAS = {
         "orange_pose_event_v3.schema.json",
         "722df9391304475dae2495777b6c7212b2dbeb6f0a722f790ee73f76d66eb92e",
     ),
+    # Orange f3a63f91 (agent-contracts citrus-orange/target_filter_v1): v3 plus the
+    # target filter, written only when the recording's filter is on.
+    "yolo_event_v4": (
+        "orange_yolo_event_v4.schema.json",
+        "4c0dd029294302f6d907e406763b08bfe9f4754e9b0fdc4a4fc59c6c165a08a6",
+    ),
+    # recording_geometry_contract.json analytics_runtime.target_filter, the same
+    # filter as armed (status "off" on every recording that does not run it).
+    "target_filter_arm_v1": (
+        "orange_analytics_target_filter_recording_arm_v1.schema.json",
+        "860c91edba432641ddd72d9d1963ed53e9d35e62e00b169fc6e2d95005760069",
+    ),
 }
 # Line schema by (product, declared line schema_version); v1 logs are only counted.
 LINE_SCHEMAS = {
     ("detections", 2): "yolo_event_v2",
     ("detections", 3): "yolo_event_v3",
+    ("detections", 4): "yolo_event_v4",
     ("pose", 2): "pose_event_v2",
     ("pose", 3): "pose_event_v3",
 }
@@ -215,10 +232,11 @@ def _kind(product: str, status: str) -> str:
 
 
 def scan_event_log(path: Path, *, product: str, line_schema_version: int) -> EventLogSummary:
-    """Scan one event log, validating every line of a version-2 log.
+    """Scan one event log, validating every line of a version-2+ log.
 
-    A v2 log starts with one ``session_header`` line; detection logs may also
-    carry ``spatial_mask_policy`` lines. Frame lines must validate against
+    A v2+ log starts with one ``session_header`` line; detection logs may also
+    carry ``spatial_mask_policy`` lines and, from v4, ``target_filter_policy``
+    lines. Both count as header rows. Frame lines must validate against
     Orange's line schema, number ``event_sequence`` 1..N without a gap, and
     have strictly increasing ``frame.recording_frame_id``. A v1 log is only
     counted: every line is a frame line.
