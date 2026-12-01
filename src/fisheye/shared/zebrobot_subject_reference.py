@@ -67,22 +67,25 @@ SCHEMA_FILES = {
 # docs/zebrobot_snapshot.md; Palette's reliance: agent-contracts PR 54.
 MZB_PIN = {
     "repo": "jmdelahanty/metazebrobot",
-    "commit": "7cedf98d1c81b2da3051f0e64eb52236de68449a",
-    "consumer_openapi_sha256": "9b97bb72d9da50a59467f8cfa65b4d73a115a847cfd8004c13d0231d85ab790f",
-    # agent-contracts metazebrobot-consumers/consumers.json (main bfdae22, re-pin at 7cedf98).
-    "consumers_json_sha256": "364c583184763966f65d61d55cc6df7b81f4fb37f39e10de729eb6ed0a43a7de",
+    "commit": "f5cdb967c6b462fbff28065f38039d3530692136",
+    "consumer_openapi_sha256": "c8e6970354513131a9c084a78205d52991f5e37b8121da65720986ca62be28e0",
+    # agent-contracts metazebrobot-consumers/consumers.json (PR #145 1d6ebd0, re-pin at f5cdb96).
+    "consumers_json_sha256": "f22c810b2abba748d757d88423c385ccd5fa2b898c4589b3886c89c4fb63e862",
 }
 # Consumer slices a recording's serving build may report and still match: the
 # pin, plus earlier slices the pin only adds to for everything Palette relies
-# on. c93b2530, b2f4b20, 5f3ac60, c48f9a2 and ecaa247 qualify: since c93b2530 the two
+# on. c93b2530, b2f4b20, 5f3ac60, c48f9a2, ecaa247 and 7cedf98 qualify: since c93b2530 the two
 # operations Palette relies on are byte-identical in the slice and their
 # handlers unchanged (b2f4b20 adds X-Delivered-By on usage links; 5f3ac60 and
 # c48f9a2 add screening, timeline and construct endpoints; ecaa247 adds usage
-# link members; 7cedf98 adds PUT /usage-links/{recording_ref}/members), none of which Palette reads. Slices before it do not, because
+# link members; 7cedf98 adds PUT /usage-links/{recording_ref}/members; f5cdb96 adds
+# usage-link corrections, read only by zebrobot_usage_link_correction and never
+# sealed at record start), none of which the sealed references rely on. Slices before it do not, because
 # GET /dishes/{dish_id}/fish changed meaning twice after 509a3eb8 (see
 # tests/contracts/metazebrobot_consumers/README.md).
 COMPATIBLE_CONSUMER_OPENAPI_SHA256 = frozenset({
     MZB_PIN["consumer_openapi_sha256"],
+    "9b97bb72d9da50a59467f8cfa65b4d73a115a847cfd8004c13d0231d85ab790f",  # 7cedf98
     "97c581df4fd118e0a7b1048c9e312836cf7068723f5b6695058f0bf53c499cb3",  # ecaa247
     "6d7d35ea59f9d5dba8c8d035863d7d1d0345ce53600dd7bda26ca63f77941cc1",  # c48f9a2 (52ebae1)
     "950353ae2f8305394c8042cba66b5ba617934cd308fdd5cc5fbe101c43c1d89a",  # 5f3ac60
