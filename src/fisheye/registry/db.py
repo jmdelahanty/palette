@@ -87,7 +87,7 @@ from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
-from . import identity as registry_identity
+from . import identity as registry_identity, training_set_counts
 from .stimulus_protocol_storage import (
     RECORDING_STIMULUS_RUN_INSERT_SQL,
     RECORDING_STIMULUS_RUN_SEMANTIC_COLUMNS,
@@ -6978,8 +6978,7 @@ class Registry(
                 :set_id, :name, :task_type, :query_filter, :dataset_ids_json, :skeleton_id, :invocation_json, :created_utc
             )
             ON CONFLICT(set_id) DO UPDATE SET
-                name=excluded.name,
-                task_type=excluded.task_type,
+                name=excluded.name, task_type=excluded.task_type,
                 query_filter=excluded.query_filter,
                 dataset_ids_json=excluded.dataset_ids_json,
                 skeleton_id=excluded.skeleton_id,
@@ -6988,6 +6987,7 @@ class Registry(
             """,
             payload,
         )
+        training_set_counts.record(self.conn, set_id=str(set_id), dataset_ids=dataset_ids_norm)
         self.conn.commit()
 
     def record_model_export(
