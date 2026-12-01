@@ -263,3 +263,27 @@ def test_a_parent_without_a_unified_run_has_no_source(tmp_path, monkeypatch):
     zarr_path = _stored_parent(tmp_path, monkeypatch, snapshot=_snapshot())
     monkeypatch.setattr(import_recording_analysis, "admitted_unified_native_run", lambda path: None)
     assert sfr.sealed_link_source(zarr_path) is None
+
+
+def test_a_dry_run_reports_and_writes_nothing(archive):
+    result = sfr.dry_run_parent_fish(archive, fetch=_fetcher(link_body=_link(_correction())))
+    assert result["outcome"] == "would_write" and result["record"]["places"][0]["fish_id"] == Z6
+    assert _current(archive) is None
+    sfr.resolve_parent_fish(archive, fetch=_fetcher(link_body=_link(_correction())))
+    again = sfr.dry_run_parent_fish(archive, fetch=_fetcher(link_body=_link(_correction())))
+    assert again["outcome"] == "would_keep"
+
+
+def test_a_dry_run_reports_a_refused_correction(archive):
+    bad = _correction(recorded_fish_id=Z6)
+    assert sfr.dry_run_parent_fish(archive, fetch=_fetcher(link_body=_link(bad)))["outcome"] == "refused"
+
+
+def test_the_command_is_a_dry_run_unless_asked_to_write(archive, monkeypatch, capsys):
+    monkeypatch.setattr(sfr, "http_fetch", _fetcher(link_body=_link(_correction())))
+    assert sfr.main([str(archive)]) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "would_write"
+    assert _current(archive) is None
+    assert sfr.main([str(archive), "--write"]) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == sfr.OUTCOME_RESOLVED
+    assert _current(archive).effective_fish_ids() == (Z6,)

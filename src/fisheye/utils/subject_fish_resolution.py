@@ -362,6 +362,57 @@ def resolve_parent_fish(zarr_path: Path, *, fetch: Fetch | None = None) -> Paren
     )
 
 
+def dry_run_parent_fish(zarr_path: Path, *, fetch: Fetch | None = None) -> dict[str, Any]:
+    """What resolving a parent would record, without writing anything."""
+
+    from fisheye.shared.zebrobot_usage_link_correction import UsageLinkCorrectionRefused
+
+    source = sealed_link_source(Path(zarr_path))
+    if source is None:
+        return {"outcome": OUTCOME_NO_LINK}
+    if source.base_url is None:
+        return {"outcome": OUTCOME_UNRESOLVED, "reason": "no MetaZebrobot base URL is recorded"}
+    try:
+        resolved = resolve_usage_link_corrections(
+            source.sealed, base_url=source.base_url, fetch=fetch or http_fetch
+        )
+    except ZebrobotUnavailable as exc:
+        return {"outcome": OUTCOME_UNRESOLVED, "reason": str(exc)}
+    except UsageLinkCorrectionRefused as exc:
+        return {"outcome": "refused", "reason": str(exc)}
+    import zarr
+
+    current = current_resolution(zarr.open_group(str(zarr_path), mode="r", use_consolidated=False))
+    record = build_resolution_record(source, resolved, supersedes=None if current is None else current.sha256)
+    unchanged = current is not None and _content(current.record) == _content(record)
+    return {"outcome": "would_keep" if unchanged else "would_write", "record": record}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Resolve already-imported parents (e.g. before a registry reconcile).
+
+    Dry run by default: prints what each archive would record. ``--write``
+    adds the resolution runs. Registry rows follow at the next refresh.
+    """
+
+    import argparse
+    import json
+    import sys
+
+    parser = argparse.ArgumentParser(prog="python -m fisheye.utils.subject_fish_resolution")
+    parser.add_argument("zarr_paths", nargs="+", type=Path)
+    parser.add_argument("--write", action="store_true", help="Add the resolution runs (default: dry run).")
+    args = parser.parse_args(argv)
+    for zarr_path in args.zarr_paths:
+        if args.write:
+            result = resolve_parent_fish(zarr_path).to_json()
+        else:
+            result = dry_run_parent_fish(zarr_path)
+        json.dump({"zarr_path": str(zarr_path), "write": args.write, **result}, sys.stdout, sort_keys=True)
+        sys.stdout.write("\n")
+    return 0
+
+
 __all__ = [
     "CurrentResolution",
     "OUTCOME_NO_LINK",
@@ -374,8 +425,13 @@ __all__ = [
     "SubjectFishResolutionError",
     "build_resolution_record",
     "current_resolution",
+    "dry_run_parent_fish",
     "publish_resolution",
     "record_sha256",
     "resolve_parent_fish",
     "sealed_link_source",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

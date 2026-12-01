@@ -1666,3 +1666,18 @@ def test_a_corrected_delivery_imports_and_its_receipts_still_verify(tmp_path, mo
         load_verified_recording_import_receipt(zarr_path)  # still verifies
         current = sfr.current_resolution(zarr.open_group(str(zarr_path), mode="r", use_consolidated=True))
         assert current is not None and current.record["places"][0]["sealed_fish_id"] == z5
+
+    # Registration projects each archive's current resolution (migration 082).
+    registry = _registry(tmp_path)
+    sha = status["snapshot_sha"]
+    registered = register_delivery(
+        sha, writer=_writer(tmp_path, registry), destination_root=_destination(tmp_path),
+        allow_synthetic=True,
+    )
+    assert registered.verdict
+    with sqlite3.connect(registry) as conn:
+        rows = conn.execute(
+            "SELECT sealed_fish_id, effective_fish_id, source, correction_id, place "
+            "FROM recording_fish_resolutions ORDER BY effective_fish_id"
+        ).fetchall()
+    assert rows == [(z5, z5, "sealed", None, "link"), (z5, z6, "metazebrobot_correction", 1, "link")]

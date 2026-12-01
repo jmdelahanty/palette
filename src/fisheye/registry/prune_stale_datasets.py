@@ -44,6 +44,7 @@ DEPENDENT_DATASET_TABLES: tuple[DependentTable, ...] = (
     DependentTable("keypoint_quality", ("dataset_id",)),
     DependentTable("provenance", ("dataset_id",)),
     DependentTable("recording_chasers", ("dataset_id",)),
+    DependentTable("recording_fish_resolutions", ("dataset_id",)),
     DependentTable("recording_step_status", ("dataset_id",)),
     DependentTable("recording_step_status_history", ("dataset_id",)),
     DependentTable("recording_stimulus_modes", ("dataset_id",)),
