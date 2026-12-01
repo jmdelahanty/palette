@@ -318,6 +318,11 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
         "acquisition_video_stream_encoders",
         "_migration_079_acquisition_video_stream_encoders",
     ),
+    (
+        80,
+        "recording_overview_unified_acquisition",
+        "_migration_080_recording_overview_unified_acquisition",
+    ),
 )
 
 
@@ -328,7 +333,7 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
 # applied migration is recorded additive (schema_compatibility_problem). A
 # migration not listed here is treated as non-additive: list it only when that
 # holds.
-ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79})
+ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80})
 LATEST_MIGRATION_VERSION = MIGRATION_METHODS[-1][0]
 
 
