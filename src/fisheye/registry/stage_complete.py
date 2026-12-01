@@ -17,6 +17,7 @@ from .db import (
 )
 from .stage_catalog import canonical_stage_id
 from .status_ledger import upsert_recording_step_status
+from .write_policy import REGISTRY_WRITES_DISABLED_ENV
 from .step_cascade import invalidate_downstream_steps
 from ..shared.zarr.stage_arrays import STAGES, StageSpec, validate_run
 from ..shared.stage_run_groups import STAGE_RUN_PARENTS
@@ -36,7 +37,6 @@ InvalidateStepsFn = Callable[..., None]
 
 
 _STEP_RUN_PARENTS = STAGE_RUN_PARENTS
-_DISABLE_REGISTRY_WRITES_ENV = "PALETTE_DISABLE_REGISTRY_WRITES"
 
 _STAGE_ARRAY_SPEC_ALIASES = {
     # Defensive aliases for legacy callers and tests; current production
@@ -373,7 +373,9 @@ def emit_stage_completion(
     registry_db: Optional[Registry] = None
     close_registry = False
     try:
-        if os.environ.get(_DISABLE_REGISTRY_WRITES_ENV) == "1":
+        # Exact "1" only (stricter than write_policy.registry_writes_disabled);
+        # aligning it is a separate enforcement correction.
+        if os.environ.get(REGISTRY_WRITES_DISABLED_ENV) == "1":
             return False
         registry_db, close_registry = _resolve_registry_input(
             registry,
