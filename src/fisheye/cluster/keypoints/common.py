@@ -19,6 +19,7 @@ from fisheye.cluster.lsf.runtime import (
     build_runtime_command,
 )
 from fisheye.registry.db import Registry
+from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
 from fisheye.registry.model_resolution import (
     load_candidates,
     load_target_profile,
@@ -1096,7 +1097,7 @@ def build_prediction_job(
         stage="keypoint_prediction",
         cwd=repo,
         environment_overrides={
-            "PALETTE_DISABLE_REGISTRY_WRITES": "1",
+            REGISTRY_WRITES_DISABLED_ENV: "1",
             "PALETTE_REPO": str(repo),
             "PALETTE_COMMIT": palette_commit,
         },
@@ -1213,7 +1214,7 @@ def build_refinement_job(
         stage="keypoint_refinement",
         cwd=repo,
         environment_overrides={
-            "PALETTE_DISABLE_REGISTRY_WRITES": "1",
+            REGISTRY_WRITES_DISABLED_ENV: "1",
             "PALETTE_REPO": str(repo),
             "PALETTE_COMMIT": palette_commit,
         },

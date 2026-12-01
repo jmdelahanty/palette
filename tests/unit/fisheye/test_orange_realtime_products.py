@@ -199,3 +199,210 @@ def test_scans_report_their_line_validator_and_fall_back_without_jsonschema_rs(t
     assert slow.line_validator == "jsonschema"
     assert fast.line_validator in ("jsonschema-rs", "jsonschema")
     assert (fast.frame_rows, fast.rows_by_kind) == (slow.frame_rows, slow.rows_by_kind)
+
+
+# Detections v4 (Orange f3a63f91, agent-contracts citrus-orange/target_filter_v1):
+# v3 plus the target filter. No real v4 log exists yet (the first audit run is
+# pending), so these lines are the reference fixture's lines carried through v3
+# (frame.stream_frame_id, no ipc_frame_id) into v4 with schema-shaped
+# target_filter blocks.
+
+_POLICY_GENERATION = 1
+
+
+def _target_filter_policy_block(mode: str = "audit") -> dict:
+    return {
+        "mode": mode,
+        "rule_version": 1,
+        "policy_generation": _POLICY_GENERATION,
+        "config_digest": "sha256:" + "c" * 64,
+        "config_hash_hex": "c" * 16,
+        "parameters": {
+            "target_filter_version": 1,
+            "gate_min_mm": 3,
+            "max_speed_mm_per_s": 60,
+            "relocate_persist_ms": 500,
+            "relocate_cluster_mm": 2,
+            "candidate_gap_ms": 100,
+            "acquire_persist_ms": 200,
+            "hold_ms": 1000,
+        },
+        "registration_id": "dailyreg-1",
+        "pixels_per_mm": 45.5,
+        "region_count": 1,
+        "applied": {
+            "gate_min_px": 136.5,
+            "max_speed_px_per_ms": 2.73,
+            "cluster_px": 91.0,
+            "candidate_gap_ns": 100_000_000,
+            "relocate_persist_ns": 500_000_000,
+            "acquire_persist_ns": 200_000_000,
+            "hold_ns": 1_000_000_000,
+        },
+    }
+
+
+def _frame_target_filter(line: dict, index: int) -> dict:
+    if index == 1:
+        return {"policy_generation": _POLICY_GENERATION, "state": "acquiring",
+                "decision": "no_box", "rejected_this_frame": False}
+    box = line["detections"][0]
+    return {
+        "policy_generation": _POLICY_GENERATION,
+        "state": "fresh",
+        "decision": "acquired" if index == 2 else "accepted",
+        "rejected_this_frame": False,
+        "distance_mm": 0.25,
+        "gate_radius_mm": 3.0,
+        "published": {
+            "x_px": box["x_px"], "y_px": box["y_px"],
+            "width_px": box["width_px"], "height_px": box["height_px"],
+            "confidence": box["confidence"],
+            "source_stream_frame_id": line["frame"]["stream_frame_id"],
+            "source_recording_frame_id": line["frame"]["recording_frame_id"],
+            "source_camera_timestamp_ns": line["timestamps"]["camera_timestamp"],
+            "age_ns": 0,
+        },
+    }
+
+
+def _as_version(line: dict, version: int) -> dict:
+    line = json.loads(json.dumps(line))
+    line["schema_version"] = version
+    frame = line.get("frame")
+    if line.get("event_kind") == "yolo_result":
+        frame["stream_frame_id"] = frame.pop("local_frame_id")
+        frame.pop("ipc_frame_id")
+    return line
+
+
+def _write_detections(root: Path, version: int) -> dict:
+    """Rewrite the detections log as ``version`` (3 or 4); returns its declaration."""
+
+    path = root / LOGS["detections"]
+    source = [json.loads(raw) for raw in path.read_text().splitlines()]
+    lines = [_as_version(line, version) for line in source]
+    if version == 4:
+        lines[0]["target_filter"] = _target_filter_policy_block()
+        for index, line in enumerate(lines[1:], start=1):
+            line["target_filter"] = _frame_target_filter(line, index)
+        policy = {
+            "schema_id": "orange.yolo_event", "schema_version": 4,
+            "event_kind": "target_filter_policy", "camera_serial": CAMERA,
+            "frame": {"recording_frame_id": lines[2]["frame"]["recording_frame_id"]},
+            "target_filter": _target_filter_policy_block(),
+        }
+        lines.insert(2, policy)
+    path.write_text("".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines))
+    declared = _block(root)["cameras"][CAMERA]["detections"]
+    declared["line_schema"]["schema_version"] = version
+    declared["header_rows"] = 2 if version == 4 else 1
+    return declared
+
+
+def test_a_v3_detections_log_still_validates(tmp_path):
+    root = _copy(tmp_path)
+    summary = _check(root, "detections", declared=_write_detections(root, 3))
+    assert summary.validation == "every_line_v3"
+    assert (summary.frame_rows, summary.header_rows) == (3, 1)
+
+
+def test_a_v4_target_filter_log_validates_and_counts_its_policy_line(tmp_path):
+    root = _copy(tmp_path)
+    summary = _check(root, "detections", declared=_write_detections(root, 4))
+    assert summary.validation == "every_line_v4"
+    assert (summary.frame_rows, summary.header_rows) == (3, 2)
+    assert (summary.first_recording_frame_id, summary.last_recording_frame_id) == (1, 3)
+    assert summary.rows_by_kind == {"result": 3, "no_result": 0, "failed": 0, "other": 0}
+    assert summary.header["target_filter"]["mode"] == "audit"
+
+
+def test_a_v4_declaration_that_misses_the_policy_line_is_refused(tmp_path):
+    root = _copy(tmp_path)
+    declared = _write_detections(root, 4)
+    declared["header_rows"] = 1
+    with pytest.raises(rp.RealtimeProductsError, match="declared header_rows 1 but the log has 2"):
+        _check(root, "detections", declared=declared)
+
+
+@pytest.mark.parametrize(
+    ("index", "change"),
+    [
+        (0, lambda line: line.pop("target_filter")),
+        (1, lambda line: line.pop("target_filter")),
+        (1, lambda line: line["target_filter"].pop("rejected_this_frame")),
+        (3, lambda line: line["target_filter"].update(state="tracking")),
+        (2, lambda line: line["target_filter"].update(mode="off")),
+        (1, lambda line: line["frame"].update(ipc_frame_id=1)),
+    ],
+    ids=["header_without_filter", "frame_without_filter", "frame_without_rejected",
+         "unknown_state", "policy_mode_off", "v2_frame_field"],
+)
+def test_a_bad_v4_line_is_refused(tmp_path, index, change):
+    root = _copy(tmp_path)
+    _write_detections(root, 4)
+    _rewrite_line(root / LOGS["detections"], index, change)
+    with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v4"):
+        rp.scan_event_log(root / LOGS["detections"], product="detections", line_schema_version=4)
+
+
+def test_a_target_filter_policy_line_is_refused_below_v4(tmp_path):
+    root = _copy(tmp_path)
+    _write_detections(root, 3)
+    path = root / LOGS["detections"]
+    lines = path.read_text().splitlines()
+    policy = {
+        "schema_id": "orange.yolo_event", "schema_version": 3,
+        "event_kind": "target_filter_policy", "camera_serial": CAMERA,
+        "frame": {"recording_frame_id": 2}, "target_filter": _target_filter_policy_block(),
+    }
+    lines.insert(2, json.dumps(policy, separators=(",", ":")))
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v3"):
+        rp.scan_event_log(path, product="detections", line_schema_version=3)
+
+
+def test_a_v4_line_declared_as_v3_is_refused(tmp_path):
+    root = _copy(tmp_path)
+    _write_detections(root, 4)
+    with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v3"):
+        rp.scan_event_log(root / LOGS["detections"], product="detections", line_schema_version=3)
+
+
+@pytest.mark.parametrize(("product", "version"), [("detections", 5), ("pose", 4)])
+def test_an_unknown_line_schema_version_is_refused(tmp_path, product, version):
+    root = _copy(tmp_path)
+    with pytest.raises(rp.RealtimeProductsError, match=f"unsupported line schema version {version}"):
+        rp.scan_event_log(root / LOGS[product], product=product, line_schema_version=version)
+
+
+def test_the_compiled_v4_line_validator_agrees_with_the_reference(tmp_path):
+    pytest.importorskip("jsonschema_rs")
+    root = _copy(tmp_path)
+    _write_detections(root, 4)
+    rp._line_validator.cache_clear()
+    is_valid, which = rp._line_validator("yolo_event_v4")
+    assert which == "jsonschema-rs"
+    reference = rp._validator("yolo_event_v4")
+    lines = [json.loads(raw) for raw in (root / LOGS["detections"]).read_text().splitlines()]
+    cases = [variant for line in lines for variant in _variants(line)]
+    assert [is_valid(case) for case in cases] == [reference.is_valid(case) for case in cases]
+    assert sum(not is_valid(case) for case in cases) == 3 * len(lines)
+
+
+TARGET_FILTER_OFF = {
+    "schema_id": "orange.analytics.target_filter_recording_arm",
+    "schema_version": 1,
+    "status": "off",
+    "mode": "off",
+    "configuration_source": "default_off",
+}
+
+
+def test_the_target_filter_arm_record_schema_is_pinned():
+    assert rp.schema_error("target_filter_arm_v1", TARGET_FILTER_OFF) is None
+    failed = dict(TARGET_FILTER_OFF, status="failed", mode="audit")
+    assert rp.schema_error("target_filter_arm_v1", failed) is not None  # failed needs error
+    assert rp.schema_error("target_filter_arm_v1", dict(failed, error="no spatial mask")) is None
+    armed = dict(TARGET_FILTER_OFF, status="armed", mode="audit")
+    assert rp.schema_error("target_filter_arm_v1", armed) is not None  # armed needs its parameters

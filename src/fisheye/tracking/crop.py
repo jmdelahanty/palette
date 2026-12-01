@@ -43,6 +43,7 @@ from rich.align import Align
 # Metadata helpers
 from ..registry.db import Registry, RegistryPaths
 from ..registry.stage_complete import emit_stage_completion
+from ..registry.write_policy import REGISTRY_WRITES_DISABLED_ENV, registry_writes_disabled
 from ..shared.metadata import has_raw_video, get_video_source_path, get_total_frames, get_detection_method
 from ..shared.refined_detect_review import (
     DEFAULT_DETECT_GROUP_PREFERENCE,
@@ -142,7 +143,6 @@ from ..shared.zarr.canonical_detection_manifest import (
 REFINED_DETECT_GROUP = "refined_detect_runs"
 LEGACY_REFINED_DETECT_GROUP = "refined_runs"
 _CROP_STATUS_SOURCE = "runtime_crop"
-_DISABLE_REGISTRY_WRITES_ENV = "PALETTE_DISABLE_REGISTRY_WRITES"
 _CROP_SELECTOR_ATTRS = (
     "latest",
     RUN_LATEST_COMPLETE_ATTR,
@@ -1239,11 +1239,11 @@ def _emit_crop_step_status(
     details: Dict[str, Any],
     console: Optional[Console],
 ) -> None:
-    if os.environ.get(_DISABLE_REGISTRY_WRITES_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+    if registry_writes_disabled():
         if console is not None:
             console.print(
                 "[cyan]Registry status write deferred[/cyan] "
-                f"({_DISABLE_REGISTRY_WRITES_ENV}=1); batch finalizer must sync crop status."
+                f"({REGISTRY_WRITES_DISABLED_ENV}=1); batch finalizer must sync crop status."
             )
         return
 
