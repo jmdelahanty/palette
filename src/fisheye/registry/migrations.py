@@ -323,17 +323,23 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
         "recording_overview_unified_acquisition",
         "_migration_080_recording_overview_unified_acquisition",
     ),
+    (
+        81,
+        "training_set_subject_counts",
+        "_migration_081_training_set_subject_counts",
+    ),
 )
 
 
-# Migrations that only add tables or indexes, or add or redefine views, and so leave every existing
+# Migrations that only add tables, indexes or nullable columns, or add or redefine views, or add
+# triggers that write only columns they add, and so leave every existing
 # table's meaning unchanged for code that predates them. When one is applied,
 # the registry records that in schema_version.additive. Code whose latest
 # migration is older than the registry's refuses to write unless every newer
 # applied migration is recorded additive (schema_compatibility_problem). A
 # migration not listed here is treated as non-additive: list it only when that
 # holds.
-ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80})
+ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81})
 LATEST_MIGRATION_VERSION = MIGRATION_METHODS[-1][0]
 
 
