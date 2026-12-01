@@ -135,6 +135,7 @@ class NativeDetectionFragmentInputs:
     resume_existing_artifacts: bool = False
     upstream_job_keys: tuple[str, ...] = ()
     required_artifacts: tuple[str, ...] = ()
+    recording_frame_index: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.clips:
@@ -158,10 +159,25 @@ class NativeDetectionFragmentInputs:
             raise ValueError("Native detection work units must share one mapping mode.")
         if FRAME_MAPPING_MODE_IDENTITY in mapping_modes and len(self.clips) != 1:
             raise ValueError("Identity mapping requires exactly one whole-video work unit.")
+        if (
+            self.recording_frame_index is not None
+            and FRAME_MAPPING_MODE_INDEXED not in mapping_modes
+        ):
+            raise ValueError(
+                "An explicit recording-frame index requires indexed work units."
+            )
 
     @property
     def frame_mapping_mode(self) -> str:
         return self.clips[0].frame_mapping_mode
+
+    @property
+    def recording_frame_index_path(self) -> Path:
+        """Indexed-mapping authority; defaults to the historical root location."""
+
+        if self.recording_frame_index is not None:
+            return self.recording_frame_index
+        return self.recording_dir / "recording_frame_index.parquet"
 
 
 @dataclass(frozen=True)
@@ -270,7 +286,7 @@ def build_native_detection_fragment(
             command.extend(
                 (
                     "--recording-frame-index",
-                    str(inputs.recording_dir / "recording_frame_index.parquet"),
+                    str(inputs.recording_frame_index_path),
                 )
             )
         if inputs.resume_existing_artifacts:
@@ -368,7 +384,7 @@ def build_native_detection_fragment(
         assemble.extend(
             (
                 "--recording-frame-index",
-                str(inputs.recording_dir / "recording_frame_index.parquet"),
+                str(inputs.recording_frame_index_path),
             )
         )
     for clip in inputs.clips:

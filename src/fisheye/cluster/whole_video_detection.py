@@ -1,4 +1,11 @@
-"""Plan registry-discovered whole-video detection as one bounded LSF array."""
+"""Plan registry-discovered whole-video detection as one bounded LSF array.
+
+A legacy full stream (authoritative role plus ``video_path``) is one
+identity-mapped whole video. A unified recording registers its full stream as a
+``rolling_clip_collection_v1`` contract; it is adapted to a clipped-collection
+target (one work unit per sealed clip, including the one-clip case) and runs
+through the same indexed native clip-artifact path as clipped recordings.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +37,9 @@ from fisheye.cluster.lsf import (
     write_json_snapshot,
 )
 from fisheye.cluster.recording_layout import (
+    RecordingLayout,
     RecordingTarget,
+    clipped_recording_target,
     whole_video_recording_target,
 )
 from fisheye.cluster.native_detection import (
@@ -40,7 +49,9 @@ from fisheye.cluster.native_detection import (
     build_native_detection_cohort_fragment,
 )
 from fisheye.cluster.native_detection_authority import (
+    NativeClipCollectionAuthority,
     load_native_archive_authority,
+    load_native_clip_collection_authority,
 )
 from fisheye.cluster.recording_detection_postprocess import (
     REGISTERED_GATE_REQUIREMENTS,
@@ -56,13 +67,18 @@ from fisheye.registry.model_resolution import (
     resolve_recording_id,
     verify_deployment_artifact_content,
 )
-from fisheye.utils.run_detection_artifact import FRAME_MAPPING_MODE_IDENTITY
+from fisheye.utils.run_detection_artifact import (
+    FRAME_MAPPING_MODE_IDENTITY,
+    FRAME_MAPPING_MODE_INDEXED,
+    clip_camera_artifact_group_path,
+)
 
 
 PLAN_SCHEMA = "palette.whole_video_detection_cohort_plan.v1"
 FAMILY = "whole_video_detection"
 DEFAULT_REPO = Path("/groups/johnson/johnsonlab/jeremy/gitrepos/palette")
 AUTHORITATIVE_FULL_FRAME_ROLE = "ingest_authoritative_full_frame"
+CLIP_COLLECTION_SOURCE_PROFILE = "rolling_clip_collection_v1"
 
 
 def _repo_commit(repo: Path) -> str:
@@ -85,9 +101,19 @@ class RegistryWholeVideoTarget:
     dataset_id: str
     target: RecordingTarget
     stream_key: str
-    stream_role: str
+    stream_role: str | None
+    clip_collection: NativeClipCollectionAuthority | None = None
+
+    def __post_init__(self) -> None:
+        clipped = self.target.layout is RecordingLayout.CLIPPED_COLLECTION
+        if clipped != (self.clip_collection is not None):
+            raise ValueError(
+                "Clipped-collection targets require exactly their sealed collection."
+            )
 
     def to_json(self) -> dict[str, object]:
+        if self.clip_collection is not None:
+            return self._clip_collection_json(self.clip_collection)
         unit = self.target.work_units[0]
         return {
             "dataset_id": self.dataset_id,
@@ -100,6 +126,24 @@ class RegistryWholeVideoTarget:
             "stream_key": self.stream_key,
             "stream_role": self.stream_role,
             "frame_mapping": unit.frame_mapping.to_json(),
+        }
+
+    def _clip_collection_json(
+        self, collection: NativeClipCollectionAuthority
+    ) -> dict[str, object]:
+        return {
+            "dataset_id": self.dataset_id,
+            "target_id": self.target.target_id,
+            "recording_id": self.target.recording_id,
+            "recording_dir": str(self.target.recording_dir),
+            "analysis_zarr": str(self.target.analysis_zarr),
+            "camera_serial": self.target.work_units[0].camera_serial,
+            "layout": self.target.layout.value,
+            "stream_key": self.stream_key,
+            "stream_role": self.stream_role,
+            "stream_source_profile": CLIP_COLLECTION_SOURCE_PROFILE,
+            "clip_collection": collection.to_json(),
+            "work_units": [unit.to_json() for unit in self.target.work_units],
         }
 
 
@@ -169,6 +213,209 @@ def _recording_dir_for_zarr(zarr_path: Path) -> Path:
     raise ValueError(
         "Whole-video production requires the canonical "
         f"<recording>/zarr/<archive>.zarr layout: {zarr_path}"
+    )
+
+
+@dataclass(frozen=True)
+class _ArchiveRef:
+    recording_id: str
+    analysis_zarr: Path
+
+
+def _target_id(recording_id: str, index: int) -> str:
+    return safe_component(
+        recording_id,
+        default=f"recording_{index:04d}",
+        max_length=80,
+    )
+
+
+def _stream_contract(stream: Mapping[str, Any]) -> Mapping[str, Any]:
+    raw = stream["contract_json"]
+    if not raw:
+        return {}
+    try:
+        value = json.loads(str(raw))
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Registry stream contract is not JSON for {stream['recording_id']!r}."
+        ) from exc
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            f"Registry stream contract is not an object for {stream['recording_id']!r}."
+        )
+    return value
+
+
+def _recording_file(recording_dir: Path, value: object, *, label: str) -> Path:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{label} is missing.")
+    declared = Path(text).expanduser()
+    path = (
+        declared.resolve()
+        if declared.is_absolute()
+        else (recording_dir / declared).resolve()
+    )
+    try:
+        path.relative_to(recording_dir)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes the recording root: {declared}") from exc
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} is not live: {path}")
+    return path
+
+
+def _clip_index_rows(path: Path, *, recording_id: str) -> list[Mapping[str, Any]]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"recording_clip_index.json is not an object: {path}")
+    if str(payload.get("recording_id") or "") != recording_id:
+        raise ValueError(
+            f"recording_clip_index.json names recording "
+            f"{payload.get('recording_id')!r}, not {recording_id!r}."
+        )
+    clips = payload.get("clips")
+    if "rows" in payload and payload.get("rows") != clips:
+        raise ValueError("recording_clip_index.json clips and rows disagree.")
+    if not isinstance(clips, list) or not clips:
+        raise ValueError(f"recording_clip_index.json lists no clips: {path}")
+    if not all(isinstance(clip, Mapping) for clip in clips):
+        raise ValueError("recording_clip_index.json contains a non-object clip.")
+    return clips
+
+
+def _registry_clip_collection_target(
+    registry: Registry,
+    *,
+    dataset_id: str,
+    recording_id: str,
+    zarr_path: Path,
+    target_id: str,
+) -> RegistryWholeVideoTarget:
+    """Adapt one unified clip-collection full stream to a clipped target."""
+
+    streams = [
+        stream
+        for stream in registry.query_acquisition_video_streams_current(
+            dataset_id=dataset_id,
+            recording_id=recording_id,
+            output_kind="full",
+            availability_status="ok",
+        )
+        if not str(stream["role"] or "").strip()
+        and _stream_contract(stream).get("source_profile")
+        == CLIP_COLLECTION_SOURCE_PROFILE
+    ]
+    if len(streams) != 1:
+        raise ValueError(
+            f"Recording {recording_id!r} requires exactly one available "
+            f"{AUTHORITATIVE_FULL_FRAME_ROLE!r} stream with a video, or one "
+            f"{CLIP_COLLECTION_SOURCE_PROFILE!r} clip-collection full stream; "
+            f"found 0 and {len(streams)}."
+        )
+    stream = streams[0]
+    contract = _stream_contract(stream)
+    recording_dir = _recording_dir_for_zarr(zarr_path)
+    clip_index_path = _recording_file(
+        recording_dir,
+        contract.get("recording_clip_index"),
+        label=f"Registry recording_clip_index for {recording_id!r}",
+    )
+    camera_serial = str(stream["camera_id"] or "").strip()
+    if not camera_serial or str(contract.get("camera_id") or "") != camera_serial:
+        raise ValueError(
+            f"Clip-collection stream camera is missing or inconsistent for "
+            f"{recording_id!r}."
+        )
+    frame_count = int(stream["frame_count"] or 0)
+    if frame_count <= 0 or int(contract.get("frame_count") or 0) != frame_count:
+        raise ValueError(
+            f"Clip-collection stream frame count is missing or inconsistent for "
+            f"{recording_id!r}."
+        )
+    clips = _clip_index_rows(clip_index_path, recording_id=recording_id)
+    cameras = sorted({str(clip.get("camera_serial") or "") for clip in clips})
+    if cameras != [camera_serial]:
+        raise ValueError(
+            f"recording_clip_index.json for {recording_id!r} lists camera(s) "
+            f"{cameras!r}; the registry stream is camera {camera_serial!r}."
+        )
+    declared_total = sum(int(clip.get("frame_count") or 0) for clip in clips)
+    if declared_total != frame_count:
+        raise ValueError(
+            f"Clip frame counts for {recording_id!r} sum to {declared_total}; "
+            f"the registry stream declares {frame_count} frames."
+        )
+    if int(contract.get("member_count") or 0) != len(clips):
+        raise ValueError(
+            f"recording_clip_index.json for {recording_id!r} lists {len(clips)} "
+            f"clips; the registry stream declares {contract.get('member_count')!r}."
+        )
+    declared = sorted(
+        (
+            int(clip.get("clip_index", -1)),
+            str(clip.get("clip_id") or ""),
+            int(clip.get("frame_count") or 0),
+            _recording_file(
+                recording_dir,
+                clip.get("video_path"),
+                label=f"Clip video {clip.get('clip_id')!r} for {recording_id!r}",
+            ),
+        )
+        for clip in clips
+    )
+    collection = load_native_clip_collection_authority(
+        _ArchiveRef(recording_id=recording_id, analysis_zarr=zarr_path),
+        recording_dir=recording_dir,
+    )
+    if collection.recording_clip_index != clip_index_path:
+        raise ValueError(
+            f"Registry clip index for {recording_id!r} is not the sealed "
+            f"collection index: {collection.recording_clip_index}."
+        )
+    if collection.archive.camera_serial != camera_serial:
+        raise ValueError(
+            "Clip-collection stream camera differs from acquisition authority."
+        )
+    if collection.archive.n_frames != frame_count:
+        raise ValueError(
+            f"Registry frame count {frame_count} differs from acquisition "
+            f"authority {collection.archive.n_frames} for {recording_id!r}."
+        )
+    sealed = [
+        (member.clip_index, member.clip_id, member.frame_count, member.video_path)
+        for member in collection.members
+    ]
+    if sealed != declared:
+        raise ValueError(
+            f"recording_clip_index.json for {recording_id!r} differs from the "
+            "sealed clipped collection."
+        )
+    target = clipped_recording_target(
+        target_id=target_id,
+        recording_id=recording_id,
+        recording_dir=recording_dir,
+        analysis_zarr=zarr_path,
+        work_units=[
+            {
+                "work_unit_id": f"{target_id}:{member.clip_id}",
+                "clip_id": member.clip_id,
+                "clip_index": member.clip_index,
+                "camera_serial": camera_serial,
+                "frame_count": member.frame_count,
+                "source": {"video_path": str(member.video_path)},
+            }
+            for member in collection.members
+        ],
+        recording_frame_index=collection.recording_frame_index,
+    )
+    return RegistryWholeVideoTarget(
+        dataset_id=dataset_id,
+        target=target,
+        stream_key=str(stream["stream_key"]),
+        stream_role=None,
+        clip_collection=collection,
     )
 
 
@@ -247,6 +494,17 @@ def discover_registry_whole_video_targets(
             for stream in streams
             if str(stream["role"] or "") == AUTHORITATIVE_FULL_FRAME_ROLE
         ]
+        if not streams:
+            discovered.append(
+                _registry_clip_collection_target(
+                    registry,
+                    dataset_id=dataset_id,
+                    recording_id=recording_id,
+                    zarr_path=zarr_path,
+                    target_id=_target_id(recording_id, index),
+                )
+            )
+            continue
         if len(streams) != 1:
             raise ValueError(
                 f"Recording {recording_id!r} requires exactly one available "
@@ -280,11 +538,7 @@ def discover_registry_whole_video_targets(
         ).strip()
         if not camera_serial:
             raise ValueError(f"Recording {recording_id!r} has no camera serial.")
-        target_id = safe_component(
-            recording_id,
-            default=f"recording_{index:04d}",
-            max_length=80,
-        )
+        target_id = _target_id(recording_id, index)
         target = whole_video_recording_target(
             target_id=target_id,
             recording_id=recording_id,
@@ -376,6 +630,57 @@ def resolve_detection_model_for_targets(
         run_id=resolved_run,
         path=Path(path),
         sha256=sha256,
+    )
+
+
+def _native_clip_specs(
+    target: RecordingTarget,
+    *,
+    artifact_run: str,
+    run_root: Path,
+) -> tuple[NativeDetectionClipSpec, ...]:
+    """Render layout-specific work units as native clip-artifact specs."""
+
+    if target.layout is RecordingLayout.WHOLE_VIDEO:
+        work_unit = target.work_units[0]
+        return (
+            NativeDetectionClipSpec(
+                work_unit_id=work_unit.work_unit_id,
+                clip_id="whole_video",
+                clip_index=0,
+                camera_serial=work_unit.camera_serial,
+                video_path=work_unit.video_path,
+                artifact_run_id=artifact_run,
+                artifact_group_path=f"detection_artifact_runs/{artifact_run}",
+                report_path=(
+                    run_root / "targets" / target.target_id / "detection_artifact.json"
+                ),
+                frame_mapping_mode=FRAME_MAPPING_MODE_IDENTITY,
+            ),
+        )
+    return tuple(
+        NativeDetectionClipSpec(
+            work_unit_id=unit.work_unit_id,
+            clip_id=unit.source_partition_id,
+            clip_index=unit.source_partition_index,
+            camera_serial=unit.camera_serial,
+            video_path=unit.video_path,
+            artifact_run_id=artifact_run,
+            artifact_group_path=clip_camera_artifact_group_path(
+                run_name=artifact_run,
+                clip_id=unit.source_partition_id,
+                camera_serial=unit.camera_serial,
+            ),
+            report_path=(
+                run_root
+                / "targets"
+                / target.target_id
+                / "detection_reports"
+                / f"{unit.source_partition_id}.json"
+            ),
+            frame_mapping_mode=FRAME_MAPPING_MODE_INDEXED,
+        )
+        for unit in target.work_units
     )
 
 
@@ -497,25 +802,37 @@ def build_plan(
                 f"{target.analysis_zarr / detect_group}"
             )
         authority = load_native_archive_authority(target)
-        work_unit = target.work_units[0]
-        if work_unit.camera_serial != authority.camera_serial:
+        if any(
+            unit.camera_serial != authority.camera_serial
+            for unit in target.work_units
+        ):
             raise ValueError(
                 "Whole-video stream camera differs from acquisition authority."
+            )
+        if (
+            item.clip_collection is not None
+            and item.clip_collection.archive != authority
+        ):
+            raise ValueError(
+                "Acquisition authority changed after clip-collection discovery for "
+                f"{target.recording_id!r}."
             )
         artifact_run = safe_component(
             f"detect_artifact_{safe_label}",
             default="detect_artifact_whole_video",
             max_length=120,
         )
-        artifact_group = f"detection_artifact_runs/{artifact_run}"
-        if (target.analysis_zarr / artifact_group).exists():
-            raise FileExistsError(
-                "Whole-video cohort planning refuses existing detection artifact: "
-                f"{target.analysis_zarr / artifact_group}"
-            )
-        report_path = (
-            resolved_run_root / "targets" / target.target_id / "detection_artifact.json"
+        clips = _native_clip_specs(
+            target,
+            artifact_run=artifact_run,
+            run_root=resolved_run_root,
         )
+        for clip in clips:
+            if (target.analysis_zarr / clip.artifact_group_path).exists():
+                raise FileExistsError(
+                    "Whole-video cohort planning refuses existing detection artifact: "
+                    f"{target.analysis_zarr / clip.artifact_group_path}"
+                )
         fragment_inputs.append(
             NativeDetectionFragmentInputs(
                 workflow_id=workflow_id,
@@ -533,19 +850,7 @@ def build_plan(
                 source_frame_authority=authority.frame,
                 source_pixel_authority=authority.pixel,
                 producer_version=producer_version,
-                clips=(
-                    NativeDetectionClipSpec(
-                        work_unit_id=work_unit.work_unit_id,
-                        clip_id="whole_video",
-                        clip_index=0,
-                        camera_serial=work_unit.camera_serial,
-                        video_path=work_unit.video_path,
-                        artifact_run_id=artifact_run,
-                        artifact_group_path=artifact_group,
-                        report_path=report_path,
-                        frame_mapping_mode=FRAME_MAPPING_MODE_IDENTITY,
-                    ),
-                ),
+                clips=clips,
                 model=NativeDetectionModelSpec(
                     set_id=model.set_id,
                     run_id=model.run_id,
@@ -553,6 +858,7 @@ def build_plan(
                     sha256=model.sha256,
                 ),
                 detect_array_concurrency=int(max_concurrent),
+                recording_frame_index=target.recording_frame_index,
             )
         )
     cohort = build_native_detection_cohort_fragment(
@@ -904,6 +1210,7 @@ if __name__ == "__main__":  # pragma: no cover
 
 __all__ = [
     "AUTHORITATIVE_FULL_FRAME_ROLE",
+    "CLIP_COLLECTION_SOURCE_PROFILE",
     "PLAN_SCHEMA",
     "RegistryWholeVideoTarget",
     "WholeVideoDetectionCohortPlan",
