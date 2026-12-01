@@ -140,7 +140,14 @@ databases:
         label_column: recording_name
 
       recording_overview:
-        title: Recording overview (joined recording + subject + genetics)
+        title: Recording overview (one row per recording; context, camera and encoder settings)
+        description: >-
+          Camera and MP4-tag encoder fields (provenance_encoder_*) come from the
+          provenance of acquisition_dataset_id, the recording's current analysis
+          dataset. full_* and crop_* settings are read from
+          acquisition_video_stream_encoders; a field is NULL when its streams
+          disagree (*_encoder_conflict = 1) or no summary was read.
+        facets: [rig_id, recording_intent, crop_compression_rule, full_encoder_codec]
 
       recording_runs:
         title: Recording runs (one row per session_uuid; cameras recorded together)
