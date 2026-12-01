@@ -201,13 +201,48 @@ def test_scans_report_their_line_validator_and_fall_back_without_jsonschema_rs(t
     assert (fast.frame_rows, fast.rows_by_kind) == (slow.frame_rows, slow.rows_by_kind)
 
 
-# Detections v4 (Orange f3a63f91, agent-contracts citrus-orange/target_filter_v1):
-# v3 plus the target filter. No real v4 log exists yet (the first audit run is
-# pending), so these lines are the reference fixture's lines carried through v3
-# (frame.stream_frame_id, no ipc_frame_id) into v4 with schema-shaped
-# target_filter blocks.
+# Detections v5 (Orange ca8c94f9, agent-contracts citrus-orange/target_filter_v1):
+# v3 plus an optional target filter and a spatial-mask block of policy v1 or v2.
+# Orange writes v5 when the spatial mask or the target filter is on, and never
+# wrote v4. No real v5 log exists yet, so these lines are the reference
+# fixture's lines carried through v3 (frame.stream_frame_id, no ipc_frame_id)
+# into v5 with schema-shaped spatial_mask and target_filter blocks.
 
 _POLICY_GENERATION = 1
+
+
+def _rim_source(rim_version: int = 3) -> dict:
+    return {
+        "artifact_id": "dishrim-2010093",
+        "artifact_schema_id": "orange.calibration.dish_top_rim_observation",
+        "artifact_schema_version": rim_version,
+        "artifact_fingerprint": "fp-1",
+        "path": "/orange/immutable/observation.json",
+        "recording_relative_path": "recording_geometry_assets/cameras/Cam2010093/rim_observation/observation.json",
+        "sha256": "sha256:" + "a" * 64,
+    }
+
+
+def _circle(radius: float) -> dict:
+    return {"type": "circle", "coordinate_space": "camera_native_pixels", "cx": 2256.0, "cy": 2256.0, "radius": radius}
+
+
+def _spatial_mask_policy(mode: str = "audit", *, rim_version: int = 3) -> dict:
+    """An active orange.analytics.spatial_mask_runtime v2 policy."""
+
+    return {
+        "schema_id": "orange.analytics.spatial_mask_runtime",
+        "schema_version": 2,
+        "mode": mode,
+        "camera_serial": CAMERA,
+        "arena_id": "arena_1",
+        "registration_id": "dailyreg-1",
+        "source_raster": {"width": 4512, "height": 4512},
+        "input_mask": {"enabled": mode == "gate_and_input_mask", "outside_tensor_value": 0.0,
+                       "input_context_outset_px": 40.0, "geometry": _circle(2100.0)},
+        "centroid_gate": {"evaluated": True, "enforced": mode != "audit", "geometry": _circle(2060.0)},
+        "source": _rim_source(rim_version),
+    }
 
 
 def _target_filter_policy_block(mode: str = "audit") -> dict:
@@ -276,27 +311,42 @@ def _as_version(line: dict, version: int) -> dict:
     return line
 
 
-def _write_detections(root: Path, version: int) -> dict:
-    """Rewrite the detections log as ``version`` (3 or 4); returns its declaration."""
+def _policy_line(event_kind: str, block_key: str, block: dict, frame_id: int, version: int = 5) -> dict:
+    return {
+        "schema_id": "orange.yolo_event", "schema_version": version,
+        "event_kind": event_kind, "camera_serial": CAMERA,
+        "frame": {"recording_frame_id": frame_id}, block_key: block,
+    }
+
+
+def _write_detections(root: Path, version: int, *, target_filter: bool = False) -> dict:
+    """Rewrite the detections log as ``version`` (3 or 5); returns its declaration.
+
+    v5 carries an active spatial-mask policy v2 on its session_header and on a
+    spatial_mask_policy line; with ``target_filter`` it also carries the filter
+    on the header and every frame line, and a target_filter_policy line.
+    """
 
     path = root / LOGS["detections"]
     source = [json.loads(raw) for raw in path.read_text().splitlines()]
     lines = [_as_version(line, version) for line in source]
-    if version == 4:
-        lines[0]["target_filter"] = _target_filter_policy_block()
-        for index, line in enumerate(lines[1:], start=1):
-            line["target_filter"] = _frame_target_filter(line, index)
-        policy = {
-            "schema_id": "orange.yolo_event", "schema_version": 4,
-            "event_kind": "target_filter_policy", "camera_serial": CAMERA,
-            "frame": {"recording_frame_id": lines[2]["frame"]["recording_frame_id"]},
-            "target_filter": _target_filter_policy_block(),
-        }
-        lines.insert(2, policy)
+    if version == 5:
+        mask = dict(_spatial_mask_policy(), policy_generation=_POLICY_GENERATION)
+        lines[0]["spatial_mask"] = mask
+        policies = [_policy_line("spatial_mask_policy", "spatial_mask", mask, lines[2]["frame"]["recording_frame_id"])]
+        if target_filter:
+            lines[0]["target_filter"] = _target_filter_policy_block()
+            for index, line in enumerate(lines[1:], start=1):
+                line["target_filter"] = _frame_target_filter(line, index)
+            policies.append(_policy_line(
+                "target_filter_policy", "target_filter", _target_filter_policy_block(),
+                lines[2]["frame"]["recording_frame_id"],
+            ))
+        lines[2:2] = policies
     path.write_text("".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines))
     declared = _block(root)["cameras"][CAMERA]["detections"]
     declared["line_schema"]["schema_version"] = version
-    declared["header_rows"] = 2 if version == 4 else 1
+    declared["header_rows"] = 1 + (version == 5) + (version == 5 and target_filter)
     return declared
 
 
@@ -307,83 +357,133 @@ def test_a_v3_detections_log_still_validates(tmp_path):
     assert (summary.frame_rows, summary.header_rows) == (3, 1)
 
 
-def test_a_v4_target_filter_log_validates_and_counts_its_policy_line(tmp_path):
+def test_a_v5_mask_only_log_validates(tmp_path):
+    # The mask on (policy v2, a v3 rim) and the filter off: no target_filter anywhere.
     root = _copy(tmp_path)
-    summary = _check(root, "detections", declared=_write_detections(root, 4))
-    assert summary.validation == "every_line_v4"
+    summary = _check(root, "detections", declared=_write_detections(root, 5))
+    assert summary.validation == "every_line_v5"
     assert (summary.frame_rows, summary.header_rows) == (3, 2)
+    assert summary.header["spatial_mask"]["schema_version"] == 2
+    assert "target_filter" not in summary.header
+    assert summary.rows_by_kind == {"result": 3, "no_result": 0, "failed": 0, "other": 0}
+
+
+def test_a_v5_mask_and_filter_log_validates_and_counts_its_policy_lines(tmp_path):
+    root = _copy(tmp_path)
+    summary = _check(root, "detections", declared=_write_detections(root, 5, target_filter=True))
+    assert summary.validation == "every_line_v5"
+    assert (summary.frame_rows, summary.header_rows) == (3, 3)
     assert (summary.first_recording_frame_id, summary.last_recording_frame_id) == (1, 3)
     assert summary.rows_by_kind == {"result": 3, "no_result": 0, "failed": 0, "other": 0}
     assert summary.header["target_filter"]["mode"] == "audit"
 
 
-def test_a_v4_declaration_that_misses_the_policy_line_is_refused(tmp_path):
+def test_the_v5_fixture_spatial_mask_is_a_runtime_v2_policy(tmp_path):
+    # The header block is open in the line schema; the fixture is also a valid
+    # policy under Orange's own runtime v2 schema, so the tests above are realistic.
+    assert rp.schema_error("spatial_mask_runtime_v2", _spatial_mask_policy()) is None
+    assert rp.schema_error("spatial_mask_runtime_v2", _spatial_mask_policy("gate_and_input_mask")) is None
+    assert rp.schema_error("spatial_mask_runtime_v2", _spatial_mask_policy(rim_version=4)) is not None
+
+
+def test_a_v5_declaration_that_misses_a_policy_line_is_refused(tmp_path):
     root = _copy(tmp_path)
-    declared = _write_detections(root, 4)
-    declared["header_rows"] = 1
-    with pytest.raises(rp.RealtimeProductsError, match="declared header_rows 1 but the log has 2"):
+    declared = _write_detections(root, 5, target_filter=True)
+    declared["header_rows"] = 2
+    with pytest.raises(rp.RealtimeProductsError, match="declared header_rows 2 but the log has 3"):
         _check(root, "detections", declared=declared)
 
 
 @pytest.mark.parametrize(
     ("index", "change"),
     [
-        (0, lambda line: line.pop("target_filter")),
-        (1, lambda line: line.pop("target_filter")),
         (1, lambda line: line["target_filter"].pop("rejected_this_frame")),
-        (3, lambda line: line["target_filter"].update(state="tracking")),
-        (2, lambda line: line["target_filter"].update(mode="off")),
+        (5, lambda line: line["target_filter"].update(state="tracking")),
+        (3, lambda line: line["target_filter"].update(mode="off")),
         (1, lambda line: line["frame"].update(ipc_frame_id=1)),
+        (0, lambda line: line["spatial_mask"].update(schema_version=3)),
+        (2, lambda line: line["spatial_mask"].update(schema_version=3)),
     ],
-    ids=["header_without_filter", "frame_without_filter", "frame_without_rejected",
-         "unknown_state", "policy_mode_off", "v2_frame_field"],
+    ids=["frame_without_rejected", "unknown_state", "policy_mode_off", "v2_frame_field",
+         "header_mask_policy_v3", "mask_policy_line_v3"],
 )
-def test_a_bad_v4_line_is_refused(tmp_path, index, change):
+def test_a_bad_v5_line_is_refused(tmp_path, index, change):
     root = _copy(tmp_path)
-    _write_detections(root, 4)
+    _write_detections(root, 5, target_filter=True)
     _rewrite_line(root / LOGS["detections"], index, change)
-    with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v4"):
-        rp.scan_event_log(root / LOGS["detections"], product="detections", line_schema_version=4)
+    with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v5"):
+        rp.scan_event_log(root / LOGS["detections"], product="detections", line_schema_version=5)
 
 
-def test_a_target_filter_policy_line_is_refused_below_v4(tmp_path):
+# Line indices in the mask+filter v5 log: 0 header, 1 frame, 2 spatial_mask_policy,
+# 3 target_filter_policy, 4-5 frames.
+@pytest.mark.parametrize(
+    ("target_filter", "index", "change", "message"),
+    [
+        (True, 0, lambda line: line.pop("target_filter"), r":2: target_filter is on this frame line but not on"),
+        (True, 4, lambda line: line.pop("target_filter"), r":5: target_filter is missing from this frame line"),
+        (False, 1, lambda line: line.update(target_filter={
+            "policy_generation": 1, "state": "acquiring", "decision": "no_box", "rejected_this_frame": False}),
+         r":2: target_filter is on this frame line but not on"),
+    ],
+    ids=["header_without_filter", "one_frame_without_filter", "frame_filter_without_header"],
+)
+def test_a_v5_log_with_the_filter_on_some_lines_only_is_refused(tmp_path, target_filter, index, change, message):
+    root = _copy(tmp_path)
+    _write_detections(root, 5, target_filter=target_filter)
+    _rewrite_line(root / LOGS["detections"], index, change)
+    with pytest.raises(rp.RealtimeProductsError, match=message):
+        rp.scan_event_log(root / LOGS["detections"], product="detections", line_schema_version=5)
+
+
+def test_a_v5_target_filter_policy_line_without_the_filter_is_refused(tmp_path):
+    root = _copy(tmp_path)
+    _write_detections(root, 5)
+    path = root / LOGS["detections"]
+    lines = path.read_text().splitlines()
+    lines.insert(3, json.dumps(_policy_line("target_filter_policy", "target_filter", _target_filter_policy_block(), 2)))
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(rp.RealtimeProductsError, match=":4: target_filter_policy line but the session_header"):
+        rp.scan_event_log(path, product="detections", line_schema_version=5)
+
+
+def test_a_target_filter_policy_line_is_refused_in_v3(tmp_path):
     root = _copy(tmp_path)
     _write_detections(root, 3)
     path = root / LOGS["detections"]
     lines = path.read_text().splitlines()
-    policy = {
-        "schema_id": "orange.yolo_event", "schema_version": 3,
-        "event_kind": "target_filter_policy", "camera_serial": CAMERA,
-        "frame": {"recording_frame_id": 2}, "target_filter": _target_filter_policy_block(),
-    }
+    policy = _policy_line("target_filter_policy", "target_filter", _target_filter_policy_block(), 2, version=3)
     lines.insert(2, json.dumps(policy, separators=(",", ":")))
     path.write_text("\n".join(lines) + "\n")
     with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v3"):
         rp.scan_event_log(path, product="detections", line_schema_version=3)
 
 
-def test_a_v4_line_declared_as_v3_is_refused(tmp_path):
+def test_a_v5_line_declared_as_v3_is_refused(tmp_path):
     root = _copy(tmp_path)
-    _write_detections(root, 4)
+    _write_detections(root, 5)
     with pytest.raises(rp.RealtimeProductsError, match="violates yolo_event_v3"):
         rp.scan_event_log(root / LOGS["detections"], product="detections", line_schema_version=3)
 
 
-@pytest.mark.parametrize(("product", "version"), [("detections", 5), ("pose", 4)])
+@pytest.mark.parametrize(
+    ("product", "version"), [("detections", 4), ("detections", 6), ("pose", 4)],
+    ids=["detections_v4_never_written", "detections_v6", "pose_v4"],
+)
 def test_an_unknown_line_schema_version_is_refused(tmp_path, product, version):
     root = _copy(tmp_path)
     with pytest.raises(rp.RealtimeProductsError, match=f"unsupported line schema version {version}"):
         rp.scan_event_log(root / LOGS[product], product=product, line_schema_version=version)
 
 
-def test_the_compiled_v4_line_validator_agrees_with_the_reference(tmp_path):
+def test_the_compiled_v5_line_validator_agrees_with_the_reference(tmp_path):
     pytest.importorskip("jsonschema_rs")
     root = _copy(tmp_path)
-    _write_detections(root, 4)
+    _write_detections(root, 5, target_filter=True)
     rp._line_validator.cache_clear()
-    is_valid, which = rp._line_validator("yolo_event_v4")
+    is_valid, which = rp._line_validator("yolo_event_v5")
     assert which == "jsonschema-rs"
-    reference = rp._validator("yolo_event_v4")
+    reference = rp._validator("yolo_event_v5")
     lines = [json.loads(raw) for raw in (root / LOGS["detections"]).read_text().splitlines()]
     cases = [variant for line in lines for variant in _variants(line)]
     assert [is_valid(case) for case in cases] == [reference.is_valid(case) for case in cases]
@@ -406,3 +506,26 @@ def test_the_target_filter_arm_record_schema_is_pinned():
     assert rp.schema_error("target_filter_arm_v1", dict(failed, error="no spatial mask")) is None
     armed = dict(TARGET_FILTER_OFF, status="armed", mode="audit")
     assert rp.schema_error("target_filter_arm_v1", armed) is not None  # armed needs its parameters
+
+
+def test_the_spatial_mask_arm_record_resolves_its_runtime_policy():
+    # analytics_runtime.yolo_spatial_mask names each camera's runtime v2 policy
+    # by file-name $ref; the pinned registry resolves it.
+    arm = {
+        "schema_id": "orange.analytics.spatial_mask_recording_arm",
+        "schema_version": 2,
+        "status": "armed",
+        "mode": "audit",
+        "configuration_source": "gui",
+        "input_context_outset_px": 40.0,
+        "outside_tensor_value": 0.0,
+        "apply_timeout_ms": 5000,
+        "immutable_for_recording": True,
+        "armed_camera_count": 1,
+        "cameras": {CAMERA: dict(_spatial_mask_policy(), policy_generation=1, status="armed")},
+    }
+    error = rp.schema_error("spatial_mask_arm_v2", arm)
+    rim_v4 = json.loads(json.dumps(arm))
+    rim_v4["cameras"][CAMERA]["source"]["artifact_schema_version"] = 4
+    assert error is None, error
+    assert rp.schema_error("spatial_mask_arm_v2", rim_v4) is not None
