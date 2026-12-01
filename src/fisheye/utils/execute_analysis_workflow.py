@@ -44,6 +44,7 @@ from fisheye.analytics_exports.validation import (
     validate_export_run,
 )
 from fisheye.registry.stage_catalog import canonical_stage_id
+from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
 from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.system_metadata import get_git_info
 from fisheye.utils.plan_analysis_workflow import build_availability
@@ -435,9 +436,9 @@ def execute_workflow_plan(
         str((report_path or Path("/tmp/workflow.json")).parent / "matplotlib"),
     )
     if defer_registry_writes:
-        environment["PALETTE_DISABLE_REGISTRY_WRITES"] = "1"
+        environment[REGISTRY_WRITES_DISABLED_ENV] = "1"
     else:
-        environment.pop("PALETTE_DISABLE_REGISTRY_WRITES", None)
+        environment.pop(REGISTRY_WRITES_DISABLED_ENV, None)
 
     _revalidate_reused_stage_inputs(
         zarr_path,

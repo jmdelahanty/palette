@@ -65,6 +65,7 @@ from ..shared.keypoint_coordinate_publication import (
 from ..shared.model_input_transform import MODEL_INPUT_TRANSFORM_CHOICES, ModelInputTransform, resolve_model_input_transform
 from ..shared.provenance_attrs import build_source_crop_snapshot_attrs, build_source_roi_pixel_attrs
 from ..registry.stage_complete import emit_stage_completion
+from ..registry.write_policy import registry_writes_disabled
 from ..shared.row_lineage import (
     copy_row_lineage_arrays,
     copy_selected_crop_row_lineage_arrays,
@@ -125,7 +126,6 @@ _KEYPOINT_STATUS_SOURCE = "runtime_keypoints_detect"
 _KEYPOINT_INPUT_MODES = ("numpy-list", "tensor", "auto")
 _KEYPOINT_COORDINATE_CONTRACT_MODES = ("canonical", "legacy_noncanonical")
 _KEYPOINT_PROGRESS_SCHEMA_ID = "palette.keypoint_inference_progress.v1"
-_DISABLE_REGISTRY_WRITES_ENV = "PALETTE_DISABLE_REGISTRY_WRITES"
 DEFAULT_KEYPOINT_OUTPUT_PARENT = "keypoints_runs"
 KEYPOINT_OUTPUT_PARENTS = (DEFAULT_KEYPOINT_OUTPUT_PARENT, "keypoint_shard_runs")
 KEYPOINT_SHARD_WRITE_SCHEMA = "palette.keypoint_double_buffered_shards.v1"
@@ -760,13 +760,6 @@ def _resolve_registry_path(registry: Optional[Path]) -> Optional[Path]:
     return inferred
 
 
-def _registry_writes_disabled() -> bool:
-    value = os.environ.get(_DISABLE_REGISTRY_WRITES_ENV)
-    if value is None:
-        return False
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _emit_keypoint_step_status(
     *,
     root: zarr.Group,
@@ -778,7 +771,7 @@ def _emit_keypoint_step_status(
     console: Optional[Console],
     registry: Optional[Path],
 ) -> None:
-    if _registry_writes_disabled():
+    if registry_writes_disabled():
         if console is not None:
             console.print(
                 "[yellow]Registry writes disabled:[/yellow] "
