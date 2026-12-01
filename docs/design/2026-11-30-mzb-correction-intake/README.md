@@ -1,8 +1,8 @@
 # Reading MetaZebrobot fish corrections at intake
 
-- **Status:** draft for Jeremy's review. No code yet.
+- **Status:** decided 2026-12-01; implemented in Palette #496 (not deployed).
 - **Owner:** Palette intake session; Jeremy decides.
-- **Last reviewed:** 2026-11-30
+- **Last reviewed:** 2026-12-01
 - **Builds on:** agent-contracts #145 (merged `a10b928`,
   `citrus-palette/subject_identity_v4_2026-10-14.md`, section "Corrections:
   MetaZebrobot owns them"). Also Palette #489, the reader
@@ -137,11 +137,38 @@ available, the parent is unresolved, and a sealed repeat stays refused.
   tested on a copy of the live registry, and integrity is checked with
   `fisheye.utils.registry_integrity`.
 
-## Decisions for Jeremy
+## Decisions (Jeremy, 2026-12-01)
 
-1. Should Palette resolve every delivery that has a usage link (one GET per
-   arena, never blocking), or only deliveries with a sealed repeat?
-   Recommended: every delivery, so corrections made before intake are never
-   missed.
-2. Approve the additive registry migration (table plus view).
-3. For the 11-06 pair: copy, not move (recommended).
+1. Resolve every delivery that has a usage link (one GET per arena, never
+   blocking without a sealed repeat).
+2. The additive registry migration is approved (migration 082).
+3. The 11-06 pair is copied, not moved.
+
+## As built (#496)
+
+Where the build differs from the text above:
+
+- **Archive group.** The record is a run in the existing runs pattern,
+  `analysis/subject_fish_resolution_runs/subject_fish_resolution_<digest16>`,
+  selected by `latest_complete`, like `subject_metadata_runs`. The newest
+  selected run is the current one. Its digest is the sha256 of Palette's
+  strict JSON bytes (`strict_json_dumps`, as subject metadata uses), not RFC
+  8785. `resolved_at_utc` and MetaZebrobot's `/version` are run attributes and
+  provenance, outside the digest, so an unchanged answer writes nothing.
+- **Seal coverage, checked.** Adding the run after import and
+  reconsolidating leaves every import receipt verifying through retirement
+  and registration (end-to-end intake test).
+- **Base URL.** Only from the parent's sealed Orange subject reference. The
+  `zebrobot_base_url` config fallback isn't built: an unbound Citrus session
+  with no Orange reference stays unresolved, and a sealed repeat there stays
+  refused.
+- **Retryable code.** `delivery_duplicate_fish_unresolved` is raised as
+  `IntakeTransient` (exit 1). The other two codes are `IntakeRefused` (exit 65).
+- **Registry view.** `recording_subjects_effective` overlays the link fish on
+  `recording_subjects`, which holds individuals only. Members of dish groups
+  are in `recording_fish_resolutions` (`place = 'member'`). The view's
+  `source` is `unresolved` when the archive has no resolution yet.
+- **Tool.** `python -m fisheye.utils.subject_fish_resolution ZARR...` is a dry
+  run unless `--write`. A read-only dry run against the live 10-17 archives
+  gives Cam2010093 and Cam2010095 (Z5 `784c1937`) as unknown, from
+  corrections 3 and 4.
