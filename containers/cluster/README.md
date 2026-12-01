@@ -50,6 +50,25 @@ The OCI manifest digest of `palette` is the primary identity. A `.sif` is derive
 the `.sif` sha256 as well when a job runs under Apptainer. Record package versions from the
 imported modules, not from package metadata.
 
+Run provenance (`fisheye.shared.run_provenance`, schema `palette.run_provenance.v1`) reads this
+file when git cannot report a commit:
+
+- The file is `$PALETTE_IMAGE_IDENTITY` if set, otherwise `IDENTITY.json` beside `src/`. It is
+  accepted only with this schema and a 40-character lowercase hex `palette_commit`. A source tree
+  with `.git` never reads it.
+- `git_sha` is then `palette_commit`, `git_dirty` is false, and `code_identity_source` is
+  `image_identity` (it is `git` when git answered).
+- A top-level `container` block records `runtime`, `image_path`, `image_identity` and `declared`.
+  `declared.values` holds `PALETTE_IMAGE_SHA256`, `PALETTE_IMAGE_DIGEST`, `PALETTE_IMAGE_REF` and
+  `PALETTE_CONTAINER_RUNTIME_VERSION` as the launcher set them. They are not verified inside the
+  container, and the `.sif` is not hashed there.
+- `system.environment` gains `environment_identity` (`image:<first 12 of env_lock_sha256>` in the
+  image, the name of `sys.prefix` elsewhere), `imported_versions` (`__version__` of core modules
+  the process had already imported) and `duplicate_distribution_records`.
+
+Stage provenance from `system_metadata.get_git_info` does not read the file and still reports
+`N/A` in the image.
+
 ## Build
 
 On ws1, from this directory. Needs podman with a subuid range, and apptainer.
@@ -90,7 +109,8 @@ directories, otherwise Ultralytics falls back to `/tmp/Ultralytics`.
 - Not run on a cluster node: L4, A100 and H100 drivers, Kerberos NFS inside the container, and
   the RHEL 10 `rhel10` queue are all untested.
 - Shell launchers that re-check `git rev-parse HEAD` on the node will not work in the image;
-  `IDENTITY.json` is the replacement, and no launcher reads it yet.
+  `IDENTITY.json` is the replacement. Run provenance reads it (see "Identity"); no launcher does
+  yet.
 - `tracking/crop.py` GPU crop decode, GPU live ROI reads in `shared/crop_image_source.py`, and
   `refinement/regenerate_interpolated_crops.py` need `decord`. Without it the first falls back to
   OpenCV on the CPU. On a `color_range=tv` recording OpenCV does not return raw luma (max

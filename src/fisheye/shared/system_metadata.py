@@ -8,6 +8,7 @@ import socket
 import os
 import subprocess
 import json
+import re
 import sys
 import shutil
 import shlex
@@ -17,6 +18,32 @@ from typing import Dict, Any, Optional, List
 
 ACCELERATOR_PROVENANCE_SCHEMA_ID = "palette.accelerator_runtime"
 ACCELERATOR_PROVENANCE_SCHEMA_VERSION = 1
+
+IMAGE_IDENTITY_SCHEMA = "palette.image_identity.v1"
+IMAGE_IDENTITY_ENV_VAR = "PALETTE_IMAGE_IDENTITY"
+IMAGE_IDENTITY_FILENAME = "IDENTITY.json"
+
+# Modules whose imported version is recorded when the process has already
+# imported them. Package metadata is not trusted for these: an environment can
+# carry stale dist-info records beside the files that actually import.
+IMPORTED_VERSION_MODULES = (
+    "numpy",
+    "zarr",
+    "numcodecs",
+    "torch",
+    "torchvision",
+    "ultralytics",
+    "cv2",
+    "h5py",
+    "scipy",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "PyNvVideoCodec",
+)
+
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 # === Helper Functions ===
 
@@ -85,6 +112,46 @@ def _serialize_args(args: Any) -> Dict[str, Any]:
     else:
         return {"value": _to_jsonable(args)}
     return {str(k): _to_jsonable(v) for k, v in payload.items()}
+
+# === Image Identity ===
+
+def palette_source_root() -> Path:
+    """Return the directory containing ``src/`` for this imported source tree."""
+    return Path(__file__).resolve().parents[3]
+
+
+def image_identity_path() -> Path:
+    """Return where a container image's identity file is expected."""
+    override = os.environ.get(IMAGE_IDENTITY_ENV_VAR)
+    if override:
+        return Path(override)
+    return palette_source_root() / IMAGE_IDENTITY_FILENAME
+
+
+def load_image_identity() -> Optional[Dict[str, Any]]:
+    """
+    Return the accepted container-image identity, or None.
+
+    A cluster image carries Palette as a ``git archive`` without ``.git`` and
+    an ``IDENTITY.json`` written at build time. The file is accepted only when
+    its schema is ``palette.image_identity.v1`` and ``palette_commit`` is 40
+    lowercase hex characters. Git always wins: when the source root has a
+    ``.git`` the file is not read at all. Never raises.
+    """
+    try:
+        if (palette_source_root() / ".git").exists():
+            return None
+        payload = json.loads(image_identity_path().read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("schema") != IMAGE_IDENTITY_SCHEMA:
+            return None
+        commit = payload.get("palette_commit")
+        if not isinstance(commit, str) or not _HEX40.fullmatch(commit):
+            return None
+        return payload
+    except Exception:
+        return None
 
 # === Git Information ===
 
@@ -537,6 +604,75 @@ def get_packages_from_importlib() -> Dict[str, str]:
     
     return packages
 
+def get_imported_versions() -> Dict[str, Optional[str]]:
+    """
+    Report ``__version__`` of core modules this process has already imported.
+
+    Nothing is imported here: a module that is not in ``sys.modules`` is simply
+    absent from the result. An imported module without ``__version__`` maps to
+    None.
+    """
+    versions: Dict[str, Optional[str]] = {}
+    for name in IMPORTED_VERSION_MODULES:
+        try:
+            module = sys.modules.get(name)
+            if module is None:
+                continue
+            version = getattr(module, "__version__", None)
+            versions[name] = None if version is None else str(version)
+        except Exception:
+            continue
+    return versions
+
+
+def get_duplicate_distribution_records() -> Dict[str, List[str]]:
+    """
+    Report distributions that have more than one metadata record.
+
+    Returns a mapping of normalized distribution name to the sorted versions of
+    its records, for names with more than one distinct record on ``sys.path``.
+    Such an environment makes metadata-derived versions (``key_packages``)
+    unreliable for those names.
+    """
+    from importlib import metadata
+
+    records: Dict[str, Dict[str, str]] = {}
+    for index, dist in enumerate(metadata.distributions()):
+        try:
+            raw_name = dist.metadata["Name"]
+            if not raw_name:
+                continue
+            name = re.sub(r"[-_.]+", "-", str(raw_name)).lower()
+            # The same record reached through a repeated sys.path entry is one
+            # record, not a duplicate.
+            location = getattr(dist, "_path", None)
+            record_key = str(location) if location is not None else f"record-{index}"
+            records.setdefault(name, {})[record_key] = str(dist.version)
+        except Exception:
+            continue
+    return {
+        name: sorted(by_record.values())
+        for name, by_record in sorted(records.items())
+        if len(by_record) > 1
+    }
+
+
+def get_environment_identity() -> str:
+    """
+    Name the environment this process runs in.
+
+    ``image:<first 12 of env_lock_sha256>`` when a container-image identity is
+    accepted, otherwise the final path component of ``sys.prefix`` (for example
+    ``palette-py311``).
+    """
+    identity = load_image_identity()
+    if identity is not None:
+        lock_sha = identity.get("env_lock_sha256")
+        if isinstance(lock_sha, str) and _HEX64.fullmatch(lock_sha):
+            return f"image:{lock_sha[:12]}"
+    return Path(sys.prefix).name
+
+
 def get_pip_packages() -> Dict[str, str]:
     """
     Get all pip-installed packages using pip list.
@@ -708,6 +844,12 @@ def get_environment_summary() -> Dict[str, Any]:
     Returns:
         Dict with environment type, key packages, and stats
     """
+    # Snapshot before anything below imports a framework, so this lists only
+    # what the process itself had imported.
+    try:
+        imported_versions = get_imported_versions()
+    except Exception:
+        imported_versions = {}
     all_packages = get_software_versions()
     conda_prefix = os.environ.get("CONDA_PREFIX")
     conda_default_env = os.environ.get("CONDA_DEFAULT_ENV")
@@ -752,7 +894,20 @@ def get_environment_summary() -> Dict[str, Any]:
     
     # Get relevant packages for compact storage
     summary['key_packages'] = get_relevant_packages(all_packages)
-    
+
+    # Captured, never blocks. key_packages comes from package metadata, which
+    # can disagree with what imports; these fields record what was imported
+    # and where the metadata is ambiguous.
+    summary['imported_versions'] = imported_versions
+    try:
+        summary['duplicate_distribution_records'] = get_duplicate_distribution_records()
+    except Exception as exc:
+        summary['duplicate_distribution_records_unavailable_reason'] = str(exc)
+    try:
+        summary['environment_identity'] = get_environment_identity()
+    except Exception as exc:
+        summary['environment_identity_unavailable_reason'] = str(exc)
+
     return summary
 
 

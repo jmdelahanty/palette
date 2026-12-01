@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import fisheye.shared.run_provenance as run_provenance_module
@@ -321,4 +322,217 @@ def test_runtime_context_captures_lightweight_host_and_cpu_identity(
             "system": "TestOS",
             "kernel_release": "1.2.3",
         },
+    }
+
+
+IMAGE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+IMAGE_LOCK_SHA = "c" * 64
+
+
+def _image_identity(**overrides: object) -> dict[str, object]:
+    identity: dict[str, object] = {
+        "schema": "palette.image_identity.v1",
+        "palette_commit": IMAGE_COMMIT,
+        "env_lock_sha256": IMAGE_LOCK_SHA,
+        "env_image_digest": "sha256:" + "d" * 64,
+        "build_time": "2026-12-01T20:56:15Z",
+    }
+    identity.update(overrides)
+    return identity
+
+
+def _image_source_root(tmp_path: Path, monkeypatch, identity: object | None) -> Path:
+    """A source tree shaped like the image's: no ``.git``, optional identity."""
+
+    root = tmp_path / "opt" / "palette"
+    (root / "src").mkdir(parents=True)
+    if identity is not None:
+        (root / "IDENTITY.json").write_text(json.dumps(identity), encoding="utf-8")
+    monkeypatch.setattr(
+        run_provenance_module.system_metadata, "palette_source_root", lambda: root
+    )
+    monkeypatch.delenv("PALETTE_IMAGE_IDENTITY", raising=False)
+    # Real git runs in ``root``; it must not find a repository above tmp_path.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    for name in (
+        "APPTAINER_CONTAINER",
+        "SINGULARITY_CONTAINER",
+        "container",
+        *run_provenance_module.CONTAINER_DECLARED_ENV_VARS,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    return root
+
+
+def test_git_answers_and_the_image_identity_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
+    identity_path = tmp_path / "IDENTITY.json"
+    identity_path.write_text(json.dumps(_image_identity()), encoding="utf-8")
+    monkeypatch.setenv("PALETTE_IMAGE_IDENTITY", str(identity_path))
+
+    identity = run_provenance_module.git_identity()
+    payload = build_writer_run_provenance(command="unit", params={})
+
+    assert identity["code_identity_source"] == "git"
+    assert identity["git_sha"] == get_git_info()["commit_hash"]
+    assert identity["git_sha"] != IMAGE_COMMIT
+    assert "git_unavailable_reason" not in identity
+    assert run_provenance_module.system_metadata.load_image_identity() is None
+    assert payload["code_identity_source"] == "git"
+    # A checkout with ``.git`` is never described as an image.
+    assert payload.get("container", {}).get("image_identity") is None
+
+
+def test_image_identity_supplies_code_identity_without_git(tmp_path: Path, monkeypatch) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, _image_identity())
+
+    identity = run_provenance_module.git_identity(cwd=root)
+    payload = build_writer_run_provenance(command="unit", params={}, cwd=root)
+
+    assert identity["git_sha"] == IMAGE_COMMIT
+    assert identity["git_short_sha"] == IMAGE_COMMIT[:9]
+    assert identity["git_dirty"] is False
+    assert identity["code_identity_source"] == "image_identity"
+    assert "git_unavailable_reason" not in identity
+    assert validate_run_provenance(payload).valid is True
+    assert payload["git_sha"] == IMAGE_COMMIT
+    assert payload["code_identity_source"] == "image_identity"
+    assert payload["container"]["image_identity"] == _image_identity()
+
+
+def test_image_identity_applies_when_no_directory_is_requested(tmp_path: Path, monkeypatch) -> None:
+    _image_source_root(tmp_path, monkeypatch, _image_identity())
+    monkeypatch.setattr(run_provenance_module, "_git_command_cwd", lambda cwd: None)
+    monkeypatch.setattr(
+        run_provenance_module,
+        "_run_git",
+        lambda args, cwd: (None, "fatal: not a git repository"),
+    )
+
+    identity = run_provenance_module.git_identity()
+
+    assert identity == {
+        "git_sha": IMAGE_COMMIT,
+        "git_short_sha": IMAGE_COMMIT[:9],
+        "git_dirty": False,
+        "code_identity_source": "image_identity",
+    }
+
+
+def test_image_identity_path_can_be_overridden_by_environment(tmp_path: Path, monkeypatch) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, None)
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(json.dumps(_image_identity()), encoding="utf-8")
+    monkeypatch.setenv("PALETTE_IMAGE_IDENTITY", str(elsewhere))
+
+    assert run_provenance_module.git_identity(cwd=root)["git_sha"] == IMAGE_COMMIT
+
+
+def test_image_identity_is_not_reported_for_another_directory(tmp_path: Path, monkeypatch) -> None:
+    _image_source_root(tmp_path, monkeypatch, _image_identity())
+    other = tmp_path / "third_party" / "model_checkout"
+    other.mkdir(parents=True)
+
+    identity = run_provenance_module.git_identity(cwd=other)
+
+    assert identity["git_sha"] is None
+    assert "code_identity_source" not in identity
+    assert identity["git_unavailable_reason"]
+
+
+def test_malformed_image_identity_leaves_git_failure_unchanged(tmp_path: Path, monkeypatch) -> None:
+    malformed: list[object] = [
+        _image_identity(schema="palette.image_identity.v2"),
+        _image_identity(palette_commit=IMAGE_COMMIT[:12]),
+        _image_identity(palette_commit=IMAGE_COMMIT.upper()),
+        _image_identity(palette_commit=None),
+        [IMAGE_COMMIT],
+        "not json at all {",
+    ]
+    for index, identity in enumerate(malformed):
+        case = tmp_path / f"case_{index}"
+        case.mkdir()
+        root = _image_source_root(case, monkeypatch, None)
+        text = identity if isinstance(identity, str) else json.dumps(identity)
+        (root / "IDENTITY.json").write_text(text, encoding="utf-8")
+
+        got = run_provenance_module.git_identity(cwd=root)
+        payload = build_writer_run_provenance(command="unit", params={}, cwd=root)
+
+        assert got["git_sha"] is None, identity
+        assert got["git_short_sha"] is None
+        assert got["git_dirty"] is None
+        assert "not a git repository" in got["git_unavailable_reason"]
+        assert "code_identity_source" not in got
+        assert set(got) == {
+            "git_sha", "git_short_sha", "git_dirty", "git_root", "git_unavailable_reason",
+        }
+        result = validate_run_provenance(payload)
+        assert result.valid is False
+        assert result.missing_value_required == ("git_sha",)
+        assert "container" not in payload
+
+
+def test_missing_image_identity_leaves_git_failure_unchanged(tmp_path: Path, monkeypatch) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, None)
+
+    got = run_provenance_module.git_identity(cwd=root)
+
+    assert got["git_sha"] is None
+    assert "code_identity_source" not in got
+    assert "not a git repository" in got["git_unavailable_reason"]
+
+
+def test_container_block_records_apptainer_and_launcher_declared_values(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, _image_identity())
+    monkeypatch.setenv("APPTAINER_CONTAINER", "/images/palette with space.sif")
+    monkeypatch.setenv("APPTAINER_NAME", "palette with space.sif")
+    monkeypatch.setenv("PALETTE_IMAGE_SHA256", "e" * 64)
+    monkeypatch.setenv("PALETTE_CONTAINER_RUNTIME_VERSION", "apptainer version 1.5.4-1.el9")
+
+    payload = build_writer_run_provenance(command="unit", params={}, cwd=root)
+
+    assert payload["container"] == {
+        "runtime": "apptainer",
+        "image_path": "/images/palette with space.sif",
+        "image_identity": _image_identity(),
+        "declared": {
+            "source": "launcher_environment",
+            "verified_in_process": False,
+            "values": {
+                "PALETTE_IMAGE_SHA256": "e" * 64,
+                "PALETTE_CONTAINER_RUNTIME_VERSION": "apptainer version 1.5.4-1.el9",
+            },
+        },
+    }
+
+
+def test_container_block_detects_runtimes_without_an_image_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _image_source_root(tmp_path, monkeypatch, None)
+    real_exists = Path.exists
+    monkeypatch.setattr(
+        Path, "exists", lambda self: False if str(self) == "/run/.containerenv" else real_exists(self)
+    )
+    assert run_provenance_module.container_context() == {}
+
+    monkeypatch.setenv("SINGULARITY_CONTAINER", "/images/legacy.sif")
+    singularity = run_provenance_module.container_context()
+    assert singularity["runtime"] == "apptainer"
+    assert singularity["image_path"] == "/images/legacy.sif"
+    assert singularity["image_identity"] is None
+    assert singularity["declared"]["values"] == {}
+
+    monkeypatch.delenv("SINGULARITY_CONTAINER")
+    monkeypatch.setenv("container", "podman")
+    monkeypatch.setenv("PALETTE_IMAGE_DIGEST", "sha256:" + "f" * 64)
+    monkeypatch.setenv("PALETTE_IMAGE_REF", "registry.example/palette:tag")
+    podman = run_provenance_module.container_context()
+    assert podman["runtime"] == "podman"
+    assert podman["image_path"] is None
+    assert podman["declared"]["values"] == {
+        "PALETTE_IMAGE_DIGEST": "sha256:" + "f" * 64,
+        "PALETTE_IMAGE_REF": "registry.example/palette:tag",
     }
