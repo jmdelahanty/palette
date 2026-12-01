@@ -241,7 +241,9 @@ Source: the `csub-palette-integration` session's answers to an 11-question LSF i
 
 - **The environments differ.**
   - On compute nodes, `scripts/py` resolves `$HOME` to `/groups/ahrens/home/delahantyj/miniforge3/envs/palette-py311`: ultralytics 8.3.169, torch 2.5.1.
-  - ws1's env has ultralytics 8.3.214 and torch 2.7. v004 was trained with 8.3.214.
+  - ws1's env has ultralytics 8.3.214 and, as imported, torch 2.6.0+cu124. *Corrected 2026-12-01:* this doc previously said torch 2.7. That figure came from package metadata, which reads 2.7.1, but the installed torch module is 2.6.0+cu124. Always record versions from the imported modules.
+  - The registry's `training_runs.invocation_json` shows what trained each model. 12 of the 13 registered runs, including detect v004, used torch 2.6.0+cu124 with ultralytics 8.3.214. Only `pose_head_192_recovered_reviewed_v001_yolo11n_100e_20260915` used torch 2.5.1+cu124.
+  - `pip-packages-exact.txt` (torch 2.5.1+cu121, ultralytics 8.3.169) matches the cluster env, not any registered run.
   - A cluster canary would therefore not reproduce ws1's software. The plan must pin, and record, the interpreter (`PALETTE_PYTHON`) and package versions.
   - Bringing the two envs into line is an install, which needs Jeremy's approval.
 - **Memory is granted per slot.** LSF footers show granted memory = slots × 15 GB, whatever `rusage[mem]` asks. So `-n 8` on gpu_l4 gives 120 GB of host RAM.
@@ -271,9 +273,25 @@ Source: the `csub-palette-integration` session's answers to an 11-question LSF i
 
 **Open before the canary:**
 
-1. **Execution environment.** The node env differs from ws1 (§4).
-   - Jeremy (2026-12-01) wants a container image, so cluster jobs stop depending on individual checkouts and conda envs on `/groups`. The `csub-palette-integration` session leads that work.
-   - The plan and receipt must record the image digest in place of (or as well as) `PALETTE_PYTHON` and the package versions.
+1. **Execution environment: resolved by a container image** (built 2026-12-01 by `csub-palette-integration`; definition in `containers/cluster/`, PR #497).
+   - Jeremy's decisions:
+     - versions pinned to what ws1 imports (torch 2.6.0+cu124, ultralytics 8.3.214, which matches v004);
+     - the Palette code is baked into the image;
+     - built with podman and converted to Apptainer `.sif`, stored under `/groups/johnson`.
+   - First image: `/groups/johnson/johnsonlab/jeremy/images/palette/palette-f8cc0ff52286.sif`.
+     - Its sha256 is `6e816e41027d60ad566d789742f45f908e4bb6f950fa138976f452191e99026c` (re-verified on ws1).
+     - Its OCI digest is `sha256:b6d021bd…` and it was built from `palette_commit` `f8cc0ff5`.
+   - What the plan pins:
+     - the `.sif` path and sha256;
+     - `image_digest`;
+     - `palette_commit`;
+     - `env_lock_sha256`;
+     - optionally `image_ref`, once the image is in a registry.
+   - What the node checks:
+     - The image has no `.git`, so the node compares the plan against `/opt/palette/IDENTITY.json` (`palette.image_identity.v1`), not `git rev-parse`.
+     - It reports the imported package versions, plus the host's driver, GPU, OS and container runtime.
+   - Code later than the image's commit needs a new image.
+   - Not yet verified on a cluster node: L4 drivers, Kerberos NFS inside the container, and the `rhel10` queue (Janelia is moving every production queue to RHEL 10).
 2. **Canary dataset.** The 2026-11-30 decode-parity report (`docs/diagnostics/training_decode_parity_2026-11-30.md`, on branch `agent/palette/training-decode-parity-20261130`) finds the sleepyfish 2026-05-05 OpenCV and kvikio training stores range-expanded. They make up 16.6% of detect v004's samples.
    - A canary that reruns v004's recipe carries that defect.
    - Either the canary uses a clean set, or it waits for the PyNvVC-only training decode (Jeremy decision, 2026-11-30; not yet written).
