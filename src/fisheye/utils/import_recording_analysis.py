@@ -838,6 +838,77 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _RUN_STAMP = re.compile(r"[0-9]{8}_[0-9]{6}")
 
 
+def sealed_empty_background_inputs(
+    recording_dir: Path,
+) -> Optional[tuple[Path, str, Mapping[str, Any]]]:
+    """Where a parent's sealed empty-dish capture is read from, or None.
+
+    Returns the acquisition folder, the parent's camera serial and the sealed
+    start snapshot (digest re-checked against the sealed inventory). None means
+    the recording was sealed without a start snapshot and predates the capture.
+    """
+
+    from fisheye.shared.acquisition_realtime_products import sealed_parent_files
+
+    manifest = _load_recording_manifest(recording_dir)
+    item = (sealed_parent_files(manifest) or {}).get("recording_snapshot_start.json")
+    if item is None:
+        return None
+    snapshot, _ = _sealed_json(recording_dir, item, name="recording_snapshot_start.json")
+    if not isinstance(snapshot, Mapping):
+        return None
+    return (
+        (Path(recording_dir) / item["relative_path"]).parent,
+        str(manifest.get("camera_id")),
+        snapshot,
+    )
+
+
+def import_empty_background(plan: RecordingAnalysisPlan) -> Optional[dict[str, Any]]:
+    """Store Orange's sealed empty-dish background as this parent's background run.
+
+    A recording without a sealed start snapshot predates the capture and is
+    left untouched. The record is also written to the archive root. A capture
+    that breaks its contract is recorded as refused and does not fail the import.
+    """
+
+    from fisheye.preprocessing.orange_empty_background_import import (
+        import_orange_empty_background,
+    )
+
+    inputs = sealed_empty_background_inputs(plan.recording_dir)
+    if inputs is None:
+        return None
+    acquisition_dir, camera_serial, snapshot = inputs
+    root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
+    return import_orange_empty_background(
+        root,
+        acquisition_dir=acquisition_dir,
+        camera_serial=camera_serial,
+        start_snapshot=snapshot,
+    )
+
+
+def import_video_keyframe_median_background(plan: RecordingAnalysisPlan) -> Optional[dict[str, Any]]:
+    """Store a background computed from the recording's own full-frame video.
+
+    The median of keyframes spread over the whole recording, at the native
+    raster and at 640 x 640. A recording without an external-recorder video and
+    keyframe list is left untouched. Written after Orange's empty-dish capture,
+    so it is the run ``latest`` selects.
+    """
+
+    from fisheye.preprocessing.video_keyframe_median_background import (
+        full_frame_video_inputs,
+        import_recording_background,
+    )
+
+    if full_frame_video_inputs(plan.recording_dir) is None:
+        return None
+    root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
+    return import_recording_background(root, plan.recording_dir, zarr_path=plan.zarr_path)
+
+
 def _sealed_spec_copy(recording_dir: Path, sealed: Mapping[str, dict], requester: Mapping[str, Any]) -> str | None:
     """The organized path of the sealed run_spec copy, or None if it is not proven.
 
@@ -875,7 +946,15 @@ def _declaring_requester(
         # peer.user is the OS account that sent it (null when the uid has no
         # passwd entry); peer itself is null when the kernel reported none
         # (agent-contracts #138: Orange cb4b65ee does not refuse that start).
-        return {"orange_requester_user": None if peer is None else peer["user"]}
+        recorded = {"orange_requester_user": None if peer is None else peer["user"]}
+        # agent-contracts #142 R6: a local_control orchard start has no run_spec
+        # copy; the sealed run_plan/ copies and this requester bind it, so the
+        # requester is recorded as provenance (claims, except SO_PEERCRED).
+        for field in ("uid", "gid", "pid"):
+            recorded[f"orange_requester_{field}"] = None if peer is None else peer.get(field)
+        for field in ("request_id", "operation_id", "command_source", "received_at_utc"):
+            recorded[f"orange_{field}"] = requester.get(field)
+        return recorded
     stamp = requester.get("run_stamp")
     sha = requester.get("spec_sha256")
     if (requester.get("transport") != "run_spec"
@@ -1061,8 +1140,26 @@ def _orange_reference_origin(
         return unproven
     return {
         "orange_reference_origin": ORANGE_REFERENCE_FROM_APP_CONFIG_DEFAULT,
-        "orange_app_config_sha256": app_config.get("sha256"),
+        "orange_app_config_sha256": _orange_app_config_sha256_token(app_config.get("sha256")),
     }
+
+
+def _orange_app_config_sha256_token(value: Any) -> Optional[str]:
+    """Orange's app_config digest as a ``sha256:<64 hex>`` token, or None.
+
+    Orange start snapshots before 2026-11-17 record a bare 64-hex digest and
+    later ones a ``sha256:`` token; both name the same bytes, so Palette stores
+    one form. Anything else is recorded as unknown rather than guessed at.
+    """
+
+    from fisheye.shared.canonical_onnx_model_manifest import sha256_token
+
+    if not isinstance(value, str):
+        return None
+    try:
+        return sha256_token(value)
+    except ValueError:
+        return None
 
 
 def _cross_check_h5_subject(
@@ -1744,6 +1841,36 @@ def process_recording_import(
             recording_dir=str(plan.recording_dir),
             zarr_path=str(plan.zarr_path),
             **subject_reference,
+        )
+
+    try:
+        empty_background = import_empty_background(plan)
+    except Exception as exc:
+        return RecordingImportResult(
+            ok=False, failed_step="import_empty_background", error=str(exc)
+        )
+    if empty_background is not None:
+        _log(
+            logger,
+            "empty_background_imported",
+            recording_dir=str(plan.recording_dir),
+            zarr_path=str(plan.zarr_path),
+            **empty_background,
+        )
+
+    try:
+        video_background = import_video_keyframe_median_background(plan)
+    except Exception as exc:
+        return RecordingImportResult(
+            ok=False, failed_step="import_video_keyframe_median_background", error=str(exc)
+        )
+    if video_background is not None:
+        _log(
+            logger,
+            "video_keyframe_median_background_imported",
+            recording_dir=str(plan.recording_dir),
+            zarr_path=str(plan.zarr_path),
+            **video_background,
         )
 
     crop_ledger = (

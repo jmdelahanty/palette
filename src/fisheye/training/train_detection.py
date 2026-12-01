@@ -46,6 +46,11 @@ from .training_run_shared import (
     record_registry_training_run as _shared_record_registry_training_run,
     safe_sha256_file as _shared_safe_sha256_file,
     snapshot_training_inputs as _shared_snapshot_training_inputs,
+    ULTRALYTICS_BOX_METRIC_COLUMNS,
+    best_checkpoint_validation_metrics,
+    results_row_epoch,
+    results_row_metrics,
+    ultralytics_completion_errors,
 )
 from .training_naming_shared import (
     build_default_detect_run_name as _shared_build_default_detect_run_name,
@@ -1089,6 +1094,24 @@ def _record_registry_training_run(
     )
 
 
+# best.pt metric binding is shared with the pose trainer (training_run_shared).
+_BOX_METRIC_COLUMNS = ULTRALYTICS_BOX_METRIC_COLUMNS
+_results_row_epoch = results_row_epoch
+_detection_completion_errors = ultralytics_completion_errors
+
+
+def _results_row_box_metrics(row) -> dict[str, float | None]:
+    return results_row_metrics(row, _BOX_METRIC_COLUMNS)
+
+
+def _best_checkpoint_validation_metrics(*, weights_path: Path, results_df) -> dict:
+    return best_checkpoint_validation_metrics(
+        weights_path=weights_path,
+        results_df=results_df,
+        columns=_BOX_METRIC_COLUMNS,
+    )
+
+
 def _normalize_imgsz(value) -> tuple[int, int]:
     if value is None:
         return 640, 640
@@ -1546,10 +1569,14 @@ def main(args):
     global _ACTIVE_INPUT_PIPELINE_PROFILER
     console = Console()
     print_training_banner(console, "Detection")
+    # Built unconditionally: it is snapshotted into <run>/inputs even when the
+    # registry is not written (a cluster job registers later from that record).
     invocation_payload = build_invocation_record(
         tool="fisheye.training.train_detection",
         args=args,
-    ) if args.log_registry else None
+        include_scheduler=True,
+        include_accelerator=True,
+    )
     config_path = Path(args.config_path) if args.config_path else None
     manifest_path = Path(args.manifest) if args.manifest else None
     manifest_summary = _load_manifest_summary(args.manifest)
@@ -1614,7 +1641,7 @@ def main(args):
                     "error_message": str(e),
                 },
             )
-        return
+        return 1
 
     if args.log_registry:
         _record_registry_training_run(
@@ -2003,12 +2030,15 @@ def main(args):
         results_df = pd.read_csv(results.save_dir / 'results.csv')
         results_df.columns = results_df.columns.str.strip()
         last_epoch_metrics = results_df.iloc[-1]
-        final_validation_metrics = {
-            'precision': float(last_epoch_metrics.get('metrics/precision(B)', 0)),
-            'recall': float(last_epoch_metrics.get('metrics/recall(B)', 0)),
-            'mAP50': float(last_epoch_metrics.get('metrics/mAP50(B)', 0)),
-            'mAP50_95': float(last_epoch_metrics.get('metrics/mAP50-95(B)', 0))
-        }
+        # The registry registers best.pt, so the headline metrics must be
+        # best.pt's own (embedded by Ultralytics as train_metrics), not the
+        # last epoch's; early stopping makes those differ.
+        final_validation_metrics = _best_checkpoint_validation_metrics(
+            weights_path=Path(results.save_dir) / "weights" / "best.pt",
+            results_df=results_df,
+        )
+        final_validation_metrics["last_epoch"] = _results_row_epoch(last_epoch_metrics)
+        final_validation_metrics["last_epoch_metrics"] = _results_row_box_metrics(last_epoch_metrics)
 
         timestamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(training_start_time))
         final_config_filename = f"{timestamp}_detection_training_report.yaml"
@@ -2073,7 +2103,39 @@ def main(args):
     except Exception as e:
         console.print(f"[bold red]✗ Could not save training report:[/bold red] {e}")
         traceback.print_exc()
-    
+        final_validation_metrics = None
+
+    completion_errors = _detection_completion_errors(
+        run_dir=Path(results.save_dir),
+        final_validation_metrics=final_validation_metrics,
+    )
+    if completion_errors:
+        for message in completion_errors:
+            console.print(f"[bold red]✗ Training run incomplete:[/bold red] {message}")
+        if args.log_registry:
+            _record_registry_training_run(
+                args=args,
+                console=console,
+                invocation_payload=invocation_payload,
+                run_id=registry_run_id,
+                set_id=effective_set_id,
+                config_path=config_path,
+                manifest_path=manifest_path,
+                model_path=None,
+                metrics_path=None,
+                status="failed",
+                final_metrics={
+                    "stage": "post_training_validation",
+                    "error_type": "TrainingCompletionCheckFailed",
+                    "error_message": "; ".join(completion_errors),
+                },
+            )
+        _cleanup_trainer_dataloaders(model, console=console)
+        _ACTIVE_INPUT_PIPELINE_PROFILER = None
+        DetTrainer.profile_collector = None
+        YoloCompatibleDataLoader.profile_collector = None
+        return 1
+
     if args.log_registry:
         model_path = results.save_dir / "weights" / "best.pt"
         metrics_path = results.save_dir / "results.csv"
@@ -2113,6 +2175,7 @@ def main(args):
     DetTrainer.profile_collector = None
     YoloCompatibleDataLoader.profile_collector = None
     console.print("\n[bold green]✓ Training Complete![/bold green]")
+    return 0
 
 
 if __name__ == '__main__':
@@ -2251,4 +2314,4 @@ if __name__ == '__main__':
         help="Enable verbose TensorRT build logs."
     )
     args = parser.parse_args()
-    main(args)
+    raise SystemExit(main(args))

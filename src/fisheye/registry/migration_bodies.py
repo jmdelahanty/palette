@@ -12,6 +12,7 @@ from typing import Any, Optional
 from fisheye.shared.batch_logging import utc_now
 
 from .identity import REGISTRY_IDENTITY_SCHEMA_MANAGED, ensure_registry_identity
+from .recording_overview_view import RECORDING_OVERVIEW_V1_SQL, recording_overview_sql
 from .stage_catalog import recording_tuning_stage_ids
 
 
@@ -954,63 +955,7 @@ class RegistryMigrationMixin:
             """
         )
         cur.execute("DROP VIEW IF EXISTS recording_overview;")
-        cur.execute(
-            """
-            CREATE VIEW recording_overview AS
-            SELECT
-                r.recording_id AS recording_id,
-                r.session_uuid AS session_uuid,
-                r.recording_name AS recording_name,
-                r.recording_path AS recording_path,
-                r.started_utc AS started_utc,
-                r.recording_type AS recording_type,
-                r.recording_subtype AS recording_subtype,
-                r.behavior_mode AS behavior_mode,
-                r.artifact_schema_id AS artifact_schema_id,
-                r.experiment_context_status AS experiment_context_status,
-                r.experiment_context_source AS experiment_context_source,
-                r.experiment_context_status_detail AS experiment_context_status_detail,
-                r.stimulus_runs_available AS stimulus_runs_available,
-                COALESCE(
-                    NULLIF(TRIM(r.dish_design), ''),
-                    GROUP_CONCAT(DISTINCT NULLIF(TRIM(dcc.dish_design), ''))
-                ) AS dish_design,
-                r.rig_id AS rig_id,
-                r.arena_id AS arena_id,
-                r.camera_id AS camera_id,
-                r.protocol_name AS protocol_name,
-                COUNT(DISTINCT d.dataset_id) AS dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'training' THEN 1 ELSE 0 END) AS training_dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'analysis' THEN 1 ELSE 0 END) AS analysis_dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'inference' THEN 1 ELSE 0 END) AS inference_dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'export' THEN 1 ELSE 0 END) AS export_dataset_count,
-                SUM(CASE WHEN lower(COALESCE(d.status, 'active')) = 'active' THEN 1 ELSE 0 END) AS active_dataset_count,
-                SUM(CASE WHEN lower(COALESCE(d.status, '')) = 'missing' THEN 1 ELSE 0 END) AS missing_dataset_count,
-                COALESCE(MAX(d.last_seen_utc), r.updated_utc, r.created_utc) AS last_seen_utc
-            FROM recordings r
-            LEFT JOIN datasets d ON d.recording_id = r.recording_id
-            LEFT JOIN dataset_context_current dcc ON dcc.dataset_id = d.dataset_id
-            GROUP BY
-                r.recording_id,
-                r.session_uuid,
-                r.recording_name,
-                r.recording_path,
-                r.started_utc,
-                r.recording_type,
-                r.recording_subtype,
-                r.behavior_mode,
-                r.artifact_schema_id,
-                r.experiment_context_status,
-                r.experiment_context_source,
-                r.experiment_context_status_detail,
-                r.stimulus_runs_available,
-                r.dish_design,
-                r.rig_id,
-                r.arena_id,
-                r.camera_id,
-                r.protocol_name;
-            """
-        )
+        cur.execute(RECORDING_OVERVIEW_V1_SQL)
         cur.execute("DROP VIEW IF EXISTS dataset_lineage_current;")
         cur.execute(
             """
@@ -1289,63 +1234,7 @@ class RegistryMigrationMixin:
         )
         cur = self.conn.cursor()
         cur.execute("DROP VIEW IF EXISTS recording_overview;")
-        cur.execute(
-            """
-            CREATE VIEW recording_overview AS
-            SELECT
-                r.recording_id AS recording_id,
-                r.session_uuid AS session_uuid,
-                r.recording_name AS recording_name,
-                r.recording_path AS recording_path,
-                r.started_utc AS started_utc,
-                r.recording_type AS recording_type,
-                r.recording_subtype AS recording_subtype,
-                r.behavior_mode AS behavior_mode,
-                r.artifact_schema_id AS artifact_schema_id,
-                r.experiment_context_status AS experiment_context_status,
-                r.experiment_context_source AS experiment_context_source,
-                r.experiment_context_status_detail AS experiment_context_status_detail,
-                r.stimulus_runs_available AS stimulus_runs_available,
-                COALESCE(
-                    NULLIF(TRIM(r.dish_design), ''),
-                    GROUP_CONCAT(DISTINCT NULLIF(TRIM(dcc.dish_design), ''))
-                ) AS dish_design,
-                r.rig_id AS rig_id,
-                r.arena_id AS arena_id,
-                r.camera_id AS camera_id,
-                r.protocol_name AS protocol_name,
-                COUNT(DISTINCT d.dataset_id) AS dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'training' THEN 1 ELSE 0 END) AS training_dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'analysis' THEN 1 ELSE 0 END) AS analysis_dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'inference' THEN 1 ELSE 0 END) AS inference_dataset_count,
-                SUM(CASE WHEN d.zarr_use = 'export' THEN 1 ELSE 0 END) AS export_dataset_count,
-                SUM(CASE WHEN lower(COALESCE(d.status, 'active')) = 'active' THEN 1 ELSE 0 END) AS active_dataset_count,
-                SUM(CASE WHEN lower(COALESCE(d.status, '')) = 'missing' THEN 1 ELSE 0 END) AS missing_dataset_count,
-                COALESCE(MAX(d.last_seen_utc), r.updated_utc, r.created_utc) AS last_seen_utc
-            FROM recordings r
-            LEFT JOIN datasets d ON d.recording_id = r.recording_id
-            LEFT JOIN dataset_context_current dcc ON dcc.dataset_id = d.dataset_id
-            GROUP BY
-                r.recording_id,
-                r.session_uuid,
-                r.recording_name,
-                r.recording_path,
-                r.started_utc,
-                r.recording_type,
-                r.recording_subtype,
-                r.behavior_mode,
-                r.artifact_schema_id,
-                r.experiment_context_status,
-                r.experiment_context_source,
-                r.experiment_context_status_detail,
-                r.stimulus_runs_available,
-                r.dish_design,
-                r.rig_id,
-                r.arena_id,
-                r.camera_id,
-                r.protocol_name;
-            """
-        )
+        cur.execute(RECORDING_OVERVIEW_V1_SQL)
 
     def _migration_004_recording_overview_refresh(self) -> None:
         # Refresh view definition for registries that already applied v3.
@@ -9423,5 +9312,166 @@ class RegistryMigrationMixin:
                 FROM recording_acquisition_video_streams_current AS streams
                 WHERE output_kind = 'crop'
             );
+            """
+        )
+
+    def _migration_078_recording_orientation_status(self) -> None:
+        """Derived camera -> canvas orientation status per recording (palette#377 §10).
+
+        One row per current-source (Citrus unified) recording, recomputed by
+        the read-only resolver ``fisheye.shared.unified_h5.orientation_status``
+        on every receipt-bound registry refresh. The row is a projection, not
+        an authority: nothing is stamped into a run, and the status can change
+        when the packaged orientation evidence changes (``evidence_sha256``).
+        Legacy recordings have no unified Citrus H5 and get no row; for them
+        the absence means "not verified under palette#377".
+        """
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recording_orientation_status (
+                recording_id TEXT PRIMARY KEY,
+                session_uuid TEXT,
+                citrus_session_uuid TEXT,
+                h5_relative_path TEXT,
+                rig_id TEXT,
+                arena_id TEXT,
+                camera_serial TEXT,
+                orientation_status TEXT NOT NULL
+                    CHECK (orientation_status IN ('verified', 'unverified')),
+                verified_link TEXT,
+                basis TEXT,
+                evidence_sha256 TEXT,
+                reason TEXT,
+                camera_to_dish_parity TEXT NOT NULL,
+                status_schema_id TEXT NOT NULL,
+                status_schema_version INTEGER NOT NULL,
+                status_json TEXT NOT NULL CHECK (json_valid(status_json)),
+                updated_utc TEXT NOT NULL,
+                CHECK (
+                    (orientation_status = 'verified'
+                        AND verified_link IS NOT NULL AND basis IS NOT NULL AND reason IS NULL)
+                    OR (orientation_status = 'unverified'
+                        AND verified_link IS NULL AND basis IS NULL AND reason IS NOT NULL)
+                ),
+                FOREIGN KEY(recording_id) REFERENCES recordings(recording_id) ON DELETE CASCADE
+            );
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_recording_orientation_status_status "
+            "ON recording_orientation_status(orientation_status);"
+        )
+
+    def _migration_079_acquisition_video_stream_encoders(self) -> None:
+        """Encoder settings and crop compression of each acquisition video stream.
+
+        One row per ``acquisition_video_streams`` row, projected on every
+        registry refresh from the stream's Orange recorder summary by
+        ``fisheye.registry.extractors.acquisition_video_stream_encoders``.
+        ``summary_sha256`` binds the bytes read. For crop streams,
+        ``crop_compression_*`` records the admitted rule (lossless, QP 0, or
+        ``palette.orange_crop_cqp_gop1.v1`` with its QP) or the refusal.
+        A projection, not an authority. Additive: a new table only.
+        """
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS acquisition_video_stream_encoders (
+                dataset_id TEXT NOT NULL,
+                stream_key TEXT NOT NULL,
+                recording_id TEXT,
+                output_kind TEXT,
+                camera_id TEXT,
+                summary_relative_path TEXT,
+                summary_status TEXT NOT NULL
+                    CHECK (summary_status IN ('read', 'missing', 'unreadable', 'unlocated')),
+                summary_sha256 TEXT,
+                encoder_block_present INTEGER,
+                encoder_name TEXT,
+                encoder_codec TEXT,
+                encoder_profile_name TEXT,
+                tuning TEXT,
+                encoder_tuning TEXT,
+                preset TEXT,
+                rate_control_strategy TEXT,
+                const_qp INTEGER,
+                quality_value INTEGER,
+                target_bps INTEGER,
+                max_bps INTEGER,
+                gop_length INTEGER,
+                source_format TEXT,
+                output_width INTEGER,
+                output_height INTEGER,
+                crop_compression_status TEXT
+                    CHECK (crop_compression_status IS NULL
+                        OR crop_compression_status IN ('admitted', 'refused')),
+                crop_compression_rule TEXT,
+                crop_compression_qp INTEGER,
+                crop_compression_lossless INTEGER,
+                crop_compression_refusal TEXT,
+                updated_utc TEXT NOT NULL,
+                PRIMARY KEY (dataset_id, stream_key),
+                CHECK ((summary_status = 'read') = (summary_sha256 IS NOT NULL)),
+                CHECK (
+                    (crop_compression_status = 'admitted'
+                        AND crop_compression_rule IS NOT NULL
+                        AND crop_compression_qp IS NOT NULL
+                        AND crop_compression_refusal IS NULL)
+                    OR (crop_compression_status = 'refused'
+                        AND crop_compression_rule IS NULL
+                        AND crop_compression_refusal IS NOT NULL)
+                    OR crop_compression_status IS NULL
+                ),
+                FOREIGN KEY(dataset_id) REFERENCES datasets(dataset_id) ON DELETE CASCADE
+            );
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_acquisition_video_stream_encoders_crop_rule "
+            "ON acquisition_video_stream_encoders(crop_compression_rule, crop_compression_qp);"
+        )
+
+    def _migration_080_recording_overview_unified_acquisition(self) -> None:
+        """Extend ``recording_overview`` with camera, context and encoder columns.
+
+        Replaces the view only (:mod:`fisheye.registry.recording_overview_view`
+        owns its SQL): every original column, value and row is kept, one row
+        per recording, and the acquisition dataset's provenance camera fields
+        and its full-frame and crop encoder settings, read from
+        ``acquisition_video_stream_encoders``, are appended. Additive: no
+        table changes.
+        """
+
+        if not self._table_exists("recordings") or not self._table_exists("datasets"):
+            return
+        self.conn.execute("DROP VIEW IF EXISTS recording_overview;")
+        self.conn.execute(recording_overview_sql())
+
+    def _migration_081_training_set_subject_counts(self) -> None:
+        """Subject and dish counts of each training set, recorded at upsert.
+
+        Nullable columns written by ``Registry.upsert_training_set`` through
+        ``fisheye.registry.training_set_counts``; existing rows read NULL (not
+        counted) until rewritten or explicitly backfilled. A trigger clears
+        them whenever ``dataset_ids_json`` changes, so older writers leave NULL
+        rather than counts for a different list. Additive: new nullable
+        columns plus a trigger that writes only those columns.
+        """
+
+        from .training_set_counts import COUNT_COLUMNS
+
+        if not self._sqlite_object_exists("training_sets", object_types=("table",)):
+            return
+        self._ensure_columns("training_sets", {name: "INTEGER" for name in COUNT_COLUMNS})
+        cleared = ", ".join(f"{name} = NULL" for name in COUNT_COLUMNS)
+        self.conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS training_sets_clear_counts_on_dataset_change
+            AFTER UPDATE OF dataset_ids_json ON training_sets
+            WHEN OLD.dataset_ids_json IS NOT NEW.dataset_ids_json
+            BEGIN
+                UPDATE training_sets SET {cleared} WHERE set_id = NEW.set_id;
+            END;
             """
         )
