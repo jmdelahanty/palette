@@ -43,6 +43,10 @@ from .analytics_reports import RegistryAnalyticsReportMixin
 from .realtime_products import RegistryRealtimeProductsMixin
 from .orientation_status import RegistryOrientationStatusMixin
 from .acquisition_video_stream_encoders import RegistryAcquisitionVideoStreamEncodersMixin
+from .recording_fish_resolutions import (
+    RegistryRecordingFishResolutionsMixin,
+    extract_recording_fish_resolution_rows,
+)
 from .extractors.acquisition_video_streams import (
     _extract_acquisition_video_stream_rows,
     collection_video_facts,
@@ -1222,6 +1226,7 @@ class Registry(
     RegistryRealtimeProductsMixin,
     RegistryOrientationStatusMixin,
     RegistryAcquisitionVideoStreamEncodersMixin,
+    RegistryRecordingFishResolutionsMixin,
     RegistryRecordingIdentityMixin,
     RegistryMigrationMixin,
 ):
@@ -6639,6 +6644,8 @@ class Registry(
                 snapshot_source=snapshot_source,
                 require_existing_recording=authoritative_current_source,
             )
+            self.replace_recording_fish_resolutions(dataset_id, extract_recording_fish_resolution_rows(
+                root, recording_id=recording_id, updated_utc=_utc_now()))
         self.replace_detection_sources(dataset_id, _build_detection_source_records(root))
         acquisition_rows = _extract_acquisition_video_stream_rows(
             root, zarr_path=zarr_path, recording_id=recording_id, zarr_use=zarr_use

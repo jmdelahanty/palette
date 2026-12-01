@@ -6,9 +6,9 @@ agent-contracts owns which fields each consumer relies on.
 
 | File | Source | SHA-256 |
 | --- | --- | --- |
-| `consumers.json` | agent-contracts `metazebrobot-consumers/` @ `bfdae22898e84678fd3b553ef9e3b1f1d71a43b8` (re-pin at 7cedf98) | `364c583184763966f65d61d55cc6df7b81f4fb37f39e10de729eb6ed0a43a7de` |
+| `consumers.json` | agent-contracts `metazebrobot-consumers/` @ `a10b928ccdb9bf8d491ca311f8176bdff138ada9` (main, PR #145; re-pin at f5cdb96) | `f22c810b2abba748d757d88423c385ccd5fa2b898c4589b3886c89c4fb63e862` |
 | `verify_consumers.py` | agent-contracts `metazebrobot-consumers/` @ `bfdae22898e84678fd3b553ef9e3b1f1d71a43b8` (unchanged since PR 54) | `0e5ec76c15aef37120eee3fb160a7f3b79a1ad7e37760313996414c1f091befc` |
-| `consumer_openapi.json` | metazebrobot `docs/api/consumer_openapi.json` @ `7cedf98d1c81b2da3051f0e64eb52236de68449a` | `9b97bb72d9da50a59467f8cfa65b4d73a115a847cfd8004c13d0231d85ab790f` |
+| `consumer_openapi.json` | metazebrobot `docs/api/consumer_openapi.json` @ `f5cdb967c6b462fbff28065f38039d3530692136` | `c8e6970354513131a9c084a78205d52991f5e37b8121da65720986ca62be28e0` |
 
 `tests/unit/fisheye/test_metazebrobot_consumer_contract.py` checks the digests,
 checks that `fisheye.shared.zebrobot_subject_reference.MZB_PIN` names the same
@@ -35,13 +35,17 @@ recording whose build does not match is still admitted.
 
 A slice is listed as compatible only when the pinned slice strictly extends it
 for everything Palette relies on (its `consumers.json` entry). At the
-`7cedf98` pin, `c93b2530` and every later slice qualify: the two operations
+`f5cdb96` pin, `c93b2530` and every later slice qualify: the two operations
 Palette relies on (`GET /dishes/{dish_id}/citrus-snapshot` and
 `GET /dishes/{dish_id}/fish`) and every schema they reference are identical in
-each slice, and their server handlers are unchanged from `b2f4b20` to `7cedf98`.
+each slice, and their server handlers are unchanged from `b2f4b20` to `f5cdb96`
+(MetaZebrobot confirmed 2026-11-30 that 34138f4, b903f65, bf16708 and 5d0bb77
+change neither route).
 Later builds add only what Palette does not read: `X-Delivered-By` on usage
 links (`b2f4b20`), screening, timeline and construct endpoints (`5f3ac60`,
-`c48f9a2`), usage-link `members` (`ecaa247`), and `PUT /usage-links/{recording_ref}/members` (`7cedf98`). Earlier slices
+`c48f9a2`), usage-link `members` (`ecaa247`), `PUT /usage-links/{recording_ref}/members` (`7cedf98`), and usage-link
+corrections (`f5cdb96`, read by `fisheye.shared.zebrobot_usage_link_correction`,
+never sealed at record start). Earlier slices
 do not (decided by Jeremy, 2026-10-15), because `GET /dishes/{dish_id}/fish`, which Palette relies on, changed meaning
 twice after `509a3eb8`:
 
@@ -55,7 +59,8 @@ twice after `509a3eb8`:
 | `950353ae…` | `5f3ac60` | as `c93b2530` (adds screening, timeline, constructs) | yes |
 | `6d7d35ea…` | `c48f9a2` (served as `52ebae1`) | as `c93b2530` (adds mixed well plates, per-fish screening) | yes |
 | `97c581df…` | `ecaa247` | as `c93b2530` (adds usage-link `members`) | yes |
-| `9b97bb72…` | `7cedf98` | as `c93b2530` (adds `PUT /usage-links/{recording_ref}/members`) | yes (pin) |
+| `9b97bb72…` | `7cedf98` | as `c93b2530` (adds `PUT /usage-links/{recording_ref}/members`) | yes |
+| `c8e69703…` | `f5cdb96` | as `c93b2530` (adds usage-link `correction`) | yes (pin) |
 
 So a fish list sealed by an earlier build (Orange `dish_fish`, Palette's
 `dish_fish_ids`) means something different from one sealed at the pin, and
