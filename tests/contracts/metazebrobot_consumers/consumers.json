@@ -3,9 +3,9 @@
   "producer": {
     "name": "metazebrobot",
     "repo": "jmdelahanty/metazebrobot",
-    "commit": "7cedf98d1c81b2da3051f0e64eb52236de68449a",
+    "commit": "f5cdb967c6b462fbff28065f38039d3530692136",
     "consumer_openapi": "docs/api/consumer_openapi.json",
-    "consumer_openapi_sha256": "9b97bb72d9da50a59467f8cfa65b4d73a115a847cfd8004c13d0231d85ab790f",
+    "consumer_openapi_sha256": "c8e6970354513131a9c084a78205d52991f5e37b8121da65720986ca62be28e0",
     "meaning": "docs/zebrobot_snapshot.md",
     "api_schema_version": 2
   },
@@ -84,7 +84,7 @@
     },
     "palette": {
       "status": "confirmed",
-      "source": "palette PR #255 (fisheye.shared.zebrobot_subject_reference), 2026-10-05",
+      "source": "palette PR #255 (fisheye.shared.zebrobot_subject_reference), 2026-10-05; GET /usage-links/{recording_ref} corrections: citrus-palette/subject_identity_v4_2026-10-14.md, Palette reader pending",
       "relies_on": [
         {
           "operation": "GET /dishes/{dish_id}/citrus-snapshot",
@@ -98,6 +98,45 @@
         {
           "operation": "GET /dishes/{dish_id}/fish",
           "fields": ["items[].fish_id", "items[].revision"],
+          "errors": ["404", "503"]
+        },
+        {
+          "operation": "GET /usage-links/{recording_ref}",
+          "fields": [
+            "recording_ref",
+            "ref_kind",
+            "fish_id",
+            "fish_revision",
+            "dish_id",
+            "correction.id",
+            "correction.recording_ref",
+            "correction.member_fish_id",
+            "correction.recorded_fish_id",
+            "correction.recorded_fish_revision",
+            "correction.fish_id",
+            "correction.fish_revision",
+            "correction.dish_id",
+            "correction.unit_id",
+            "correction.supersedes",
+            "correction.attested_by",
+            "correction.evidence",
+            "correction.corrected_at",
+            "members[].fish_id",
+            "members[].fish_revision",
+            "members[].correction.id",
+            "members[].correction.recording_ref",
+            "members[].correction.member_fish_id",
+            "members[].correction.recorded_fish_id",
+            "members[].correction.recorded_fish_revision",
+            "members[].correction.fish_id",
+            "members[].correction.fish_revision",
+            "members[].correction.dish_id",
+            "members[].correction.unit_id",
+            "members[].correction.supersedes",
+            "members[].correction.attested_by",
+            "members[].correction.evidence",
+            "members[].correction.corrected_at"
+          ],
           "errors": ["404", "503"]
         }
       ]
