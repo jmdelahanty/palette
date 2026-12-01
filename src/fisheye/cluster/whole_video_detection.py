@@ -1054,7 +1054,10 @@ def build_plan(
             module.outputs for module in postprocess_modules
         ),
         crop_outputs=tuple(module.outputs for module in crop_modules),
-        max_concurrent=min(int(max_concurrent), len(targets)),
+        max_concurrent=min(
+            int(max_concurrent),
+            sum(len(item.target.work_units) for item in targets),
+        ),
         lsf_workflow=workflow,
     )
 

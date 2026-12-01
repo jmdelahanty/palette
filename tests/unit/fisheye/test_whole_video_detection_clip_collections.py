@@ -428,6 +428,8 @@ def test_multi_clip_unified_recording_plans_one_task_per_clip(
     publish = " ".join(plan.lsf_workflow.jobs[1].command)
     assert publish.count("--work-unit-report") == 3
     assert "--n-frames 15" in publish
+    assert plan.max_concurrent == 3
+    assert plan.lsf_workflow.jobs[0].execution_group.max_concurrent == 3
 
 
 def test_mixed_cohort_keeps_legacy_identity_and_adds_indexed_clips(
