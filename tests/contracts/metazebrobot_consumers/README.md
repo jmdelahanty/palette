@@ -6,7 +6,7 @@ agent-contracts owns which fields each consumer relies on.
 
 | File | Source | SHA-256 |
 | --- | --- | --- |
-| `consumers.json` | agent-contracts `metazebrobot-consumers/` @ `1d6ebd0f0caf9137634237e3e3074f27026f806d` (PR #145, re-pin at f5cdb96) | `f22c810b2abba748d757d88423c385ccd5fa2b898c4589b3886c89c4fb63e862` |
+| `consumers.json` | agent-contracts `metazebrobot-consumers/` @ `a10b928ccdb9bf8d491ca311f8176bdff138ada9` (main, PR #145; re-pin at f5cdb96) | `f22c810b2abba748d757d88423c385ccd5fa2b898c4589b3886c89c4fb63e862` |
 | `verify_consumers.py` | agent-contracts `metazebrobot-consumers/` @ `bfdae22898e84678fd3b553ef9e3b1f1d71a43b8` (unchanged since PR 54) | `0e5ec76c15aef37120eee3fb160a7f3b79a1ad7e37760313996414c1f091befc` |
 | `consumer_openapi.json` | metazebrobot `docs/api/consumer_openapi.json` @ `f5cdb967c6b462fbff28065f38039d3530692136` | `c8e6970354513131a9c084a78205d52991f5e37b8121da65720986ca62be28e0` |
 

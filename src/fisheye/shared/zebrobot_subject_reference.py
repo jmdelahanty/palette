@@ -69,7 +69,7 @@ MZB_PIN = {
     "repo": "jmdelahanty/metazebrobot",
     "commit": "f5cdb967c6b462fbff28065f38039d3530692136",
     "consumer_openapi_sha256": "c8e6970354513131a9c084a78205d52991f5e37b8121da65720986ca62be28e0",
-    # agent-contracts metazebrobot-consumers/consumers.json (PR #145 1d6ebd0, re-pin at f5cdb96).
+    # agent-contracts metazebrobot-consumers/consumers.json (main a10b928, PR #145; re-pin at f5cdb96).
     "consumers_json_sha256": "f22c810b2abba748d757d88423c385ccd5fa2b898c4589b3886c89c4fb63e862",
 }
 # Consumer slices a recording's serving build may report and still match: the
