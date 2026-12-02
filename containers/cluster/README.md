@@ -14,8 +14,9 @@ Two layers, built with rootless podman:
   third-party package from `requirements.lock`, and `git`, `rsync`, `ffmpeg` and `ffprobe` from
   apt (FFmpeg 5.1). Rebuilt only when the lock changes.
 - `palette` (`Containerfile`): `palette-env` plus `src/`, `scripts/`, `workflows/`, `configs/`
-  and `pyproject.toml` from one commit, taken with `git archive` into `/opt/palette`. There is
-  no `.git` in the image.
+  and `pyproject.toml` from one commit in `/opt/palette`, with a one-commit, sparse `.git`
+  (about 28 MB, no history). `git -C /opt/palette rev-parse HEAD` returns the commit and
+  `git status --porcelain` is empty; the build fails otherwise.
 
 `PALETTE_PYTHON=/usr/local/bin/python`, `PALETTE_REPO=/opt/palette` and
 `PYTHONPATH=/opt/palette/src` are set, so `/opt/palette/scripts/py` works unchanged.
@@ -55,7 +56,8 @@ imported modules, not from package metadata.
 
 - The file is `$PALETTE_IMAGE_IDENTITY` if set, otherwise `IDENTITY.json` beside `src/`. It is
   accepted only with this schema and a 40-character lowercase hex `palette_commit`.
-- A source tree with `.git` never reads it; git answers there as before.
+- A source tree with `.git` reads it only when `.git/HEAD` is detached at exactly
+  `palette_commit`, which is the image's own `.git`. In a working checkout git answers as before.
 - When it is accepted, git is not consulted for Palette's own code, not even in the working
   directory. A job's working directory is often a bound `/groups` path inside an unrelated
   checkout, and that checkout's commit is not Palette's.
@@ -67,8 +69,8 @@ What is recorded in the image:
 - Run provenance: `git_sha` is `palette_commit`, `git_dirty` is false, and `code_identity_source`
   is `image_identity` (it is `git` when git answered).
 - `get_git_info`: `commit_hash` is `palette_commit`, `short_hash` its first 8 characters,
-  `is_dirty` false, `dirty_files` empty, `top_level` `/opt/palette`, and `code_identity_source`
-  `image_identity`. An image has no branch and no remote, so `branch` is `DETACHED` and
+  `is_dirty` false, `dirty_files` empty and `top_level` `/opt/palette`, with the same seven keys a
+  git answer has. The image `.git` has no branch and no remote, so `branch` is `DETACHED` and
   `remote_url` is `unknown`, the strings this function already uses for "no value".
 - A top-level `container` block in run provenance: `runtime`, `image_path`, `image_identity` and
   `declared`. `declared.values` holds `PALETTE_IMAGE_SHA256`, `PALETTE_IMAGE_DIGEST`,
@@ -117,15 +119,8 @@ directories, otherwise Ultralytics falls back to `/tmp/Ultralytics`.
 
 - Not run on a cluster node: L4, A100 and H100 drivers, Kerberos NFS inside the container, and
   the RHEL 10 `rhel10` queue are all untested.
-- Shell launchers that re-check `git rev-parse HEAD` on the node will not work in the image;
-  `IDENTITY.json` is the replacement. Run provenance and `get_git_info` read it (see
-  "Identity"); no launcher does yet.
-- Code that calls `git` itself still fails in the image: the `_git_identity()` helpers in
-  `diagnostics/*_candidate_execution.py`, `utils/materialize_eye_gaze_prerequisite_cohort.py` and
-  `shared/zarr/refined_detection_profile_canary.py`.
-- `analysis_workflows/validated_behavior_source_admission.py` accepts a `palette_git` block with
-  exactly the seven git keys. A report written in the image has an eighth,
-  `code_identity_source`, and is refused until that validator is changed on purpose.
+- Shell launchers that re-check `git rev-parse HEAD` against a checkout path on the node must be
+  pointed at `/opt/palette`; no launcher does that yet.
 - `tracking/crop.py` GPU crop decode, GPU live ROI reads in `shared/crop_image_source.py`, and
   `refinement/regenerate_interpolated_crops.py` need `decord`. Without it the first falls back to
   OpenCV on the CPU. On a `color_range=tv` recording OpenCV does not return raw luma (max

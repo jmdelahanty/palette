@@ -24,7 +24,16 @@ case "${1:-}" in
     lock_sha="$(sha256sum requirements.lock | cut -d" " -f1)"
     env_image="localhost/palette-env:${lock_sha:0:12}"
     env_digest="$(podman image inspect --format '{{.Digest}}' "$env_image")"
-    git -C "$repo" archive --format=tar -o "$here/palette-src.tar" "$commit" src scripts workflows configs pyproject.toml
+    # One commit, no history, only the paths jobs need: a real .git, so git answers in the image.
+    stage="$(mktemp -d "$here/.palette-src.XXXXXX")"; trap 'rm -rf "$stage"' EXIT
+    git init -q "$stage"
+    git -C "$stage" sparse-checkout set --no-cone /src/ /scripts/ /workflows/ /configs/ /pyproject.toml
+    git -C "$stage" fetch -q --depth 1 "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)" "$commit"
+    git -C "$stage" checkout -q --detach FETCH_HEAD
+    git -C "$stage" gc -q --prune=now
+    test "$(cat "$stage/.git/HEAD")" = "$commit"
+    tar -C "$stage" --owner=0 --group=0 -cf "$here/palette-src.tar" .
+    rm -rf "$stage"; trap - EXIT
     podman build -f Containerfile -t "localhost/palette:${commit:0:12}" \
       --build-arg ENV_IMAGE="$env_image" --build-arg PALETTE_COMMIT="$commit" \
       --build-arg ENV_LOCK_SHA256="$lock_sha" --build-arg ENV_IMAGE_DIGEST="$env_digest" \
