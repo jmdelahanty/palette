@@ -22,8 +22,10 @@ import uuid
 import numpy as np
 import zarr
 
+from fisheye.analysis.compute_speed import HYSTERESIS_BAND_POLICIES
 from fisheye.analysis.track_kinematics import (
     ANGULAR_SAMPLE_REASON_CODES,
+    DEFAULT_HYSTERESIS_BAND_POLICY,
     LINEAR_SAMPLE_REASON_CODES,
     TRACK_SAMPLE_VALIDITY_INDEPENDENT_PROFILE,
     TRANSITION_REASON_CODES,
@@ -140,6 +142,14 @@ PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_ID = (
 )
 PROVIDER_TRACK_MOTION_LEGACY_COMPUTATION_SCHEMA_VERSION = 1
 PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_VERSION = 2
+# Computation records sealed before ``parameters.hysteresis_band_policy`` was
+# recorded inherited the numerical builder's default, which was ``latch`` for
+# the whole lifetime of this materializer (the default became ``latch`` in
+# 85f47f8e8, 2026-07-08; this module first appeared in 7e6656b81, 2026-08-17).
+# This is a frozen fact about those records.  It is deliberately a literal and
+# not an alias of ``DEFAULT_HYSTERESIS_BAND_POLICY``: a later change of the
+# live default must not reinterpret historical runs.
+PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY = "latch"
 
 _RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _SELECTOR_ATTRS = (
@@ -778,6 +788,37 @@ def _validate_prepared_temporal_binding(
         )
 
 
+def provider_track_motion_hysteresis_band_policy(
+    computation_record: Mapping[str, Any],
+) -> str:
+    """Return the effective hysteresis band policy of one computation record.
+
+    New records carry ``parameters.hysteresis_band_policy``.  Records sealed
+    before that key existed are unchanged on disk; absence means the frozen
+    ``PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY``.  A present value
+    that is not one supported policy is rejected, never defaulted.
+    """
+
+    parameters = (
+        computation_record.get("parameters")
+        if isinstance(computation_record, Mapping)
+        else None
+    )
+    if not isinstance(parameters, Mapping):
+        raise ProviderTrackMotionError(
+            "Provider-motion computation lacks an exact parameters object."
+        )
+    if "hysteresis_band_policy" not in parameters:
+        return PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY
+    policy = parameters["hysteresis_band_policy"]
+    if not isinstance(policy, str) or policy not in HYSTERESIS_BAND_POLICIES:
+        raise ProviderTrackMotionError(
+            "Provider-motion computation hysteresis_band_policy is not one of: "
+            f"{', '.join(HYSTERESIS_BAND_POLICIES)}."
+        )
+    return policy
+
+
 def prepare_provider_track_motion(
     tracked: BoundTrackedProviderMotionInput,
     *,
@@ -786,6 +827,7 @@ def prepare_provider_track_motion(
     hysteresis_high_px: float | None = None,
     hysteresis_low_px: float | None = None,
     hysteresis_min_frames: int | None = None,
+    hysteresis_band_policy: str = DEFAULT_HYSTERESIS_BAND_POLICY,
     smoothing_method: str = "moving_average",
     smoothing_alignment: str = "centered",
     savgol_polyorder: int = 3,
@@ -816,6 +858,14 @@ def prepare_provider_track_motion(
     ):
         raise ProviderTrackMotionError(
             "smooth_seconds must be one finite nonnegative number."
+        )
+    if (
+        not isinstance(hysteresis_band_policy, str)
+        or hysteresis_band_policy not in HYSTERESIS_BAND_POLICIES
+    ):
+        raise ProviderTrackMotionError(
+            "hysteresis_band_policy must be one of: "
+            f"{', '.join(HYSTERESIS_BAND_POLICIES)}."
         )
     if type(allow_pixel_only) is not bool:
         raise ProviderTrackMotionError("allow_pixel_only must be the exact boolean.")
@@ -856,6 +906,7 @@ def prepare_provider_track_motion(
         "hysteresis_high_px": hysteresis_high_px,
         "hysteresis_low_px": hysteresis_low_px,
         "hysteresis_min_frames": hysteresis_min_frames,
+        "hysteresis_band_policy": hysteresis_band_policy,
         "smoothing_method": str(smoothing_method),
         "smoothing_alignment": str(smoothing_alignment),
         "savgol_polyorder": int(savgol_polyorder),
@@ -1374,6 +1425,8 @@ def _validate_computation_record(record: object) -> Mapping[str, Any]:
         raise ProviderTrackMotionError(
             "Provider-motion computation has no valid numerical FPS."
         )
+    # Optional in both computation versions: absent on historical records.
+    provider_track_motion_hysteresis_band_policy(record)
     if version == PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_VERSION:
         temporal = record["temporal_authority"]
         if not isinstance(temporal, Mapping) or set(temporal) != {
@@ -2247,6 +2300,7 @@ __all__ = [
     "PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_ID",
     "PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_VERSION",
     "PROVIDER_TRACK_MOTION_LEGACY_COMPUTATION_SCHEMA_VERSION",
+    "PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY",
     "PROVIDER_TRACK_MOTION_MANIFEST_ATTR",
     "PROVIDER_TRACK_MOTION_PAYLOAD_INTEGRITY_RECEIPT_ATTR",
     "PROVIDER_TRACK_MOTION_PAYLOAD_RECEIPT_PROFILE_ATTR",
@@ -2261,6 +2315,7 @@ __all__ = [
     "build_provider_track_motion_manifest",
     "plan_provider_track_motion_run",
     "prepare_provider_track_motion",
+    "provider_track_motion_hysteresis_band_policy",
     "provider_track_motion_manifest_digest",
     "publish_provider_track_motion_run",
     "validate_provider_track_motion_run",
