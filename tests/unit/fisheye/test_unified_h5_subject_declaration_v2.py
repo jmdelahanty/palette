@@ -263,6 +263,7 @@ def test_the_snapshot_v4_must_pair_with_the_declaration(tmp_path):
 
 def test_whole_file_admission_runs_the_declaration_check_after_integrity(monkeypatch):
     calls = []
+    monkeypatch.setattr(admission, "refuse_offline_seal", lambda h5: calls.append("seal"))
     monkeypatch.setattr(admission, "validate_external_receipt", lambda *a, **k: calls.append("receipt"))
     monkeypatch.setattr(admission, "validate_internal_integrity", lambda h5: calls.append("integrity"))
     monkeypatch.setattr(admission, "validate_rig_provenance", lambda h5: calls.append("rig"))
@@ -274,4 +275,4 @@ def test_whole_file_admission_runs_the_declaration_check_after_integrity(monkeyp
     monkeypatch.setattr(admission, "validate_subject_declaration", refuse)
     with pytest.raises(UnifiedH5ContractError, match="subject_declaration_schema:stop"):
         admission.validate_artifact(object(), source_h5=Path("x.h5"), finalization_receipt={})
-    assert calls == ["receipt", "integrity", "rig", "declaration"]
+    assert calls == ["seal", "receipt", "integrity", "rig", "declaration"]
