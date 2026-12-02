@@ -21,6 +21,10 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from fisheye.analysis.detect_bouts_multi_level import (
+    swim_bout_recipe_arguments,
+    swim_bout_recorded_settings_mismatches,
+)
 from fisheye.analysis.stimulus_epoch_runs import (
     build_stimulus_epoch_result,
     write_stimulus_epoch_run,
@@ -36,6 +40,7 @@ from fisheye.analysis.swim_bout_io import (
 from fisheye.analysis_workflows.body_frame_source_handle import (
     load_body_frame_source_handle,
 )
+from fisheye.analysis_workflows.execution import track_motion_recipe_parameters
 from fisheye.analysis_workflows.materializers.provider_epoch_behavior_summary import (
     materialize_provider_epoch_behavior_summary,
 )
@@ -776,6 +781,61 @@ def _tracking(
     }
 
 
+# Track-motion recipe parameters that ``prepare_provider_track_motion`` accepts
+# and records in its computation record.  ``hysteresis_band_policy`` is part of
+# the shared recipe but is not yet a provider-materializer parameter, so it can
+# be neither passed nor compared here; the provider path currently inherits the
+# ``build_track_datasets`` default for it.
+_PROVIDER_MOTION_RECIPE_PARAMETERS = (
+    "smooth_seconds",
+    "hysteresis_high_px",
+    "hysteresis_low_px",
+    "hysteresis_min_frames",
+    "smoothing_alignment",
+)
+
+
+def _provider_motion_recipe() -> dict[str, Any]:
+    recipe = track_motion_recipe_parameters()
+    return {name: recipe[name] for name in _PROVIDER_MOTION_RECIPE_PARAMETERS}
+
+
+def _same_motion_setting(stored: Any, expected: Any) -> bool:
+    if isinstance(expected, str):
+        return isinstance(stored, str) and stored == expected
+    if isinstance(stored, bool) or not isinstance(stored, (int, float)):
+        return False
+    return float(stored) == float(expected)
+
+
+def _require_reused_motion_recipe(handle: Any) -> None:
+    """Refuse to reuse a provider-motion run computed with other settings."""
+
+    computation = getattr(handle, "computation_record", None)
+    parameters = (
+        computation.get("parameters") if isinstance(computation, Mapping) else None
+    )
+    if not isinstance(parameters, Mapping):
+        raise ProviderBehaviorChainError(
+            "Existing motion output has no computation parameters to compare "
+            "with the track-motion recipe; it cannot be reused."
+        )
+    problems = []
+    for name, expected in _provider_motion_recipe().items():
+        if name not in parameters:
+            problems.append(f"parameters.{name} is missing (expected {expected!r})")
+        elif not _same_motion_setting(parameters[name], expected):
+            problems.append(
+                f"parameters.{name} is {parameters[name]!r} (expected {expected!r})"
+            )
+    if problems:
+        raise ProviderBehaviorChainError(
+            "Existing motion output was computed with other track-motion "
+            "settings and cannot be reused under this run name: "
+            + "; ".join(problems)
+        )
+
+
 def _motion(
     task: Mapping[str, Any], position: Any, tracking: Any, scratch: Path
 ) -> tuple[Any, dict[str, Any]]:
@@ -817,6 +877,7 @@ def _motion(
             raise ProviderBehaviorChainError(
                 "Existing motion output binds another composed authority."
             )
+        _require_reused_motion_recipe(handle)
         return handle, {
             "status": "reused",
             "run_path": handle.run_path,
@@ -826,11 +887,8 @@ def _motion(
     prepared = prepare_provider_track_motion(
         tracked,
         fps=float(task["fps"]),
-        smooth_seconds=0.05,
-        hysteresis_high_px=4.0,
-        hysteresis_low_px=2.0,
-        hysteresis_min_frames=3,
         temporal_authority=timing,
+        **_provider_motion_recipe(),
     )
     plan = plan_provider_track_motion_run(
         archive,
@@ -920,6 +978,23 @@ def _load_matching_swim_bout(
     return consolidated
 
 
+def _require_reused_swim_bout_recipe(
+    tables: SwimBoutTables,
+    writer_arguments: Sequence[str],
+) -> None:
+    """Refuse to reuse a swim-bout run detected with other settings."""
+
+    problems = swim_bout_recorded_settings_mismatches(
+        tables.run_attrs,
+        writer_arguments,
+    )
+    if problems:
+        raise ProviderBehaviorChainError(
+            "Existing swim-bout output was detected with other settings and "
+            "cannot be reused under this run name: " + "; ".join(problems)
+        )
+
+
 def _swim_bouts(
     task: Mapping[str, Any], motion: Any, scratch: Path
 ) -> tuple[SwimBoutTables, dict[str, Any]]:
@@ -927,19 +1002,6 @@ def _swim_bouts(
     outputs = task["output_runs"]
     run_name = outputs["swim_bouts"]
     target = _path(archive, "analysis/swim_bout_runs", run_name)
-    if target.exists():
-        tables = _load_matching_swim_bout(
-            archive,
-            run_name=run_name,
-            motion=motion,
-        )
-        return tables, {
-            "status": "reused",
-            "run_path": tables.run_path,
-            "lineage_hash": tables.run_attrs["lineage_hash"],
-            "content_sha256": _swim_bout_content_sha256(tables),
-            "source_motion_manifest_sha256": motion.provider_manifest_sha256,
-        }
     writer_arguments = (
         "--track-kinematics-scope",
         "provider",
@@ -947,23 +1009,22 @@ def _swim_bouts(
         outputs["motion"],
         "--track-id",
         "0",
-        "--method",
-        "peak_event",
-        "--default-level",
-        "exponential",
-        "--exponential-source-level",
-        "filtered",
-        "--exponential-tau-s",
-        "0.025",
-        "--min-peak-prominence-mm-s",
-        "4.0",
-        "--min-peak-distance-s",
-        "0.10",
-        "--peak-width-rel-height",
-        "0.98",
-        "--layout",
-        "compact_v2",
+        *swim_bout_recipe_arguments(),
     )
+    if target.exists():
+        tables = _load_matching_swim_bout(
+            archive,
+            run_name=run_name,
+            motion=motion,
+        )
+        _require_reused_swim_bout_recipe(tables, writer_arguments)
+        return tables, {
+            "status": "reused",
+            "run_path": tables.run_path,
+            "lineage_hash": tables.run_attrs["lineage_hash"],
+            "content_sha256": _swim_bout_content_sha256(tables),
+            "source_motion_manifest_sha256": motion.provider_manifest_sha256,
+        }
     result = materialize_swim_bouts(
         archive,
         scratch_root=scratch / "swim_bouts",

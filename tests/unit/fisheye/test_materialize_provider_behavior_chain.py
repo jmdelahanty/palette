@@ -11,7 +11,10 @@ import zarr
 from fisheye.analysis.detect_bouts_multi_level import (
     DEFAULT_EXPONENTIAL_SOURCE_LEVEL,
     DEFAULT_EXPONENTIAL_TAU_S,
+    main as swim_bout_writer_main,
+    swim_bout_recipe_arguments,
 )
+from fisheye.analysis_workflows.execution import track_motion_recipe_parameters
 from fisheye.analysis_workflows.execution_profiles import (
     SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
 )
@@ -72,6 +75,9 @@ from fisheye.shared.zarr_helpers import (
     consolidate_metadata_capture_expected_warnings,
 )
 from fisheye.utils import materialize_provider_behavior_chain as mod
+from tests.unit.fisheye.test_detect_bouts_multi_level import (
+    _make_track_kinematics_archive,
+)
 from tests.unit.fisheye.test_provider_swim_bout_binding import (
     _fixture as _provider_swim_bout_fixture,
 )
@@ -755,6 +761,7 @@ def test_motion_reuse_accepts_exact_composed_authority(
         temporal_authority_sha256="f" * 64,
         provider_manifest_sha256="c" * 64,
         verification_digest="d" * 64,
+        computation_record={"parameters": _recorded_motion_parameters()},
     )
     timing = SimpleNamespace(nominal_fps=250.0, sha256="f" * 64)
     monkeypatch.setattr(mod, "load_body_frame_source_handle", lambda *a, **k: object())
@@ -798,6 +805,184 @@ def test_motion_reuse_accepts_exact_composed_authority(
         "manifest_sha256": motion.provider_manifest_sha256,
         "verification_digest": motion.verification_digest,
     }
+
+
+def _recorded_motion_parameters(**changes: object) -> dict[str, object]:
+    """Computation parameters as the provider materializer records them."""
+
+    parameters: dict[str, object] = {
+        "fps": 250.0,
+        "smooth_seconds": 0.05,
+        "pixel_to_mm": 0.02,
+        "hysteresis_high_px": 4.0,
+        "hysteresis_low_px": 2.0,
+        "hysteresis_min_frames": 3,
+        "smoothing_method": "moving_average",
+        "smoothing_alignment": "causal",
+        "savgol_polyorder": 3,
+    }
+    parameters.update(changes)
+    return parameters
+
+
+def _install_motion_stage_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    existing: SimpleNamespace | None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    archive = tmp_path / "recording_analysis.zarr"
+    target = archive / "analysis" / "track_kinematics_runs" / "provider" / "motion_v1"
+    if existing is not None:
+        target.mkdir(parents=True)
+    else:
+        archive.mkdir(parents=True)
+    task = {
+        "analysis_zarr": str(archive),
+        "source_runs": {"body_frame": "body_frame_v1"},
+        "output_runs": {"motion": "motion_v1"},
+        "fps": 250.0,
+    }
+    authority = SimpleNamespace(authority_sha256="a" * 64)
+    tracked = SimpleNamespace(authority_sha256="b" * 64)
+    timing = SimpleNamespace(nominal_fps=250.0, sha256="f" * 64)
+    published = SimpleNamespace(
+        run_path="analysis/track_kinematics_runs/provider/motion_v1",
+        provider_manifest_sha256="c" * 64,
+        verification_digest="d" * 64,
+    )
+    captured: dict[str, object] = {}
+
+    def fake_prepare(bound, **kwargs):
+        assert bound is tracked
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(mod, "load_body_frame_source_handle", lambda *a, **k: object())
+    monkeypatch.setattr(
+        mod,
+        "compose_position_body_frame_motion_authority",
+        lambda *a, **k: authority,
+    )
+    monkeypatch.setattr(
+        mod,
+        "bind_position_body_frame_to_tracking",
+        lambda *a, **k: tracked,
+    )
+    monkeypatch.setattr(
+        mod,
+        "load_provider_recording_timing_authority",
+        lambda *a, **k: timing,
+    )
+    monkeypatch.setattr(
+        mod,
+        "load_provider_track_motion_source_handle",
+        lambda *a, **k: existing if existing is not None else published,
+    )
+    monkeypatch.setattr(mod, "prepare_provider_track_motion", fake_prepare)
+    monkeypatch.setattr(mod, "plan_provider_track_motion_run", lambda *a, **k: object())
+    monkeypatch.setattr(
+        mod,
+        "publish_provider_track_motion_run",
+        lambda *a, **k: {"publication": {"status": "published"}},
+    )
+    return task, captured
+
+
+def _capture_chain_motion_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> dict[str, object]:
+    task, captured = _install_motion_stage_fakes(monkeypatch, tmp_path, existing=None)
+
+    _handle, evidence = mod._motion(  # noqa: SLF001
+        task,
+        object(),
+        object(),
+        tmp_path / "scratch",
+    )
+
+    assert evidence["status"] == "published"
+    assert captured.pop("fps") == 250.0
+    assert captured.pop("temporal_authority") is not None
+    return captured
+
+
+def test_motion_publication_passes_the_shared_recipe_explicitly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    passed = _capture_chain_motion_parameters(monkeypatch, tmp_path)
+    recipe = track_motion_recipe_parameters()
+
+    # Owner decision 2026-12-02: every maintained path smooths causally.  The
+    # chain must not inherit the provider materializer's "centered" default.
+    assert passed["smoothing_alignment"] == "causal"
+    assert passed == {
+        "smooth_seconds": 0.05,
+        "hysteresis_high_px": 4.0,
+        "hysteresis_low_px": 2.0,
+        "hysteresis_min_frames": 3,
+        "smoothing_alignment": "causal",
+    }
+    assert passed == {name: recipe[name] for name in passed}
+    # hysteresis_band_policy is not yet a provider-materializer parameter.
+    assert set(recipe) - set(passed) == {"hysteresis_band_policy"}
+
+
+@pytest.mark.parametrize(
+    ("computation_record", "message"),
+    [
+        (
+            {"parameters": _recorded_motion_parameters(smoothing_alignment="centered")},
+            r"parameters\.smoothing_alignment is 'centered' \(expected 'causal'\)",
+        ),
+        (
+            {"parameters": _recorded_motion_parameters(smooth_seconds=0.1)},
+            r"parameters\.smooth_seconds is 0\.1 \(expected 0\.05\)",
+        ),
+        (
+            {"parameters": _recorded_motion_parameters(hysteresis_high_px=None)},
+            r"parameters\.hysteresis_high_px is None \(expected 4\.0\)",
+        ),
+        (
+            {
+                "parameters": {
+                    name: value
+                    for name, value in _recorded_motion_parameters().items()
+                    if name != "smoothing_alignment"
+                }
+            },
+            r"parameters\.smoothing_alignment is missing \(expected 'causal'\)",
+        ),
+        ({}, "no computation parameters to compare"),
+        (None, "no computation parameters to compare"),
+    ],
+)
+def test_motion_reuse_rejects_other_or_unrecorded_track_motion_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    computation_record: dict[str, object] | None,
+    message: str,
+) -> None:
+    existing = SimpleNamespace(
+        run_path="analysis/track_kinematics_runs/provider/motion_v1",
+        source_authority_sha256="a" * 64,
+        tracked_input_sha256="b" * 64,
+        temporal_authority_sha256="f" * 64,
+        provider_manifest_sha256="c" * 64,
+        verification_digest="d" * 64,
+        computation_record=computation_record,
+    )
+    task, captured = _install_motion_stage_fakes(
+        monkeypatch,
+        tmp_path,
+        existing=existing,
+    )
+
+    with pytest.raises(mod.ProviderBehaviorChainError, match=message):
+        mod._motion(task, object(), object(), tmp_path / "scratch")  # noqa: SLF001
+    assert captured == {}, "a refused reuse must not recompute under the same name"
 
 
 def test_epoch_summary_uses_physical_filtered_speed(
@@ -937,6 +1122,136 @@ def test_chain_swim_bout_exponential_response_is_the_reviewed_025_filtered(
         DEFAULT_EXPONENTIAL_SOURCE_LEVEL
     )
     assert "0.25" not in arguments
+
+
+def _real_swim_bout_run_attrs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    writer_arguments: tuple[str, ...],
+) -> dict[str, object]:
+    """Attrs of a run written by the real detector with these arguments."""
+
+    writer_root = tmp_path / "writer"
+    writer_root.mkdir()
+    zarr_path = _make_track_kinematics_archive(writer_root, monkeypatch)
+    assert (
+        swim_bout_writer_main(
+            [
+                str(zarr_path),
+                "--run-name",
+                "bouts",
+                "--track-kinematics-run",
+                "tk_1",
+                *writer_arguments,
+            ]
+        )
+        == 0
+    )
+    run = zarr.open_group(str(zarr_path), mode="r")["analysis/swim_bout_runs/bouts"]
+    return json.loads(json.dumps(dict(run.attrs)))
+
+
+def _reuse_existing_swim_bout_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    run_attrs: dict[str, object],
+) -> dict[str, object]:
+    archive = tmp_path / "recording_analysis.zarr"
+    (archive / "analysis" / "swim_bout_runs" / "bouts_v2").mkdir(parents=True)
+    motion, tables = _provider_swim_bout_fixture()
+    tables.run_attrs = {**run_attrs, "lineage_hash": "9" * 64}
+    monkeypatch.setattr(
+        mod,
+        "materialize_swim_bouts",
+        lambda *a, **k: pytest.fail("an existing run must never be rewritten"),
+    )
+    monkeypatch.setattr(mod, "_load_matching_swim_bout", lambda *a, **k: tables)
+    monkeypatch.setattr(mod, "_swim_bout_content_sha256", lambda value: "e" * 64)
+    task = {
+        "analysis_zarr": str(archive),
+        "output_runs": {"motion": "motion_v2", "swim_bouts": "bouts_v2"},
+    }
+    _tables, evidence = mod._swim_bouts(  # noqa: SLF001
+        task,
+        motion,
+        tmp_path / "scratch",
+    )
+    return evidence
+
+
+def test_swim_bout_reuse_accepts_a_run_recorded_with_the_recipe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    attrs = _real_swim_bout_run_attrs(
+        tmp_path,
+        monkeypatch,
+        swim_bout_recipe_arguments(),
+    )
+
+    evidence = _reuse_existing_swim_bout_run(monkeypatch, tmp_path, attrs)
+
+    assert evidence["status"] == "reused"
+
+
+def test_swim_bout_reuse_refuses_a_run_recorded_with_the_025_typo(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Runs like the stored Phase C goodbatbadbat bouts stay readable, not reusable."""
+
+    attrs = _real_swim_bout_run_attrs(
+        tmp_path,
+        monkeypatch,
+        swim_bout_recipe_arguments(exponential_tau_s=0.25),
+    )
+
+    with pytest.raises(
+        mod.ProviderBehaviorChainError,
+        match=(
+            r"detected with other settings and cannot be reused under this run "
+            r"name: parameters\.exponential_tau_s is 0\.25 \(expected 0\.025\)"
+        ),
+    ):
+        _reuse_existing_swim_bout_run(monkeypatch, tmp_path, attrs)
+
+
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        (("parameters",), "parameters record is missing"),
+        (
+            ("parameters", "exponential_tau_s"),
+            r"parameters\.exponential_tau_s is missing \(expected 0\.025\)",
+        ),
+        (
+            ("swim_bout_algorithm_contract",),
+            "swim_bout_algorithm_contract is missing",
+        ),
+        (
+            ("swim_bout_algorithm_contract_sha256",),
+            "swim_bout_algorithm_contract_sha256 is missing",
+        ),
+    ],
+)
+def test_swim_bout_reuse_refuses_a_run_missing_recorded_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    missing: tuple[str, ...],
+    message: str,
+) -> None:
+    attrs = _real_swim_bout_run_attrs(
+        tmp_path,
+        monkeypatch,
+        swim_bout_recipe_arguments(),
+    )
+    node = attrs
+    for key in missing[:-1]:
+        node = node[key]
+    del node[missing[-1]]
+
+    with pytest.raises(mod.ProviderBehaviorChainError, match=message):
+        _reuse_existing_swim_bout_run(monkeypatch, tmp_path, attrs)
 
 
 def test_legacy_epoch_reuse_rejects_another_stimulus_source(
