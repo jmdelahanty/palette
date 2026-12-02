@@ -436,10 +436,6 @@ def _swim_bout_command(plan: ArchivePlan, args: argparse.Namespace) -> list[str]
             peak_width_rel_height=args.peak_width_rel_height,
             min_bout_duration=args.min_bout_duration_s,
         ),
-        "--min-gap-duration",
-        str(args.min_gap_duration_s),
-        "--gap-merge-policy",
-        "sampled_frame_gap",
     ]
     return cmd
 
@@ -715,7 +711,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-peak-distance-s", type=float, default=DEFAULT_MIN_PEAK_DISTANCE_S)
     parser.add_argument("--peak-width-rel-height", type=float, default=DEFAULT_PEAK_WIDTH_REL_HEIGHT)
     parser.add_argument("--min-bout-duration-s", type=float, default=DEFAULT_MIN_BOUT_DURATION_S)
-    parser.add_argument("--min-gap-duration-s", type=float, default=0.1)
+    parser.add_argument(
+        "--min-gap-duration-s",
+        type=float,
+        default=None,
+        help=(
+            "Refused. This pipeline runs peak_event detection, which never "
+            "merges bouts across gaps; the option used to be forwarded and "
+            "silently ignored."
+        ),
+    )
     parser.add_argument("--pre-window-s", type=float, default=0.05)
     parser.add_argument("--post-window-s", type=float, default=0.05)
     parser.add_argument("--physical-active-threshold-mm-s", type=float, default=0.01)
@@ -733,6 +738,12 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.min_gap_duration_s is not None:
+        parser.error(
+            "--min-gap-duration-s is not supported: this pipeline runs "
+            "peak_event detection, which never merges bouts across gaps "
+            "(recorded as gap_merge='not_applied')."
+        )
     dry_run = not bool(args.apply)
 
     root_inputs = _zarr_paths_from_report(args.roots_from_report) if args.roots_from_report else args.roots

@@ -4,7 +4,9 @@ The core analysis workflow, the provider behavior chain, and the movement/bout
 batch pipeline must run the same detector and track-motion settings.  The
 golden command lines below were captured from the core workflow at
 ``origin/main`` db51627a1, before its literals were replaced by the shared
-recipes, and pin that the replacement left its command text unchanged.
+recipes, and pin that the replacement left its command text unchanged.  The
+only later difference is the removal of the gap-merge arguments that the
+``peak_event`` method never applied.
 """
 
 from __future__ import annotations
@@ -46,6 +48,11 @@ _GOLDEN_SWIM_BOUT_DETECTION = (
     "--peak-event-boundary-mode relative_prominence_width "
     "--shape-split-policy none --min-bout-duration 0.05 "
     "--min-gap-duration 0.1 --gap-merge-policy sampled_frame_gap"
+)
+# origin/main passed these to peak_event, which ignored them.  The writer now
+# refuses them, and omitting them records the identical parameters.
+_REMOVED_PEAK_EVENT_GAP_ARGUMENTS = (
+    " --min-gap-duration 0.1 --gap-merge-policy sampled_frame_gap"
 )
 _GOLDEN_CORE_COMMANDS = {
     ("swim_bouts", "tk_a", False): (
@@ -179,10 +186,63 @@ def _parsed_recipe_values(writer_arguments: tuple[str, ...]) -> dict[str, object
 
 
 @pytest.mark.parametrize("key", sorted(_GOLDEN_CORE_COMMANDS, key=repr))
-def test_core_workflow_command_lines_are_byte_identical_to_main(
+def test_core_workflow_command_lines_match_main_minus_ignored_gap_arguments(
     key: tuple[str, str | None, bool],
 ) -> None:
-    assert " ".join(_core_command(*key)) == _GOLDEN_CORE_COMMANDS[key]
+    golden = _GOLDEN_CORE_COMMANDS[key]
+    is_swim_bouts = key[0] == "swim_bouts"
+
+    assert golden.count(_REMOVED_PEAK_EVENT_GAP_ARGUMENTS) == int(is_swim_bouts)
+    assert " ".join(_core_command(*key)) == golden.replace(
+        _REMOVED_PEAK_EVENT_GAP_ARGUMENTS,
+        "",
+    )
+
+
+def test_no_orchestrator_passes_gap_merge_arguments_to_peak_event(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _batch_motion, batch_bouts = _batch_commands([])
+    commands = {
+        "core workflow": _core_command("swim_bouts", "tk_a", False),
+        "core workflow (canary)": _core_command("swim_bouts", "tk_a", True),
+        "core workflow (provider motion)": _core_command(
+            "swim_bouts", "provider/motion_v2", True
+        ),
+        "provider behavior chain": _capture_chain_swim_bout_writer_arguments(
+            monkeypatch, tmp_path
+        ),
+        "movement/bout batch pipeline": tuple(batch_bouts),
+    }
+
+    for name, command in commands.items():
+        assert command[command.index("--method") + 1] == "peak_event", name
+        for flag in ("--min-gap-duration", "--min-gap-frames", "--gap-merge-policy"):
+            assert flag not in command, (name, flag)
+        # The writer accepts exactly what each orchestrator now passes.
+        writer_arguments = (
+            _writer_arguments(command) if "--" in command else command
+        )
+        parsed = bout_writer._build_parser().parse_args(  # noqa: SLF001
+            ["recording_analysis.zarr", *writer_arguments]
+        )
+        bout_writer._require_no_gap_merge_request_for_peak_event(  # noqa: SLF001
+            parsed.method,
+            min_gap_duration_s=parsed.min_gap_duration,
+            min_gap_frames=parsed.min_gap_frames,
+            gap_merge_policy=parsed.gap_merge_policy,
+        )
+
+
+def test_batch_pipeline_refuses_the_gap_option_it_used_to_ignore(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        batch.main(["--min-gap-duration-s", "0.1", "/definitely/missing/root"])
+
+    assert error.value.code == 2
+    assert "never merges bouts across gaps" in capsys.readouterr().err
 
 
 def test_three_orchestrators_pass_identical_swim_bout_recipe_arguments(

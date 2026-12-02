@@ -137,6 +137,8 @@ DEFAULT_PEAK_WIDTH_REL_HEIGHT = 0.98
 DEFAULT_PEAK_EVENT_BOUNDARY_MODE = "relative_prominence_width"
 DEFAULT_SHAPE_SPLIT_POLICY = "none"
 DEFAULT_MIN_BOUT_DURATION_S = 0.05
+DEFAULT_MIN_GAP_DURATION_S = 0.1
+DEFAULT_GAP_MERGE_POLICY = "sampled_frame_gap"
 TRACK_KINEMATICS_SCOPE_CHOICES = ("offline", "provider")
 BOUNDARY_MODES = ("threshold", "local_minimum")
 GAP_MERGE_POLICIES = ("sampled_frame_gap", "interpolated_core_gap")
@@ -2929,6 +2931,42 @@ def _require_finite_default_detector_signal(
     return finite_count
 
 
+def _require_no_gap_merge_request_for_peak_event(
+    method: str,
+    *,
+    min_gap_duration_s: Optional[float],
+    min_gap_frames: Optional[int],
+    gap_merge_policy: Optional[str],
+) -> None:
+    """Refuse gap-merge arguments that ``peak_event`` would silently ignore.
+
+    ``peak_event`` keeps one event per accepted peak and records
+    ``gap_merge: "not_applied"`` in its algorithm contract.  A caller that
+    supplies a gap-merge value or policy is asking for merging that will not
+    happen, so the request fails instead of producing a run whose recorded
+    arguments suggest otherwise.  Callers that supply nothing are unaffected.
+    """
+
+    if method != "peak_event":
+        return
+    supplied = [
+        name
+        for name, value in (
+            ("min_gap_duration_s (--min-gap-duration)", min_gap_duration_s),
+            ("min_gap_frames (--min-gap-frames)", min_gap_frames),
+            ("gap_merge_policy (--gap-merge-policy)", gap_merge_policy),
+        )
+        if value is not None
+    ]
+    if supplied:
+        raise ValueError(
+            "peak_event detection never merges bouts across gaps (its contract "
+            "records gap_merge='not_applied'); remove the gap-merge argument(s) "
+            + ", ".join(supplied)
+            + " or choose the threshold or peak method."
+        )
+
+
 def detect_and_save_bouts(
     zarr_path: Path,
     run_name: Optional[str],
@@ -2944,9 +2982,9 @@ def detect_and_save_bouts(
     min_peak_height: Optional[float] = None,
     rel_height: float = 0.9,
     min_bout_duration_s: float = DEFAULT_MIN_BOUT_DURATION_S,
-    min_gap_duration_s: float = 0.1,
+    min_gap_duration_s: Optional[float] = None,
     min_gap_frames: Optional[int] = None,
-    gap_merge_policy: str = "sampled_frame_gap",
+    gap_merge_policy: Optional[str] = None,
     min_peak_height_mm_s: Optional[float] = None,
     min_peak_prominence_mm_s: Optional[float] = DEFAULT_MIN_PEAK_PROMINENCE_MM_S,
     min_peak_distance_s: float = DEFAULT_MIN_PEAK_DISTANCE_S,
@@ -2985,13 +3023,18 @@ def detect_and_save_bouts(
             (0.7-1.0) capture more of the bout tail (default: 0.9)
         min_bout_duration_s: Minimum bout duration
         min_gap_duration_s: Minimum gap between bouts, resolved to frames with
-            ceiling when min_gap_frames is not provided.
+            ceiling when min_gap_frames is not provided.  ``None`` (not
+            supplied) resolves to DEFAULT_MIN_GAP_DURATION_S.
         min_gap_frames: Explicit minimum gap in frames. Overrides
             min_gap_duration_s when provided.
         gap_merge_policy: Rule for merging threshold-separated segments.
             "sampled_frame_gap" uses sampled below-threshold frame counts.
             "interpolated_core_gap" uses interpolated core threshold crossing
             times when available and falls back to sampled frames otherwise.
+            ``None`` (not supplied) resolves to DEFAULT_GAP_MERGE_POLICY.
+            The ``peak_event`` method never merges bouts across gaps, so
+            supplying any of these three gap-merge arguments with it is
+            refused instead of being silently ignored.
         min_peak_height_mm_s: Minimum absolute peak height in mm/s for
             peak_event mode.
         min_peak_prominence_mm_s: Minimum peak prominence in mm/s for
@@ -3026,6 +3069,18 @@ def detect_and_save_bouts(
     Returns:
         The run name used (either provided or auto-generated)
     """
+    _require_no_gap_merge_request_for_peak_event(
+        method,
+        min_gap_duration_s=min_gap_duration_s,
+        min_gap_frames=min_gap_frames,
+        gap_merge_policy=gap_merge_policy,
+    )
+    # The recorded gap-merge defaults are unchanged for callers that do not
+    # supply them, including peak_event runs, which record them as inactive.
+    if min_gap_duration_s is None:
+        min_gap_duration_s = DEFAULT_MIN_GAP_DURATION_S
+    if gap_merge_policy is None:
+        gap_merge_policy = DEFAULT_GAP_MERGE_POLICY
     default_level_key = normalize_speed_level(default_level)
     exponential_source_key = normalize_speed_level(exponential_source_level)
     if exponential_source_key == "speed_exponential":
@@ -3988,6 +4043,13 @@ def swim_bout_recorded_settings_for_arguments(
             "Recorded swim-bout settings are defined for the maintained "
             f"peak_event recipe only, got method {args.method!r}."
         )
+    # Arguments the writer would refuse record nothing.
+    _require_no_gap_merge_request_for_peak_event(
+        args.method,
+        min_gap_duration_s=args.min_gap_duration,
+        min_gap_frames=args.min_gap_frames,
+        gap_merge_policy=args.gap_merge_policy,
+    )
     return {
         "method": args.method,
         "default_level": normalize_speed_level(args.default_level),
@@ -4342,11 +4404,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--min-gap-duration',
         type=float,
-        default=0.1,
+        default=None,
         help=(
             'Minimum gap between bouts in seconds. Resolved to frames with '
             'ceil(seconds * fps) unless --min-gap-frames is provided '
-            '(default: 0.1).'
+            f'(default: {DEFAULT_MIN_GAP_DURATION_S}). Refused with --method '
+            'peak_event, which never merges bouts across gaps.'
         ),
     )
 
@@ -4354,19 +4417,23 @@ def _build_parser() -> argparse.ArgumentParser:
         '--min-gap-frames',
         type=int,
         default=None,
-        help='Explicit minimum gap between bouts in frames. Overrides --min-gap-duration.',
+        help=(
+            'Explicit minimum gap between bouts in frames. Overrides '
+            '--min-gap-duration. Refused with --method peak_event.'
+        ),
     )
 
     parser.add_argument(
         '--gap-merge-policy',
         type=str,
         choices=GAP_MERGE_POLICIES,
-        default='sampled_frame_gap',
+        default=None,
         help=(
             'How threshold-separated segments are merged. sampled_frame_gap '
             'uses resolved below-threshold frame counts. interpolated_core_gap '
             'uses interpolated core threshold-crossing times when available '
-            'and falls back to sampled frame gaps otherwise. Default: sampled_frame_gap.'
+            'and falls back to sampled frame gaps otherwise. Default: '
+            f'{DEFAULT_GAP_MERGE_POLICY}. Refused with --method peak_event.'
         ),
     )
 

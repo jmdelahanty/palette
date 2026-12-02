@@ -231,3 +231,166 @@ def test_recorded_setting_comparison_is_type_strict() -> None:
     assert same(None, None)
     assert not same(0.0, None)
     assert not same(float("nan"), 4.0)
+
+
+# --- peak_event refuses gap-merge arguments it would otherwise ignore --------
+
+
+@pytest.mark.parametrize(
+    ("gap_arguments", "named"),
+    [
+        ({"min_gap_duration_s": 0.1}, "--min-gap-duration"),
+        ({"min_gap_duration_s": 0.0}, "--min-gap-duration"),
+        ({"min_gap_frames": 3}, "--min-gap-frames"),
+        ({"gap_merge_policy": "sampled_frame_gap"}, "--gap-merge-policy"),
+        ({"gap_merge_policy": "interpolated_core_gap"}, "--gap-merge-policy"),
+    ],
+)
+def test_peak_event_writer_refuses_supplied_gap_merge_arguments(
+    tmp_path: Path,
+    gap_arguments: dict[str, object],
+    named: str,
+) -> None:
+    missing_archive = tmp_path / "never_opened_analysis.zarr"
+
+    with pytest.raises(ValueError, match="never merges bouts across gaps") as error:
+        mod.detect_and_save_bouts(
+            zarr_path=missing_archive,
+            run_name="bouts",
+            method="peak_event",
+            **gap_arguments,
+        )
+
+    assert named in str(error.value)
+    assert not missing_archive.exists()
+
+
+@pytest.mark.parametrize(
+    "gap_argv",
+    [
+        ("--min-gap-duration", "0.1"),
+        ("--min-gap-frames", "6"),
+        ("--gap-merge-policy", "sampled_frame_gap"),
+        ("--min-gap-duration", "0.1", "--gap-merge-policy", "sampled_frame_gap"),
+    ],
+)
+def test_peak_event_cli_refuses_supplied_gap_merge_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gap_argv: tuple[str, ...],
+) -> None:
+    zarr_path = _make_track_kinematics_archive(tmp_path, monkeypatch)
+
+    with pytest.raises(ValueError, match="never merges bouts across gaps"):
+        mod.main(
+            [
+                str(zarr_path),
+                "--run-name",
+                "bouts",
+                "--track-kinematics-run",
+                "tk_1",
+                *mod.swim_bout_recipe_arguments(),
+                *gap_argv,
+            ]
+        )
+
+    root = zarr.open_group(str(zarr_path), mode="r")
+    assert "swim_bout_runs" not in root["analysis"]
+
+
+def test_recorded_settings_refuse_arguments_the_writer_would_refuse() -> None:
+    with pytest.raises(ValueError, match="never merges bouts across gaps"):
+        mod.swim_bout_recorded_settings_for_arguments(
+            (*mod.swim_bout_recipe_arguments(), "--min-gap-duration", "0.1")
+        )
+
+
+def test_cli_passes_unsupplied_gap_merge_arguments_as_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    zarr_path = tmp_path / "recording_analysis.zarr"
+    zarr_path.mkdir()
+    monkeypatch.setattr(
+        mod,
+        "detect_and_save_bouts",
+        lambda **kwargs: captured.update(kwargs) or "bouts",
+    )
+
+    assert mod.main([str(zarr_path)]) == 0
+
+    assert captured["method"] == "peak_event"
+    assert captured["min_gap_duration_s"] is None
+    assert captured["min_gap_frames"] is None
+    assert captured["gap_merge_policy"] is None
+
+
+def test_default_peak_event_run_still_records_inactive_gap_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting the arguments records exactly what passing 0.1 used to record."""
+
+    attrs = _write_run(tmp_path, monkeypatch, mod.swim_bout_recipe_arguments())
+
+    for record in (attrs, attrs["parameters"], attrs["provenance"]["parameters"]):
+        assert record["min_gap_duration_s"] == 0.1
+        assert record["min_gap_frames"] is None
+        assert record["resolved_min_gap_frames"] == 10
+        assert record["gap_merge_policy"] == "sampled_frame_gap"
+        assert record["gap_merge_policy_active"] is False
+        assert record["gap_merge_min_gap_duration_s"] == 0.1
+    assert (
+        attrs["swim_bout_algorithm_contract"]["active_detection"]["gap_merge"]
+        == "not_applied"
+    )
+
+
+@pytest.mark.parametrize("method", ["threshold", "peak"])
+def test_gap_merging_methods_keep_their_defaults_and_explicit_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+) -> None:
+    defaulted = _write_run(
+        tmp_path / "defaulted",
+        monkeypatch,
+        ("--method", method, "--default-level", "filtered"),
+    )
+    explicit = _write_run(
+        tmp_path / "explicit",
+        monkeypatch,
+        (
+            "--method",
+            method,
+            "--default-level",
+            "filtered",
+            "--min-gap-duration",
+            "0.03",
+            "--gap-merge-policy",
+            "sampled_frame_gap",
+        ),
+    )
+
+    assert defaulted["parameters"]["min_gap_duration_s"] == 0.1
+    assert defaulted["parameters"]["gap_merge_policy"] == "sampled_frame_gap"
+    assert defaulted["parameters"]["gap_merge_policy_active"] is True
+    assert explicit["parameters"]["min_gap_duration_s"] == 0.03
+    assert explicit["parameters"]["resolved_min_gap_frames"] == 3
+    assert explicit["parameters"]["gap_merge_policy_active"] is True
+
+
+def test_historical_peak_event_gap_values_do_not_affect_the_settings_comparison(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Older runs recorded whatever gap value the caller passed; it was never applied."""
+
+    arguments = mod.swim_bout_recipe_arguments()
+    historical = _write_run(tmp_path, monkeypatch, arguments)
+    historical["min_gap_duration_s"] = 0.3
+    historical["parameters"]["min_gap_duration_s"] = 0.3
+    historical["parameters"]["resolved_min_gap_frames"] = 30
+
+    assert mod.swim_bout_recorded_settings_mismatches(historical, arguments) == []
