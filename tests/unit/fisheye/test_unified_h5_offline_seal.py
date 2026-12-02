@@ -1,9 +1,11 @@
 """A Citrus offline seal is never admitted (agent-contracts ac#144, 0af4ca51).
 
 The status check already refuses the sealed witness (session_status FAILED).
-These tests show the seal refusal does work of its own: the pinned COMPLETE
-``base`` fixture with an offline seal group added is admitted by every other
-gate, and only this check refuses it.
+The empty-group case shows the seal refusal does work of its own: the pinned
+COMPLETE ``base`` fixture with an empty offline seal group is admitted by every
+other gate, and only this check refuses it. The real seal group and a dangling
+link are also refused by later gates (dependency graph, internal links); those
+cases pin that admission reports the seal first.
 """
 
 from __future__ import annotations
