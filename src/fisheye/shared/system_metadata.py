@@ -200,8 +200,9 @@ def get_git_info(repo_path: Optional[Path] = None) -> Dict[str, Any]:
     In a container image (source tree without ``.git`` and an accepted
     ``IDENTITY.json``) the baked commit is returned for Palette's own tree and
     git is not consulted, neither there nor in the working directory.
-    ``code_identity_source`` is ``"image_identity"`` on that path only; a git
-    answer keeps its existing keys. An image has no branch and no remote, so
+    The keys are the ones a git answer has, so consumers that require that
+    exact set keep working; run provenance says which source answered
+    (``code_identity_source``). An image has no branch and no remote, so
     ``branch`` and ``remote_url`` carry this function's existing "no value"
     strings, ``DETACHED`` and ``unknown``.
     """
@@ -216,7 +217,6 @@ def get_git_info(repo_path: Optional[Path] = None) -> Dict[str, Any]:
             'is_dirty': False,
             'dirty_files': [],
             'remote_url': 'unknown',
-            'code_identity_source': 'image_identity',
         }
 
     if repo_path is None:

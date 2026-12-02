@@ -28,7 +28,7 @@ REAL_IMAGE = Path("/groups/johnson/johnsonlab/jeremy/images/palette/palette-f8cc
 REAL_IMAGE_SHA256 = "6e816e41027d60ad566d789742f45f908e4bb6f950fa138976f452191e99026c"
 
 # What the script needs from the node besides bash, python3 and a runtime.
-NODE_TOOLS = ("bash", "python3", "sha256sum", "cut", "mkdir", "rm", "grep", "sort", "hostname", "id")
+NODE_TOOLS = ("bash", "python3", "sha256sum", "cut", "mkdir", "rm", "grep", "sort", "hostname", "id", "cp")
 
 AWKWARD_ARGUMENT = "print('a b'); $(touch INJECTED) `touch INJECTED` \"x\" ; touch INJECTED"
 AWKWARD_VALUE = "it's; $(touch INJECTED) a,b && touch INJECTED"
@@ -37,7 +37,12 @@ FAKE_RUNTIME = """#!/bin/bash
 if [ "$1" = "--version" ]; then echo "apptainer version 0.0-fake"; exit 0; fi
 python3 - "$FAKE_RUNTIME_LOG" "$@" <<'PY'
 import json, os, sys
-json.dump({"argv": sys.argv[2:], "env": dict(os.environ)}, open(sys.argv[1], "w"))
+scratch = [a.split(":")[0] for a in sys.argv if a.endswith(":/scratchtmp:rw")]
+try:
+    seen = open(os.path.join(scratch[0], "container_invocation.json")).read()
+except (IndexError, OSError):
+    seen = None
+json.dump({"argv": sys.argv[2:], "env": dict(os.environ), "record_seen": seen}, open(sys.argv[1], "w"))
 PY
 exit "${FAKE_RUNTIME_EXIT:-0}"
 """
@@ -181,16 +186,20 @@ def test_script_runs_the_command_and_records_the_invocation(tmp_path: Path) -> N
         "TMPDIR": "/scratchtmp",
         "PALETTE_IMAGE_SHA256": IMAGE_SHA256,
         "PALETTE_CONTAINER_RUNTIME_VERSION": "apptainer version 0.0-fake",
+        "PALETTE_CONTAINER_INVOCATION_RECORD": "/scratchtmp/container_invocation.json",
         "PALETTE_IMAGE_REF": AWKWARD_VALUE,
         "OMP_NUM_THREADS": "4",
     }
 
     record = json.loads((out / "container_invocation.4242.0.json").read_text())
     assert set(record) == {
-        "schema", "written_utc", "runtime", "image", "command", "mounts", "home",
+        "schema", "record_path", "written_utc", "runtime", "image", "command", "mounts", "home",
         "passed_variable_names", "environment_set", "scheduler", "host", "gpu", "user",
     }
     assert record["schema"] == CONTAINER_INVOCATION_SCHEMA == "palette.container_invocation.v1"
+    assert record["record_path"] == str(out / "container_invocation.4242.0.json")
+    # The command saw the same record, byte for byte, in job scratch.
+    assert runtime["record_seen"] == (out / "container_invocation.4242.0.json").read_text()
     assert record["runtime"]["name"] == "apptainer"
     assert record["runtime"]["version"] == "apptainer version 0.0-fake"
     assert record["command"] == [record["runtime"]["binary"], *runtime["argv"]]
@@ -215,7 +224,8 @@ def test_script_runs_the_command_and_records_the_invocation(tmp_path: Path) -> N
         name: inside[name]
         for name in (
             "YOLO_CONFIG_DIR", "MPLCONFIGDIR", "TMPDIR", "PALETTE_IMAGE_SHA256",
-            "PALETTE_CONTAINER_RUNTIME_VERSION", "PALETTE_IMAGE_REF", "OMP_NUM_THREADS",
+            "PALETTE_CONTAINER_RUNTIME_VERSION", "PALETTE_CONTAINER_INVOCATION_RECORD",
+            "PALETTE_IMAGE_REF", "OMP_NUM_THREADS",
         )
     }
     assert record["scheduler"] == {

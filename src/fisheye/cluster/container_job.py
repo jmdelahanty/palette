@@ -12,7 +12,9 @@ What the script does, in order:
    ``home``, and removes it on exit;
 2. finds ``apptainer`` or ``singularity`` and hashes the image;
 3. writes the record (``palette.container_invocation.v1``) into the output
-   directory;
+   directory and copies it into job scratch, where the command reads it at
+   ``$PALETTE_CONTAINER_INVOCATION_RECORD`` so that run provenance carries the
+   whole record inside the store it writes (``container.invocation``);
 4. refuses to run when the image sha256 differs from the expected one;
 5. runs the command with ``--cleanenv`` and a scratch home, writes its exit
    code to the exit-code file and exits with it.
@@ -71,7 +73,10 @@ WRAPPER_ENVIRONMENT_NAMES = (
     "TMPDIR",
     "PALETTE_IMAGE_SHA256",
     "PALETTE_CONTAINER_RUNTIME_VERSION",
+    "PALETTE_CONTAINER_INVOCATION_RECORD",
 )
+# Where the container reads the record; run provenance embeds it from there.
+CONTAINER_RECORD_PATH = CONTAINER_SCRATCH + "/container_invocation.json"
 # Host variables passed through --cleanenv by name.
 PASSED_VARIABLE_PATTERN = r"^(LSB_[A-Za-z0-9_]+|LS_JOBPID|CUDA_VISIBLE_DEVICES)$"
 
@@ -195,6 +200,7 @@ except OSError:
 devices, gpu_reason = gpu()
 record = {
     "schema": schema,
+    "record_path": record_path,
     "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "runtime": {
         "name": os.path.basename(runtime_bin),
@@ -375,6 +381,7 @@ def render_container_job_script(
         f"set_env TMPDIR {q(CONTAINER_SCRATCH)}",
         'set_env PALETTE_IMAGE_SHA256 "$ACTUAL_SHA256"',
         'set_env PALETTE_CONTAINER_RUNTIME_VERSION "$RUNTIME_VERSION"',
+        f"set_env PALETTE_CONTAINER_INVOCATION_RECORD {q(CONTAINER_RECORD_PATH)}",
         *[f"set_env {q(name)} {q(value)}" for name, value in environment],
         "",
         'MOUNT_SOURCES=("$SCRATCH"' + "".join(f" {q(source)}" for source in bind_sources) + ")",
@@ -402,6 +409,9 @@ def render_container_job_script(
         _RECORD_WRITER,
         _HEREDOC_TAG,
         f'[ $? -eq 0 ] || {{ echo "cannot write $RECORD" >&2; exit {EXIT_RECORD_FAILED}; }}',
+        "# The in-container copy; run provenance embeds it in the store it writes.",
+        f'cp "$RECORD" "$SCRATCH"/{q(PurePosixPath(CONTAINER_RECORD_PATH).name)} || '
+        f'{{ echo "cannot copy $RECORD into $SCRATCH" >&2; exit {EXIT_RECORD_FAILED}; }}',
         "",
         '[ -n "$ACTUAL_SHA256" ] && [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ] || '
         '{ echo "image sha256 mismatch: got \'$ACTUAL_SHA256\', expected \'$EXPECTED_SHA256\'" >&2; '

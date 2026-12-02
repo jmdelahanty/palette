@@ -35,6 +35,8 @@ CONTAINER_DECLARED_ENV_VARS = (
     "PALETTE_IMAGE_REF",
     "PALETTE_CONTAINER_RUNTIME_VERSION",
 )
+CONTAINER_INVOCATION_RECORD_ENV_VAR = "PALETTE_CONTAINER_INVOCATION_RECORD"
+CONTAINER_INVOCATION_MAX_BYTES = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -222,6 +224,41 @@ def scheduler_context() -> dict[str, Any]:
     return out
 
 
+def container_invocation() -> dict[str, Any]:
+    """Return the launcher's invocation record for embedding, or nothing.
+
+    The job wrapper (``fisheye.cluster.container_job``) writes the record
+    outside the container and names its in-container copy in
+    ``PALETTE_CONTAINER_INVOCATION_RECORD``. The whole record is embedded so
+    the store a run writes carries how its container was started. A named
+    record that cannot be read is reported, never raised.
+    """
+
+    record_path = os.environ.get(CONTAINER_INVOCATION_RECORD_ENV_VAR)
+    if not record_path:
+        return {}
+    try:
+        raw = Path(record_path).read_bytes()
+        if len(raw) > CONTAINER_INVOCATION_MAX_BYTES:
+            raise ValueError(f"record is {len(raw)} bytes")
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise ValueError("record is not a JSON object")
+    except Exception as exc:
+        return {
+            "invocation_unavailable_reason": f"{record_path}: {type(exc).__name__}: {exc}"
+        }
+    return {
+        "invocation": {
+            "source": "launcher_record",
+            "verified_in_process": False,
+            "read_from": record_path,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "record": json_ready(record),
+        }
+    }
+
+
 def container_context() -> dict[str, Any]:
     """Return container identity, or an empty mapping outside a container.
 
@@ -244,6 +281,7 @@ def container_context() -> dict[str, Any]:
         if identity is None and runtime is None:
             return {}
         return {
+            **container_invocation(),
             "runtime": runtime,
             "image_path": image_path or None,
             "image_identity": json_ready(identity) if identity is not None else None,

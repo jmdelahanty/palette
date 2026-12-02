@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -509,6 +510,40 @@ def test_container_block_records_apptainer_and_launcher_declared_values(
     }
 
 
+def test_container_block_embeds_the_launcher_invocation_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _image_source_root(tmp_path, monkeypatch, _image_identity())
+    monkeypatch.setenv("APPTAINER_CONTAINER", "/images/palette.sif")
+    record = {"schema": "palette.container_invocation.v1", "command": ["apptainer", "exec"]}
+    record_path = tmp_path / "container_invocation.json"
+    raw = json.dumps(record, indent=1).encode() + b"\n"
+    record_path.write_bytes(raw)
+    monkeypatch.setenv("PALETTE_CONTAINER_INVOCATION_RECORD", str(record_path))
+
+    payload = build_writer_run_provenance(command="unit", params={}, cwd=root)
+
+    assert payload["container"]["invocation"] == {
+        "source": "launcher_record",
+        "verified_in_process": False,
+        "read_from": str(record_path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "record": record,
+    }
+    assert validate_run_provenance(payload).valid is True
+
+    # A named record that cannot be used is reported and never blocks the run.
+    for bad in (b"not json", b"[1]"):
+        record_path.write_bytes(bad)
+        container = run_provenance_module.container_context()
+        assert "invocation" not in container
+        assert str(record_path) in container["invocation_unavailable_reason"]
+    record_path.unlink()
+    container = run_provenance_module.container_context()
+    assert "FileNotFoundError" in container["invocation_unavailable_reason"]
+    assert container["image_identity"] == _image_identity()
+
+
 def test_container_block_detects_runtimes_without_an_image_identity(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -659,7 +694,6 @@ def test_get_git_info_reports_the_image_identity(tmp_path: Path, monkeypatch) ->
         "is_dirty": False,
         "dirty_files": [],
         "remote_url": "unknown",
-        "code_identity_source": "image_identity",
     }
 
     # No directory requested: the working directory's checkout is not consulted.
