@@ -119,3 +119,122 @@ class TestSystemInfo:
         assert summary["environment_name"] == "palette-py311"
         assert summary["conda_default_env"] == "base"
         assert summary["python_executable"] == sys.executable
+
+
+class TestImportedVersionsAndEnvironmentIdentity:
+    """Provenance must not trust package metadata alone."""
+
+    def test_imported_versions_lists_only_already_imported_modules(self, monkeypatch):
+        import types
+
+        monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(__version__="9.9.9"))
+        monkeypatch.setitem(sys.modules, "h5py", types.SimpleNamespace())
+        monkeypatch.delitem(sys.modules, "PyNvVideoCodec", raising=False)
+        monkeypatch.delitem(sys.modules, "polars", raising=False)
+        before = set(sys.modules)
+
+        versions = system_mod.get_imported_versions()
+
+        assert versions["ultralytics"] == "9.9.9"
+        assert versions["h5py"] is None
+        assert "PyNvVideoCodec" not in versions
+        assert "polars" not in versions
+        assert set(versions) <= set(system_mod.IMPORTED_VERSION_MODULES)
+        assert set(versions) <= before
+        # Nothing was imported for the sake of the record.
+        assert set(sys.modules) == before
+
+    def test_environment_summary_snapshots_imports_before_probing_frameworks(self, monkeypatch):
+        import types
+
+        monkeypatch.setitem(sys.modules, "numpy", types.SimpleNamespace(__version__="2.2.6"))
+        monkeypatch.delitem(sys.modules, "pyarrow", raising=False)
+        monkeypatch.setattr(
+            system_mod, "get_software_versions", lambda: {"python": "3.11", "numpy": "2.4.4"}
+        )
+
+        summary = get_environment_summary()
+
+        assert summary["imported_versions"]["numpy"] == "2.2.6"
+        assert "pyarrow" not in summary["imported_versions"]
+        # key_packages still reports what package metadata said.
+        assert summary["key_packages"] == {"numpy": "2.4.4"}
+        assert isinstance(summary["duplicate_distribution_records"], dict)
+
+    def test_duplicate_distribution_records_detects_a_stale_record(self, monkeypatch):
+        from importlib import metadata
+
+        class FakeDistribution:
+            def __init__(self, name, version, path):
+                self.metadata = {"Name": name}
+                self.version = version
+                self._path = path
+
+        monkeypatch.setattr(
+            metadata,
+            "distributions",
+            lambda: [
+                FakeDistribution("numpy", "2.4.4", "/env/numpy-2.4.4.dist-info"),
+                FakeDistribution("NumPy", "2.2.6", "/env/numpy-2.2.6.dist-info"),
+                FakeDistribution("opencv_python.headless", "4.12.0.88", "/env/a.dist-info"),
+                FakeDistribution("zarr", "3.1.3", "/env/zarr-3.1.3.dist-info"),
+                # The same record seen through a repeated sys.path entry.
+                FakeDistribution("zarr", "3.1.3", "/env/zarr-3.1.3.dist-info"),
+                FakeDistribution(None, "0", "/env/broken.dist-info"),
+            ],
+        )
+
+        assert system_mod.get_duplicate_distribution_records() == {"numpy": ["2.2.6", "2.4.4"]}
+
+        monkeypatch.setattr(metadata, "distributions", lambda: [])
+        assert system_mod.get_duplicate_distribution_records() == {}
+
+    def test_environment_identity_names_the_prefix_or_the_image_lock(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CONDA_PREFIX", raising=False)
+        monkeypatch.delenv("CONDA_DEFAULT_ENV", raising=False)
+        monkeypatch.delenv("PALETTE_IMAGE_IDENTITY", raising=False)
+        monkeypatch.setattr(sys, "prefix", "/fake/miniconda3/envs/palette-py311")
+        monkeypatch.setattr(system_mod, "get_software_versions", lambda: {"python": "3.11"})
+
+        summary = get_environment_summary()
+
+        assert summary["environment_identity"] == "palette-py311"
+        # Existing fields keep their existing values.
+        assert summary["environment_name"] == "none"
+        assert summary["environment_type"] == "pip"
+
+        root = tmp_path / "opt" / "palette"
+        root.mkdir(parents=True)
+        (root / "IDENTITY.json").write_text(json.dumps({
+            "schema": "palette.image_identity.v1",
+            "palette_commit": "a" * 40,
+            "env_lock_sha256": "0123456789abcdef" * 4,
+        }))
+        monkeypatch.setattr(system_mod, "palette_source_root", lambda: root)
+        monkeypatch.setattr(sys, "prefix", "/usr/local")
+
+        assert system_mod.get_environment_identity() == "image:0123456789ab"
+        assert get_environment_summary()["environment_name"] == "none"
+
+        # Git wins: a source root with .git never reads the identity file.
+        (root / ".git").mkdir()
+        assert system_mod.load_image_identity() is None
+        assert system_mod.get_environment_identity() == "local"
+
+    def test_new_environment_fields_cannot_raise(self, monkeypatch):
+        from importlib import metadata
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("metadata is broken")
+
+        monkeypatch.setattr(metadata, "distributions", boom)
+        monkeypatch.setattr(system_mod, "get_environment_identity", boom)
+        monkeypatch.setattr(system_mod, "get_imported_versions", boom)
+        monkeypatch.setattr(system_mod, "get_software_versions", lambda: {"python": "3.11"})
+
+        summary = get_environment_summary()
+
+        assert summary["imported_versions"] == {}
+        assert "duplicate_distribution_records" not in summary
+        assert summary["duplicate_distribution_records_unavailable_reason"] == "metadata is broken"
+        assert summary["environment_identity_unavailable_reason"] == "metadata is broken"
