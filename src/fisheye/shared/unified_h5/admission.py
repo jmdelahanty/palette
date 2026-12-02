@@ -18,6 +18,7 @@ from .declared_orientation import validate_declared_orientation
 from .geometry import validate_geometry
 from .identity import validate_recording_identity
 from .integrity import (
+    refuse_offline_seal,
     source_identity,
     validate_external_receipt,
     validate_internal_integrity,
@@ -145,6 +146,7 @@ def _accounting(h5, integrity, correspondence):
 def validate_artifact(
     h5, *, source_h5: Path, finalization_receipt: dict
 ) -> UnifiedH5Admission:
+    refuse_offline_seal(h5)
     identity = validate_external_receipt(
         h5, source_h5=source_h5, receipt=finalization_receipt
     )
