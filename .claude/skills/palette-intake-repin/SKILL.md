@@ -97,6 +97,28 @@ checked.
 
 Exit 65 means wait and re-run. Do not work around it.
 
+Do not trust the "current" side of its answer. `pin-check` takes the current
+deployment from `ops_deployment` in `~/.palette/flow_intake.json`, which is
+the dry-run runner's deployment, not the live cron pin. On 2026-12-01 it
+reported `current_migration 76` while the live pin and the registry were at
+79. Compare the target's migrations with the live pin yourself:
+
+```bash
+cd ~/.palette/deployments/ops-<sha> && scripts/py -c "
+from pathlib import Path
+from fisheye.flow.intake import latest_migration
+d = Path.home() / '.palette' / 'deployments'
+for name in ('ops-<live sha>', 'ops-<sha>'):
+    print(name, latest_migration(d / name))"
+```
+
+This prints the newest registry migration each deployment's code knows. It
+reads no registry.
+
+If the target is ahead, check Step 2 of `palette-intake-status` and confirm
+no key is in flight before swapping. The swap script's in-flight refusal in
+Step 5 is the guard that actually holds.
+
 ## Step 5: swap
 
 ```bash
