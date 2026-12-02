@@ -26,6 +26,7 @@ from fisheye.analysis.compute_speed import HYSTERESIS_BAND_POLICIES
 from fisheye.analysis.track_kinematics import (
     ANGULAR_SAMPLE_REASON_CODES,
     DEFAULT_HYSTERESIS_BAND_POLICY,
+    DEFAULT_SMOOTHING_ALIGNMENT,
     LINEAR_SAMPLE_REASON_CODES,
     TRACK_SAMPLE_VALIDITY_INDEPENDENT_PROFILE,
     TRANSITION_REASON_CODES,
@@ -829,7 +830,7 @@ def prepare_provider_track_motion(
     hysteresis_min_frames: int | None = None,
     hysteresis_band_policy: str = DEFAULT_HYSTERESIS_BAND_POLICY,
     smoothing_method: str = "moving_average",
-    smoothing_alignment: str = "centered",
+    smoothing_alignment: str = DEFAULT_SMOOTHING_ALIGNMENT,
     savgol_polyorder: int = 3,
     allow_pixel_only: bool = False,
     temporal_authority: ProviderRecordingTimingAuthority | None = None,
@@ -838,6 +839,11 @@ def prepare_provider_track_motion(
 
     The archive's typed source-camera physical authority is required by default.
     ``allow_pixel_only`` exists only for explicit selector-ineligible canaries.
+
+    ``smoothing_alignment`` defaults to the maintained core track-kinematics
+    ``DEFAULT_SMOOTHING_ALIGNMENT`` (causal).  Runs prepared before that change
+    defaulted to ``centered``; every run records its effective alignment in
+    ``parameters.smoothing_alignment``.
     """
 
     if type(tracked) is not BoundTrackedProviderMotionInput:
