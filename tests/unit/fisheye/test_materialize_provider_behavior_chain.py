@@ -923,11 +923,11 @@ def test_motion_publication_passes_the_shared_recipe_explicitly(
         "hysteresis_high_px": 4.0,
         "hysteresis_low_px": 2.0,
         "hysteresis_min_frames": 3,
+        "hysteresis_band_policy": "latch",
         "smoothing_alignment": "causal",
     }
-    assert passed == {name: recipe[name] for name in passed}
-    # hysteresis_band_policy is not yet a provider-materializer parameter.
-    assert set(recipe) - set(passed) == {"hysteresis_band_policy"}
+    # The chain states the whole shared recipe; nothing is inherited.
+    assert passed == recipe
 
 
 @pytest.mark.parametrize(
@@ -940,6 +940,17 @@ def test_motion_publication_passes_the_shared_recipe_explicitly(
         (
             {"parameters": _recorded_motion_parameters(smooth_seconds=0.1)},
             r"parameters\.smooth_seconds is 0\.1 \(expected 0\.05\)",
+        ),
+        (
+            # A record without the key is the frozen legacy policy (latch) and
+            # is accepted by the exact-reuse test; an explicit other policy is
+            # refused.
+            {
+                "parameters": _recorded_motion_parameters(
+                    hysteresis_band_policy="reset"
+                )
+            },
+            r"parameters\.hysteresis_band_policy is 'reset' \(expected 'latch'\)",
         ),
         (
             {"parameters": _recorded_motion_parameters(hysteresis_high_px=None)},
