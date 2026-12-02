@@ -47,6 +47,7 @@ from fisheye.analysis_workflows.materializers.provider_epoch_behavior_summary im
 from fisheye.analysis_workflows.materializers.provider_track_motion import (
     plan_provider_track_motion_run,
     prepare_provider_track_motion,
+    provider_track_motion_hysteresis_band_policy,
     publish_provider_track_motion_run,
 )
 from fisheye.analysis_workflows.materializers.single_subject_tracking import (
@@ -782,15 +783,13 @@ def _tracking(
 
 
 # Track-motion recipe parameters that ``prepare_provider_track_motion`` accepts
-# and records in its computation record.  ``hysteresis_band_policy`` is part of
-# the shared recipe but is not yet a provider-materializer parameter, so it can
-# be neither passed nor compared here; the provider path currently inherits the
-# ``build_track_datasets`` default for it.
+# and records in its computation record: the whole shared recipe.
 _PROVIDER_MOTION_RECIPE_PARAMETERS = (
     "smooth_seconds",
     "hysteresis_high_px",
     "hysteresis_low_px",
     "hysteresis_min_frames",
+    "hysteresis_band_policy",
     "smoothing_alignment",
 )
 
@@ -822,7 +821,15 @@ def _require_reused_motion_recipe(handle: Any) -> None:
         )
     problems = []
     for name, expected in _provider_motion_recipe().items():
-        if name not in parameters:
+        if name == "hysteresis_band_policy":
+            # Records sealed before this key existed carry the frozen legacy
+            # policy; the materializer owns that reading.
+            stored = provider_track_motion_hysteresis_band_policy(computation)
+            if stored != expected:
+                problems.append(
+                    f"parameters.{name} is {stored!r} (expected {expected!r})"
+                )
+        elif name not in parameters:
             problems.append(f"parameters.{name} is missing (expected {expected!r})")
         elif not _same_motion_setting(parameters[name], expected):
             problems.append(

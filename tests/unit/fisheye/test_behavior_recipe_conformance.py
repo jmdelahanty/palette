@@ -285,10 +285,8 @@ def test_three_orchestrators_pass_identical_track_motion_recipe(
     assert " ".join(recipe_arguments) == _GOLDEN_TRACK_MOTION
     assert core == recipe_arguments
     assert _contains_run(tuple(batch_motion), recipe_arguments)
-    assert chain == {name: recipe[name] for name in chain}
-    # The provider materializer does not yet accept hysteresis_band_policy; it
-    # is the only recipe parameter the chain cannot state explicitly.
-    assert set(recipe) - set(chain) == {"hysteresis_band_policy"}
+    # The chain states the whole shared recipe explicitly.
+    assert chain == recipe
 
 
 def test_track_motion_recipe_values_are_owned_by_track_kinematics() -> None:
