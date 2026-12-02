@@ -114,10 +114,9 @@ def _reject_v1_state(name: str, path: Path) -> None:
         raise FlowConfigError(f"{name} must never be inside v1 intake state: {path}")
 
 
-def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
-    if raw.get("schema") != CONFIG_SCHEMA:
-        raise FlowConfigError(f"config schema must be {CONFIG_SCHEMA!r}")
-    lsf_raw = raw.get("lsf")
+def parse_lsf_settings(lsf_raw: Any) -> LsfSettings:
+    """The ``lsf`` object of a runner config, shared by every workflow."""
+
     if not isinstance(lsf_raw, Mapping):
         raise FlowConfigError("config needs an 'lsf' object")
     host = lsf_raw.get("submit_host")
@@ -129,7 +128,7 @@ def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
     walltime = lsf_raw.get("walltime", "4:00")
     if not isinstance(walltime, str) or not _WALLTIME.fullmatch(walltime):
         raise FlowConfigError("lsf.walltime must look like H:MM")
-    lsf = LsfSettings(
+    return LsfSettings(
         submit_host=host,
         queue=queue,
         ncores=_int(lsf_raw, "ncores", 1, 1),
@@ -141,6 +140,12 @@ def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
         # The login-node budget (Jeremy, 2026-10-07): never below 5 minutes.
         bjobs_min_interval_s=_int(lsf_raw, "bjobs_min_interval_s", 300, 300),
     )
+
+
+def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
+    if raw.get("schema") != CONFIG_SCHEMA:
+        raise FlowConfigError(f"config schema must be {CONFIG_SCHEMA!r}")
+    lsf = parse_lsf_settings(raw.get("lsf"))
     config = IntakeFlowConfig(
         flow_root=_path(raw, "flow_root"),
         staging_dir=_path(raw, "staging_dir"),
@@ -180,4 +185,5 @@ __all__ = [
     "LsfSettings",
     "load_config",
     "parse_config",
+    "parse_lsf_settings",
 ]
