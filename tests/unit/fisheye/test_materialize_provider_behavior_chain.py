@@ -8,6 +8,10 @@ import numpy as np
 import pytest
 import zarr
 
+from fisheye.analysis.detect_bouts_multi_level import (
+    DEFAULT_EXPONENTIAL_SOURCE_LEVEL,
+    DEFAULT_EXPONENTIAL_TAU_S,
+)
 from fisheye.analysis_workflows.execution_profiles import (
     SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
 )
@@ -877,6 +881,62 @@ def test_swim_bout_reuse_rejects_another_motion_manifest(
             run_name="bouts_v1",
             motion=motion,
         )
+
+
+def _capture_chain_swim_bout_writer_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> tuple[str, ...]:
+    archive = tmp_path / "recording_analysis.zarr"
+    archive.mkdir()
+    motion, tables = _provider_swim_bout_fixture()
+    tables.run_attrs["lineage_hash"] = "9" * 64
+    captured: dict[str, object] = {}
+
+    def fake_materialize_swim_bouts(source_zarr, **kwargs):
+        captured.update(kwargs)
+        return {"status": "complete"}
+
+    monkeypatch.setattr(mod, "materialize_swim_bouts", fake_materialize_swim_bouts)
+    monkeypatch.setattr(mod, "_load_matching_swim_bout", lambda *a, **k: tables)
+    monkeypatch.setattr(mod, "_swim_bout_content_sha256", lambda value: "e" * 64)
+    task = {
+        "analysis_zarr": str(archive),
+        "output_runs": {"motion": "motion_v2", "swim_bouts": "bouts_v2"},
+    }
+
+    _tables, evidence = mod._swim_bouts(  # noqa: SLF001
+        task,
+        motion,
+        tmp_path / "scratch",
+    )
+
+    assert evidence["status"] == "published"
+    assert captured["promote"] is False
+    return tuple(captured["writer_arguments"])
+
+
+def _writer_argument(arguments: tuple[str, ...], flag: str) -> str:
+    assert arguments.count(flag) == 1, flag
+    return arguments[arguments.index(flag) + 1]
+
+
+def test_chain_swim_bout_exponential_response_is_the_reviewed_025_filtered(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Pin the 2026-12-02 correction of the 0.25 s tau typo (aa151734e)."""
+
+    arguments = _capture_chain_swim_bout_writer_arguments(monkeypatch, tmp_path)
+
+    assert _writer_argument(arguments, "--exponential-tau-s") == "0.025"
+    assert float(_writer_argument(arguments, "--exponential-tau-s")) == (
+        DEFAULT_EXPONENTIAL_TAU_S
+    )
+    assert _writer_argument(arguments, "--exponential-source-level") == (
+        DEFAULT_EXPONENTIAL_SOURCE_LEVEL
+    )
+    assert "0.25" not in arguments
 
 
 def test_legacy_epoch_reuse_rejects_another_stimulus_source(
