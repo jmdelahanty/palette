@@ -7,12 +7,18 @@ ARG ENV_LOCK_SHA256
 ARG ENV_IMAGE_DIGEST
 ARG BUILD_TIME
 
-# palette-src.tar is `git archive <commit>` of the paths jobs need; no .git, no working tree.
+# palette-src.tar is the paths jobs need at one commit plus a one-commit, sparse .git
+# (see build.sh), so `git rev-parse HEAD` and `git status` answer truthfully in the image.
 ADD palette-src.tar /opt/palette/
 
 RUN printf '{"schema":"palette.image_identity.v1","palette_commit":"%s","env_lock_sha256":"%s","env_image_digest":"%s","build_time":"%s"}\n' \
       "$PALETTE_COMMIT" "$ENV_LOCK_SHA256" "$ENV_IMAGE_DIGEST" "$BUILD_TIME" > /opt/palette/IDENTITY.json \
- && chmod -R a+rX /opt/palette
+ && chmod -R a+rX /opt/palette \
+ && git config --system --add safe.directory /opt/palette \
+ && echo /IDENTITY.json >> /opt/palette/.git/info/exclude \
+ && git -C /opt/palette update-index -q --refresh \
+ && test "$(git -C /opt/palette rev-parse HEAD)" = "$PALETTE_COMMIT" \
+ && test -z "$(git -C /opt/palette status --porcelain --untracked-files=all)"
 
 ENV PALETTE_REPO=/opt/palette \
     PYTHONPATH=/opt/palette/src
