@@ -1770,7 +1770,20 @@ schema.
 - `speed_raw_px`, `speed_raw_mm`: Gap-aware raw speed from validity-filtered frame path-distance increments
 - `speed_filtered_px`, `speed_filtered_mm`: Speed after hysteresis filtering
 - `speed_smoothed_px`, `speed_smoothed_mm`: Speed after temporal smoothing
-- `speed_averaged_px`, `speed_averaged_mm`: Optional longer-window averaged speed
+- `speed_averaged_px`, `speed_averaged_mm`: A second moving average of
+  `speed_smoothed`. It is not a longer-window statistic: it reuses the same
+  window, `max(1, round(fps * smooth_seconds))` samples bounded to the track's
+  sample count, and the same `smoothing_alignment` as the displacement
+  smoothing that produced `speed_smoothed` (track-kinematics runs set no
+  separate distance window). Non-finite `speed_smoothed` samples are ignored
+  within a window, and a sample whose window holds no finite value stays NaN.
+  With `smoothing_method = "moving_average"` the result is therefore two
+  equal-length box filters in sequence, effectively one triangular kernel
+  spanning `2W - 1` samples for a window of `W`: centered when the alignment
+  is `centered`, and trailing with about twice the lag of `speed_smoothed`
+  (`W - 1` rather than `(W - 1) / 2` samples) when it is `causal`. When the
+  effective window is one sample, including `smooth_seconds = 0`,
+  `speed_averaged` is an exact copy of `speed_smoothed`.
 - `movement/speed/<raw|filtered|smoothed|averaged>/`: Preferred v2 grouped
   movement layout. Each level stores `px`, `mm`, `acceleration_px`,
   `acceleration_mm`, `smoothed_acceleration_px`,
