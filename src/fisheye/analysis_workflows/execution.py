@@ -157,6 +157,69 @@ def _module_command(context: StageCommandContext, module: str) -> list[str]:
     ]
 
 
+# Track-motion recipe rows: (CLI flag, parameter name).  The values are owned
+# by ``fisheye.analysis.track_kinematics`` (its reviewed ``DEFAULT_*``
+# constants); this table only fixes which of them every maintained
+# orchestrator passes explicitly, and in what order.
+_TRACK_MOTION_RECIPE_FLAGS: tuple[tuple[str, str], ...] = (
+    ("--hysteresis-high-px", "hysteresis_high_px"),
+    ("--hysteresis-low-px", "hysteresis_low_px"),
+    ("--hysteresis-min-frames", "hysteresis_min_frames"),
+    ("--hysteresis-band-policy", "hysteresis_band_policy"),
+    ("--smooth-seconds", "smooth_seconds"),
+    ("--smoothing-alignment", "smoothing_alignment"),
+)
+
+
+def track_motion_recipe_parameters() -> dict[str, object]:
+    """Return the maintained track-motion recipe as writer keyword values.
+
+    The core analysis workflow, the provider behavior chain, and the
+    movement/bout batch pipeline all read this one mapping, so their motion
+    settings cannot drift apart.  The numerical owner stays
+    ``fisheye.analysis.track_kinematics``; it is imported on use because that
+    module is far heavier than command rendering needs at import time.
+    """
+
+    from fisheye.analysis.track_kinematics import (
+        DEFAULT_HYSTERESIS_BAND_POLICY,
+        DEFAULT_HYSTERESIS_HIGH_PX,
+        DEFAULT_HYSTERESIS_LOW_PX,
+        DEFAULT_HYSTERESIS_MIN_FRAMES,
+        DEFAULT_SMOOTH_SECONDS,
+        DEFAULT_SMOOTHING_ALIGNMENT,
+    )
+
+    return {
+        "hysteresis_high_px": DEFAULT_HYSTERESIS_HIGH_PX,
+        "hysteresis_low_px": DEFAULT_HYSTERESIS_LOW_PX,
+        "hysteresis_min_frames": DEFAULT_HYSTERESIS_MIN_FRAMES,
+        "hysteresis_band_policy": DEFAULT_HYSTERESIS_BAND_POLICY,
+        "smooth_seconds": DEFAULT_SMOOTH_SECONDS,
+        "smoothing_alignment": DEFAULT_SMOOTHING_ALIGNMENT,
+    }
+
+
+def track_motion_recipe_arguments(**overrides: object) -> tuple[str, ...]:
+    """Render the maintained track-motion recipe as writer CLI arguments.
+
+    ``overrides`` exist for operator-facing tools that expose a recipe value as
+    an option; they are keyed like :func:`track_motion_recipe_parameters`.
+    """
+
+    parameters = track_motion_recipe_parameters()
+    unknown = sorted(set(overrides) - set(parameters))
+    if unknown:
+        raise WorkflowExecutionError(
+            "unknown track-motion recipe override(s): " + ", ".join(unknown)
+        )
+    parameters.update(overrides)
+    arguments: list[str] = []
+    for flag, name in _TRACK_MOTION_RECIPE_FLAGS:
+        arguments.extend((flag, str(parameters[name])))
+    return tuple(arguments)
+
+
 def _track_kinematics_command(context: StageCommandContext) -> tuple[str, ...]:
     command = _module_command(
         context,
@@ -176,18 +239,7 @@ def _track_kinematics_command(context: StageCommandContext) -> tuple[str, ...]:
             str(max(1, context.num_workers)),
             "--apply",
             "--",
-            "--hysteresis-high-px",
-            "4.0",
-            "--hysteresis-low-px",
-            "2.0",
-            "--hysteresis-min-frames",
-            "3",
-            "--hysteresis-band-policy",
-            "latch",
-            "--smooth-seconds",
-            "0.05",
-            "--smoothing-alignment",
-            "causal",
+            *track_motion_recipe_arguments(),
         )
     )
     if (
@@ -248,6 +300,12 @@ def _provider_motion_dependency_run(value: str) -> str | None:
 
 
 def _swim_bout_command(context: StageCommandContext) -> tuple[str, ...]:
+    # The detector owns the maintained recipe; import on use for the same
+    # reason as ``track_motion_recipe_parameters``.
+    from fisheye.analysis.detect_bouts_multi_level import (
+        swim_bout_recipe_arguments,
+    )
+
     dependency_run = context.dependency_run("track_kinematics")
     provider_run = _provider_motion_dependency_run(dependency_run)
     if provider_run is not None and (
@@ -284,28 +342,7 @@ def _swim_bout_command(context: StageCommandContext) -> tuple[str, ...]:
             ),
             "--track-id",
             "0",
-            "--method",
-            "peak_event",
-            "--layout",
-            "compact_v2",
-            "--default-level",
-            "exponential",
-            "--exponential-source-level",
-            "filtered",
-            "--exponential-tau-s",
-            "0.025",
-            "--min-peak-prominence-mm-s",
-            "4.0",
-            "--min-peak-distance-s",
-            "0.10",
-            "--peak-width-rel-height",
-            "0.98",
-            "--peak-event-boundary-mode",
-            "relative_prominence_width",
-            "--shape-split-policy",
-            "none",
-            "--min-bout-duration",
-            "0.05",
+            *swim_bout_recipe_arguments(),
             "--min-gap-duration",
             "0.1",
             "--gap-merge-policy",

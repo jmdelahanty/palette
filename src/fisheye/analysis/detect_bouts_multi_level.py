@@ -134,6 +134,9 @@ DEFAULT_EXPONENTIAL_SOURCE_LEVEL = "filtered"
 DEFAULT_MIN_PEAK_PROMINENCE_MM_S = 4.0
 DEFAULT_MIN_PEAK_DISTANCE_S = 0.10
 DEFAULT_PEAK_WIDTH_REL_HEIGHT = 0.98
+DEFAULT_PEAK_EVENT_BOUNDARY_MODE = "relative_prominence_width"
+DEFAULT_SHAPE_SPLIT_POLICY = "none"
+DEFAULT_MIN_BOUT_DURATION_S = 0.05
 TRACK_KINEMATICS_SCOPE_CHOICES = ("offline", "provider")
 BOUNDARY_MODES = ("threshold", "local_minimum")
 GAP_MERGE_POLICIES = ("sampled_frame_gap", "interpolated_core_gap")
@@ -2940,7 +2943,7 @@ def detect_and_save_bouts(
     prominence: float = 1.0,
     min_peak_height: Optional[float] = None,
     rel_height: float = 0.9,
-    min_bout_duration_s: float = 0.05,
+    min_bout_duration_s: float = DEFAULT_MIN_BOUT_DURATION_S,
     min_gap_duration_s: float = 0.1,
     min_gap_frames: Optional[int] = None,
     gap_merge_policy: str = "sampled_frame_gap",
@@ -2948,8 +2951,8 @@ def detect_and_save_bouts(
     min_peak_prominence_mm_s: Optional[float] = DEFAULT_MIN_PEAK_PROMINENCE_MM_S,
     min_peak_distance_s: float = DEFAULT_MIN_PEAK_DISTANCE_S,
     peak_width_rel_height: float = DEFAULT_PEAK_WIDTH_REL_HEIGHT,
-    peak_event_boundary_mode: str = "relative_prominence_width",
-    shape_split_policy: str = "none",
+    peak_event_boundary_mode: str = DEFAULT_PEAK_EVENT_BOUNDARY_MODE,
+    shape_split_policy: str = DEFAULT_SHAPE_SPLIT_POLICY,
     default_level: str = DEFAULT_SWIM_BOUT_LEVEL,
     overwrite: bool = False,
     boundary_mode: str = "threshold",
@@ -3838,7 +3841,252 @@ def detect_and_save_bouts(
     return run_name
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+# Maintained production swim-bout recipe.
+#
+# This is the one definition of the detector arguments that every maintained
+# orchestrator passes (the core analysis workflow, the provider behavior chain,
+# and the movement/bout batch pipeline).  Callers add only their path-specific
+# arguments: track-motion source, run names, and lifecycle flags.  Each row is
+# (CLI flag, argparse destination, recipe value, canonical CLI token).  Token
+# spellings reproduce the core workflow's established command text, so a
+# rendered command stays byte-identical while the values come from the
+# detector's own defaults.
+_SWIM_BOUT_RECIPE: Tuple[Tuple[str, str, Any, str], ...] = (
+    ("--method", "method", DEFAULT_DETECTION_METHOD, DEFAULT_DETECTION_METHOD),
+    ("--layout", "layout", SWIM_BOUT_LAYOUT_DEFAULT, SWIM_BOUT_LAYOUT_DEFAULT),
+    (
+        "--default-level",
+        "default_level",
+        DEFAULT_SWIM_BOUT_LEVEL,
+        DEFAULT_SWIM_BOUT_LEVEL.removeprefix("speed_"),
+    ),
+    (
+        "--exponential-source-level",
+        "exponential_source_level",
+        DEFAULT_EXPONENTIAL_SOURCE_LEVEL,
+        DEFAULT_EXPONENTIAL_SOURCE_LEVEL,
+    ),
+    (
+        "--exponential-tau-s",
+        "exponential_tau_s",
+        DEFAULT_EXPONENTIAL_TAU_S,
+        str(DEFAULT_EXPONENTIAL_TAU_S),
+    ),
+    (
+        "--min-peak-prominence-mm-s",
+        "min_peak_prominence_mm_s",
+        DEFAULT_MIN_PEAK_PROMINENCE_MM_S,
+        str(DEFAULT_MIN_PEAK_PROMINENCE_MM_S),
+    ),
+    (
+        "--min-peak-distance-s",
+        "min_peak_distance_s",
+        DEFAULT_MIN_PEAK_DISTANCE_S,
+        format(DEFAULT_MIN_PEAK_DISTANCE_S, ".2f"),
+    ),
+    (
+        "--peak-width-rel-height",
+        "peak_width_rel_height",
+        DEFAULT_PEAK_WIDTH_REL_HEIGHT,
+        str(DEFAULT_PEAK_WIDTH_REL_HEIGHT),
+    ),
+    (
+        "--peak-event-boundary-mode",
+        "peak_event_boundary_mode",
+        DEFAULT_PEAK_EVENT_BOUNDARY_MODE,
+        DEFAULT_PEAK_EVENT_BOUNDARY_MODE,
+    ),
+    (
+        "--shape-split-policy",
+        "shape_split_policy",
+        DEFAULT_SHAPE_SPLIT_POLICY,
+        DEFAULT_SHAPE_SPLIT_POLICY,
+    ),
+    (
+        "--min-bout-duration",
+        "min_bout_duration",
+        DEFAULT_MIN_BOUT_DURATION_S,
+        str(DEFAULT_MIN_BOUT_DURATION_S),
+    ),
+)
+
+# Where the writer mirrors each recorded peak_event setting inside
+# ``swim_bout_algorithm_contract``.
+_PEAK_EVENT_CONTRACT_SETTING_PATHS: Mapping[str, Tuple[str, ...]] = {
+    "method": ("active_detection_method",),
+    "default_level": ("default_signal_level",),
+    "exponential_source_level": ("causal_exponential_transform", "source_level"),
+    "exponential_tau_s": ("causal_exponential_transform", "tau_s"),
+    "min_peak_height_mm_s": (
+        "active_detection",
+        "peak_parameters",
+        "minimum_height_mm_s",
+    ),
+    "min_peak_prominence_mm_s": (
+        "active_detection",
+        "peak_parameters",
+        "minimum_prominence_mm_s",
+    ),
+    "min_peak_distance_s": (
+        "active_detection",
+        "peak_parameters",
+        "minimum_distance_s",
+    ),
+    "peak_width_rel_height": ("active_detection", "relative_height"),
+    "peak_event_boundary_mode": ("active_detection", "boundary_mode"),
+    "shape_split_policy": ("active_detection", "shape_split_policy"),
+    "min_bout_duration_s": ("boundaries", "minimum_bout_duration_s"),
+}
+
+
+def swim_bout_recipe_arguments(**overrides: Any) -> Tuple[str, ...]:
+    """Render the maintained swim-bout recipe as writer CLI arguments.
+
+    ``overrides`` are keyed by the writer's argparse destination and exist for
+    operator-facing tools that expose a recipe value as an option.  A value
+    equal to the recipe value renders the canonical token, so equal recipes
+    always produce identical argument lists.
+    """
+
+    known = {dest for _flag, dest, _value, _token in _SWIM_BOUT_RECIPE}
+    unknown = sorted(set(overrides) - known)
+    if unknown:
+        raise ValueError(
+            "Unknown swim-bout recipe override(s): " + ", ".join(unknown)
+        )
+    arguments: List[str] = []
+    for flag, dest, value, token in _SWIM_BOUT_RECIPE:
+        if dest in overrides:
+            override = overrides[dest]
+            if override is None or isinstance(override, bool):
+                raise ValueError(
+                    f"Swim-bout recipe override {dest!r} must be an explicit value."
+                )
+            if override != value:
+                token = str(override)
+        arguments.extend((flag, token))
+    return tuple(arguments)
+
+
+def swim_bout_recorded_settings_for_arguments(
+    writer_arguments: Sequence[str],
+) -> Dict[str, Any]:
+    """Return the detection settings that writer arguments record.
+
+    Keys and value forms match ``run.attrs['parameters']`` as written by
+    :func:`detect_and_save_bouts`.  Only settings that the active method
+    applies are returned, so an argument the method ignores cannot produce a
+    spurious difference.  Source binding (track-motion run, track id) is not a
+    detection setting and is validated by the consumer's own binding checks.
+    """
+
+    args = _build_parser().parse_args(
+        ["recording_analysis.zarr", *(str(value) for value in writer_arguments)]
+    )
+    if args.method != "peak_event":
+        raise ValueError(
+            "Recorded swim-bout settings are defined for the maintained "
+            f"peak_event recipe only, got method {args.method!r}."
+        )
+    return {
+        "method": args.method,
+        "default_level": normalize_speed_level(args.default_level),
+        "exponential_source_level": normalize_speed_level(
+            args.exponential_source_level
+        ),
+        "exponential_tau_s": float(args.exponential_tau_s),
+        "min_peak_height_mm_s": (
+            float(args.min_peak_height_mm_s)
+            if args.min_peak_height_mm_s is not None
+            else None
+        ),
+        "min_peak_prominence_mm_s": (
+            float(args.min_peak_prominence_mm_s)
+            if args.min_peak_prominence_mm_s is not None
+            else None
+        ),
+        "min_peak_distance_s": float(args.min_peak_distance_s),
+        "peak_width_rel_height": float(args.peak_width_rel_height),
+        "peak_event_boundary_mode": args.peak_event_boundary_mode,
+        "shape_split_policy": args.shape_split_policy,
+        "min_bout_duration_s": float(args.min_bout_duration),
+        "gap_merge_policy_active": False,
+        "layout": args.layout,
+    }
+
+
+def _same_recorded_setting(stored: Any, expected: Any) -> bool:
+    if expected is None or isinstance(expected, (bool, str)):
+        return type(stored) is type(expected) and stored == expected
+    if isinstance(stored, bool) or not isinstance(stored, (int, float)):
+        return False
+    return math.isfinite(float(stored)) and float(stored) == float(expected)
+
+
+def swim_bout_recorded_settings_mismatches(
+    run_attrs: Mapping[str, Any],
+    writer_arguments: Sequence[str],
+) -> List[str]:
+    """List how a stored run's detection settings differ from writer arguments.
+
+    A producer uses this before reusing an existing named run.  It reads what
+    the writer already persists: the ``parameters`` record and its mirror in
+    ``swim_bout_algorithm_contract``, whose stored digest must still match.  A
+    missing record or field is reported as a difference; nothing is inferred.
+    An empty list means the stored run was made with these settings.
+    """
+
+    expected = swim_bout_recorded_settings_for_arguments(writer_arguments)
+    problems: List[str] = []
+    parameters = run_attrs.get("parameters")
+    if not isinstance(parameters, Mapping):
+        problems.append("parameters record is missing")
+    else:
+        for name, value in expected.items():
+            if name not in parameters:
+                problems.append(f"parameters.{name} is missing (expected {value!r})")
+            elif not _same_recorded_setting(parameters[name], value):
+                problems.append(
+                    f"parameters.{name} is {parameters[name]!r} (expected {value!r})"
+                )
+    contract = run_attrs.get("swim_bout_algorithm_contract")
+    if not isinstance(contract, Mapping):
+        problems.append("swim_bout_algorithm_contract is missing")
+        return problems
+    stored_digest = run_attrs.get("swim_bout_algorithm_contract_sha256")
+    if not isinstance(stored_digest, str) or not stored_digest:
+        problems.append("swim_bout_algorithm_contract_sha256 is missing")
+    elif stored_digest != _sha256_json(contract):
+        problems.append(
+            "swim_bout_algorithm_contract_sha256 does not match the stored contract"
+        )
+    for name, path in _PEAK_EVENT_CONTRACT_SETTING_PATHS.items():
+        node: Any = contract
+        label = "swim_bout_algorithm_contract." + ".".join(path)
+        for key in path:
+            if not isinstance(node, Mapping) or key not in node:
+                node = None
+                problems.append(f"{label} is missing (expected {expected[name]!r})")
+                break
+            node = node[key]
+        else:
+            if not _same_recorded_setting(node, expected[name]):
+                problems.append(f"{label} is {node!r} (expected {expected[name]!r})")
+    active_detection = contract.get("active_detection")
+    gap_merge = (
+        active_detection.get("gap_merge")
+        if isinstance(active_detection, Mapping)
+        else None
+    )
+    if gap_merge != "not_applied":
+        problems.append(
+            "swim_bout_algorithm_contract.active_detection.gap_merge is "
+            f"{gap_merge!r} (expected 'not_applied')"
+        )
+    return problems
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Detect swim bouts from speed processing levels",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -4071,7 +4319,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         '--peak-event-boundary-mode',
         type=str,
         choices=PEAK_EVENT_BOUNDARY_MODES,
-        default='relative_prominence_width',
+        default=DEFAULT_PEAK_EVENT_BOUNDARY_MODE,
         help='Boundary assignment mode for peak_event method (default: relative_prominence_width).',
     )
 
@@ -4079,7 +4327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         '--shape-split-policy',
         type=str,
         choices=SHAPE_SPLIT_POLICIES,
-        default='none',
+        default=DEFAULT_SHAPE_SPLIT_POLICY,
         help='Optional waveform-shape split policy for peak_event method (default: none).',
     )
 
@@ -4087,7 +4335,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         '--min-bout-duration',
         type=float,
-        default=0.05,
+        default=DEFAULT_MIN_BOUT_DURATION_S,
         help='Minimum bout duration in seconds, resolved with ceil(seconds * fps) (default: 0.05)',
     )
 
@@ -4122,6 +4370,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
 
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
 
     zarr_path = args.zarr_path

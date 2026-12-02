@@ -21,6 +21,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from fisheye.analysis.detect_bouts_multi_level import (
+    DEFAULT_EXPONENTIAL_TAU_S,
+    DEFAULT_MIN_BOUT_DURATION_S,
+    DEFAULT_MIN_PEAK_DISTANCE_S,
+    DEFAULT_MIN_PEAK_PROMINENCE_MM_S,
+    DEFAULT_PEAK_WIDTH_REL_HEIGHT,
+    swim_bout_recipe_arguments,
+)
+from fisheye.analysis_workflows.execution import (
+    track_motion_recipe_arguments,
+    track_motion_recipe_parameters,
+)
 from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.zarr_helpers import consolidate_metadata_capture_expected_warnings
 from fisheye.analysis.eye_angle_io import (
@@ -347,18 +359,14 @@ def _track_kinematics_command(plan: ArchivePlan, args: argparse.Namespace) -> li
         "--offline-only",
         "--keypoint-run",
         f"refined/{plan.refined_keypoint_run}",
-        "--hysteresis-high-px",
-        str(args.hysteresis_high_px),
-        "--hysteresis-low-px",
-        str(args.hysteresis_low_px),
-        "--hysteresis-min-frames",
-        str(args.hysteresis_min_frames),
-        "--hysteresis-band-policy",
-        args.hysteresis_band_policy,
-        "--smooth-seconds",
-        str(args.smooth_seconds),
-        "--smoothing-alignment",
-        args.smoothing_alignment,
+        *track_motion_recipe_arguments(
+            hysteresis_high_px=args.hysteresis_high_px,
+            hysteresis_low_px=args.hysteresis_low_px,
+            hysteresis_min_frames=args.hysteresis_min_frames,
+            hysteresis_band_policy=args.hysteresis_band_policy,
+            smooth_seconds=args.smooth_seconds,
+            smoothing_alignment=args.smoothing_alignment,
+        ),
         "--offline-run-name",
         plan.track_run,
     ]
@@ -421,26 +429,13 @@ def _swim_bout_command(plan: ArchivePlan, args: argparse.Namespace) -> list[str]
         plan.track_run,
         "--track-id",
         "0",
-        "--method",
-        "peak_event",
-        "--default-level",
-        "exponential",
-        "--exponential-source-level",
-        "filtered",
-        "--exponential-tau-s",
-        str(args.exponential_tau_s),
-        "--min-peak-prominence-mm-s",
-        str(args.min_peak_prominence_mm_s),
-        "--min-peak-distance-s",
-        str(args.min_peak_distance_s),
-        "--peak-width-rel-height",
-        str(args.peak_width_rel_height),
-        "--peak-event-boundary-mode",
-        "relative_prominence_width",
-        "--shape-split-policy",
-        "none",
-        "--min-bout-duration",
-        str(args.min_bout_duration_s),
+        *swim_bout_recipe_arguments(
+            exponential_tau_s=args.exponential_tau_s,
+            min_peak_prominence_mm_s=args.min_peak_prominence_mm_s,
+            min_peak_distance_s=args.min_peak_distance_s,
+            peak_width_rel_height=args.peak_width_rel_height,
+            min_bout_duration=args.min_bout_duration_s,
+        ),
         "--min-gap-duration",
         str(args.min_gap_duration_s),
         "--gap-merge-policy",
@@ -700,17 +695,26 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--swim-bout-run", default=DEFAULT_SWIM_BOUT_RUN)
     parser.add_argument("--bout-kinematics-run", default=DEFAULT_BOUT_KINEMATICS_RUN)
     parser.add_argument("--include-eye-gaze", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--hysteresis-high-px", type=float, default=4.0)
-    parser.add_argument("--hysteresis-low-px", type=float, default=2.0)
-    parser.add_argument("--hysteresis-min-frames", type=int, default=3)
-    parser.add_argument("--hysteresis-band-policy", choices=("reset", "latch"), default="latch")
-    parser.add_argument("--smooth-seconds", type=float, default=0.05)
-    parser.add_argument("--smoothing-alignment", choices=("centered", "causal"), default="causal")
-    parser.add_argument("--exponential-tau-s", type=float, default=0.025)
-    parser.add_argument("--min-peak-prominence-mm-s", type=float, default=4.0)
-    parser.add_argument("--min-peak-distance-s", type=float, default=0.10)
-    parser.add_argument("--peak-width-rel-height", type=float, default=0.98)
-    parser.add_argument("--min-bout-duration-s", type=float, default=0.05)
+    motion_recipe = track_motion_recipe_parameters()
+    parser.add_argument("--hysteresis-high-px", type=float, default=motion_recipe["hysteresis_high_px"])
+    parser.add_argument("--hysteresis-low-px", type=float, default=motion_recipe["hysteresis_low_px"])
+    parser.add_argument("--hysteresis-min-frames", type=int, default=motion_recipe["hysteresis_min_frames"])
+    parser.add_argument(
+        "--hysteresis-band-policy",
+        choices=("reset", "latch"),
+        default=motion_recipe["hysteresis_band_policy"],
+    )
+    parser.add_argument("--smooth-seconds", type=float, default=motion_recipe["smooth_seconds"])
+    parser.add_argument(
+        "--smoothing-alignment",
+        choices=("centered", "causal"),
+        default=motion_recipe["smoothing_alignment"],
+    )
+    parser.add_argument("--exponential-tau-s", type=float, default=DEFAULT_EXPONENTIAL_TAU_S)
+    parser.add_argument("--min-peak-prominence-mm-s", type=float, default=DEFAULT_MIN_PEAK_PROMINENCE_MM_S)
+    parser.add_argument("--min-peak-distance-s", type=float, default=DEFAULT_MIN_PEAK_DISTANCE_S)
+    parser.add_argument("--peak-width-rel-height", type=float, default=DEFAULT_PEAK_WIDTH_REL_HEIGHT)
+    parser.add_argument("--min-bout-duration-s", type=float, default=DEFAULT_MIN_BOUT_DURATION_S)
     parser.add_argument("--min-gap-duration-s", type=float, default=0.1)
     parser.add_argument("--pre-window-s", type=float, default=0.05)
     parser.add_argument("--post-window-s", type=float, default=0.05)
