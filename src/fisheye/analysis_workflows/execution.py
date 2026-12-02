@@ -343,10 +343,6 @@ def _swim_bout_command(context: StageCommandContext) -> tuple[str, ...]:
             "--track-id",
             "0",
             *swim_bout_recipe_arguments(),
-            "--min-gap-duration",
-            "0.1",
-            "--gap-merge-policy",
-            "sampled_frame_gap",
         )
     )
     if (
