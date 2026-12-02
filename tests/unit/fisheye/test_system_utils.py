@@ -216,10 +216,19 @@ class TestImportedVersionsAndEnvironmentIdentity:
         assert system_mod.get_environment_identity() == "image:0123456789ab"
         assert get_environment_summary()["environment_name"] == "none"
 
-        # Git wins: a source root with .git never reads the identity file.
+        # The image's own .git: detached at exactly the baked commit, still an image.
         (root / ".git").mkdir()
+        (root / ".git" / "HEAD").write_text("a" * 40 + "\n")
+        assert system_mod.load_image_identity()["palette_commit"] == "a" * 40
+        assert system_mod.get_environment_identity() == "image:0123456789ab"
+
+        # Git wins in a working checkout: on a branch, at another commit, or unreadable.
+        for head in ("ref: refs/heads/main\n", "b" * 40 + "\n", ""):
+            (root / ".git" / "HEAD").write_text(head)
+            assert system_mod.load_image_identity() is None
+            assert system_mod.get_environment_identity() == "local"
+        (root / ".git" / "HEAD").unlink()
         assert system_mod.load_image_identity() is None
-        assert system_mod.get_environment_identity() == "local"
 
     def test_new_environment_fields_cannot_raise(self, monkeypatch):
         from importlib import metadata

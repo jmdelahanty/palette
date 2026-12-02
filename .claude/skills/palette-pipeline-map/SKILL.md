@@ -152,7 +152,7 @@ The contract that turns a recording's layout into planner targets is
 `docs/production_dag_recording_layout_design.md`; read those rather than
 relying on this summary.
 
-**Merged on main, not deployed:** PR #491 merged as `19322674` on
+**Merged, never run on a GPU:** PR #491 merged as `19322674` on
 2026-12-01. As described by the `intake-workflow` agent, which wrote it:
 
 - `fisheye.cluster.whole_video_detection` plans legacy streams as before and
@@ -168,9 +168,10 @@ relying on this summary.
 
 Before running it on a unified recording:
 
-- Use a deployment at or after `19322674`. The live intake pin was still
-  `6f06d38f` on 2026-12-01, which predates it; read the current pin from the
-  crontab.
+- Use a deployment at or after `19322674`. The live intake pin has included
+  it since 2026-12-01 (`9ffce752`, then `c9f9e192` on 2026-12-02), but the
+  intake pin only governs intake. Detection runs from whatever deployment is
+  passed as `--repo`.
 - Submitting any analysis on unified recordings overrides Jeremy's
   2026-11-15 intake-only rule. It needs his explicit word each time, not a
   relayed one.
@@ -233,7 +234,11 @@ lines.
 ## Detection entry points: which ones work
 
 Use the structured planners, run on ws1 with `--dry-run` and then `--apply`,
-from a commit-pinned deployment:
+from a commit-pinned deployment. `--dry-run` is not read-only: it writes the
+plan into the run root and opens the live registry read-write, which applies
+any migration the deployment has that the registry lacks. The whole-video
+planner's last job writes the registry from an LSF node. Both are covered in
+`palette-detect-whole-video`.
 
 - Whole video: `scripts/py -m fisheye.cluster.whole_video_detection`
 - Clipped: `scripts/run_clipped_inference_dag.sh --workflow-scope detection|full`
@@ -294,6 +299,7 @@ commit inside the job.
 | Is intake running, did a delivery register | `palette-intake-status` |
 | A delivery failed or was refused: diagnose, pick a recovery | `palette-intake-triage` |
 | Move live intake to a new commit, or roll back | `palette-intake-repin` |
+| Detect, detect quality, refined detect and crop geometry for registered recordings | `palette-detect-whole-video` |
 
 More are being added one step at a time. A step without a skill here has no
 verified procedure yet.

@@ -132,15 +132,15 @@ def load_image_identity() -> Optional[Dict[str, Any]]:
     """
     Return the accepted container-image identity, or None.
 
-    A cluster image carries Palette as a ``git archive`` without ``.git`` and
-    an ``IDENTITY.json`` written at build time. The file is accepted only when
-    its schema is ``palette.image_identity.v1`` and ``palette_commit`` is 40
-    lowercase hex characters. Git always wins: when the source root has a
-    ``.git`` the file is not read at all. Never raises.
+    A cluster image carries Palette at one commit and an ``IDENTITY.json``
+    written at build time. The file is accepted only when its schema is
+    ``palette.image_identity.v1`` and ``palette_commit`` is 40 lowercase hex
+    characters. The image also ships a one-commit ``.git`` so that code which
+    runs ``git`` itself gets the same commit; a source root with a ``.git`` is
+    accepted only when ``.git/HEAD`` is detached at exactly ``palette_commit``.
+    Any other checkout is a working checkout and git answers. Never raises.
     """
     try:
-        if (palette_source_root() / ".git").exists():
-            return None
         payload = json.loads(image_identity_path().read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return None
@@ -149,6 +149,12 @@ def load_image_identity() -> Optional[Dict[str, Any]]:
         commit = payload.get("palette_commit")
         if not isinstance(commit, str) or not _HEX40.fullmatch(commit):
             return None
+        git_dir = palette_source_root() / ".git"
+        if git_dir.exists():
+            # Read the file; no git process, and a branch ("ref: ...") never matches.
+            head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+            if head != commit:
+                return None
         return payload
     except Exception:
         return None
@@ -165,7 +171,7 @@ def image_identity_for(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     A ``path`` outside the source root, or inside a nested repository below it,
     names another repository and gets None, so the caller asks git about it.
     None as well whenever the identity is not accepted, which includes every
-    source root that has a ``.git``. Never raises.
+    working checkout. Never raises.
     """
     try:
         identity = load_image_identity()
