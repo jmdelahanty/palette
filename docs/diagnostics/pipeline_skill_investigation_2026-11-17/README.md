@@ -39,9 +39,17 @@ review the same day. The reports are left as written.
 
 ## Not confirmed by anyone
 
+Status as of 2026-12-02 is given after each item.
+
 - That the detection planners refuse unified v2 recordings. This is from code
-  reading; no planner dry-run was made.
+  reading; no planner dry-run was made. *Confirmed 2026-11-30 for the
+  whole-video planner from the registry and the code, and fixed by PR #491
+  (`19322674`). The clipped planners are still unchecked.*
 - The procedure in `01_intake.md` section 3 for resubmitting a failed import.
   It is inferred from code and log history.
 - That registry finalizers write the registry from LSF nodes. Three reports
-  say so; it was not re-checked.
+  say so; it was not re-checked. *Confirmed 2026-12-02 for the whole-video
+  detection planner: its `registry_reconcile` job runs
+  `fisheye.utils.registry_rescan` on the `short` queue
+  (`src/fisheye/cluster/whole_video_detection.py`). Other finalizers are
+  still unchecked.*
