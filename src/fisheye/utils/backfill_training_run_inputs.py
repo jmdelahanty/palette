@@ -8,8 +8,8 @@ deleted after the move to ``/groups``. This backfill writes one
 zarr the run trained on:
 
 - ``recorded_path``: the manifest's own path, verbatim;
-- ``current_path``: the same zarr on the durable store (``--store-root``):
-  the recorded path itself when it is already there, else the recorded path
+- ``current_path``: the same zarr on durable storage: the recorded path
+  itself when it is already under ``--durable-root``, else the recorded path
   with ``--legacy-root`` replaced by ``--store-root``;
 - ``tree_sha256``: ``palette.tree_sha256.path_size_content.v1`` of that copy,
   computed now from its bytes;
@@ -46,6 +46,7 @@ TOOL = "fisheye.utils.backfill_training_run_inputs"
 RECEIPT_SCHEMA = "palette.training_run_inputs_backfill.v1"
 DEFAULT_STORE_ROOT = Path("/groups/johnson/johnsonlab/jeremy/training")
 DEFAULT_LEGACY_ROOT = Path("/nvme1/training")
+DEFAULT_DURABLE_ROOT = Path("/groups/johnson")
 MERGED_INPUT_KEY = "merged"
 
 
@@ -85,10 +86,12 @@ def recorded_merged_zarr(manifest: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def candidate_paths(recorded: str, *, store_root: Path, legacy_root: Path) -> list[Path]:
+def candidate_paths(
+    recorded: str, *, store_root: Path, legacy_root: Path, durable_root: Path = DEFAULT_DURABLE_ROOT
+) -> list[Path]:
     path = Path(recorded)
     candidates: list[Path] = []
-    if path.is_relative_to(store_root):
+    if path.is_relative_to(durable_root) or path.is_relative_to(store_root):
         candidates.append(path)
     if path.is_relative_to(legacy_root):
         candidates.append(store_root / path.relative_to(legacy_root))
@@ -123,6 +126,7 @@ def plan(
     run_ids: Optional[Sequence[str]] = None,
     store_root: Path = DEFAULT_STORE_ROOT,
     legacy_root: Path = DEFAULT_LEGACY_ROOT,
+    durable_root: Path = DEFAULT_DURABLE_ROOT,
     copy_verification: Optional[Path] = None,
     recorded_utc: Optional[str] = None,
 ) -> tuple[list[PlannedInput], list[dict[str, Any]]]:
@@ -167,13 +171,16 @@ def plan(
             skipped.append({"run_id": run_id, "reason": "manifest_names_no_merged_zarr"})
             continue
 
-        searched = candidate_paths(recorded, store_root=store_root, legacy_root=legacy_root)
+        searched = candidate_paths(
+            recorded, store_root=store_root, legacy_root=legacy_root, durable_root=durable_root
+        )
         found = next((path for path in searched if path.is_dir()), None)
         evidence: dict[str, Any] = {
             "manifest_path": str(manifest_path),
             "manifest_sha256": actual,
             "store_root": str(store_root),
             "legacy_root": str(legacy_root),
+            "durable_root": str(durable_root),
             "searched": [str(path) for path in searched],
         }
         base = {
@@ -276,6 +283,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-id", action="append", default=None, help="Limit to these run ids.")
     parser.add_argument("--store-root", type=Path, default=DEFAULT_STORE_ROOT)
     parser.add_argument("--legacy-root", type=Path, default=DEFAULT_LEGACY_ROOT)
+    parser.add_argument("--durable-root", type=Path, default=DEFAULT_DURABLE_ROOT,
+                        help="A recorded path already under this root is used as-is.")
     parser.add_argument("--copy-verification", type=Path, default=None,
                         help="Report proving store copies identical to their originals.")
     parser.add_argument("--apply", action="store_true")
@@ -289,7 +298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         planned, skipped = plan(
             args.registry, run_ids=args.run_id, store_root=args.store_root,
-            legacy_root=args.legacy_root, copy_verification=args.copy_verification,
+            legacy_root=args.legacy_root, durable_root=args.durable_root,
+            copy_verification=args.copy_verification,
             recorded_utc=applied_utc,
         )
     except MissingTrainingRunInputsTableError as exc:
