@@ -328,6 +328,11 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
         "training_set_subject_counts",
         "_migration_081_training_set_subject_counts",
     ),
+    (
+        83,
+        "training_run_inputs",
+        "_migration_083_training_run_inputs",
+    ),
 )
 
 
@@ -339,7 +344,7 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
 # applied migration is recorded additive (schema_compatibility_problem). A
 # migration not listed here is treated as non-additive: list it only when that
 # holds.
-ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81})
+ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81, 83})
 LATEST_MIGRATION_VERSION = MIGRATION_METHODS[-1][0]
 
 
