@@ -9495,3 +9495,21 @@ class RegistryMigrationMixin:
             self.conn.execute(statement)
         if self._sqlite_object_exists("recording_subjects", object_types=("table",)):
             self.conn.execute(VIEW_SQL)
+
+    def _migration_083_training_run_inputs(self) -> None:
+        """What each training run read: recorded path, current path, exact digest.
+
+        A new ``training_run_inputs`` table (``fisheye.registry.training_run_inputs``)
+        keyed by run, role and input key, with a foreign key to ``training_runs``.
+        Written once per input by the historical backfill
+        (``fisheye.utils.backfill_training_run_inputs``) and, later, by cluster
+        training's registrar. Additive: a new table and index; no existing table
+        changes meaning.
+        """
+
+        from .training_run_inputs import CREATE_INDEX_SQL, CREATE_TABLE_SQL
+
+        if not self._sqlite_object_exists("training_runs", object_types=("table",)):
+            return
+        self.conn.execute(CREATE_TABLE_SQL)
+        self.conn.execute(CREATE_INDEX_SQL)

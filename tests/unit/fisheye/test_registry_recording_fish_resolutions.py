@@ -57,7 +57,7 @@ def _registry(tmp_path):
 
 
 def test_migration_082_is_the_additive_latest():
-    assert LATEST_MIGRATION_VERSION == 82 and 82 in ADDITIVE_MIGRATIONS
+    assert LATEST_MIGRATION_VERSION >= 82 and 82 in ADDITIVE_MIGRATIONS
 
 
 def test_an_archive_without_a_resolution_projects_no_rows(tmp_path):

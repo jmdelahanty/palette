@@ -333,6 +333,11 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
         "recording_fish_resolutions",
         "_migration_082_recording_fish_resolutions",
     ),
+    (
+        83,
+        "training_run_inputs",
+        "_migration_083_training_run_inputs",
+    ),
 )
 
 
@@ -344,7 +349,7 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
 # applied migration is recorded additive (schema_compatibility_problem). A
 # migration not listed here is treated as non-additive: list it only when that
 # holds.
-ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81, 82})
+ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81, 82, 83})
 LATEST_MIGRATION_VERSION = MIGRATION_METHODS[-1][0]
 
 
