@@ -57,6 +57,19 @@ EXPLICIT_POSITION_BODY_FRAME_PROFILE_ID = "explicit_position_body_frame.v1"
 DETECTION_CENTROID_TRADITIONAL_V3_COMPATIBILITY_PROFILE_ID = (
     "detection_centroid_traditional_v3_heading_compatibility.v1"
 )
+# Named row rule for a position provider published on a larger rowset than the
+# body-frame provider (for example bounding-box centres of every raw detection
+# against a pose computed on the curated detections).  The composed authority
+# holds exactly the body-frame rows: position rows without a body-frame row are
+# dropped, counted and digest-bound in the authority record.  A body-frame row
+# without a position row is still a refusal.
+POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID = (
+    "position_restricted_to_body_frame_rows.v1"
+)
+POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_RULE_ID = (
+    "position_rows_restricted_to_body_frame_instance_keys_v1"
+)
+SUBSET_INSTANCE_KEY_JOIN_MODE = "exact_instance_key_subset_v1"
 
 _AUTHORITY_SEAL = object()
 _TRACKED_INPUT_SEAL = object()
@@ -160,6 +173,86 @@ def _exact_key_join(
     rows[left_order] = right_order.astype(np.int64, copy=False)
     rows.setflags(write=False)
     return rows, "exact_instance_key_set_reorder_v1"
+
+
+def _require_key_vectors(
+    left: np.ndarray,
+    right: np.ndarray,
+    *,
+    left_name: str,
+    right_name: str,
+) -> None:
+    if (
+        left.dtype != np.dtype("uint64")
+        or right.dtype != np.dtype("uint64")
+        or left.ndim != 1
+        or right.ndim != 1
+    ):
+        raise PositionBodyFrameMotionError(
+            f"{left_name} and {right_name} must be exact uint64[N] identities."
+        )
+    if np.unique(left).shape[0] != left.shape[0]:
+        raise PositionBodyFrameMotionError(f"{left_name} contains duplicate keys.")
+    if np.unique(right).shape[0] != right.shape[0]:
+        raise PositionBodyFrameMotionError(f"{right_name} contains duplicate keys.")
+
+
+def _subset_key_join(
+    left: np.ndarray,
+    right: np.ndarray,
+    *,
+    left_name: str,
+    right_name: str,
+) -> tuple[np.ndarray, str]:
+    """Return right-row indices for left order; right may hold extra keys.
+
+    Every left key must identify exactly one right row.  Identical key sets
+    are reported with the exact-join modes, so a restricted composition over
+    providers that happen to share one rowset records an exact join.
+    """
+
+    _require_key_vectors(left, right, left_name=left_name, right_name=right_name)
+    if left.shape == right.shape:
+        return _exact_key_join(left, right, left_name=left_name, right_name=right_name)
+    right_order = np.argsort(right, kind="stable")
+    sorted_right = right[right_order]
+    found = np.searchsorted(sorted_right, left)
+    found = np.minimum(found, max(sorted_right.shape[0] - 1, 0))
+    if sorted_right.shape[0] == 0 or not np.array_equal(sorted_right[found], left):
+        missing = (
+            int(left.shape[0])
+            if sorted_right.shape[0] == 0
+            else int(np.count_nonzero(sorted_right[found] != left))
+        )
+        raise PositionBodyFrameMotionError(
+            f"{left_name} holds {missing} key(s) absent from {right_name}."
+        )
+    rows = right_order[found].astype(np.int64, copy=False)
+    rows.setflags(write=False)
+    return rows, SUBSET_INSTANCE_KEY_JOIN_MODE
+
+
+def _position_rows_restricted_to_body_frame(
+    position_keys: np.ndarray,
+    body_keys: np.ndarray,
+) -> np.ndarray:
+    """Position-row indices, in position order, that have a body-frame row."""
+
+    _require_key_vectors(
+        position_keys,
+        body_keys,
+        left_name="position instance_key",
+        right_name="body-frame instance_key",
+    )
+    absent = int(np.count_nonzero(~np.isin(body_keys, position_keys)))
+    if absent:
+        raise PositionBodyFrameMotionError(
+            f"body-frame instance_key holds {absent} key(s) absent from position "
+            "instance_key; the restricted profile only drops position rows."
+        )
+    rows = np.flatnonzero(np.isin(position_keys, body_keys)).astype(np.int64)
+    rows.setflags(write=False)
+    return rows
 
 
 def _validate_position_coordinate_authority(
@@ -308,12 +401,41 @@ def compose_position_body_frame_motion_authority(
 ) -> PositionBodyFrameMotionAuthority:
     """Revalidate and compose two explicitly named provider publications."""
 
-    position = require_subject_position_source_handle(position)
-    body_frame = require_body_frame_source_handle(body_frame)
     if profile_id != EXPLICIT_POSITION_BODY_FRAME_PROFILE_ID:
         raise PositionBodyFrameMotionError(
             "Generic composition requires the explicit position/body-frame profile."
         )
+    return _compose_authority(position, body_frame, profile_id=profile_id)
+
+
+def compose_position_restricted_to_body_frame_rows_authority(
+    position: SubjectPositionSourceHandle,
+    body_frame: BodyFrameSourceHandle,
+) -> PositionBodyFrameMotionAuthority:
+    """Compose over exactly the body-frame rows, dropping other position rows.
+
+    This is the named ``position_restricted_to_body_frame_rows.v1`` rule.  It
+    never invents a heading or a position: the authority holds the body-frame
+    rowset, every body-frame row must have a position row, and the dropped
+    position rows are counted and digest-bound in the authority record.
+    """
+
+    return _compose_authority(
+        position,
+        body_frame,
+        profile_id=POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
+    )
+
+
+def _compose_authority(
+    position: SubjectPositionSourceHandle,
+    body_frame: BodyFrameSourceHandle,
+    *,
+    profile_id: str,
+) -> PositionBodyFrameMotionAuthority:
+    position = require_subject_position_source_handle(position)
+    body_frame = require_body_frame_source_handle(body_frame)
+    restricted = profile_id == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
     if position.analysis_zarr_path != body_frame.analysis_zarr_path:
         raise PositionBodyFrameMotionError(
             "Position and body-frame providers belong to different analysis archives."
@@ -347,14 +469,41 @@ def compose_position_body_frame_motion_authority(
 
     position_keys = _readonly(position.instance_key[...], dtype=np.dtype("uint64"))
     body_keys = _readonly(body_frame.instance_key, dtype=np.dtype("uint64"))
+    position_frames = _readonly(
+        position.source_acquisition_frame_index[...], dtype=np.dtype("int64")
+    )
+    source_rows = _readonly(position.source_row_index[...], dtype=np.dtype("int64"))
+    position_xy = _readonly(position.position_xy[...], dtype=np.dtype("float32"))
+    position_valid = _readonly(position.valid[...], dtype=np.dtype(bool))
+    if source_rows.shape != position_keys.shape:
+        raise PositionBodyFrameMotionError(
+            "Position source_row_index is not row aligned."
+        )
+    restriction: dict[str, Any] | None = None
+    if restricted:
+        kept = _position_rows_restricted_to_body_frame(position_keys, body_keys)
+        dropped = np.ones(position_keys.shape[0], dtype=bool)
+        dropped[kept] = False
+        restriction = {
+            "rule": POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_RULE_ID,
+            "position_row_count": int(position_keys.shape[0]),
+            "dropped_position_row_count": int(np.count_nonzero(dropped)),
+            "dropped_valid_position_row_count": int(
+                np.count_nonzero(position_valid[dropped])
+            ),
+            "kept_position_row_index_sha256": sha256_array(kept),
+            "unrestricted_position_instance_key_sha256": sha256_array(position_keys),
+        }
+        position_keys = _readonly(position_keys[kept], dtype=np.dtype("uint64"))
+        position_frames = _readonly(position_frames[kept], dtype=np.dtype("int64"))
+        source_rows = _readonly(source_rows[kept], dtype=np.dtype("int64"))
+        position_xy = _readonly(position_xy[kept], dtype=np.dtype("float32"))
+        position_valid = _readonly(position_valid[kept], dtype=np.dtype(bool))
     body_rows, row_mode = _exact_key_join(
         position_keys,
         body_keys,
         left_name="position instance_key",
         right_name="body-frame instance_key",
-    )
-    position_frames = _readonly(
-        position.source_acquisition_frame_index[...], dtype=np.dtype("int64")
     )
     body_frames = _readonly(body_frame.frame_indices, dtype=np.dtype("int64"))[
         body_rows
@@ -363,13 +512,6 @@ def compose_position_body_frame_motion_authority(
         raise PositionBodyFrameMotionError(
             "Position and body-frame acquisition-frame identities disagree after the exact key join."
         )
-    source_rows = _readonly(position.source_row_index[...], dtype=np.dtype("int64"))
-    if source_rows.shape != position_keys.shape:
-        raise PositionBodyFrameMotionError(
-            "Position source_row_index is not row aligned."
-        )
-    position_xy = _readonly(position.position_xy[...], dtype=np.dtype("float32"))
-    position_valid = _readonly(position.valid[...], dtype=np.dtype(bool))
     heading_deg = _readonly(
         body_frame.heading_deg[body_rows], dtype=np.dtype("float32")
     )
@@ -416,6 +558,7 @@ def compose_position_body_frame_motion_authority(
                 "body_frame_instance_key_sha256": sha256_array(body_keys),
                 "body_frame_row_index_sha256": sha256_array(body_rows),
                 "source_acquisition_frame_index_sha256": sha256_array(position_frames),
+                **({} if restriction is None else {"restriction": restriction}),
             },
             "linear_lineage": {
                 "position_xy_sha256": sha256_array(position_xy),
@@ -653,7 +796,13 @@ def bind_position_body_frame_to_tracking(
         )
     tracking_keys = tracking.instance_key
     raw_track_ids = tracking.track_ids
-    tracking_rows, alignment_mode = _exact_key_join(
+    # Only the named restricted profile may bind a tracking rowset that also
+    # holds the dropped position rows; every other profile stays exact.
+    restricted = (
+        source_authority.profile_id
+        == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+    )
+    tracking_rows, alignment_mode = (_subset_key_join if restricted else _exact_key_join)(
         source_authority.instance_key,
         tracking_keys,
         left_name="position instance_key",
@@ -676,6 +825,16 @@ def bind_position_body_frame_to_tracking(
                 "mode": alignment_mode,
                 "tracking_row_index_sha256": sha256_array(tracking_rows),
                 "aligned_track_ids_sha256": sha256_array(aligned_track_ids),
+                **(
+                    {
+                        "tracking_row_count": int(tracking_keys.shape[0]),
+                        "unbound_tracking_row_count": int(
+                            tracking_keys.shape[0] - tracking_rows.shape[0]
+                        ),
+                    }
+                    if restricted
+                    else {}
+                ),
             },
             "linear_lineage": {
                 "source_authority_sha256": source_authority.authority_sha256,
@@ -705,6 +864,9 @@ def bind_position_body_frame_to_tracking(
 __all__ = [
     "DETECTION_CENTROID_TRADITIONAL_V3_COMPATIBILITY_PROFILE_ID",
     "EXPLICIT_POSITION_BODY_FRAME_PROFILE_ID",
+    "POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID",
+    "POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_RULE_ID",
+    "SUBSET_INSTANCE_KEY_JOIN_MODE",
     "POSITION_BODY_FRAME_AUTHORITY_SCHEMA_ID",
     "POSITION_BODY_FRAME_AUTHORITY_SCHEMA_VERSION",
     "TRACKED_PROVIDER_MOTION_INPUT_SCHEMA_ID",
@@ -715,4 +877,5 @@ __all__ = [
     "bind_position_body_frame_to_tracking",
     "compose_detection_centroid_traditional_v3_compatibility_authority",
     "compose_position_body_frame_motion_authority",
+    "compose_position_restricted_to_body_frame_rows_authority",
 ]

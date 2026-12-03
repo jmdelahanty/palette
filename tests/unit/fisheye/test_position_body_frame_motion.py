@@ -17,11 +17,16 @@ from fisheye.analysis_workflows.materializers.subject_position import (
 )
 from fisheye.analysis_workflows.position_body_frame_motion import (
     DETECTION_CENTROID_TRADITIONAL_V3_COMPATIBILITY_PROFILE_ID,
+    POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
+    POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_RULE_ID,
+    SUBSET_INSTANCE_KEY_JOIN_MODE,
     PositionBodyFrameMotionError,
     _exact_key_join,
+    _subset_key_join,
     bind_position_body_frame_to_tracking,
     compose_detection_centroid_traditional_v3_compatibility_authority,
     compose_position_body_frame_motion_authority,
+    compose_position_restricted_to_body_frame_rows_authority,
 )
 from fisheye.analysis_workflows.subject_position_source_handle import (
     load_subject_position_source_handle,
@@ -88,9 +93,36 @@ def _position_coordinate(keys: np.ndarray) -> dict[str, object]:
     return canonical_source_camera_coordinate_metadata(descriptor)
 
 
-def _publish_matching_position(destination, publication, tmp_path):  # type: ignore[no-untyped-def]
-    keys = np.asarray(publication.prepared.arrays["instance_key"], dtype=np.uint64)
-    frames = np.asarray(publication.prepared.arrays["frame_indices"], dtype=np.int64)
+def _publish_matching_position(  # type: ignore[no-untyped-def]
+    destination,
+    publication,
+    tmp_path,
+    *,
+    position_rows=None,
+):
+    """Publish a position run on the body-frame rows, or on ``position_rows``.
+
+    ``position_rows`` is a list of ``("body", i)`` (the i-th body-frame row)
+    and ``("extra", key)`` (a position-only row) entries in position order.
+    """
+
+    body_keys = np.asarray(publication.prepared.arrays["instance_key"], dtype=np.uint64)
+    body_frames = np.asarray(
+        publication.prepared.arrays["frame_indices"], dtype=np.int64
+    )
+    if position_rows is None:
+        position_rows = [("body", index) for index in range(body_keys.shape[0])]
+    keys = np.asarray(
+        [body_keys[value] if kind == "body" else value for kind, value in position_rows],
+        dtype=np.uint64,
+    )
+    frames = np.asarray(
+        [
+            body_frames[value] if kind == "body" else 1000 + row
+            for row, (kind, value) in enumerate(position_rows)
+        ],
+        dtype=np.int64,
+    )
     rows = keys.shape[0]
     positions = np.column_stack(
         (
@@ -151,9 +183,11 @@ def _publish_matching_position(destination, publication, tmp_path):  # type: ign
     return plan
 
 
-def _handles(tmp_path, **body_frame_options):  # type: ignore[no-untyped-def]
+def _handles(tmp_path, *, position_rows=None, **body_frame_options):  # type: ignore[no-untyped-def]
     destination, publication = _published_fixture(tmp_path, **body_frame_options)
-    position_plan = _publish_matching_position(destination, publication, tmp_path)
+    position_plan = _publish_matching_position(
+        destination, publication, tmp_path, position_rows=position_rows
+    )
     position = load_subject_position_source_handle(
         destination,
         position_plan.run_path,
@@ -342,3 +376,173 @@ def test_traditional_v3_compatibility_rejects_different_body_frame(tmp_path) -> 
             body_frame,
             compatibility=receipt,
         )
+
+
+# -- position_restricted_to_body_frame_rows.v1 -------------------------------
+
+_WIDER_POSITION_ROWS = [
+    ("extra", 9001),
+    ("body", 0),
+    ("body", 1),
+    ("extra", 9002),
+    ("body", 2),
+]
+
+
+def test_exact_profile_record_grammar_is_unchanged(tmp_path) -> None:
+    """Preservation: the exact rule's records gain no field from the new rule."""
+
+    position, body_frame = _handles(tmp_path)
+    authority = compose_position_body_frame_motion_authority(position, body_frame)
+    assert set(authority.authority_record["row_alignment"]) == {
+        "mode",
+        "row_count",
+        "position_instance_key_sha256",
+        "body_frame_instance_key_sha256",
+        "body_frame_row_index_sha256",
+        "source_acquisition_frame_index_sha256",
+    }
+    tracked = bind_position_body_frame_to_tracking(
+        authority, _tracking_handle(authority)
+    )
+    assert set(tracked.authority_record["row_alignment"]) == {
+        "mode",
+        "tracking_row_index_sha256",
+        "aligned_track_ids_sha256",
+    }
+
+
+def test_exact_profile_still_refuses_a_wider_position_rowset(tmp_path) -> None:
+    position, body_frame = _handles(tmp_path, position_rows=_WIDER_POSITION_ROWS)
+    with pytest.raises(PositionBodyFrameMotionError, match="cardinalities differ"):
+        compose_position_body_frame_motion_authority(position, body_frame)
+    with pytest.raises(PositionBodyFrameMotionError, match="explicit position"):
+        compose_position_body_frame_motion_authority(
+            position,
+            body_frame,
+            profile_id=POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
+        )
+
+
+def test_restricted_profile_keeps_exactly_the_body_frame_rows(tmp_path) -> None:
+    position, body_frame = _handles(tmp_path, position_rows=_WIDER_POSITION_ROWS)
+
+    authority = compose_position_restricted_to_body_frame_rows_authority(
+        position, body_frame
+    )
+
+    assert authority.profile_id == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+    assert authority.row_count == 3
+    assert authority.instance_key.tolist() == body_frame.instance_key.tolist()
+    assert authority.source_position_row_index.tolist() == [1, 2, 4]
+    assert authority.body_frame_row_index.tolist() == [0, 1, 2]
+    # The kept rows carry their own position values, not a neighbour's.
+    assert authority.position_xy[:, 0].tolist() == [21.0, 22.0, 24.0]
+    assert authority.source_acquisition_frame_index.tolist() == (
+        np.asarray(body_frame.frame_indices).tolist()
+    )
+    record = authority.authority_record
+    assert record["profile_id"] == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+    alignment = record["row_alignment"]
+    assert alignment["row_count"] == 3
+    assert alignment["mode"] == "exact_ordered_instance_key_equality_v1"
+    restriction = alignment["restriction"]
+    assert restriction["rule"] == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_RULE_ID
+    assert restriction["position_row_count"] == 5
+    assert restriction["dropped_position_row_count"] == 2
+    assert restriction["dropped_valid_position_row_count"] == 2
+    authority.assert_verified()
+
+
+def test_restricted_profile_on_identical_rowsets_drops_nothing(tmp_path) -> None:
+    position, body_frame = _handles(tmp_path)
+
+    exact = compose_position_body_frame_motion_authority(position, body_frame)
+    restricted = compose_position_restricted_to_body_frame_rows_authority(
+        position, body_frame
+    )
+
+    restriction = restricted.authority_record["row_alignment"]["restriction"]
+    assert restriction["dropped_position_row_count"] == 0
+    assert restricted.instance_key.tolist() == exact.instance_key.tolist()
+    assert np.array_equal(restricted.position_xy, exact.position_xy)
+    # A different named rule is a different authority, even on equal rows.
+    assert restricted.authority_sha256 != exact.authority_sha256
+
+
+def test_restricted_profile_refuses_a_body_frame_row_without_position(
+    tmp_path,
+) -> None:
+    position, body_frame = _handles(
+        tmp_path,
+        position_rows=[("extra", 9001), ("body", 0), ("body", 2)],
+    )
+    with pytest.raises(
+        PositionBodyFrameMotionError, match="1 key.s. absent from position"
+    ):
+        compose_position_restricted_to_body_frame_rows_authority(position, body_frame)
+
+
+def test_subset_key_join_requires_every_left_key() -> None:
+    right = np.asarray([50, 10, 40, 20, 30], dtype=np.uint64)
+    rows, mode = _subset_key_join(
+        np.asarray([20, 10, 30], dtype=np.uint64),
+        right,
+        left_name="left",
+        right_name="right",
+    )
+    assert mode == SUBSET_INSTANCE_KEY_JOIN_MODE
+    assert rows.tolist() == [3, 1, 4]
+    for missing in ([20, 10, 99], [5, 10, 20], [20, 10, 35]):
+        with pytest.raises(PositionBodyFrameMotionError, match="1 key.s. absent"):
+            _subset_key_join(
+                np.asarray(missing, dtype=np.uint64),
+                right,
+                left_name="left",
+                right_name="right",
+            )
+    with pytest.raises(PositionBodyFrameMotionError, match="duplicate"):
+        _subset_key_join(
+            np.asarray([20, 20, 10], dtype=np.uint64),
+            right,
+            left_name="left",
+            right_name="right",
+        )
+
+
+def test_only_the_restricted_profile_binds_a_wider_tracking_rowset(tmp_path) -> None:
+    position, body_frame = _handles(tmp_path, position_rows=_WIDER_POSITION_ROWS)
+    restricted = compose_position_restricted_to_body_frame_rows_authority(
+        position, body_frame
+    )
+    # Tracking is planned from the whole position run: all five rows.
+    tracking = _tracking_handle(
+        restricted,
+        keys=np.asarray(position.instance_key[...], dtype=np.uint64)[[4, 0, 1, 3, 2]],
+        arena_ids=np.asarray([0, 0, 0, 0, 0], dtype=np.int32),
+    )
+
+    tracked = bind_position_body_frame_to_tracking(restricted, tracking)
+
+    assert tracked.tracking_row_alignment_mode == SUBSET_INSTANCE_KEY_JOIN_MODE
+    assert tracked.tracking_row_index.tolist() == [2, 4, 0]
+    alignment = tracked.authority_record["row_alignment"]
+    assert alignment["tracking_row_count"] == 5
+    assert alignment["unbound_tracking_row_count"] == 2
+    tracks, _summaries = tracked.build_track_datasets(
+        fps=10.0, smooth_seconds=0.0, pixel_to_mm=None
+    )
+    assert sum(len(data["source_provider_row_index"]) for data in tracks.values()) == 3
+
+    # The same wide tracking rowset is still refused for an exact authority.
+    exact_dir = tmp_path / "exact"
+    exact_dir.mkdir()
+    exact_position, exact_body = _handles(exact_dir)
+    exact = compose_position_body_frame_motion_authority(exact_position, exact_body)
+    wide = _tracking_handle(
+        exact,
+        keys=np.asarray([9001, *exact.instance_key.tolist(), 9002], dtype=np.uint64),
+        arena_ids=np.asarray([0, 0, 0, 0, 0], dtype=np.int32),
+    )
+    with pytest.raises(PositionBodyFrameMotionError, match="cardinalities differ"):
+        bind_position_body_frame_to_tracking(exact, wide)

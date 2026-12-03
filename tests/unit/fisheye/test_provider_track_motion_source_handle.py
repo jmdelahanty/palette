@@ -7,6 +7,7 @@ import pytest
 import zarr
 
 import fisheye.analysis_workflows.materializers.provider_track_motion as provider_writer
+import fisheye.analysis_workflows.provider_track_motion_source_handle as handle_module
 from fisheye.analysis_workflows.materializers.provider_track_motion import (
     PROVIDER_TRACK_MOTION_PAYLOAD_INTEGRITY_RECEIPT_ATTR,
     PROVIDER_TRACK_MOTION_PAYLOAD_VALIDATION_RECEIPT_ATTR,
@@ -485,3 +486,81 @@ def test_bound_temporal_record_rejects_stale_live_clock(
             use_consolidated=False,
             require_authoritative_timing=True,
         )
+
+
+# -- source-row lineage: exact permutations, and the one named exception ------
+
+
+def _lineage_arrays(**overrides: object) -> dict[str, np.ndarray]:
+    frames = np.asarray([0, 1, 2], dtype=np.int64)
+    arrays = {
+        "track_sample_key": np.column_stack((np.zeros(3, dtype=np.int64), frames)),
+        "track_ids": np.asarray([0], dtype=np.int64),
+        "track_row_offsets": np.asarray([0, 3], dtype=np.int64),
+        "per_second/track_second_key": np.zeros((1, 2), dtype=np.int64),
+        "source_acquisition_frame_index": frames,
+        "source_observation_instance_key": np.asarray([101, 102, 103], dtype=np.uint64),
+        "source_provider_row_index": np.asarray([0, 1, 2], dtype=np.int64),
+        "source_position_row_index": np.asarray([0, 1, 2], dtype=np.int64),
+        "source_body_frame_row_index": np.asarray([0, 1, 2], dtype=np.int64),
+        "source_tracking_row_index": np.asarray([0, 1, 2], dtype=np.int64),
+    }
+    arrays.update({name: np.asarray(value) for name, value in overrides.items()})
+    return arrays
+
+
+_EXACT_RECORD = {"profile_id": "explicit_position_body_frame.v1"}
+_RESTRICTED_RECORD = {"profile_id": "position_restricted_to_body_frame_rows.v1"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "source_provider_row_index",
+        "source_position_row_index",
+        "source_body_frame_row_index",
+        "source_tracking_row_index",
+    ],
+)
+def test_exact_profile_requires_every_lineage_to_be_a_permutation(path: str) -> None:
+    handle_module._validate_lineage_and_offsets(
+        _lineage_arrays(), source_authority_record=_EXACT_RECORD
+    )
+    with pytest.raises(
+        handle_module.ProviderTrackMotionSourceHandleError,
+        match="exact source-row permutation",
+    ):
+        handle_module._validate_lineage_and_offsets(
+            _lineage_arrays(**{path: [1, 2, 4]}),
+            source_authority_record=_EXACT_RECORD,
+        )
+
+
+def test_restricted_profile_allows_selections_only_for_position_and_tracking() -> None:
+    validate = handle_module._validate_lineage_and_offsets
+    validate(
+        _lineage_arrays(
+            source_position_row_index=[1, 2, 4],
+            source_tracking_row_index=[7, 0, 3],
+        ),
+        source_authority_record=_RESTRICTED_RECORD,
+    )
+    for path in ("source_provider_row_index", "source_body_frame_row_index"):
+        with pytest.raises(
+            handle_module.ProviderTrackMotionSourceHandleError,
+            match="exact source-row permutation",
+        ):
+            validate(
+                _lineage_arrays(**{path: [1, 2, 4]}),
+                source_authority_record=_RESTRICTED_RECORD,
+            )
+    for path in ("source_position_row_index", "source_tracking_row_index"):
+        for bad in ([1, 1, 4], [-1, 2, 4]):
+            with pytest.raises(
+                handle_module.ProviderTrackMotionSourceHandleError,
+                match="injective source-row selection",
+            ):
+                validate(
+                    _lineage_arrays(**{path: bad}),
+                    source_authority_record=_RESTRICTED_RECORD,
+                )
