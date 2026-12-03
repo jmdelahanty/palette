@@ -9,6 +9,12 @@ must freeze — the position run's manifest digest and the recording's nominal
 frame rate — and seals one v4 task per recording with
 :func:`fisheye.utils.materialize_provider_behavior_chain.build_receipted_task`.
 
+The optional spec field ``position_body_frame_profile`` names the rule that
+joins position rows to body-frame rows. Omitted, tasks are sealed as v4 (the
+exact rule: both row sets must be identical). Set to
+``position_restricted_to_body_frame_rows.v1``, tasks are sealed as v5 and the
+chain drops position rows that have no body-frame row.
+
 It reads recordings and writes only task files. It never resolves ``latest``,
 never chooses a run for the operator, and never writes into a recording. All
 recordings are prepared before any file is written, so one unusable recording
@@ -43,6 +49,7 @@ _SPEC_FIELDS = frozenset(
         "protocol_semantic_selection_run",
         "output_runs",
         "arena_id",
+        "position_body_frame_profile",
     }
 )
 _SOURCE_FIELDS = frozenset({"position", "body_frame", "stimulus"})
@@ -100,7 +107,19 @@ def parse_spec(raw: Any) -> dict[str, Any]:
     arena_id = raw.get("arena_id", 0)
     if type(arena_id) is not int or arena_id < 0:
         raise CampaignSpecError("arena_id must be an integer >= 0")
+    profile = raw.get("position_body_frame_profile")
+    if profile is not None:
+        from fisheye.utils.materialize_provider_behavior_chain import (
+            POSITION_BODY_FRAME_PROFILES,
+        )
+
+        if profile not in POSITION_BODY_FRAME_PROFILES:
+            raise CampaignSpecError(
+                "position_body_frame_profile must be one of: "
+                + ", ".join(sorted(POSITION_BODY_FRAME_PROFILES))
+            )
     return {
+        "position_body_frame_profile": profile,
         "campaign_id": _run_name(raw.get("campaign_id"), label="campaign_id"),
         "recordings_root": Path(root_text),
         "recordings": list(recordings),
@@ -185,6 +204,16 @@ def build_tasks(
                     "fps": fps,
                     "arena_id": spec["arena_id"],
                     "metric_disposition": LINEAR_ONLY_DISPOSITION,
+                    # Naming the row rule seals a v5 task; omitting it keeps v4.
+                    **(
+                        {}
+                        if spec.get("position_body_frame_profile") is None
+                        else {
+                            "position_body_frame_profile": spec[
+                                "position_body_frame_profile"
+                            ]
+                        }
+                    ),
                 }
             )
         except (OSError, ValueError, KeyError) as exc:

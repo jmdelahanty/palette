@@ -74,6 +74,12 @@ from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr_helpers import (
     consolidate_metadata_capture_expected_warnings,
 )
+from fisheye.analysis_workflows.position_body_frame_motion import (
+    POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
+)
+from fisheye.analysis_workflows.provider_track_motion_source_handle import (
+    load_provider_track_motion_source_handle,
+)
 from fisheye.utils import materialize_provider_behavior_chain as mod
 from tests.unit.fisheye.test_detect_bouts_multi_level import (
     _make_track_kinematics_archive,
@@ -1483,6 +1489,7 @@ def _publish_detection_position(
     tmp_path: Path,
     *,
     source_camera_frame: object,
+    extra_rows: bool = False,
 ):  # type: ignore[no-untyped-def]
     keys = np.asarray([101, 102, 103], dtype=np.uint64)
     frames = np.asarray([0, 1, 2], dtype=np.int64)
@@ -1490,9 +1497,18 @@ def _publish_detection_position(
         [[20.0, 20.0], [21.0, 20.0], [22.0, 20.0]],
         dtype=np.float32,
     )
-    valid = np.ones(3, dtype=bool)
+    if extra_rows:
+        # Two position-only rows (no body-frame row), one of them first, so
+        # the kept rows are not a leading block of the position rowset.
+        keys = np.asarray([901, 101, 102, 103, 902], dtype=np.uint64)
+        frames = np.asarray([3, 0, 1, 2, 4], dtype=np.int64)
+        positions = np.asarray(
+            [[300.0, 300.0], [20.0, 20.0], [21.0, 20.0], [22.0, 20.0], [5.0, 5.0]],
+            dtype=np.float32,
+        )
+    valid = np.ones(keys.shape[0], dtype=bool)
     reasons = np.full(
-        3,
+        keys.shape[0],
         POSITION_FAILURE_REASON_CODES["ok"],
         dtype=np.uint16,
     )
@@ -1542,7 +1558,7 @@ def _publish_detection_position(
             "failure_reason_codes": reasons,
             "instance_key": keys,
             "source_acquisition_frame_index": frames,
-            "source_row_index": np.arange(3, dtype=np.int64),
+            "source_row_index": np.arange(keys.shape[0], dtype=np.int64),
         },
         estimator_record=estimator,
         estimator_sha256=estimator_profile_digest(estimator),
@@ -1570,9 +1586,11 @@ def _publish_detection_position(
     return plan
 
 
-def test_v4_real_zarr_chain_receipts_reuse_and_refuse_tampered_position(
-    tmp_path: Path,
-) -> None:
+def _real_zarr_chain_task_payload(
+    tmp_path: Path, *, extra_position_rows: bool = False
+):  # type: ignore[no-untyped-def]
+    """A real analysis Zarr with every chain input, and its unsealed task."""
+
     semantic_archive, _selection, _protocol_evidence = _semantic_selection(tmp_path)
     direct = zarr.open_group(
         str(semantic_archive), mode="a", zarr_format=3, use_consolidated=False
@@ -1626,6 +1644,7 @@ def test_v4_real_zarr_chain_receipts_reuse_and_refuse_tampered_position(
         archive,
         tmp_path,
         source_camera_frame=physical.physical_frame.source_camera_pixels,
+        extra_rows=extra_position_rows,
     )
     direct = zarr.open_group(
         str(archive), mode="a", zarr_format=3, use_consolidated=False
@@ -1661,11 +1680,20 @@ def test_v4_real_zarr_chain_receipts_reuse_and_refuse_tampered_position(
         "arena_id": 0,
         "metric_disposition": mod.LINEAR_ONLY_DISPOSITION,
     }
+    return archive, position_plan, payload
+
+
+def test_v4_real_zarr_chain_receipts_reuse_and_refuse_tampered_position(
+    tmp_path: Path,
+) -> None:
+    archive, position_plan, payload = _real_zarr_chain_task_payload(tmp_path)
     payload = mod.build_receipted_task(payload)
+    assert payload["schema_version"] == mod.RECEIPTED_TASK_SCHEMA_VERSION
     task = mod.load_task(_write_task(tmp_path, payload))
 
     first = mod.materialize_chain(task, scratch_root=tmp_path / "scratch-chain-first")
     assert first["status"] == "complete"
+    assert first["task_schema_version"] == mod.RECEIPTED_TASK_SCHEMA_VERSION
     assert first["schema_id"] == mod.RECEIPT_SCHEMA_ID
     assert first["task_sha256"] == task["task_sha256"]
     assert (
@@ -1731,3 +1759,129 @@ def test_v4_real_zarr_chain_receipts_reuse_and_refuse_tampered_position(
             task,
             scratch_root=tmp_path / "scratch-chain-tampered",
         )
+
+
+def test_v5_real_zarr_chain_restricts_a_wider_position_run_to_body_frame_rows(
+    tmp_path: Path,
+) -> None:
+    """Five position rows, three body-frame rows: only the named rule runs."""
+
+    archive, _position_plan, payload = _real_zarr_chain_task_payload(
+        tmp_path, extra_position_rows=True
+    )
+
+    # The exact rule (v4, and v5 naming it) still refuses, before any motion.
+    exact = mod.load_task(mod.build_receipted_task(payload))
+    assert exact["schema_version"] == mod.RECEIPTED_TASK_SCHEMA_VERSION
+    with pytest.raises(ValueError, match="cardinalities differ"):
+        mod.materialize_chain(exact, scratch_root=tmp_path / "scratch-exact")
+    assert not (
+        archive / "analysis" / "track_kinematics_runs" / "provider" / "motion_v1"
+    ).exists()
+
+    restricted_payload = {
+        **payload,
+        "output_runs": {
+            **payload["output_runs"],
+            "motion": "motion_restricted_v1",
+            "swim_bouts": "bouts_restricted_v1",
+            "epoch_summary": "summary_restricted_v1",
+        },
+        "position_body_frame_profile": (
+            POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+        ),
+    }
+    task = mod.load_task(mod.build_receipted_task(restricted_payload))
+    assert task["schema_version"] == mod.ROW_RULE_TASK_SCHEMA_VERSION
+
+    first = mod.materialize_chain(task, scratch_root=tmp_path / "scratch-restricted")
+    assert first["status"] == "complete"
+    assert first["task_schema_version"] == mod.ROW_RULE_TASK_SCHEMA_VERSION
+    assert mod.validate_chain_receipt(
+        first, expected_task_sha256=task["task_sha256"]
+    ) == first
+    # Tracking was planned by the refused exact run and is reused as-is.
+    assert first["stages"]["tracking"]["status"] == "reused"
+    assert first["stages"]["motion"]["status"] == "published"
+    assert first["stages"]["swim_bouts"]["status"] == "published"
+    assert first["stages"]["epoch_summary"]["status"] == "published"
+
+    motion = load_provider_track_motion_source_handle(
+        archive,
+        "analysis/track_kinematics_runs/provider/motion_restricted_v1",
+        use_consolidated=True,
+        require_authoritative_timing=True,
+    )
+    assert motion.row_count == 3
+    assert sorted(motion.source_observation_instance_key.tolist()) == [101, 102, 103]
+    assert sorted(motion.source_position_row_index.tolist()) == [1, 2, 3]
+    assert sorted(motion.source_body_frame_row_index.tolist()) == [0, 1, 2]
+    assert sorted(motion.source_acquisition_frame_index.tolist()) == [0, 1, 2]
+    source = motion.source_authority_record
+    assert source["profile_id"] == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+    assert source["row_alignment"]["restriction"]["dropped_position_row_count"] == 2
+    tracked = motion.tracked_input_record["row_alignment"]
+    assert tracked["tracking_row_count"] == 5
+    assert tracked["unbound_tracking_row_count"] == 2
+
+    second = mod.materialize_chain(
+        task, scratch_root=tmp_path / "scratch-restricted-second"
+    )
+    assert all(stage["status"] == "reused" for stage in second["stages"].values())
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"position_body_frame_profile": "latest"}, "position_body_frame_profile"),
+        ({"position_body_frame_profile": None}, "position_body_frame_profile"),
+        ({"schema_version": 4}, "unexpected field set"),
+    ],
+)
+def test_v5_task_names_one_known_row_rule(
+    tmp_path: Path, changes: dict[str, object], message: str
+) -> None:
+    archive = tmp_path / "recording_1_analysis.zarr"
+    archive.mkdir()
+    sealed = mod.build_receipted_task(
+        {
+            "recording_id": "recording_1",
+            "analysis_zarr": str(archive),
+            "source_runs": {
+                "position": {
+                    "run_path": "analysis/subject_position_runs/observation/p",
+                    "manifest_sha256": "a" * 64,
+                },
+                "body_frame": "b",
+                "stimulus": "s",
+            },
+            "output_runs": {
+                "tracking": "t",
+                "motion": "m",
+                "swim_bouts": "w",
+                "stimulus_epochs_v1": "e1",
+                "stimulus_epochs_v2": "e2",
+                "epoch_summary": "u",
+            },
+            "protocol_semantic_selection_run": "semantic",
+            "fps": 10.0,
+            "arena_id": 0,
+            "metric_disposition": mod.LINEAR_ONLY_DISPOSITION,
+            "position_body_frame_profile": (
+                POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+            ),
+        }
+    )
+    assert sealed["schema_version"] == mod.ROW_RULE_TASK_SCHEMA_VERSION
+    assert mod.load_task(sealed) == sealed
+
+    tampered = {**sealed, **changes}
+    tampered["task_sha256"] = mod._task_digest(tampered)
+    with pytest.raises(mod.ProviderBehaviorChainError, match=message):
+        mod.load_task(tampered)
+    # A v4 task cannot carry the field either.
+    v4 = {key: value for key, value in sealed.items() if key != "task_sha256"}
+    v4["schema_version"] = mod.RECEIPTED_TASK_SCHEMA_VERSION
+    v4["task_sha256"] = mod._task_digest(v4)
+    with pytest.raises(mod.ProviderBehaviorChainError, match="unexpected field set"):
+        mod.load_task(v4)

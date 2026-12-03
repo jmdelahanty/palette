@@ -66,6 +66,25 @@ def test_build_tasks_seals_one_v4_task_per_recording(tmp_path: Path) -> None:
         assert chain.load_task(task)["task_sha256"] == task["task_sha256"]
 
 
+def test_naming_the_row_rule_seals_v5_tasks_and_omitting_it_keeps_v4(
+    tmp_path: Path,
+) -> None:
+    rule = "position_restricted_to_body_frame_rows.v1"
+    raw = _spec(tmp_path)
+    plain = mod.build_tasks(mod.parse_spec(raw), recording_facts=_facts)
+    named = mod.build_tasks(
+        mod.parse_spec({**raw, "position_body_frame_profile": rule}),
+        recording_facts=_facts,
+    )
+    for recording in RECORDINGS:
+        assert plain[recording]["schema_version"] == chain.RECEIPTED_TASK_SCHEMA_VERSION
+        assert "position_body_frame_profile" not in plain[recording]
+        assert named[recording]["schema_version"] == chain.ROW_RULE_TASK_SCHEMA_VERSION
+        assert named[recording]["position_body_frame_profile"] == rule
+        assert named[recording]["task_sha256"] != plain[recording]["task_sha256"]
+        assert chain.load_task(named[recording]) == named[recording]
+
+
 def test_written_task_files_load_through_the_chain_and_rewrites_are_idempotent(
     tmp_path: Path,
 ) -> None:
@@ -122,6 +141,7 @@ def test_a_missing_analysis_zarr_is_reported(tmp_path: Path) -> None:
         ({"recordings_root": "relative/path"}, "absolute path"),
         ({"arena_id": True}, "arena_id"),
         ({"extra": 1}, "unknown spec field"),
+        ({"position_body_frame_profile": "drop_some_rows"}, "position_body_frame_profile"),
         ({"protocol_semantic_selection_run": "latest"}, "not the selector"),
         (
             {"source_runs": {"position": "latest", "body_frame": "b", "stimulus": "s"}},

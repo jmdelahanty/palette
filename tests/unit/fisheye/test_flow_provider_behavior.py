@@ -225,7 +225,7 @@ def test_plan_drives_every_sealed_task_and_skips_what_it_cannot_trust(tmp_path, 
     assert set(why) == {"misnamed", "tampered", "unsealed"}
     assert "file stem" in why["misnamed"]
     assert "task_sha256" in why["tampered"]
-    assert "schema_version must be 4" in why["unsealed"]
+    assert "schema_version must be one of (4, 5)" in why["unsealed"]
 
 
 def test_plan_allowlist_limits_the_drive_and_a_missing_task_refuses(tmp_path, capsys):

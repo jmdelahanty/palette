@@ -77,7 +77,8 @@ CONFIG_SCHEMA = "palette.flow.provider_behavior_config.v1"
 PLAN_SCHEMA = "palette.flow.provider_behavior_plan.v1"
 NODE_RESULT_SCHEMA = "palette.flow.provider_behavior_node_result.v1"
 STEP = "chain"
-TASK_SCHEMA_VERSION = 4
+# Sealed task versions: v4 (exact row rule) and v5 (named row rule).
+SEALED_TASK_SCHEMA_VERSIONS = (4, 5)
 DEFAULT_MAX_CONCURRENT_LSF_JOBS = 20
 RECEIPT_VISIBILITY_TIMEOUT_S = 120
 RECEIPT_VISIBILITY_POLL_S = 5
@@ -225,8 +226,10 @@ def load_sealed_task(
         task = load_task(path)
     except (OSError, ValueError) as exc:  # the chain's own refusal is a ValueError
         raise ValueError(f"task file rejected: {exc}") from exc
-    if task.get("schema_version") != TASK_SCHEMA_VERSION:
-        raise ValueError(f"task schema_version must be {TASK_SCHEMA_VERSION} (sealed)")
+    if task.get("schema_version") not in SEALED_TASK_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"task schema_version must be one of {SEALED_TASK_SCHEMA_VERSIONS} (sealed)"
+        )
     if task.get("recording_id") != recording_id:
         raise ValueError(
             f"task names recording {task.get('recording_id')!r}, not its file stem"
@@ -484,9 +487,10 @@ def node_run(
                 raise chain.ProviderBehaviorChainError(f"task file rejected: {exc}") from exc
             document["recording_id"] = task["recording_id"]
             document["task_sha256"] = task.get("task_sha256")
-            if task.get("schema_version") != TASK_SCHEMA_VERSION:
+            if task.get("schema_version") not in SEALED_TASK_SCHEMA_VERSIONS:
                 raise chain.ProviderBehaviorChainError(
-                    f"task schema_version must be {TASK_SCHEMA_VERSION} (sealed)"
+                    "task schema_version must be one of "
+                    f"{SEALED_TASK_SCHEMA_VERSIONS} (sealed)"
                 )
             scratch = Path(tempfile.mkdtemp(
                 prefix=f"palette_flow_pb_{environ.get('LSB_JOBID') or os.getpid()}_",
