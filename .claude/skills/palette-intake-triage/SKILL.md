@@ -64,6 +64,7 @@ Then read the exit code:
 | `OSError: [Errno 127] Key has expired` in both logs | Kerberos ticket expired on ws1 | Jeremy | Renew the ticket. Every delivery is affected, not this one. |
 | `legacy_job_mode_delivery` | Old delivery layout | Palette | Manual procedure in `src/fisheye/intake/delivery.py`. |
 | Synthetic delivery refused at registration | By design | Nobody | None. |
+| `unified_offline_seal_not_admitted` | The H5 has `/metadata/offline_seal`: Citrus sealed a session that never finalized. Refused by design since `db51627a`; it is the first admission check, so it shows even when other checks would also refuse. | Nobody | None. The file is evidence, not a recording. Do not retry it. |
 
 For a version refusal, read the version from the artifact itself and compare
 it with the pins in `src/fisheye/shared/contracts/README.md`. The message
