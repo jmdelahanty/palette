@@ -262,6 +262,30 @@ Launchers differ in polarity. Most only render until given `--submit` or
 `--apply`; `scripts/submit_chaser_analytics_bsub.sh` submits unless given
 `--dry-run`. Check before running any launcher.
 
+## Keypoints and subject masks: blocked, no skill
+
+Checked 2026-12-02 against main `a4ece1b9`. The planner is
+`fisheye.cluster.whole_recording_analysis`
+(`scripts/submit_whole_recording_analysis_bsub.sh`). It has no skill, by
+Jeremy's decision on 2026-12-03, until the first point below is fixed.
+
+- `--apply` runs `bsub` on the machine it is started on, so it has to run on
+  an LSF login node; ws1 has no `bsub`. Planning opens the registry
+  read-write, which can apply migrations. Together that means a registry open
+  from a host that is not ws1. The detection planner submits over SSH from ws1
+  (`build_ssh_bsub_runner`); this planner does not yet.
+- The pose model is not settled. An August 2026 doc
+  (`docs/whole_recording_keypoint_v2_production_adapter_20260805.md`) rejects
+  the pose model of that time for broad inference. The newest registered pose
+  model, `pose_head_192_recovered_reviewed_v001` (2026-09-15), takes a
+  192 x 192 head crop; whether the planner's model-input contract can feed it
+  from Palette's crop runs has not been checked. Jeremy plans to train a model
+  for 384 x 384 crops. No registered pose model has a 384 input.
+- It needs a hand-written target manifest and a model-input contract file per
+  run. Nothing generates either.
+- It needs a crop run, and no unified recording has detections or crops.
+- The planner was last changed on 2026-08-16.
+
 ## Training
 
 Every model so far was trained on the ws1 GPU. No model has been trained on
