@@ -1,0 +1,272 @@
+{
+  "schema_id": "citrus_palette.calibration_imaging",
+  "schema_version": 1,
+  "status": "draft",
+  "summary": "Two attrs-only calibration groups in a Citrus unified H5: the z_eff record, now in one of two formula cases, and the new imaging_configuration record. Palette checks both in full, because neither group's attrs are covered by the sealed dependency manifest. No admission revision: both groups are uncataloged, like tank, arena_geometry and declared_orientation.",
+  "decided": [
+    "Jeremy, 2026-12-04, relayed by citrus-agent from its session: revise the 2026-11-14 fixed-formula decision. dish_insert gets its own formula case, with a closed attr set per case.",
+    "Jeremy, 2026-12-04, relayed by citrus-agent: admit release_configuration_inferred = 1 as a recorded fact.",
+    "Jeremy, 2026-12-04, relayed by citrus-agent: admit placement_check = not_done and dish_instance_check = not_done, and flag them, carrying the flag into the recording's status.",
+    "Jeremy, 2026-12-04, Citrus imaging_start.cpp: START is allowed with placement_check = not_done until Orange's rim-fit check exists (option b)."
+  ],
+  "producer": {
+    "repository": "JohnsonLabJanelia/citrus",
+    "commit": "3dbec7f",
+    "commit_note": "main, merge of #146 (imaging rev 18 reader). Its tree equals 8a22703, where the fixtures were generated (git diff 8a22703 3dbec7f is empty).",
+    "installed": "omnifin0 rig GUI, 2026-12-04T23:46:18Z, with pancakebatter rig.yml rev 18 (20fd119)",
+    "writer": "src/logging/h5_json_attrs.cpp, one function for both groups",
+    "sources": [
+      "src/calibration/media_stack_z_eff.cpp (Provenance, ComputeDishInsert, DishInsertProvenance)",
+      "src/calibration/imaging_configuration.cpp (DeriveScreenHeight, CheckRelease, Record)",
+      "src/calibration/imaging_start.cpp (per-arena START path)"
+    ]
+  },
+  "consumer": "Palette unified H5 admission (fisheye.shared.unified_h5), run on every recording whose semantic recipe carries a measured z_eff",
+  "paths": {
+    "z_eff": "/geometry/calibration/z_eff",
+    "imaging_configuration": "/geometry/calibration/imaging_configuration",
+    "citrus_source_namespace": "/calibration_snapshot/<name>, resolved through the existing binding /calibration_snapshot -> /geometry/calibration"
+  },
+  "attribute_encoding": {
+    "shape": "every attr is scalar (H5S_SCALAR)",
+    "str": "variable-length string, cset UTF-8, never empty",
+    "i32": "integer, size 4, signed (H5T_NATIVE_INT); byte order is not checked",
+    "f64": "float, size 8 (H5T_NATIVE_DOUBLE), finite",
+    "null": "never written: a value that is null, unknown or not applicable is an absent attr",
+    "groups": "attrs only: no datasets and no child groups"
+  },
+  "z_eff": {
+    "dispatch": "on formula_id, checked first and in this order: absent refuses z_eff_attribute_set_not_closed; present but not a non-empty scalar UTF-8 string refuses z_eff_attribute_not_scalar:formula_id, z_eff_attribute_type:formula_id or z_eff_attribute_value:formula_id; any value other than the two case ids refuses z_eff_formula_unknown. Only then is the case's closed attr set checked. Enforcement-code change: before this contract, a wrong formula_id refused z_eff_fixed_string:formula_id.",
+    "required_when": "unchanged from pairing revision 4 (angles/semantic_policy_pairing_v4.json h5_z_eff.required_when): required on every recording whose semantic recipe carries z_eff_source, absent on every other",
+    "cases": {
+      "citrus.z_eff.hung_dish_paraxial.v1": {
+        "case": "hung_dish",
+        "used_when": "imaging_configuration.screen_carried_by == rig_layer, or no imaging_configuration group (every recording before Citrus 3dbec7f)",
+        "definition": "unchanged: angles/semantic_policy_pairing_v4.json h5_z_eff. No formula_case attr (its presence refuses z_eff_attribute_set_not_closed). Byte-identical to recordings before 3dbec7f (Citrus test ImagingStartRev18/GelCupHolderUnchanged).",
+        "attributes": {
+          "formula_id": "str",
+          "z_eff_mm": "f64",
+          "geometric_eye_to_image_mm": "f64",
+          "water_under_dish_mm": "f64",
+          "holder_top_above_image_plane_mm": "f64",
+          "holder_top_above_image_plane_mm_source": "str",
+          "seat_to_floor_top_mm": "f64",
+          "seat_to_floor_top_mm_source": "str",
+          "dish_floor_above_image_plane_mm": "f64",
+          "dish_floor_above_image_plane_mm_source": "str",
+          "rig_id": "str",
+          "rig_file_path": "str",
+          "rig_file_sha256": "str",
+          "rig_geometry_revision": "i32",
+          "tank_design_id": "str",
+          "tank_design_file_path": "str",
+          "tank_design_file_sha256": "str",
+          "dish_base_thickness_mm": "f64",
+          "refractive_index_acrylic": "f64",
+          "refractive_index_acrylic_source": "str",
+          "refractive_index_water": "f64",
+          "refractive_index_water_source": "str",
+          "eye_height_above_floor_mm": "f64",
+          "eye_height_above_floor_mm_source": "str",
+          "arena_id": "str"
+        },
+        "optional": ["rig_geometry_revision"],
+        "fixed_strings": {
+          "formula_id": "citrus.z_eff.hung_dish_paraxial.v1",
+          "holder_top_above_image_plane_mm_source": "rig_file:media_stack.support.holder_top_above_film_mm",
+          "seat_to_floor_top_mm_source": "tank_design_file:dimensions.seat_to_floor_top_mm",
+          "dish_floor_above_image_plane_mm_source": "derived:holder_top_above_image_plane_mm-seat_to_floor_top_mm",
+          "refractive_index_acrylic_source": "tank_design_file:materials.tank_refractive_index",
+          "refractive_index_water_source": "tank_design_file:materials.water_refractive_index",
+          "eye_height_above_floor_mm_source": "tank_design_biological_assumption"
+        },
+        "rules": [
+          "dish_floor_above_image_plane_mm == holder_top_above_image_plane_mm - seat_to_floor_top_mm (one float64 subtraction), else z_eff_dish_floor_not_derived",
+          "water_under_dish_mm == dish_floor_above_image_plane_mm - dish_base_thickness_mm (one float64 subtraction), else z_eff_water_under_dish_not_derived",
+          "the formula itself is not recomputed: its float evaluation order is not pinned"
+        ]
+      },
+      "citrus.z_eff.paraxial_flat_layers.v1": {
+        "case": "dish_insert",
+        "used_when": "imaging_configuration.screen_carried_by == dish_insert: a screen disc lies on the dish floor, so only water lies between the screen and the fish",
+        "attributes": {
+          "formula_id": "str",
+          "formula_case": "str",
+          "z_eff_mm": "f64",
+          "geometric_eye_to_image_mm": "f64",
+          "insert_part_id": "str",
+          "insert_part_file_sha256": "str",
+          "insert_thickness_mm": "f64",
+          "insert_thickness_mm_source": "str",
+          "screen_height_above_reference_mm": "f64",
+          "screen_height_above_reference_mm_source": "str",
+          "rig_id": "str",
+          "rig_file_path": "str",
+          "rig_file_sha256": "str",
+          "rig_geometry_revision": "i32",
+          "tank_design_id": "str",
+          "tank_design_file_path": "str",
+          "tank_design_file_sha256": "str",
+          "dish_base_thickness_mm": "f64",
+          "refractive_index_acrylic": "f64",
+          "refractive_index_acrylic_source": "str",
+          "refractive_index_water": "f64",
+          "refractive_index_water_source": "str",
+          "eye_height_above_floor_mm": "f64",
+          "eye_height_above_floor_mm_source": "str",
+          "arena_id": "str"
+        },
+        "optional": ["rig_geometry_revision"],
+        "fixed_strings": {
+          "formula_id": "citrus.z_eff.paraxial_flat_layers.v1",
+          "formula_case": "dish_insert",
+          "insert_thickness_mm_source": "hardware_library_part:dimensions.thickness",
+          "screen_height_above_reference_mm_source": "derived:seat+dish base_thickness+insert thickness",
+          "refractive_index_acrylic_source": "tank_design_file:materials.tank_refractive_index",
+          "refractive_index_water_source": "tank_design_file:materials.water_refractive_index",
+          "eye_height_above_floor_mm_source": "tank_design_biological_assumption"
+        },
+        "left_out": "water_under_dish_mm, holder_top_above_image_plane_mm(_source), seat_to_floor_top_mm(_source), dish_floor_above_image_plane_mm(_source): the media stack under the dish does not enter this formula",
+        "rules": [
+          "insert_thickness_mm > 0 and eye_height_above_floor_mm > insert_thickness_mm, else z_eff_dish_insert_inputs_invalid",
+          "geometric_eye_to_image_mm == eye_height_above_floor_mm - insert_thickness_mm (one float64 subtraction, ComputeDishInsert), else z_eff_dish_insert_geometric_not_derived",
+          "z_eff_mm == float64(float32(geometric_eye_to_image_mm)), else z_eff_dish_insert_value_not_float32_of_geometric. Recomputed exactly: the formula is one subtraction and one cast, so its evaluation order is fixed."
+        ]
+      }
+    },
+    "rules_all_cases": [
+      "dish_insert only: rig_geometry_revision, when present, is >= 1, else z_eff_attribute_value:rig_geometry_revision. The hung_dish case is unchanged and keeps no range check on it.",
+      "rig_file_sha256, tank_design_file_sha256 (and insert_part_file_sha256 for dish_insert) match ^sha256:[0-9a-f]{64}$, else z_eff_sha256_form:<name>",
+      "z_eff_mm > 0 and float64(float32(z_eff_mm)) == z_eff_mm, else z_eff_value_not_positive_float32",
+      "the pairing revision 4 equalities stay, in both cases: z_eff_mm is bit-identical to arena_config_json calculated_z_eff_mm, dish_config.optics.z_eff_current_mm and z_eff_larvae_mm, and every chaser row's z_eff_mm; arena_id == arena_config_json.config_name (and /metadata/session arena_id when present); rig_id, rig_file_sha256 and rig_geometry_revision equal the /metadata/rig/pancakebatter_rig_file pin. Codes as in Palette z_eff.py."
+    ]
+  },
+  "imaging_configuration": {
+    "schema_id": "citrus.imaging_configuration_record",
+    "schema_version": 1,
+    "required_when": "required when the z_eff group's formula_id is citrus.z_eff.paraxial_flat_layers.v1 (else imaging_configuration_group_missing). Optional otherwise: recordings before Citrus 3dbec7f have no group, and Citrus writes it only when the rig file declares imaging configurations. When present, the z_eff group must be present too (else imaging_configuration_without_z_eff).",
+    "presence_vocabulary": {
+      "always": "present in every group",
+      "rig_layer": "present exactly when screen_carried_by == rig_layer, absent otherwise",
+      "dish_insert": "present exactly when screen_carried_by == dish_insert, absent otherwise",
+      "matched": "present exactly when release_match == matched, absent otherwise",
+      "optional": "may be absent in either case; when present it obeys its value rule"
+    },
+    "attributes": {
+      "schema_id": {"type": "str", "presence": "always", "value": "const citrus.imaging_configuration_record"},
+      "schema_version": {"type": "i32", "presence": "always", "value": "const 1"},
+      "arena_id": {"type": "str", "presence": "always", "value": "free; equals the z_eff group's arena_id"},
+      "imaging_configuration_id": {"type": "str", "presence": "always", "value": "free (a rig-file id); equals arena_config_json.imaging_configuration_id"},
+      "selection_source": {"type": "str", "presence": "always", "value": "one of gui, run_plan_declaration; equals arena_config_json.imaging_configuration_selection_source, with an empty arena_config value read as gui"},
+      "reference_face_id": {"type": "str", "presence": "always", "value": "free"},
+      "refocus_tolerance_mm": {"type": "f64", "presence": "always", "value": "> 0"},
+      "seat_id": {"type": "str", "presence": "always", "value": "free"},
+      "seat_type": {"type": "str", "presence": "always", "value": "free (rig-file seat type, e.g. winglet_hang, flat_rest); contained in dish_seat_types_json"},
+      "seat_height_above_reference_mm": {"type": "f64", "presence": "always", "value": "any finite"},
+      "seat_max_body_diameter_mm": {"type": "f64", "presence": "optional", "value": "> 0; absent when the rig file says unknown"},
+      "seat_max_footprint_diameter_mm": {"type": "f64", "presence": "optional", "value": "> 0; absent when the rig file says unknown"},
+      "screen_carried_by": {"type": "str", "presence": "always", "value": "one of rig_layer, dish_insert"},
+      "screen_layer_id": {"type": "str", "presence": "rig_layer", "value": "free"},
+      "screen_part_id": {"type": "str", "presence": "dish_insert", "value": "equals insert_part_id"},
+      "screen_height_above_reference_mm": {"type": "f64", "presence": "rig_layer", "value": "the declared height; equals screen_height_mm exactly"},
+      "support_layers_json": {"type": "str", "presence": "always", "value": "JSON array of objects with exactly the keys id and part_id, both strings"},
+      "under_screen_layers_json": {"type": "str", "presence": "always", "value": "JSON array of strings"},
+      "layers_from": {"type": "str", "presence": "rig_layer", "value": "const media_stack"},
+      "dish_seat_types_json": {"type": "str", "presence": "always", "value": "non-empty JSON array of strings"},
+      "placement_tolerance_mm": {"type": "f64", "presence": "optional", "value": "> 0"},
+      "rig_z_eff_formula": {"type": "str", "presence": "always", "value": "free (the rig file's own formula name, recorded only)"},
+      "citrus_z_eff_formula": {"type": "str", "presence": "always", "value": "equals the z_eff group's formula_id"},
+      "rig_file_sha256": {"type": "str", "presence": "always", "value": "sha256 form (else imaging_configuration_sha256_form:rig_file_sha256); equals the z_eff group's rig_file_sha256"},
+      "rig_geometry_revision": {"type": "i32", "presence": "optional", "value": ">= 1; present exactly when the z_eff group's is, with the same value. -1 is refused (see known_producer_gaps)."},
+      "dish_part_id": {"type": "str", "presence": "always", "value": "free (hardware_library part id)"},
+      "dish_part_file_sha256": {"type": "str", "presence": "always", "value": "sha256 form"},
+      "dish_refractive_index_status": {"type": "str", "presence": "optional", "value": "one of measured, datasheet, declared, estimate, unknown (hardware_library README value statuses), copied from the dish part's refractive_index.status; absent when the part has none. Empty is refused (see known_producer_gaps)."},
+      "dish_checks_json": {"type": "str", "presence": "always", "value": "JSON array of strings"},
+      "dish_checks_skipped_json": {"type": "str", "presence": "always", "value": "JSON array of strings"},
+      "parts_sidecar_path": {"type": "str", "presence": "always", "value": "free"},
+      "parts_sidecar_sha256": {"type": "str", "presence": "always", "value": "sha256 form"},
+      "hardware_library_commit": {"type": "str", "presence": "always", "value": "free"},
+      "insert_part_id": {"type": "str", "presence": "dish_insert", "value": "equals the z_eff group's insert_part_id"},
+      "insert_part_file_sha256": {"type": "str", "presence": "dish_insert", "value": "sha256 form; equals the z_eff group's insert_part_file_sha256"},
+      "insert_thickness_mm": {"type": "f64", "presence": "dish_insert", "value": "> 0; equals the z_eff group's insert_thickness_mm exactly"},
+      "dish_instance_check": {"type": "str", "presence": "dish_insert", "value": "const not_done (flagged)"},
+      "release_present": {"type": "i32", "presence": "always", "value": "0 or 1"},
+      "release_configuration_inferred": {"type": "i32", "presence": "always", "value": "0 or 1"},
+      "release_configuration_id": {"type": "str", "presence": "matched", "value": "equals imaging_configuration_id"},
+      "release_screen_height_mm": {"type": "f64", "presence": "matched", "value": "within refocus_tolerance_mm of screen_height_mm"},
+      "release_match": {"type": "str", "presence": "always", "value": "one of matched, no_release_rig_layer_allowed, unkeyed_release_rig_layer_allowed"},
+      "screen_height_mm": {"type": "f64", "presence": "always", "value": "the arena's screen height above the reference face"},
+      "screen_height_source": {"type": "str", "presence": "always", "value": "declared for rig_layer, derived for dish_insert"},
+      "placement_check": {"type": "str", "presence": "always", "value": "not_applicable_located_by_seat for rig_layer (admitted plainly), not_done for dish_insert (flagged)"}
+    },
+    "rules": [
+      "R1 case, rig_layer: layers_from == media_stack, screen_height_source == declared, placement_check == not_applicable_located_by_seat, screen_height_mm == screen_height_above_reference_mm exactly. Else imaging_configuration_case_mismatch.",
+      "R2 case, dish_insert: screen_part_id == insert_part_id, screen_height_source == derived, placement_check == not_done, dish_instance_check == not_done. Else imaging_configuration_case_mismatch.",
+      "R3 release: matched needs release_present == 1, release_configuration_id == imaging_configuration_id and |screen_height_mm - release_screen_height_mm| <= refocus_tolerance_mm + 1e-9. no_release_rig_layer_allowed needs release_present == 0, release_configuration_inferred == 0 and rig_layer. unkeyed_release_rig_layer_allowed needs release_present == 1, release_configuration_inferred == 0 and rig_layer. release_configuration_inferred == 1 needs matched and rig_layer (Citrus infers only a configuration with a declared screen height, which is a rig-layer one, and a match needs that configuration to be the selected one). Else imaging_configuration_release_inconsistent.",
+      "R4 seat: dish_seat_types_json contains seat_type. Else imaging_configuration_attribute_value:dish_seat_types_json.",
+      "X1 formula: citrus_z_eff_formula == z_eff.formula_id; rig_layer goes with hung_dish_paraxial.v1 and dish_insert with paraxial_flat_layers.v1. Else imaging_configuration_z_eff_mismatch:citrus_z_eff_formula.",
+      "X2 shared values: arena_id, rig_file_sha256 and rig_geometry_revision (presence and value) equal the z_eff group's. For dish_insert, insert_part_id, insert_part_file_sha256 and insert_thickness_mm equal the z_eff group's exactly, and screen_height_mm == z_eff.screen_height_above_reference_mm exactly. Else imaging_configuration_z_eff_mismatch:<name>.",
+      "X3 derived screen height, dish_insert: |screen_height_mm - ((seat_height_above_reference_mm + z_eff.dish_base_thickness_mm) + insert_thickness_mm)| <= 1e-6 * max(1, |z_eff.dish_base_thickness_mm|) + 1e-9 * max(1, |screen_height_mm|). A tolerance, not bit equality: Citrus adds the hardware_library part's base thickness (imaging_configuration.cpp:450), and its dish check accepts a part base within 1e-6 * max(1, |part|) of the tank design's (the z_eff group's; imaging_configuration.cpp:403-405). The first term is that allowance; the second covers the two additions' rounding. Amended 2026-12-05: it was a flat 1e-6 mm, narrower than the producer. Else imaging_configuration_screen_height_mismatch.",
+      "X4 arena config: arena_config_json carries both keys imaging_configuration_id and imaging_configuration_selection_source as strings (Citrus 3dbec7f arena_config.cpp:161-163 always writes them; a missing or non-string key refuses with the same code); imaging_configuration_id == arena_config_json.imaging_configuration_id, and selection_source == arena_config_json.imaging_configuration_selection_source, with an empty value read as gui (imaging_start.cpp:127-128). Else imaging_configuration_arena_config_mismatch:<name>. Equal by construction at 3dbec7f: both are written from the same ArenaConfig in one snapshot call, and the Step 3 selector refuses changes while an arena is busy from START to finalization (arena_view_ui.cpp:107-113). The rule catches a future regression."
+    ],
+    "flags": {
+      "imaging_configuration_placement_check_not_done": "placement_check == not_done: the dish was placed by eye and no rim-fit check exists yet",
+      "imaging_configuration_dish_instance_check_not_done": "dish_instance_check == not_done: no per-copy dish record, the part's nominal base thickness was used"
+    },
+    "not_flagged": [
+      "placement_check == not_applicable_located_by_seat: a rig-layer screen's dish is located by its seat",
+      "release_configuration_inferred == 1: a recorded fact (omnifin0's unkeyed release f09b96d7 counts as gel_cup_holder until the next recommission)",
+      "release_match == no_release_rig_layer_allowed or unkeyed_release_rig_layer_allowed"
+    ]
+  },
+  "refusals": {
+    "z_eff_formula_unknown": "formula_id is neither citrus.z_eff.hung_dish_paraxial.v1 nor citrus.z_eff.paraxial_flat_layers.v1 (checked before the closed set, so a dish_insert record never reports set_not_closed)",
+    "z_eff_attribute_set_not_closed": "existing code; now per case",
+    "z_eff_dish_insert_inputs_invalid": "new",
+    "z_eff_dish_insert_geometric_not_derived": "new",
+    "z_eff_dish_insert_value_not_float32_of_geometric": "new",
+    "imaging_configuration_group_missing": "new (pairs with z_eff_group_missing)",
+    "imaging_configuration_without_z_eff": "new",
+    "imaging_configuration_group_not_attributes_only": "new",
+    "imaging_configuration_attribute_set_not_closed": "new: a required attr is absent, or an attr not allowed for this case is present",
+    "imaging_configuration_attribute_not_scalar:<name>": "new",
+    "imaging_configuration_attribute_type:<name>": "new",
+    "imaging_configuration_attribute_value:<name>": "new: an empty string, a value outside the allowed set or range, or an unparseable or misshapen JSON attr",
+    "imaging_configuration_sha256_form:<name>": "new: a sha256 attr not matching ^sha256:[0-9a-f]{64}$ (pairs with z_eff_sha256_form)",
+    "imaging_configuration_case_mismatch": "new: R1 or R2",
+    "imaging_configuration_release_inconsistent": "new: R3",
+    "imaging_configuration_z_eff_mismatch:<name>": "new: X1 or X2",
+    "imaging_configuration_screen_height_mismatch": "new: X3",
+    "imaging_configuration_arena_config_mismatch:<name>": "new: X4"
+  },
+  "admission_result": {
+    "field": "admission_flags",
+    "value": "a sorted list of distinct flag codes from imaging_configuration.flags; an empty list when there are none. A flagged recording is admitted.",
+    "carried_into": "Palette records the list unchanged with the recording's import evidence; which artifact carries it and that artifact's versioning are Palette's choice (adding it to the import receipt requires a new receipt schema version; existing v2 receipts stay valid)",
+    "registry": "out of scope for this revision. A registry column to filter by flag needs a migration and Jeremy's decision, which is pending."
+  },
+  "known_producer_gaps": [
+    "Citrus 3dbec7f writes layers_from for a dish_insert configuration if the rig file gives one: START's selection check (CheckSelection, imaging_configuration.cpp:238; the skip is at :306-309) passes over dish_insert configurations, and parsing (:166-170) reads layers_from for every configuration, so nothing forbids it. This contract refuses it (imaging_configuration_attribute_set_not_closed). omnifin0 rev 18's gel_in_dish_on_solid_shelf has none. For rig_layer, the same START check already refuses anything but media_stack (imaging_configuration.cpp:313, imaging_configuration_media_stack_mismatch).",
+    "Citrus 3dbec7f writes imaging_configuration.rig_geometry_revision = -1 when the rig file has no revision; this contract refuses it. Every installed omnifin0 rig file has a revision, so it does not occur. Citrus #148 (56fc111 on main, not installed) omits the attr instead.",
+    "Citrus 3dbec7f would write dish_refractive_index_status = \"\" for a dish part without refractive_index.status; this contract refuses it. Today's palm1 and palm2 parts declare it. Citrus #148 (56fc111) omits it, and refuses START (dish_value_status_invalid) for a status outside the five value statuses. 3dbec7f does not check the status, so until 56fc111 is installed a part with another status would write a value this contract refuses."
+  ],
+  "fixtures": {
+    "directory": "citrus-palette/calibration_imaging_v1/fixtures/citrus_8a22703",
+    "note": "Citrus bytes, copied unchanged. Synthetic and fish-free: each H5 holds only the two calibration groups, written by Citrus's test ImagingStartRev18/H5AttributeTypes through the session logger's writer, on the real omnifin0 rig.yml rev 18 and hardware_library e203017 parts. Never for intake.",
+    "files": {
+      "attr_types/gel_cup_holder_palm2_unkeyed_release.h5": "sha256:4baab8bd81f5bd9e87be0a94598e628ccd17b68240bf54c06f2ca9698a3b2b14",
+      "attr_types/gel_cup_holder_palm2_unkeyed_release.imaging_configuration.json": "sha256:bab99506f5517796752f54f7e5b0603e1450ed7afb790a9fdc6559c8cb209cf4",
+      "attr_types/gel_cup_holder_palm2_unkeyed_release.z_eff.json": "sha256:85d18426b2dd43160f27b1f0620d98c3e763077e792a019896fee9603c789941",
+      "attr_types/gel_in_dish_palm2_keyed_release.h5": "sha256:bd1a697cfabbd2f7f76ab8cc3cf1dcbf917b7976c7aac68b0b0731d6af42075f",
+      "attr_types/gel_in_dish_palm2_keyed_release.imaging_configuration.json": "sha256:00f4527acdeff873d134904c18f7963571c5f1d5ec5c5684dc81e8ec9d91135a",
+      "attr_types/gel_in_dish_palm2_keyed_release.z_eff.json": "sha256:9b3e058252d0d1859cdd2c57aa53df80241c3308e64e0d97b03488caa5c73c9c",
+      "README.md": "sha256:2ea5cb658d2f3afe1ebc42a7611fa97533b93551ccc11a841f73d2607fb26453",
+      "SHA256SUMS": "sha256:a1205ac8ee8aa7c51a6e289762fb362a82634d0541f33523e69b95391373e193"
+    },
+    "expected": {
+      "gel_cup_holder_palm2_unkeyed_release.h5": {"case": "hung_dish", "admitted": true, "admission_flags": []},
+      "gel_in_dish_palm2_keyed_release.h5": {"case": "dish_insert", "admitted": true, "admission_flags": ["imaging_configuration_dish_instance_check_not_done", "imaging_configuration_placement_check_not_done"]}
+    },
+    "scope": "the fixtures hold only the two groups, so the arena_config_json, chaser-row, session and rig-pin equalities (z_eff rules_all_cases, X4) are tested here on hand-built inputs, not on these files. The first real gel_cup_holder recording on 3dbec7f is their end-to-end check. Both fixtures have release_match == matched; the no_release_rig_layer_allowed and unkeyed_release_rig_layer_allowed branches have no Citrus fixture, so consumer tests must build them. The fixture H5s are not committed in Citrus: the test writes them when CITRUS_IMAGING_REV18_H5_OUT is set, so they are reproduced by rerunning it at 8a22703 or later, not by comparison with a Citrus tree."
+  }
+}
