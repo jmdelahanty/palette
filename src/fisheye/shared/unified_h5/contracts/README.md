@@ -41,6 +41,12 @@ They are not Palette scientific-acceptance or activation schemas.
 | `experimental_h5_core_video_overlay_v1.json` (core catalog `video_overlay_v1`: phototaxis_v1 plus `/components/video_tracking_overlay/states` v1) | Citrus PR 42 commit A `a3849567` `docs/schemas/` (unchanged at `1855e374`, `20f27395`), merged `1cf5fe61` | `544d7d1095a1591961b307b5acd0a0d61a0c486ea475d7ea218289f62f980733` |
 | `experimental_h5_capacity_preflight_v5.schema.json` (`catalog_id` const `video_overlay_v1`, policy const `543102f7…`) | Citrus PR 42 commit B `1855e374` `docs/schemas/` (unchanged at `20f27395`), merged `1cf5fe61` | `dfad0cd22cb3a6de6b18adf768395ef30713d9dbe6618fac6ae872d0188c1337` |
 | `video_tracking_overlay_states_v1.json` (overlay states contract: fields, invariants, exact arithmetic) | agent-contracts PR 104 head `c8c92f1` `citrus-palette/video_tracking_overlay/`, merged `cd33be09` | `a407533eb5e5dcde9963643a5af95910efcfa5be35ae8965c5544e15ae1245d1` |
+| `unified_h5_admission_v8.json` (admission revision 8: catalog `sham_ring_v1`, semantic v7 runtime chaser-role rules, chaser count cap, overlay states and settings v2) | agent-contracts PR 149 head `eb419459`, merged `8b91ea1bb254951a5f0b620366edc9120ac959a3` (merge tree = head tree) | `fc973977458b1ba5540ff071d1e4bd3013d8b425f804a9e67e4e04e6ca7b924f` |
+| `unified_h5_producer_policy_4e7d2512.json` (agent-contracts `citrus-palette/producer_policies/unified_h5_admission_4e7d2512.json`, renamed; bound to `sham_ring_v1`) | agent-contracts PR 149, merged `8b91ea1b` | `4e7d2512ce5b2d5b0fd82e376828e34558f5ef1e70fddce5d98a3b07f066b296` |
+| `experimental_h5_core_sham_ring_v1.json` (core catalog `sham_ring_v1`: video_overlay_v1 with `/components/video_tracking_overlay/states` v2, `sham_ring_mask` `<u8` at 160, itemsize 168) | Citrus commit B′ `9bb02d7574f73c2980c17f98c94941ca6634e968` `docs/schemas/`; the sha revision 8 pins | `b1454b9cbc677e77d20d681d02b7d54087f0126a948e1cb65f8e216df83900b1` |
+| `experimental_h5_capacity_preflight_v6.schema.json` (`catalog_id` const `sham_ring_v1`, policy const `4e7d2512…`) | Citrus commit B′ `9bb02d75` `docs/schemas/`; the sha revision 8 pins | `441ce079d5a276468aae2fe70b7e3e85ab306bbc0da256d82f8b180bfec735aa` |
+| `video_tracking_overlay_states_v2.json` (overlay states v2 and settings v2 contract) | agent-contracts PR 149 `citrus-palette/video_tracking_overlay/`, merged `8b91ea1b` | `054954d420c06751e05694e49496ce06530a996d142824d696881ccf06ecff07` |
+| `chaser_event_classes_v7.json` (pairing revision 6's pinned CHASER_* event table) | agent-contracts `9543e5f7` `citrus-palette/angles/fixtures/semantic_v7_cases/` (unchanged at `8b91ea1b`; Citrus `17925b2`) | `db06badef6a669dc23b19bc59c38af6f55d125b14751dad84a1e98285db82f5b` |
 
 The geometry and presentation adapters follow that producer's
 `src/logging/experimental_h5_geometry.cpp`, `stimulus_geometry_contract.cpp`, and
@@ -147,3 +153,23 @@ pose must carry pose observation v3, whose headings `unified_h5.pose_v3`
 recomputes from the keypoints and the in-file sidecar. The witness H5s are
 under `tests/fixtures/citrus_unified_h5_video_overlay_v1` (agent-contracts
 PR 104 `citrus-palette/fixtures/video_overlay_v1/`, README verbatim).
+
+Admission revision 8 (agent-contracts PR 149 merged `8b91ea1b`, policy
+`4e7d2512`, Citrus commit B′ `9bb02d75`) sits next to revision 7: preflight v6
+files (`catalog_id sham_ring_v1`) are selected the same way, and every older
+binding is revision 7's byte for byte. Only a pin with `sham_ring_semantics`
+sets `admitted_binding(...)["admits_sham_ring"]`, which fixes overlay
+settings v2 (`overlay_settings_version_mismatch` otherwise). Semantic v7 is
+admitted only under `sham_ring_v1` and `sham_ring_v1` only with v7
+(`semantic_v7_catalog_mismatch`, checked right after binding selection).
+`unified_h5.chaser_role_v7` enforces the runtime chaser-role rules and
+the chaser count cap: all three count codes under `sham_ring_v1`; under older
+bindings only `protocol_chaser_count_exceeds_rendered_16` (Jeremy,
+2026-12-01), while `protocol_chaser_count_unknown` and
+`protocol_chaser_count_semantic_differs` wait for the census and his decision.
+`unified_h5.video_overlay.validate_sham_ring_mask` checks every states row's
+mask against the chaser rows, the sealed roles and the execution index's step
+intervals. The Citrus witnesses are under `tests/fixtures/citrus_semantic_v7_h5`
+(agent-contracts `citrus-palette/fixtures/semantic_v7_h5/`, byte for byte);
+they carry no `/metadata/admission`, so the tests run these checks on them
+directly, never whole-file admission.

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .appearance import validate_appearance_witness
+from .chaser_role_v7 import validate_chaser_count_cap, validate_chaser_runtime
 from .citrus_subject_snapshot import SNAPSHOT_PATH as SUBJECT_SNAPSHOT_PATH
 from .citrus_subject_snapshot import check_receipt_subject_reference
 from .common import PROFILE, canonical_json, digest, require
@@ -157,11 +158,17 @@ def validate_artifact(
     # the integrity gate; its checksum attrs and the snapshot pairing here.
     validate_subject_declaration(h5)
     binding = validate_capacity_preflight(h5)
+    # Revision 8's chaser count cap, before the protocol contract so a v7
+    # file names the count rather than a trial index schema refusal.
+    validate_chaser_count_cap(h5, binding)
     validate_table_relations(h5, integrity.table_descriptors)
     correspondence = validate_component_correspondence(h5)
     snapshot, execution = validate_protocol(
         h5, binding["stimulus_angle_convention"], binding["admits_heading_split"]
     )
+    # Revision 8: the runtime chaser-role rules (semantic v7), and no
+    # chaser_role before v7.
+    validate_chaser_runtime(h5, snapshot.semantic_payload.get("normalization_policy"))
     phototaxis = {}
     validate_phototaxis_states(
         h5, snapshot, execution, camera_serial=correspondence.camera_serial, report=phototaxis

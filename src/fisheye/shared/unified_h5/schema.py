@@ -75,6 +75,17 @@ CONTRACT_HASHES = {
     "experimental_h5_core_video_overlay_v1.json": "544d7d1095a1591961b307b5acd0a0d61a0c486ea475d7ea218289f62f980733",
     "experimental_h5_capacity_preflight_v5.schema.json": "dfad0cd22cb3a6de6b18adf768395ef30713d9dbe6618fac6ae872d0188c1337",
     "video_tracking_overlay_states_v1.json": "a407533eb5e5dcde9963643a5af95910efcfa5be35ae8965c5544e15ae1245d1",
+    # Admission revision 8 (sham_ring_v1: overlay states v2 with sham_ring_mask,
+    # settings v2, semantic v7 runtime chaser-role rules, chaser count cap;
+    # agent-contracts PR 149 merge 8b91ea1b, Citrus commit B' 9bb02d75).
+    "unified_h5_admission_v8.json": "fc973977458b1ba5540ff071d1e4bd3013d8b425f804a9e67e4e04e6ca7b924f",
+    "unified_h5_producer_policy_4e7d2512.json": "4e7d2512ce5b2d5b0fd82e376828e34558f5ef1e70fddce5d98a3b07f066b296",
+    "experimental_h5_core_sham_ring_v1.json": "b1454b9cbc677e77d20d681d02b7d54087f0126a948e1cb65f8e216df83900b1",
+    "experimental_h5_capacity_preflight_v6.schema.json": "441ce079d5a276468aae2fe70b7e3e85ab306bbc0da256d82f8b180bfec735aa",
+    "video_tracking_overlay_states_v2.json": "054954d420c06751e05694e49496ce06530a996d142824d696881ccf06ecff07",
+    # Pairing revision 6's pinned CHASER_* event table (agent-contracts
+    # 9543e5f7, unchanged at 8b91ea1b), read by the semantic v7 runtime rules.
+    "chaser_event_classes_v7.json": "db06badef6a669dc23b19bc59c38af6f55d125b14751dad84a1e98285db82f5b",
 }
 # The admission revision a file is judged under is chosen by its capacity
 # preflight's schema_version: preflight v1 files (no catalog_id) keep revision
@@ -82,7 +93,8 @@ CONTRACT_HASHES = {
 # catalog_id and are selected by revision 4's full table-version map; preflight
 # v3 files (catalog_id angle_v1) are selected the same way by revision 5, and
 # preflight v4 files (catalog_id phototaxis_v1) by revision 6, and preflight v5
-# files (catalog_id video_overlay_v1) by revision 7. Any other
+# files (catalog_id video_overlay_v1) by revision 7, and preflight v6 files
+# (catalog_id sham_ring_v1) by revision 8. Any other
 # preflight version is refused. A later catalog needs only its pins here.
 ADMISSIONS_BY_PREFLIGHT_VERSION = {
     1: "unified_h5_admission_v3.json",
@@ -90,6 +102,7 @@ ADMISSIONS_BY_PREFLIGHT_VERSION = {
     3: "unified_h5_admission_v5.json",
     4: "unified_h5_admission_v6.json",
     5: "unified_h5_admission_v7.json",
+    6: "unified_h5_admission_v8.json",
 }
 ADMISSION = ADMISSIONS_BY_PREFLIGHT_VERSION[1]
 # Every pinned core catalog. The original v1 catalog stays pinned byte-for-byte
@@ -102,6 +115,7 @@ CORE_CATALOG_FILES = (
     "experimental_h5_core_angle_v1.json",
     "experimental_h5_core_phototaxis_v1.json",
     "experimental_h5_core_video_overlay_v1.json",
+    "experimental_h5_core_sham_ring_v1.json",
 )
 CORE_CATALOGS = {
     1: "experimental_h5_core_v1.json",
@@ -300,6 +314,9 @@ def admitted_binding(h5, declared_policy_sha256: str, preflight: dict | None = N
         # (video_overlay_v1) admits the video_tracking_overlay component, and
         # a file under it that carries pose observations must carry v3.
         "admits_video_overlay": "video_overlay_semantics" in catalogs[matches[0]],
+        # Revision 8: only a catalog pin that declares sham ring semantics
+        # (sham_ring_v1) admits semantic v7, overlay states v2 and settings v2.
+        "admits_sham_ring": "sham_ring_semantics" in catalogs[matches[0]],
         "catalog_file": _catalog_file(catalogs[matches[0]]),
         "preflight_schema": schema_name,
         "admission": admission_name,
