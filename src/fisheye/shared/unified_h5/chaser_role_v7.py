@@ -224,9 +224,10 @@ def validate_chaser_count_cap(h5, binding: Mapping) -> None:
     bindings the contract makes them an enforcement correction gated on a
     census or Jeremy's decision; Jeremy decided on 2026-12-01 to refuse more
     than 16 chasers, so ``protocol_chaser_count_exceeds_rendered_16`` is
-    enforced on every binding, while ``protocol_chaser_count_unknown`` and
-    ``protocol_chaser_count_semantic_differs`` wait for the census and his
-    decision on older files.
+    enforced on every binding. On 2026-12-05 he decided not to refuse older
+    recordings for ``protocol_chaser_count_unknown``, so it is enforced only
+    under ``sham_ring_v1``. ``protocol_chaser_count_semantic_differs`` on older
+    files still waits for the census or his decision.
     """
 
     sham_ring = binding.get("catalog") == SHAM_RING_CATALOG

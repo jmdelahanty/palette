@@ -165,8 +165,10 @@ admitted only under `sham_ring_v1` and `sham_ring_v1` only with v7
 `unified_h5.chaser_role_v7` enforces the runtime chaser-role rules and
 the chaser count cap: all three count codes under `sham_ring_v1`; under older
 bindings only `protocol_chaser_count_exceeds_rendered_16` (Jeremy,
-2026-12-01), while `protocol_chaser_count_unknown` and
-`protocol_chaser_count_semantic_differs` wait for the census and his decision.
+2026-12-01). `protocol_chaser_count_unknown` is not enforced there: Jeremy
+decided on 2026-12-05 not to refuse older recordings for it.
+`protocol_chaser_count_semantic_differs` still waits for the census or his
+decision.
 `unified_h5.video_overlay.validate_sham_ring_mask` checks every states row's
 mask against the chaser rows, the sealed roles and the execution index's step
 intervals. The Citrus witnesses are under `tests/fixtures/citrus_semantic_v7_h5`
