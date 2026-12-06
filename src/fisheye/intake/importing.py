@@ -47,6 +47,7 @@ from fisheye.intake.delivery import (
 from fisheye.intake.outcomes import (
     DETERMINISTIC_IMPORT_STEPS,
     IntakeRefused,
+    IntakeTransient,
     classify_organizer_failure,
 )
 from fisheye.intake.probes import ProbeResult, import_probe_result
@@ -344,37 +345,102 @@ def _group_member_fish(zarr_path: Path) -> tuple[str, ...]:
     return tuple(str(fish) for fish in resolved.subject.get("member_fish_ids") or ())
 
 
-def _require_distinct_individual_fish(plan: Mapping[str, Any]) -> None:
-    """Refuse a delivery that records one fish in two arenas.
+def _sealed_named_fish(zarr_path: Path) -> list[str]:
+    """Every fish the parent's as-recorded subject record names."""
+
+    individual = _individual_fish(zarr_path)
+    return ([individual] if individual is not None else []) + [
+        fish for fish in _group_member_fish(zarr_path) if fish != individual
+    ]
+
+
+def _resolve_parent_fish(zarr_path: Path):
+    """MetaZebrobot corrections for one parent (a seam for tests)."""
+
+    from fisheye.utils.subject_fish_resolution import resolve_parent_fish
+
+    return resolve_parent_fish(zarr_path)
+
+
+def _repeats(named: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    arenas: dict[str, list[str]] = {}
+    for recording_id, fish_ids in named.items():
+        for fish in fish_ids:
+            arenas.setdefault(fish, []).append(recording_id)
+    return {fish: ids for fish, ids in sorted(arenas.items()) if len(ids) > 1}
+
+
+def _require_distinct_individual_fish(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Refuse a delivery that records one fish in two arenas, after corrections.
 
     One fish cannot be in two arenas at once, so a repeat is an operator
     mis-pick (the 2026-10-16, 10-17 and 11-06 deliveries), never a valid
     recording. A fish counts whether an arena names it as its individual or as
     a member of its dish group: member against member and member against
-    individual are both refused. Checked after the parents are imported and
-    before staging is retired or anything is registered: the as-recorded
-    archives stay for a correction to bind to, and the staged session stays in
-    place.
+    individual are both refused.
+
+    Every parent that seals a usage link is first resolved against
+    MetaZebrobot's corrections (docs/design/2026-11-30-mzb-correction-intake),
+    which records the effective fish in the archive. The check compares
+    effective fish; a place whose fish is unknown names none. A parent with no
+    sealed repeat never waits on MetaZebrobot: unreachable, it keeps its
+    sealed fish and is resolved later. A sealed repeat needs an answer, so an
+    unreachable MetaZebrobot there is retryable. A correction that contradicts
+    the sealed link refuses.
+
+    Checked after the parents are imported and before staging is retired or
+    anything is registered: the as-recorded archives stay for a correction to
+    bind to, and the staged session stays in place. Returns what each parent's
+    resolution found, for the status document.
     """
 
+    from fisheye.shared.zebrobot_usage_link_correction import UsageLinkCorrectionRefused
     from fisheye.utils.organize_transfer_recordings import parent_zarr_paths
+    from fisheye.utils.subject_fish_resolution import OUTCOME_RESOLVED, OUTCOME_UNRESOLVED
 
-    arenas: dict[str, list[str]] = {}
+    sealed: dict[str, list[str]] = {}
+    resolutions = {}
     for parent, zarr_path in zip(plan["parents"], parent_zarr_paths(plan)):
-        individual = _individual_fish(zarr_path)
-        named = ([individual] if individual is not None else []) + [
-            fish for fish in _group_member_fish(zarr_path) if fish != individual
-        ]
-        for fish in named:
-            arenas.setdefault(fish, []).append(parent["identity"]["recording_id"])
-    repeated = {fish: ids for fish, ids in sorted(arenas.items()) if len(ids) > 1}
+        recording_id = parent["identity"]["recording_id"]
+        sealed[recording_id] = _sealed_named_fish(zarr_path)
+        try:
+            resolutions[recording_id] = _resolve_parent_fish(zarr_path)
+        except UsageLinkCorrectionRefused as exc:
+            raise IntakeRefused(
+                f"{recording_id}: MetaZebrobot served a correction that contradicts the sealed link: {exc}",
+                code="usage_link_correction_refused",
+                details={"recording_id": recording_id},
+            ) from exc
+    summary = {recording_id: found.to_json() for recording_id, found in resolutions.items()}
+    unresolved = sorted({
+        recording_id
+        for ids in _repeats(sealed).values()
+        for recording_id in ids
+        if resolutions[recording_id].outcome == OUTCOME_UNRESOLVED
+    })
+    if unresolved:
+        raise IntakeTransient(
+            "delivery_duplicate_fish_unresolved: a fish repeats across arenas as sealed and "
+            "MetaZebrobot's corrections could not be read for "
+            + "; ".join(f"{rid} ({resolutions[rid].reason})" for rid in unresolved)
+        )
+    effective = {
+        recording_id: (
+            list(resolutions[recording_id].effective_fish)
+            if resolutions[recording_id].outcome == OUTCOME_RESOLVED
+            else fish_ids
+        )
+        for recording_id, fish_ids in sealed.items()
+    }
+    repeated = _repeats(effective)
     if repeated:
         raise IntakeRefused(
             "one fish is recorded in more than one arena of this delivery: "
             + "; ".join(f"{fish} in {', '.join(ids)}" for fish, ids in repeated.items()),
             code="delivery_duplicate_individual_fish",
-            details={"repeated_fish": repeated},
+            details={"repeated_fish": repeated, "fish_resolution": summary},
         )
+    return summary
 
 
 def _find_session(staging_dir: Path, snapshot_sha: str) -> Path | None:
@@ -659,7 +725,7 @@ def _import_under_lock(
             if all(_deterministic(parent) for parent in failed):
                 raise IntakeRefused(message, code="parent_import_refused")
             raise _ImportFailed(message)
-        _require_distinct_individual_fish(plan)
+        payload["fish_resolution"] = _require_distinct_individual_fish(plan)
         payload["import_complete"] = True
         verify_lock()
         final = finalize_transfer_staging(

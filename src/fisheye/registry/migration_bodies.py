@@ -9475,3 +9475,23 @@ class RegistryMigrationMixin:
             END;
             """
         )
+
+    def _migration_082_recording_fish_resolutions(self) -> None:
+        """Each recording's effective fish after MetaZebrobot corrections.
+
+        One row per place of a sealed Citrus v4 usage link, projected on every
+        registry refresh from the archive's current subject fish resolution
+        (``fisheye.registry.recording_fish_resolutions``), plus the view
+        ``recording_subjects_effective`` that overlays those rows on the
+        as-recorded ``recording_subjects``
+        (docs/design/2026-11-30-mzb-correction-intake). Additive: a new
+        table, its indexes and a new view; no existing row changes.
+        """
+
+        from .recording_fish_resolutions import INDEX_SQL, TABLE_SQL, VIEW_SQL
+
+        self.conn.execute(TABLE_SQL)
+        for statement in INDEX_SQL:
+            self.conn.execute(statement)
+        if self._sqlite_object_exists("recording_subjects", object_types=("table",)):
+            self.conn.execute(VIEW_SQL)
