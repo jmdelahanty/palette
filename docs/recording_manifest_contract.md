@@ -3,7 +3,7 @@
 version: 3
 status: active
 implementation: implemented
-last_verified: 2026-09-06
+last_verified: 2026-12-06
 -->
 
 This document defines the minimum metadata contract for `recording_manifest.json`
@@ -15,6 +15,14 @@ files that are later ingested into the palette registry.
 - Registry ingestion/backfill happens later.
 - This manifest contract ensures recordings can be normalized and validated
   consistently during `--backfill-recording-entities` and `--check-integrity`.
+- New recordings enter only through transfer-v2 parent intake
+  (`scripts/py -m fisheye.intake`; `fisheye.utils.run_citrus_session_import`
+  is the LSF compatibility entry point). Its organizer
+  (`fisheye.utils.organize_transfer_recordings`) writes each camera parent's
+  manifest once, sealed by `source_transfer`, and registration is
+  `fisheye.intake register-delivery`. `--backfill-recording-entities` does not
+  rewrite recordings bound to a verified source import. The backfill and
+  integrity workflow below applies to operator and historical manifests.
 
 ## Biological Identity Naming
 
@@ -46,6 +54,16 @@ standalone manifest validator. Missing context is never filled with
 the manifest before further writes. The manifest's artifact schema describes
 its source context; the separate analysis output remains
 `artifact_schema_id="recording_analysis_v1"`.
+
+Manifests with `context_source="citrus.parent_recording_context"` (transfer-v2
+parents, `artifact_schema_id="orange_transfer_parent_v1"`) follow the producer
+contract instead (`fisheye.shared.recording_manifest_context`):
+`recording_context_schema_version` must be 1 or 2; `recording_intent` must be
+`stimulus_experiment` or `recording_only`; `data_origin` must be `acquired` or
+`synthetic`. `recording_subtype` may be absent under version 2. When present it
+is an untrimmed free label, not checked against the subtype vocabulary and
+independent of `behavior_mode`. Producer context is never filled or rewritten,
+including by `--apply-defaults`.
 
 Recommended additional keys (already used by backfill when present):
 
@@ -99,8 +117,8 @@ roots must exactly match their manifest identity before any import write.
 ## Optional Preflight Section
 
 `recording_manifest.json` may include a machine-written `preflight` object. This
-is written by `fisheye.utils.organize_recordings` when post-organize
-diagnostics hooks run.
+is written by `fisheye.utils.refresh_recording_preflight`, which reuses the
+diagnostics hooks kept in `fisheye.utils.organize_recordings`.
 
 Example shape:
 
@@ -131,10 +149,12 @@ Semantics:
 
 - `preflight.status` is the combined stored verdict.
 - New manifests start with `preflight.status="not_run"`, `checked_at_utc=null`,
-  and empty video/H5 sections. That means organize wrote the manifest but did
+  `video=null`, and `h5=null`. That means organize wrote the manifest but did
   not run diagnostics hooks yet.
-- `organize_recordings` updates this object only when run with
-  `--run-video-diagnostics`, `--run-h5-diagnostics`, or both.
+- `refresh_recording_preflight --apply` updates this object; video and H5
+  diagnostics both run unless disabled with `--no-run-video-diagnostics` /
+  `--no-run-h5-diagnostics`. Sealed transfer-v2 manifests are refused, so their
+  preflight stays `not_run`.
 - `video.status` summarizes the unified raw-video preflight.
 - `h5.status` summarizes the unified H5 preflight.
 - Every recorded component status is checked, including H5 optional components
@@ -143,8 +163,8 @@ Semantics:
 - Automatic video preflight uses the OpenCV decode smoke by default. Decord
   remains available as an explicit manual diagnostic backend, but it is not the
   default gate for current imports.
-- Current Citrus/Orange frame metadata uses `timestamp_ns_epoch` in
-  `/video_metadata/frame_metadata`; legacy `timestamp_ns`,
+- Legacy (non-unified) Citrus/Orange H5 frame metadata uses
+  `timestamp_ns_epoch` in `/video_metadata/frame_metadata`; legacy `timestamp_ns`,
   `timestamp_ns_session`, and `relative_timestamp_ns` are compatibility aliases.
 - Current camera metadata CSVs use `recording_frame_id`; legacy `frame_id` and
   `local_frame_id` are compatibility aliases when validating older sidecars.
@@ -204,8 +224,9 @@ Semantics:
   reached `recording_ok`, or an existing analysis zarr was verified during a
   registry-sync repair pass.
 - `imported_at_utc` should be the `recording_ok.ts_utc` timestamp when
-  backfilled from an original import JSONL. For a new import run, it is written
-  by `fisheye.utils.import_organized_recordings_analysis`.
+  backfilled from an original import JSONL. New import runs do not write these
+  fields. Only `fisheye.utils.recording_manifest_import_status` writes them, from
+  existing import logs, and it refuses sealed transfer-v2 manifests.
 - `analysis_zarr_path` is folder-local provenance only. The registry remains the
   query authority for cross-recording workflows.
 - `registry_dataset_id` and `registry_path` are optional and only written when a
@@ -250,16 +271,20 @@ scripts/py -m fisheye.utils.refresh_recording_preflight \
 - `none`
 
 Constraint:
-- If `recording_type="behavior"`, then `recording_subtype` must equal `behavior_mode`.
+- If `recording_type="behavior"`, then `recording_subtype` must equal `behavior_mode`
+  (operator/historical manifests only; see the producer-declared context above).
 
 ## Artifact Schema
 
-Example known schema:
+Known schemas:
 
+- `artifact_schema_id="orange_transfer_parent_v1"` (current transfer-v2 parents)
 - `artifact_schema_id="behavior_v1"`
 - `artifact_schema_id="video_only_v1"`
-- `artifact_schema_id="orange_external_ipc_single_clip_v1"`
-- future: `artifact_schema_id="orange_rolling_clips_v1"`
+- `artifact_schema_id="orange_rolling_clips_v1"` (written by
+  `fisheye.utils.consolidate_external_ipc_rolling_recordings`)
+- `artifact_schema_id="orange_external_ipc_single_clip_v1"` (historical; its
+  organizer was removed 2026-09-24)
 
 For `behavior_v1`, integrity currently checks required artifact types:
 
@@ -326,7 +351,8 @@ See
 [`docs/orange_runtime_video_artifact_contract.md`](orange_runtime_video_artifact_contract.md)
 for the full stream and artifact retention contract.
 
-Palette organizer metadata sources for this schema:
+Metadata sources for this schema (the retired organizer's helpers, now reused by
+`refresh_recording_manifest_metadata`):
 
 - H5 root attrs provide recording identity and acquisition context:
   `session_uuid`, `session_start_iso8601_utc`, `rig_id`, `arena_id`,
@@ -340,7 +366,8 @@ Palette organizer metadata sources for this schema:
   attrs do not provide it.
 - `dish_design` is lifted from
   `calibration_snapshot/arena_config_json.selected_dish_type_name`, falling
-  back to `dish_config.dish_name` when available.
+  back to top-level `dish_name`, then `dish_config.dish_name`, then
+  `dish_config.name`.
 - `genotype` is lifted from `subject_metadata.attrs["genotype"]`.
 - `dpf_at_acquisition` is lifted from
   `subject_metadata.attrs["days_post_fertilization"]` or
@@ -348,7 +375,8 @@ Palette organizer metadata sources for this schema:
 - `software_version` uses the H5 root attr when populated; otherwise, for
   Orange external-IPC batches, it falls back to
   `recording_snapshot.json.source_version.describe`, then
-  `source_version.commit_short`, then `producer_version`.
+  `source_version.commit_short`, then `source_version.commit`, then
+  `producer_version`.
 - `num_dishes` and `fish_per_dish` are not inferred from
   `subject_metadata.fish_count` or `subject_count`. Those fields have different
   possible meanings across recordings, so Orange or an operator metadata layer
@@ -369,11 +397,12 @@ preserves non-empty manifest values; `--overwrite-existing` is available for
 deliberate repairs. With `--refresh-external-ipc-artifacts`, it also backfills
 external-IPC `video_streams`, copies small retained session/control artifacts
 from the manifest `source_dir`, and adds their relative paths to `files`. It
-does not copy, move, or delete shard debug outputs.
+does not copy, move, or delete shard debug outputs. It refuses sealed
+transfer-v2 parent manifests.
 
-`orange_external_ipc_single_clip_v1` is an organizer-side compatibility layout
-for single-clip external IPC sessions. It is not the rolling-clip collection
-contract.
+`orange_external_ipc_single_clip_v1` is a historical layout from the retired
+per-H5 organizer (removed 2026-09-24); no current intake writes it. It is not
+the rolling-clip collection contract.
 
 For future Orange rolling-clip recordings, keep clips as children of one
 recording/session rather than separate recording rows. The authoritative clip
@@ -386,16 +415,11 @@ is the session-continuous `recording_frame_id`. See
 
 ### Video-only Organizer CSV
 
-`fisheye.utils.organize_recordings --video-only --metadata-csv` consumes an
-operator-authored CSV before it writes `recording_manifest.json`. This CSV is an
-intake aid, not a persisted contract artifact. Its schema is documented in
-[`docs/operator_guide/organize_recordings.md`](operator_guide/organize_recordings.md#video-only-batches-without-h5).
-
-Use `fisheye.utils.draft_video_only_organizer_manifest` to draft this CSV from a
-staging directory. The helper can fill discoverable values from `Cam*.mp4`,
-`Cam*_meta.csv`, and `recording_snapshot.json`; operator-known values such as
-`dish_design`, `genotype`, `dpf_at_acquisition`, `num_dishes`, and
-`fish_per_dish` should be supplied by flags or edited in the CSV before apply.
+The organizer video-only CSV path and `draft_video_only_organizer_manifest` were
+removed on 2026-09-24 (guide archived at
+[`docs/archive/organize_recordings_operator_guide.md`](archive/organize_recordings_operator_guide.md#video-only-batches-without-h5)).
+Video-only recordings use `fisheye.utils.intake_video_only_recording`, which
+requires an explicit `--recording-id`.
 
 ## Zarr Artifact Naming Convention
 
