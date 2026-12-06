@@ -20,6 +20,7 @@ from .common import (
     text,
     uint64,
 )
+from .chaser_role_v7 import validate_semantic_v7_catalog
 from .hdf5_types import dataset_bytes, iter_blocks
 from .integrity import internal_nodes
 from .schema import (
@@ -234,6 +235,10 @@ def validate_capacity_preflight(h5) -> dict:
     # catalog_id select one admitted catalog binding, whose own preflight
     # schema then applies.
     binding = admitted_binding(h5, declared, document)
+    # Revision 8: semantic v7 only under sham_ring_v1 and sham_ring_v1 only
+    # with v7, named before the preflight schema and the angle declarations
+    # (a sham_ring_v1 file without a semantic identity is refused here).
+    validate_semantic_v7_catalog(h5, binding)
     _schema_check(document, binding["preflight_schema"], "capacity_preflight")
     require_declared_core_tables(
         h5, (table["path"] for table in document["tables"]), binding["catalog_file"]

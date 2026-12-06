@@ -49,6 +49,7 @@ from .extractors.acquisition_video_streams import (
 )
 from .extractors.realtime_products import extract_realtime_product_rows
 from .extractors.orientation_status import extract_recording_orientation_status
+from .extractors.snapshot_camera import camera_provenance_fields, snapshot_camera_metadata
 from fisheye.shared.recording_dish_design import recording_dish_design
 from .extractors.chaser_metadata import extract_recording_chaser_metadata
 from .extractors.stimulus_metadata import extract_stimulus_metadata
@@ -86,7 +87,7 @@ from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
-from . import identity as registry_identity
+from . import identity as registry_identity, training_set_counts
 from .stimulus_protocol_storage import (
     RECORDING_STIMULUS_RUN_INSERT_SQL,
     RECORDING_STIMULUS_RUN_SEMANTIC_COLUMNS,
@@ -838,7 +839,7 @@ def _normalize_downsample_format(value: Any) -> Optional[str]:
     return None
 
 
-def _extract_acquisition(root: zarr.Group) -> Dict[str, Any]:
+def _extract_acquisition(root: zarr.Group, snapshot_camera: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     raw_video = root.get("raw_video")
     video_codec = None
     video_pix_fmt = None
@@ -942,16 +943,8 @@ def _extract_acquisition(root: zarr.Group) -> Dict[str, Any]:
     if encoder_params is None:
         encoder_params = root.attrs.get("encoder_params")
 
-    camera_meta = _extract_camera_metadata(root) or {}
-    exposure = _as_float(_first_value(camera_meta, ("exposure", "exposure_ms", "exposure_us")))
-    gain = _as_float(_first_value(camera_meta, ("gain", "camera_gain")))
-    frame_rate = _as_float(_first_value(camera_meta, ("frame_rate", "fps", "framerate")))
-    pixel_format = _first_value(camera_meta, ("pixel_format", "pixelFormat"))
-    binning = _first_value(camera_meta, ("bin", "binning"))
-    adc = _first_value(camera_meta, ("adc", "bit_depth"))
-    camera_model = _first_value(camera_meta, ("device_model_name", "camera_model"))
-    camera_serial = _first_value(camera_meta, ("device_serial_number", "serial_number", "camera_id"))
-
+    # The legacy zarr blob, when present, wins; the snapshot only fills its absence.
+    camera_meta = _extract_camera_metadata(root) or snapshot_camera or {}
     return {
         "dish_design": _extract_dish_design(root),
         "fps": fps,
@@ -976,16 +969,7 @@ def _extract_acquisition(root: zarr.Group) -> Dict[str, Any]:
         "encoder_params_json": _json_dumps(encoder_params) if encoder_params else None,
         "compression_name": (str(compression_name) if compression_name is not None else None),
         "compression_level": compression_level,
-        "exposure": exposure,
-        "exposure_unit": "us" if exposure is not None else None,
-        "gain": gain,
-        "frame_rate": frame_rate,
-        "pixel_format": str(pixel_format) if pixel_format is not None else None,
-        "binning": str(binning) if binning is not None else None,
-        "adc": str(adc) if adc is not None else None,
-        "camera_model": str(camera_model) if camera_model is not None else None,
-        "camera_serial": str(camera_serial) if camera_serial is not None else None,
-        "camera_metadata_json": _json_dumps(camera_meta) if camera_meta else None,
+        **camera_provenance_fields(camera_meta),
         "has_images_ds": bool(has_images_ds) if has_images_ds is not None else None,
         "has_images_ds_rgb": (bool(has_images_ds_rgb) if has_images_ds_rgb is not None else None),
         "downsample_formats_json": (_json_dumps(downsample_formats) if downsample_formats else None),
@@ -6592,7 +6576,9 @@ class Registry(
         snapshot, snapshot_source, raw_snapshot = _extract_snapshot(root)
         provenance = _extract_provenance(snapshot, raw_snapshot)
         context = _extract_session_context(root)
-        acquisition = _extract_acquisition(root)
+        acquisition = _extract_acquisition(root, snapshot_camera_metadata(
+            recording_directory_for_source_target(Path(zarr_path).resolve()), verified_camera_id
+        ) if authoritative_current_source else None)
         recording_context = _extract_recording_context(
             root,
             zarr_path,
@@ -6992,8 +6978,7 @@ class Registry(
                 :set_id, :name, :task_type, :query_filter, :dataset_ids_json, :skeleton_id, :invocation_json, :created_utc
             )
             ON CONFLICT(set_id) DO UPDATE SET
-                name=excluded.name,
-                task_type=excluded.task_type,
+                name=excluded.name, task_type=excluded.task_type,
                 query_filter=excluded.query_filter,
                 dataset_ids_json=excluded.dataset_ids_json,
                 skeleton_id=excluded.skeleton_id,
@@ -7002,6 +6987,7 @@ class Registry(
             """,
             payload,
         )
+        training_set_counts.record(self.conn, set_id=str(set_id), dataset_ids=dataset_ids_norm)
         self.conn.commit()
 
     def record_model_export(

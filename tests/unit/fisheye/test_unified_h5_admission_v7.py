@@ -237,9 +237,10 @@ def test_pose_witnesses_are_refused_by_the_pose_v3_contract(name, reason):
 @pytest.mark.parametrize(
     ("name", "reason"),
     [
-        # States schema_version 2 exists in no pinned catalog, so Palette refuses
-        # it before catalog selection; it never falls back to phototaxis_v1.
-        ("video_overlay_v1_partial_adoption_refused.h5", "unsupported_table_version:/components/video_tracking_overlay/states"),
+        # States schema_version 2 is pinned only by sham_ring_v1 (revision 8),
+        # which a catalog_id video_overlay_v1 file cannot select; it never
+        # falls back to phototaxis_v1 (the README's catalog-first reading).
+        ("video_overlay_v1_partial_adoption_refused.h5", "catalog_id_mismatch"),
         ("video_overlay_v1_catalog_id_phototaxis_v1_refused.h5", "catalog_id_mismatch"),
     ],
 )

@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 from fisheye.registry.db import Registry, extract_dataset_metadata
 from fisheye.registry.stage_catalog import dependency_map
+from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
 from fisheye.shared.batch_logging import utc_now
 from fisheye.registry.derived_analysis_status import (
     emit_derived_analysis_stage_completion,
@@ -43,7 +44,6 @@ TARGET_RECEIPT_SCHEMA = "palette.chaser_analytics_target_receipt.v1"
 REGISTRY_FINALIZATION_EVIDENCE_SCHEMA = (
     "palette.derived_analysis_registry_finalization_evidence.v1"
 )
-_DISABLE_REGISTRY_WRITES_ENV = "PALETTE_DISABLE_REGISTRY_WRITES"
 _SUPPORTED_STAGES = SERIALIZED_REGISTRY_STAGE_IDS
 _STAGE_DEPENDENCIES = dependency_map()
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -610,7 +610,7 @@ def finalize_registry(
     prepared = [_prepare(request) for request in _deduplicate(requests)]
     results: list[dict[str, Any]] = []
     registry: Registry | None = None
-    previous_disable = os.environ.pop(_DISABLE_REGISTRY_WRITES_ENV, None)
+    previous_disable = os.environ.pop(REGISTRY_WRITES_DISABLED_ENV, None)
     try:
         if apply:
             if not registry_path.is_file():
@@ -718,7 +718,7 @@ def finalize_registry(
         if registry is not None:
             registry.close()
         if previous_disable is not None:
-            os.environ[_DISABLE_REGISTRY_WRITES_ENV] = previous_disable
+            os.environ[REGISTRY_WRITES_DISABLED_ENV] = previous_disable
 
     return {
         "schema_id": REPORT_SCHEMA,

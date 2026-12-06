@@ -3,11 +3,9 @@
 ``PALETTE_DISABLE_REGISTRY_WRITES`` is the established switch that cluster
 launchers export so a job never mutates the canonical registry SQLite (the
 registry is written only on the writer host, through the shadow gateway).
-Several stages read it through private copies of this check
-(``detection.detect_keypoints_yolo``, ``refinement.refine_keypoints``,
-``tracking.crop``, ``analysis_workflows.registry_finalize``); this module is
-the public owner new callers should use. Migrating those copies is separate,
-behavior-preserving work.
+This module is its single owner: stages read the switch through
+``registry_writes_disabled`` and finalizers that deliberately lift it name
+``REGISTRY_WRITES_DISABLED_ENV``. Do not add private copies of the check.
 """
 
 from __future__ import annotations

@@ -1867,15 +1867,15 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-5ff2509b8049b595",
-            "schema-writer-fc411a092178306a"
+            "schema-writer-206d779c6607938f",
+            "schema-writer-5ff2509b8049b595"
           ],
           "shape": "(total_rois,)"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-f4caa29cf4f6dfe2"
+            "schema-writer-5397f321dcb985ae"
           ],
           "shape": "kp_source['confidence'].shape"
         },
@@ -1971,7 +1971,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-174b9977b688a862"
+            "schema-writer-81dde042bbece29a"
           ],
           "shape": "(total_rois,)"
         },
@@ -2384,8 +2384,8 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-aa199c40ce550e37",
-            "schema-writer-c538a43eec960853"
+            "schema-writer-4d3026e61679a091",
+            "schema-writer-5ee809e9dce4a7f0"
           ],
           "shape": "(total_rois,)"
         },
@@ -2557,7 +2557,7 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-3e7d6614f2350e8d",
-            "schema-writer-9c0ec4489b44504f"
+            "schema-writer-ca006c6cfa1a4879"
           ],
           "shape": "(total_rois,)"
         },
@@ -2718,7 +2718,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-b79194323a769334"
+            "schema-writer-08fea61e006fdd49"
           ],
           "shape": "(total_rois, edge_count)"
         },
@@ -2757,7 +2757,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-df327bba6166c97d"
+            "schema-writer-9935ffdbeb668fd4"
           ],
           "shape": "(total_rois, edge_count)"
         },
@@ -2796,7 +2796,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-815fcef01a0cec2a"
+            "schema-writer-f8c4d2143e2a9e14"
           ],
           "shape": "(total_rois, edge_count)"
         },
@@ -2843,7 +2843,7 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-4a189dbe8a1db995",
-            "schema-writer-f5353f6e005acfd5"
+            "schema-writer-6b50a58200b3ad92"
           ],
           "shape": "shape(edge_pairs)"
         },
@@ -2868,7 +2868,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-d9ae36cfea9f2169"
+            "schema-writer-d5ddac2cce635add"
           ],
           "shape": "(total_rois,)"
         },
@@ -2958,15 +2958,15 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-67eb195ce8910565",
-            "schema-writer-b202c062263bc4e9"
+            "schema-writer-b202c062263bc4e9",
+            "schema-writer-cc5b5adcadf2d679"
           ],
           "shape": "(total_rois,)"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-64ec1b90ea7147b4"
+            "schema-writer-913564bed68d331b"
           ],
           "shape": "kp_source['effective_se2_radius'].shape"
         },
@@ -2992,14 +2992,14 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-50f2f0a7abdf5196",
-            "schema-writer-d86ee4df1a8465bb"
+            "schema-writer-6b18c6b60213afc0"
           ],
           "shape": "(total_rois,)"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-9053b17cc46e7e2e"
+            "schema-writer-6e200b758aa7e99f"
           ],
           "shape": "kp_source['effective_threshold'].shape"
         },
@@ -3202,7 +3202,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-723d1b0e5096071f",
+            "schema-writer-4df9c7e29dd394b9",
             "schema-writer-e3fb363946757c61"
           ],
           "shape": "shape(np.where(~source_success)[0])"
@@ -3311,7 +3311,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-d1e1bbdbf1341a24"
+            "schema-writer-28758f6e938d464c"
           ],
           "shape": "(total_rois,)"
         },
@@ -3497,7 +3497,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-52390bd20eef71f2"
+            "schema-writer-d22f6cff018d0695"
           ],
           "shape": "shape(np.bincount(frame_indices, minlength=total_frames).astype('i4', copy=False) if frame_indices.size > 0 else np.zeros(total_frames, dtype='i4'))"
         },
@@ -3912,7 +3912,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-22fd34d5f0fc89f9"
+            "schema-writer-6214ef2d2b8dc8da"
           ],
           "shape": "(total_rois,)"
         },
@@ -3986,14 +3986,14 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-3295a6fbebd18b37",
-            "schema-writer-dff73820f5695727"
+            "schema-writer-70fa9658ed2a52a6"
           ],
           "shape": "(total_rois,)"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-af2ad82004eb8444"
+            "schema-writer-a46ce4b603b6b326"
           ],
           "shape": "kp_source['heading'].shape"
         },
@@ -4105,8 +4105,8 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-b3faffb3dedb104a",
-            "schema-writer-c5348d89c2480d0e",
-            "schema-writer-fc0d991e72076d86"
+            "schema-writer-cf33c7994e45af59",
+            "schema-writer-f82577ba45f3e70f"
           ],
           "shape": "(total_rois,)"
         },
@@ -4176,9 +4176,9 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-4a87b7f22db3fcbc",
+            "schema-writer-1eaed9c360404c71",
             "schema-writer-9b9fc5744f57be77",
-            "schema-writer-eb8d3674e63055dc"
+            "schema-writer-cc2e203189175e67"
           ],
           "shape": "(total_rois,)"
         },
@@ -4605,14 +4605,14 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-203f74325300f687"
+            "schema-writer-5f5c7ad148ba2538"
           ],
           "shape": "(total_rois, int(n_keypoints))"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-81cff9238a3b4030"
+            "schema-writer-9e101623d31a0e8a"
           ],
           "shape": "kp_source['keypoint_confidences'].shape"
         },
@@ -4659,14 +4659,14 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-551dd04f25daef15"
+            "schema-writer-8bc686efee9f21ff"
           ],
           "shape": "(total_rois, int(n_keypoints), 2)"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-b6117c30dc4ade16"
+            "schema-writer-78973d81e964a50f"
           ],
           "shape": "kp_source['keypoints_img'].shape"
         },
@@ -4707,14 +4707,14 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-54edf5477837a4af"
+            "schema-writer-22249c8b6995b4cd"
           ],
           "shape": "(total_rois, int(n_keypoints), 2)"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-78b1437de04e514a"
+            "schema-writer-be88e1a8b71f21f0"
           ],
           "shape": "kp_source['keypoints_norm'].shape"
         },
@@ -4755,7 +4755,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-7e0a03af4d9cbe59"
+            "schema-writer-a72db6d581296a4f"
           ],
           "shape": "(total_rois, int(n_keypoints), 2)"
         },
@@ -4777,7 +4777,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-3a3481a7d3676f31"
+            "schema-writer-14feca709a4a0e24"
           ],
           "shape": "kp_source['keypoints_roi'].shape"
         },
@@ -5459,7 +5459,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-aaa7e54c76ee234b"
+            "schema-writer-d9bbf46eec821490"
           ],
           "shape": "(total_rois,)"
         },
@@ -5627,7 +5627,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-74f0a620d350bd9c"
+            "schema-writer-620be6367a788474"
           ],
           "shape": "shape(build_frame_keypoint_counts(frame_indices, persisted_pose_success, frame_axis_len=int(frame_counts_total.shape[0]), keypoint_count=n_keypoints))"
         },
@@ -5658,7 +5658,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-c011516f577259b2"
+            "schema-writer-9062e827f00ebc1e"
           ],
           "shape": "<unresolved>"
         },
@@ -5672,7 +5672,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-c6bcadf208355565"
+            "schema-writer-208338126cef0259"
           ],
           "shape": "shape(np.bincount(frame_indices, minlength=total_frames).astype('i4', copy=False) if frame_indices.size > 0 else np.zeros(total_frames, dtype='i4'))"
         },
@@ -6303,7 +6303,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-87833a8a70479e90"
+            "schema-writer-31bfcd96ab04ed76"
           ],
           "shape": "(total_rois,)"
         },
@@ -6682,7 +6682,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-f6d8e7f3ac1badd2"
+            "schema-writer-235f085a93bc78cd"
           ],
           "shape": "(total_rois,)"
         },
@@ -6738,7 +6738,7 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-42bfcfdaf7296c77",
-            "schema-writer-d6fa01fd8054f98d"
+            "schema-writer-9f21dee567d2e140"
           ],
           "shape": "(total_rois,)"
         },
@@ -7303,7 +7303,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-f7f90f04835ee21c"
+            "schema-writer-8b784f5897bb25c9"
           ],
           "shape": "shape(source_frames)"
         },
@@ -7624,7 +7624,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-3c1ab2b821715cdf"
+            "schema-writer-bcf4e892e000f341"
           ],
           "shape": "shape(source_placement)"
         },
@@ -8375,7 +8375,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-9ba78c9d6204cc1e"
+            "schema-writer-b43fbe2f11801f24"
           ],
           "shape": "shape(kp_source['detection_success'][:])"
         },
@@ -9160,7 +9160,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-be11db0830d81c02",
+            "schema-writer-4be838a7d0dad394",
             "schema-writer-db7b658dbe23781d"
           ],
           "shape": "(total_rois, 3)"
@@ -9212,7 +9212,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-5d9b88ed8a999e91",
+            "schema-writer-2faf9fde7e977394",
             "schema-writer-c7d9c3641394899b"
           ],
           "shape": "(total_rois,)"
@@ -9238,7 +9238,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-ac1f64ab490d08ea"
+            "schema-writer-67f331e30eb6a74d"
           ],
           "shape": "(total_rois,)"
         },
@@ -35076,8 +35076,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 857,
-      "occurrence_id": "schema-writer-7e0a03af4d9cbe59",
+      "line": 850,
+      "occurrence_id": "schema-writer-a72db6d581296a4f",
       "path_pattern": "<group>/keypoints_roi",
       "required": null,
       "shape_expression": "(total_rois, int(n_keypoints), 2)",
@@ -35089,7 +35089,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-3bdbedf467d02920"
+      "writer_site_id": "writer-2e14b835b24247b6"
     },
     {
       "access_pattern": "windowed",
@@ -35110,8 +35110,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 866,
-      "occurrence_id": "schema-writer-551dd04f25daef15",
+      "line": 859,
+      "occurrence_id": "schema-writer-8bc686efee9f21ff",
       "path_pattern": "<group>/keypoints_img",
       "required": null,
       "shape_expression": "(total_rois, int(n_keypoints), 2)",
@@ -35123,7 +35123,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-4ae540c543e8223b"
+      "writer_site_id": "writer-093ff3ce7f1e4d4f"
     },
     {
       "access_pattern": "windowed",
@@ -35144,8 +35144,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 875,
-      "occurrence_id": "schema-writer-54edf5477837a4af",
+      "line": 868,
+      "occurrence_id": "schema-writer-22249c8b6995b4cd",
       "path_pattern": "<group>/keypoints_norm",
       "required": null,
       "shape_expression": "(total_rois, int(n_keypoints), 2)",
@@ -35157,7 +35157,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1450865a666f7fc9"
+      "writer_site_id": "writer-4ab365c6076221dd"
     },
     {
       "access_pattern": "unclassified",
@@ -35178,8 +35178,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 884,
-      "occurrence_id": "schema-writer-dff73820f5695727",
+      "line": 877,
+      "occurrence_id": "schema-writer-70fa9658ed2a52a6",
       "path_pattern": "<group>/heading",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35191,7 +35191,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-ccb7edee3e54a05e"
+      "writer_site_id": "writer-e0dfc9cc025383ac"
     },
     {
       "access_pattern": "unclassified",
@@ -35212,8 +35212,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 893,
-      "occurrence_id": "schema-writer-fc411a092178306a",
+      "line": 886,
+      "occurrence_id": "schema-writer-206d779c6607938f",
       "path_pattern": "<group>/confidence",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35225,7 +35225,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-2d1b90c09448d8cd"
+      "writer_site_id": "writer-784296903cd8f2fc"
     },
     {
       "access_pattern": "windowed",
@@ -35246,8 +35246,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 902,
-      "occurrence_id": "schema-writer-203f74325300f687",
+      "line": 895,
+      "occurrence_id": "schema-writer-5f5c7ad148ba2538",
       "path_pattern": "<group>/keypoint_confidences",
       "required": null,
       "shape_expression": "(total_rois, int(n_keypoints))",
@@ -35259,7 +35259,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-671101c995efa3c3"
+      "writer_site_id": "writer-1dd683ee6be0a899"
     },
     {
       "access_pattern": "unclassified",
@@ -35280,8 +35280,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 911,
-      "occurrence_id": "schema-writer-9c0ec4489b44504f",
+      "line": 904,
+      "occurrence_id": "schema-writer-ca006c6cfa1a4879",
       "path_pattern": "<group>/detection_success",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35293,7 +35293,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-cf34779de538d074"
+      "writer_site_id": "writer-7a2af020de76380e"
     },
     {
       "access_pattern": "unclassified",
@@ -35314,8 +35314,8 @@
       "dtype_expression": "'u1'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 920,
-      "occurrence_id": "schema-writer-34510338a78ec7f8",
+      "line": 913,
+      "occurrence_id": "schema-writer-0d957b5a6563d012",
       "path_pattern": "<group>/pose_failure_codes",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35327,7 +35327,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-021adc1ae968a956"
+      "writer_site_id": "writer-3ce6d6a31e6e5e09"
     },
     {
       "access_pattern": "unclassified",
@@ -35348,8 +35348,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 931,
-      "occurrence_id": "schema-writer-b4909e467562f134",
+      "line": 924,
+      "occurrence_id": "schema-writer-e3f448d4bcaf0c15",
       "path_pattern": "<group>/pose_bbox_xyxy_roi",
       "required": null,
       "shape_expression": "(total_rois, 4)",
@@ -35361,7 +35361,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-a57a607d20c7c372"
+      "writer_site_id": "writer-0d9e42e2405712c1"
     },
     {
       "access_pattern": "unclassified",
@@ -35382,8 +35382,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 940,
-      "occurrence_id": "schema-writer-3b894b4ee89fd4a2",
+      "line": 933,
+      "occurrence_id": "schema-writer-9746dd6010f75a4c",
       "path_pattern": "<group>/pose_bbox_xyxy_img",
       "required": null,
       "shape_expression": "(total_rois, 4)",
@@ -35395,7 +35395,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c953efc43c622b24"
+      "writer_site_id": "writer-6e1dda4e9b3bb1e1"
     },
     {
       "access_pattern": "unclassified",
@@ -35416,8 +35416,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 949,
-      "occurrence_id": "schema-writer-7d383b47e668ba1f",
+      "line": 942,
+      "occurrence_id": "schema-writer-97b35b3941371208",
       "path_pattern": "<group>/pose_bbox_xyxy_norm",
       "required": null,
       "shape_expression": "(total_rois, 4)",
@@ -35429,7 +35429,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-9dabff2806934b1a"
+      "writer_site_id": "writer-e5641946363b7d21"
     },
     {
       "access_pattern": "unclassified",
@@ -35450,8 +35450,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 958,
-      "occurrence_id": "schema-writer-c5348d89c2480d0e",
+      "line": 951,
+      "occurrence_id": "schema-writer-f82577ba45f3e70f",
       "path_pattern": "<group>/heading_finite",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35463,7 +35463,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-7ac3cbd43232bdd5"
+      "writer_site_id": "writer-dc717330c962facb"
     },
     {
       "access_pattern": "unclassified",
@@ -35484,8 +35484,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 967,
-      "occurrence_id": "schema-writer-4a87b7f22db3fcbc",
+      "line": 960,
+      "occurrence_id": "schema-writer-cc2e203189175e67",
       "path_pattern": "<group>/heading_usable",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35497,7 +35497,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-704b43246a445ae6"
+      "writer_site_id": "writer-12806ebf7ca80f79"
     },
     {
       "access_pattern": "unclassified",
@@ -35518,8 +35518,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 976,
-      "occurrence_id": "schema-writer-d86ee4df1a8465bb",
+      "line": 969,
+      "occurrence_id": "schema-writer-6b18c6b60213afc0",
       "path_pattern": "<group>/effective_threshold",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35531,7 +35531,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-d84d4b8ff82336ab"
+      "writer_site_id": "writer-1a600f4850ffd4c5"
     },
     {
       "access_pattern": "unclassified",
@@ -35552,8 +35552,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 985,
-      "occurrence_id": "schema-writer-67eb195ce8910565",
+      "line": 978,
+      "occurrence_id": "schema-writer-cc5b5adcadf2d679",
       "path_pattern": "<group>/effective_se2_radius",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35565,7 +35565,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-74c09d0f1b038780"
+      "writer_site_id": "writer-67ada4ea52a69259"
     },
     {
       "access_pattern": "windowed",
@@ -35586,8 +35586,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 2276,
-      "occurrence_id": "schema-writer-f7f90f04835ee21c",
+      "line": 2269,
+      "occurrence_id": "schema-writer-8b784f5897bb25c9",
       "path_pattern": "<zarr-root:str(zarr_path)>/<run_path>/source_acquisition_frame_index",
       "required": null,
       "shape_expression": "shape(source_frames)",
@@ -35599,7 +35599,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-d9ff583990e5c077"
+      "writer_site_id": "writer-ff637e173b68b6c4"
     },
     {
       "access_pattern": "unclassified",
@@ -35620,8 +35620,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 2283,
-      "occurrence_id": "schema-writer-3c1ab2b821715cdf",
+      "line": 2276,
+      "occurrence_id": "schema-writer-bcf4e892e000f341",
       "path_pattern": "<zarr-root:str(zarr_path)>/<run_path>/source_crop_xywh",
       "required": null,
       "shape_expression": "shape(source_placement)",
@@ -35633,7 +35633,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c22ce90d6d92b223"
+      "writer_site_id": "writer-6c6e5a5f48d4619c"
     },
     {
       "access_pattern": "unclassified",
@@ -35654,8 +35654,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 2341,
-      "occurrence_id": "schema-writer-c6bcadf208355565",
+      "line": 2334,
+      "occurrence_id": "schema-writer-208338126cef0259",
       "path_pattern": "<zarr-root:str(zarr_path)>/<run_path>/n_rois",
       "required": null,
       "shape_expression": "shape(np.bincount(frame_indices, minlength=total_frames).astype('i4', copy=False) if frame_indices.size > 0 else np.zeros(total_frames, dtype='i4'))",
@@ -35667,7 +35667,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-7b4b2c64fabb2729"
+      "writer_site_id": "writer-5b0bb891e311f257"
     },
     {
       "access_pattern": "windowed",
@@ -35688,8 +35688,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 2352,
-      "occurrence_id": "schema-writer-52390bd20eef71f2",
+      "line": 2345,
+      "occurrence_id": "schema-writer-d22f6cff018d0695",
       "path_pattern": "<zarr-root:str(zarr_path)>/<run_path>/frame_counts",
       "required": null,
       "shape_expression": "shape(np.bincount(frame_indices, minlength=total_frames).astype('i4', copy=False) if frame_indices.size > 0 else np.zeros(total_frames, dtype='i4'))",
@@ -35701,7 +35701,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-8aa086310cb396fa"
+      "writer_site_id": "writer-1f81231797f9db38"
     },
     {
       "access_pattern": "unclassified",
@@ -35722,8 +35722,8 @@
       "dtype_expression": "'i1'",
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 2379,
-      "occurrence_id": "schema-writer-c538a43eec960853",
+      "line": 2372,
+      "occurrence_id": "schema-writer-4d3026e61679a091",
       "path_pattern": "<zarr-root:str(zarr_path)>/<run_path>/detection_source",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -35735,7 +35735,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-388b0b8eda20e332"
+      "writer_site_id": "writer-de590b2ce82955d9"
     },
     {
       "access_pattern": "windowed",
@@ -35756,8 +35756,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/detection/detect_keypoints_yolo.py",
-      "line": 2743,
-      "occurrence_id": "schema-writer-74f0a620d350bd9c",
+      "line": 2736,
+      "occurrence_id": "schema-writer-620be6367a788474",
       "path_pattern": "<zarr-root:str(zarr_path)>/<run_path>/n_keypoints",
       "required": null,
       "shape_expression": "shape(build_frame_keypoint_counts(frame_indices, persisted_pose_success, frame_axis_len=int(frame_counts_total.shape[0]), keypoint_count=n_keypoints))",
@@ -35769,7 +35769,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-f2519d3a7aa4351d"
+      "writer_site_id": "writer-bb88d691676394ac"
     },
     {
       "access_pattern": "windowed",
@@ -38612,8 +38612,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1295,
-      "occurrence_id": "schema-writer-f5353f6e005acfd5",
+      "line": 1287,
+      "occurrence_id": "schema-writer-6b50a58200b3ad92",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/edge_pairs",
       "required": null,
       "shape_expression": "shape(edge_pairs)",
@@ -38625,7 +38625,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-91ea19d4914d8702"
+      "writer_site_id": "writer-c18199bb853d11d1"
     },
     {
       "access_pattern": "unclassified",
@@ -38646,8 +38646,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1321,
-      "occurrence_id": "schema-writer-c011516f577259b2",
+      "line": 1313,
+      "occurrence_id": "schema-writer-9062e827f00ebc1e",
       "path_pattern": "<unresolved-parent>/n_rois",
       "required": null,
       "shape_expression": null,
@@ -38659,7 +38659,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-264d04a7b3e0ea49"
+      "writer_site_id": "writer-55cb3bb8564b26ac"
     },
     {
       "access_pattern": "unclassified",
@@ -38680,8 +38680,8 @@
       "dtype_expression": "'i1'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1336,
-      "occurrence_id": "schema-writer-aa199c40ce550e37",
+      "line": 1328,
+      "occurrence_id": "schema-writer-5ee809e9dce4a7f0",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/detection_source",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -38693,7 +38693,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-6cc6fc84ed792da8"
+      "writer_site_id": "writer-b1b828b11a4fd4ba"
     },
     {
       "access_pattern": "unclassified",
@@ -38714,8 +38714,8 @@
       "dtype_expression": "'i4'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1345,
-      "occurrence_id": "schema-writer-d6fa01fd8054f98d",
+      "line": 1337,
+      "occurrence_id": "schema-writer-9f21dee567d2e140",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/retune_id",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -38727,7 +38727,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-b7896145195ab9d7"
+      "writer_site_id": "writer-19149e54a66c4962"
     },
     {
       "access_pattern": "windowed",
@@ -38748,8 +38748,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1355,
-      "occurrence_id": "schema-writer-3a3481a7d3676f31",
+      "line": 1347,
+      "occurrence_id": "schema-writer-14feca709a4a0e24",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/keypoints_roi",
       "required": null,
       "shape_expression": "kp_source['keypoints_roi'].shape",
@@ -38761,7 +38761,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-5eb13e6e5fbe0630"
+      "writer_site_id": "writer-5f94c3a1f1f84c1a"
     },
     {
       "access_pattern": "windowed",
@@ -38782,8 +38782,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1363,
-      "occurrence_id": "schema-writer-b6117c30dc4ade16",
+      "line": 1355,
+      "occurrence_id": "schema-writer-78973d81e964a50f",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/keypoints_img",
       "required": null,
       "shape_expression": "kp_source['keypoints_img'].shape",
@@ -38795,7 +38795,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-7c84aa4e03db7870"
+      "writer_site_id": "writer-883539bcff69a36d"
     },
     {
       "access_pattern": "windowed",
@@ -38816,8 +38816,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1371,
-      "occurrence_id": "schema-writer-78b1437de04e514a",
+      "line": 1363,
+      "occurrence_id": "schema-writer-be88e1a8b71f21f0",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/keypoints_norm",
       "required": null,
       "shape_expression": "kp_source['keypoints_norm'].shape",
@@ -38829,7 +38829,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-a8c5feac8bba1ae7"
+      "writer_site_id": "writer-ecccb74e69960025"
     },
     {
       "access_pattern": "unclassified",
@@ -38850,8 +38850,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1380,
-      "occurrence_id": "schema-writer-af2ad82004eb8444",
+      "line": 1372,
+      "occurrence_id": "schema-writer-a46ce4b603b6b326",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/heading",
       "required": null,
       "shape_expression": "kp_source['heading'].shape",
@@ -38863,7 +38863,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-cd2116bcee1e54a9"
+      "writer_site_id": "writer-19c3849dbd34c1c8"
     },
     {
       "access_pattern": "unclassified",
@@ -38884,8 +38884,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1388,
-      "occurrence_id": "schema-writer-f4caa29cf4f6dfe2",
+      "line": 1380,
+      "occurrence_id": "schema-writer-5397f321dcb985ae",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/confidence",
       "required": null,
       "shape_expression": "kp_source['confidence'].shape",
@@ -38897,7 +38897,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-4aa23ea1d03aba07"
+      "writer_site_id": "writer-725dd078999d0f1f"
     },
     {
       "access_pattern": "windowed",
@@ -38918,8 +38918,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1398,
-      "occurrence_id": "schema-writer-81cff9238a3b4030",
+      "line": 1390,
+      "occurrence_id": "schema-writer-9e101623d31a0e8a",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/keypoint_confidences",
       "required": null,
       "shape_expression": "kp_source['keypoint_confidences'].shape",
@@ -38931,7 +38931,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-9eebc49fcd604be3"
+      "writer_site_id": "writer-f081242e273fa7c7"
     },
     {
       "access_pattern": "unclassified",
@@ -38952,8 +38952,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1408,
-      "occurrence_id": "schema-writer-9053b17cc46e7e2e",
+      "line": 1400,
+      "occurrence_id": "schema-writer-6e200b758aa7e99f",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/effective_threshold",
       "required": null,
       "shape_expression": "kp_source['effective_threshold'].shape",
@@ -38965,7 +38965,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-071446cd64947b8f"
+      "writer_site_id": "writer-5b46168fb861ac79"
     },
     {
       "access_pattern": "unclassified",
@@ -38986,8 +38986,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1418,
-      "occurrence_id": "schema-writer-64ec1b90ea7147b4",
+      "line": 1410,
+      "occurrence_id": "schema-writer-913564bed68d331b",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/effective_se2_radius",
       "required": null,
       "shape_expression": "kp_source['effective_se2_radius'].shape",
@@ -38999,7 +38999,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-7db68a4276f83c7b"
+      "writer_site_id": "writer-6b6b01f74a0e11a0"
     },
     {
       "access_pattern": "unclassified",
@@ -39020,8 +39020,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1428,
-      "occurrence_id": "schema-writer-5d9b88ed8a999e91",
+      "line": 1420,
+      "occurrence_id": "schema-writer-2faf9fde7e977394",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/triangle_area",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39033,7 +39033,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-14c71d12924a01e6"
+      "writer_site_id": "writer-612945d18350aadc"
     },
     {
       "access_pattern": "unclassified",
@@ -39054,8 +39054,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1436,
-      "occurrence_id": "schema-writer-aaa7e54c76ee234b",
+      "line": 1428,
+      "occurrence_id": "schema-writer-d9bbf46eec821490",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/min_angle",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39067,7 +39067,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-3af71e952c8c9799"
+      "writer_site_id": "writer-10e5c59d53ebaf3a"
     },
     {
       "access_pattern": "unclassified",
@@ -39088,8 +39088,8 @@
       "dtype_expression": "'f8'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1444,
-      "occurrence_id": "schema-writer-be11db0830d81c02",
+      "line": 1436,
+      "occurrence_id": "schema-writer-4be838a7d0dad394",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/triangle_angles",
       "required": null,
       "shape_expression": "(total_rois, 3)",
@@ -39101,7 +39101,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-a2a57f480864226f"
+      "writer_site_id": "writer-b5f15f27f4345081"
     },
     {
       "access_pattern": "unclassified",
@@ -39122,8 +39122,8 @@
       "dtype_expression": "'i1'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1458,
-      "occurrence_id": "schema-writer-87833a8a70479e90",
+      "line": 1450,
+      "occurrence_id": "schema-writer-31bfcd96ab04ed76",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/quality_labels",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39135,7 +39135,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-f0de64f2ff0a272b"
+      "writer_site_id": "writer-506e156ca2eddab0"
     },
     {
       "access_pattern": "unclassified",
@@ -39156,8 +39156,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1466,
-      "occurrence_id": "schema-writer-f6d8e7f3ac1badd2",
+      "line": 1458,
+      "occurrence_id": "schema-writer-235f085a93bc78cd",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/refined_success",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39169,7 +39169,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-f931ea349337eec1"
+      "writer_site_id": "writer-b093095d201dad3a"
     },
     {
       "access_pattern": "unclassified",
@@ -39190,8 +39190,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1474,
-      "occurrence_id": "schema-writer-174b9977b688a862",
+      "line": 1466,
+      "occurrence_id": "schema-writer-81dde042bbece29a",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/confidence_valid",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39203,7 +39203,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-8964be05f8a2f1b8"
+      "writer_site_id": "writer-3383c7661fa03b5c"
     },
     {
       "access_pattern": "unclassified",
@@ -39224,8 +39224,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1482,
-      "occurrence_id": "schema-writer-22fd34d5f0fc89f9",
+      "line": 1474,
+      "occurrence_id": "schema-writer-6214ef2d2b8dc8da",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/geometry_valid",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39237,7 +39237,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-40ed355a076a7930"
+      "writer_site_id": "writer-6a2c9ac1a1957a33"
     },
     {
       "access_pattern": "windowed",
@@ -39258,8 +39258,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1490,
-      "occurrence_id": "schema-writer-ac1f64ab490d08ea",
+      "line": 1482,
+      "occurrence_id": "schema-writer-67f331e30eb6a74d",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/usable_keypoints",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39271,7 +39271,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-b701f9503c939802"
+      "writer_site_id": "writer-910ce35fc6f2d25c"
     },
     {
       "access_pattern": "unclassified",
@@ -39292,8 +39292,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1500,
-      "occurrence_id": "schema-writer-d9ae36cfea9f2169",
+      "line": 1492,
+      "occurrence_id": "schema-writer-d5ddac2cce635add",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/edit_applied",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39305,7 +39305,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-1564aa48b7abe305"
+      "writer_site_id": "writer-68de58c24a1b283d"
     },
     {
       "access_pattern": "unclassified",
@@ -39326,8 +39326,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1509,
-      "occurrence_id": "schema-writer-9ba78c9d6204cc1e",
+      "line": 1501,
+      "occurrence_id": "schema-writer-b43fbe2f11801f24",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/source_success",
       "required": null,
       "shape_expression": "shape(kp_source['detection_success'][:])",
@@ -39339,7 +39339,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-eaea0b5a241feb70"
+      "writer_site_id": "writer-99bb228a6efed011"
     },
     {
       "access_pattern": "unclassified",
@@ -39360,8 +39360,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1515,
-      "occurrence_id": "schema-writer-d1e1bbdbf1341a24",
+      "line": 1507,
+      "occurrence_id": "schema-writer-28758f6e938d464c",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/flip_corrected",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39373,7 +39373,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-71df70810b123670"
+      "writer_site_id": "writer-578744433356efef"
     },
     {
       "access_pattern": "unclassified",
@@ -39394,8 +39394,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1523,
-      "occurrence_id": "schema-writer-fc0d991e72076d86",
+      "line": 1515,
+      "occurrence_id": "schema-writer-cf33c7994e45af59",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/heading_finite",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39407,7 +39407,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-1d237bc0cc87e797"
+      "writer_site_id": "writer-5db53d992d4a9c13"
     },
     {
       "access_pattern": "unclassified",
@@ -39428,8 +39428,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1531,
-      "occurrence_id": "schema-writer-eb8d3674e63055dc",
+      "line": 1523,
+      "occurrence_id": "schema-writer-1eaed9c360404c71",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/heading_usable",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -39441,7 +39441,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-fc98332054643234"
+      "writer_site_id": "writer-24e240a5c90a15ec"
     },
     {
       "access_pattern": "unclassified",
@@ -39462,8 +39462,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1547,
-      "occurrence_id": "schema-writer-df327bba6166c97d",
+      "line": 1539,
+      "occurrence_id": "schema-writer-9935ffdbeb668fd4",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/edge_distances",
       "required": null,
       "shape_expression": "(total_rois, edge_count)",
@@ -39475,7 +39475,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-ab06ec71cc72a26d"
+      "writer_site_id": "writer-c837cdfcb733b4e9"
     },
     {
       "access_pattern": "unclassified",
@@ -39496,8 +39496,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1555,
-      "occurrence_id": "schema-writer-815fcef01a0cec2a",
+      "line": 1547,
+      "occurrence_id": "schema-writer-f8c4d2143e2a9e14",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/edge_distances_norm",
       "required": null,
       "shape_expression": "(total_rois, edge_count)",
@@ -39509,7 +39509,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-51058435dd1ce8d5"
+      "writer_site_id": "writer-2acf4dd2846fa015"
     },
     {
       "access_pattern": "unclassified",
@@ -39530,8 +39530,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1563,
-      "occurrence_id": "schema-writer-b79194323a769334",
+      "line": 1555,
+      "occurrence_id": "schema-writer-08fea61e006fdd49",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/edge_distance_valid",
       "required": null,
       "shape_expression": "(total_rois, edge_count)",
@@ -39543,7 +39543,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-7cda4517c8c5e3ed"
+      "writer_site_id": "writer-5b5d4e4b65582b1a"
     },
     {
       "access_pattern": "windowed",
@@ -39564,8 +39564,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/refinement/refine_keypoints.py",
-      "line": 1751,
-      "occurrence_id": "schema-writer-723d1b0e5096071f",
+      "line": 1743,
+      "occurrence_id": "schema-writer-4df9c7e29dd394b9",
       "path_pattern": "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/failure_indices",
       "required": null,
       "shape_expression": "shape(np.where(~source_success)[0])",
@@ -39577,7 +39577,7 @@
       "subgroup": null,
       "write_lifecycle": "editable_random_update",
       "write_lifecycle_basis": "declared editable authority stage",
-      "writer_site_id": "writer-66382e17218af27d"
+      "writer_site_id": "writer-f67695ba9650fa90"
     },
     {
       "access_pattern": "windowed",
@@ -75563,7 +75563,7 @@
     "parsed_writer_candidate_module_count": 413,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 636,
-    "scanned_python_module_count": 1819,
+    "scanned_python_module_count": 1825,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 56,
       "exact": 20,

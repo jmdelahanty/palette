@@ -170,6 +170,8 @@ def _write_folder_bundle(
     assets_version: int | None = None,
     rim_version: int | None = None,
     acceptance_basis: str | None = None,
+    analytics_runtime: dict[str, object] | None = None,
+    contract_cameras: dict[str, object] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     # Contract v2 (Orange bb6c4f5) binds assets v2 and rim observation v3.
     # Contract v3 (agent-contracts #133) keeps assets v2 and admits rim v3 or v4.
@@ -240,6 +242,10 @@ def _write_folder_bundle(
             "sha256": _sha(manifest_bytes),
         },
     }
+    if analytics_runtime is not None:
+        contract["analytics_runtime"] = analytics_runtime
+    if contract_cameras is not None:
+        contract["cameras"] = contract_cameras
     contract_bytes = _json_bytes(contract, newline=True)
     (root / "recording_geometry_contract.json").write_bytes(contract_bytes)
     snapshot: dict[str, object] = {
@@ -600,6 +606,8 @@ def _write_h5(
     source_version: int | None = None,
     unified: bool = False,
     citrus_daily: dict[str, object] | None | object = None,
+    analytics_runtime: dict[str, object] | None = None,
+    contract_cameras: dict[str, object] | None = None,
 ) -> None:
     if citrus_daily is None:
         citrus_daily = _citrus_daily()
@@ -610,6 +618,10 @@ def _write_h5(
         "schema_version": contract_version,
         "status": "resolved",
     }
+    if analytics_runtime is not None:
+        contract["analytics_runtime"] = analytics_runtime
+    if contract_cameras is not None:
+        contract["cameras"] = contract_cameras
     contract_bytes = _json_bytes(contract, newline=True)
     runtime = {
         "schema_id": "citrus.calibration.daily_registration",
@@ -1169,3 +1181,137 @@ def test_gate_accepted_rim_never_reads_as_a_human_review(tmp_path: Path, mutate)
     result = load_registered_dish_masks_from_recording_folder(tmp_path)
     assert result.mask_geometry_status is MaskGeometryStatus.INVALID
     assert "carries operator review or operator flags" in result.issues[0].message
+
+
+# Orange orange-v2026.12.01 (f3a63f91) writes analytics_runtime.target_filter into
+# every geometry contract, beside analytics_runtime.yolo_spatial_mask, and keeps
+# the contract at version 2. The record is "off" on recordings that do not run
+# the filter, so ordinary recordings carry it.
+_TARGET_FILTER_OFF = {
+    "schema_id": "orange.analytics.target_filter_recording_arm",
+    "schema_version": 1,
+    "status": "off",
+    "mode": "off",
+    "configuration_source": "default_off",
+}
+_ANALYTICS_RUNTIME = {
+    "yolo_spatial_mask": {"schema_id": "orange.analytics.spatial_mask_runtime", "mode": "off"},
+    "target_filter": _TARGET_FILTER_OFF,
+}
+
+
+def test_target_filter_arm_record_is_a_pinned_schema_document() -> None:
+    from fisheye.shared import orange_realtime_products as rp
+
+    assert rp.schema_error("target_filter_arm_v1", _TARGET_FILTER_OFF) is None
+
+
+@pytest.mark.parametrize("analytics_runtime", [None, _ANALYTICS_RUNTIME], ids=["without", "with_arm"])
+def test_folder_loader_admits_a_v2_contract_carrying_the_target_filter_arm(
+    tmp_path: Path, analytics_runtime: dict[str, object] | None
+) -> None:
+    _write_folder_bundle(tmp_path, contract_version=2, analytics_runtime=analytics_runtime)
+
+    result = load_registered_dish_masks_from_recording_folder(tmp_path)
+
+    assert result.mask_geometry_status is MaskGeometryStatus.VALID
+    assert len(result.masks) == 1
+
+
+@pytest.mark.parametrize("analytics_runtime", [None, _ANALYTICS_RUNTIME], ids=["without", "with_arm"])
+def test_h5_loader_admits_a_v2_contract_carrying_the_target_filter_arm(
+    tmp_path: Path, analytics_runtime: dict[str, object] | None
+) -> None:
+    path = tmp_path / "experiment.h5"
+    # A v2 contract is embedded under an H5 scope of version 2.
+    _write_h5(path, contract_version=2, scope_version=2, analytics_runtime=analytics_runtime)
+
+    result = load_registered_dish_masks_from_citrus_h5(path)
+
+    assert result.mask_geometry_status is MaskGeometryStatus.VALID
+    assert result.issues == ()
+    assert len(result.masks) == 1
+
+
+# Orange ca8c94f9 (spatial mask records v2): an active spatial mask names the
+# dish top-rim observation it was resolved from, in
+# analytics_runtime.yolo_spatial_mask.cameras.<serial>.source and in
+# cameras.<serial>.yolo_spatial_mask_runtime.source. The contract stays at v2, so
+# those rim nodes must be the version a v2 contract binds (v3).
+def _active_mask_runtime(rim_version: int) -> tuple[dict[str, object], dict[str, object]]:
+    policy = {
+        "schema_id": "orange.analytics.spatial_mask_runtime",
+        "schema_version": 2,
+        "mode": "audit",
+        "camera_serial": "2010093",
+        "arena_id": "arena_1",
+        "registration_id": "dailyreg-1",
+        "source": {
+            "artifact_id": "dishrim-2010093",
+            "artifact_schema_id": "orange.calibration.dish_top_rim_observation",
+            "artifact_schema_version": rim_version,
+            "artifact_fingerprint": "fp-1",
+            "path": "/orange/immutable/observation.json",
+            "recording_relative_path": "recording_geometry_assets/cameras/Cam2010093/rim_observation/observation.json",
+            "sha256": "sha256:" + "a" * 64,
+        },
+        "policy_generation": 1,
+        "status": "armed",
+    }
+    analytics_runtime = {
+        "yolo_spatial_mask": {
+            "schema_id": "orange.analytics.spatial_mask_recording_arm",
+            "schema_version": 2,
+            "status": "armed",
+            "mode": "audit",
+            "cameras": {"2010093": policy},
+        },
+        "target_filter": _TARGET_FILTER_OFF,
+    }
+    cameras = {"2010093": {"yolo_spatial_mask_runtime": policy}}
+    return analytics_runtime, cameras
+
+
+@pytest.mark.parametrize(("rim_version", "valid"), [(3, True), (2, False)], ids=["rim_v3", "rim_v2"])
+def test_folder_loader_checks_the_rim_an_active_spatial_mask_names(
+    tmp_path: Path, rim_version: int, valid: bool
+) -> None:
+    analytics_runtime, cameras = _active_mask_runtime(rim_version)
+    _write_folder_bundle(
+        tmp_path, contract_version=2, analytics_runtime=analytics_runtime, contract_cameras=cameras
+    )
+    contract = json.loads((tmp_path / "recording_geometry_contract.json").read_text())
+    assert contract["cameras"]["2010093"]["yolo_spatial_mask_runtime"]["source"]["artifact_schema_version"] == rim_version
+
+    result = load_registered_dish_masks_from_recording_folder(tmp_path)
+
+    if valid:
+        assert result.mask_geometry_status is MaskGeometryStatus.VALID
+        assert len(result.masks) == 1
+    else:
+        assert result.mask_geometry_status is MaskGeometryStatus.INVALID
+        assert result.masks == {}
+        assert "must embed dish rim observation version 3" in result.issues[0].message
+
+
+@pytest.mark.parametrize(("rim_version", "valid"), [(3, True), (2, False)], ids=["rim_v3", "rim_v2"])
+def test_h5_loader_checks_the_rim_an_active_spatial_mask_names(
+    tmp_path: Path, rim_version: int, valid: bool
+) -> None:
+    path = tmp_path / "experiment.h5"
+    analytics_runtime, cameras = _active_mask_runtime(rim_version)
+    _write_h5(
+        path, contract_version=2, scope_version=2, analytics_runtime=analytics_runtime,
+        contract_cameras=cameras,
+    )
+
+    result = load_registered_dish_masks_from_citrus_h5(path)
+
+    if valid:
+        assert result.mask_geometry_status is MaskGeometryStatus.VALID
+        assert result.issues == ()
+        assert len(result.masks) == 1
+    else:
+        assert result.mask_geometry_status is not MaskGeometryStatus.VALID
+        assert result.masks == {}
+        assert any("must embed dish rim observation version 3" in issue.message for issue in result.issues)

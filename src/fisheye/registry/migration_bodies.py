@@ -9447,3 +9447,31 @@ class RegistryMigrationMixin:
             return
         self.conn.execute("DROP VIEW IF EXISTS recording_overview;")
         self.conn.execute(recording_overview_sql())
+
+    def _migration_081_training_set_subject_counts(self) -> None:
+        """Subject and dish counts of each training set, recorded at upsert.
+
+        Nullable columns written by ``Registry.upsert_training_set`` through
+        ``fisheye.registry.training_set_counts``; existing rows read NULL (not
+        counted) until rewritten or explicitly backfilled. A trigger clears
+        them whenever ``dataset_ids_json`` changes, so older writers leave NULL
+        rather than counts for a different list. Additive: new nullable
+        columns plus a trigger that writes only those columns.
+        """
+
+        from .training_set_counts import COUNT_COLUMNS
+
+        if not self._sqlite_object_exists("training_sets", object_types=("table",)):
+            return
+        self._ensure_columns("training_sets", {name: "INTEGER" for name in COUNT_COLUMNS})
+        cleared = ", ".join(f"{name} = NULL" for name in COUNT_COLUMNS)
+        self.conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS training_sets_clear_counts_on_dataset_change
+            AFTER UPDATE OF dataset_ids_json ON training_sets
+            WHEN OLD.dataset_ids_json IS NOT NEW.dataset_ids_json
+            BEGIN
+                UPDATE training_sets SET {cleared} WHERE set_id = NEW.set_id;
+            END;
+            """
+        )
