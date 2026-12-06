@@ -1,4 +1,4 @@
-"""Video tracking overlay states (admission revision 7, video_overlay_v1).
+"""Video tracking overlay states (admission revisions 7 and 8).
 
 ``/components/video_tracking_overlay/states`` records, per stimulus update,
 the fish dot and heading arrow the encoder draws on the session video (never
@@ -14,6 +14,15 @@ them: double projection with a true division, binary32 casts, the OpenCV 4.10
 float ``boundingRect`` (floor of min and max, width = floor(max) - floor(min)
 + 1), binary32 shifts and centres. Nothing is toleranced but the stored unit
 length.
+
+Revision 8 (``sham_ring_v1``, agent-contracts ``video_tracking_overlay_states_v2.json``)
+appends ``sham_ring_mask`` to the states (v2, itemsize 168) and makes the
+settings v2 (v1's closed key set plus ``video_px_per_canvas_px`` and
+``sham_outline``). The catalog binding fixes the states version (catalog
+selection, ``catalog_id_mismatch``); a settings ``schema_version`` other than
+the binding's is ``overlay_settings_version_mismatch``; wrong v2 constants or
+key set are ``overlay_settings_v2_invalid``; a mask that disagrees with the
+chaser rows and the sealed roles is ``overlay_sham_ring_mask_mismatch``.
 """
 
 from __future__ import annotations
@@ -24,6 +33,7 @@ import math
 import h5py
 import numpy as np
 
+from .chaser_role_v7 import sealed_roles
 from .common import require
 from .geometry import NAMESPACE_BINDINGS
 from .hdf5_types import iter_blocks
@@ -33,6 +43,7 @@ from .pose import GROUP as POSE_GROUP
 from .pose import _contract_version as pose_contract_version
 from .pose import _json as read_small_json
 from .pose_v3 import DEGENERATE_EPSILON
+from .schema import read_json
 
 COMPONENT = "video_tracking_overlay"
 STATES = "/components/video_tracking_overlay/states"
@@ -43,6 +54,9 @@ RUNTIME_GEOMETRY = "/runtime_geometry_contract/contract_json"
 CALIBRATION = "/calibration_snapshot"
 CANVAS_CONFIG = "/runtime_geometry_contract/canvas_arena_config_json"
 SESSION = "/metadata/session"
+CHASER_STATES = "/components/chaser/states"
+TRIAL_INDEX = "/protocol/authored/protocol_trial_index_json"
+EXECUTION_INDEX = "/protocol/executed/execution_index_json"
 INPUT_NONE, INPUT_CURRENT, INPUT_HELD = 0, 1, 2
 # Citrus builds whose encoder sized the dot and arrow from the selected canvas
 # file's own camera scale (read before the start resolved the projected-surface
@@ -113,6 +127,17 @@ SETTINGS_CONSTANTS = {
     "source": "tracking_target_view",
     "settings_load_status": "loaded",
 }
+# Settings v2 (revision 8, sham_ring_v1): v1's keys plus these two, with
+# these constants; sham_outline is present in every v2 document, sham or not.
+SETTINGS_V2_KEYS = SETTINGS_KEYS | {"video_px_per_canvas_px", "sham_outline"}
+VIDEO_PX_PER_CANVAS_PX = 1
+SHAM_OUTLINE = {
+    "color_rgba8": [0, 0, 0, 255],
+    "width_px": 2,
+    "radius_rule": "chaser_state_chaser_radius_px_outer_edge_v1",
+    "drawn_when": "sham_chaser_state_row_present_v1",
+}
+SHAM_RING_BITS = 16
 ARROW_CONSTANTS = {
     "origin_rule": "projected_pose_heading_origin_v1",
     "direction_rule": "two_probe_canvas_midline_v1",
@@ -327,11 +352,62 @@ def _f32_product(a: float, b: float) -> float:
     return float(F32(a) * F32(b))
 
 
-def validate_settings(h5, settings: Mapping, *, camera_serial: str, pose_enabled: bool) -> dict:
-    """The session settings JSON against the contract and the scale authority."""
+def _typed_equal(left: object, right: object) -> bool:
+    if isinstance(right, list):
+        return (
+            isinstance(left, list)
+            and len(left) == len(right)
+            and all(_typed_equal(a, b) for a, b in zip(left, right))
+        )
+    return type(left) is type(right) and left == right
 
-    require(set(settings) == SETTINGS_KEYS, "video_overlay_settings_keys")
-    for key, value in SETTINGS_CONSTANTS.items():
+
+def settings_version(binding: Mapping) -> int:
+    """The settings (and states) version the binding fixes: 2 under sham_ring_v1."""
+
+    return 2 if binding.get("admits_sham_ring") else 1
+
+
+def validate_settings_v2_shape(settings: Mapping) -> None:
+    """Settings v2's closed key set and constants (``overlay_settings_v2_invalid``)."""
+
+    require(set(settings) == SETTINGS_V2_KEYS, "overlay_settings_v2_invalid:keys")
+    arrow = settings["heading_arrow"]
+    require(
+        isinstance(arrow, Mapping) and set(arrow) == ARROW_KEYS,
+        "overlay_settings_v2_invalid:heading_arrow_keys",
+    )
+    require(
+        _typed_equal(settings["video_px_per_canvas_px"], VIDEO_PX_PER_CANVAS_PX),
+        "overlay_settings_v2_invalid:video_px_per_canvas_px",
+    )
+    outline = settings["sham_outline"]
+    require(
+        isinstance(outline, Mapping)
+        and set(outline) == set(SHAM_OUTLINE)
+        and all(_typed_equal(outline[key], value) for key, value in SHAM_OUTLINE.items()),
+        "overlay_settings_v2_invalid:sham_outline",
+    )
+
+
+def validate_settings(
+    h5, settings: Mapping, *, camera_serial: str, pose_enabled: bool, version: int = 1
+) -> dict:
+    """The session settings JSON against the contract and the scale authority.
+
+    ``version`` is the binding's (``settings_version``): 1 under
+    video_overlay_v1, 2 under sham_ring_v1. Every v1 rule holds under v2.
+    """
+
+    require(
+        _typed_equal(settings.get("schema_version"), version),
+        f"overlay_settings_version_mismatch:{settings.get('schema_version')!r}!={version}",
+    )
+    if version == 2:
+        validate_settings_v2_shape(settings)
+    else:
+        require(set(settings) == SETTINGS_KEYS, "video_overlay_settings_keys")
+    for key, value in {**SETTINGS_CONSTANTS, "schema_version": version}.items():
         require(settings[key] == value and type(settings[key]) is type(value), f"video_overlay_settings_constant:{key}")
     require(settings["enabled"] is True, "video_overlay_settings_not_enabled")
     require(settings["held_policy"] in ("draw", "skip"), "video_overlay_settings_held_policy")
@@ -492,7 +568,13 @@ def validate_video_overlay_states(
     settings_json = read_small_json(h5, SETTINGS)
     pose_enabled = settings_json.get("pose_observation_enabled")
     require(pose_enabled is pose_present, "video_overlay_pose_presence_mismatch")
-    settings = validate_settings(h5, settings_json, camera_serial=camera_serial, pose_enabled=pose_present)
+    settings = validate_settings(
+        h5,
+        settings_json,
+        camera_serial=camera_serial,
+        pose_enabled=pose_present,
+        version=settings_version(binding),
+    )
     shaman_camera = read_small_json(h5, BINDING).get("shaman_numeric_camera_id")
     homography = _homography(h5, camera_serial)
     origin = _arena_origin(h5)
@@ -593,10 +675,110 @@ def validate_video_overlay_states(
 
         superseded += _check_boxes(h5, rows, homography, origin)
         _check_headings(h5, rows, homography, origin)
+    if binding.get("admits_sham_ring"):
+        validate_sham_ring_mask(h5)
     result = {"rows": total, "superseded_box_rows": superseded}
     if settings["producer_defects"]:
         result["producer_defects"] = settings["producer_defects"]
     return result
+
+
+def _step_intervals(h5) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """The execution index's step intervals, ordered by start frame."""
+
+    code = "overlay_sham_ring_mask_mismatch:execution_index"
+    document = read_json(h5, EXECUTION_INDEX)
+    steps = document.get("steps")
+    require(isinstance(steps, list), code)
+    intervals = []
+    for step in steps:
+        interval = step.get("interval") if isinstance(step, Mapping) else None
+        start = interval.get("start_stimulus_frame_inclusive") if isinstance(interval, Mapping) else None
+        end = interval.get("end_stimulus_frame_exclusive") if isinstance(interval, Mapping) else None
+        index = step.get("step_index") if isinstance(step, Mapping) else None
+        require(all(type(v) is int and v >= 0 for v in (start, end, index)) and start <= end, code)
+        intervals.append((start, end, index))
+    intervals.sort()
+    for (_, end, _), (start, _, _) in zip(intervals, intervals[1:]):
+        require(end <= start, code + ":overlap")
+    return (
+        np.asarray([i[0] for i in intervals], dtype=np.uint64),
+        np.asarray([i[1] for i in intervals], dtype=np.uint64),
+        [i[2] for i in intervals],
+    )
+
+
+def _expected_sham_masks(h5) -> tuple[np.ndarray, np.ndarray]:
+    """(sorted stimulus frames with a chaser row, the mask each must carry)."""
+
+    roles = sealed_roles(read_json(h5, TRIAL_INDEX), "overlay_sham_ring_mask_mismatch:trial_index")
+    starts, ends, steps = _step_intervals(h5)
+    step_sham = np.asarray(
+        [
+            sum(1 << i for i, role in enumerate(roles.get(step, ())) if role == "sham" and i < 64)
+            for step in steps
+        ],
+        dtype=np.uint64,
+    )
+    frames_parts, bit_parts = [], []
+    if CHASER_STATES in h5:
+        for _, block in iter_blocks(h5[CHASER_STATES]):
+            frames = block["stimulus_frame_num"].astype(np.uint64)
+            index = block["chaser_index"].astype(np.uint64)
+            position = np.searchsorted(starts, frames, side="right").astype(np.int64) - 1
+            inside = position >= 0
+            safe = np.where(inside, position, 0)
+            if len(steps):
+                inside &= frames < ends[safe]
+                sham = step_sham[safe]
+            else:
+                sham = np.zeros(len(frames), dtype=np.uint64)
+            small = index < np.uint64(64)
+            shift = np.where(small, index, 0).astype(np.uint64)
+            bit = (sham >> shift) & np.uint64(1)
+            bit = np.where(inside & small & (bit == 1), np.uint64(1) << shift, np.uint64(0))
+            frames_parts.append(frames)
+            bit_parts.append(bit.astype(np.uint64))
+    if not frames_parts:
+        return np.zeros(0, np.uint64), np.zeros(0, np.uint64)
+    frames = np.concatenate(frames_parts)
+    bits = np.concatenate(bit_parts)
+    unique, inverse = np.unique(frames, return_inverse=True)
+    masks = np.zeros(len(unique), dtype=np.uint64)
+    np.bitwise_or.at(masks, inverse, bits)
+    return unique, masks
+
+
+def validate_sham_ring_mask(h5) -> int:
+    """Every states row's ``sham_ring_mask`` against the chaser rows and sealed roles.
+
+    Bit i is set iff the protocol trial index step of that stimulus frame
+    (the execution index's half-open step intervals) seals chaser i as sham
+    and ``/components/chaser/states`` has a row for chaser i at that frame,
+    held states included; test chasers' bits and bits 16-63 are 0. Returns
+    the number of rows with a ring.
+    """
+
+    code = "overlay_sham_ring_mask_mismatch"
+    frames, masks = _expected_sham_masks(h5)
+    ringed = 0
+    for _, rows in iter_blocks(h5[STATES]):
+        stored = rows["sham_ring_mask"].astype(np.uint64)
+        frame = rows["stimulus_frame_num"].astype(np.uint64)
+        require(bool(np.all(stored >> np.uint64(SHAM_RING_BITS) == 0)), f"{code}:bit_16_or_higher")
+        position = np.searchsorted(frames, frame)
+        safe = np.minimum(position, max(len(frames) - 1, 0))
+        found = (position < len(frames)) & (frames[safe] == frame) if len(frames) else np.zeros(len(frame), bool)
+        expected = np.where(found, masks[safe] if len(frames) else 0, np.uint64(0)).astype(np.uint64)
+        bad = np.flatnonzero(stored != expected)
+        require(
+            bad.size == 0,
+            f"{code}:frame={int(frame[bad[0]]) if bad.size else -1}"
+            f":stored={int(stored[bad[0]]) if bad.size else 0}"
+            f":expected={int(expected[bad[0]]) if bad.size else 0}",
+        )
+        ringed += int(np.count_nonzero(stored))
+    return ringed
 
 
 def _check_boxes(h5, rows, homography, origin) -> int:
@@ -703,6 +885,9 @@ __all__ = [
     "midline",
     "project",
     "quantise_rgba8",
+    "settings_version",
     "validate_settings",
+    "validate_settings_v2_shape",
+    "validate_sham_ring_mask",
     "validate_video_overlay_states",
 ]

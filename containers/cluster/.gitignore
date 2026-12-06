@@ -1,0 +1,5 @@
+*.sif
+*.oci.tar
+palette-src.tar
+*.log
+.palette-src.*/
