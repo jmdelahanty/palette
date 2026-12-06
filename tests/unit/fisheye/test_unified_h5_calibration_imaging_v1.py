@@ -49,8 +49,8 @@ from tests.unit.fisheye.unified_h5_fixtures import (
 )
 
 CONTRACT_NAME = "citrus_palette_calibration_imaging_v1.json"
-# agent-contracts merge 090e2e47 (ac#151), citrus-palette/calibration_imaging_v1/.
-CONTRACT_SHA256 = "21a0b62dfe3978bf21de2dce3245c8242bb6d4b7b56c5e8e0b933a0af7ff01c1"
+# agent-contracts main 6ea4561c (ac#151 rules + ac#152 wording), citrus-palette/calibration_imaging_v1/.
+CONTRACT_SHA256 = "7c97ab3ddf83d88b66b77a0ca8ea58ddb2223c488c44f251c7a3083080e5b051"
 CONTRACT_BYTES = resource_files("fisheye.shared").joinpath("contracts", CONTRACT_NAME).read_bytes()
 CONTRACT = json.loads(CONTRACT_BYTES)
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "citrus_calibration_imaging_v1"
