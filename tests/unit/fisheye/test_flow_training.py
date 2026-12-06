@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -211,6 +212,33 @@ def test_node_trains_with_registry_writes_off_and_binds_best_pt(world: dict, cap
     assert "chatter" in (world["tmp"] / "attempt-1" / "trainer.log").read_text()
     assert "chatter" not in capfd.readouterr().out
     assert json.loads((world["tmp"] / "attempt-1" / "receipt.json").read_text()) == receipt
+
+
+@pytest.mark.parametrize("crash", [False, True], ids=["trained", "trainer-raised"])
+@pytest.mark.parametrize("previous", [None, "0"], ids=["unset", "set"])
+def test_node_restores_the_registry_writes_setting_after_training(
+    world: dict, monkeypatch, previous, crash
+) -> None:
+    # node() runs the trainer in-process; a leaked "1" disabled registry writes
+    # for every later test in the same pytest worker.
+    if previous is None:
+        monkeypatch.delenv(REGISTRY_WRITES_DISABLED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(REGISTRY_WRITES_DISABLED_ENV, previous)
+    seen: dict = {}
+    fake = _fake_trainer(seen)
+
+    def trainer(args) -> int:
+        code = fake(args)
+        if crash:
+            raise RuntimeError("trainer crashed")
+        return code
+
+    _plan_id, plan_path, plan = _written(world)
+    code, _receipt, _ = _node(world, plan_path, plan, world["tmp"] / "attempt-1", trainer=trainer)
+    assert code == (1 if crash else 0)
+    assert seen["registry_writes_disabled"] == "1"  # off while the trainer ran
+    assert os.environ.get(REGISTRY_WRITES_DISABLED_ENV) == previous  # caller's value afterwards
 
 
 def test_node_refuses_a_dataset_changed_since_planning(world: dict) -> None:
