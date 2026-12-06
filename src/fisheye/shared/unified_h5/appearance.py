@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from fisheye.shared.protocol_semantic_contract import PROTOCOL_TRIAL_INDEX_V5_SCHEMA
+
 from .common import (
     KeyIndex,
     canonical_json,
@@ -31,7 +33,50 @@ class AppearanceSummary:
     authored_owner_count: int
 
 
+# Citrus (a144868, 2026-09-10) writes the chaser's appearance-drive binding
+# beside the profile fields in the trial index ("drive_binding",
+# $defs/chaserAppearanceDriveBinding of the pinned trial index v5 schema). It
+# is outside the profile and its digest: the oracle evaluates the profile alone,
+# with the logged drive as input. It is validated here against the pinned
+# schema and then set aside.
+DRIVE_BINDING = "drive_binding"
+_DRIVE_BINDING_VALIDATOR = None
+
+
+def _drive_binding_validator():
+    global _DRIVE_BINDING_VALIDATOR
+    if _DRIVE_BINDING_VALIDATOR is None:
+        import json
+        from hashlib import sha256
+        from importlib.resources import files
+
+        from jsonschema import Draft202012Validator
+
+        name, expected = PROTOCOL_TRIAL_INDEX_V5_SCHEMA
+        data = files("fisheye.shared").joinpath("contracts").joinpath(name).read_bytes()
+        require(sha256(data).hexdigest() == expected, f"packaged_contract_drift:{name}")
+        defs = json.loads(data)["$defs"]
+        require("chaserAppearanceDriveBinding" in defs, f"packaged_contract_drift:{name}")
+        _DRIVE_BINDING_VALIDATOR = Draft202012Validator(
+            {"$defs": defs, "$ref": "#/$defs/chaserAppearanceDriveBinding"}
+        )
+    return _DRIVE_BINDING_VALIDATOR
+
+
+def _validate_drive_binding(binding) -> None:
+    require(type(binding) is dict, "appearance_drive_binding_schema")
+    errors = sorted(
+        "/".join(str(part) for part in error.absolute_path) + ": " + error.message
+        for error in _drive_binding_validator().iter_errors(binding)
+    )
+    require(not errors, "appearance_drive_binding_schema" + (f": {errors[0]}" if errors else ""))
+
+
 def _profile_identity(value):
+    require(type(value) is dict, "closed_fields_mismatch:authored_appearance")
+    if DRIVE_BINDING in value:
+        _validate_drive_binding(value[DRIVE_BINDING])
+        value = {key: item for key, item in value.items() if key != DRIVE_BINDING}
     exact_keys(value, oracle.PROFILE_FIELDS | {"profile_digest"}, "authored_appearance")
     profile = {key: deepcopy(value[key]) for key in oracle.PROFILE_FIELDS}
     oracle.validate_profile(profile)
