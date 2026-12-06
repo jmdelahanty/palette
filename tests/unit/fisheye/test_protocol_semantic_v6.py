@@ -131,8 +131,9 @@ def test_pairing_revision_5_pairs_v6_with_trial_index_v5_only():
     assert sorted(r["code"] for r in v6["role_rules"]["citrus_load_refusals"]) == sorted(CITRUS_RULES)
     assert PAIRING["relabel_pooling_rule"]["rule_v5_to_v6"].startswith("crosswalk.")
     assert PAIRING["h5"].startswith("none")
-    assert set(CHASER_ROLE_INTAKE_CODES) == {"R-role", "S1", "S2", "S3", "S4", "S5", "S6", "T1"}
-    for rule in CHASER_ROLE_INTAKE_CODES:
+    # N16 belongs to pairing revision 6 (semantic v7), not to v6's recheck.
+    assert set(CHASER_ROLE_INTAKE_CODES) == {"R-role", "S1", "S2", "S3", "S4", "S5", "S6", "T1", "N16"}
+    for rule in set(CHASER_ROLE_INTAKE_CODES) - {"N16"}:
         assert rule + "," in v6["role_rules"]["intake_recheck"] or rule + " " in v6["role_rules"]["intake_recheck"]
 
 
@@ -186,7 +187,7 @@ def test_v6_is_refused_under_the_legacy_binding():
 
 def test_an_unknown_policy_is_refused():
     semantic = json.loads(CASES["batman_composable"]["v6_120"]["canonical_json"])
-    semantic["normalization_policy"] = "citrus.protocol.semantic.v7"
+    semantic["normalization_policy"] = "citrus.protocol.semantic.v8"
     with pytest.raises(ProtocolSemanticContractError, match="normalization_policy must be .citrus.protocol.semantic.v2."):
         _validate(_json(semantic), CASES["batman_composable"]["v6_120"]["protocol_trial_index_json"])
 
@@ -280,7 +281,8 @@ def test_each_intake_rule_refuses_its_own_mutation_only(rule, label, mutate):
 
 def test_twelve_mutations_cover_every_rule():
     assert len(MUTATIONS) == 12
-    assert {rule for rule, _, _ in MUTATIONS} == set(CHASER_ROLE_INTAKE_CODES)
+    # N16 is pairing revision 6's (semantic v7) and has no v6 mutation.
+    assert {rule for rule, _, _ in MUTATIONS} == set(CHASER_ROLE_INTAKE_CODES) - {"N16"}
     assert {rule for rule, _, _ in MUTATIONS} >= set(CITRUS_RULES.values())
 
 

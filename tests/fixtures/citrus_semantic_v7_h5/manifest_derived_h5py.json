@@ -1,0 +1,221 @@
+{
+  "schema_id": "citrus.semantic_v7_h5_fixtures",
+  "schema_version": 1,
+  "generator": "tools/generate_v7_h5_fixtures.py",
+  "admitted_source": "tests/gpu_harness v7_admitted_recording_fixture (synthetic, fish-free, never staged)",
+  "admitted_source_sha256": "sha256:a950c49ee7d0fc5fa784787a2270cd18941f1cfabef6773663153fd3c2659538",
+  "v6_case": "derive-v6 from a real v6 pilot recording (sha256 checked; not vendored)",
+  "files": [
+    {
+      "file": "admitted_v7_test_and_moving_sham.h5",
+      "expected": "admitted",
+      "sha256": "sha256:a950c49ee7d0fc5fa784787a2270cd18941f1cfabef6773663153fd3c2659538"
+    },
+    {
+      "file": "refused_trial_missing_chaser_role.h5",
+      "expected": "refused",
+      "mutation": "a chase row without top-level chaser_role",
+      "citrus_check_errors": [
+        "trial 1: no top-level chaser_role",
+        "trial 1: role differs from sealed",
+        "trial 1: end chaser_role differs"
+      ],
+      "sha256": "sha256:704e32058c067b52a4fc538a10594f9e99ec63190561adc13ce20987d23bc3d9"
+    },
+    {
+      "file": "refused_trial_role_disagrees_with_sealed.h5",
+      "expected": "refused",
+      "mutation": "top-level chaser_role sham on the test chaser's row",
+      "citrus_check_errors": [
+        "trial 1: chaser_role differs from start",
+        "trial 1: role differs from sealed",
+        "trial 1: end chaser_role differs"
+      ],
+      "sha256": "sha256:ed02dd4e3ffee62120d907874ffe8a955473d0907ca8de4db743276af92ee788"
+    },
+    {
+      "file": "refused_trial_end_role_disagrees.h5",
+      "expected": "refused",
+      "mutation": "end.chaser_role differs from the row's",
+      "citrus_check_errors": [
+        "trial 1: end chaser_role differs"
+      ],
+      "sha256": "sha256:d77d0380d39cc26fb8812999d057dcbcf4d397bc2532bd4e58f2bb2d671aca1d"
+    },
+    {
+      "file": "refused_trial_end_empty_non_stop.h5",
+      "expected": "refused",
+      "mutation": "end {} on a DURATION_COMPLETED (1) row",
+      "citrus_check_errors": [
+        "trial 1: end chaser_index differs",
+        "trial 1: end chaser_role differs"
+      ],
+      "sha256": "sha256:ff357622731b49c23307d118df9204d45fcb3ad3cded511a458c614a58332bfc"
+    },
+    {
+      "file": "refused_trial_session_end_inexact.h5",
+      "expected": "refused",
+      "mutation": "end_reason 7 with end {\"reason\":\"SESSION_END\"} plus an extra key (neither SESSION_END form)",
+      "citrus_check_errors": [
+        "trial 1: SESSION_END row end is neither {reason: SESSION_END} nor a SESSION_ENDED end of the row's chaser"
+      ],
+      "sha256": "sha256:fc156abe07e133813da39ddda17e5226019e548a0e901c561acd5fe8de39da49"
+    },
+    {
+      "file": "refused_trial_session_ended_reason_not_7.h5",
+      "expected": "refused",
+      "mutation": "end reason SESSION_ENDED on an end_reason 1 (DURATION_COMPLETED) row",
+      "citrus_check_errors": [
+        "trial 1: end reason SESSION_ENDED on a row whose end_reason_id is 1, not 7"
+      ],
+      "sha256": "sha256:2415a577a2eeb57a4160fb4724ffd78f575eb8216dd462db07dfc84cdc4c7e64"
+    },
+    {
+      "file": "refused_trial_session_ended_role_disagrees.h5",
+      "expected": "refused",
+      "mutation": "end_reason 7, end reason SESSION_ENDED naming chaser_role sham on the test chaser's row",
+      "citrus_check_errors": [
+        "trial 1: SESSION_END row end is neither {reason: SESSION_END} nor a SESSION_ENDED end of the row's chaser"
+      ],
+      "sha256": "sha256:30820644a371a366d44f389163a1ad17ba7b560573fdab86dbc5c42dadb4c5d7"
+    },
+    {
+      "file": "refused_event_missing_chaser_role.h5",
+      "expected": "refused",
+      "mutation": "CHASER_CHASE_SEQUENCE_START without chaser_role",
+      "citrus_check_errors": [
+        "CHASER_CHASE_SEQUENCE_START: chaser_role None != sealed test"
+      ],
+      "sha256": "sha256:2f3d3ce03d6637e91597949b2d5dffd21acc3ddb472852329f3a4643bdf3442f"
+    },
+    {
+      "file": "refused_event_role_disagrees_with_sealed.h5",
+      "expected": "refused",
+      "mutation": "CHASER_APPROACHING with chaser_role sham for the test chaser",
+      "citrus_check_errors": [
+        "CHASER_APPROACHING: chaser_role sham != sealed test"
+      ],
+      "sha256": "sha256:68d6d7c34145b4f2fa7f3ce27ce3a2800a67e075355e1870183664aad2f371f0"
+    },
+    {
+      "file": "refused_event_chaser_index_out_of_range.h5",
+      "expected": "refused",
+      "mutation": "CHASER_APPROACHING with chaser_index 2 in a 2-chaser step",
+      "citrus_check_errors": [
+        "CHASER_APPROACHING: chaser_index 2 out of range"
+      ],
+      "sha256": "sha256:db510e2271ca9b608f30d978315351b8a168b45fcfa1cc9bf4dd287c17235905"
+    },
+    {
+      "file": "refused_step_level_event_with_role_keys.h5",
+      "expected": "refused",
+      "mutation": "CHASER_TRAINING_START carrying chaser_index and chaser_role",
+      "citrus_check_errors": [
+        "step-level CHASER_TRAINING_START carries a role key"
+      ],
+      "sha256": "sha256:89629fff07344c714c1257481f3b6a261f0f3def8717eedf5a9915a246487a05"
+    },
+    {
+      "file": "refused_never_emitted_event_id.h5",
+      "expected": "refused",
+      "mutation": "CHASER_APPROACHING relabelled as never-emitted 37 CHASER_LOOM_MAX_SIZE",
+      "citrus_check_errors": [
+        "CHASER_LOOM_MAX_SIZE (37) is never emitted"
+      ],
+      "sha256": "sha256:1a6a557ae198fe1e689b19d95cc78b80e524f27e5cacf5979cf27fa4de3f15ac"
+    },
+    {
+      "file": "refused_truncated_event_details.h5",
+      "expected": "refused",
+      "mutation": "CHASER_CHASE_SEQUENCE_START details_json cut in half",
+      "citrus_check_errors": [
+        "CHASER_CHASE_SEQUENCE_START: details_json does not parse"
+      ],
+      "sha256": "sha256:b5a0c397350d5c27dfe1bf3699f52a9f1a4bfc4a7b38f323fb883ec32e83c593"
+    },
+    {
+      "file": "refused_planned_n_chases_mismatch.h5",
+      "expected": "refused",
+      "mutation": "step_0 n_chases 2 vs the event's 1",
+      "citrus_check_errors": [
+        "planned n_chases differs from SCHEDULE_PLANNED"
+      ],
+      "sha256": "sha256:7eb70a414104dc21907ef379b92fec4d37c891a173e79ef615a19aea1b649a37"
+    },
+    {
+      "file": "refused_planned_active_chaser_mismatch.h5",
+      "expected": "refused",
+      "mutation": "step_0 active_chaser_index 1 vs the event's 0",
+      "citrus_check_errors": [
+        "planned active_chaser_index differs from SCHEDULE_PLANNED"
+      ],
+      "sha256": "sha256:4d590792a33d2900a8becf084dd8a4cf398204ce7a007bf6abb36c18090f495a"
+    },
+    {
+      "file": "refused_planned_onset_mismatch.h5",
+      "expected": "refused",
+      "mutation": "step_0 planned_onsets_s_training[0] + 1 ms",
+      "citrus_check_errors": [
+        "planned onsets differ from SCHEDULE_PLANNED"
+      ],
+      "sha256": "sha256:c62cad54eb1fc8b8072814b0757caa64f0e503288053895557f8e624fcf282d9"
+    },
+    {
+      "file": "refused_chaser_step_without_planned_group.h5",
+      "expected": "refused",
+      "mutation": "step_0 deleted",
+      "citrus_check_errors": [
+        "no /protocol/planned/chaser/planned/step_0",
+        "CHASER step 0 has no planned group"
+      ],
+      "sha256": "sha256:ed306e5c2e5fa27d622cd583cc53283dbb4ddfac1516611830d169856ec4dedf"
+    },
+    {
+      "file": "refused_mask_test_chaser_bit.h5",
+      "expected": "refused",
+      "mutation": "sham_ring_mask with the test chaser's bit 0 set",
+      "citrus_check_errors": [
+        "frame 0: sham_ring_mask sets a test chaser's bit",
+        "frame 0: sham_ring_mask 3 != 2 from the chaser rows"
+      ],
+      "sha256": "sha256:ac90efcf701c76fcd7487b25dc1f3340a5b60b402816c424095540d3d98c152c"
+    },
+    {
+      "file": "refused_mask_bit_16_or_higher.h5",
+      "expected": "refused",
+      "mutation": "sham_ring_mask with bit 16 set",
+      "citrus_check_errors": [
+        "frame 0: sham_ring_mask bit >= 16 set",
+        "frame 0: sham_ring_mask 65538 != 2 from the chaser rows"
+      ],
+      "sha256": "sha256:039c061d061c2403aee85585fb181ca084f45a52ed54d7507d78e3aab4832491"
+    },
+    {
+      "file": "refused_mask_missing_sham_bit.h5",
+      "expected": "refused",
+      "mutation": "sham_ring_mask 0 on a frame with a sham chaser row",
+      "citrus_check_errors": [
+        "frame 0: sham_ring_mask 0 != 2 from the chaser rows"
+      ],
+      "sha256": "sha256:a8b553be356460c65a45a922c8da669fcb84b148cc89b688d6760ec928294291"
+    },
+    {
+      "file": "refused_overlay_settings_without_sham_outline.h5",
+      "expected": "refused",
+      "mutation": "settings v2 without sham_outline",
+      "citrus_check_errors": [
+        "overlay settings v2 sham_outline missing or not the v7 constants"
+      ],
+      "sha256": "sha256:d581c75e9a899659e6006f35ffc10894c4300e027f73eb448f4f4c048fcc93da"
+    },
+    {
+      "file": "refused_overlay_video_px_per_canvas_px_2.h5",
+      "expected": "refused",
+      "mutation": "settings v2 with video_px_per_canvas_px 2",
+      "citrus_check_errors": [
+        "overlay video_px_per_canvas_px is not 1"
+      ],
+      "sha256": "sha256:3c4ea01737ef8e752af02059f41058e1cfcd7c4b9f007a7a49f25afc4dd2d6e0"
+    }
+  ]
+}

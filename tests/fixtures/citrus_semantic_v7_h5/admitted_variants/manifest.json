@@ -1,0 +1,43 @@
+{
+  "schema_id": "citrus.semantic_v7_h5_admitted_variants",
+  "schema_version": 1,
+  "generator": "tools/generate_v7_h5_fixtures.py check-variants",
+  "source": "citrus_gpu_tests v7_admitted_variant_fixtures (synthetic 120 Hz rig, fish-free)",
+  "files": [
+    {
+      "file": "admitted_v7_sham_chasing.h5",
+      "expected": "admitted",
+      "exercises": "a kind-1 chase row with chaser_role sham",
+      "sha256": "sha256:f6db6547b6c35792bebc064f1aaaf066f62abeb27927e3a05d6cae5b1b744bc9",
+      "gz_sha256": "sha256:6c9e740c3a152f50a70ec4ff565100104290d191614e221fdff5f39e5b246157"
+    },
+    {
+      "file": "admitted_v7_chase_ended_by_session_end.h5",
+      "expected": "admitted",
+      "exercises": "a kind-1 chase row ended by SESSION_END (Arena::Stop: end reason SESSION_ENDED)",
+      "sha256": "sha256:903c7c45e6c0e44c8fffbb56d650310f261150838fa18ca92147c29f716b20cb",
+      "gz_sha256": "sha256:f4e3cb1a88ebe943a4d3d832f83e958c7c546931426b018b4ab5ac797a9e0e2e"
+    },
+    {
+      "file": "admitted_v7_behavior_episode.h5",
+      "expected": "admitted",
+      "exercises": "a kind-2 CHASER_BEHAVIOR_EPISODE row",
+      "sha256": "sha256:17babe11b41e0790d657808fe5e027f990b12e5627876fe9f63ea6fddf8b33e0",
+      "gz_sha256": "sha256:c17015ff7963527f9c68c9b8f1e0dc1844a9dc701085a63b9746afea9a84cbd4"
+    },
+    {
+      "file": "admitted_v7_bernoulli_schedule.h5",
+      "expected": "admitted",
+      "exercises": "SCHEDULE_PLANNED with chaser_index -1, n_chases 0 and empty onsets",
+      "sha256": "sha256:915426491e38522d86e8952d5f4908545e6941a0c34c31f9709e9b72b7ff1767",
+      "gz_sha256": "sha256:2d45d7fb1aef484eab5d92c995b4986c04e20a30c3137a86de05e2831df4d176"
+    },
+    {
+      "file": "admitted_v7_two_chaser_steps.h5",
+      "expected": "admitted",
+      "exercises": "two CHASER steps with planned groups step_0 and step_k",
+      "sha256": "sha256:8afcedf2c91195fb971486929a960204f6e58d5a916deae172381de65360445d",
+      "gz_sha256": "sha256:ebe8ea42b207d650b6a7596d40fa63632daa51b47be51b85cbf41f6f3bb73455"
+    }
+  ]
+}
