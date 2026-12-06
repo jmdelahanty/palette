@@ -34,6 +34,7 @@ explicit, separate step.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -416,8 +417,6 @@ def _trainer_args(plan: Mapping[str, Any]) -> SimpleNamespace:
 def _run_trainer_quietly(trainer: Callable[[Any], int], args: Any, log_path: Path) -> int:
     """Run the trainer with fd 1 and 2 on a log file; stdout stays the receipt's."""
 
-    import contextlib
-
     sys.stdout.flush()
     sys.stderr.flush()
     saved_out, saved_err = os.dup(1), os.dup(2)
@@ -490,6 +489,26 @@ def collect_outputs(plan: Mapping[str, Any]) -> dict[str, Any]:
     return {"run_dir": str(run_dir), "files": files, "metrics": metrics}
 
 
+@contextlib.contextmanager
+def _registry_writes_disabled(name: str):
+    """Disable registry writes for the trainer only, then restore the caller's value.
+
+    The trainer runs in this process, so the variable must not outlive it: a
+    leaked value silently disables registry writes for whatever runs next in
+    the same process (seen in CI as later registry tests finding no row).
+    """
+
+    previous = os.environ.get(name)
+    os.environ[name] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+
+
 def node(
     plan_path: Path,
     attempt_dir: Path,
@@ -525,7 +544,6 @@ def node(
         write_json_atomic(Path(attempt_dir) / "receipt.json", receipt)
         return EXIT_REFUSED, receipt
 
-    os.environ[REGISTRY_WRITES_DISABLED_ENV] = "1"
     if trainer is None:
         from fisheye.training.train_detection import main as trainer
     receipt["execution"] = {
@@ -536,7 +554,8 @@ def node(
     receipt["software"] = _software_versions()
     began = time.time()
     try:
-        exit_code = _run_trainer_quietly(trainer, _trainer_args(plan), Path(attempt_dir) / "trainer.log")
+        with _registry_writes_disabled(REGISTRY_WRITES_DISABLED_ENV):
+            exit_code = _run_trainer_quietly(trainer, _trainer_args(plan), Path(attempt_dir) / "trainer.log")
     except BaseException as exc:  # noqa: BLE001 - a crashed trainer is a failed run
         exit_code = 1
         receipt["error"] = f"{type(exc).__name__}: {exc}"

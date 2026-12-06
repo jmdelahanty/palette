@@ -1,0 +1,130 @@
+{
+  "schema_id": "citrus_palette.stimulus_angle_convention.semantic_policy_pairing",
+  "schema_version": 1,
+  "revision": 6,
+  "status": "draft",
+  "decided": "Jeremy, 2026-11-21 (relayed by citrus-agent): \"Lets change it so the 'sham' is a moving dot\"; on a test dot at the background code, \"I think we should update things so it can be done\"; on the change, \"Lets do it\"; on the v6->v7 crosswalk, \"I agree with this\"",
+  "producer": "Citrus branch agent/citrus/moving-sham-design (JohnsonLabJanelia/citrus), head 17925b2 (fixtures), design docs/chaser_role_v7_moving_sham.md; rules in src/protocols/chaser_role.h, event classes in src/stimuli/chaser_event_classes.h; no Citrus PR or install yet",
+  "supersedes": "semantic_policy_pairing_v5.json (revision 5). Revisions 2-5 are unchanged and stay pinned by whatever already pins them; v6 recordings keep revision 5's rules.",
+  "hash_rule": "protocol_semantic_hash = 'sha256:' + hex(sha256(canonical_json_bytes)) over the exact recorded bytes; a consumer never re-canonicalises or regenerates them, except to apply relabel_pooling_rule.rule_v6_to_v7 or rule_v5_to_v7 to recorded bytes",
+  "envelope": {
+    "schema_id": "citrus.protocol.semantic",
+    "schema_version": 1,
+    "stimulus_angle_convention": "atan2_negative_y_x_degrees"
+  },
+  "pairings": [
+    {
+      "stimulus_angle_convention": "canvas_y_down_clockwise_legacy",
+      "semantic_normalization_policies": [
+        "citrus.protocol.semantic.v1"
+      ],
+      "trial_index": "schema_version 1 or 2 (citrus.protocol.trial_index.v1 / .v2)",
+      "protocol_file": "unversioned (legacy version 1)"
+    },
+    {
+      "stimulus_angle_convention": "atan2_negative_y_x_degrees",
+      "semantic_normalization_policies": [
+        "citrus.protocol.semantic.v2",
+        "citrus.protocol.semantic.v3",
+        "citrus.protocol.semantic.v4"
+      ],
+      "trial_index": "schema_version 3 (citrus.protocol.trial_index.v3)",
+      "protocol_file": "citrus.stimulus_protocol schema_version 2"
+    },
+    {
+      "stimulus_angle_convention": "atan2_negative_y_x_degrees",
+      "semantic_normalization_policies": [
+        "citrus.protocol.semantic.v5"
+      ],
+      "trial_index": "schema_version 4 (citrus.protocol.trial_index.v4)",
+      "protocol_file": "citrus.stimulus_protocol schema_version 2"
+    },
+    {
+      "stimulus_angle_convention": "atan2_negative_y_x_degrees",
+      "semantic_normalization_policies": [
+        "citrus.protocol.semantic.v6",
+        "citrus.protocol.semantic.v7"
+      ],
+      "trial_index": "schema_version 5 (citrus.protocol.trial_index.v5)",
+      "protocol_file": "citrus.stimulus_protocol schema_version 2"
+    }
+  ],
+  "mixing": "the trial index version is fixed by the semantic policy: v2, v3 and v4 pair only with trial_index v3, v5 only with trial_index v4, and v6 and v7 only with trial_index v5. Any other combination is corruption and is refused. semantic v3-v7 under the legacy convention is refused, and so is an unknown policy (for example citrus.protocol.semantic.v8). Because v6 and v7 share trial index v5, every role rule below is selected by the identity's normalization_policy, never by the trial index.",
+  "semantic_v7": {
+    "changes_from_v6": "normalization_policy is citrus.protocol.semantic.v7. The identity's fields are unchanged; v7 is a new label because role sham changes meaning (a v7 sham may move) and because v7 draws shams after test chasers. Every protocol's hash changes.",
+    "removed": [],
+    "newly_hashed": [],
+    "role_rules": {
+      "definition": "a sham is a control arm drawn in exactly the background's displayed code over a background with a single code, so it cannot be seen. In v7 it may take any behavior_mode and runs wander, positioning, chase, retreat and the chase schedule exactly as a test chaser with the same parameters does. A test chaser may be displayed in the background's code. The hashed role is what separates the arms.",
+      "displayed_code": "the plain_v1 code at brightness 1.0 (Citrus ChaserRole::DisplayedCode), recorded in the trial index as features.appearance.elements.chaser_<k>.resolved_color.rgba8 and features.appearance.elements.background.resolved_color.rgba8, where k is the chaser's chaser_index. Never the authored floats (features.bg_color and chasers[k].color are authored codes).",
+      "removed_from_v6": [
+        {
+          "code": "chaser_role_sham_not_passive",
+          "intake_rule": "S3"
+        },
+        {
+          "code": "chaser_role_test_equals_background",
+          "intake_rule": "T1"
+        }
+      ],
+      "citrus_load_refusals": [
+        {
+          "code": "chaser_role_sham_with_appearance_profile",
+          "rule": "a sham with an appearance profile (with or without appearance_drive). appearance_drive without a profile is refused for every chaser, test or sham, by Citrus's general appearance check before roles are checked (\"appearance_drive requires an object appearance profile\"; protocol_io.cpp ValidateChaserAppearanceConfiguration, unchanged since before v6), so a drive appears in the trial index only under chasers[k].appearance.drive_binding"
+        },
+        {
+          "code": "chaser_role_sham_with_background_edge_falloff",
+          "rule": "a sham in a step with background_edge_falloff (the background has no single code)"
+        },
+        {
+          "code": "chaser_role_sham_with_proximity_feedback",
+          "rule": "a sham in a step with enable_proximity_feedback (the per-frame blend toward proximity_color repaints the background under the chasers but not the sham)"
+        },
+        {
+          "code": "chaser_role_sham_with_danger_zone",
+          "rule": "a sham in a step whose danger zone is enabled and drawn (danger_zone_enabled && draw_danger_zone; the zone repaints part of the background). An enabled zone with draw_danger_zone false is admitted."
+        },
+        {
+          "code": "chaser_role_sham_differs_from_background",
+          "rule": "a sham whose displayed rgba8 differs from the background's"
+        },
+        {
+          "code": "chaser_count_exceeds_16",
+          "rule": "a chaser step with more than 16 chasers (MAX_CHASERS, ChaserStimulus.h)"
+        }
+      ],
+      "unknown_role": "a role other than \"test\" or \"sham\" is refused at parse with the message 'A chaser's role must be \"test\" or \"sham\"; got <value>.' and no stable code, as in v6",
+      "citrus_order": "Citrus reports the first failure in chaser order, and for a sham checks appearance, then falloff, then proximity feedback, then a drawn danger zone, then the displayed code.",
+      "draw_order": "producer-only: the renderer draws test chasers in chaser_index order, then shams in chaser_index order, so where a sham disc overlaps a test chaser the test chaser's code is shown. Not recheckable from the trial index. Fixture admitted_overlap_draw_order (expected_draw_order [1,0]) records it; the assertion is from the renderer rule, a GPU pixel test is pending.",
+      "intake_recheck": "Palette does not trust Citrus's load check alone. On every v7 recording, for each chaser k of each chaser step in the trial index: R-role, features.chasers[k].role is present and is \"test\" or \"sham\"; if \"sham\": S1, S2, S4, S5 and S6 exactly as revision 5 (S1 elements.chaser_<k>.resolved_color.rgba8 == elements.background.resolved_color.rgba8; S2 no background_edge_falloff; S4 no features.chasers[k].appearance and elements.chaser_<k>.contrast_profile_digest null; S5 proximity_feedback.enabled is false; S6 danger_zone not both enabled and draw, and elements has no danger_zone; an absent proximity_feedback or danger_zone block counts as enabled). S3 and T1 are not applied to v7. N16: a chaser step has at most 16 chasers. A v6 recording keeps revision 5's R-role, S1-S6 and T1. Any failure refuses the recording."
+    },
+    "trial_index": {
+      "schema_id": "citrus.protocol.trial_index",
+      "schema_version": 5,
+      "normalization_policy": "citrus.protocol.trial_index.v5",
+      "changes_from_v6": "none in shape; the bytes differ in the embedded protocol_semantic_hash",
+      "schema": "Citrus src/schemas/protocol_trial_index_v5.schema.json at Citrus PR #127 head b1391c6 (unchanged since 54e475d), sha256 f5f3047d746884ec09e26d414278305f20d1d5b56f2f91630a1e9fb39521c85c (a copy of v4 with $id, title, description and the two version consts changed, and chaser.role added as a required enum test | sham)"
+    },
+    "pre_v7_chaser_count": "Before v7, Citrus rendered only chasers 0-15 of a step (ChaserStimulus.cu at cbf555f: num_chasers_to_draw = min(size, MAX_CHASERS = 16)); chasers 16 and up were still simulated and may have state rows and events with no pixels. A pre-v7 identity with more than 16 chasers therefore names a stimulus that was not fully shown. No such protocol exists in Citrus protocols/. Whether Palette intake refuses such pre-v7 recordings is a separate Palette enforcement correction awaiting Jeremy.",
+    "event_classes": {
+      "path": "fixtures/semantic_v7_cases/chaser_event_classes_v7.json",
+      "source": "Citrus protocol_identity_dump --chaser-event-table at 17925b2, byte-identical (Citrus ctest semantic_v7_cases_fixture)",
+      "rule": "keyed by event_type_id; event_name == ExperimentEventType::ToString(id). Every enum id whose name starts with CHASER_ is listed with class per_chaser, step_level or never_emitted. STEP_START/STEP_END (11/12, name_or_context Chaser) are outside the table. The H5 admission rules that use this table (required details keys, refusal of an unknown or never_emitted CHASER_ id) belong to the unified H5 admission revision that adopts semantic v7, not to this file."
+    },
+    "consumer_precondition": "a consumer that reads chaser rows, chase trials or CHASER_* events of a v6 or v7 recording must split arms by the sealed role in the protocol trial index, joined on (step, chaser_index). Under v7, the details_json chaser_role is an admission-checked copy of that role.",
+    "seeds": "per_session_v1 chaser seeds are sha256('citrus.chaser_schedule.seed.v1' | session_uuid | semantic_hash | step_index | occurrence), so they change with the semantic hash. session_uuid is included, so no two sessions ever shared a seed. fixed_v1 seeds are unchanged."
+  },
+  "relabel_pooling_rule": {
+    "rule_v6_to_v7": "crosswalk, sham-free only. A v6 recording pools with a v7 protocol_semantic_hash group G exactly when its recorded v6 identity has no chaser with role sham and 'sha256:' + hex(sha256(canonical(T(v6_bytes)))) == G, where T parses the recorded v6 canonical_json and sets normalization_policy to citrus.protocol.semantic.v7. A v6 recording with any sham keeps its own v6 hash and joins no v7 group (Jeremy, 2026-11-21): a v6 sham is passive while a v7 sham may move, and v7 changes draw order where a sham overlaps a test chaser. This includes the 2026-11-20 chaser pilot.",
+    "rule_v5_to_v7": "crosswalk. A v5 recording pools with v7 group G exactly when 'sha256:' + hex(sha256(canonical(T(v5_bytes)))) == G, where T sets normalization_policy to citrus.protocol.semantic.v7 and role \"test\" on every chaser of every chaser step (stimulus_mode_id 12). Every pre-v6 chaser was a test chaser. A v5 chaser drawn in the background's displayed code, refused by v6, now pools with the v7 group of a test chaser at the background code (fixture admitted_v5_shape_zero_contrast).",
+    "canonical": "sorted keys, separators (',', ':'), UTF-8, no NaN. Only recorded bytes are used. The render rate is part of the identity, so 120 and 240 Hz never pool with each other.",
+    "earlier_rules": "rule_v5_to_v6 (revision 5) is unchanged; a v5 recording may also be compared with v6 groups under it"
+  },
+  "h5": "Revision 6 adds no H5 group or attribute itself. The v7 runtime fields (chaser_role and chaser_index in chase-trial and CHASER_* details_json), /protocol/planned/chaser and the sham ring in the video overlay are governed by the unified H5 admission revision that adopts semantic v7.",
+  "fixture": {
+    "path": "fixtures/semantic_v7_cases/",
+    "source": "Citrus tests/fixtures/semantic_v7_cases/ at 17925b2, byte for byte: cases.json, protocols/, chaser_event_classes_v7.json and observed_chaser_event_pairs_pilot_20261120.json. Generated by tools/generate_semantic_v7_cases.py from protocols/chaser_contrast_pilot_bg30_dot20.json by one mutation per case; v7 from the branch build, v6 from f7f6fcf (main cbf555f, no protocol code change), v5 from main 28f8838. The generator checks that each canonical_json reproduces its dump hash.",
+    "cases": "7 admitted under v7 (moving sham; test at background; chasing test and chasing sham in one bernoulli step; overlap draw order; passive sham with test; sham-free; v5-shape zero contrast), each with canonical_json and protocol_trial_index_json at 120 and 240 Hz; v6 identities for passive-sham-with-test, sham-free and the 17-chaser file; a v5 identity of the zero-contrast file. Refused under v7: R, S1, S2, S4, S5, S6, N16.",
+    "observed_pairs": "observed_chaser_event_pairs_pilot_20261120.json (Citrus, 32 pilot H5s) and observed_chaser_event_pairs_v5_validation_2026_11_14_22_37_28.json (tabulated by Palette protocol-identity-intake from the 4 H5s of the v5 validation recording). Every observed chaser-context id other than 11/12 is in the event table with a matching name."
+  }
+}

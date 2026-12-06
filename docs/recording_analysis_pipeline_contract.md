@@ -3,7 +3,7 @@
 version: 5
 status: active
 implementation: implemented
-last_verified: 2026-09-06
+last_verified: 2026-12-06
 -->
 
 Purpose: define the canonical, operator-first contract for analysis processing per recording.
@@ -18,6 +18,20 @@ Date anchored: 2026-02-09.
 Related detection publication contract:
 - `docs/detection_publication_contract.md`
 
+## Current Intake Path
+
+New recordings enter only through transfer-v2 delivery intake
+(`scripts/py -m fisheye.intake`): `import-delivery` runs on LSF, organizes the
+parent recordings, and calls `process_recording_import` in-process; it never
+writes the registry. `register-delivery` then receipt-finalizes the imports on
+the registry writer host. `fisheye.utils.run_citrus_session_import` is the LSF
+compatibility entry point for `import-delivery`. A unified (v2) H5 is imported
+with its finalization receipt into a sealed `analysis/stimulus_runs` reference
+run; the metadata-only and overwrite stimulus modes are refused for it
+(`unified_h5_has_no_metadata_only_import`). Unified v2 recordings are currently
+intake-only in practice: the detect/refine stages below are not run on them, but
+no code gate in those stages refuses them.
+
 ## Goals
 
 - Keep stage responsibilities explicit and composable.
@@ -28,8 +42,12 @@ Related detection publication contract:
 
 - Stage 1 import tool:
   - Module: `fisheye.utils.import_recording_analysis`
-  - Responsibility: ensure `*_analysis.zarr`, import video metadata, import
-    stimulus metadata when an H5/protocol source is available.
+  - Responsibility: validate the current-profile `recording_manifest.json`
+    identity and context, ensure `*_analysis.zarr`, import video/acquisition
+    metadata and the acquisition frame clock, import stimulus and
+    subject/experiment-setup metadata when an H5/protocol source is available,
+    import background products, then consolidate and write the immutable
+    `palette.recording_import_receipt.v2` receipt.
   - Explicit non-goal: no detect or refine orchestration.
 - Stage 2 dish-mask tuning/import:
   - Module: `fisheye.tune.mask_tuner` for operator tuning; acquisition-provided
@@ -46,11 +64,17 @@ Related detection publication contract:
     - The model distinguishes the physical rim from the outward producer gate
       and can bind only to the matching persisted Palette source-camera pixel
       frame.
-    - It does not yet publish a Zarr candidate or materialize the compatibility
-      `dish_mask` attr; those remain explicit later phases.
+    - The module itself is read-only.
+      `fisheye.utils.publish_acquisition_geometry_candidates` publishes verified
+      acquisition geometry as an immutable candidate-only `arena_geometry_runs`
+      run; candidate publication never selects an operational mask or
+      materializes the compatibility `dish_mask` attr.
   - Current behavior note:
     - raw detect can run without a dish mask, but `refine_detect` applies the
-      dish-mask bbox-center gate only when this metadata exists.
+      dish-mask bbox-center gate only when this metadata exists and
+      `--registered-gate-requirement` is `off` (the default); a non-`off`
+      requirement instead joins an explicit `--registered-gate-run` keyed gate
+      (reason `outside_registered_detection_gate`).
     - adding/changing the dish mask after refinement means detect-quality and
       refined-detect outputs for that run should normally be regenerated. A
       finalized clipped collection may instead retain its selected rowset only
@@ -68,7 +92,9 @@ Related detection publication contract:
   - Responsibility: append one raw-detect quality report under the selected
     detect run with `quality_flags` and `detection_quality_labels`.
   - Current behavior note:
-    - blob/traditional detect path writes quality as part of detect.
+    - blob/traditional detect writes a nonselector detection artifact and skips
+      canonical detect-quality publication; it is not a normal source-camera
+      detect run.
     - YOLO detect path requires explicit `detect_quality` stage invocation.
 - Stage 5 refine tool:
   - Module: `fisheye.refinement.refine_detect`
@@ -81,8 +107,11 @@ Related detection publication contract:
       `source_detections` with reason `outside_dish_mask`.
     - interpolation is disabled in the normal sparse-first refined-detect path.
 - Stage 6 registry tool:
-  - Module: `fisheye.registry.db.Registry.scan_zarr`
-  - Responsibility: rescan/update registry metadata for the resulting analysis Zarr.
+  - Module: `fisheye.registry.shadow_publish.shadow_synchronize_recording_import`
+    (`Registry.synchronize_recording_import`)
+  - Responsibility: receipt-finalize a new current-profile import or refresh
+    registry metadata for an already receipt-bound archive; `Registry.scan_zarr`
+    remains for unprofiled compatibility archives.
 
 ### Post-hoc dish-mask equivalence audit
 
@@ -122,7 +151,8 @@ provenance, claim that the gate originally ran, or attest the full
 mask-aware refinement followed by `instance_key`-based downstream
 reconciliation.
 
-The JSON receipt and optional outside-row Parquet are evidence outside the
+The JSON receipt and the required outside-row Parquet (empty when no selected
+row is outside) are evidence outside the
 analysis Zarr. The Parquet is a sparse exception list, not a lineage authority:
 canonical `instance_key` arrays remain in Zarr beside the detection, keypoint,
 and mask data. The auditor also fails closed on missing or duplicate modern
@@ -135,21 +165,29 @@ collection manifest.
   - Module: `fisheye.utils.import_organized_recordings_analysis`
   - Behavior: resolve already organized recording directories, then run
     `process_recording_import` per recording.
-  - Registry behavior: if `--registry` is provided, scan successful imports
-    and skipped existing analysis zarrs into that registry before reporting the
+  - Registry behavior: if `--registry` is provided, receipt-finalize successful
+    imports and refresh already receipt-bound skipped analysis zarrs in that
+    registry before reporting the
     item as complete. Registry-sync failure is a batch failure, not plain
     success.
   - Explicit non-goal: no detect, refine, or keypoints orchestration.
 - Single recording orchestrator:
   - Module: `fisheye.utils.run_recording_analysis_pipeline`
   - Required execution order:
-    1. import (`process_recording_import`)
-    2. dish-mask tune/import/verify before production detect/refine
+    1. import (`process_recording_import`), or verified sealed replay of an
+       existing receipt-bound import
+    2. dish-mask tune/import/verify before production detect/refine (operator
+       step; this wrapper neither runs nor checks it)
     3. registry-resolved detect (`run_detect_registry_model`) using node-local
        candidate construction and atomic canonical publication
-    4. detect quality (`fisheye.refinement.detect_quality`)
-    5. refine (`run_refine_detect`, optional)
-    6. register (optional)
+    4. detect quality (`fisheye.refinement.detect_quality`; runs only when
+       refine runs)
+    5. refine (`run_refine_detect`, on by default; `--no-refine-detect` skips
+       steps 4 and 5)
+    6. keypoints / refine_keypoints (optional; refine_keypoints currently fails
+       closed)
+    7. register (`--register`; required for current-profile sources: the import
+       is receipt-finalized right after import and refreshed at the end)
 - Batch orchestrator:
   - Module: `fisheye.utils.import_recordings_analysis`
   - Behavior: resolve many recording plans, then run the full
@@ -168,7 +206,7 @@ The required order is:
 3. detect
 4. `detect_quality`
 5. refine (optional)
-6. register (optional)
+6. register (required for current-profile source recordings)
 
 Rationale: refine should consume explicit quality labels, not inferred "all clean"
 fallbacks. Detect/refine should also run against an archive that already has
@@ -208,14 +246,20 @@ coordinates; it is not a positional compatibility mode.
 
 Behavior:
 
-- `raw/*.h5` is required by default and whenever stimulus import is enabled.
+- An H5 (`raw/*.h5`, or the manifest-declared `h5_relative_path` for
+  rolling-clip recordings) is required by default and whenever stimulus import
+  is enabled. A sealed transfer-v2 recording's H5 must be a unified H5 with a
+  finalization receipt (`legacy_h5_refused_for_transfer_v2`,
+  `unified_h5_requires_finalization_receipt`).
 - `--recording-only` disables stimulus import and allows the planner to resolve
-  an archive from `cams/*.mp4` alone.
+  an archive without an H5; a current-profile `recording_manifest.json` and its
+  declared video source are still required.
 - Recording-only archives are marked at the root with:
   - `session_uuid`, `recording_id`, `recording_name`, `recording_path`
-  - `recording_type = "behavior"`, `recording_subtype = "free"`,
-    `behavior_mode = "free"` unless already provided
-  - `artifact_schema_id = "recording_analysis_v1"` unless already provided
+  - `recording_type`, `recording_subtype`, `behavior_mode` copied from the
+    validated `recording_manifest.json` context (required there; the importer
+    has no default)
+  - `artifact_schema_id = "recording_analysis_v1"`
   - `experiment_context_status = "absent"`
   - `experiment_context_source = "none"`
   - `stimulus_runs_available = false`
@@ -252,7 +296,7 @@ or kinematics.
 
 Invalid or non-meaningful without experiment context:
 
-- `analysis/stimulus_response`
+- stimulus-response analyses (`analysis/stimulus_response_runs`)
 - OMR/concentric-grating/looming metrics
 - step-level protocol summaries
 - stimulus-aligned cross-recording exports
@@ -265,7 +309,10 @@ provenance.
 ## Detect Quality Guardrails (Best Practice)
 
 - Always run `detect_quality` after each new detect run and before refine.
-- Auto-run `detect_quality` when missing (or fail closed in strict mode).
+- `refine_detect` fails closed when the source detect run has no usable quality
+  report unless `--allow-missing-quality` is passed explicitly; it never
+  auto-runs `detect_quality`. The pipeline wrappers run `detect_quality` before
+  every refine.
 - Treat `detect_quality` as a raw artifact-labeling stage, not as the refined
   review/approval stage.
 - Treat quality as stale when detect run identity changes:
@@ -279,12 +326,15 @@ provenance.
   - Interpreted as "100 px at 640px width", scaled per recording resolution.
 - Log and surface the quality run ID used by refine (`source_quality_run`).
 - For batch workflows, continue per-recording on failure, but classify failures
-  as `failed_step=detect_quality` when this stage fails.
+  as `failed_step=detect_quality` when this stage fails (logged as a
+  `recording_failed` event with `step=detect_quality`).
 
 ## Failure Semantics
 
 - Input resolution is fail-closed for ambiguous single-recording inputs:
-  - multiple `cams/*.mp4` without explicit `--video`
+  - multiple `cams/*.mp4` without explicit `--video`, unless
+    `recording_manifest.json` `video_streams.streams.full.video` names one of
+    them (the batch orchestrator always refuses multiple videos)
   - multiple `raw/*.h5` without explicit `--h5`
   - missing `raw/*.h5` when stimulus import is enabled
 - Input resolution permits missing H5 only in recording-only / no-stimulus
@@ -303,8 +353,11 @@ provenance.
   - recordings with blocking manifest preflight failures are planned as `missing`
   - applied batches return non-zero for any failed/missing recording or an empty
     requested set; explicit organizer logs never fall back to directory discovery
-  - Citrus import requires a fresh unambiguous invocation log and acknowledgments
-    covering exactly the organized outputs; plan rows are not success evidence
+  - Citrus transfer-v2 deliveries are imported only through `fisheye.intake`
+    (`import-delivery`, then `register-delivery` on the registry writer host);
+    `run_citrus_session_import` is a compatibility wrapper that never writes the
+    registry. Completion is judged by `probe-import`/`probe-register` from
+    durable evidence; plan rows are not success evidence
 
 ## Idempotency and Data Safety
 
@@ -344,9 +397,10 @@ provenance.
 - Batch pipeline writes JSONL logs unless `--no-log`.
 - Expected high-level events:
   - `run_start`, `recording_plan`, `recording_start`
-  - stage events (`video_metadata_imported`, `stimulus_result`,
-    `registry_sync_ok`, `registry_sync_failed`, `detect_result`,
-    `refine_result`)
+  - stage events (`video_metadata_imported`, `stimulus_result`; import-only
+    batch: `registry_sync_ok`, `registry_sync_failed`; full batch:
+    `detect_result`, `detect_quality_result`, `refine_result`,
+    `keypoints_result`, `refine_keypoints_result`)
   - terminal events (`recording_ok`, `recording_failed`, `recording_skipped`, `run_end`)
 
 ## Operator Runbook (Current)
@@ -365,16 +419,23 @@ provenance.
     When splitting this command across lines, put each trailing `\` at the end
     of the continued line; a standalone `\` line does not continue the previous
     command.
-- Batch import-only apply for newly organized recordings:
-  - `scripts/py -m fisheye.utils.import_organized_recordings_analysis --organize-log "$ORGANIZE_LOG" --registry "$PALETTE_REGISTRY_PATH" --apply`
+- New recordings (transfer-v2 deliveries only):
+  - `scripts/py -m fisheye.intake import-delivery <snapshot_sha> --run-dir <new dir>`
+    (LSF; never writes the registry), then on the registry writer host
+    `scripts/py -m fisheye.intake register-delivery <snapshot_sha> --config <registrar config>`
+- Import-only apply for an already organized recording (operator recovery, on
+  the registry writer host):
+  - `scripts/py -m fisheye.utils.import_organized_recordings_analysis "$RECORDING_DIR" --registry "$PALETTE_REGISTRY_PATH" --apply`
   - This creates/updates analysis zarrs and keeps registry-backed review lists
     current without running inference.
 - Single recording apply with registry model + register:
   - `scripts/py -m fisheye.utils.run_recording_analysis_pipeline --recording-dir "$REC" --registry "$PALETTE_REGISTRY_PATH" --register --apply`
-  - The wrapper runs detect quality immediately after successful detection;
-    use the standalone quality command only for an intentional stage-only rerun.
+  - The wrapper runs detect quality immediately after successful detection
+    whenever refine_detect is enabled (the default; `--no-refine-detect` skips
+    both); use the standalone quality command only for an intentional
+    stage-only rerun.
 - Batch apply:
-  - `scripts/py -m fisheye.utils.import_recordings_analysis "$PALETTE_RECORDINGS_ROOT" --recursive --registry "$PALETTE_REGISTRY_PATH" --apply`
+  - `scripts/py -m fisheye.utils.import_recordings_analysis "$PALETTE_RECORDINGS_ROOT" --recursive --registry "$PALETTE_REGISTRY_PATH" --register --apply`
 - Batch detect-quality stage (when needed separately):
   - `scripts/py -m fisheye.utils.detect_quality_batch "$PALETTE_RECORDINGS_ROOT" --recursive --apply`
 
