@@ -342,7 +342,7 @@ def _without(name):
     [
         (_without("arena_id"), "z_eff_attribute_set_not_closed"),
         ({**_z_eff_attrs(), "z_eff_adult_mm": 1.0}, "z_eff_attribute_set_not_closed"),
-        ({**_z_eff_attrs(), "formula_id": "citrus.z_eff.other.v1"}, "z_eff_fixed_string:formula_id"),
+        ({**_z_eff_attrs(), "formula_id": "citrus.z_eff.other.v1"}, "z_eff_formula_unknown"),
         (
             {**_z_eff_attrs(), "refractive_index_water_source": "authored"},
             "z_eff_fixed_string:refractive_index_water_source",
