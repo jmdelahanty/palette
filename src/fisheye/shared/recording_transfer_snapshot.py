@@ -349,6 +349,12 @@ class _DigestMemo:
         self.frame_map_hits = 0
         self.frame_map_misses = 0
         self.frame_map_unsettled = 0
+        # Pauses taken by :func:`wait_until_settled`, in seconds.
+        self.settle_waits: list[dict[str, Any]] = []
+
+    def note_settle_wait(self, seconds: float, label: str) -> None:
+        with self._lock:
+            self.settle_waits.append({"label": label, "waited_s": seconds})
 
     def _note_unsettled(self, info: os.stat_result, label: str) -> int:
         """Count an entry that was not kept; return its age in nanoseconds."""
@@ -381,6 +387,8 @@ class _DigestMemo:
                     "misses": self.frame_map_misses,
                     "unsettled": self.frame_map_unsettled,
                 },
+                "settle_wait_s": sum(wait["waited_s"] for wait in self.settle_waits),
+                "settle_waits": list(self.settle_waits),
             }
 
     def lookup_frame_map(self, info: os.stat_result, key: tuple) -> dict | None:
@@ -443,6 +451,35 @@ def _now_ns() -> int:
 
 def _settled(info: os.stat_result) -> bool:
     return _now_ns() - info.st_ctime_ns >= DIGEST_MEMO_SETTLE_NS
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def wait_until_settled(newest_ctime_ns: int, label: str = "") -> float:
+    """Pause until a file whose ctime is ``newest_ctime_ns`` has left the settle window.
+
+    Hard-linking a staged file into its parent directory moves the inode's
+    ctime, so every verification pass that follows within the settle window
+    hashes the file again and keeps nothing (``unsettled``). One bounded pause
+    after the last link, before the first of those passes, lets the pass that
+    follows record every digest. Outside a :func:`digest_memo` block nothing
+    would be kept anyway, so nothing is waited for. Returns the seconds waited,
+    at most ``DIGEST_MEMO_SETTLE_NS``.
+    """
+
+    memo = active_digest_memo()
+    if memo is None:
+        return 0.0
+    remaining = DIGEST_MEMO_SETTLE_NS - (_now_ns() - int(newest_ctime_ns))
+    if remaining <= 0:
+        return 0.0
+    seconds = min(remaining, DIGEST_MEMO_SETTLE_NS) / 10**9
+    _log.debug("waiting %.3f s for linked files to settle: %s", seconds, label)
+    _sleep(seconds)
+    memo.note_settle_wait(seconds, label)
+    return seconds
 
 
 _log = logging.getLogger(__name__)
@@ -1080,7 +1117,7 @@ def frame_map(
     known = memo.lookup_frame_map(before, key)
     if known is not None:
         return copy.deepcopy(known)
-    mapping = _frame_map_rows(path, kind, previous, crop_offset, None)
+    mapping = _frame_map_rows(path, kind, previous, crop_offset, None, before=before)
     after = path.lstat()
     if _stat_signature(before) == _stat_signature(after):
         memo.record_frame_map(after, key, mapping, str(path))
@@ -1093,12 +1130,24 @@ def _frame_map_rows(
     previous: int,
     crop_offset: int,
     on_row: Callable[[int, int, int, int], None] | None,
+    *,
+    before: os.stat_result | None = None,
 ) -> dict:
-    """Parse and validate every row of ``path`` (see :func:`frame_map`)."""
+    """Parse and validate every row of ``path`` (see :func:`frame_map`).
+
+    With ``before`` (the stat the caller is about to bind the result to) the
+    opened file must be that inode and must carry the same signature once the
+    rows are read, as :func:`_sha256_of_regular_file` requires of a hashed file.
+    """
 
     count = first = last = gaps = 0
     mapping_hash = hashlib.sha256()
     with path.open("r", encoding="utf-8", newline="") as stream:
+        if before is not None:
+            require(
+                os.fstat(stream.fileno()).st_ino == before.st_ino,
+                "metadata replaced during open",
+            )
 
         def lines():
             while line := stream.readline(MAX_CSV_LINE + 1):
@@ -1162,6 +1211,11 @@ def _frame_map_rows(
                 on_row(count, frame, timestamp, timestamp_sys)
             last = frame
             count += 1
+        if before is not None:
+            require(
+                _stat_signature(os.fstat(stream.fileno())) == _stat_signature(before),
+                f"metadata mutated while parsing: {path.name}",
+            )
     require(count > 0, "empty output frame domain")
     return {
         "recording_frame_id_field": "recording_frame_id",
