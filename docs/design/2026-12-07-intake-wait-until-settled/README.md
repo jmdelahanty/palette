@@ -38,9 +38,28 @@ A metadata CSV replaced between the pre-parse stat and the open, or rewritten wh
 
 506 tests pass across the memo, parallelism, organizer, parent frame index, snapshot, intake and Citrus poller files. File-size and access ratchets pass; baselines unchanged.
 
-## Expected effect
+## Measured effect, and a corrected attribution
 
-Unsettled entries fall from about 1,200 to near zero per 4-arena delivery; the 5 to 7 post-link passes become memo hits. Cost: one pause of at most 5 s per job. Replay bench numbers are in the handoff below when available.
+Replay bench (hard-linked rebuild of 2026_11_05_17_00_17, 257 inventory files, staging settled for 6 s before the run), memo counters phase by phase:
+
+| Phase | misses | unsettled | note |
+|---|---|---|---|
+| plan | 241 | 0 | one hash per non-attested file |
+| materialize, before the wait | 1,448 | 1,207 | see below |
+| wait | | | 4.99 s |
+| materialize, two whole-delivery checks after the wait | +0 | +0 | 740 destination checks, all hits |
+| a further `_verify_materialized_files` and two source snapshot verifications | +0 | +0 | all hits |
+
+So the wait does what it claims: every pass after it reuses its digests. But the 1,207 unsettled entries, which match the live counts (1,227; 1,234; 327 on a 2-camera delivery), arise **inside** materialization, before any whole-delivery pass:
+
+- 161 of the 257 files have four destinations (session-level files linked into every parent; 0.78 GB). `_materialize_file` verifies the source before each link and the destination after it. The first link moves the inode's ctime, so the source check before the second, third and fourth links is unsettled and rehashes (161 × 3 = 483), and every post-link destination check is unsettled (740, of which 16 were hits).
+- The 96 single-destination files (the large realtime products) are rehashed once each after their link.
+
+That is about 8 GB of hashing (the 0.78 GB hashed seven times, plus one pass over the 2.5 GB of single-destination non-attested files) and is the live job's 30 s "hard link" phase. The whole-delivery passes that follow linking were, on the live cluster, mostly already settled because linking itself took 30 s; the earlier reading that "about 7 passes run inside the window" was wrong in attribution. The wait therefore saves only the hashing of files linked in the last 5 s of the link phase, times the passes that follow, for a pause of at most 5 s. It is kept because it is cheap, bounded and makes the post-link passes deterministic hits, but it is not the fix for the unsettled count.
+
+The remaining fix is a verification-semantics change and needs the user's word: after `os.link` succeeds, the destination *is* the source inode. The post-link check could prove the claim by identity (same device, inode, size and mtime as the source stat taken immediately after its bytes were hashed, link count increased by one) instead of rehashing, and the pre-link source check for a second destination of the same inode could reuse the digest computed moments earlier in the same call under the same identity. Threat model is the memo's accepted limit (a same-tick rewrite with a forged mtime). Estimated saving: about 25 s of the 30 s link phase on a 4-arena delivery. Not built.
+
+Bench wall time on this branch was 1,000 s against 163 s for PR #433 in November; the difference is the keyframe-median background step (PR #475) that main now runs on each parent's full-frame video, not anything in this change.
 
 ## Handoff
 
