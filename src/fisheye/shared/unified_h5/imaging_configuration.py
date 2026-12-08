@@ -1,7 +1,7 @@
 """Citrus's imaging configuration record (calibration imaging v1).
 
 agent-contracts #150 + #151 (merged ``090e2e47``) and #154 (the dish case,
-2026-12-07), vendored as
+merged ``2200fe28``), vendored as
 ``contracts/citrus_palette_calibration_imaging_v1.json``. Citrus ``3dbec7f``
 (rig.yml rev 18) records which imaging configuration each arena started in,
 in the attrs-only group ``/geometry/calibration/imaging_configuration``

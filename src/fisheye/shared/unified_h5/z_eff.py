@@ -9,7 +9,7 @@ Required on every v5 and v6 recording (revision 5 adds no H5 group), refused
 on any other.
 
 Calibration imaging v1 (agent-contracts #150 + #151, merged ``090e2e47``;
-amended by #154 on 2026-12-07) gives the record three formula cases,
+amended by #154, merged ``2200fe28``) gives the record three formula cases,
 dispatched on ``formula_id`` before the closed attribute set is checked:
 
 - ``citrus.z_eff.hung_dish_paraxial.v1`` (rig-layer screen, and every

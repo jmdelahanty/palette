@@ -1,6 +1,6 @@
 """Calibration imaging v1, the dish case: a screen carried by the dish's own frosted underside.
 
-agent-contracts #154 (2026-12-07) adds the z_eff formula case
+agent-contracts #154 (merged ``2200fe28``) adds the z_eff formula case
 ``citrus.z_eff.paraxial_flat_layers.dish_underside.v1`` and the
 imaging_configuration case ``screen_carried_by = dish`` (rules R2b, X3b), with
 the Citrus ``0deb1c1`` fixture vendored byte for byte as
