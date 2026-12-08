@@ -8,8 +8,11 @@ evenly over a frame window, reduces them to a per-pixel median, and stores
 - ``background_full``: the median at the camera's native raster;
 - ``background_ds``: that image resized to the canonical 640 x 640 raster.
 
-Only encoder-declared keyframes are decoded (one independent picture each),
-so the cost is one pass over the file without decoding the frames between.
+Only the wanted keyframes are decoded (one independent picture each): the MP4
+index gives each keyframe's timestamp, and ffmpeg seeks straight to it. A file
+whose index this stage cannot use, or a seek that lands anywhere else, falls
+back to one streaming pass over every keyframe up to the last one wanted. Both
+paths yield the same pictures, so the stack digest does not depend on the path.
 
 A subject that stays in one place for more than half of the sampled frames is
 absorbed into the background. The window is the caller's choice and is
@@ -21,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -31,6 +35,7 @@ import cv2
 import numpy as np
 import zarr
 
+from ..diagnostics.video.container import video_track_sync_samples
 from ..shared.orange_frame_identity import keyframe_video_frame_indices
 from ..shared.run_provenance import build_writer_run_provenance
 from ..shared.zarr_helpers import (
@@ -52,6 +57,11 @@ DEFAULT_KEYFRAME_COUNT = 61
 MIN_KEYFRAME_COUNT = 3
 # Luma planes that ffmpeg hands over as gray without a range conversion.
 FULL_RANGE_PIXEL_FORMATS = ("yuvj420p", "gray")
+# The decoder each path records with the run (the stack digest is the same).
+SEEK_DECODER = "ffmpeg -skip_frame nokey, one input seek per keyframe, luma as gray"
+STREAM_DECODER = "ffmpeg -skip_frame nokey, luma as gray"
+# showinfo's line for the one frame a seek emits.
+_SHOWINFO_FRAME = re.compile(rb"\bn:\s*0\s+pts:\s*(-?\d+)\s.*?\biskey:([01])")
 
 
 def downsample_background(image: np.ndarray) -> np.ndarray:
@@ -123,12 +133,20 @@ def decode_keyframes(
     wanted: Sequence[int],
     shape_hw: tuple[int, int],
     threads: int = 4,
+    report: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, str]:
     """Decode the ``wanted`` keyframes as luma; returns the stack and its SHA-256.
 
-    ffmpeg emits every keyframe in order and nothing else; the n-th picture is
-    the n-th declared keyframe. The pass stops after the last wanted one, and
-    fails if the video yields fewer keyframes than were declared up to there.
+    The n-th declared keyframe is the video's n-th keyframe. Its timestamp
+    comes from the MP4 index, and one ffmpeg input seek per wanted keyframe
+    decodes just that picture; each decoded frame must be a keyframe at exactly
+    that timestamp. Fails when the index holds fewer keyframes than were
+    declared up to the last wanted one.
+
+    When the index is not one this stage reads, or a seek decodes any other
+    frame, every keyframe up to the last wanted one is streamed instead (the
+    n-th picture is the n-th keyframe), with the same count refusal. ``report``,
+    when given, receives the ``decoder`` used and any ``decoder_fallback_reason``.
     """
 
     position = {int(frame): index for index, frame in enumerate(declared_keyframes)}
@@ -139,8 +157,103 @@ def decode_keyframes(
     if len(rows) != len(wanted):
         raise ValueError("wanted keyframes must be unique")
     height, width = shape_hw
-    frame_bytes = height * width
     stack = np.empty((len(wanted), height, width), dtype=np.uint8)
+    needed = max(rows) + 1
+    fallback_reason: str | None = None
+    try:
+        index = video_track_sync_samples(video_path)
+    except ValueError as exc:
+        index, fallback_reason = None, f"index: {exc}"
+    if index is not None:
+        available = len(index.sync_sample_pts)
+        if available < needed:
+            raise RuntimeError(
+                f"{video_path.name}: decoding stopped at keyframe {available} of {needed} needed "
+                f"(the MP4 index holds {available} keyframes)"
+            )
+        try:
+            for position_index, row in sorted(rows.items()):
+                stack[row] = _decode_one_keyframe(
+                    video_path,
+                    pts=index.sync_sample_pts[position_index],
+                    timescale=index.timescale,
+                    shape_hw=shape_hw,
+                    threads=threads,
+                )
+        except _SeekMismatch as exc:
+            fallback_reason = f"seek: {exc}"
+        else:
+            if report is not None:
+                report["decoder"] = SEEK_DECODER
+            return stack, f"sha256:{hashlib.sha256(stack.tobytes(order='C')).hexdigest()}"
+    _stream_keyframes(video_path, rows=rows, stack=stack, threads=threads)
+    if report is not None:
+        report["decoder"] = STREAM_DECODER
+        report["decoder_fallback_reason"] = str(fallback_reason)[:500]
+    return stack, f"sha256:{hashlib.sha256(stack.tobytes(order='C')).hexdigest()}"
+
+
+class _SeekMismatch(RuntimeError):
+    """A seek that did not decode exactly the keyframe asked for."""
+
+
+def _seek_time(pts: int, timescale: int) -> str:
+    """``pts`` as seconds for ``-ss``, rounded down to ffmpeg's microsecond grid.
+
+    Rounding down keeps the target at or before the keyframe, so ffmpeg's
+    accurate seek keeps that keyframe; the previous keyframe is always more
+    than a microsecond earlier and is dropped.
+    """
+
+    micros = (pts * 1_000_000) // timescale
+    return f"{micros // 1_000_000}.{micros % 1_000_000:06d}"
+
+
+def _decode_one_keyframe(
+    video_path: Path, *, pts: int, timescale: int, shape_hw: tuple[int, int], threads: int
+) -> np.ndarray:
+    """The keyframe at ``pts`` as luma, refusing any other frame.
+
+    ``-copyts`` keeps the file's own timestamps and ``showinfo`` reports the
+    decoded frame's; it passes pixels through, so the gray conversion is the
+    streaming decoder's.
+    """
+
+    height, width = shape_hw
+    if pts < 0:
+        raise _SeekMismatch(f"negative keyframe timestamp {pts}")
+    result = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
+            "-threads", str(int(threads)), "-skip_frame", "nokey",
+            "-ss", _seek_time(pts, timescale), "-copyts", "-i", str(video_path),
+            "-frames:v", "1", "-vsync", "0", "-vf", "showinfo",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise _SeekMismatch(f"ffmpeg exited {result.returncode} seeking to pts {pts}")
+    if len(result.stdout) != height * width:
+        raise _SeekMismatch(f"seeking to pts {pts} returned {len(result.stdout)} bytes")
+    shown = _SHOWINFO_FRAME.search(result.stderr)
+    if shown is None:
+        raise _SeekMismatch(f"no frame timestamp reported seeking to pts {pts}")
+    if int(shown.group(1)) != pts or shown.group(2) != b"1":
+        raise _SeekMismatch(
+            f"seeking to pts {pts} decoded pts {int(shown.group(1))} iskey {shown.group(2).decode()}"
+        )
+    return np.frombuffer(result.stdout, np.uint8).reshape(height, width)
+
+
+def _stream_keyframes(
+    video_path: Path, *, rows: dict[int, int], stack: np.ndarray, threads: int
+) -> None:
+    """Fill ``stack`` by streaming every keyframe up to the last wanted one."""
+
+    height, width = stack.shape[1:]
+    frame_bytes = height * width
     process = subprocess.Popen(
         [
             # -nostdin and a closed stdin: ffmpeg otherwise reads its caller's standard
@@ -165,7 +278,6 @@ def decode_keyframes(
     finally:
         process.kill()
         process.wait()
-    return stack, f"sha256:{hashlib.sha256(stack.tobytes(order='C')).hexdigest()}"
 
 
 def write_video_keyframe_median_background(
@@ -335,12 +447,14 @@ def _median_of_plan(
     probe = plan["video_probe"]
     count = len(plan["source_frame_indices"])
     first_frame, last_frame = plan["window_first_frame"], plan["window_last_frame"]
+    decoder_report: dict[str, Any] = {}
     stack, stack_sha256 = decode_keyframes(
         Path(plan["video_path"]),
         declared_keyframes=plan["declared_keyframes"],
         wanted=plan["source_frame_indices"],
         shape_hw=(probe["height"], probe["width"]),
         threads=threads,
+        report=decoder_report,
     )
     median = np.median(stack, axis=0, overwrite_input=True).astype(np.uint8)
     del stack
@@ -362,7 +476,7 @@ def _median_of_plan(
         "declared_keyframe_count": plan["declared_keyframe_count"],
         "source_frame_indices": plan["source_frame_indices"],
         "decoded_keyframes_sha256": stack_sha256,
-        "decoder": "ffmpeg -skip_frame nokey, luma as gray",
+        **decoder_report,
         "camera_serial": plan["camera_serial"],
     }
     return median, source, parameters

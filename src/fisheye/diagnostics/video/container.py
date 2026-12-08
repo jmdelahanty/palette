@@ -232,6 +232,143 @@ def _scan_video_track_sync_samples(video_path: Path) -> _SyncSampleInspection:
         )
 
 
+@dataclass(frozen=True)
+class VideoTrackSyncSamples:
+    """The video track's sync samples in decode order, read from the MP4 index.
+
+    ``sync_sample_pts[n]`` is the presentation time of the n-th sync sample in
+    ``timescale`` units, which is how ffmpeg timestamps that sample's frame.
+    """
+
+    timescale: int
+    sync_sample_pts: Tuple[int, ...]
+
+
+def _payload(fh: Any, atom: _Atom) -> bytes:
+    fh.seek(atom.payload_offset)
+    data = fh.read(atom.payload_size)
+    if len(data) != atom.payload_size:
+        raise _AtomLayoutError(f"{atom.atom_type.decode('ascii')} atom is unreadable")
+    return data
+
+
+def _table(data: bytes, entry_size: int, name: str) -> Tuple[int, bytes]:
+    """Entry count and entry bytes of a full box holding one table."""
+
+    if len(data) < 8:
+        raise _AtomLayoutError(f"{name} atom is too small")
+    count = int.from_bytes(data[4:8], "big")
+    body = data[8:]
+    if len(body) < count * entry_size:
+        raise _AtomLayoutError(f"{name} atom holds fewer entries than it declares")
+    return count, body
+
+
+def _mdhd_timescale(data: bytes) -> int:
+    version = data[0] if data else None
+    offset = {0: 12, 1: 20}.get(version)
+    if offset is None or len(data) < offset + 4:
+        raise _AtomLayoutError("mdhd atom is unreadable")
+    timescale = int.from_bytes(data[offset : offset + 4], "big")
+    if timescale <= 0:
+        raise _AtomLayoutError("mdhd timescale is not positive")
+    return timescale
+
+
+def _edit_list_is_identity(fh: Any, trak: _Atom) -> bool:
+    """True when the track has no edit list, or one edit starting at media time 0 at rate 1."""
+
+    edts = _children(fh, trak, b"edts")
+    if not edts:
+        return True
+    if len(edts) != 1:
+        return False
+    elst = _children(fh, edts[0], b"elst")
+    if len(elst) != 1:
+        return False
+    data = _payload(fh, elst[0])
+    version = data[0] if data else None
+    entry_size = {0: 12, 1: 20}.get(version)
+    if entry_size is None:
+        return False
+    count, body = _table(data, entry_size, "elst")
+    if count != 1:
+        return False
+    time_size = 4 if version == 0 else 8
+    media_time = int.from_bytes(body[time_size : 2 * time_size], "big", signed=True)
+    media_rate = body[2 * time_size : 2 * time_size + 4]
+    return media_time == 0 and media_rate == b"\x00\x01\x00\x00"
+
+
+def video_track_sync_samples(video_path: Path) -> VideoTrackSyncSamples:
+    """Presentation times of the video track's sync samples, from ``moov`` alone.
+
+    Reads only atom headers and the ``moov`` tables, never sample data. Supports
+    the plain layout Orange's recorder writes: one video track whose
+    presentation time equals its decode time (no ``ctts``) and whose edit list
+    is absent or an identity. Anything else raises ``ValueError``, as does a
+    malformed file; a track without ``stss`` has every sample as a sync sample.
+    """
+
+    video_path = Path(video_path)
+    try:
+        with video_path.open("rb") as fh:
+            top_level = _atoms(fh, offset=0, size=video_path.stat().st_size)
+            moov_atoms = [atom for atom in top_level if atom.atom_type == b"moov"]
+            if len(moov_atoms) != 1:
+                raise _AtomLayoutError("MP4 needs exactly one moov atom")
+            video_traks = []
+            for trak in _children(fh, moov_atoms[0], b"trak"):
+                mdia = _one_child(fh, trak, b"mdia")
+                if _handler_type(fh, mdia) == b"vide":
+                    video_traks.append((trak, mdia))
+            if len(video_traks) != 1:
+                raise _AtomLayoutError("MP4 needs exactly one video track")
+            trak, mdia = video_traks[0]
+            if not _edit_list_is_identity(fh, trak):
+                raise _AtomLayoutError("video track has a non-identity edit list")
+            timescale = _mdhd_timescale(_payload(fh, _one_child(fh, mdia, b"mdhd")))
+            stbl = _one_child(fh, _one_child(fh, mdia, b"minf"), b"stbl")
+            if _children(fh, stbl, b"ctts"):
+                raise _AtomLayoutError("video track has composition offsets (ctts)")
+            run_count, runs = _table(_payload(fh, _one_child(fh, stbl, b"stts")), 8, "stts")
+            stss = _children(fh, stbl, b"stss")
+            if len(stss) > 1:
+                raise _AtomLayoutError("video track has more than one stss atom")
+            if stss:
+                count, body = _table(_payload(fh, stss[0]), 4, "stss")
+                sync = [int.from_bytes(body[4 * i : 4 * i + 4], "big") for i in range(count)]
+                if any(b <= a for a, b in zip(sync, sync[1:])) or (sync and sync[0] < 1):
+                    raise _AtomLayoutError("stss sample numbers are not strictly increasing from 1")
+            else:
+                sync = None
+    except OSError as exc:
+        raise ValueError(f"{video_path.name}: failed to read the MP4 index ({exc})") from exc
+    except _AtomLayoutError as exc:
+        raise ValueError(f"{video_path.name}: {exc}") from exc
+
+    # Walk the stts runs once: decode time of sample k (1-based) is the sum of
+    # the deltas before it, and presentation time equals it in this layout.
+    pts: list[int] = []
+    wanted = iter(sync) if sync is not None else None
+    target = next(wanted, None) if wanted is not None else None
+    first_sample, time = 1, 0
+    for i in range(run_count):
+        samples = int.from_bytes(runs[8 * i : 8 * i + 4], "big")
+        delta = int.from_bytes(runs[8 * i + 4 : 8 * i + 8], "big")
+        end = first_sample + samples
+        if wanted is None:
+            pts.extend(time + delta * k for k in range(samples))
+        else:
+            while target is not None and target < end:
+                pts.append(time + delta * (target - first_sample))
+                target = next(wanted, None)
+        first_sample, time = end, time + delta * samples
+    if target is not None:
+        raise ValueError(f"{video_path.name}: stss names sample {target}, beyond the track's samples")
+    return VideoTrackSyncSamples(timescale=timescale, sync_sample_pts=tuple(pts))
+
+
 def _discover_orange_crop_evidence(
     video_path: Path,
 ) -> Optional[OrangeCropSyncEvidence]:

@@ -914,14 +914,18 @@ def _materialize_file(
     destination: Path,
     expected: dict,
     identity: _SealedSourceIdentity | None = None,
-) -> None:
-    """Atomic no-clobber link, or bounded copy across filesystems."""
+) -> os.stat_result:
+    """Atomic no-clobber link, or bounded copy across filesystems.
+
+    Returns the destination's final stat; its ctime is when this call last
+    touched the inode (a fresh link or mode change), or older on a replay.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     _directory_identity(destination.parent)
     if destination.exists() or destination.is_symlink():
         _matches_file(destination.parent, destination.name, expected, identity)
         _make_sealed_media_read_only(destination)
-        return
+        return destination.lstat()
     _matches_file(source.parent, source.name, expected, identity)
     try:
         os.link(source, destination, follow_symlinks=False)
@@ -948,6 +952,7 @@ def _materialize_file(
     # Before the final check, so a linked copy can be proven by identity.
     _make_sealed_media_read_only(destination)
     _matches_file(destination.parent, destination.name, expected, identity)
+    return destination.lstat()
 
 
 def _verify_materialized_files(
@@ -1035,18 +1040,24 @@ def materialize_transfer_organization(plan: dict) -> dict:
             else:
                 _require_directory(directory, expected)
         identity = _SealedSourceIdentity(plan, state)
+        newest_ctime_ns = 0
         for item in plan["files"]:
             for target in item["destinations"]:
                 parent = _parent_directory(plan, target["recording_id"])
                 _require_directory(
                     parent, state["parent_directory_identities"][target["recording_id"]]
                 )
-                _materialize_file(
+                placed = _materialize_file(
                     source / item["source"]["path"],
                     parent / target["relative_path"],
                     item["source"],
                     identity,
                 )
+                newest_ctime_ns = max(newest_ctime_ns, placed.st_ctime_ns)
+        # Linking moved every inode's ctime (source and copies are one inode).
+        # One bounded pause here lets the checks that follow keep their digests
+        # instead of hashing the whole inventory again on each pass.
+        _transfer_snapshot.wait_until_settled(newest_ctime_ns, label=str(source.name))
         _validate_plan(plan, live_source=True)
         _verify_materialized_files(plan, state)
         state["status"] = "materialized"
