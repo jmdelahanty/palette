@@ -341,15 +341,19 @@ def test_organizing_under_a_memo_reports_the_fresh_digests_and_reads_each_file_a
             continue
         assert real_file_ref(root, relative) == seen, relative
 
-    # One read per (inode, size, mtime, ctime): a file is read when planned,
-    # once more after each hard link moved its ctime, and once more after
-    # retirement unlinked the staged name; never per verification pass (28
-    # and more reads per file without the memo).
+    # One read per (inode, size, mtime, ctime), and for a delivered file that
+    # is one read in all: it is read when planned, and the digest is carried
+    # across each hard link, mode change and the retirement unlink this job
+    # made itself (28 and more reads per file without the memo).
     assert len(signatures) == len(set(signatures)), names
     per_inode: dict[tuple, int] = {}
     for signature in signatures:
         per_inode[signature[:2]] = per_inode.get(signature[:2], 0) + 1
     assert max(per_inode.values()) <= 4, per_inode
+    inventory = {p.lstat().st_ino for p in (tmp_path / "recordings").rglob("*") if p.is_file()}
+    delivered = {key: n for key, n in per_inode.items() if key[1] in inventory}
+    assert delivered and set(delivered.values()) == {1}, delivered
+    assert memo.carried > 0 and memo.not_carried == 0
 
 
 def test_organizing_without_a_memo_reads_every_file_on_every_pass(tmp_path, reads, monkeypatch):
@@ -414,6 +418,167 @@ def test_a_file_written_moments_ago_is_not_memoized(tmp_path, reads, monkeypatch
         assert transfer.file_ref(root, rel) == transfer.file_ref(root, rel) == first
         assert (memo.hits, memo.misses, memo.unsettled) == (1, 1, 0)
     assert reads == ["a.json"] * 3
+
+
+# ------------------------------------------- carrying across own operations
+
+
+def test_carry_keeps_the_digest_across_an_own_mode_change(tmp_path, reads):
+    root, rel = _artifact(tmp_path)
+    with transfer.digest_memo() as memo:
+        first = transfer.file_ref(root, rel)
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        _bump_ctime_only(root / rel)
+        after = (root / rel).lstat()
+        assert after.st_ctime_ns != before.st_ctime_ns
+        assert memo.carry(before, after, rel) is True
+        assert transfer.file_ref(root, rel) == first
+        assert (memo.hits, memo.misses, memo.carried, memo.not_carried) == (1, 1, 1, 0)
+        report = memo.report()
+        assert (report["carried"], report["not_carried"]) == (1, 0)
+    assert reads == ["a.json"]
+
+
+def test_carry_keeps_the_digest_across_an_own_hard_link_for_both_names(tmp_path, reads):
+    root, rel = _artifact(tmp_path)
+    with transfer.digest_memo() as memo:
+        first = transfer.file_ref(root, rel)
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        os.link(root / rel, root / "copy.json")
+        assert transfer.carry_digest(before, (root / "copy.json").lstat(), rel)
+        assert transfer.file_ref(root, "copy.json") == {**first, "path": "copy.json"}
+        assert transfer.file_ref(root, rel) == first
+        assert (memo.hits, memo.misses) == (2, 1)
+    assert reads == ["a.json"]
+
+
+def test_carry_keeps_a_frame_map_bound_to_the_same_signature(tmp_path, parses):
+    path = _metadata(tmp_path)
+    with transfer.digest_memo() as memo:
+        first = transfer.frame_map(path, "full", 0, 0)
+        before = path.lstat()
+        _next_timestamp_tick(path)
+        _bump_ctime_only(path)
+        # Carrying needs a digest entry for the inode; a frame map alone is not one.
+        assert memo.carry(before, path.lstat(), path.name) is False
+        transfer.file_ref(path.parent, path.name)
+        before = path.lstat()
+        _next_timestamp_tick(path)
+        _bump_ctime_only(path)
+        assert memo.carry(before, path.lstat(), path.name) is True
+        # The frame map was bound to an older signature than the digest: not carried.
+        assert transfer.frame_map(path, "full", 0, 0) == first
+        assert (memo.frame_map_hits, memo.frame_map_misses) == (0, 2)
+        # Now both are bound to the current signature and both are carried.
+        before = path.lstat()
+        _next_timestamp_tick(path)
+        _bump_ctime_only(path)
+        assert memo.carry(before, path.lstat(), path.name) is True
+        assert transfer.frame_map(path, "full", 0, 0) == first
+        assert (memo.frame_map_hits, memo.frame_map_misses) == (1, 2)
+    assert parses == [path.name, path.name]
+
+
+def _rewrite_same_size_keep_mtime(path: Path) -> None:
+    info = path.lstat()
+    data = bytearray(path.read_bytes())
+    data[0] ^= 0x01
+    path.write_bytes(bytes(data))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        pytest.param(lambda p: p.write_bytes(b"other bytes!\n"), id="rewritten"),
+        pytest.param(lambda p: p.write_bytes(b"short\n"), id="truncated"),
+        pytest.param(
+            lambda p: (p.unlink(), p.write_bytes(b"exact bytes\n")), id="replaced-inode"
+        ),
+    ],
+)
+def test_carry_refuses_when_the_inode_size_or_mtime_differ(tmp_path, reads, tamper):
+    root, rel = _artifact(tmp_path)
+    with transfer.digest_memo() as memo:
+        transfer.file_ref(root, rel)
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        tamper(root / rel)
+        assert memo.carry(before, (root / rel).lstat(), rel) is False
+        assert memo.not_carried == 1
+        transfer.file_ref(root, rel)  # read again, as before this change
+    assert reads == ["a.json", "a.json"]
+
+
+def test_carry_refuses_a_before_stat_the_digest_is_not_bound_to(tmp_path, reads):
+    root, rel = _artifact(tmp_path)
+    (root / "b.json").write_bytes(b"never hashed\n")
+    with transfer.digest_memo() as memo:
+        transfer.file_ref(root, rel)
+        _next_timestamp_tick(root / rel)
+        _bump_ctime_only(root / rel)  # moved after verification, not observed by us
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        _bump_ctime_only(root / rel)
+        assert memo.carry(before, (root / rel).lstat(), rel) is False
+        unknown = (root / "b.json").lstat()
+        assert memo.carry(unknown, unknown, "b.json") is False
+        assert memo.not_carried == 1  # an inode that was never memoized is not an anomaly
+        transfer.file_ref(root, rel)
+    assert reads == ["a.json", "a.json"]
+    assert transfer.carry_digest(before, before, rel) is False  # no memo: nothing to carry
+
+
+def _organize_with_link_hook(tmp_path, monkeypatch, hook):
+    """Run a delivery whose ``os.link`` calls ``hook(source)`` first."""
+
+    source = _staging(tmp_path)
+    monkeypatch.setattr(
+        organizer,
+        "_verify_parent_imports",
+        lambda *args, **kwargs: {"fixture": "admission_stub_not_authority_evidence"},
+    )
+    real_link = os.link
+
+    def hooked(src, dst, *args, **kwargs):
+        if Path(src).name.endswith("_full.csv") and not Path(dst).exists():
+            hook(Path(src))
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", hooked)
+    with transfer.digest_memo():
+        plan = organizer.build_transfer_organization_plan(
+            source, destination_root=tmp_path / "recordings"
+        )
+        organizer.prepare_transfer_parent_recordings(plan)
+
+
+def test_organizer_refuses_a_source_rewritten_between_its_check_and_the_link(
+    tmp_path, reads, monkeypatch
+):
+    def rewrite(path: Path) -> None:
+        _next_timestamp_tick(path)
+        data = bytearray(path.read_bytes())
+        data[-2] ^= 0x01
+        path.write_bytes(bytes(data))  # same size; the mtime moved
+
+    with pytest.raises(ValueError, match="differs"):
+        _organize_with_link_hook(tmp_path, monkeypatch, rewrite)
+
+
+def test_organizer_refuses_a_source_replaced_between_its_check_and_the_link(
+    tmp_path, reads, monkeypatch
+):
+    def replace(path: Path) -> None:
+        data = bytearray(path.read_bytes())
+        data[-2] ^= 0x01
+        path.unlink()
+        path.write_bytes(bytes(data))
+
+    with pytest.raises(ValueError, match="differs"):
+        _organize_with_link_hook(tmp_path, monkeypatch, replace)
 
 
 # ------------------------------------------------------- unsettled entries
