@@ -1,26 +1,29 @@
 """Citrus's imaging configuration record (calibration imaging v1).
 
-agent-contracts #150 + #151 (merged ``090e2e47``), vendored as
+agent-contracts #150 + #151 (merged ``090e2e47``) and #154 (the dish case,
+merged ``2200fe28``), vendored as
 ``contracts/citrus_palette_calibration_imaging_v1.json``. Citrus ``3dbec7f``
 (rig.yml rev 18) records which imaging configuration each arena started in,
 in the attrs-only group ``/geometry/calibration/imaging_configuration``
 (``citrus.imaging_configuration_record`` v1). Like ``z_eff``, the group is
 uncataloged and its attributes are outside the sealed dependency manifest, so
-it is checked here in full: presence per case, types, values, rules R1-R4,
-its agreement with the z_eff record (X1-X3) and with ``arena_config_json``
-(X4).
+it is checked here in full: presence per case, types, values, rules R1-R4
+(with R2b), its agreement with the z_eff record (X1-X3, X3b) and with
+``arena_config_json`` (X4).
 
-The group is required when the z_eff record is the dish_insert case, and
-optional otherwise: recordings before ``3dbec7f`` have none. It is never
-present without the z_eff group.
+The screen is carried by a rig layer, by a ``dish_insert`` disc on the dish
+floor, or (rig.yml rev 19) by the ``dish`` itself, whose frosted underside
+rests on its seat. The group is required when the z_eff record is the
+dish_insert or dish_underside case, and optional otherwise: recordings before
+``3dbec7f`` have none. It is never present without the z_eff group.
 
 Two values are admitted but flagged; the flags are returned as the
 recording's ``admission_flags``:
 
 - ``placement_check = not_done`` (the dish was placed by eye; no rim-fit
-  check exists yet);
+  check exists yet), for dish_insert and dish;
 - ``dish_instance_check = not_done`` (no per-copy dish record; the part's
-  nominal base thickness was used).
+  nominal base thickness was used), for dish_insert and dish.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from .schema import read_json
 from .z_eff import (
     ARENA_CONFIG,
     DISH_INSERT,
+    DISH_UNDERSIDE,
     FILE_SHA256,
     GROUP as Z_EFF_GROUP,
     HUNG_DISH,
@@ -48,7 +52,13 @@ PREFIX = "imaging_configuration"
 PLACEMENT_FLAG = "imaging_configuration_placement_check_not_done"
 DISH_INSTANCE_FLAG = "imaging_configuration_dish_instance_check_not_done"
 FLAGS = frozenset({PLACEMENT_FLAG, DISH_INSTANCE_FLAG})
-CASE_OF_FORMULA = {HUNG_DISH: "rig_layer", DISH_INSERT: "dish_insert"}
+CASE_OF_FORMULA = {HUNG_DISH: "rig_layer", DISH_INSERT: "dish_insert", DISH_UNDERSIDE: "dish"}
+CARRIERS = tuple(CASE_OF_FORMULA.values())
+# Presences that name more than one case: which screen carriers they cover.
+GROUPED_PRESENCES = {
+    "declared_screen": frozenset({"rig_layer", "dish"}),
+    "dish_borne": frozenset({"dish", "dish_insert"}),
+}
 RELEASE_MATCHES = (
     "matched",
     "no_release_rig_layer_allowed",
@@ -56,8 +66,10 @@ RELEASE_MATCHES = (
 )
 VALUE_STATUSES = ("measured", "datasheet", "declared", "estimate", "unknown")
 
-# name -> (type, presence). Presence: always; rig_layer / dish_insert (exactly
-# in that case); matched (exactly when release_match == matched); optional.
+# name -> (type, presence). Presence: always; rig_layer / dish_insert / dish
+# (exactly in that case); declared_screen (rig_layer or dish) and dish_borne
+# (dish or dish_insert); matched (exactly when release_match == matched);
+# optional.
 ATTRIBUTES = {
     "schema_id": ("str", "always"),
     "schema_version": ("i32", "always"),
@@ -74,7 +86,7 @@ ATTRIBUTES = {
     "screen_carried_by": ("str", "always"),
     "screen_layer_id": ("str", "rig_layer"),
     "screen_part_id": ("str", "dish_insert"),
-    "screen_height_above_reference_mm": ("f64", "rig_layer"),
+    "screen_height_above_reference_mm": ("f64", "declared_screen"),
     "support_layers_json": ("str", "always"),
     "under_screen_layers_json": ("str", "always"),
     "layers_from": ("str", "rig_layer"),
@@ -95,7 +107,7 @@ ATTRIBUTES = {
     "insert_part_id": ("str", "dish_insert"),
     "insert_part_file_sha256": ("str", "dish_insert"),
     "insert_thickness_mm": ("f64", "dish_insert"),
-    "dish_instance_check": ("str", "dish_insert"),
+    "dish_instance_check": ("str", "dish_borne"),
     "release_present": ("i32", "always"),
     "release_configuration_inferred": ("i32", "always"),
     "release_configuration_id": ("str", "matched"),
@@ -104,6 +116,7 @@ ATTRIBUTES = {
     "screen_height_mm": ("f64", "always"),
     "screen_height_source": ("str", "always"),
     "placement_check": ("str", "always"),
+    "dish_screen_face": ("str", "dish"),
 }
 
 
@@ -113,6 +126,7 @@ def _attribute_sets(carried: str, match: str) -> tuple[set[str], set[str]]:
         here = (
             presence == "always"
             or presence == carried
+            or carried in GROUPED_PRESENCES.get(presence, ())
             or (presence == "matched" and match == "matched")
         )
         if here:
@@ -159,7 +173,7 @@ def _check_record(group, record: ZEffRecord) -> tuple[list[str], dict]:
         f"{PREFIX}_attribute_set_not_closed",
     )
     carried = read_scalar_attr(attrs, "screen_carried_by", "str", PREFIX)
-    _value("screen_carried_by", carried in ("rig_layer", "dish_insert"))
+    _value("screen_carried_by", carried in CARRIERS)
     match = read_scalar_attr(attrs, "release_match", "str", PREFIX)
     _value("release_match", match in RELEASE_MATCHES)
     required, allowed = _attribute_sets(carried, match)
@@ -214,12 +228,21 @@ def _check_record(group, record: ZEffRecord) -> tuple[list[str], dict]:
     seat_types = _json_list(v["dish_seat_types_json"], "dish_seat_types_json", "strings")
     _value("dish_seat_types_json", len(seat_types) > 0 and v["seat_type"] in seat_types)
 
-    # R1, R2: the case.
+    # R1, R2, R2b: the case.
     if carried == "rig_layer":
         require(
             v["layers_from"] == "media_stack"
             and v["screen_height_source"] == "declared"
             and v["placement_check"] == "not_applicable_located_by_seat"
+            and v["screen_height_mm"] == v["screen_height_above_reference_mm"],
+            f"{PREFIX}_case_mismatch",
+        )
+    elif carried == "dish":
+        require(
+            v["screen_height_source"] == "declared"
+            and v["placement_check"] == "not_done"
+            and v["dish_instance_check"] == "not_done"
+            and v["dish_screen_face"] == "underside"
             and v["screen_height_mm"] == v["screen_height_above_reference_mm"],
             f"{PREFIX}_case_mismatch",
         )
@@ -234,6 +257,7 @@ def _check_record(group, record: ZEffRecord) -> tuple[list[str], dict]:
 
     # R3: the release. Citrus infers only a configuration with a declared
     # screen height (rig_layer), and a match needs it to be the selected one.
+    # A dish case can only be matched: the no_release branches need rig_layer.
     present = v["release_present"]
     inferred = v["release_configuration_inferred"]
     if match == "matched":
@@ -278,6 +302,16 @@ def _check_record(group, record: ZEffRecord) -> tuple[list[str], dict]:
             abs(v["screen_height_mm"] - derived) <= tolerance,
             f"{PREFIX}_screen_height_mismatch",
         )
+    elif carried == "dish":
+        for name in ("dish_part_id", "dish_part_file_sha256"):
+            same(name, v[name] == z[name])
+        same("screen_height_mm", v["screen_height_mm"] == z["screen_height_above_reference_mm"])
+        # X3b: the dish rests on its frosted underside, so the screen is at
+        # the seat. Both are the rig file's declared values, compared exactly.
+        require(
+            v["screen_height_mm"] == v["seat_height_above_reference_mm"],
+            f"{PREFIX}_screen_height_mismatch",
+        )
 
     flags = set()
     if v["placement_check"] == "not_done":
@@ -316,7 +350,10 @@ def validate_calibration_imaging(h5, semantic_normalization_policy: object) -> l
     require(group is None or Z_EFF_GROUP in h5, f"{PREFIX}_without_z_eff")
     record = check_z_eff(h5, semantic_normalization_policy)
     if group is None:
-        require(record is None or record.formula_id != DISH_INSERT, f"{PREFIX}_group_missing")
+        require(
+            record is None or record.formula_id not in (DISH_INSERT, DISH_UNDERSIDE),
+            f"{PREFIX}_group_missing",
+        )
         return []
     require(isinstance(group, h5py.Group), f"{PREFIX}_group_not_attributes_only")
     flags, values = _check_record(group, record)
