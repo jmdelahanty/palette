@@ -8,9 +8,9 @@ covered by the sealed dependency manifest, so this module checks it in full.
 Required on every v5 and v6 recording (revision 5 adds no H5 group), refused
 on any other.
 
-Calibration imaging v1 (agent-contracts #150 + #151, merged ``090e2e47``)
-gives the record two formula cases, dispatched on ``formula_id`` before the
-closed attribute set is checked:
+Calibration imaging v1 (agent-contracts #150 + #151, merged ``090e2e47``;
+amended by #154 on 2026-12-07) gives the record three formula cases,
+dispatched on ``formula_id`` before the closed attribute set is checked:
 
 - ``citrus.z_eff.hung_dish_paraxial.v1`` (rig-layer screen, and every
   recording before Citrus ``3dbec7f``): pairing revision 4's 25 attributes,
@@ -18,11 +18,16 @@ closed attribute set is checked:
 - ``citrus.z_eff.paraxial_flat_layers.v1`` (``dish_insert``: a screen disc on
   the dish floor, only water above it): 25 attributes with
   ``formula_case = dish_insert``. Its formula is one subtraction and one
-  float32 cast, so it is recomputed exactly.
+  float32 cast, so it is recomputed exactly;
+- ``citrus.z_eff.paraxial_flat_layers.dish_underside.v1`` (``dish``: the
+  dish's own frosted underside is the screen, so the acrylic base and the
+  water lie between it and the fish): 23 attributes with
+  ``formula_case = dish_underside``. Citrus evaluates its expression in a
+  fixed order with ``-ffp-contract=off``, so it is recomputed exactly too.
 
-Both cases keep revision 4's equalities against ``arena_config_json``, the
+Every case keeps revision 4's equalities against ``arena_config_json``, the
 chaser rows, ``/metadata/session`` and the rig pin. Enforcement-code change:
-a ``formula_id`` other than the two case ids now refuses
+a ``formula_id`` other than the case ids now refuses
 ``z_eff_formula_unknown`` (it refused ``z_eff_fixed_string:formula_id``).
 """
 
@@ -48,11 +53,12 @@ ARENA_CONFIG = "/geometry/calibration/arena_config_json"
 CHASER_STATES = "/components/chaser/states"
 HUNG_DISH = "citrus.z_eff.hung_dish_paraxial.v1"
 DISH_INSERT = "citrus.z_eff.paraxial_flat_layers.v1"
+DISH_UNDERSIDE = "citrus.z_eff.paraxial_flat_layers.dish_underside.v1"
 # Pairing revision 4's single formula; kept for its importers.
 FORMULA_ID = HUNG_DISH
 FILE_SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
-# Attributes both cases carry: the tank design, the rig pin and the arena.
+# Attributes every case carries: the tank design, the rig pin and the arena.
 _SHARED = {
     "formula_id": "str",
     "z_eff_mm": "f64",
@@ -133,6 +139,24 @@ CASES = {
             "formula_case": "dish_insert",
             "insert_thickness_mm_source": "hardware_library_part:dimensions.thickness",
             "screen_height_above_reference_mm_source": "derived:seat+dish base_thickness+insert thickness",
+            **_SHARED_FIXED,
+        },
+    ),
+    DISH_UNDERSIDE: FormulaCase(
+        DISH_UNDERSIDE,
+        "dish_underside",
+        {
+            **_SHARED,
+            "formula_case": "str",
+            "dish_part_id": "str",
+            "dish_part_file_sha256": "str",
+            "screen_height_above_reference_mm": "f64",
+            "screen_height_above_reference_mm_source": "str",
+        },
+        {
+            "formula_id": DISH_UNDERSIDE,
+            "formula_case": "dish_underside",
+            "screen_height_above_reference_mm_source": "rig_file:imaging_configurations.screen",
             **_SHARED_FIXED,
         },
     ),
@@ -217,7 +241,7 @@ def _check_record(group) -> ZEffRecord:
     require(len(group) == 0, "z_eff_group_not_attributes_only")
     attrs = group.attrs
     names = set(attrs)
-    # Dispatch first, so a dish_insert record never reports the other case's set.
+    # Dispatch first, so a record never reports another case's set.
     require("formula_id" in names, "z_eff_attribute_set_not_closed")
     formula = read_scalar_attr(attrs, "formula_id", "str", "z_eff")
     require(formula in CASES, "z_eff_formula_unknown")
@@ -233,7 +257,12 @@ def _check_record(group) -> ZEffRecord:
     }
     for name, expected in case.fixed_strings.items():
         require(values[name] == expected, f"z_eff_fixed_string:{name}")
-    for name in ("rig_file_sha256", "tank_design_file_sha256", "insert_part_file_sha256"):
+    for name in (
+        "rig_file_sha256",
+        "tank_design_file_sha256",
+        "insert_part_file_sha256",
+        "dish_part_file_sha256",
+    ):
         if name in case.attributes:
             require(FILE_SHA256.match(values[name]) is not None, f"z_eff_sha256_form:{name}")
     z = values["z_eff_mm"]
@@ -252,14 +281,16 @@ def _check_record(group) -> ZEffRecord:
             values["water_under_dish_mm"] == floor - values["dish_base_thickness_mm"],
             "z_eff_water_under_dish_not_derived",
         )
-    else:
-        # The hung-dish case keeps no range check on the revision.
-        if "rig_geometry_revision" in values:
-            require(
-                values["rig_geometry_revision"] >= 1,
-                "z_eff_attribute_value:rig_geometry_revision",
-            )
-        eye = values["eye_height_above_floor_mm"]
+        return ZEffRecord(formula, values)
+
+    # The hung-dish case keeps no range check on the revision.
+    if "rig_geometry_revision" in values:
+        require(
+            values["rig_geometry_revision"] >= 1,
+            "z_eff_attribute_value:rig_geometry_revision",
+        )
+    eye = values["eye_height_above_floor_mm"]
+    if formula == DISH_INSERT:
         insert = values["insert_thickness_mm"]
         require(insert > 0 and eye > insert, "z_eff_dish_insert_inputs_invalid")
         # One float64 subtraction and one cast (Citrus ComputeDishInsert):
@@ -272,6 +303,25 @@ def _check_record(group) -> ZEffRecord:
             z == float(np.float32(values["geometric_eye_to_image_mm"])),
             "z_eff_dish_insert_value_not_float32_of_geometric",
         )
+        return ZEffRecord(formula, values)
+
+    # dish_underside (Citrus ComputeDishFace): every step in float64, in the
+    # contract's order, from the record's own attrs; then one float32 cast.
+    base = values["dish_base_thickness_mm"]
+    water = values["refractive_index_water"]
+    acrylic = values["refractive_index_acrylic"]
+    require(
+        base > 0 and eye >= 0 and water > 0 and acrylic > 0,
+        "z_eff_dish_underside_inputs_invalid",
+    )
+    require(
+        values["geometric_eye_to_image_mm"] == base + eye,
+        "z_eff_dish_underside_geometric_not_derived",
+    )
+    require(
+        z == float(np.float32(eye + ((water / acrylic) * base))),
+        "z_eff_dish_underside_value_not_recomputed",
+    )
     return ZEffRecord(formula, values)
 
 
@@ -346,6 +396,7 @@ def validate_z_eff(h5, semantic_normalization_policy: object) -> float | None:
 __all__ = [
     "CASES",
     "DISH_INSERT",
+    "DISH_UNDERSIDE",
     "GROUP",
     "HUNG_DISH",
     "ZEffRecord",
