@@ -525,7 +525,7 @@ def test_carry_refuses_a_before_stat_the_digest_is_not_bound_to(tmp_path, reads)
         assert memo.carry(before, (root / rel).lstat(), rel) is False
         unknown = (root / "b.json").lstat()
         assert memo.carry(unknown, unknown, "b.json") is False
-        assert memo.not_carried == 2
+        assert memo.not_carried == 1  # an inode that was never memoized is not an anomaly
         transfer.file_ref(root, rel)
     assert reads == ["a.json", "a.json"]
     assert transfer.carry_digest(before, before, rel) is False  # no memo: nothing to carry

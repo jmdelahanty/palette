@@ -28,7 +28,7 @@ Performance optimization with one explicitly stated change of residual trust (be
 | When it is refused | No entry, entry bound to a different signature than `before`, or `after` differs from `before` in device, inode, size or mtime | Each of these means something other than our own operation happened; the next check reads the file in full, as today. Refusal here never raises. |
 | Call sites | `_materialize_file`: after `os.link` and after `_make_sealed_media_read_only`, and on the replay path after the mode change. `finalize_transfer_staging`: around `_retire_source_file`, observing a surviving organized copy. | These are the only places the job itself moves an inventory inode's ctime. |
 | Cross-filesystem copy | Not carried | A new inode; its bytes are read, as before. |
-| Reporting | `carried` and `not_carried` counters in the memo report (job status `execution.digest_memo`) | So the drop in `misses`/`unsettled` is explained, and `not_carried > 0` on a live job flags something touching staged files. |
+| Reporting | `carried` and `not_carried` counters in the memo report (job status `execution.digest_memo`) | So the drop in `misses`/`unsettled` is explained. `not_carried` counts only memoized inodes whose stat changed in a way the job did not make, so `not_carried > 0` on a live job flags something touching staged files; inodes that were never memoized (sealer-attested media, files unsettled when read) are not counted. |
 
 ## Residual trust, stated
 
@@ -47,7 +47,17 @@ The memo's accepted limit (2026-10-07 option A, PR #430) is a rewrite within the
 
 ## Measured effect
 
-See the bench section appended below once the replay run completes.
+Replay bench (hard-linked rebuild of 2026_11_05_17_00_17, 257 inventory files, 2 cameras, one job each on the workstation; staging left to settle 6 s after the rebuild, as live staging always has). Memo counters are the job status `execution.digest_memo`.
+
+| Branch | wall | user+sys CPU | hits | misses | unsettled (files) | carried |
+|---|---|---|---|---|---|---|
+| main 00b68060 (#515 + #516) | 191.5 s | 317 s | 22,485 | 2,114 | 1,431 (251) | n/a |
+| this branch | 167.7 s | 300 s | 24,332 | 267 | 14 (9) | 1,689 |
+
+- Misses fall from 2,114 to 267: 241 are the plan-time read of each non-attested file, the rest are the job's own index, receipt and clip-projection files hashed after they were written. The remaining 14 unsettled entries are those same job-written files; no inventory file is unsettled.
+- Wall time falls by 24 s on a 2-camera delivery, within the 25 s estimated in the #515 note for the hashing removed; the live 4-arena delivery links 161 session-level files four times, so the saving there should be at least this.
+- Before the branch count was fixed, 48 non-carries appeared per run: the 16 sealer-attested media files times their three own operations (link, chmod, retirement unlink). They are never memoized, so there was nothing to carry; they are no longer counted.
+- A first run without the 6 s settle (staging rebuilt seconds before the import) showed 140 unsettled on 133 files for this branch and 1,669 for main: files younger than the settle window at plan time cannot be memoized or carried, as designed. Live staging is hours old at intake.
 
 ## Handoff
 

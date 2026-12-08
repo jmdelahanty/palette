@@ -354,7 +354,8 @@ class _DigestMemo:
         # Pauses taken by :func:`wait_until_settled`, in seconds.
         self.settle_waits: list[dict[str, Any]] = []
         # Entries carried across this process's own link/unlink/chmod, and
-        # the operations after which nothing could be carried.
+        # the memoized entries that could not be carried because the inode
+        # had changed in a way this process did not make.
         self.carried = 0
         self.not_carried = 0
 
@@ -431,7 +432,11 @@ class _DigestMemo:
         rebound = _stat_signature(after)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None or entry[0] != signature or not same_inode:
+            if entry is None:
+                # Nothing to carry: the file was never memoized (attested by
+                # the sealer, or unsettled when it was read).
+                return False
+            if entry[0] != signature or not same_inode:
                 self.not_carried += 1
                 _log.debug("digest not carried across own operation: %s", label)
                 return False
