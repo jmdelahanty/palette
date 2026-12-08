@@ -329,7 +329,9 @@ class _DigestMemo:
     mtime and ctime are the ones recorded when its bytes were read. A ctime
     cannot be set from user space, so any rewrite, truncation, replacement,
     permission change or new hard link invalidates the entry and the file is
-    read again in full. Nothing is persisted: a new process starts empty.
+    read again in full. The one exception is a link, unlink or mode change
+    this process made itself and observed on both sides (:meth:`carry`).
+    Nothing is persisted: a new process starts empty.
     """
 
     def __init__(self) -> None:
@@ -351,6 +353,10 @@ class _DigestMemo:
         self.frame_map_unsettled = 0
         # Pauses taken by :func:`wait_until_settled`, in seconds.
         self.settle_waits: list[dict[str, Any]] = []
+        # Entries carried across this process's own link/unlink/chmod, and
+        # the operations after which nothing could be carried.
+        self.carried = 0
+        self.not_carried = 0
 
     def note_settle_wait(self, seconds: float, label: str) -> None:
         with self._lock:
@@ -389,7 +395,52 @@ class _DigestMemo:
                 },
                 "settle_wait_s": sum(wait["waited_s"] for wait in self.settle_waits),
                 "settle_waits": list(self.settle_waits),
+                "carried": self.carried,
+                "not_carried": self.not_carried,
             }
+
+    def carry(self, before: os.stat_result, after: os.stat_result, label: str = "") -> bool:
+        """Carry an inode's entries across this process's own link, unlink or chmod.
+
+        Linking or unlinking a name and changing the mode move an inode's
+        ctime (and its link count or mode) but never its bytes. ``before`` is
+        the stat taken right after the file was verified and immediately
+        before the operation; ``after`` is the stat of the same inode right
+        after it. When ``before`` is exactly the signature the digest (and any
+        frame maps) are bound to, and ``after`` is the same inode with the same
+        size and mtime, the entries are rebound to ``after``, so the checks that
+        follow are hits instead of full reads. Anything else leaves the
+        entries alone and the next pass reads the file again.
+
+        Residual trust: a rewrite of the inode between ``before`` and the
+        operation that also restores the mtime would be carried. That needs
+        write permission on the staged file and a race within the gap, the
+        same adversary the settle window already concedes for a same-tick
+        rewrite; it is not caught by this method, where a full read after the
+        operation would have caught it.
+        """
+
+        key = (before.st_dev, before.st_ino)
+        same_inode = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        )
+        signature = _stat_signature(before)
+        rebound = _stat_signature(after)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry[0] != signature or not same_inode:
+                self.not_carried += 1
+                _log.debug("digest not carried across own operation: %s", label)
+                return False
+            self._entries[key] = (rebound, entry[1])
+            for frame_key, (bound, mapping) in list(self._frame_maps.items()):
+                if frame_key[:2] == key and bound == signature:
+                    self._frame_maps[frame_key] = (rebound, mapping)
+            self.carried += 1
+            return True
 
     def lookup_frame_map(self, info: os.stat_result, key: tuple) -> dict | None:
         signature = _stat_signature(info)
@@ -484,6 +535,13 @@ def wait_until_settled(newest_ctime_ns: int, label: str = "") -> float:
 
 _log = logging.getLogger(__name__)
 _digest_memo_state = threading.local()
+
+
+def carry_digest(before: os.stat_result, after: os.stat_result, label: str = "") -> bool:
+    """:meth:`_DigestMemo.carry` on the active memo; ``False`` outside one."""
+
+    memo = active_digest_memo()
+    return memo is not None and memo.carry(before, after, label)
 
 
 def active_digest_memo() -> _DigestMemo | None:

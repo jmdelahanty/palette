@@ -919,19 +919,31 @@ def _materialize_file(
 
     Returns the destination's final stat; its ctime is when this call last
     touched the inode (a fresh link or mode change), or older on a replay.
+
+    Under a digest memo the file is read once, here or when it was planned.
+    The link and the mode change move the inode's ctime, which would void the
+    memo's binding; each is observed on both sides and the verified digest is
+    carried across it (:func:`recording_transfer_snapshot.carry_digest`), so
+    the post-link check and the checks before further links of the same inode
+    are stat-identity hits. A cross-filesystem copy is a new inode and is read.
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
     _directory_identity(destination.parent)
     if destination.exists() or destination.is_symlink():
         _matches_file(destination.parent, destination.name, expected, identity)
+        observed = destination.lstat()
         _make_sealed_media_read_only(destination)
-        return destination.lstat()
+        final = destination.lstat()
+        _transfer_snapshot.carry_digest(observed, final, destination.name)
+        return final
     _matches_file(source.parent, source.name, expected, identity)
+    observed: os.stat_result | None = source.lstat()
     try:
         os.link(source, destination, follow_symlinks=False)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
+        observed = None
         # A unique temporary belongs to this invocation only. Never overwrite
         # or remove a pre-existing destination on failure or retry.
         temporary = None
@@ -949,10 +961,17 @@ def _materialize_file(
         finally:
             if temporary is not None:
                 temporary.unlink()
+    if observed is not None:
+        linked = destination.lstat()
+        _transfer_snapshot.carry_digest(observed, linked, destination.name)
+        observed = linked
     # Before the final check, so a linked copy can be proven by identity.
     _make_sealed_media_read_only(destination)
+    final = destination.lstat()
+    if observed is not None:
+        _transfer_snapshot.carry_digest(observed, final, destination.name)
     _matches_file(destination.parent, destination.name, expected, identity)
-    return destination.lstat()
+    return final
 
 
 def _verify_materialized_files(
@@ -1656,12 +1675,21 @@ def finalize_transfer_staging(
                 )
                 _matches_file(parent, target["relative_path"], item["source"], identity)
             if relative in current_files:
+                # Unlinking the staged name moves the shared inode's ctime;
+                # observe a surviving copy on both sides so the final check
+                # keeps the verified digest.
+                first = item["destinations"][0]
+                survivor = (
+                    _parent_directory(plan, first["recording_id"]) / first["relative_path"]
+                )
+                observed = survivor.lstat()
                 _retire_source_file(
                     source / relative,
                     item["source"],
                     state["retirement_files"][relative],
                     identity=identity,
                 )
+                _transfer_snapshot.carry_digest(observed, survivor.lstat(), relative)
             # Missing pending member covers unlink-success/journal-write-failure.
             # It is acknowledged only after all declared copies were rechecked.
             state["retired_files"].append(relative)
