@@ -15,7 +15,10 @@ agent-contracts ``citrus-palette/unified_h5_admission_v8.json`` (merge
 
 Every rule refuses the whole file (fail closed): no row is skipped, repaired
 or admitted on its own. A rule whose inputs are absent or unreadable refuses
-with that rule's code.
+with that rule's code. One exception, by Jeremy's 2026-12-08 decision
+(agent-contracts #155): under bindings older than ``sham_ring_v1``,
+``protocol_chaser_count_semantic_differs`` admits the file and is returned as
+an admission flag.
 
 The ``details_json`` ``chaser_role`` is an admission-checked copy of the
 sealed role, never the authority: a consumer of chaser rows, chase trials or
@@ -217,8 +220,11 @@ def validate_semantic_v7_catalog(h5, binding: Mapping) -> str | None:
     return policy
 
 
-def validate_chaser_count_cap(h5, binding: Mapping) -> None:
+def validate_chaser_count_cap(h5, binding: Mapping) -> tuple[str, ...]:
     """``versions.chaser_count_cap`` with the enforcement the binding permits.
+
+    Returns the admission flags it raises: empty, or
+    ``(protocol_chaser_count_semantic_differs,)``.
 
     Under ``sham_ring_v1`` all three codes are enforced. Under older
     bindings the contract makes them an enforcement correction gated on a
@@ -226,24 +232,29 @@ def validate_chaser_count_cap(h5, binding: Mapping) -> None:
     than 16 chasers, so ``protocol_chaser_count_exceeds_rendered_16`` is
     enforced on every binding. On 2026-12-05 he decided not to refuse older
     recordings for ``protocol_chaser_count_unknown``, so it is enforced only
-    under ``sham_ring_v1``. ``protocol_chaser_count_semantic_differs`` on older
-    files still waits for the census or his decision.
+    under ``sham_ring_v1``. On 2026-12-08 he decided on
+    ``protocol_chaser_count_semantic_differs`` for older recordings: "don't
+    refuse so long as its noted" (agent-contracts #155). Under older bindings
+    a chaser step that fails the same test is admitted and the code is
+    returned once, with no detail, however many steps fail. A missing
+    semantic identity step list fails that test for every chaser step with a
+    known count. A step whose count is unknown is not tested. A file without
+    the semantic dataset raises no flag here; the protocol contract refuses it.
     """
 
     sham_ring = binding.get("catalog") == SHAM_RING_CATALOG
     if not sham_ring and TRIAL_INDEX_JSON not in h5:
-        return
+        return ()
     trial_index = read_json(h5, TRIAL_INDEX_JSON)
     steps = trial_index.get("steps")
     if not isinstance(steps, list):
         require(not sham_ring, f"{COUNT_UNKNOWN}:steps")
-        return
+        return ()
     semantic_steps = None
     if sham_ring:
-        semantic = read_json(h5, SEMANTIC_JSON)
-        identity = semantic.get("identity")
-        semantic_steps = identity.get("steps") if isinstance(identity, Mapping) else None
+        semantic_steps = _semantic_identity_steps(h5)
         require(isinstance(semantic_steps, list), f"{COUNT_SEMANTIC_DIFFERS}:identity_steps")
+    differs = False
     for position, step in enumerate(steps):
         if not isinstance(step, Mapping) or step.get("stimulus_family") != "chaser":
             continue
@@ -258,17 +269,38 @@ def validate_chaser_count_cap(h5, binding: Mapping) -> None:
         count = len(chasers)
         require(count <= MAX_RENDERED_CHASERS, f"{COUNT_EXCEEDS}:step={position}:chasers={count}")
         if not sham_ring:
+            if differs or SEMANTIC_JSON not in h5:
+                continue
+            if semantic_steps is None:
+                semantic_steps = _semantic_identity_steps(h5)
+            differs = not _semantic_step_counts(semantic_steps, position, count)
             continue
-        semantic_step = semantic_steps[position] if position < len(semantic_steps) else None
-        parameters = semantic_step.get("parameters") if isinstance(semantic_step, Mapping) else None
-        recorded = parameters.get("chasers") if isinstance(parameters, Mapping) else None
         require(
-            isinstance(parameters, Mapping)
-            and parameters.get("type") == CHASER_PARAMS_TYPE
-            and isinstance(recorded, list)
-            and len(recorded) == count,
+            _semantic_step_counts(semantic_steps, position, count),
             f"{COUNT_SEMANTIC_DIFFERS}:step={position}",
         )
+    return (COUNT_SEMANTIC_DIFFERS,) if differs else ()
+
+
+def _semantic_identity_steps(h5) -> object:
+    identity = read_json(h5, SEMANTIC_JSON).get("identity")
+    return identity.get("steps") if isinstance(identity, Mapping) else None
+
+
+def _semantic_step_counts(semantic_steps: object, position: int, count: int) -> bool:
+    """The recorded semantic identity step names ``count`` chasers."""
+
+    if not isinstance(semantic_steps, list) or position >= len(semantic_steps):
+        return False
+    semantic_step = semantic_steps[position]
+    parameters = semantic_step.get("parameters") if isinstance(semantic_step, Mapping) else None
+    recorded = parameters.get("chasers") if isinstance(parameters, Mapping) else None
+    return (
+        isinstance(parameters, Mapping)
+        and parameters.get("type") == CHASER_PARAMS_TYPE
+        and isinstance(recorded, list)
+        and len(recorded) == count
+    )
 
 
 # --- revision 8: runtime rules -------------------------------------------------------
