@@ -54,7 +54,7 @@ from .extractors.acquisition_video_streams import (
 from .extractors.realtime_products import extract_realtime_product_rows
 from .extractors.orientation_status import extract_recording_orientation_status
 from .extractors.snapshot_camera import camera_provenance_fields, snapshot_camera_metadata
-from fisheye.shared.recording_dish_design import recording_dish_design
+from fisheye.shared.recording_dish_design import recording_dish_design_and_correction
 from .extractors.chaser_metadata import extract_recording_chaser_metadata
 from .extractors.stimulus_metadata import extract_stimulus_metadata
 from .extractors.crop import _extract_crop_quality_rows
@@ -763,6 +763,9 @@ def _extract_recording_context(
         stimulus_runs_available = context.get("stimulus_runs_available")
 
     declared_dish = first_text("dish_design") or _decode_attr(acquisition.get("dish_design"))
+    dish_design, dish_design_correction_id = recording_dish_design_and_correction(
+        recording_path, first_text("camera_id"), declared=declared_dish
+    )
     return {
         "recording_id": str(recording_id),
         "session_uuid": metadata.session_uuid or first_text("session_uuid", "session_id"),
@@ -782,7 +785,8 @@ def _extract_recording_context(
         "camera_id": first_text("camera_id"),
         "canvas_name": first_text("canvas_name"),
         "protocol_name": (first_text("protocol_name", "protocol_name_from_definition") or protocol_name),
-        "dish_design": recording_dish_design(recording_path, first_text("camera_id"), declared=declared_dish),
+        "dish_design": dish_design,
+        "dish_design_correction_id": dish_design_correction_id,
         "context_source": first_text("context_source"),
         "recording_context_schema_version": _optional_int(first_text("recording_context_schema_version")),
         "recording_intent": first_text("recording_intent"),
@@ -2580,6 +2584,7 @@ class Registry(
         recording_context_schema_version: Optional[int] = None,
         recording_intent: Optional[str] = None,
         data_origin: Optional[str] = None,
+        dish_design_correction_id: Optional[str] = None,
     ) -> None:
         now = _utc_now()
         payload = {
@@ -2606,6 +2611,7 @@ class Registry(
             "recording_context_schema_version": recording_context_schema_version,
             "recording_intent": recording_intent,
             "data_origin": data_origin,
+            "dish_design_correction_id": dish_design_correction_id,
             "created_utc": now,
             "updated_utc": now,
         }
@@ -2621,7 +2627,7 @@ class Registry(
                 rig_id, arena_id, camera_id, canvas_name,
                 protocol_name, dish_design, context_source,
                 recording_context_schema_version, recording_intent, data_origin,
-                created_utc, updated_utc
+                dish_design_correction_id, created_utc, updated_utc
             )
             VALUES (
                 :recording_id, :session_uuid, :recording_name, :recording_path, :started_utc,
@@ -2631,7 +2637,7 @@ class Registry(
                 :rig_id, :arena_id, :camera_id, :canvas_name,
                 :protocol_name, :dish_design, :context_source,
                 :recording_context_schema_version, :recording_intent, :data_origin,
-                :created_utc, :updated_utc
+                :dish_design_correction_id, :created_utc, :updated_utc
             )
             ON CONFLICT(recording_id) DO UPDATE SET
                 session_uuid=COALESCE(excluded.session_uuid, recordings.session_uuid),
@@ -2664,6 +2670,11 @@ class Registry(
                 canvas_name=COALESCE(excluded.canvas_name, recordings.canvas_name),
                 protocol_name=COALESCE(excluded.protocol_name, recordings.protocol_name),
                 dish_design=COALESCE(excluded.dish_design, recordings.dish_design),
+                -- The correction travels with the dish design it was resolved with.
+                dish_design_correction_id=CASE
+                    WHEN excluded.dish_design IS NOT NULL THEN excluded.dish_design_correction_id
+                    ELSE recordings.dish_design_correction_id
+                END,
                 context_source=COALESCE(excluded.context_source, recordings.context_source),
                 recording_context_schema_version=COALESCE(
                     excluded.recording_context_schema_version,

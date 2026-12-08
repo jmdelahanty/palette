@@ -166,6 +166,17 @@ def recording_dish_design_correction(
     return _resolve(recording_dir, camera_id, declared=None)[1]
 
 
+def recording_dish_design_and_correction(
+    recording_dir: Path | str | None,
+    camera_id: Optional[str],
+    *,
+    declared: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """``(recording_dish_design(...), recording_dish_design_correction(...))`` in one read."""
+
+    return _resolve(recording_dir, camera_id, declared=declared)
+
+
 def _resolve(
     recording_dir: Path | str | None,
     camera_id: Optional[str],
@@ -238,5 +249,6 @@ __all__ = [
     "CORRECTIONS_PATH",
     "GEOMETRY_CONTRACT_RELATIVE",
     "recording_dish_design",
+    "recording_dish_design_and_correction",
     "recording_dish_design_correction",
 ]
