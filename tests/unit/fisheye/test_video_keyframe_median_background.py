@@ -147,7 +147,7 @@ def test_the_median_of_the_sampled_keyframes_is_published(tmp_path: Path, monkey
         lambda path: {"pix_fmt": "yuvj420p", "width": SHAPE[1], "height": SHAPE[0], "nb_frames": FRAMES},
     )
 
-    def fake_decode(video_path, *, declared_keyframes, wanted, shape_hw, threads=4):
+    def fake_decode(video_path, *, declared_keyframes, wanted, shape_hw, threads=4, report=None):
         return np.stack([_frame(index) for index in wanted]), "sha256:" + "ab" * 32
 
     monkeypatch.setattr(stage, "decode_keyframes", fake_decode)
@@ -244,7 +244,7 @@ def _fake_video(monkeypatch, *, pix_fmt: str = "yuvj420p") -> None:
         lambda path: {"pix_fmt": pix_fmt, "width": SHAPE[1], "height": SHAPE[0], "nb_frames": FRAMES},
     )
 
-    def fake_decode(video_path, *, declared_keyframes, wanted, shape_hw, threads=4):
+    def fake_decode(video_path, *, declared_keyframes, wanted, shape_hw, threads=4, report=None):
         return np.stack([_frame(index) for index in wanted]), "sha256:" + "cd" * 32
 
     monkeypatch.setattr(stage, "decode_keyframes", fake_decode)
@@ -312,3 +312,145 @@ def test_import_skips_a_recording_with_fewer_than_three_keyframes(tmp_path: Path
 
     assert result == {"status": "skipped", "reason": "too_few_keyframes", "declared_keyframe_count": 2}
     assert "background_runs" not in root
+
+
+# --- Seeking to each wanted keyframe (one input seek each) -------------------
+
+
+def _gop_video(tmp_path: Path, *, bframes: int = 0) -> tuple[Path, list[int]]:
+    """An MPEG-4 video with predicted frames between keyframes, and its keyframe indices."""
+
+    video = tmp_path / f"gop_bf{bframes}.mp4"
+    raw = b"".join(_frame(i).tobytes() for i in range(FRAMES))
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray",
+            "-s", f"{SHAPE[1]}x{SHAPE[0]}", "-r", "30", "-i", "-",
+            "-c:v", "mpeg4", "-q:v", "2", "-g", str(GOP), "-bf", str(bframes), "-pix_fmt", "yuv420p", str(video),
+        ],
+        input=raw,
+        check=True,
+    )
+    flags = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,flags",
+         "-of", "csv=p=0", str(video)],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    pts = sorted((int(line.split(",")[0]), "K" in line.split(",")[1]) for line in flags)
+    keyframes = [index for index, (_, key) in enumerate(pts) if key]
+    assert len(pts) == FRAMES and 1 < len(keyframes) < FRAMES  # predicted frames exist
+    return video, keyframes
+
+
+def _streamed(video: Path, declared: list[int], wanted: list[int], monkeypatch) -> str:
+    with monkeypatch.context() as patch:
+        patch.setattr(stage, "video_track_sync_samples", lambda path: (_ for _ in ()).throw(ValueError("forced")))
+        report: dict = {}
+        _, digest = stage.decode_keyframes(video, declared_keyframes=declared, wanted=wanted, shape_hw=SHAPE, report=report)
+    assert report["decoder"] == stage.STREAM_DECODER
+    return digest
+
+
+@needs_ffmpeg
+def test_the_mp4_index_gives_each_keyframes_timestamp(tmp_path: Path) -> None:
+    from fisheye.diagnostics.video.container import video_track_sync_samples
+
+    video, keyframes = _gop_video(tmp_path)
+    probed = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,flags",
+         "-of", "csv=p=0", str(video)],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    key_pts = sorted(int(line.split(",")[0]) for line in probed if "K" in line.split(",")[1])
+    time_base = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=time_base",
+         "-of", "csv=p=0", str(video)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    index = video_track_sync_samples(video)
+
+    assert list(index.sync_sample_pts) == key_pts
+    assert time_base == f"1/{index.timescale}"
+
+
+@needs_ffmpeg
+def test_seeking_decodes_the_same_pictures_as_streaming(tmp_path: Path, monkeypatch) -> None:
+    video, keyframes = _gop_video(tmp_path)
+    wanted = [keyframes[0], keyframes[len(keyframes) // 2], keyframes[-1]]
+    report: dict = {}
+
+    stack, digest = stage.decode_keyframes(
+        video, declared_keyframes=keyframes, wanted=wanted, shape_hw=SHAPE, report=report
+    )
+
+    assert report == {"decoder": stage.SEEK_DECODER}
+    assert digest == _streamed(video, keyframes, wanted, monkeypatch)
+    for row, index in enumerate(wanted):
+        assert abs(int(stack[row][40, 60]) - int(_frame(index)[40, 60])) <= 3
+
+
+@needs_ffmpeg
+def test_a_seek_that_decodes_another_frame_falls_back_to_streaming(tmp_path: Path, monkeypatch) -> None:
+    """An index pointing between keyframes makes the seek land on a later one: refused, then streamed."""
+
+    from fisheye.diagnostics.video import container
+
+    video, keyframes = _gop_video(tmp_path)
+    real = container.video_track_sync_samples(video)
+    step = (real.sync_sample_pts[1] - real.sync_sample_pts[0]) // GOP
+    shifted = container.VideoTrackSyncSamples(
+        timescale=real.timescale, sync_sample_pts=tuple(pts + step for pts in real.sync_sample_pts)
+    )
+    monkeypatch.setattr(stage, "video_track_sync_samples", lambda path: shifted)
+    wanted = [keyframes[1], keyframes[-1]]
+    report: dict = {}
+
+    _, digest = stage.decode_keyframes(video, declared_keyframes=keyframes, wanted=wanted, shape_hw=SHAPE, report=report)
+
+    assert report["decoder"] == stage.STREAM_DECODER
+    assert report["decoder_fallback_reason"].startswith("seek: seeking to pts")
+    monkeypatch.undo()
+    assert digest == _streamed(video, keyframes, wanted, monkeypatch)
+
+
+@needs_ffmpeg
+def test_a_video_with_composition_offsets_is_streamed(tmp_path: Path) -> None:
+    video, keyframes = _gop_video(tmp_path, bframes=2)
+    report: dict = {}
+
+    stack, _ = stage.decode_keyframes(
+        video, declared_keyframes=keyframes, wanted=keyframes[:3], shape_hw=SHAPE, report=report
+    )
+
+    assert report["decoder"] == stage.STREAM_DECODER
+    # B-frames give the track an edit list and composition offsets; this stage streams such files.
+    assert report["decoder_fallback_reason"].startswith("index: ")
+    for row, index in enumerate(keyframes[:3]):
+        assert abs(int(stack[row][40, 60]) - int(_frame(index)[40, 60])) <= 3
+
+
+@needs_ffmpeg
+def test_an_index_with_fewer_keyframes_than_declared_is_refused_without_decoding(
+    tmp_path: Path, monkeypatch
+) -> None:
+    video, keyframes = _gop_video(tmp_path)
+    declared = keyframes + [FRAMES + GOP * k for k in range(1, 4)]  # three keyframes the video lacks
+    monkeypatch.setattr(stage, "_stream_keyframes", lambda *a, **k: pytest.fail("streamed"))
+    monkeypatch.setattr(stage, "_decode_one_keyframe", lambda *a, **k: pytest.fail("seeked"))
+
+    with pytest.raises(RuntimeError, match=rf"decoding stopped at keyframe {len(keyframes)} of {len(declared)} needed \(the MP4 index holds {len(keyframes)} "):
+        stage.decode_keyframes(video, declared_keyframes=declared, wanted=[declared[-1]], shape_hw=SHAPE)
+
+
+@needs_ffmpeg
+def test_the_published_run_records_the_decoder_it_used(tmp_path: Path) -> None:
+    recording_dir = _recording(tmp_path, with_video=True)
+
+    result = stage.compute_recording(recording_dir, count=5)
+
+    published = zarr.open_group(str(recording_dir / "zarr" / "rec_analysis.zarr"), mode="r", use_consolidated=True)
+    source = published["background_runs"][result["run_name"]].attrs["video_keyframe_median"]
+    assert source["decoder"] == stage.SEEK_DECODER
+    assert "decoder_fallback_reason" not in source
+    assert source["decoded_keyframes_sha256"] == result["decoded_keyframes_sha256"]
