@@ -380,7 +380,9 @@ def build_dataset(plan, output_path):
             zarr_purpose="training",
             recording_id=source["identity"]["recording_id"],
             stage_selector_eligible=False,
-            training_eligible=False,
+            # Palette's existing lifecycle attr for training artifacts under
+            # review; the store is not training data until that review is done.
+            training_artifact_status="review_active",
             mask_review_dataset_schema=SCHEMA,
             source_zarr_path=source["identity"]["path"],
             plan=plan,
@@ -658,11 +660,15 @@ def validate_dataset(path):
         root[f"subject_mask_runs/{SUBJECT_RUN}/frame_indices"][:],
     ):
         raise ValueError("Crop/mask frame identities differ")
-    if (
-        root.attrs.get("training_eligible") is not False
-        or root.attrs.get("stage_selector_eligible") is not False
-    ):
-        raise ValueError("Review dataset must remain training and selector ineligible")
+    if root.attrs.get("stage_selector_eligible") is not False:
+        raise ValueError("Review dataset must remain selector ineligible")
+    status = root.attrs.get("training_artifact_status")
+    # v1 stores (2026-10-14) predate the lifecycle attr and carry none.
+    if root.attrs.get("mask_review_dataset_schema") == SCHEMA and status not in {
+        "review_active",
+        "review_complete",
+    }:
+        raise ValueError("Review dataset must be review_active or review_complete")
     if "raw_video/images_full" in root:
         frames = np.asarray(
             root[f"crop_runs/{CROP_RUN}/frame_indices"][:], dtype=np.int64
@@ -674,7 +680,11 @@ def validate_dataset(path):
             acquisition[frames], root[f"crop_runs/{CROP_RUN}/source_frame_indices"][:]
         ):
             raise ValueError("Full-frame and crop acquisition identities differ")
-    return {"row_count": n, "seed_payloads_valid": True, "training_eligible": False}
+    return {
+        "row_count": n,
+        "seed_payloads_valid": True,
+        "training_artifact_status": status,
+    }
 
 
 def main(argv=None):

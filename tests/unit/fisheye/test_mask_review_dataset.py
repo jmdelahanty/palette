@@ -86,7 +86,10 @@ def test_build_preserves_pixels_rows_and_opens_unpatched_editor(source, tmp_path
     original = zarr.open_group(str(source), mode="r", use_consolidated=False)
     assert r.attrs["recording_id"] == "recording-a"
     assert r.attrs["stage_selector_eligible"] is False
-    assert r.attrs["training_eligible"] is False
+    assert r.attrs["training_artifact_status"] == "review_active"
+    # The store-level flag of the v1 stores is gone: that name means a
+    # per-row keypoint flag elsewhere in Palette.
+    assert "training_eligible" not in r.attrs
     assert r["crop_runs/review_crops/frame_indices"][:].tolist() == [11, 41, 89]
     np.testing.assert_array_equal(
         r["subject_mask_runs/review_seeds/masks_roi"][:],
@@ -522,6 +525,19 @@ def test_october_v1_stores_still_validate_and_unknown_schemas_do_not(source, tmp
     build_dataset(plan(source), output)
     root = zarr.open_group(str(output), mode="a", use_consolidated=False)
     assert root.attrs["mask_review_dataset_schema"] == "palette.mask_review_dataset.v2"
+    assert validate_dataset(output)["training_artifact_status"] == "review_active"
+    # A reviewed store may move on to review_complete; nothing else is allowed.
+    root.attrs["training_artifact_status"] = "review_complete"
+    assert validate_dataset(output)["row_count"] == 3
+    root.attrs["training_artifact_status"] = "complete"
+    with pytest.raises(ValueError, match="review_active or review_complete"):
+        validate_dataset(output)
+    root.attrs["stage_selector_eligible"] = True
+    with pytest.raises(ValueError, match="selector ineligible"):
+        validate_dataset(output)
+    root.attrs["stage_selector_eligible"] = False
+    # A v1 store has no lifecycle attr and still validates.
+    del root.attrs["training_artifact_status"]
     root.attrs["mask_review_dataset_schema"] = "palette.mask_review_dataset.v1"
     assert validate_dataset(output)["row_count"] == 3
     root.attrs["mask_review_dataset_schema"] = "palette.mask_review_dataset.v3"
