@@ -2197,7 +2197,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-792a566fe7d7acae"
+            "schema-writer-be3e99797c269b34"
           ],
           "shape": "(int(row_count), metric_count)"
         },
@@ -2222,7 +2222,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-dd956b74de1fa2c6"
+            "schema-writer-f185e9df3eed022b"
           ],
           "shape": "(int(row_count), metric_count)"
         },
@@ -2247,7 +2247,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-9d1353a97619c5b9"
+            "schema-writer-ee3b8c90c17b196a"
           ],
           "shape": "(int(row_count), metric_count)"
         },
@@ -36946,8 +36946,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/pose/metric_schema.py",
-      "line": 215,
-      "occurrence_id": "schema-writer-dd956b74de1fa2c6",
+      "line": 240,
+      "occurrence_id": "schema-writer-f185e9df3eed022b",
       "path_pattern": "<run_group>/derived_metric_values",
       "required": null,
       "shape_expression": "(int(row_count), metric_count)",
@@ -36959,7 +36959,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-558e2d3a336f6f7a"
+      "writer_site_id": "writer-5d0bd26fae77da5d"
     },
     {
       "access_pattern": "unclassified",
@@ -36980,8 +36980,8 @@
       "dtype_expression": "'f4'",
       "dynamic_name": false,
       "file": "src/fisheye/pose/metric_schema.py",
-      "line": 223,
-      "occurrence_id": "schema-writer-9d1353a97619c5b9",
+      "line": 248,
+      "occurrence_id": "schema-writer-ee3b8c90c17b196a",
       "path_pattern": "<run_group>/derived_metric_values_norm",
       "required": null,
       "shape_expression": "(int(row_count), metric_count)",
@@ -36993,7 +36993,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-277d13b65807644f"
+      "writer_site_id": "writer-bb7791cd592de20b"
     },
     {
       "access_pattern": "unclassified",
@@ -37014,8 +37014,8 @@
       "dtype_expression": "'bool'",
       "dynamic_name": false,
       "file": "src/fisheye/pose/metric_schema.py",
-      "line": 231,
-      "occurrence_id": "schema-writer-792a566fe7d7acae",
+      "line": 256,
+      "occurrence_id": "schema-writer-be3e99797c269b34",
       "path_pattern": "<run_group>/derived_metric_valid",
       "required": null,
       "shape_expression": "(int(row_count), metric_count)",
@@ -37027,7 +37027,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-974de01a8175a3ad"
+      "writer_site_id": "writer-e3c03ab782934b6d"
     },
     {
       "access_pattern": "unclassified",
@@ -75563,7 +75563,7 @@
     "parsed_writer_candidate_module_count": 413,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 636,
-    "scanned_python_module_count": 1842,
+    "scanned_python_module_count": 1847,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 56,
       "exact": 20,

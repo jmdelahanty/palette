@@ -21,7 +21,11 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import numpy as np
 import zarr
 
-from fisheye.shared.roi_pixel_contract import flat_cache_pixel_contract_for_backend
+from fisheye.shared.composite_crop import COMPOSITE_CROP_STORAGE_MODE
+from fisheye.shared.roi_pixel_contract import (
+    flat_cache_pixel_contract_for_backend,
+    normalize_pixel_contract,
+)
 from fisheye.shared.zarr.crop_consumer import (
     authoritative_crop_roi_pixel_contract,
     build_crop_run_reference,
@@ -32,6 +36,13 @@ FLAT_ROI_CACHE_SCHEMA = "palette_roi_cache_flat_bin_v1"
 FLAT_ROI_CACHE_LAYOUT = "flat_bin_v1"
 FLAT_ROI_CACHE_PROGRESS_SCHEMA = "palette_roi_cache_flat_bin_progress_v1"
 FLAT_ROI_CACHE_DECODE_BACKENDS = ("auto", "read_slice", "pynvvc_luma")
+# Generic contract name that read_slice manifests recorded before they
+# recorded the exact CropImageSource contract. It does not identify which
+# live reader produced geometry-only pixels.
+LEGACY_READ_SLICE_PIXEL_CONTRACT_NAME = "crop_image_source_uint8_grayscale"
+_PIXEL_STORED_CROP_STORAGE_MODES = frozenset(
+    {"materialized", COMPOSITE_CROP_STORAGE_MODE}
+)
 
 
 class FlatRoiCacheArray:
@@ -425,6 +436,17 @@ def build_flat_roi_cache(
                 expected_crop_run=source.crop_run_name,
                 expected_shape=source.shape,
             )
+            _require_reusable_manifest_pixel_contract(
+                manifest,
+                source=source,
+                manifest_path=resolved_manifest_path,
+                expected_contract=_flat_cache_pixel_contract(
+                    source,
+                    decode_backend_effective=_effective_decode_backend(
+                        _plan_flat_cache_decode(source, decode_backend_requested)
+                    ),
+                ),
+            )
             manifest.setdefault("manifest_path", str(resolved_manifest_path))
             _emit_progress(
                 progress_callback,
@@ -541,14 +563,9 @@ def _build_manifest(
     decode_backend_effective: str,
 ) -> dict[str, Any]:
     roi_h, roi_w = source.roi_shape
-    required_contract = authoritative_crop_roi_pixel_contract(
-        source.crop_group,
-        run_id=source.crop_run_name,
-    )
-    pixel_contract = (
-        required_contract
-        if required_contract is not None
-        else flat_cache_pixel_contract_for_backend(decode_backend_effective)
+    pixel_contract = _flat_cache_pixel_contract(
+        source,
+        decode_backend_effective=decode_backend_effective,
     )
     strict_contract = strict_crop_required_roi_pixel_contract(
         source.crop_group,
@@ -618,10 +635,8 @@ def _write_flat_cache_payload(
     progress_every_batches: int,
     started: float,
 ) -> tuple[dict[str, Any], str | None, str]:
-    if decode_backend_requested in {
-        "auto",
-        "pynvvc_luma",
-    } and _source_is_pure_acquisition_crop_video(source):
+    plan = _plan_flat_cache_decode(source, decode_backend_requested)
+    if plan == _DECODE_PLAN_ACQUISITION_READ_SLICE:
         timing, payload_sha256, _ = _write_flat_cache_payload_read_slice(
             source=source,
             bin_tmp=bin_tmp,
@@ -634,10 +649,7 @@ def _write_flat_cache_payload(
             started=started,
         )
         return timing, payload_sha256, "pynvvc_luma"
-    if decode_backend_requested in {
-        "auto",
-        "pynvvc_luma",
-    } and _source_supports_pynvvc_luma(source):
+    if plan == "pynvvc_luma":
         try:
             return _write_flat_cache_payload_pynvvc_luma(
                 source=source,
@@ -662,20 +674,6 @@ def _write_flat_cache_payload(
                 "production path (flat ROI cache auto backend failed to open pynvvc_luma: "
                 f"{exc.__class__.__name__}: {exc})"
             ) from exc
-    elif decode_backend_requested == "pynvvc_luma":
-        raise RuntimeError(
-            "pynvvc_luma flat ROI cache backend requires a geometry-only crop run "
-            "with source_video_path and known frame dimensions."
-        )
-    elif (
-        decode_backend_requested == "auto"
-        and str(getattr(source, "frame_source_kind", "")) == "source_video_path"
-    ):
-        raise RuntimeError(
-            "GPU decode unavailable; refusing CPU fallback - pixels would differ from the "
-            "production path (flat ROI cache auto backend could not select pynvvc_luma for "
-            "geometry-only external-video source)."
-        )
 
     return _write_flat_cache_payload_read_slice(
         source=source,
@@ -946,6 +944,117 @@ def write_pynvvc_luma_roi_payload(
             duration_seconds=duration,
         ),
     }
+
+
+_DECODE_PLAN_ACQUISITION_READ_SLICE = "acquisition_crop_video_read_slice"
+
+
+def _plan_flat_cache_decode(source: Any, decode_backend_requested: str) -> str:
+    """Choose how a flat cache for ``source`` is decoded, or refuse.
+
+    Build and reuse share this decision, so an existing cache is reused only
+    when the request would have produced the same pixels.
+    """
+
+    if decode_backend_requested in {"auto", "pynvvc_luma"}:
+        if _source_is_pure_acquisition_crop_video(source):
+            return _DECODE_PLAN_ACQUISITION_READ_SLICE
+        if _source_supports_pynvvc_luma(source):
+            return "pynvvc_luma"
+    if decode_backend_requested == "pynvvc_luma":
+        raise RuntimeError(
+            "pynvvc_luma flat ROI cache backend requires a geometry-only crop run "
+            "with source_video_path and known frame dimensions."
+        )
+    if (
+        decode_backend_requested == "auto"
+        and str(getattr(source, "frame_source_kind", "")) == "source_video_path"
+    ):
+        raise RuntimeError(
+            "GPU decode unavailable; refusing CPU fallback - pixels would differ from the "
+            "production path (flat ROI cache auto backend could not select pynvvc_luma for "
+            "geometry-only external-video source)."
+        )
+    return "read_slice"
+
+
+def _effective_decode_backend(plan: str) -> str:
+    if plan == _DECODE_PLAN_ACQUISITION_READ_SLICE:
+        return "pynvvc_luma"
+    return plan
+
+
+def _flat_cache_pixel_contract(
+    source: Any,
+    *,
+    decode_backend_effective: str,
+) -> dict[str, Any]:
+    """Return the exact pixel contract a cache built this way carries."""
+
+    required_contract = authoritative_crop_roi_pixel_contract(
+        source.crop_group,
+        run_id=source.crop_run_name,
+    )
+    if required_contract is not None:
+        return required_contract
+    if decode_backend_effective == "pynvvc_luma":
+        return flat_cache_pixel_contract_for_backend("pynvvc_luma")
+    if decode_backend_effective == "read_slice":
+        # read_slice copies whatever CropImageSource returns, so the cache
+        # carries that source's exact contract: the stored contract for
+        # pixel-stored runs, or the live reader's contract for geometry-only.
+        observed = normalize_pixel_contract(getattr(source, "roi_pixel_contract", None))
+        if observed is None:
+            raise ValueError(
+                f"crop_runs/{source.crop_run_name} has no resolvable ROI pixel "
+                "contract; refusing to write a read_slice flat cache whose pixels "
+                "cannot be described."
+            )
+        return observed
+    raise ValueError(
+        f"Unsupported flat ROI cache decode backend {decode_backend_effective!r}."
+    )
+
+
+def _require_reusable_manifest_pixel_contract(
+    manifest: Mapping[str, Any],
+    *,
+    source: Any,
+    manifest_path: Path,
+    expected_contract: Mapping[str, Any],
+) -> None:
+    """Refuse to reuse a cache whose pixels differ from what is requested."""
+
+    builder = manifest.get("builder")
+    recorded = (
+        normalize_pixel_contract(builder.get("pixel_contract"))
+        if isinstance(builder, Mapping)
+        else None
+    )
+    expected = normalize_pixel_contract(dict(expected_contract))
+    if recorded is not None and recorded == expected:
+        return
+    if (
+        recorded is not None
+        and recorded.get("name") == LEGACY_READ_SLICE_PIXEL_CONTRACT_NAME
+        and str(getattr(source, "storage_mode", "")) in _PIXEL_STORED_CROP_STORAGE_MODES
+    ):
+        # Older read_slice manifests used one generic name. For pixel-stored
+        # runs read_slice copies the stored bytes, so the pixels are the same
+        # whichever reader was configured.
+        return
+    recorded_name = None if recorded is None else recorded.get("name")
+    expected_name = None if expected is None else expected.get("name")
+    detail = (
+        f"records pixel contract {recorded_name!r}"
+        if recorded_name != expected_name
+        else f"records a different {recorded_name!r} pixel contract"
+    )
+    raise ValueError(
+        f"Existing flat ROI cache {manifest_path} {detail}, but this request "
+        f"would produce {expected_name!r}. Refusing to reuse it; rebuild with "
+        "overwrite=True or request the decode backend it was built with."
+    )
 
 
 def _source_supports_pynvvc_luma(source: Any) -> bool:

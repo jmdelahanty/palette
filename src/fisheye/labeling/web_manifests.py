@@ -162,6 +162,19 @@ def _assignment_rows_for_apply(rows: Sequence[Mapping[str, object]], *, apply: b
     return [latest_by_recording[recording_id] for recording_id in order]
 
 
+def _task_assignee_field(row: Mapping[str, object]) -> dict[str, object]:
+    """A task's own labeler, when the manifest row names one.
+
+    A row without the field, or with a blank CSV cell, keeps whatever the task
+    already has. JSON ``null`` clears it.
+    """
+
+    if "assignee_user" not in row or row["assignee_user"] == "":
+        return {}
+    value = row["assignee_user"]
+    return {"assignee_user": (str(value).strip() or None) if value is not None else None}
+
+
 def _parse_task_manifest(value: str) -> list[dict[str, object]]:
     path = Path(value).expanduser()
     text = path.read_text(encoding="utf-8")
@@ -219,6 +232,7 @@ def _parse_task_manifest(value: str) -> list[dict[str, object]]:
                 "state": str(row.get("state") or "pending"),
                 "priority": int(row.get("priority") or 0),
                 "notes": row.get("notes"),
+                **_task_assignee_field(row),
                 **({"_source_line": row["_source_line"]} if row.get("_source_line") is not None else {}),
             }
         )
