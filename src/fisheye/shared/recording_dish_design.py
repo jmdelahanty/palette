@@ -177,6 +177,18 @@ def recording_dish_design_and_correction(
     return _resolve(recording_dir, camera_id, declared=declared)
 
 
+def recording_dish_design_fields(
+    recording_dir: Path | str | None,
+    camera_id: Optional[str],
+    *,
+    declared: Optional[str] = None,
+) -> dict[str, Optional[str]]:
+    """``dish_design`` and ``dish_design_correction_id`` for a registry ``recordings`` row."""
+
+    design, correction_id = _resolve(recording_dir, camera_id, declared=declared)
+    return {"dish_design": design, "dish_design_correction_id": correction_id}
+
+
 def _resolve(
     recording_dir: Path | str | None,
     camera_id: Optional[str],
@@ -251,4 +263,5 @@ __all__ = [
     "recording_dish_design",
     "recording_dish_design_and_correction",
     "recording_dish_design_correction",
+    "recording_dish_design_fields",
 ]

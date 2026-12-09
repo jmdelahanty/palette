@@ -17,6 +17,7 @@ from fisheye.shared.recording_dish_design import (
     recording_dish_design,
     recording_dish_design_and_correction,
     recording_dish_design_correction,
+    recording_dish_design_fields,
 )
 from fisheye.shared.recording_geometry import RecordingGeometryError
 
@@ -302,6 +303,9 @@ def test_one_read_returns_the_design_and_its_correction(tmp_path: Path, monkeypa
     assert recording_dish_design_and_correction(recording, "2010093") == ("palm2", "fix_2010093")
     assert recording_dish_design_and_correction(recording, "2010095") == ("palm2", None)
     assert recording_dish_design_and_correction(None, "2010093", declared="x") == ("x", None)
+    assert recording_dish_design_fields(recording, "2010093") == {
+        "dish_design": "palm2", "dish_design_correction_id": "fix_2010093",
+    }
 
 
 def test_current_source_import_projects_the_correction_it_relied_on(
