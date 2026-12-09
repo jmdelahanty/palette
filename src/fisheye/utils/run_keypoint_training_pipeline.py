@@ -12,6 +12,7 @@ import sys
 from typing import Callable, List, Optional
 
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 from fisheye.utils import export_keypoint_training_zarr as export_zarr
 from fisheye.utils import prepare_keypoint_training_from_registry as prepare_from_registry
 
@@ -293,7 +294,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--require-review-state",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         help="Require refined keypoint review status state.",
     )
     parser.add_argument(
