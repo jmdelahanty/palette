@@ -9513,3 +9513,18 @@ class RegistryMigrationMixin:
             return
         self.conn.execute(CREATE_TABLE_SQL)
         self.conn.execute(CREATE_INDEX_SQL)
+
+    def _migration_084_recording_dish_design_correction(self) -> None:
+        """Name the dish-design label correction a recording's dish design relied on.
+
+        ``recordings.dish_design_correction_id`` is the ``correction_id`` from
+        ``fisheye/shared/recording_dish_design_corrections_v1.json`` when the
+        camera's sealed rim labels disagreed with its tank design and a recorded
+        correction resolved them, else NULL. Written with ``dish_design`` on
+        every registration (``recording_dish_design_and_correction``). Additive:
+        one nullable column; existing rows stay NULL until re-registered.
+        """
+
+        if not self._table_exists("recordings"):
+            return
+        self._ensure_columns("recordings", {"dish_design_correction_id": "TEXT"})
