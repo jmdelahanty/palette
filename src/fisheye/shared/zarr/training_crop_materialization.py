@@ -61,6 +61,7 @@ ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP = {
 TRAINING_CROP_MATERIALIZATION_PROVIDERS = (
     "source_video_pynvvc_luma",
     "verified_flat_roi_cache",
+    "crop_image_source_v1",
     SAMPLED_TRAINING_IMAGES_FULL_MATERIALIZATION_PROVIDER,
     SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
 )
@@ -659,7 +660,19 @@ def build_training_crop_materialization_binding(
             "Training crop materialization lacks source_crop_manifest_binding."
         )
     provider_evidence: dict[str, Any]
-    if provider == "verified_flat_roi_cache":
+    if provider == "crop_image_source_v1":
+        source_provider = run.attrs.get("source_pixel_provider")
+        checksum = run.attrs.get("source_pixel_copy_sha256")
+        if (not isinstance(source_provider, Mapping) or not source_provider.get("pixel_contract")
+                or not isinstance(checksum, str) or len(checksum) != 64
+                or run.attrs.get("pixel_verification") != "all_rows_byte_equal_to_declared_provider_v1"):
+            raise TrainingCropMaterializationError("CropImageSource copy lacks pixel verification evidence.")
+        provider_evidence = {
+            "source_pixel_provider": dict(source_provider),
+            "source_pixel_copy_sha256": checksum,
+            "pixel_verification": run.attrs["pixel_verification"],
+        }
+    elif provider == "verified_flat_roi_cache":
         provider_evidence = {
             "manifest_path": run.attrs.get("source_roi_cache_manifest"),
             "manifest_sha256": run.attrs.get("source_roi_cache_manifest_sha256"),

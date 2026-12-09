@@ -1,6 +1,6 @@
 # Labeling prioritization: choose which rows labelers see, and record why
 
-- **Status:** accepted (the user approved the shape and PR order on 2026-12-09). PR 1 is #527 (branch `agent/palette/labeling-row-selection-core-20261209`). PR 2 is implemented on branch `agent/palette/labeling-mask-selection-plan-20261209`, on top of PR 1. PRs 3–4 are not started.
+- **Status:** accepted (the user approved the shape and PR order on 2026-12-09). PR 1 is #527 (branch `agent/palette/labeling-row-selection-core-20261209`). PR 2 is #529. PR 3 is implemented on branch `agent/palette/labeling-mask-review-store-20261209`, on top of PR 2. PR 4 is not started.
 - **Owner:** palette-training-data session (for the user); last reviewed 2026-12-09.
 - **Requested by:** the user, who wants frame prioritization for labeling to be a main Palette feature, built into the modules Palette already has, and used as a first step in cleaning up the code's organization.
 - **Builds on:**
@@ -103,7 +103,12 @@ Command: `scripts/py -m fisheye.labeling.selection plan-masks --source ZARR --ou
 ### 3. Delivery (PRs 2 and 3)
 
 - **Editable training zarrs (PR 2):** the selection becomes `target_roi_indices` (masks, keypoints) or `target_frames` (boxes) in a task manifest for the existing `import-tasks`. Nothing is copied. The task scope also carries `selection` (the record's path and digest), which is how `/admin/inspect` will find the reasons. A record made from a read-only analysis zarr is refused a manifest.
-- **Published recording analysis zarrs (PR 3):** these are read-only, and they are where swim bouts live. The picked rows are copied into a separate review store. This is the October builder, brought onto current `main` and rebuilt on the picker core, together with its four crop edits.
+- **Published recording analysis zarrs (PR 3):** these are read-only, and they are where swim bouts live. The picked rows are copied into a separate review store. This is the October builder (`training/mask_review_{dataset,components,evidence,frames}.py`), brought onto current `main` with its four crop edits.
+  - Its own picker (`select_rows`, `_spread`, the bout sampler and the quota code) is gone. `plan_dataset` calls `labeling.selection.plan_mask_selection` and embeds the selection record in the plan; its three modes are three policies (`mixed` is the default policy; `swim-bouts` and `uniform` switch shares off).
+  - `build_dataset` re-validates the embedded record and refuses a source whose identity, mask, crop or pose payload, or swim-bout evidence changed after planning.
+  - New stores are `palette.mask_review_dataset.v2`, written with `training_artifact_status="review_active"` (Palette's existing lifecycle attribute for training artifacts under review) and `stage_selector_eligible=False`. They do not carry the v1 stores' root `training_eligible` attribute: elsewhere in Palette that name is a per-row keypoint flag, and one name should not mean two things. The three October stores are `v1`; `validate_dataset` reads both. `add_anatomy_review_components` re-checks the source identity, whose fields grew in v2, so it does not extend a `v1` store.
+  - The store's task carries `scope.selection` (`zarr_attr: "plan"`): store row `i` is `plan["rows"][i]`.
+  - Command: `scripts/py -m fisheye.training.mask_review_dataset SOURCE --output STORE.zarr [--count N] [--full-bouts N] [--plan-only] [--link-full-frames]`. It writes the store and a `.review.json` report with the task manifest; it imports nothing.
 
 ### Showing the reasons (PR 4)
 
@@ -150,7 +155,7 @@ The user wants several labelers to share the work on one recording through a sin
 
 ### Intended change, in PR 3 and not before
 
-The October builder spaced rows by truncating (`np.linspace(..., dtype=int)`). On the core it will use nearest-rank spacing, so a rerun of an October selection can pick different rows. The October stores are not rebuilt, and every new selection record names `SPREAD_RULE_ID`, so the two are distinguishable.
+The October builder spaced rows by truncating (`np.linspace(..., dtype=int)`). On the core it uses nearest-rank spacing, so a rerun of an October selection can pick different rows. A rerun also adds two whole bouts by default (`--full-bouts 0` turns that off). The October stores are not rebuilt, and every new selection record names `SPREAD_RULE_ID`, so the two are distinguishable.
 
 ## Not in this plan
 
