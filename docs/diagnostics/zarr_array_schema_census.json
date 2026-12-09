@@ -2483,7 +2483,7 @@
         {
           "dtype": "int8",
           "occurrence_ids": [
-            "schema-writer-9cf1b76e3d78b426"
+            "schema-writer-3719b552a85fe2d2"
           ],
           "shape": "shape(detection_values)"
         },
@@ -3511,7 +3511,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-8746ccf34c3f879f"
+            "schema-writer-57d5d40f43830bb7"
           ],
           "shape": "shape(np.diff(offsets))"
         },
@@ -5210,7 +5210,7 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-e3c043b4bf2e8f1c"
+            "schema-writer-1493d173031f5bca"
           ],
           "shape": "shape(probabilities)"
         }
@@ -7338,7 +7338,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-8a4c1199206c1482"
+            "schema-writer-cacd85d1cca54378"
           ],
           "shape": "shape(np.asarray(root['raw_video/original_frame_indices'][:])[local_frames])"
         },
@@ -9309,14 +9309,14 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-8afe8ce3e4eabdfb"
+            "schema-writer-a9d437d33abedb34"
           ],
           "shape": "shape(crop['frame_indices'][:])"
         },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-df490b889c7472f5"
+            "schema-writer-02a8fd3b87f9b54b"
           ],
           "shape": "shape(group['frame_indices'][:])"
         }
@@ -62995,8 +62995,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 291,
-      "occurrence_id": "schema-writer-bcb8eb2d674d23cf",
+      "line": 292,
+      "occurrence_id": "schema-writer-208cc7fafeaab7e5",
       "path_pattern": "<require_runs_parent(dest, 'keypoints_runs')>/review_pose/upstream_source_crop_row_ids",
       "required": null,
       "shape_expression": "shape(selected_crop_rows)",
@@ -63008,7 +63008,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-5fbd4ceeac9eb16c"
+      "writer_site_id": "writer-4778d6b52e9132b2"
     },
     {
       "access_pattern": "windowed",
@@ -63029,8 +63029,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 304,
-      "occurrence_id": "schema-writer-df490b889c7472f5",
+      "line": 305,
+      "occurrence_id": "schema-writer-02a8fd3b87f9b54b",
       "path_pattern": "<require_runs_parent(dest, 'keypoints_runs')>/review_pose/upstream_source_frame_indices",
       "required": null,
       "shape_expression": "shape(group['frame_indices'][:])",
@@ -63042,7 +63042,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-cd2e95494d90e437"
+      "writer_site_id": "writer-4586478cdea4332d"
     },
     {
       "access_pattern": "windowed",
@@ -63063,8 +63063,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 432,
-      "occurrence_id": "schema-writer-8afe8ce3e4eabdfb",
+      "line": 452,
+      "occurrence_id": "schema-writer-a9d437d33abedb34",
       "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/upstream_source_frame_indices",
       "required": null,
       "shape_expression": "shape(crop['frame_indices'][:])",
@@ -63076,7 +63076,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-220256ab7fdc14fb"
+      "writer_site_id": "writer-0db0e75fc5ecd886"
     },
     {
       "access_pattern": "windowed",
@@ -63097,8 +63097,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 443,
-      "occurrence_id": "schema-writer-4d618c0df3188852",
+      "line": 463,
+      "occurrence_id": "schema-writer-2cf556593b7bd4e2",
       "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/frame_row_offsets",
       "required": null,
       "shape_expression": "root['raw_video/images_full'].shape[0] + 1",
@@ -63110,7 +63110,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-7a0d07b0839ba9f4"
+      "writer_site_id": "writer-e34c7422d15a9911"
     },
     {
       "access_pattern": "windowed",
@@ -63131,8 +63131,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 445,
-      "occurrence_id": "schema-writer-8746ccf34c3f879f",
+      "line": 465,
+      "occurrence_id": "schema-writer-57d5d40f43830bb7",
       "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/frame_counts",
       "required": null,
       "shape_expression": "shape(np.diff(offsets))",
@@ -63144,7 +63144,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-035e75ffbd620f47"
+      "writer_site_id": "writer-c36188791d0c62d7"
     },
     {
       "access_pattern": "windowed",
@@ -63165,8 +63165,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 462,
-      "occurrence_id": "schema-writer-8a4c1199206c1482",
+      "line": 482,
+      "occurrence_id": "schema-writer-cacd85d1cca54378",
       "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/source_acquisition_frame_index",
       "required": null,
       "shape_expression": "shape(np.asarray(root['raw_video/original_frame_indices'][:])[local_frames])",
@@ -63178,7 +63178,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-3ac725e0c43d3c71"
+      "writer_site_id": "writer-50e5d62242fe7979"
     },
     {
       "access_pattern": "unclassified",
@@ -63199,8 +63199,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 528,
-      "occurrence_id": "schema-writer-9cf1b76e3d78b426",
+      "line": 548,
+      "occurrence_id": "schema-writer-3719b552a85fe2d2",
       "path_pattern": "<require_runs_parent(root, 'subject_mask_runs')>/review_seeds/detection_source",
       "required": null,
       "shape_expression": "shape(detection_values)",
@@ -63212,7 +63212,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-af6f6ae6bdb591b6"
+      "writer_site_id": "writer-783df35b861b3b5f"
     },
     {
       "access_pattern": "per_row",
@@ -63233,8 +63233,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/mask_review_dataset.py",
-      "line": 533,
-      "occurrence_id": "schema-writer-e3c043b4bf2e8f1c",
+      "line": 553,
+      "occurrence_id": "schema-writer-1493d173031f5bca",
       "path_pattern": "<require_runs_parent(root, 'subject_mask_runs')>/review_seeds/mask_probs_roi",
       "required": null,
       "shape_expression": "shape(probabilities)",
@@ -63246,7 +63246,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-fb59e2b701ca62cd"
+      "writer_site_id": "writer-1a4490b4deb93e3c"
     },
     {
       "access_pattern": "windowed",

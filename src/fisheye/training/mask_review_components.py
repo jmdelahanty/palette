@@ -30,6 +30,7 @@ from fisheye.training.mask_review_dataset import (
     _digest,
     _source,
     _take,
+    labeler_tasks,
     review_run_provenance,
     validate_dataset,
 )
@@ -113,8 +114,13 @@ def _source_components(source, plan):
     return masks, evidence
 
 
-def add_anatomy_review_components(dataset_path):
-    """Append three pending components; refuse stale sources and existing runs."""
+def add_anatomy_review_components(dataset_path, *, parts=1, assignees=None):
+    """Append three pending components; refuse stale sources and existing runs.
+
+    ``parts`` or ``assignees`` split each component's task the way
+    ``build_dataset`` split the body task, so a labeler gets the same rows for
+    every component.
+    """
     output = Path(dataset_path).resolve()
     root = zarr.open_group(str(output), mode="r", use_consolidated=False)
     paths = (
@@ -125,6 +131,8 @@ def add_anatomy_review_components(dataset_path):
         raise FileExistsError("Anatomical review extension already exists")
     validate_dataset(output)
     plan = dict(root.attrs["plan"])
+    # An impossible split is refused before anything is written.
+    labeler_tasks({"task_id": "check"}, plan, parts=parts, assignees=assignees)
     previous_inventory = dict(root.attrs["seed_payload_evidence"])
     source = _source(plan["source"]["path"], plan["source"]["subject_run"])
     if source["identity"] != plan["source"]:
@@ -142,29 +150,34 @@ def add_anatomy_review_components(dataset_path):
     )
     tasks = []
     for component in COMPONENTS:
-        tasks.append(
-            {
-                "task_id": f"mask-review-{plan['source']['recording_id']}-{plan['plan_digest'][:12]}-{component}",
-                "title": f"{component.replace('_', ' ').title()} masks · {len(masks)} examples · {plan['source']['recording_id']}",
-                "workflow_kind": "subject_mask_component",
-                "component_name": component,
-                "recording_id": plan["source"]["recording_id"],
-                "zarr_use": "training",
-                "dataset_id": None,
-                "stage_group": "refined_subject_masks_runs",
-                "run_name": ANATOMY_MASKS,
-                "scope": {
-                    "zarr_path": str(output),
-                    "crop_run": CROP_RUN,
-                    "subject_run": ANATOMY_SEEDS,
-                    "refined_run": ANATOMY_MASKS,
+        tasks.extend(
+            labeler_tasks(
+                {
+                    "task_id": f"mask-review-{plan['source']['recording_id']}-{plan['plan_digest'][:12]}-{component}",
+                    "title": f"{component.replace('_', ' ').title()} masks · {len(masks)} examples · {plan['source']['recording_id']}",
+                    "workflow_kind": "subject_mask_component",
                     "component_name": component,
-                    "review_method": "manual",
-                    "review_intended_use": "training",
-                    "auto_advance_on_save": True,
-                    "include_all": True,
+                    "recording_id": plan["source"]["recording_id"],
+                    "zarr_use": "training",
+                    "dataset_id": None,
+                    "stage_group": "refined_subject_masks_runs",
+                    "run_name": ANATOMY_MASKS,
+                    "scope": {
+                        "zarr_path": str(output),
+                        "crop_run": CROP_RUN,
+                        "subject_run": ANATOMY_SEEDS,
+                        "refined_run": ANATOMY_MASKS,
+                        "component_name": component,
+                        "review_method": "manual",
+                        "review_intended_use": "training",
+                        "auto_advance_on_save": True,
+                        "include_all": True,
+                    },
                 },
-            }
+                plan,
+                parts=parts,
+                assignees=assignees,
+            )
         )
     report = {
         "schema": "palette.mask_review_anatomy_extension.v1",
@@ -302,8 +315,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--tasks", default=1, type=int)
+    parser.add_argument(
+        "--assignees",
+        help="Comma-separated labelers; use the same list as for the body task.",
+    )
     args = parser.parse_args(argv)
-    report = add_anatomy_review_components(args.dataset)
+    report = add_anatomy_review_components(
+        args.dataset,
+        parts=args.tasks,
+        assignees=(
+            [name.strip() for name in args.assignees.split(",") if name.strip()]
+            if args.assignees
+            else None
+        ),
+    )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(
