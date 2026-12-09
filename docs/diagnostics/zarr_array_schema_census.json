@@ -2379,7 +2379,7 @@
       "array_name": "detection_source",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 20,
+      "signature_count": 21,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -2479,6 +2479,13 @@
             "schema-writer-0697c4625e0f8643"
           ],
           "shape": "shape(detection_source)"
+        },
+        {
+          "dtype": "int8",
+          "occurrence_ids": [
+            "schema-writer-d19614d16600e39a"
+          ],
+          "shape": "shape(detection_values)"
         },
         {
           "dtype": "int8",
@@ -3428,7 +3435,7 @@
       "array_name": "frame_counts",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 17,
+      "signature_count": 18,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -3500,6 +3507,13 @@
             "schema-writer-d22f6cff018d0695"
           ],
           "shape": "shape(np.bincount(frame_indices, minlength=total_frames).astype('i4', copy=False) if frame_indices.size > 0 else np.zeros(total_frames, dtype='i4'))"
+        },
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-1d54d36f544f981c"
+          ],
+          "shape": "shape(np.diff(offsets))"
         },
         {
           "dtype": "<unresolved>",
@@ -4255,7 +4269,7 @@
       "array_name": "images_ds",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 5,
+      "signature_count": 6,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -4284,6 +4298,13 @@
             "schema-writer-8cb4fe7ac707c503"
           ],
           "shape": "(int(selected.num_rows), ds_h, ds_w)"
+        },
+        {
+          "dtype": "uint8",
+          "occurrence_ids": [
+            "schema-writer-13fea88b47d7bbcd"
+          ],
+          "shape": "(selected.num_rows, 640, 640)"
         },
         {
           "dtype": "uint8",
@@ -4329,7 +4350,7 @@
       "array_name": "images_full",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 4,
+      "signature_count": 5,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -4351,6 +4372,13 @@
             "schema-writer-97d8009690d5f9d4"
           ],
           "shape": "(int(selected.num_rows), int(height), int(width))"
+        },
+        {
+          "dtype": "uint8",
+          "occurrence_ids": [
+            "schema-writer-4c180ba03e259bec"
+          ],
+          "shape": "(selected.num_rows, height, width)"
         },
         {
           "dtype": "uint8",
@@ -5101,7 +5129,7 @@
       "array_name": "mask_probs_roi",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 9,
+      "signature_count": 10,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -5178,6 +5206,13 @@
             "schema-writer-ef9b7bfac314c9b3"
           ],
           "shape": "(total_rows, len(TARGET_LABELS), height, width)"
+        },
+        {
+          "dtype": "float32",
+          "occurrence_ids": [
+            "schema-writer-5d490b877ad2230c"
+          ],
+          "shape": "shape(probabilities)"
         }
       ]
     },
@@ -5791,7 +5826,7 @@
       "array_name": "original_frame_indices",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 4,
+      "signature_count": 5,
       "signatures": [
         {
           "dtype": "int32",
@@ -5808,6 +5843,13 @@
           "shape": [
             "n_import_frames"
           ]
+        },
+        {
+          "dtype": "int64",
+          "occurrence_ids": [
+            "schema-writer-ea0736f07b7f6e35"
+          ],
+          "shape": "shape(parent_frames)"
         },
         {
           "dtype": "int64",
@@ -6921,11 +6963,11 @@
             "schema-required-493e7d755873454e",
             "schema-writer-1ae4e298b32635c4",
             "schema-writer-1bf240d4f2c7c689",
-            "schema-writer-36e83bc6de3cfd9b",
+            "schema-writer-3f3a5a0170698aa4",
+            "schema-writer-80911ce1f30ea317",
             "schema-writer-aad8890112ca8741",
             "schema-writer-abd50f97e68618df",
             "schema-writer-ac49645e5afb8100",
-            "schema-writer-bd26cd0955e64a30",
             "schema-writer-c4d19c7869588b38",
             "schema-writer-e5a8adbb73617b89"
           ],
@@ -7275,7 +7317,7 @@
       "array_name": "source_acquisition_frame_index",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 6,
+      "signature_count": 7,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -7292,6 +7334,13 @@
             "schema-writer-0a8c889b93c43f5d"
           ],
           "shape": "shape(data['source_acquisition_frame_index'])"
+        },
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-55b9af781b3b3142"
+          ],
+          "shape": "shape(np.asarray(root['raw_video/original_frame_indices'][:])[local_frames])"
         },
         {
           "dtype": "<unresolved>",
@@ -7346,7 +7395,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-b5369d4be44fe490"
+            "schema-writer-eb79c3f49e17b1b0"
           ],
           "shape": "shape(clipped_mapping['source_clip_indices'])"
         }
@@ -7375,7 +7424,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-b6d623388dc20898"
+            "schema-writer-cbdc7cd56292cb99"
           ],
           "shape": "shape(clipped_mapping['source_clip_local_frame_indices'])"
         }
@@ -7524,9 +7573,9 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-e2138f30e5ea31cd"
+            "schema-writer-9cd62996312b0371"
           ],
-          "shape": "shape(sorted((row_by_key[key] for key in requested_instance_keys)))"
+          "shape": "shape(selected)"
         },
         {
           "dtype": "int64",
@@ -7879,7 +7928,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-22ff258b23f723c1"
+            "schema-writer-d4a11e1c847b6013"
           ],
           "shape": "shape(source_frame_indices)"
         }
@@ -8937,6 +8986,28 @@
       ]
     },
     {
+      "array_name": "timestamps",
+      "review_question": "same semantics, different semantics, or legacy variation?",
+      "review_status": "unresolved",
+      "signature_count": 2,
+      "signatures": [
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-db53809cf63009c5"
+          ],
+          "shape": "shape(data.timestamps)"
+        },
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-cd21a08817fe1956"
+          ],
+          "shape": "shape(source_raw['timestamps'].oindex[stored_frames])"
+        }
+      ]
+    },
+    {
       "array_name": "total_frame_count",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
@@ -9226,6 +9297,28 @@
           "shape": [
             "n_rois"
           ]
+        }
+      ]
+    },
+    {
+      "array_name": "upstream_source_frame_indices",
+      "review_question": "same semantics, different semantics, or legacy variation?",
+      "review_status": "unresolved",
+      "signature_count": 2,
+      "signatures": [
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-e37c805c05902e08"
+          ],
+          "shape": "shape(crop['frame_indices'][:])"
+        },
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-b9cfdfb68f0b0bed"
+          ],
+          "shape": "shape(group['frame_indices'][:])"
         }
       ]
     },
@@ -11101,7 +11194,7 @@
       "window_start_frame"
     ],
     "note": "Leaf-name coverage is orientation evidence only; dynamic paths and semantic reuse require manual review.",
-    "writer_leaf_name_count": 636,
+    "writer_leaf_name_count": 640,
     "writer_without_array_spec_leaf_names": [
       "acceleration",
       "acceleration_mm",
@@ -11276,6 +11369,7 @@
       "frame_path_distance_smoothed",
       "frame_path_distance_smoothed_px",
       "frame_qa",
+      "frame_row_offsets",
       "frame_time_seconds",
       "frame_vectors",
       "gap_count",
@@ -11601,6 +11695,9 @@
       "transition_reason_code",
       "transition_valid",
       "units",
+      "upstream_frame_indices",
+      "upstream_source_crop_row_ids",
+      "upstream_source_frame_indices",
       "val_indices",
       "valid_distance_count",
       "valid_frame_count",
@@ -41701,8 +41798,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/crop_image_source.py",
-      "line": 2205,
-      "occurrence_id": "schema-writer-bd26cd0955e64a30",
+      "line": 2208,
+      "occurrence_id": "schema-writer-80911ce1f30ea317",
       "path_pattern": "<zarr-root:str(cache_path)>/roi_images",
       "required": null,
       "shape_expression": null,
@@ -41714,7 +41811,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-98d3a5f58b42192c"
+      "writer_site_id": "writer-1e524f1000dc5699"
     },
     {
       "access_pattern": "windowed",
@@ -62880,6 +62977,346 @@
       "writer_site_id": "writer-d1df7f4b87421145"
     },
     {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "upstream_source_crop_row_ids",
+      "array_name_expression": "'upstream_source_crop_row_ids'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:_copy_pose",
+      "declaring_stage": "keypoints",
+      "declaring_stage_basis": "literal family path contains keypoints_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 255,
+      "occurrence_id": "schema-writer-551316f75ce6d302",
+      "path_pattern": "<dest>/keypoints_runs/review_pose/upstream_source_crop_row_ids",
+      "required": null,
+      "shape_expression": "shape(selected_crop_rows)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-b8a8a9342879230e"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "upstream_source_frame_indices",
+      "array_name_expression": "'upstream_source_frame_indices'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:_copy_pose",
+      "declaring_stage": "keypoints",
+      "declaring_stage_basis": "literal family path contains keypoints_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 268,
+      "occurrence_id": "schema-writer-b9cfdfb68f0b0bed",
+      "path_pattern": "<dest>/keypoints_runs/review_pose/upstream_source_frame_indices",
+      "required": null,
+      "shape_expression": "shape(group['frame_indices'][:])",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-7ed69d73de01368a"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "upstream_source_frame_indices",
+      "array_name_expression": "'upstream_source_frame_indices'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:build_dataset",
+      "declaring_stage": "crop",
+      "declaring_stage_basis": "literal family path contains crop_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 382,
+      "occurrence_id": "schema-writer-e37c805c05902e08",
+      "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/upstream_source_frame_indices",
+      "required": null,
+      "shape_expression": "shape(crop['frame_indices'][:])",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-570b78af801afe4b"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "frame_row_offsets",
+      "array_name_expression": "'frame_row_offsets'",
+      "canonical_contract_id": "palette.array.frame_offsets",
+      "canonical_contract_version": 1,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "leaf name matches, but dtype or shape is unresolved/different",
+      "contract_mapping_status": "candidate",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:build_dataset",
+      "declaring_stage": "crop",
+      "declaring_stage_basis": "literal family path contains crop_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "int64",
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 393,
+      "occurrence_id": "schema-writer-c89f61a45a1fbb1e",
+      "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/frame_row_offsets",
+      "required": null,
+      "shape_expression": "root['raw_video/images_full'].shape[0] + 1",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-b7d2560ad588fe56"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "frame_counts",
+      "array_name_expression": "'frame_counts'",
+      "canonical_contract_id": "palette.array.frame_counts",
+      "canonical_contract_version": 1,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "leaf name matches, but dtype or shape is unresolved/different",
+      "contract_mapping_status": "candidate",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:build_dataset",
+      "declaring_stage": "crop",
+      "declaring_stage_basis": "literal family path contains crop_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 395,
+      "occurrence_id": "schema-writer-1d54d36f544f981c",
+      "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/frame_counts",
+      "required": null,
+      "shape_expression": "shape(np.diff(offsets))",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-8cbb5e15fbcb6374"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "source_acquisition_frame_index",
+      "array_name_expression": "'source_acquisition_frame_index'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:build_dataset",
+      "declaring_stage": "crop",
+      "declaring_stage_basis": "literal family path contains crop_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 412,
+      "occurrence_id": "schema-writer-55b9af781b3b3142",
+      "path_pattern": "<zarr-root:str(staging)>/<f'crop_runs/{CROP_RUN}'>/source_acquisition_frame_index",
+      "required": null,
+      "shape_expression": "shape(np.asarray(root['raw_video/original_frame_indices'][:])[local_frames])",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-9368f0affa03360d"
+    },
+    {
+      "access_pattern": "unclassified",
+      "access_pattern_basis": "no high-confidence static access rule",
+      "array_name": "detection_source",
+      "array_name_expression": "'detection_source'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:build_dataset",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "literal family path contains subject_mask_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "int8",
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 478,
+      "occurrence_id": "schema-writer-d19614d16600e39a",
+      "path_pattern": "<zarr-root:str(staging)>/<f'subject_mask_runs/{SUBJECT_RUN}'>/detection_source",
+      "required": null,
+      "shape_expression": "shape(detection_values)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-41fdf5fc787df2ef"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "mask_probs_roi",
+      "array_name_expression": "'mask_probs_roi'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_dataset:build_dataset",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "literal family path contains subject_mask_runs",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "float32",
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 483,
+      "occurrence_id": "schema-writer-5d490b877ad2230c",
+      "path_pattern": "<zarr-root:str(staging)>/<f'subject_mask_runs/{SUBJECT_RUN}'>/mask_probs_roi",
+      "required": null,
+      "shape_expression": "shape(probabilities)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-0338d404d38a85e0"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "upstream_frame_indices",
+      "array_name_expression": "'upstream_frame_indices'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_evidence:copy_bound_detection_context",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_evidence.py",
+      "line": 117,
+      "occurrence_id": "schema-writer-2bffbbbfc8932958",
+      "path_pattern": "<root>/source_context/refined_detections/upstream_frame_indices",
+      "required": null,
+      "shape_expression": "shape(target['frame_indices'][:])",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-d5ebca9ccdcfc1a2"
+    },
+    {
+      "access_pattern": "unclassified",
+      "access_pattern_basis": "no high-confidence static access rule",
+      "array_name": "timestamps",
+      "array_name_expression": "'timestamps'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.mask_review_frames:copy_selected_full_frames",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/mask_review_frames.py",
+      "line": 184,
+      "occurrence_id": "schema-writer-cd21a08817fe1956",
+      "path_pattern": "<destination>/raw_video/timestamps",
+      "required": null,
+      "shape_expression": "shape(source_raw['timestamps'].oindex[stored_frames])",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-12a6dbee5c6f9c3e"
+    },
+    {
       "access_pattern": "per_row",
       "access_pattern_basis": "pixel payload name",
       "array_name": "roi_images",
@@ -67532,6 +67969,108 @@
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
       "writer_site_id": "writer-ee2cf1d8d55a9c48"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "images_full",
+      "array_name_expression": "'images_full'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.utils.create_clipped_training_zarr:materialize_training_frame_selection",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "uint8",
+      "dtype_expression": "np.uint8",
+      "dynamic_name": false,
+      "file": "src/fisheye/utils/create_clipped_training_zarr.py",
+      "line": 635,
+      "occurrence_id": "schema-writer-4c180ba03e259bec",
+      "path_pattern": "<root>/raw_video/images_full",
+      "required": null,
+      "shape_expression": "(selected.num_rows, height, width)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-587777a6f9c26c3d"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "images_ds",
+      "array_name_expression": "'images_ds'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.utils.create_clipped_training_zarr:materialize_training_frame_selection",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "uint8",
+      "dtype_expression": "np.uint8",
+      "dynamic_name": false,
+      "file": "src/fisheye/utils/create_clipped_training_zarr.py",
+      "line": 638,
+      "occurrence_id": "schema-writer-13fea88b47d7bbcd",
+      "path_pattern": "<root>/raw_video/images_ds",
+      "required": null,
+      "shape_expression": "(selected.num_rows, 640, 640)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-a3671b58b26087c4"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "original_frame_indices",
+      "array_name_expression": "'original_frame_indices'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.utils.create_clipped_training_zarr:materialize_training_frame_selection",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "int64",
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/utils/create_clipped_training_zarr.py",
+      "line": 643,
+      "occurrence_id": "schema-writer-ea0736f07b7f6e35",
+      "path_pattern": "<root>/raw_video/original_frame_indices",
+      "required": null,
+      "shape_expression": "shape(parent_frames)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-79dd26dcdb425496"
     },
     {
       "access_pattern": "per_row",
@@ -74314,11 +74853,11 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/regenerate_training_crops_pynvvc.py",
-      "line": 1253,
-      "occurrence_id": "schema-writer-e2138f30e5ea31cd",
+      "line": 1374,
+      "occurrence_id": "schema-writer-9cd62996312b0371",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<resolved_target_crop>/source_crop_row_ids",
       "required": null,
-      "shape_expression": "shape(sorted((row_by_key[key] for key in requested_instance_keys)))",
+      "shape_expression": "shape(selected)",
       "shape_template": null,
       "source_kind": "writer_observed_schema",
       "stage_spec_symbol": null,
@@ -74327,7 +74866,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-de3dbba5b8a2c3ff"
+      "writer_site_id": "writer-9ce56422194b588b"
     },
     {
       "access_pattern": "windowed",
@@ -74348,8 +74887,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/regenerate_training_crops_pynvvc.py",
-      "line": 1259,
-      "occurrence_id": "schema-writer-22ff258b23f723c1",
+      "line": 1380,
+      "occurrence_id": "schema-writer-d4a11e1c847b6013",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<resolved_target_crop>/source_frame_indices",
       "required": null,
       "shape_expression": "shape(source_frame_indices)",
@@ -74361,7 +74900,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-6d07763498266bf3"
+      "writer_site_id": "writer-d7ed85f634aa668e"
     },
     {
       "access_pattern": "windowed",
@@ -74382,8 +74921,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/regenerate_training_crops_pynvvc.py",
-      "line": 1266,
-      "occurrence_id": "schema-writer-b6d623388dc20898",
+      "line": 1387,
+      "occurrence_id": "schema-writer-cbdc7cd56292cb99",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<resolved_target_crop>/source_clip_local_frame_indices",
       "required": null,
       "shape_expression": "shape(clipped_mapping['source_clip_local_frame_indices'])",
@@ -74395,7 +74934,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-54c8f8f8a9eb031b"
+      "writer_site_id": "writer-446e01f284fad481"
     },
     {
       "access_pattern": "windowed",
@@ -74416,8 +74955,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/regenerate_training_crops_pynvvc.py",
-      "line": 1272,
-      "occurrence_id": "schema-writer-b5369d4be44fe490",
+      "line": 1393,
+      "occurrence_id": "schema-writer-eb79c3f49e17b1b0",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<resolved_target_crop>/source_clip_indices",
       "required": null,
       "shape_expression": "shape(clipped_mapping['source_clip_indices'])",
@@ -74429,7 +74968,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-fd8b267b0aad51d6"
+      "writer_site_id": "writer-3056189600401870"
     },
     {
       "access_pattern": "per_row",
@@ -74450,8 +74989,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/regenerate_training_crops_pynvvc.py",
-      "line": 1278,
-      "occurrence_id": "schema-writer-36e83bc6de3cfd9b",
+      "line": 1399,
+      "occurrence_id": "schema-writer-3f3a5a0170698aa4",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<resolved_target_crop>/roi_images",
       "required": null,
       "shape_expression": null,
@@ -74463,7 +75002,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-b8394f77d09e04fd"
+      "writer_site_id": "writer-fe550ce7e1c1d263"
     },
     {
       "access_pattern": "unclassified",
@@ -75557,33 +76096,33 @@
     "array_spec_declaration_count": 450,
     "array_spec_unique_leaf_name_count": 270,
     "array_spec_unique_signature_count": 343,
-    "direct_zarr_api_site_count": 662,
-    "dynamic_or_unresolved_writer_site_count": 366,
+    "direct_zarr_api_site_count": 679,
+    "dynamic_or_unresolved_writer_site_count": 370,
     "manual_zarr_metadata_site_count": 1,
-    "parsed_writer_candidate_module_count": 413,
+    "parsed_writer_candidate_module_count": 417,
     "reader_required_array_declaration_count": 117,
-    "resolved_writer_leaf_name_count": 636,
-    "scanned_python_module_count": 1833,
+    "resolved_writer_leaf_name_count": 640,
+    "scanned_python_module_count": 1844,
     "schema_occurrences_by_contract_mapping": {
-      "candidate": 56,
+      "candidate": 58,
       "exact": 20,
-      "unmapped": 1789
+      "unmapped": 1800
     },
     "schema_occurrences_by_source_kind": {
       "array_spec_stage_binding": 306,
       "array_spec_unbound_declaration": 144,
       "reader_required_array_declaration": 117,
-      "writer_observed_schema": 1298
+      "writer_observed_schema": 1311
     },
-    "writer_site_count": 1664,
-    "writer_site_with_chunks_expression_count": 741,
-    "writer_site_with_codec_expression_count": 17,
+    "writer_site_count": 1681,
+    "writer_site_with_chunks_expression_count": 746,
+    "writer_site_with_codec_expression_count": 19,
     "writer_site_with_shards_expression_count": 17,
-    "writer_site_with_stage_classification_count": 493,
-    "writer_site_without_dtype_evidence_count": 1028,
+    "writer_site_with_stage_classification_count": 503,
+    "writer_site_without_dtype_evidence_count": 1039,
     "writer_site_without_shape_evidence_count": 170,
     "writer_sites_by_status": {
-      "current": 1540,
+      "current": 1557,
       "unclear": 124
     },
     "writer_sites_by_surface": {
@@ -75594,7 +76133,7 @@
       "migration_or_maintenance": 47,
       "production": 1243,
       "publication": 73,
-      "training": 200
+      "training": 217
     },
     "writer_wrapper_call_site_count": 1001
   }
