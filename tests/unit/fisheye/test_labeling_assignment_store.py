@@ -15704,6 +15704,10 @@ def test_apply_operator_evidence_templates_cli_marks_only_approved_template_gate
 
     rc = labeling_work.main(
         [
+            # An explicit store: without one this command opens the default
+            # store, which on a workstation is the live labeling database.
+            "--store",
+            str(tmp_path / "labeling.sqlite"),
             "apply-operator-evidence-templates",
             "--path",
             str(checklist_path),

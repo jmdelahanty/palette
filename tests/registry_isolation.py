@@ -17,6 +17,14 @@ Two layers:
    exception.
 
 Subprocesses inherit layer 1 only.
+
+The same two layers cover the live labeling store,
+``~/.palette/labeling_work.sqlite``. ``LabelingStore`` and the labeling CLI fall
+back to it when no store is named, and opening it runs every additive
+migration in the checked-out code: on 2026-12-09 a test that ran a CLI command
+without ``--store`` added an unmerged column and index to the live store while
+it was in use. ``PALETTE_LABELING_STORE_PATH`` points at a session temporary,
+and a connect to the live file itself is refused.
 """
 
 from __future__ import annotations
@@ -32,6 +40,9 @@ import pytest
 import yaml
 
 CANONICAL_REGISTRY_DIR = Path("/groups/johnson/johnsonlab/jeremy/registries")
+# fisheye.labeling.assignment_store.DEFAULT_STORE_PATH, resolved once at import
+# so a test that changes HOME cannot move the protection off the real file.
+LIVE_LABELING_STORE = Path("~/.palette/labeling_work.sqlite").expanduser()
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _REAL_CONNECT = sqlite3.connect
 _VIOLATIONS: List[str] = []
@@ -65,6 +76,7 @@ def protected_registry_dirs() -> tuple[str, ...]:
 
 
 _PROTECTED = protected_registry_dirs()
+_PROTECTED_FILES = (os.path.realpath(LIVE_LABELING_STORE),)
 
 
 def _database_path(database: Any) -> str | None:
@@ -90,16 +102,18 @@ def _database_path(database: Any) -> str | None:
 
 def is_protected(database: Any) -> bool:
     path = _database_path(database)
-    return path is not None and any(
-        path == root or path.startswith(root + os.sep) for root in _PROTECTED
+    return path is not None and (
+        path in _PROTECTED_FILES
+        or any(path == root or path.startswith(root + os.sep) for root in _PROTECTED)
     )
 
 
 def _guarded_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
     if is_protected(database):
         message = (
-            f"test opened {database!r}, inside a protected registry directory "
-            f"{_PROTECTED}; pass an explicit temporary registry"
+            f"test opened {database!r}, a production database (protected registry "
+            f"directories {_PROTECTED}, live labeling store {_PROTECTED_FILES}); "
+            "pass an explicit temporary path"
         )
         _VIOLATIONS.append(message)
         raise LiveRegistryAccessError(message)
@@ -127,8 +141,17 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError(
             f"PALETTE_REGISTRY_PATH={current} is a protected registry; tests must not use it."
         )
+    current_store = os.environ.get("PALETTE_LABELING_STORE_PATH")
+    if current_store and is_protected(current_store):
+        raise pytest.UsageError(
+            f"PALETTE_LABELING_STORE_PATH={current_store} is the live labeling store; "
+            "tests must not use it."
+        )
     session_dir = Path(tempfile.mkdtemp(prefix="palette-pytest-registry-"))
     os.environ["PALETTE_REGISTRY_PATH"] = str(session_dir / "palette_registry.sqlite")
+    # Not created: code that opens the default store only when it exists finds
+    # nothing, and code that opens it regardless gets an empty temporary store.
+    os.environ["PALETTE_LABELING_STORE_PATH"] = str(session_dir / "labeling_work.sqlite")
     sqlite3.connect = _guarded_connect  # type: ignore[assignment]
 
 
