@@ -598,6 +598,7 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
                     crop_run=str(scope.get("crop_run") or "").strip() or None,
                     include_all=True,
                     target_roi_indices=[roi_idx],
+                    editor=user,
                 )
                 before = dict(backend_module.load_roi_payload(review_session, position=0))
                 before_points = before.get("points") if isinstance(before.get("points"), list) else []
