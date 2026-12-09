@@ -103,13 +103,12 @@ def flat_cache_pixel_contract_for_backend(decode_backend: str) -> dict[str, Any]
             source_frame_representation="PyNvVideoCodec decoded NV12 surface",
         )
     if decode_backend == "read_slice":
-        return roi_pixel_contract(
-            name="crop_image_source_uint8_grayscale",
-            color_conversion=(
-                "delegates to CropImageSource; materialized crops are read as stored, "
-                "geometry-only live reads use the configured live reader grayscale conversion"
-            ),
-            production_status="canonical_reader_path",
+        # read_slice copies CropImageSource pixels; one generic contract
+        # cannot say which reader produced them. Flat caches record the
+        # source's own contract instead (see flat_roi_cache).
+        raise ValueError(
+            "read_slice flat caches carry the CropImageSource pixel contract; "
+            "there is no backend-level contract for read_slice."
         )
     return roi_pixel_contract(
         name=f"{decode_backend}_uint8_grayscale",

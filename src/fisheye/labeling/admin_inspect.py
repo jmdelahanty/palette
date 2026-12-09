@@ -27,6 +27,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from .task_assignee_sql import task_assignee_sql
+
 SAVED_STATES = ("active", "applying")
 INSPECTABLE_KINDS = ("subject_mask_component", "keypoints", "detect_training")
 DETECT_EDIT_EVENTS = ("save_detect_bbox", "mark_detect_frame_negative")
@@ -44,8 +46,8 @@ def _connect(store_path: Path) -> sqlite3.Connection:
 
 def _task(conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
     row = conn.execute(
-        """
-        SELECT t.*, a.assignee_user FROM labeling_tasks t
+        f"""
+        SELECT t.*, {task_assignee_sql(conn)} AS assignee_user FROM labeling_tasks t
         LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
         WHERE t.task_id = ?;
         """,
@@ -376,12 +378,12 @@ def inspect_tasks(store_path: Path) -> dict[str, Any]:
     try:
         tasks = []
         for row in conn.execute(
-            """
+            f"""
             SELECT t.task_id, t.title, t.recording_id, t.workflow_kind, t.component_name, t.state,
-                   t.scope_json, a.assignee_user
+                   t.scope_json, {task_assignee_sql(conn)} AS assignee_user
             FROM labeling_tasks t LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
             WHERE t.workflow_kind IN ('subject_mask_component', 'keypoints', 'detect_training')
-            ORDER BY a.assignee_user, t.recording_id, t.component_name;
+            ORDER BY assignee_user, t.recording_id, t.component_name;
             """
         ):
             scope = json.loads(row["scope_json"] or "{}")

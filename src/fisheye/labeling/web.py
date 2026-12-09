@@ -296,6 +296,7 @@ from .web_validation_checklist import (
 from .web_config import LINK_SECRET_ENV_VAR, _link_secret_from_arg, _server_config_errors
 from .web_http import _parse_byte_range
 from .web_time import _parse_handoff_utc
+from .task_import_rules import task_assignee_argument, task_import_refusals
 from .web_manifests import (
     _assignment_rows_for_apply,
     _parse_assignment_manifest,
@@ -8342,6 +8343,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2 if blocked_by_warnings else 0
         if args.command == "import-tasks":
             rows = _parse_task_manifest(args.input)
+            refusals = task_import_refusals(store, rows)
+            if refusals:  # checked for the whole manifest; nothing is imported
+                _print_json({"ok": False, "applied": False, "task_count": len(rows), "refusals": refusals})
+                return 2
             results: list[dict[str, object]] = []
             warnings: list[dict[str, object]] = []
             row_warnings_by_index: dict[int, list[dict[str, object]]] = {}
@@ -8354,7 +8359,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for row_index, row in enumerate(rows):
                 recording_id = str(row.get("recording_id") or "")
                 assignment = assignments_by_recording.get(recording_id)
-                if assignment is None:
+                if row.get("assignee_user"):
+                    pass  # the task has its own labeler; no recording assignment is needed
+                elif assignment is None:
                     warning = {
                         "code": "task_recording_missing_assignment",
                         "task_id": row.get("task_id"),
@@ -8459,9 +8466,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         priority=int(target["priority"]),
                         notes=target.get("notes"),
                         actor_user=args.actor,
+                        task_assignee_user=task_assignee_argument(row),
                     )
                 else:
-                    task_row = target
+                    task_row = {**target, **({"assignee_user": row["assignee_user"]} if "assignee_user" in row else {})}
                 results.append(
                     {
                         "task_id": task_id,
