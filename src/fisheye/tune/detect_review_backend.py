@@ -367,8 +367,15 @@ def resolve_review_context(
     max_items: Optional[int] = None,
     manual_score: float = 1.0,
     manual_class_id: int = 0,
+    read_only: bool = False,
 ) -> DetectReviewSession:
-    root = open_zarr_group_direct(zarr_path, mode="a")
+    """Resolve a detect review session.
+
+    ``read_only=True`` is for inspection (admin inspect): the archive opens with
+    ``mode="r"`` and the frame-review contract attr is not stamped, so resolving
+    writes nothing. Edit functions must not be called on such a session.
+    """
+    root = open_zarr_group_direct(zarr_path, mode="r" if read_only else "a")
     refined_parent = root.get("refined_detect_runs")
     if refined_parent is None:
         raise RuntimeError("No refined_detect_runs found in archive.")
@@ -397,7 +404,8 @@ def resolve_review_context(
     downsample_preserve_aspect = bool(raw_attrs.get("downsample_preserve_aspect", False))
 
     payload, review_axis = _load_review_payload(refined_group, total_frames=total_frames)
-    refined_group.attrs[FRAME_REVIEW_CONTRACT_ATTR] = FRAME_REVIEW_CONTRACT_ID
+    if not read_only:
+        refined_group.attrs[FRAME_REVIEW_CONTRACT_ATTR] = FRAME_REVIEW_CONTRACT_ID
     frame_decisions = load_detect_frame_decisions(
         root,
         source_refined_detect_run=str(refined_run_name),
