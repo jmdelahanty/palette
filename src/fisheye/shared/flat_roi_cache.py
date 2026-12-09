@@ -16,7 +16,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 import zarr
@@ -1378,6 +1378,158 @@ def _crop_pynvvc_luma_frame(
     if not crops:
         return torch.empty((0, roi_h, roi_w), dtype=torch.uint8, device=y_plane.device)
     return torch.stack(crops, dim=0)
+
+
+class PynvvcLumaSequentialCropper:
+    """Crop ROI rows from the PyNvVideoCodec NV12 Y plane of one source video.
+
+    ``PynvvcLumaRgbReader`` decodes sequentially from frame 0 only. This class
+    keeps the reader open between calls so callers that request rows in
+    non-decreasing frame order (slice-by-slice live reads) decode each frame
+    once. A request for an earlier frame than the decoder's position reopens
+    the reader from frame 0.
+
+    Pixels follow ``orange_mono_pynvvc_luma_pixel_contract``: the Y plane is
+    read without any decoder range remap. Crops are copies, so they remain
+    valid after the decoder recycles its surfaces.
+    """
+
+    def __init__(self, video_path: str | Path, *, video_shape: tuple[int, int]) -> None:
+        self.video_path = Path(video_path)
+        self.video_shape = (int(video_shape[0]), int(video_shape[1]))
+        self._reader: Any | None = None
+        self._frame_iter: Iterator[Any] | None = None
+        self._next_frame = 0
+
+    def _open(self) -> None:
+        self.close()
+        reader = _open_pynvvc_luma_reader(self.video_path)
+        decoded_hw = (int(reader.source_height), int(reader.source_width))
+        if decoded_hw != self.video_shape:
+            reader.close()
+            raise ValueError(
+                f"PyNvVideoCodec decoded shape {decoded_hw} for {self.video_path} differs "
+                f"from the crop run's source frame shape {self.video_shape}."
+            )
+        self._reader = reader
+        self._frame_iter = iter(reader.iter_frames())
+        self._next_frame = 0
+
+    def iter_batches(
+        self,
+        *,
+        frame_indices: np.ndarray,
+        roi_coordinates_full: np.ndarray,
+        roi_shape: tuple[int, int],
+        frames_per_batch: int,
+    ) -> Iterator[tuple[np.ndarray, Any, float, float]]:
+        """Yield ``(row_ids, crops, decode_seconds, crop_seconds)`` batches.
+
+        ``row_ids`` index the given ``frame_indices``/``roi_coordinates_full``
+        rows; ``crops`` is a ``uint8`` CUDA tensor ``[len(row_ids), h, w]``
+        holding the rows of at most ``frames_per_batch`` decoded frames. Refuses
+        a source that ends before the last requested frame.
+        """
+
+        import torch
+
+        frames_np = np.asarray(frame_indices, dtype=np.int64).reshape(-1)
+        coords_np = np.asarray(roi_coordinates_full, dtype=np.int32)
+        if coords_np.ndim != 2 or coords_np.shape[1] != 2:
+            raise ValueError("roi_coordinates_full must have shape [rows, 2]")
+        if coords_np.shape[0] != frames_np.shape[0]:
+            raise ValueError(
+                "frame_indices and roi_coordinates_full must have matching leading dimensions"
+            )
+        if frames_np.size == 0:
+            return
+        if int(frames_np.min()) < 0:
+            raise ValueError(
+                f"Negative source-video frame index {int(frames_np.min())} requested."
+            )
+        frame_to_rows = _frame_to_roi_indices(frames_np)
+        max_frame = int(frames_np.max())
+        batch_limit = max(1, int(frames_per_batch))
+        if self._reader is None or int(frames_np.min()) < self._next_frame:
+            self._open()
+        assert self._frame_iter is not None
+
+        crop_batches: list[Any] = []
+        row_batches: list[np.ndarray] = []
+        decode_seconds = 0.0
+        crop_seconds = 0.0
+        while self._next_frame <= max_frame:
+            decode_started = time.perf_counter()
+            try:
+                frame_tensor = next(self._frame_iter)
+            except StopIteration:
+                decoded = self._next_frame
+                self.close()
+                raise RuntimeError(
+                    f"Source video {self.video_path} ended after {decoded} decoded frames; "
+                    f"crop rows require frame {max_frame}. Refusing to write zero-filled crops."
+                ) from None
+            decode_seconds += time.perf_counter() - decode_started
+            frame_idx = self._next_frame
+            self._next_frame += 1
+            rows = frame_to_rows.get(frame_idx)
+            if rows:
+                crop_started = time.perf_counter()
+                crop_batches.append(
+                    _crop_pynvvc_luma_frame(
+                        frame_tensor,
+                        roi_ids=rows,
+                        roi_coordinates_full=coords_np,
+                        roi_shape=roi_shape,
+                        video_shape=self.video_shape,
+                    )
+                )
+                row_batches.append(np.asarray(rows, dtype=np.int64))
+                crop_seconds += time.perf_counter() - crop_started
+            del frame_tensor
+            if crop_batches and (
+                len(crop_batches) >= batch_limit or self._next_frame > max_frame
+            ):
+                yield (
+                    np.concatenate(row_batches),
+                    torch.cat(crop_batches, dim=0),
+                    float(decode_seconds),
+                    float(crop_seconds),
+                )
+                crop_batches = []
+                row_batches = []
+                decode_seconds = 0.0
+                crop_seconds = 0.0
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+        self._reader = None
+        self._frame_iter = None
+        self._next_frame = 0
+
+
+def iter_pynvvc_luma_roi_batches(
+    video_path: str | Path,
+    *,
+    frame_indices: np.ndarray,
+    roi_coordinates_full: np.ndarray,
+    roi_shape: tuple[int, int],
+    video_shape: tuple[int, int],
+    frames_per_batch: int,
+) -> Iterator[tuple[np.ndarray, Any, float, float]]:
+    """One-pass form of ``PynvvcLumaSequentialCropper.iter_batches``."""
+
+    cropper = PynvvcLumaSequentialCropper(video_path, video_shape=video_shape)
+    try:
+        yield from cropper.iter_batches(
+            frame_indices=frame_indices,
+            roi_coordinates_full=roi_coordinates_full,
+            roi_shape=roi_shape,
+            frames_per_batch=frames_per_batch,
+        )
+    finally:
+        cropper.close()
 
 
 def _new_timing() -> dict[str, Any]:
