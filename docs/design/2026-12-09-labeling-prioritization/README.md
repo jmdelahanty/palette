@@ -1,6 +1,6 @@
 # Labeling prioritization: choose which rows labelers see, and record why
 
-- **Status:** accepted (the user approved the shape and PR order on 2026-12-09). PR 1 is implemented on branch `agent/palette/labeling-row-selection-core-20261209`, off `main` 4504c563. PRs 2–4 are not started.
+- **Status:** accepted (the user approved the shape and PR order on 2026-12-09). PR 1 is #527 (branch `agent/palette/labeling-row-selection-core-20261209`). PR 2 is implemented on branch `agent/palette/labeling-mask-selection-plan-20261209`, on top of PR 1. PRs 3–4 are not started.
 - **Owner:** palette-training-data session (for the user); last reviewed 2026-12-09.
 - **Requested by:** the user, who wants frame prioritization for labeling to be a main Palette feature, built into the modules Palette already has, and used as a first step in cleaning up the code's organization.
 - **Builds on:**
@@ -73,22 +73,41 @@ One reader per label type. Each reads stored signals through the existing reader
 - **Masks (PR 2):** swim-bout rows (bout frames matched to mask rows through the bout run's acquisition-frame axis, refusing when that axis contract is missing), foreground confidence, area deviation.
 - **Keypoints and boxes (PR 4):** failure flags and reasons, confidence, detection scores, bout rows.
 
-A **selection policy** names the rules and their quotas (for example the October mix). A **selection record** is written for every selection, with:
+A **selection policy** names the rules and their quotas. A **selection record** is written for every selection, with:
 
 - the source identity: path, runs, and digests of the attributes and identity arrays the signals were read from (the October builder already computes these);
 - the policy and `SPREAD_RULE_ID`;
 - every picked row with its reason and the signal values that put it there.
 
-The record's schema id and version are fixed in PR 2. It is evidence of how rows were chosen. It is not an authority and does not approve anything.
+The record is `palette.labeling.row_selection` version 1 (`labeling/selection/record.py`). Its `selection_digest` covers everything except `provenance` (creation time and producer commit), so the same source and policy give the same digest whenever they are run. It is evidence of how rows were chosen. It is not an authority and does not approve anything.
+
+#### The mask policy (PR 2, `labeling/selection/mask_plan.py`)
+
+Default policy `mask_mixed_with_full_bouts_v1`, rules in this order:
+
+| Reason | Rows | How |
+|---|---|---|
+| `full_swim_bout` | every frame of 2 whole bouts, **on top of** `count` | bouts 5–48 frames long, not `gap_censored`, with a mask row for every frame; chosen from inside the recording, not its first and last swim |
+| `swim_bout` | 1/2 of `count` | one frame per bout (onset, peak or end, rotated), bouts spread over the recording |
+| `low_foreground_confidence` | 1/4 | lowest mean probability on the predicted foreground |
+| `mask_area_outlier` | 1/5 (at least 1) | largest log deviation of area from the pool's median positive area |
+| `temporal_coverage` | the rest of `count` | spread over time |
+
+- `count` defaults to 100. The shares are the October mix; the whole bouts were added at the user's request on 2026-12-09 so labelers see the tail through a complete movement.
+- **Ranked rules look at a bounded pool**: `pool_size` (512) rows spread over the recording, plus the sampled bout rows. This keeps the 25 "least confident" rows from being 25 neighbouring frames of one bad stretch. The cost is that the single worst mask in a recording can be outside the pool; a larger `--pool-size` widens it.
+- **Area** comes from the run's stored `metrics/area_px` when it has one, and from the mask pixels otherwise. **Confidence** is computed from `mask_probs_roi` for the pool rows only; it is not stored per row.
+- A source with no `analysis/swim_bout_runs` gets no bout rows, and their share goes to time coverage (as in October's RedScare set). A source that has bout runs but cannot match them to rows (no acquisition-frame axis contract, or not one row per frame) is refused unless bouts are switched off with `--no-swim-bouts`.
+
+Command: `scripts/py -m fisheye.labeling.selection plan-masks --source ZARR --output record.json [--tasks-output tasks.json]`. It opens the source read-only, never replaces an existing output file, imports nothing and changes no zarr.
 
 ### 3. Delivery (PRs 2 and 3)
 
-- **Editable training zarrs (PR 2):** the selection becomes `target_roi_indices` (masks, keypoints) or `target_frames` (boxes) in a task manifest for the existing `import-tasks`. Nothing is copied. The command is dry-run by default, like `import-tasks`.
+- **Editable training zarrs (PR 2):** the selection becomes `target_roi_indices` (masks, keypoints) or `target_frames` (boxes) in a task manifest for the existing `import-tasks`. Nothing is copied. The task scope also carries `selection` (the record's path and digest), which is how `/admin/inspect` will find the reasons. A record made from a read-only analysis zarr is refused a manifest.
 - **Published recording analysis zarrs (PR 3):** these are read-only, and they are where swim bouts live. The picked rows are copied into a separate review store. This is the October builder, brought onto current `main` and rebuilt on the picker core, together with its four crop edits.
 
 ### Showing the reasons (PR 4)
 
-`/admin/inspect` shows, per row, why it was selected, from the selection record.
+`/admin/inspect` shows, per row, why it was selected, from the selection record. Labelers do not see the reason (the user's decision, 2026-12-09).
 
 ## PR order
 
@@ -119,13 +138,10 @@ The October builder spaced rows by truncating (`np.linspace(..., dtype=int)`). O
 
 - On GoodBatBadBat and GoodCopBadCop recordings the body masks stop at the trunk, so bout rows there show labelers a mask with no tail.
 - Swim bouts exist only in analysis zarrs. A training zarr has bout rows only if its rows can be matched back to a recording's acquisition frames.
-- The task manifest template text (`labeling/web_manifests.py`) gives `{"frames": [...]}` as a scope example, but no runtime reads a `frames` key. PR 2 corrects the example.
-
-## Open questions
-
-- Default quotas: keep the October mix (1/2 bouts, 1/4 low confidence, 1/5 area outliers, rest coverage) as the default mask policy, or choose per dataset?
-- Should labelers see the selection reason, or only the admin?
+- The task manifest template (`labeling/web_manifests.py`, and the sample in `labeling/web.py`) gives `{"frames": [...]}` as a scope example, but no runtime reads a `frames` key. Tests pin that sample, so correcting it is its own small change, not part of these PRs.
+- The real swim-bout readers are exercised by a read-only run on a real recording, not by unit tests: the unit tests use a small bout table in memory.
 
 ## Decision log
 
 - 2026-12-09: the user approved making prioritization a main feature, the three layers, and the PR order. The core rounds to nearest, as the two selectors already on `main` do.
+- 2026-12-09: the user kept the October mix as the default mask policy and asked for a couple of whole swim bouts as well, to capture tail movement. Selection reasons are shown to admins only.
