@@ -78,13 +78,13 @@ def test_repair_one_backfills_review_status_from_parent_consolidated_metadata(tm
     assert review_status["intended_use"] == "training"
 
 
-def test_repair_one_does_not_restore_a_retired_review_state(tmp_path: Path) -> None:
+def test_repair_one_does_not_restore_an_unknown_review_state(tmp_path: Path) -> None:
     zarr_path = tmp_path / "sample.zarr"
     group_name, run_name = _seed_archive_with_missing_review(zarr_path)
     parent_zarr = zarr_path / group_name / "zarr.json"
     payload = json.loads(parent_zarr.read_text(encoding="utf-8"))
     attributes = payload["consolidated_metadata"]["metadata"][run_name]["attributes"]
-    attributes["keypoint_review_status"]["state"] = "pending"
+    attributes["keypoint_review_status"]["state"] = "accepted"
     parent_zarr.write_text(json.dumps(payload), encoding="utf-8")
 
     counts = _repair_one(zarr_path, refined_run=None, dry_run=False, no_latest=False)

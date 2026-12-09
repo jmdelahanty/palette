@@ -7,16 +7,18 @@ array, which export and training read; this module does not cover rows.
 
 States:
 
+``pending``
+    Nobody has looked at the run yet. A run with no review status at all is
+    in the same position; older runs were never stamped.
+``needs_review``
+    Something (a person or an automatic check) asks for a person to look.
 ``approved``
     The run was reviewed and may be used for its ``intended_use``.
-``needs_review``
-    The run still needs a person to look at it.
 ``rejected``
     A reviewer or admin flagged the run as unusable.
 
-``pending`` was accepted by older tools but no stored keypoint run or
-registry row uses it; it means the same as ``needs_review`` and may no
-longer be written. Readers that meet it should treat it as not approved.
+Only ``approved`` lets a run into training. Detection and subject-mask review
+use the same four words, with ``pending`` written when a run is created.
 
 ``scripts/check_keypoint_review_vocabulary.py`` keeps writes of the status
 attribute inside this module and stops new copies of the state list.
@@ -29,12 +31,12 @@ from typing import Any
 
 KEYPOINT_REVIEW_STATUS_ATTR = "keypoint_review_status"
 
-APPROVED = "approved"
+PENDING = "pending"
 NEEDS_REVIEW = "needs_review"
+APPROVED = "approved"
 REJECTED = "rejected"
 
-KEYPOINT_REVIEW_STATES: tuple[str, ...] = (APPROVED, NEEDS_REVIEW, REJECTED)
-RETIRED_KEYPOINT_REVIEW_STATES: tuple[str, ...] = ("pending",)
+KEYPOINT_REVIEW_STATES: tuple[str, ...] = (APPROVED, PENDING, REJECTED, NEEDS_REVIEW)
 
 
 class KeypointReviewStateError(ValueError):
@@ -46,10 +48,6 @@ def require_keypoint_review_state(state: object) -> str:
 
     if isinstance(state, str) and state in KEYPOINT_REVIEW_STATES:
         return state
-    if isinstance(state, str) and state in RETIRED_KEYPOINT_REVIEW_STATES:
-        raise KeypointReviewStateError(
-            f"Keypoint review state {state!r} is retired; use {NEEDS_REVIEW!r}."
-        )
     raise KeypointReviewStateError(
         f"Unsupported keypoint review state {state!r}; expected one of "
         f"{', '.join(KEYPOINT_REVIEW_STATES)}."

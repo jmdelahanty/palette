@@ -2000,7 +2000,7 @@ def test_apply_review_status_delegates_existing_status_writer(monkeypatch) -> No
     assert result["authoritative_approval"]["attempted"] is False
 
 
-def test_apply_review_status_refuses_retired_state_before_any_write(monkeypatch) -> None:
+def test_apply_review_status_refuses_unknown_state_before_any_write(monkeypatch) -> None:
     session = _build_session(keypoint_count=5)
     parent = _FakeGroup({"refined_1": session.refined}, attrs={})
     session.root["refined_keypoints_runs"] = parent
@@ -2012,8 +2012,8 @@ def test_apply_review_status_refuses_retired_state_before_any_write(monkeypatch)
         lambda *a, **k: calls.append("authority"),
     )
 
-    with pytest.raises(KeypointReviewStateError, match="retired"):
-        mod.apply_review_status(session, state="pending", reviewer="tester")
+    with pytest.raises(KeypointReviewStateError, match="Unsupported"):
+        mod.apply_review_status(session, state="accepted", reviewer="tester")
 
     assert calls == []
     assert "keypoint_review_status" not in session.refined.attrs

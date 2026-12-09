@@ -1709,6 +1709,8 @@ def launch_review(
             apply_state("rejected")
         elif event.key == "N":
             apply_state("needs_review")
+        elif event.key == "P":
+            apply_state("pending")
         elif event.key == "q":
             plt.close(fig)
 

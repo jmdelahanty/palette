@@ -11,18 +11,14 @@ from fisheye.shared.keypoint_review_state import (
 )
 
 
-def test_vocabulary_is_approved_needs_review_rejected() -> None:
-    assert KEYPOINT_REVIEW_STATES == ("approved", "needs_review", "rejected")
+def test_vocabulary_matches_the_historical_four_states() -> None:
+    # Same words and order as the CLI choices before the owner existed.
+    assert KEYPOINT_REVIEW_STATES == ("approved", "pending", "rejected", "needs_review")
 
 
 @pytest.mark.parametrize("state", KEYPOINT_REVIEW_STATES)
 def test_allowed_states_pass_unchanged(state: str) -> None:
     assert require_keypoint_review_state(state) == state
-
-
-def test_pending_is_retired_and_points_to_needs_review() -> None:
-    with pytest.raises(KeypointReviewStateError, match="retired; use 'needs_review'"):
-        require_keypoint_review_state("pending")
 
 
 @pytest.mark.parametrize("state", [None, "", "Approved", " approved", "accepted", 1])
@@ -40,7 +36,7 @@ def test_write_stores_a_copy_of_the_payload() -> None:
     assert attrs["other"] == 1
 
 
-@pytest.mark.parametrize("payload", [{"state": "pending"}, {"method": "manual"}, "approved"])
+@pytest.mark.parametrize("payload", [{"state": "accepted"}, {"method": "manual"}, "approved"])
 def test_refused_write_leaves_attrs_untouched(payload: object) -> None:
     attrs = {KEYPOINT_REVIEW_STATUS_ATTR: {"state": "approved"}}
     with pytest.raises(KeypointReviewStateError):

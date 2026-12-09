@@ -140,7 +140,7 @@ def _repair_one(path: Path, refined_run: Optional[str], dry_run: bool, no_latest
         try:
             require_keypoint_review_state(recovered.get("state"))
         except KeypointReviewStateError as exc:
-            # Leave a status in a retired or unknown state where it is; a
+            # Leave a status in an unknown state where it is; a
             # person must re-review the run rather than have it restored.
             print(f"skip {path} {run_name}: {exc}")
             counts["invalid_state"] += 1
