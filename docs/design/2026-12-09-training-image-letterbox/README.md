@@ -12,13 +12,13 @@
 
 ## Problem
 
-The rig ("Orange") feeds the detector a 640x640 image made by letterboxing the camera frame: scale to fit, centre, pad the rest with gray 114. Palette's training images are stored as `raw_video/images_ds`, also 640x640, and the trainer uses them exactly as stored.
+The rig ("Orange") feeds the detector a 640x640 image made by letterboxing the camera frame: scale to fit, centre, and fill the rest with a pad value. That value is 114 when Orange's spatial input mask is off and 0 when it is on (see "What Orange confirmed"). Palette's training images are stored as `raw_video/images_ds`, also 640x640, and the trainer uses them exactly as stored.
 
 Every camera until now was square (4512x4512). For a square frame a stretch, a zero-pad letterbox and Orange's letterbox give the same image, so the difference was invisible. The omnifin0 lane cameras are 4512x1792. For them:
 
 | | Image the model sees | A larva's shape |
 |---|---|---|
-| Orange on the rig | 640x254 content in rows 193–446, gray 114 above and below | true aspect |
+| Orange on the rig, input mask off (the 2026-12-06 lane session) | 640x254 content in rows 193–446, gray 114 above and below | true aspect |
 | Palette stretch | 640x640, frame stretched vertically | about 2.5x too tall |
 | Palette letterbox today | 640x254 content, **0** above and below | true aspect, wrong surround |
 
@@ -33,14 +33,40 @@ A detector trained on either Palette form is trained on a different input than t
 
 Neither gives the arithmetic: how the content size is rounded, which interpolation, where samples are taken. No agent-contract defines it either.
 
-**Two implementations of that arithmetic are known**
+**What Orange confirmed (orange agent, 2026-12-09)**
 
-| Source | Resize | Content size | Padding offsets |
-|---|---|---|---|
-| `JohnsonLabJanelia/orange` `main` 6c46dc5f (2026-05-01), `src/yolov8_det.cpp` | NPP `NPPI_INTER_SUPER` | not read for this doc | `round(dh - 0.1)` |
-| Deployed Orange, `src/optimized_yolo_preprocess.cu` (`mono_to_yolo_pixel`), as reproduced on 2026-12-06 | bilinear, source = (dst − pad) × (W / content W), no half-pixel offset | truncation: `int(W × scale)` | integer division |
+Read from c99296de (`orange-v2026.12.08.1`, installed and running on omnifin0), `src/optimized_yolo_preprocess.cu`, `mono_to_yolo_pixel`:
 
-The second is what the palm-3 review images were made with. The orange agent has been asked to confirm it against the deployed build (`orange-v2026.12.08.1`, c99296de) and has said it will answer. **Until it does, the exact arithmetic in this document is unconfirmed.**
+- `scale = min(640/W, 640/H)` in float32. Content size `sw = (int)(W*scale)`, `sh = (int)(H*scale)`: truncated. For 4512 the product is exactly 640; for other sizes truncation can lose a pixel.
+- `pad_left = (640-sw)/2`, `pad_top = (640-sh)/2`, integer division. Content is where `pad <= coordinate < 640-pad`. If `640-sw` is odd, the content region is one column wider than `sw` on the far side, and that column samples at about `W` and clamps.
+- 4512x1792 gives `sw` 640, `sh` 254, `pad_top` 193, content rows 193–446.
+- Sampling: `src = (dst - pad) * (W/sw)` per axis in float32, no half-pixel offset. The two axis factors are separate (7.05 and 7.055118 for this camera). Bilinear with `x0 = floor(src)`, `x1 = min(x0+1, W-1)`; the weight is taken before `x0` is clamped.
+- Source is the mono Y plane, no range conversion, divided by 255, written to all three planes.
+- The same arithmetic applies to every camera size, every input size, and FP16 and INT8 engines. The Bayer colour path differs (nearest neighbour) and is not production.
+
+This matches the reproduction made on 2026-12-06 for the palm-3 review images, except the "weight before clamp" detail, which the Orange fixture (section 7) will test.
+
+**The pad value is not one number.** It depends on Orange's spatial mask for the session:
+
+| Session setting | Letterbox padding | Pixels outside the dish circle |
+|---|---|---|
+| `spatial_mask.mode: off` | 114 | unchanged |
+| `gate_and_input_mask`, `outside_tensor_value: 0.0` | 0 | 0 |
+
+- The 2026-12-06 lane recording ran with the mask **off** on both cameras (its `yolo_events` session header: `mode: off`, `input_mask.enabled: false`), so pad 114 is what the rig ran there.
+- Dish sessions on omnifin0 run with the input mask **on** (per Orange, every G2 session on 2026-12-09). Their detector input has every pixel outside the dish circle set to 0. Palette's training images for dish cameras are whole unmasked frames. That difference exists today, independently of this design.
+- The session header records the mask settings but not the letterbox parameters.
+
+**Where Orange's preprocessing is written down**
+
+- Orange's own `docs/palette_orange_tensor_input_contract.md` describes it loosely (letterbox, bilinear mono, pad 114), without the truncation, pad rounding or half-pixel detail and without the masked pad value. This was not read for this document; it is as reported by the orange agent.
+- No agent-contracts document covers it, and the ONNX and engine manifests carry no letterbox field.
+
+**Orange's boxes are not un-letterboxed with the exact inverse**
+
+Orange maps detections back to camera pixels with float pads and one factor for both axes (`r = min(640/H, 640/W)`), not the integer pads and per-axis factors it used going in. For a square camera this is exact. For 4512x1792 it is off by up to about ±0.65 native px in y (x is exact). Those boxes are what Orange writes to `yolo_events` and sends on, and the H5 inherits them. Whether to fix it is the user's decision, on the Orange side; it does not affect training images.
+
+An older implementation exists in `JohnsonLabJanelia/orange` `main` 6c46dc5f (2026-05-01), `src/yolov8_det.cpp`: NPP `NPPI_INTER_SUPER` resize with `round(dh - 0.1)` offsets. It is not what is deployed.
 
 **Palette's training image code**
 
@@ -76,10 +102,11 @@ v2 keeps the v1 keys and adds:
 | `content_size_rounding` | `truncate` or `round` |
 | `sampling` | how a stored pixel maps to a source position, e.g. `corner_aligned_no_half_pixel_bilinear` |
 | `recipe_reference` | what the recipe reproduces: the Orange source file, commit and contract version |
+| `axis_scale_xy` | the two per-axis source/stored factors actually used (they differ for non-square frames) |
 
 A transform is accepted only if its `recipe_id` is registered and its parameters equal that recipe's. Padding value is a parameter of a recipe, not a free number: an agent cannot store 114, or 37, by setting an attribute.
 
-Recipes at the start: the two v1 behaviours as they are, and `rig_detector_letterbox_v1` for Orange.
+Recipes at the start: the two v1 behaviours as they are, and `rig_detector_letterbox_v1` for Orange with the input mask off (pad 114). A recipe for the masked input (pad 0 and the dish circle zeroed) is a separate recipe and a separate decision (question 6): it needs the dish geometry per recording, not only a pad value.
 
 ### 2. One implementation, with the box mapping the contract asked for
 
@@ -130,7 +157,7 @@ The two reviewed stores under `training/datasets/detect_omnifin0_palm3_lanes_v00
 | Transform recorded under an invented id, `palm3.orange_exact_letterbox.v1` | the registered v2 recipe |
 | A per-frame split code (`palm3_split_codes`) | removed; the merged export makes the split |
 
-The pixels are kept if Orange confirms the arithmetic, and regenerated from the recording if not. The reviewed stores are copied, not moved, and stay where they are until the new ones validate. Then a new merged detect set is exported from the v004 sources plus these two recordings.
+The pixels are kept if the Orange fixture reproduces (Orange has confirmed the arithmetic in words; the fixture checks the weight-before-clamp detail), and regenerated from the recording if not. Pad 114 is right for these two recordings: the rig ran them with the mask off. The reviewed stores are copied, not moved, and stay where they are until the new ones validate. Then a new merged detect set is exported from the v004 sources plus these two recordings.
 
 ## Not in this design
 
@@ -159,7 +186,10 @@ Each is one change class, as `AGENTS.md` asks.
 3. **Orange fixture.** Ask Orange for a fixture and treat the recipe as unproven until Palette reproduces it (recommended, section 7)?
 4. **Stretch writers.** Make the two stretch writers refuse non-square sources without a recipe (recommended, section 5)? If any existing workflow stretches a non-square frame on purpose, this would stop it; none is known.
 5. **Orange's own contract.** Should Orange's preprocessing be written down in agent-contracts, owned by Orange, so this recipe cites a contract and not a source file?
+6. **Which rig input should training match?** Lane sessions ran with the mask off (pad 114), and this design covers that. Dish sessions run with the input mask on, so the rig's model sees zeros outside the dish while Palette trains on whole frames. Is that difference intended, or should a masked recipe follow? And will future lane sessions keep the mask off?
+7. **Orange's inverse.** Orange's boxes for non-square cameras are off by up to about ±0.65 native px in y. Fix it on the Orange side, or accept it?
 
 ## Decision log
 
 - 2026-12-09: the user approved adding a versioned letterbox mode and asked for this design before code.
+- 2026-12-09: the orange agent confirmed the arithmetic from the deployed build and reported that the pad value depends on the spatial mask. The design was revised: pad 114 is the mask-off recipe only.
