@@ -20,13 +20,17 @@ import zarr
 from fisheye.shared.mask_store import open_mask_store
 from fisheye.shared.subject_mask_profile import resolve_subject_mask_source
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
-from fisheye.shared.zarr_run_completion import is_run_complete_in_parent
+from fisheye.shared.zarr_run_completion import (
+    is_run_complete_in_parent,
+    require_runs_parent,
+)
 from fisheye.training.mask_review_dataset import (
     CROP_RUN,
     SUBJECT_RUN,
     _digest,
     _source,
     _take,
+    review_run_provenance,
     validate_dataset,
 )
 from fisheye.training.mask_review_evidence import (
@@ -178,11 +182,13 @@ def add_anatomy_review_components(dataset_path):
         draft.attrs.update(
             zarr_purpose="training", recording_id=plan["source"]["recording_id"]
         )
-        draft.create_group("crop_runs")
+        require_runs_parent(draft, "crop_runs")
         shutil.copytree(
             output / "crop_runs" / CROP_RUN, staging / "crop_runs" / CROP_RUN
         )
-        raw = draft.create_group(paths[0])
+        raw = require_runs_parent(draft, "subject_mask_runs").create_group(
+            ANATOMY_SEEDS
+        )
         raw.attrs.update(
             source_crop_run=CROP_RUN,
             mask_labels=list(COMPONENTS),
@@ -222,7 +228,16 @@ def add_anatomy_review_components(dataset_path):
 
         mark_run_started(raw, run_name=ANATOMY_SEEDS, stage="subject_mask")
         mark_run_complete(
-            raw, parent_group=draft["subject_mask_runs"], run_name=ANATOMY_SEEDS
+            raw,
+            parent_group=draft["subject_mask_runs"],
+            run_name=ANATOMY_SEEDS,
+            run_provenance=review_run_provenance(
+                "fisheye.training.mask_review_components:add_anatomy_review_components",
+                plan["source"],
+                plan_digest=plan["plan_digest"],
+                components=list(COMPONENTS),
+                row_count=int(len(masks)),
+            ),
         )
         _, refined = prepare_refined_subject_run(
             draft,

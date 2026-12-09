@@ -26,7 +26,13 @@ from fisheye.labeling.selection.mask_source import open_mask_selection_source
 from fisheye.labeling.selection.record import validate_selection_record
 from fisheye.labeling.selection.swim_bout_rows import load_swim_bout_table
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
-from fisheye.shared.zarr_run_completion import is_run_complete_in_parent
+from fisheye.shared.run_provenance import build_writer_run_provenance
+from fisheye.shared.zarr_run_completion import (
+    is_run_complete_in_parent,
+    mark_run_complete,
+    mark_run_started,
+    require_runs_parent,
+)
 
 # v2 plans embed a ``palette.labeling.row_selection`` record. v1 is the
 # 2026-10-14 demo grammar, whose three stores stay readable.
@@ -194,7 +200,37 @@ def plan_dataset(
         payload["source_pose_payload_digests"] = _selected_payload_digests(
             pose, pose_rows, pose["source_crop_row_ids"].shape[0]
         )
-    return {**payload, "plan_digest": canonical_json_sha256(payload)}
+    return {**payload, "plan_digest": plan_digest(payload)}
+
+
+def plan_digest(plan):
+    """Digest of a plan's content, the same whenever the plan is made.
+
+    The embedded selection record's ``provenance`` (creation time, producer
+    commit) is left out, as it is from the record's own digest, so planning the
+    same source twice gives the same plan digest and the same task id.
+    """
+    payload = {key: value for key, value in plan.items() if key != "plan_digest"}
+    record = payload.get("selection_record")
+    if isinstance(record, dict):
+        payload["selection_record"] = {
+            key: value for key, value in record.items() if key != "provenance"
+        }
+    return canonical_json_sha256(payload)
+
+
+def review_run_provenance(command, identity, **params):
+    """Finalization provenance for a run copied into a review store."""
+    return build_writer_run_provenance(
+        command=command,
+        params=params,
+        input_run_ids={
+            "source_zarr_path": identity["path"],
+            "source_subject_mask_run": identity["subject_run"],
+            "source_crop_run": identity["crop_run"],
+            "source_pose_path": identity.get("pose_path"),
+        },
+    )
 
 
 def _selected_payload_digests(group, rows, total_rows):
@@ -233,7 +269,7 @@ def _copy_pose(source, dest, selected_crop_rows):
             _take(source["crop"]["instance_key"], selected_crop_rows),
         ):
             raise ValueError("Pose and crop instance keys differ")
-    group = dest.create_group("keypoints_runs/review_pose")
+    group = require_runs_parent(dest, "keypoints_runs").create_group("review_pose")
     group.attrs.update(
         source_zarr_path=source["identity"]["path"],
         source_run_path=path,
@@ -270,6 +306,19 @@ def _copy_pose(source, dest, selected_crop_rows):
         )
         group["frame_indices"][:] = dest[f"crop_runs/{CROP_RUN}/frame_indices"][:]
     group.attrs["status"] = "complete"
+    # The parent came from require_runs_parent, so completion needs provenance.
+    # The copy is selector-ineligible and never becomes the parent's latest run.
+    mark_run_started(group, run_name="review_pose", stage="keypoints")
+    mark_run_complete(
+        group,
+        parent_group=dest["keypoints_runs"],
+        run_name="review_pose",
+        run_provenance=review_run_provenance(
+            "fisheye.training.mask_review_dataset:_copy_pose",
+            source["identity"],
+            row_count=int(len(rows)),
+        ),
+    )
     return {
         "status": "copied",
         "source_run_path": path,
@@ -279,8 +328,7 @@ def _copy_pose(source, dest, selected_crop_rows):
 
 
 def build_dataset(plan, output_path):
-    payload = {k: v for k, v in plan.items() if k != "plan_digest"}
-    if canonical_json_sha256(payload) != plan.get("plan_digest"):
+    if plan_digest(plan) != plan.get("plan_digest"):
         raise ValueError("Plan digest mismatch")
     from fisheye.training.mask_review_evidence import (
         producer_evidence,
@@ -427,7 +475,7 @@ def build_dataset(plan, output_path):
                 crop.attrs[TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE] = (
                     build_training_crop_materialization_binding(crop)
                 )
-        raw = root.create_group(f"subject_mask_runs/{SUBJECT_RUN}")
+        raw = require_runs_parent(root, "subject_mask_runs").create_group(SUBJECT_RUN)
         raw.attrs.update(
             source_crop_run=CROP_RUN,
             mask_labels=source["labels"],
@@ -486,14 +534,18 @@ def build_dataset(plan, output_path):
                 chunks=(1, *probabilities.shape[1:]),
             )
             raw.attrs["probabilities_encoding"] = "unit_float"
-        from fisheye.shared.zarr_run_completion import (
-            mark_run_complete,
-            mark_run_started,
-        )
-
         mark_run_started(raw, run_name=SUBJECT_RUN, stage="subject_mask")
         mark_run_complete(
-            raw, parent_group=root["subject_mask_runs"], run_name=SUBJECT_RUN
+            raw,
+            parent_group=root["subject_mask_runs"],
+            run_name=SUBJECT_RUN,
+            run_provenance=review_run_provenance(
+                "fisheye.training.mask_review_dataset:build_dataset",
+                source["identity"],
+                plan_digest=plan["plan_digest"],
+                selection_digest=record["selection_digest"],
+                row_count=int(len(rows)),
+            ),
         )
         from fisheye.tune.refined_subject_mask_review import prepare_refined_subject_run
         from fisheye.shared.refined_subject_mask_mutation import (

@@ -419,6 +419,14 @@ def test_plan_embeds_the_selection_record_it_was_made_from(source):
         (4, "temporal_coverage"),
     ]
     assert p["source"]["subject_run"] == record["source"]["subject_run"] == "raw"
+    # Planning the same source again gives the same plan digest and task id,
+    # even though the record's creation time differs.
+    again = plan(source)
+    assert (
+        again["selection_record"]["provenance"]
+        is not p["selection_record"]["provenance"]
+    )
+    assert again["plan_digest"] == p["plan_digest"]
     uniform = plan_dataset(
         source, count=3, subject_run="raw", pixel_policy="cached", mode="uniform"
     )
@@ -428,13 +436,11 @@ def test_plan_embeds_the_selection_record_it_was_made_from(source):
 def test_a_changed_selection_record_is_refused_even_with_a_matching_plan_digest(
     source, tmp_path
 ):
-    from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+    from fisheye.training.mask_review_dataset import plan_digest
 
     p = plan(source)
     p["selection_record"]["rows"][0]["reason"] = "swim_bout"
-    p["plan_digest"] = canonical_json_sha256(
-        {k: v for k, v in p.items() if k != "plan_digest"}
-    )
+    p["plan_digest"] = plan_digest(p)
     output = tmp_path / "review.zarr"
     with pytest.raises(ValueError, match="Selection record digest mismatch"):
         build_dataset(p, output)
@@ -521,3 +527,35 @@ def test_october_v1_stores_still_validate_and_unknown_schemas_do_not(source, tmp
     root.attrs["mask_review_dataset_schema"] = "palette.mask_review_dataset.v3"
     with pytest.raises(ValueError, match="Wrong dataset schema"):
         validate_dataset(output)
+
+
+def test_review_store_run_parents_are_provenance_strict_and_runs_carry_provenance(
+    source, tmp_path
+):
+    from fisheye.shared.zarr_run_completion import (
+        COMPLETION_EPOCH_ATTR,
+        RUN_PROVENANCE_ATTR,
+        is_run_complete_in_parent,
+        requires_completion_provenance,
+    )
+
+    p = plan(source)
+    output = tmp_path / "review.zarr"
+    build_dataset(p, output)
+    root = zarr.open_group(str(output), mode="r", use_consolidated=False)
+    parent = root["subject_mask_runs"]
+    # Created through require_runs_parent, not as a side effect of a nested path.
+    assert parent.attrs[COMPLETION_EPOCH_ATTR] is not None
+    assert requires_completion_provenance(parent)
+    seeds = parent["review_seeds"]
+    assert is_run_complete_in_parent(parent, seeds, legacy_default=False)
+    provenance = seeds.attrs[RUN_PROVENANCE_ATTR]
+    assert provenance["command"] == "fisheye.training.mask_review_dataset:build_dataset"
+    assert provenance["params"]["plan_digest"] == p["plan_digest"]
+    assert (
+        provenance["params"]["selection_digest"]
+        == (p["selection_record"]["selection_digest"])
+    )
+    assert provenance["input_run_ids"]["source_subject_mask_run"] == "raw"
+    assert provenance["input_run_ids"]["source_zarr_path"] == str(source)
+    assert provenance["git_sha"]
