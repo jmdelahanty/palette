@@ -1,10 +1,12 @@
 """Admin-only, read-only inspection page and API for any labeler's work.
 
 GET /admin/inspect                     page (Preact, static assets)
-GET /api/admin/inspect/tasks           mask and keypoint tasks with row counts
+GET /api/admin/inspect/tasks           mask, keypoint and box tasks with row counts
 GET /api/admin/inspect/task?task_id=   one task's rows: applied / saved / untouched
 GET /api/admin/inspect/row?task_id=&roi_idx=
-                                       crop image, applied label, saved label
+                                       crop image with applied and saved label, or
+                                       for a box task the frame, current boxes and
+                                       the boxes before the labeler's first save
 
 Everything is read through fisheye.labeling.admin_inspect, which opens the
 store and archives read-only and never creates sessions. There are no

@@ -9,6 +9,13 @@ labeler is working on it.
 A row is ``applied`` when its latest checkpoint was applied, ``saved`` when it
 has a checkpoint not yet applied (active or applying), and ``untouched`` when
 no labeler checkpoint exists in this store.
+
+Detect (``detect_training``) tasks have no checkpoints: the box editor writes
+each save straight to the refined detect run and records a
+``save_detect_bbox`` or ``mark_detect_frame_negative`` event. For them a row is
+one review frame (``roi_idx`` is the ``raw_video/images_ds`` frame index), it is
+``applied`` when such an event names that frame and ``untouched`` otherwise,
+and it is never ``saved``.
 """
 
 from __future__ import annotations
@@ -21,6 +28,8 @@ from typing import Any, Mapping
 import numpy as np
 
 SAVED_STATES = ("active", "applying")
+INSPECTABLE_KINDS = ("subject_mask_component", "keypoints", "detect_training")
+DETECT_EDIT_EVENTS = ("save_detect_bbox", "mark_detect_frame_negative")
 
 
 class InspectError(ValueError):
@@ -110,6 +119,80 @@ def _keypoint_sources(task: Mapping[str, Any]):
     return refined, crop, str(refined_run), str(crop_run)
 
 
+def _detect_session(task: Mapping[str, Any]):
+    """The box editor's own session resolution, opened read-only."""
+
+    from fisheye.tune import detect_review_backend as backend
+
+    scope = task["scope"]
+    zarr_path = str(scope.get("zarr_path") or "").strip()
+    if not zarr_path:
+        raise InspectError("Task scope has no zarr_path.")
+    targets = scope.get("target_frames")
+    max_items = scope.get("max_items")
+    try:
+        return backend.resolve_review_context(
+            zarr_path,
+            refined_run=str(scope.get("refined_run") or "").strip() or None,
+            include_all=bool(scope.get("include_all", False)),
+            target_frames=list(targets) if isinstance(targets, list) else None,
+            max_items=int(max_items) if max_items is not None and str(max_items).strip() else None,
+            read_only=True,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise InspectError(f"Could not open the detect review run: {exc}") from exc
+
+
+def _detect_review_frames(session) -> list[int]:
+    """Frame index (into ``raw_video/images_ds``) of each review position, in order."""
+
+    rows = np.asarray(session.review_rows, dtype=np.int64).reshape(-1)
+    if session.review_axis == "frame_instances":
+        return [int(v) for v in rows]
+    frames = np.asarray(session.payload["frame_indices"], dtype=np.int64).reshape(-1)
+    return [int(frames[r]) for r in rows]
+
+
+def _detect_edit_events(conn: sqlite3.Connection, task_id: str) -> dict[int, list[dict[str, Any]]]:
+    """Box-editor events per frame, oldest first."""
+
+    events: dict[int, list[dict[str, Any]]] = {}
+    placeholders = ",".join("?" for _ in DETECT_EDIT_EVENTS)
+    for row in conn.execute(
+        f"""
+        SELECT event_type, user, created_at_utc, target_json, before_json, after_json
+        FROM labeling_task_events
+        WHERE task_id = ? AND event_type IN ({placeholders})
+        ORDER BY created_at_utc, event_id;
+        """,
+        (task_id, *DETECT_EDIT_EVENTS),
+    ):
+        target = json.loads(row["target_json"] or "{}")
+        frame = target.get("frame_idx")
+        if frame is None:
+            continue
+        events.setdefault(int(frame), []).append({
+            "event_type": row["event_type"],
+            "user": row["user"],
+            "created_at_utc": row["created_at_utc"],
+            "before": json.loads(row["before_json"] or "{}"),
+            "after": json.loads(row["after_json"] or "{}"),
+        })
+    return events
+
+
+def _detect_row_summary(frame: int, edits: Mapping[int, list[dict[str, Any]]]) -> dict[str, Any]:
+    history = edits.get(int(frame)) or []
+    last = history[-1] if history else None
+    return {
+        "roi_idx": int(frame),
+        "status": "applied" if last else "untouched",
+        "labeler": last["user"] if last else None,
+        "saved_at_utc": last["created_at_utc"] if last else None,
+        "applied_at_utc": last["created_at_utc"] if last else None,
+    }
+
+
 def _row_count(task: Mapping[str, Any]) -> int:
     if task["workflow_kind"] == "subject_mask_component":
         run, _idx, _images, _run, _crop = _mask_sources(task)
@@ -148,10 +231,15 @@ def inspect_task(store_path: Path, task_id: str) -> dict[str, Any]:
     conn = _connect(store_path)
     try:
         task = _task(conn, task_id)
-        targets = task["scope"].get("target_roi_indices")
-        rows = [int(v) for v in targets] if isinstance(targets, list) and targets else list(range(_row_count(task)))
+        if task["workflow_kind"] == "detect_training":
+            edits = _detect_edit_events(conn, task_id)
+            listed = [_detect_row_summary(f, edits) for f in _detect_review_frames(_detect_session(task))]
+            rows = []
+        else:
+            targets = task["scope"].get("target_roi_indices")
+            rows = [int(v) for v in targets] if isinstance(targets, list) and targets else list(range(_row_count(task)))
+            listed = []
         latest = _latest_checkpoints(conn, task_id)
-        listed = []
         for roi in rows:
             checkpoint = latest.get(roi)
             listed.append({
@@ -206,6 +294,8 @@ def inspect_row(store_path: Path, task_id: str, roi_idx: int) -> dict[str, Any]:
             "saved_at_utc": checkpoint["updated_at_utc"] if checkpoint else None,
             "read_only": True,
         }
+        if task["workflow_kind"] == "detect_training":
+            return _inspect_detect_row(conn, task, task_id, roi_idx)
         if task["workflow_kind"] == "subject_mask_component":
             run, comp_idx, images, run_name, crop_name = _mask_sources(task)
             if not 0 <= roi_idx < int(run["masks_roi"].shape[0]):
@@ -243,8 +333,44 @@ def inspect_row(store_path: Path, task_id: str, roi_idx: int) -> dict[str, Any]:
         conn.close()
 
 
+def _inspect_detect_row(conn: sqlite3.Connection, task: Mapping[str, Any], task_id: str, frame_idx: int) -> dict[str, Any]:
+    """One review frame of a box task: image, current boxes, frame decision, edit history."""
+
+    from fisheye.tune import detect_review_backend as backend
+
+    session = _detect_session(task)
+    frames = _detect_review_frames(session)
+    if int(frame_idx) not in frames:
+        raise InspectError(f"Frame {frame_idx} is not one of this task's review frames.")
+    payload = dict(backend.load_frame_payload(session, position=frames.index(int(frame_idx))))
+    history = _detect_edit_events(conn, task_id).get(int(frame_idx)) or []
+    summary = _detect_row_summary(int(frame_idx), {int(frame_idx): history})
+    saves = [e for e in history if e["event_type"] == "save_detect_bbox"]
+    last_save = saves[-1]["after"] if saves else {}
+    return {
+        "ok": True, "task_id": task_id, "roi_idx": int(frame_idx), "status": summary["status"],
+        "workflow_kind": "detect_training",
+        "labeler": summary["labeler"], "saved_at_utc": summary["saved_at_utc"], "read_only": True,
+        "refined_run": session.refined_run_name,
+        "image": payload["frame_image"],
+        "detections": payload.get("detections") or [],
+        "bbox_norm_coordinate_space": payload.get("bbox_norm_coordinate_space"),
+        "bbox_display_transform": payload.get("bbox_display_transform"),
+        "frame_label_state": payload.get("frame_label_state"),
+        "frame_label_reason": payload.get("frame_label_reason"),
+        # The boxes as they were before the first labeler save on this frame:
+        # the seed the labeler started from. None when the frame was never saved.
+        "detections_before_edits": saves[0]["before"].get("detections") if saves else None,
+        "last_save_change": {k: last_save.get(k) for k in ("added", "updated", "removed")} if saves else None,
+        "edit_history": [
+            {"event_type": e["event_type"], "user": e["user"], "created_at_utc": e["created_at_utc"]}
+            for e in history
+        ],
+    }
+
+
 def inspect_tasks(store_path: Path) -> dict[str, Any]:
-    """Mask and keypoint tasks with labeler and applied/saved row counts."""
+    """Mask, keypoint and box tasks with labeler and applied/saved row counts."""
 
     conn = _connect(store_path)
     try:
@@ -254,14 +380,22 @@ def inspect_tasks(store_path: Path) -> dict[str, Any]:
             SELECT t.task_id, t.title, t.recording_id, t.workflow_kind, t.component_name, t.state,
                    t.scope_json, a.assignee_user
             FROM labeling_tasks t LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
-            WHERE t.workflow_kind IN ('subject_mask_component', 'keypoints')
+            WHERE t.workflow_kind IN ('subject_mask_component', 'keypoints', 'detect_training')
             ORDER BY a.assignee_user, t.recording_id, t.component_name;
             """
         ):
-            latest = _latest_checkpoints(conn, row["task_id"])
-            statuses = [_status(c) for c in latest.values()]
             scope = json.loads(row["scope_json"] or "{}")
-            targets = scope.get("target_roi_indices")
+            if row["workflow_kind"] == "detect_training":
+                # Listing must stay cheap: count edited frames from events, without opening the zarr.
+                edits = _detect_edit_events(conn, row["task_id"])
+                statuses = ["applied"] * len(edits)
+                labelers = sorted({e["user"] for history in edits.values() for e in history})
+                targets = scope.get("target_frames")
+            else:
+                latest = _latest_checkpoints(conn, row["task_id"])
+                statuses = [_status(c) for c in latest.values()]
+                labelers = sorted({c["user"] for c in latest.values()})
+                targets = scope.get("target_roi_indices")
             tasks.append({
                 "task_id": row["task_id"],
                 "title": row["title"] or row["task_id"],
@@ -273,7 +407,7 @@ def inspect_tasks(store_path: Path) -> dict[str, Any]:
                 "applied_rows": statuses.count("applied"),
                 "saved_rows": statuses.count("saved"),
                 "row_total": len(targets) if isinstance(targets, list) and targets else None,
-                "labelers": sorted({c["user"] for c in latest.values()}),
+                "labelers": labelers,
             })
         return {"ok": True, "tasks": tasks}
     finally:
