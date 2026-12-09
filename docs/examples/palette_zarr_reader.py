@@ -1,0 +1,387 @@
+"""Standalone, read-only reader for Palette training sets and model predictions.
+
+Needs only ``numpy`` and ``zarr>=3`` (no Palette install). Every store is opened
+``mode="r"``; nothing is ever written. Guide: ``docs/training_data_for_collaborators.md``.
+
+Two entry points:
+
+* ``TrainingSet(path)``: a merged training Zarr (what a model was trained on).
+  ``ts.image(i)``, ``ts.labels(i)``, ``ts.source(i)``, ``ts.splits["train"]``.
+* ``read_shapes(zarr_path, run_path, rows)``: mask-derived midline B-splines,
+  tail samples/curvature and body frame from ``analysis/subject_shape_runs``.
+* ``LabelRun(zarr_path, run_path)``: labelled keypoints in one recording's
+  ``*_training.zarr`` with their crop images (every skeleton, including ones
+  with no merged set). Filter on ``review_state``.
+* ``read_detections`` / ``read_keypoints`` / ``read_masks``: one recording's
+  model outputs. Pass the Zarr path and the read path that the catalogue's
+  ``recording_reads.csv`` gives for it. This module never chooses a run itself:
+  Palette's own resolvers made that choice when the catalogue was built.
+
+Coordinate conventions returned here:
+
+* detection boxes ``bbox_img_xyxy``: source-camera pixels, x0, y0, x1, y1 (half-open);
+* training-set detect boxes: normalised cx, cy, w, h on the stored image;
+* keypoints ``keypoints_img``: source-camera pixels (x, y); ``keypoints_roi``: crop pixels;
+* masks: ``(C, H, W)`` uint8 {0, 1} in crop pixels, placed at ``crop_xywh`` in the frame.
+
+Command line::
+
+    python palette_zarr_reader.py summary PATH_TO_ZARR [READ_PATH]
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from typing import Iterable, Any
+
+import numpy as np
+import zarr
+
+
+def open_root(path: str) -> zarr.Group:
+    """Open a Palette Zarr read-only.
+
+    ``use_consolidated=False`` reads each group's own ``zarr.json``: correct
+    for every Palette store, including the ones that were never consolidated.
+    """
+
+    return zarr.open_group(path, mode="r", use_consolidated=False)
+
+
+def _latest(parent: zarr.Group) -> zarr.Group:
+    name = parent.attrs.get("latest")
+    if not name:
+        names = sorted(n for n, _ in parent.groups())
+        if len(names) != 1:
+            raise ValueError(f"{parent.path}: no 'latest' attr and {len(names)} runs; pass a run explicitly")
+        name = names[0]
+    return parent[str(name)]
+
+
+def _rows_for(offsets: np.ndarray, frame: int) -> slice:
+    return slice(int(offsets[frame]), int(offsets[frame + 1]))
+
+
+# ---------------------------------------------------------------------------
+# Merged training sets
+# ---------------------------------------------------------------------------
+
+
+class TrainingSet:
+    """A merged training Zarr: ``task`` is ``detect``, ``pose`` or ``subject_masks``."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.root = open_root(path)
+        export = dict(self.root.attrs.get("training_export") or {})
+        self.set_id = export.get("set_id")
+        self.export = export
+        self.splits = {
+            name.removesuffix("_indices"): np.asarray(arr[:])
+            for name, arr in self.root["splits"].arrays()
+        }
+        if "subject_mask_runs" in self.root:
+            self.task = "subject_masks"
+            self._crop = _latest(self.root["crop_runs"])
+            self._masks = _latest(self.root["subject_mask_runs"])
+            self.channel_names = list(self._masks.attrs["mask_labels"])
+            self._images = self._crop["roi_images"]
+        elif "keypoints_runs" in self.root:
+            self.task = "pose"
+            self._crop = _latest(self.root["crop_runs"])
+            self._kp = _latest(self.root["keypoints_runs"])
+            self.keypoint_names = list(self._kp.attrs.get("keypoint_labels") or [])
+            self.skeleton_id = self._kp.attrs.get("skeleton_id")
+            edges = self._kp.attrs.get("keypoint_skeleton") or self._kp.attrs.get("skeleton")
+            self.skeleton_edges = [tuple(e) for e in edges] if edges else None
+            self._images = self._crop["roi_images"]
+            self._keypoints = np.asarray(self._kp["keypoints_roi"][:])
+            self._box_only = np.asarray(self._kp["keypoint_box_only"][:])
+            # Some older sets name fewer landmarks than they store columns
+            # (e.g. pose_cedar_shadow_pose_traditional_v2_v002: 5 columns, 3 names).
+            # Unnamed columns must not be guessed.
+            self.keypoint_names_complete = len(self.keypoint_names) == self._keypoints.shape[1]
+        else:
+            self.task = "detect"
+            self._images = self.root["raw_video/images_ds"]
+            if "refined_detect_runs" in self.root:
+                # Current exporter: frame axis, any number of boxes per image (CSR offsets).
+                inst = _latest(self.root["refined_detect_runs"])["instances"]
+                self._boxes = np.asarray(inst["bbox_norm_coords"][:])
+                self._offsets = np.asarray(inst["frame_offsets"][:])
+                self.layout = "frame_axis"
+            else:
+                # Older exporter (detect v001-v004): one box row per image row.
+                run = _latest(self.root["crop_runs"])
+                boxes = np.asarray(run["bbox_norm_coords"][:])
+                image_rows = np.asarray(run["frame_indices"][:])
+                order = np.argsort(image_rows, kind="stable")
+                self._boxes = boxes[order]
+                counts = np.bincount(image_rows, minlength=self._images.shape[0])
+                self._offsets = np.concatenate([[0], np.cumsum(counts)])
+                self.layout = "crop_runs_one_box_per_row"
+        self.n = int(self._images.shape[0])
+
+    def __len__(self) -> int:
+        return self.n
+
+    def image(self, i: int) -> np.ndarray:
+        """uint8 grayscale image, full range (0-255), shape (H, W)."""
+
+        return np.asarray(self._images[int(i)])
+
+    def labels(self, i: int) -> dict[str, Any]:
+        i = int(i)
+        if self.task == "detect":
+            return {"boxes_cxcywh_norm": self._boxes[_rows_for(self._offsets, i)]}
+        if self.task == "pose":
+            return {
+                "keypoints_xy_roi_px": self._keypoints[i],
+                "keypoint_names": self.keypoint_names,
+                "box_only": bool(self._box_only[i]),
+            }
+        return {
+            "masks": np.asarray(self._masks["masks_roi"][i]),
+            "valid_channels": np.asarray(self._masks["target_valid_channels"][i]),
+            "channel_names": self.channel_names,
+        }
+
+    def source(self, i: int) -> dict[str, Any]:
+        """Where row ``i`` came from: source Zarr and frame index in that source."""
+
+        idx = self.root["source_index"]
+        k = int(idx["source_dataset_idx"][int(i)])
+        out = {
+            "source_dataset_id": str(idx["source_dataset_id"][k]),
+            "source_zarr_path": str(idx["source_zarr_path"][k]),
+        }
+        for name in ("source_frame_idx", "source_acquisition_frame_index"):
+            if name in idx:
+                out[name] = int(idx[name][int(i)])
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Labelled keypoints inside per-recording training zarrs
+# ---------------------------------------------------------------------------
+
+
+class LabelRun:
+    """One labelled keypoint run in a per-recording ``*_training.zarr``, with the
+    crop images it was drawn on. This is where skeletons without a merged set
+    (10-point ``traditional_v3``, 19-point ``head_tail11_fins``) live.
+
+    Check ``review_state`` before use: ``approved`` runs were accepted by a
+    reviewer; ``needs_review`` runs are seeds awaiting completion.
+    """
+
+    def __init__(self, zarr_path: str, run_path: str):
+        self.root = open_root(zarr_path)
+        group = self.root[run_path]
+        attrs = dict(group.attrs)
+        self.run_path = run_path
+        self.skeleton_id, self.keypoint_names = _skeleton(attrs)
+        review = attrs.get("keypoint_review_status") or attrs.get("review_status")
+        self.review = review if isinstance(review, dict) else None
+        self.review_state = self.review.get("state") if self.review else None
+        self.keypoints_roi = np.asarray(group["keypoints_roi"][:])
+        self.n = int(self.keypoints_roi.shape[0])
+        self.keypoint_names_complete = bool(self.keypoint_names) and len(self.keypoint_names) == self.keypoints_roi.shape[1]
+        present = {name for name, _ in group.arrays()}
+        self.frame_indices = np.asarray(group["frame_indices"][:]) if "frame_indices" in present else None
+        self.extra = _load(group, ("keypoint_origin", "keypoint_manual_edit", "training_eligible", "usable_keypoints", "keypoints_img"))
+        crop_run = attrs.get("source_crop_run")
+        self._crop = self.root[f"crop_runs/{crop_run}"] if crop_run else None
+        self._crop_rows = (
+            np.asarray(group["source_crop_row_ids"][:]) if "source_crop_row_ids" in present else np.arange(self.n)
+        )
+
+    def __len__(self) -> int:
+        return self.n
+
+    def image(self, i: int) -> np.ndarray:
+        """The uint8 crop that ``keypoints_roi[i]`` is drawn on."""
+
+        if self._crop is None or "roi_images" not in self._crop:
+            raise ValueError(f"{self.run_path}: its crop run stores no roi_images")
+        return np.asarray(self._crop["roi_images"][int(self._crop_rows[int(i)])])
+
+    def crop_origin_xy(self, i: int) -> np.ndarray | None:
+        """Full-frame pixel position of the crop's top-left corner, if stored."""
+
+        if self._crop is None or "roi_coordinates_full" not in self._crop:
+            return None
+        return np.asarray(self._crop["roi_coordinates_full"][int(self._crop_rows[int(i)])])
+
+
+# ---------------------------------------------------------------------------
+# Per-recording model outputs
+# ---------------------------------------------------------------------------
+
+
+def _load(group: zarr.Group, names: tuple[str, ...]) -> dict[str, np.ndarray]:
+    present = {name for name, _ in group.arrays()}
+    return {name: np.asarray(group[name][:]) for name in names if name in present}
+
+
+def read_detections(zarr_path: str, read_path: str) -> dict[str, Any]:
+    """Boxes for every frame. ``frame_offsets`` (or ``frame_row_offsets``) is CSR:
+    rows for frame f are ``offsets[f]:offsets[f+1]``; ``frame_indices`` gives each row's frame."""
+
+    group = open_root(zarr_path)[read_path]
+    out: dict[str, Any] = _load(
+        group,
+        (
+            "frame_indices", "frame_offsets", "frame_row_offsets", "bbox_img_xyxy",
+            "bbox_norm_coords", "confidence_scores", "scores", "class_ids",
+            "instance_key", "source_kind_codes", "manual_edit_flags",
+        ),
+    )
+    out["bbox_norm_reference_space"] = group.attrs.get("bbox_norm_reference_space")
+    return out
+
+
+def _skeleton(attrs: dict[str, Any]) -> tuple[str | None, list[str] | None]:
+    bound = ((attrs.get("source_bindings") or {}).get("skeleton") or {})
+    sem = bound.get("semantics") or {}
+    schema = attrs.get("pose_schema") or {}
+    sid = attrs.get("skeleton_id") or schema.get("skeleton_id") or bound.get("skeleton_id")
+    labels = attrs.get("keypoint_labels") or schema.get("keypoint_labels") or sem.get("keypoint_labels")
+    return sid, (list(labels) if labels else None)
+
+
+def read_keypoints(zarr_path: str, read_path: str) -> dict[str, Any]:
+    """Keypoints per detection row. ``keypoint_names`` is None when the run
+    never recorded them; do not assume an order in that case."""
+
+    group = open_root(zarr_path)[read_path]
+    out: dict[str, Any] = _load(
+        group,
+        (
+            "frame_indices", "frame_row_offsets", "keypoints_img", "keypoints_roi",
+            "keypoint_confidences", "keypoint_valid", "usable_keypoints", "refined_success",
+            "detection_success", "instance_key", "source_crop_row_ids",
+        ),
+    )
+    out["skeleton_id"], out["keypoint_names"] = _skeleton(dict(group.attrs))
+    columns = next((out[n].shape[1] for n in ("keypoints_img", "keypoints_roi") if n in out), None)
+    out["keypoint_names_complete"] = bool(out["keypoint_names"]) and len(out["keypoint_names"]) == columns
+    return out
+
+
+def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
+    """Dense masks for the given row indices (a slice or an index array).
+    Masks are large: always read a subset."""
+
+    root = open_root(zarr_path)
+    group = root[read_path]
+    if "masks_roi" not in group:
+        raise ValueError(f"{read_path} has no dense masks_roi; ask for a dense copy of this run")
+    if isinstance(rows, slice):
+        sel = np.arange(*rows.indices(group["masks_roi"].shape[0]))
+    else:
+        sel = np.asarray(rows, dtype=np.int64)
+    out: dict[str, Any] = {
+        "rows": sel,
+        "masks": np.asarray(group["masks_roi"].get_orthogonal_selection((sel,))),
+        "channel_names": list(group.attrs.get("mask_labels") or []),
+    }
+    for name in ("frame_indices", "source_acquisition_frame_index", "instance_key", "source_crop_row_ids"):
+        if name in group:
+            out[name] = np.asarray(group[name].get_orthogonal_selection((sel,)))
+    if "source_crop_xywh" in group:
+        out["crop_xywh"] = np.asarray(group["source_crop_xywh"].get_orthogonal_selection((sel,)))
+    elif "source_crop_row_ids" in out and group.attrs.get("source_crop_run"):
+        crop = root[f"crop_runs/{group.attrs['source_crop_run']}"]
+        crop_rows = out["source_crop_row_ids"]
+        xy = np.asarray(crop["roi_coordinates_full"].get_orthogonal_selection((crop_rows,)))
+        if "roi_sizes_full" in crop:
+            wh = np.asarray(crop["roi_sizes_full"].get_orthogonal_selection((crop_rows,)))
+        else:
+            wh = np.tile(out["masks"].shape[-1:-3:-1], (len(sel), 1))
+        out["crop_xywh"] = np.concatenate([xy, wh], axis=1)
+    return out
+
+
+SHAPE_FIELDS = (
+    "source_acquisition_frame_index",
+    "instance_key",
+    "components/subject_body/bspline_valid",
+    "components/subject_body/bspline_sample_xy",
+    "components/subject_body/snout_tip_xy",
+    "components/subject_body/tail_base_xy",
+    "components/subject_body/tail_tip_xy",
+    "components/subject_body/tail_sample_valid",
+    "components/subject_body/tail_sample_xy",
+    "components/subject_body/tail_curvature_px_inv",
+    "components/subject_body/centerline_curvature_px_inv",
+    "body_frame/valid",
+    "body_frame/heading_deg",
+    "body_frame/origin_xy",
+)
+
+
+def read_shapes(zarr_path: str, run_path: str, rows: Any, fields: Iterable[str] = SHAPE_FIELDS) -> dict[str, Any]:
+    """Mask-derived midline splines and body geometry from an
+    ``analysis/subject_shape_runs/<run>``, for the given rows (slice or index
+    array). One row per mask row of the source refined-mask run. Check the
+    run's ``point_coordinate_space`` attr: ``source_camera_image_px`` means
+    full-frame camera pixels. Use a ``*_valid`` flag before each value."""
+
+    group = open_root(zarr_path)[run_path]
+    first = next(iter(fields))
+    n = group[first].shape[0]
+    sel = np.arange(*rows.indices(n)) if isinstance(rows, slice) else np.asarray(rows, dtype=np.int64)
+    out: dict[str, Any] = {"rows": sel, "attrs": {
+        k: group.attrs.get(k) for k in (
+            "method", "point_coordinate_space", "source_refined_subject_masks_run",
+            "source_component_review_states", "stage_selector_eligible",
+        )
+    }}
+    for name in fields:
+        if name in group:
+            out[name] = np.asarray(group[name].get_orthogonal_selection((sel,)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+
+
+def summary(path: str, read_path: str | None = None) -> dict[str, Any]:
+    root = open_root(path)
+    if read_path is None and "training_export" in root.attrs:
+        ts = TrainingSet(path)
+        info: dict[str, Any] = {
+            "set_id": ts.set_id, "task": ts.task, "rows": ts.n,
+            "splits": {k: int(v.size) for k, v in ts.splits.items()},
+            "image_shape": list(ts.image(0).shape),
+        }
+        if ts.task == "pose":
+            info.update(
+                skeleton_id=ts.skeleton_id,
+                keypoint_names=ts.keypoint_names,
+                keypoint_columns=int(ts._keypoints.shape[1]),
+                keypoint_names_complete=ts.keypoint_names_complete,
+            )
+        if ts.task == "subject_masks":
+            info.update(channel_names=ts.channel_names)
+        if ts.task == "detect":
+            info.update(layout=ts.layout)
+        info["first_row_source"] = ts.source(0)
+        return info
+    if read_path is None:
+        return {"groups": sorted(n for n, _ in root.groups())}
+    group = root[read_path]
+    return {
+        "read_path": read_path,
+        "arrays": {n: [list(a.shape), str(a.dtype)] for n, a in group.arrays()},
+        "attrs": sorted(group.attrs),
+    }
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3 or sys.argv[1] != "summary":
+        print(__doc__)
+        raise SystemExit(2)
+    print(json.dumps(summary(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None), indent=2, default=str))
