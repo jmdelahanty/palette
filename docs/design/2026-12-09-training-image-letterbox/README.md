@@ -1,6 +1,6 @@
 # Training images for non-square cameras: a declared letterbox that matches the rig
 
-- **Status:** draft, for the user's approval. No code is written. The user approved adding a versioned letterbox mode on 2026-12-09 and asked for this design first.
+- **Status:** accepted for the mask-off recipe (the user answered questions 1–5 with yes on 2026-12-09). Question 6 (masked dish input) is open and does not block PRs 1–5. No code is written yet.
 - **Owner:** palette-training-data session (for the user); last reviewed 2026-12-09.
 - **Requested by:** the user, after cluster-training-workload found that the standard training-zarr path cannot hold the rig's detector input for the 4512x1792 omnifin0 lane cameras.
 - **Builds on:**
@@ -192,4 +192,5 @@ Each is one change class, as `AGENTS.md` asks.
 ## Decision log
 
 - 2026-12-09: the user approved adding a versioned letterbox mode and asked for this design before code.
+- 2026-12-09: the user's answers. (1) Labels stay in source-image coordinates; the merged export converts. (2) Registered recipes only. (3) The recipe is unproven until Palette reproduces an Orange fixture. (4) The two stretch writers refuse non-square frames without a named recipe. (5) Orange's preprocessing goes into the shared contracts repository, owned by Orange. (7) The user will handle Orange's box conversion with the orange agent. (6) Open: the user asked which mask is meant.
 - 2026-12-09: the orange agent confirmed the arithmetic from the deployed build and reported that the pad value depends on the spatial mask. The design was revised: pad 114 is the mask-off recipe only.
