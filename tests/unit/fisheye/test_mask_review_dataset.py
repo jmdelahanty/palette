@@ -575,3 +575,88 @@ def test_review_store_run_parents_are_provenance_strict_and_runs_carry_provenanc
     assert provenance["input_run_ids"]["source_subject_mask_run"] == "raw"
     assert provenance["input_run_ids"]["source_zarr_path"] == str(source)
     assert provenance["git_sha"]
+
+
+def test_store_tasks_split_into_one_per_labeler_on_different_rows(tmp_path):
+    from fisheye.labeling.assignment_store import LabelingStore
+    from fisheye.labeling.task_import_rules import task_import_refusals
+    from fisheye.labeling.web_runtimes import _get_subject_mask_runtime
+
+    path = _make_source(tmp_path / "wide_training.zarr", np.arange(300, 330))
+    p = plan_dataset(path, count=9, subject_run="raw", pixel_policy="cached")
+    output = tmp_path / "review.zarr"
+    labelers = ["ana", "ben", "cho"]
+    result = build_dataset(p, output, assignees=labelers)
+    tasks = result["tasks"]
+    assert [t["assignee_user"] for t in tasks] == labelers
+    assert [t["task_id"].rsplit("-", 1)[1] for t in tasks] == [
+        "part1of3",
+        "part2of3",
+        "part3of3",
+    ]
+    rows = [t["scope"]["target_roi_indices"] for t in tasks]
+    assert sorted(r for group in rows for r in group) == list(range(9))
+    assert [len(group) for group in rows] == [3, 3, 3]
+    assert all(t["scope"]["zarr_path"] == str(output) for t in tasks)
+    assert all(t["scope"]["selection"]["zarr_attr"] == "plan" for t in tasks)
+
+    store = LabelingStore(tmp_path / "labeling.sqlite")
+    try:
+        for user in labelers:
+            store.upsert_labeling_user(user_id=user, status="active")
+        # Disjoint rows on one run: the import rules accept the whole set.
+        assert task_import_refusals(store, tasks) == []
+    finally:
+        store.close()
+    # The real mask editor opens the second labeler's task on exactly their rows.
+    state = SimpleNamespace(
+        subject_mask_sessions={}, config=SimpleNamespace(background_apply_effects=False)
+    )
+    runtime = _get_subject_mask_runtime(
+        state, {**tasks[1], "session_id": "s", "user": "ben"}
+    )
+    assert runtime.roi_indices.tolist() == rows[1]
+
+    # Without a split there is one task, with no assignee of its own.
+    single = build_dataset(p, tmp_path / "single.zarr")["tasks"]
+    assert len(single) == 1 and "assignee_user" not in single[0]
+    assert "target_roi_indices" not in single[0]["scope"]
+
+
+def test_an_impossible_split_is_refused_before_the_store_is_written(source, tmp_path):
+    p = plan(source)  # three rows
+    output = tmp_path / "review.zarr"
+    with pytest.raises(ValueError, match="Cannot make 4 tasks"):
+        build_dataset(p, output, parts=4)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".review.zarr.building-*"))
+
+
+def test_anatomy_tasks_follow_the_body_split(source, tmp_path):
+    from fisheye.training.mask_review_components import add_anatomy_review_components
+
+    _add_anatomy_source(source)
+    output = tmp_path / "with_anatomy.zarr"
+    labelers = ["ana", "ben", "cho"]
+    body = build_dataset(plan(source), output, assignees=labelers)["tasks"]
+    with pytest.raises(ValueError, match="Cannot make 4 tasks"):
+        add_anatomy_review_components(output, parts=4)
+    report = add_anatomy_review_components(output, assignees=labelers)
+    tasks = report["tasks"]
+    # Three components, each split the same way as the body task.
+    assert len(tasks) == 9
+    by_labeler = {
+        user: [t for t in tasks if t["assignee_user"] == user] for user in labelers
+    }
+    for body_task in body:
+        mine = by_labeler[body_task["assignee_user"]]
+        assert sorted(t["component_name"] for t in mine) == [
+            "eye_left",
+            "eye_right",
+            "swim_bladder",
+        ]
+        assert all(
+            t["scope"]["target_roi_indices"] == body_task["scope"]["target_roi_indices"]
+            for t in mine
+        )
+    assert len({t["task_id"] for t in [*body, *tasks]}) == 12

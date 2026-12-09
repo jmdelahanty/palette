@@ -25,6 +25,7 @@ from fisheye.labeling.selection.mask_plan import (
 from fisheye.labeling.selection.mask_source import open_mask_selection_source
 from fisheye.labeling.selection.record import validate_selection_record
 from fisheye.labeling.selection.swim_bout_rows import load_swim_bout_table
+from fisheye.labeling.selection.task_split import split_rows_into_parts, split_task
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.run_provenance import build_writer_run_provenance
 from fisheye.shared.zarr_run_completion import (
@@ -327,7 +328,24 @@ def _copy_pose(source, dest, selected_crop_rows):
     }
 
 
-def build_dataset(plan, output_path):
+def labeler_tasks(task, plan, *, parts=1, assignees=None):
+    """One task per labeler on the same store, each limited to different rows.
+
+    Store row ``i`` is ``plan["rows"][i]``, so the split is made on the plan's
+    rows: every frame of a whole swim bout stays with one labeler, and each
+    selection reason is dealt across them. The same plan and the same
+    ``parts`` always give the same rows, so every component's tasks line up.
+    """
+    if assignees is not None:
+        parts = len(assignees)
+    if parts == 1 and assignees is None:
+        return [task]
+    return split_task(
+        task, split_rows_into_parts(plan["rows"], parts), assignees=assignees
+    )
+
+
+def build_dataset(plan, output_path, *, parts=1, assignees=None):
     if plan_digest(plan) != plan.get("plan_digest"):
         raise ValueError("Plan digest mismatch")
     from fisheye.training.mask_review_evidence import (
@@ -340,6 +358,8 @@ def build_dataset(plan, output_path):
     output = Path(output_path).resolve()
     if output.exists():
         raise FileExistsError(output)
+    # An impossible split is refused before anything is written.
+    labeler_tasks({"task_id": "check"}, plan, parts=parts, assignees=assignees)
     source = _source(plan["source"]["path"], plan["source"]["subject_run"])
     if source["identity"] != plan["source"]:
         raise ValueError("Source changed since plan")
@@ -628,7 +648,7 @@ def build_dataset(plan, output_path):
     return {
         "zarr_path": str(output),
         "row_count": len(rows),
-        "tasks": [task],
+        "tasks": labeler_tasks(task, plan, parts=parts, assignees=assignees),
         "dataset_chain": frame_context,
         "plan_digest": plan["plan_digest"],
         "materialization": materialization,
@@ -703,6 +723,16 @@ def main(argv=None):
         type=int,
         help="Whole swim bouts to include, every frame, on top of --count.",
     )
+    parser.add_argument(
+        "--tasks",
+        default=1,
+        type=int,
+        help="Split the store's task into this many row-disjoint tasks.",
+    )
+    parser.add_argument(
+        "--assignees",
+        help="Comma-separated labelers, one task each (sets --tasks).",
+    )
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument(
         "--link-full-frames",
@@ -719,7 +749,16 @@ def main(argv=None):
         include_full_frames=not args.link_full_frames,
         full_bouts=args.full_bouts,
     )
-    result = plan if args.plan_only else build_dataset(plan, args.output)
+    assignees = (
+        [name.strip() for name in args.assignees.split(",") if name.strip()]
+        if args.assignees
+        else None
+    )
+    result = (
+        plan
+        if args.plan_only
+        else build_dataset(plan, args.output, parts=args.tasks, assignees=assignees)
+    )
     report = args.output.with_suffix(".review.json")
     report.write_text(json.dumps(result, indent=2) + "\n")
     print(
