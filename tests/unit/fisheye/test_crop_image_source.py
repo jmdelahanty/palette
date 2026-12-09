@@ -1377,18 +1377,17 @@ def test_crop_image_source_external_geometry_live_gpu_uses_gpu_helper(
 
     def _fake_gpu_batch_reader(
         *,
-        video_path: Path,
+        cropper,
         frame_indices: np.ndarray,
         roi_coordinates_full: np.ndarray,
         roi_shape: tuple[int, int],
-        video_shape: tuple[int, int],
         gpu_chunk_frames: int,
     ) -> np.ndarray:
-        seen["video_path"] = video_path
+        seen["video_path"] = cropper.video_path
+        seen["video_shape"] = cropper.video_shape
         seen["frame_indices"] = frame_indices.copy()
         seen["roi_coordinates_full"] = roi_coordinates_full.copy()
         seen["roi_shape"] = roi_shape
-        seen["video_shape"] = video_shape
         seen["gpu_chunk_frames"] = gpu_chunk_frames
         return np.full(
             (frame_indices.shape[0], roi_shape[0], roi_shape[1]), 17, dtype=np.uint8

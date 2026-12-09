@@ -320,6 +320,12 @@ To see what training data, skeletons, models and per-recording outputs exist,
 or to give a collaborator read access in place, use
 `palette-training-data-export` (read-only catalogue + standalone reader).
 
+Before creating or changing any training zarr, training set, split or file
+format, read `palette-training-data-layout`. In short: one
+`<recording>_training.zarr` beside the recording zarr, never separate train and
+test zarrs, the split is made only by the merged export, a new model gets a new
+merged export, and a new or changed file format needs Jeremy's word first.
+
 ## Skills by step
 
 | Step | Skill |
@@ -329,6 +335,7 @@ or to give a collaborator read access in place, use
 | Move live intake to a new commit, or roll back | `palette-intake-repin` |
 | Detect, detect quality, refined detect and crop geometry for registered recordings | `palette-detect-whole-video` |
 | Find training sets, skeletons, models and model outputs; catalogue them read-only for a collaborator | `palette-training-data-export` |
+| Rules for training zarrs, splits, merged sets and new file formats (read before writing any) | `palette-training-data-layout` |
 
 More are being added one step at a time. A step without a skill here has no
 verified procedure yet.

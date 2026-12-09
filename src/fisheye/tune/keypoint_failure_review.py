@@ -56,6 +56,7 @@ from ..refinement.keypoint_quality import (
     select_head_triangle_points,
 )
 from ..registry.db import Registry, RegistryPaths
+from fisheye.shared.keypoint_review_state import write_keypoint_review_status
 
 
 _DEFAULT_LABELS = ("swim_bladder", "eye_left", "eye_right")
@@ -941,7 +942,7 @@ def _apply_review_status(
     if isinstance(auto_review, dict):
         payload["auto_review"] = dict(auto_review)
 
-    refined.attrs["keypoint_review_status"] = payload
+    payload = write_keypoint_review_status(refined.attrs, payload)
 
     signature = refined.attrs.get("keypoint_signature")
     if not isinstance(signature, dict):
