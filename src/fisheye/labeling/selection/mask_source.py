@@ -45,6 +45,9 @@ class MaskSelectionSource:
     threshold: float
     editable: bool
     identity: dict[str, Any]
+    # The admitted subject-mask bundle for an analysis zarr; None for a training
+    # zarr. Not part of ``identity``: ``identity["authority_digest"]`` binds it.
+    bound: Any = None
 
     @property
     def row_count(self) -> int:
@@ -105,6 +108,7 @@ def open_mask_selection_source(
     editable = root_meta.get("attributes", {}).get("zarr_purpose") == "training"
     root = zarr.open_group(str(resolved), mode="r", use_consolidated=not editable)
     authority_digest = None
+    bound = None
     if root.attrs.get("subject_mask_authority"):
         from fisheye.shared.zarr.subject_mask_bundle_coordinate_authority import (
             load_recording_subject_mask_coordinate_authority,
@@ -213,4 +217,5 @@ def open_mask_selection_source(
         threshold=float(threshold),
         editable=bool(editable),
         identity=identity,
+        bound=bound,
     )
