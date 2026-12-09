@@ -96,6 +96,9 @@ def test_a_stranded_delivery_is_superseded_and_then_registers(retired, monkeypat
     assert plan["status"] == "dry_run" and plan["resuming"] is False
     record = plan["supersession"]
     assert (record["superseded_producer_git_sha"], record["producer_git_sha"]) == (OLD_SHA, NEW_SHA)
+    # The recorded admission contract travels with the supersession.
+    contract = _state(world["destination"], world["sha"])["admission_contract"]
+    assert record["require_stimulus"] is contract["require_stimulus"] is False
     assert [Path(e["zarr_path"]) for e in record["set_aside"]] == world["zarrs"]
     assert all(f"{SET_ASIDE_INFIX}{OLD_SHA[:12]}-" in e["set_aside_path"] for e in record["set_aside"])
     assert intake._tree(world["destination"]) == before

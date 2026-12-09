@@ -74,6 +74,7 @@ first be removed so the registrar retries it (see the `fisheye.intake` docstring
   "completed_utc": "ISO-8601 | null",
   "operator": {"host": "...", "user": "...", "pid": 0, "lsf_job_id": "... | null"},
   "run_dir": "...",
+  "require_stimulus": true,
   "superseded_producer_git_sha": "<old commit>",
   "producer_git_sha": "<this checkout>",
   "superseded_import_receipts": {"<recording_id>": "<receipt sha256>"},
@@ -124,6 +125,58 @@ another commit is refused.
   the first import apply to the new import.
 - **Disk:** a set-aside Zarr stays until an operator removes it. Removing it
   is a separate, explicit decision.
+
+## Stimulus deliveries (S1/S2): what is and is not proven
+
+The 2026-12-07 S1/S2 deliveries record `admission_contract.require_stimulus = true`,
+four parents and four receipts each. The record carries `require_stimulus`, and
+the dry run shows it.
+
+Verified by reading the code at this commit:
+
+- **The stimulus importer runs exactly as `import_delivery` runs it.**
+  `importing.import_parents` receives `recording_only=plan_recording_only(plan)`,
+  so a stimulus delivery's re-import runs the stimulus importer.
+  `require_workstation_admission` refuses a contract that disagrees with that
+  intent.
+- **The new imports are verified for stimulus.** They are checked with
+  `_verify_parent_imports(require_stimulus=True)` (`stimulus_runs_present`).
+- **The stimulus child reads only the recording directory and the new Zarr.**
+  `run_stimulus_import` passes the child exactly:
+  - the H5 path resolved inside the organized recording directory;
+  - the new analysis Zarr;
+  - the unified profile;
+  - the finalization receipt named by the recording manifest's
+    `h5_finalization_receipt_relative_path`, resolved inside the recording
+    directory.
+
+  Neither the child (`fisheye.analysis.import_stimulus_to_zarr`,
+  `fisheye.analysis.unified_stimulus_import`) nor `fisheye.shared.unified_h5`
+  reads staging, the transfer marker, `_citrus_transfer/`, the intake state or
+  the settle window (`wait_until_settled`). The workflow lock is lent to the
+  child (`PALETTE_RECORDING_IMPORT_LEASE_FD`), as in `import_delivery`.
+
+Not proven by any test: a real unified-H5 stimulus re-import. The repository
+has no sealed unified-H5 stimulus delivery fixture:
+
+- the parent-intake canary's `--stimulus` generator still writes a legacy H5,
+  which intake has refused since 2026-10-07 (its README says so);
+- the `recording_transfer_v3_*` fixtures carry fake media;
+- no existing test imports a stimulus delivery end to end.
+
+The tests above exercise the `recording_only` path only.
+
+**Required before running on S1/S2:** a scratch rehearsal on copies.
+
+1. Copy the S1/S2 organized recording directories and their
+   `.transfer_intake/<sha>` state into a scratch `recordings` root. Leave the
+   live files untouched.
+2. Run `supersede-imports --dry-run`, then the real run, from the
+   live-commit deployment.
+3. Register into an isolated registry and check the import probe.
+
+This exercises the real stimulus importer on the real H5s at the live commit.
+It needs Jeremy's word and scratch space for the copies.
 
 ## Where it runs
 

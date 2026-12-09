@@ -148,7 +148,13 @@ def _require_unregistered(state: Mapping[str, Any], registry: Path) -> None:
 
 
 def _new_record(
-    plan: Mapping[str, Any], state: Mapping[str, Any], *, current: str, reason: str, run_dir: Path
+    plan: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    current: str,
+    reason: str,
+    run_dir: Path,
+    require_stimulus: bool,
 ) -> dict:
     from fisheye.utils.organize_transfer_recordings import parent_zarr_paths
 
@@ -189,6 +195,9 @@ def _new_record(
             "lsf_job_id": os.environ.get("LSB_JOBID"),
         },
         "run_dir": str(run_dir),
+        # The delivery's recorded admission contract: a stimulus delivery's
+        # re-import runs the stimulus importer and is verified for it.
+        "require_stimulus": require_stimulus,
         "superseded_producer_git_sha": old,
         "producer_git_sha": current,
         "superseded_import_receipts": dict(state["import_receipts"]),
@@ -252,7 +261,11 @@ def _preflight(
             "the delivery's current receipts differ from its retired ones",
             code="supersede_receipts_differ",
         )
-    return plan, state, _new_record(plan, state, current=current, reason=reason, run_dir=run_dir), False, recording_only
+    record = _new_record(
+        plan, state, current=current, reason=reason, run_dir=run_dir,
+        require_stimulus=not recording_only,
+    )
+    return plan, state, record, False, recording_only
 
 
 def _save_record(plan: dict, record: dict, *, append: bool) -> None:
