@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 import numpy as np
 import zarr
@@ -41,6 +41,17 @@ class DerivedMetricResults:
     values: np.ndarray
     values_norm: np.ndarray
     valid: np.ndarray
+
+
+DERIVED_METRIC_ARRAY_NAMES = (
+    "derived_metric_values",
+    "derived_metric_values_norm",
+    "derived_metric_valid",
+)
+
+
+class DerivedMetricStorageWidthError(ValueError):
+    """A run's derived-metric arrays do not have one column per schema metric."""
 
 
 @dataclass(frozen=True)
@@ -202,11 +213,25 @@ def ensure_derived_metric_storage(
 
     resolved_chunk_len = _coerce_chunk_len(chunk_len, row_count)
     metric_chunks = (resolved_chunk_len, metric_count)
-    arrays_present = all(name in run_group for name in ("derived_metric_values", "derived_metric_values_norm", "derived_metric_valid"))
+    arrays_present = all(name in run_group for name in DERIVED_METRIC_ARRAY_NAMES)
     if arrays_present and not overwrite:
         values_arr = run_group["derived_metric_values"]
         values_norm_arr = run_group["derived_metric_values_norm"]
         valid_arr = run_group["derived_metric_valid"]
+        # Refuse before anything is written, including the attributes below.
+        # Reusing arrays of another width used to rewrite the run's declared
+        # metric list to this schema while its rows kept the old layout; a row
+        # written afterwards stored only the columns that fit.
+        for name, array in zip(
+            DERIVED_METRIC_ARRAY_NAMES, (values_arr, values_norm_arr, valid_arr)
+        ):
+            if array.ndim != 2 or int(array.shape[1]) != metric_count:
+                raise DerivedMetricStorageWidthError(
+                    f"{name} has shape {tuple(array.shape)}, but schema "
+                    f"{schema.schema_name!r} has {metric_count} metrics. Widen the "
+                    "run's derived-metric storage first: "
+                    "fisheye.utils.backfill_keypoint_derived_metrics --widen-existing."
+                )
     else:
         if overwrite:
             for name in ("derived_metric_values", "derived_metric_values_norm", "derived_metric_valid"):
@@ -265,6 +290,108 @@ def ensure_derived_metric_storage(
         values_norm=values_norm_arr,
         valid=valid_arr,
     )
+
+
+def plan_widened_derived_metrics(
+    run_group: zarr.Group,
+    *,
+    schema: KeypointMetricSchema,
+    keypoints_roi: np.ndarray,
+    keypoint_labels: Sequence[str],
+    roi_diagonal: float | None,
+) -> dict[str, object] | None:
+    """Work out a run's derived-metric arrays at the schema's width, keeping what is stored.
+
+    Returns None when the stored arrays already have one column per metric.
+    Otherwise the stored columns are kept exactly as they are and only the
+    missing columns are computed from the run's keypoints. The stored columns
+    must be the schema's first metrics: where a stored value and the value
+    computed from the keypoints are both valid they must agree, or the run is
+    refused.
+    """
+
+    metric_count = int(len(schema.metrics))
+    stored = [np.asarray(run_group[name][:]) for name in DERIVED_METRIC_ARRAY_NAMES]
+    values, values_norm, valid = stored
+    rows = int(np.asarray(keypoints_roi).shape[0])
+    shapes = {tuple(array.shape) for array in stored}
+    if len(shapes) != 1 or values.ndim != 2 or values.shape[0] != rows:
+        raise DerivedMetricStorageWidthError(
+            f"Derived-metric arrays disagree with each other or with the {rows} "
+            f"keypoint rows: {sorted(shapes)}."
+        )
+    stored_width = int(values.shape[1])
+    if stored_width == metric_count:
+        return None
+    if stored_width > metric_count:
+        raise DerivedMetricStorageWidthError(
+            f"The run stores {stored_width} derived metrics but schema "
+            f"{schema.schema_name!r} has only {metric_count}; nothing is dropped."
+        )
+    computed = compute_derived_metric_results(
+        keypoints_roi,
+        keypoint_labels=keypoint_labels,
+        schema=schema,
+        roi_diagonal=roi_diagonal,
+    )
+    both_valid = valid.astype(bool) & computed.valid[:, :stored_width].astype(bool)
+    disagree = both_valid & ~np.isclose(
+        values, computed.values[:, :stored_width], rtol=1e-4, atol=1e-2, equal_nan=True
+    )
+    if bool(disagree.any()):
+        bad_rows = np.flatnonzero(disagree.any(axis=1))
+        raise DerivedMetricStorageWidthError(
+            f"The {stored_width} stored derived metrics are not the first "
+            f"{stored_width} metrics of schema {schema.schema_name!r}: "
+            f"{int(disagree.sum())} values in {len(bad_rows)} rows differ from the "
+            f"values computed from the keypoints (first rows {bad_rows[:5].tolist()})."
+        )
+    widened_values = computed.values.astype(values.dtype, copy=True)
+    widened_norm = computed.values_norm.astype(values_norm.dtype, copy=True)
+    widened_valid = computed.valid.astype(valid.dtype, copy=True)
+    widened_values[:, :stored_width] = values
+    widened_norm[:, :stored_width] = values_norm
+    widened_valid[:, :stored_width] = valid
+    return {
+        "stored_width": stored_width,
+        "schema_width": metric_count,
+        "rows": rows,
+        "rows_with_a_new_valid_metric": int(widened_valid[:, stored_width:].any(axis=1).sum()),
+        "stored_valid_but_not_computable": int(
+            (valid.astype(bool) & ~computed.valid[:, :stored_width].astype(bool)).sum()
+        ),
+        "values": widened_values,
+        "values_norm": widened_norm,
+        "valid": widened_valid,
+    }
+
+
+def write_widened_derived_metrics(
+    run_group: zarr.Group,
+    plan: Mapping[str, object],
+    *,
+    schema: KeypointMetricSchema,
+    chunk_len: int,
+    roi_diagonal: float | None,
+) -> DerivedMetricStorage:
+    """Replace the run's derived-metric arrays with the planned widened ones.
+
+    The caller holds the archive's write lock and has opened the store with
+    ``use_consolidated=False``.
+    """
+
+    storage = ensure_derived_metric_storage(
+        run_group,
+        schema=schema,
+        row_count=int(plan["rows"]),  # type: ignore[arg-type]
+        chunk_len=chunk_len,
+        roi_diagonal=roi_diagonal,
+        overwrite=True,
+    )
+    storage.values[:] = plan["values"]
+    storage.values_norm[:] = plan["values_norm"]
+    storage.valid[:] = plan["valid"]
+    return storage
 
 
 def update_derived_metric_rows(

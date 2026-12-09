@@ -4,19 +4,23 @@ from fisheye.shared.zarr_helpers import infer_zarr_use as _infer_zarr_use
 from fisheye.shared.batch_logging import utc_now as _utc_now
 from fisheye.shared.zarr_discovery import iter_filesystem_zarrs as _iter_zarr
 import argparse
+import shutil
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 import numpy as np
 import zarr
 
 from fisheye.pose.metric_schema import (
+    DERIVED_METRIC_ARRAY_NAMES,
     ensure_derived_metric_storage,
+    plan_widened_derived_metrics,
     resolve_metric_schema_for_group,
     update_derived_metric_rows,
+    write_widened_derived_metrics,
 )
+from fisheye.shared.zarr_helpers import archive_metadata_publication_lock
 from fisheye.shared.type_conversions import normalize_attr as _as_text
 
 
@@ -114,6 +118,9 @@ def _backfill_run_group(
     overwrite_existing: bool,
     apply: bool,
     finalize_migration: bool,
+    widen_existing: bool = False,
+    run_path: Optional[Path] = None,
+    backup_dir: Optional[Path] = None,
 ) -> BackfillResult:
     if "keypoints_roi" not in run_group:
         return BackfillResult(status="no_keypoints", reason="keypoints_roi missing")
@@ -134,7 +141,19 @@ def _backfill_run_group(
     if schema is None:
         return BackfillResult(status="no_schema", reason="no metric schema resolved from pose_schema")
 
-    has_all_arrays = all(name in run_group for name in ("derived_metric_values", "derived_metric_values_norm", "derived_metric_valid"))
+    has_all_arrays = all(name in run_group for name in DERIVED_METRIC_ARRAY_NAMES)
+    if widen_existing:
+        if not has_all_arrays:
+            return BackfillResult(status="no_arrays_to_widen")
+        return _widen_run_group(
+            root,
+            run_group,
+            schema=schema,
+            keypoint_labels=keypoint_labels,
+            apply=apply,
+            run_path=run_path,
+            backup_dir=backup_dir,
+        )
     if has_all_arrays and not overwrite_existing:
         if apply and finalize_migration:
             finalized = _finalize_migration_if_complete(run_group, keypoint_labels)
@@ -180,6 +199,71 @@ def _backfill_run_group(
     return BackfillResult(status="ok")
 
 
+def _widen_run_group(
+    root: zarr.Group,
+    run_group: zarr.Group,
+    *,
+    schema,
+    keypoint_labels: list[str],
+    apply: bool,
+    run_path: Optional[Path],
+    backup_dir: Optional[Path],
+) -> BackfillResult:
+    """Give a run one derived-metric column per schema metric, keeping stored values.
+
+    Unlike ``--overwrite-existing`` this never recomputes a stored column. A
+    run seeded from a smaller skeleton keeps its stored measurements for every
+    row, including rows whose ``refined_success`` is false.
+    """
+
+    normalization = run_group.attrs.get("derived_metric_normalization")
+    stored_diagonal = (
+        normalization.get("roi_diagonal") if isinstance(normalization, dict) else None
+    )
+    roi_diagonal = (
+        float(stored_diagonal)
+        if stored_diagonal is not None
+        else _resolve_roi_diagonal(root, _as_text(run_group.attrs.get("source_crop_run")))
+    )
+    keypoints_roi = np.asarray(run_group["keypoints_roi"][:], dtype=np.float64)
+    plan = plan_widened_derived_metrics(
+        run_group,
+        schema=schema,
+        keypoints_roi=keypoints_roi,
+        keypoint_labels=keypoint_labels,
+        roi_diagonal=roi_diagonal,
+    )
+    if plan is None:
+        return BackfillResult(status="width_ok")
+    summary = (
+        f"{plan['stored_width']} -> {plan['schema_width']} columns, {plan['rows']} rows, "
+        f"{plan['rows_with_a_new_valid_metric']} rows gain a valid new metric"
+    )
+    if not apply:
+        return BackfillResult(status="widened", reason=summary)
+    if run_path is None or backup_dir is None:
+        raise ValueError("Widening needs --backup-dir.")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for name in DERIVED_METRIC_ARRAY_NAMES:
+        # copytree refuses an existing destination: a backup is never replaced.
+        shutil.copytree(run_path / name, backup_dir / name)
+    storage = write_widened_derived_metrics(
+        run_group,
+        plan,
+        schema=schema,
+        chunk_len=_chunk_len(run_group, int(plan["rows"])),
+        roi_diagonal=roi_diagonal,
+    )
+    for array, key in (
+        (storage.values, "values"),
+        (storage.values_norm, "values_norm"),
+        (storage.valid, "valid"),
+    ):
+        if not np.array_equal(np.asarray(array[:]), plan[key], equal_nan=key != "valid"):
+            raise RuntimeError(f"Widened {key} did not read back as written.")
+    return BackfillResult(status="widened", reason=summary + f"; backup {backup_dir}")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Backfill schema-driven derived keypoint metrics on refined keypoint runs."
@@ -203,8 +287,27 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Mark migration_status completed when required new keypoints are fully populated.",
     )
+    parser.add_argument(
+        "--widen-existing",
+        action="store_true",
+        help=(
+            "Give runs whose stored derived-metric arrays are narrower than their schema "
+            "one column per metric, keeping every stored value and computing only the "
+            "missing columns."
+        ),
+    )
+    parser.add_argument("--run", help="Only this refined keypoint run (default: latest).")
+    parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        help="Required with --widen-existing --apply: the old arrays are copied here first.",
+    )
     parser.add_argument("--apply", action="store_true", help="Apply updates (default: dry-run).")
     args = parser.parse_args(argv)
+    if args.widen_existing and args.overwrite_existing:
+        parser.error("--widen-existing keeps stored values; --overwrite-existing replaces them.")
+    if args.widen_existing and args.apply and args.backup_dir is None:
+        parser.error("--widen-existing --apply needs --backup-dir.")
 
     roots = list(args.paths) if args.paths else [Path("/nvme1/recordings")]
     counts = {
@@ -222,6 +325,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "filtered_zarr_use": 0,
         "errors": 0,
         "migrations_finalized": 0,
+        "widened": 0,
+        "width_ok": 0,
+        "no_arrays_to_widen": 0,
     }
 
     any_zarr = False
@@ -229,7 +335,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         any_zarr = True
         counts["zarr_scanned"] += 1
         try:
-            root = zarr.open_group(str(zarr_path), mode="a" if args.apply else "r")
+            # An edit tool reads and writes the store's own metadata, never a
+            # consolidated snapshot of it. Through a consolidated view, deleting
+            # and recreating arrays left them invisible to unconsolidated
+            # readers (the labeling app) while still present on disk.
+            root = zarr.open_group(
+                str(zarr_path), mode="a" if args.apply else "r", use_consolidated=False
+            )
             if args.zarr_use != "any":
                 observed_use = _infer_zarr_use(root, zarr_path)
                 if observed_use != args.zarr_use:
@@ -240,19 +352,35 @@ def main(argv: Optional[list[str]] = None) -> int:
                 counts["missing_refined"] += 1
                 continue
             run_names = _select_run_names(refined_parent, all_runs=bool(args.all_runs))
+            if args.run:
+                run_names = [args.run] if args.run in refined_parent else []
             if not run_names:
                 counts["missing_refined"] += 1
                 continue
             for run_name in run_names:
                 counts["runs_considered"] += 1
-                result = _backfill_run_group(
-                    root,
-                    refined_parent[run_name],
+                run_path = Path(zarr_path) / refined_parent.path / run_name
+                kwargs = dict(
                     overwrite_existing=bool(args.overwrite_existing),
                     apply=bool(args.apply),
                     finalize_migration=bool(args.finalize_migration),
+                    widen_existing=bool(args.widen_existing),
+                    run_path=run_path,
+                    backup_dir=(
+                        args.backup_dir / Path(zarr_path).name / run_name
+                        if args.backup_dir is not None
+                        else None
+                    ),
                 )
+                if args.widen_existing and args.apply:
+                    # The lock keypoint Apply holds: no row is written mid-widen.
+                    with archive_metadata_publication_lock(str(zarr_path)):
+                        result = _backfill_run_group(root, refined_parent[run_name], **kwargs)
+                else:
+                    result = _backfill_run_group(root, refined_parent[run_name], **kwargs)
                 counts[result.status] += 1
+                if args.widen_existing and result.status == "widened":
+                    print(f"{zarr_path} {run_name}: {result.reason}")
                 if result.finalized_migration:
                     counts["migrations_finalized"] += 1
         except Exception as exc:
@@ -275,6 +403,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         f"no_schema={counts['no_schema']} missing_labels={counts['missing_labels']} "
         f"shape_mismatch={counts['shape_mismatch']} migrations_finalized={counts['migrations_finalized']}"
     )
+    if args.widen_existing:
+        print(
+            f"{mode} widened={counts['widened']} width_ok={counts['width_ok']} "
+            f"no_arrays_to_widen={counts['no_arrays_to_widen']}"
+        )
     return 0 if counts["errors"] == 0 else 1
 
 
