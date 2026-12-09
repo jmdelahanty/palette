@@ -50,6 +50,7 @@ import zarr
 from fisheye.labeling.admin_apply_on_behalf import _request, private_assignee_session
 from fisheye.labeling.assignment_store import LabelingStore
 from fisheye.labeling.store_backup import DEFAULT_BACKUP_DIR, backup_labeling_store
+from fisheye.labeling.task_assignee_sql import task_assignee_sql, task_assignment_status_sql
 
 REBASE_EVENT = "rebase_stale_mask_saves"
 REBASE_REASON = "rebased_unchanged_base"
@@ -119,8 +120,9 @@ def rebase_plan(store_path: Path, task_id: str, base_backup: Path | None) -> dic
     conn.row_factory = sqlite3.Row
     try:
         task = conn.execute(
-            """
-            SELECT t.*, a.assignee_user, a.status AS assignment_status FROM labeling_tasks t
+            f"""
+            SELECT t.*, {task_assignee_sql(conn)} AS assignee_user,
+                   {task_assignment_status_sql(conn)} AS assignment_status FROM labeling_tasks t
             LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id WHERE t.task_id = ?;
             """,
             (task_id,),
