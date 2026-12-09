@@ -193,6 +193,9 @@ its `method` and `source_run`. Before using them, know:
 - **Not reviewed.** The source masks are model output; component review state
   is recorded as `unknown`. Use the `*_valid` flags per row: about 85% of
   GoodBatBadBat rows and 76% of sleepyfish rows have a valid spline.
+- **Expect newer versions.** Mask labelling is ongoing (2026-12), so better
+  masks, and shape runs refitted to them, will appear as new runs. Check the
+  latest dated catalogue rather than keeping a list of run names.
 
 ## Fish metadata
 
