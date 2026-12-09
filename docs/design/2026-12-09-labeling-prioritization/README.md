@@ -114,6 +114,30 @@ Command: `scripts/py -m fisheye.labeling.selection plan-masks --source ZARR --ou
 
 `/admin/inspect` shows, per row, why it was selected, from the selection record. Labelers do not see the reason (the user's decision, 2026-12-09).
 
+## Several labelers, one store
+
+The user wants several labelers to share the work on one recording through a single artifact: one store, one refined run per component, and one task per labeler, each limited to different rows by `scope.target_roi_indices`.
+
+**What already made this safe for masks and keypoints**
+
+- Mask Apply judges a saved edit by its own row and component, not by the run's revision (since abdd0c236, 2026-10-05): a save made before another labeler's Apply still applies if its own row is unchanged. Apply also refuses a saved row outside the task's scope.
+- Keypoint Apply re-reads the run inside the archive lock and checks each row against the state it was edited from.
+- Box saves rewrite the whole table from the copy a labeler loaded. Parallel box tasks on one run lose edits, and are outside this section.
+
+**What was missing, and is added**
+
+1. **A labeler per task.** The store allowed one labeler per recording (`recording_assignments.recording_id` is the primary key, and a labeler's queue was every task of the recordings assigned to them). `labeling_tasks` gains a nullable `task_assignee_user`. A task with one belongs to that labeler; a task without one belongs to the recording's labeler, as before. One definition of "whose task is this" lives in `labeling/task_assignee_sql.py` and every query uses it.
+   - The column is additive and `SCHEMA_VERSION` stays 9, so servers on older code keep sharing the store.
+   - **A recording is either assigned whole to one labeler or shared through per-task assignees, never both for open tasks.** The store refuses a per-task assignee on a recording with an active assignment, and refuses to assign a recording whose open tasks have their own labelers. With that rule, older code (which only knows the recording's labeler) shows a shared recording's tasks to nobody, never to the wrong person.
+   - Changing a task's labeler is refused while another labeler has an open session on it.
+2. **No two open tasks on the same rows.** `labeling_work import-tasks` checks the whole manifest first (`labeling/task_import_rules.py`) and imports nothing if any task shares rows with another open task on the same store, run and component, in the manifest or already in the store. A task with no row scope covers every row. It also refuses an unknown labeler.
+3. **Splitting a selection.** `labeling/selection/task_split.py` divides a selection into N row-disjoint tasks. Every frame of a whole swim bout stays in one task, sizes end within one row of each other, and each selection reason is dealt across the tasks. `plan-masks --tasks N --assignees a,b,c` writes them into the manifest; a task manifest row may carry `assignee_user`.
+4. **Evidence.** A test drives two labelers through the real server: both save, then both Apply, on different rows of one mask run. The second Apply is made after the first has moved the run's revision, and nothing goes stale.
+
+**Shared by every task on a run:** the component review status. Approve a component only when every labeler's task on it is complete. While one task's Apply is finishing its follow-up work, another task's Apply on the same run waits.
+
+**Known incident.** While this was being written (2026-12-09), an existing test that ran a command with no `--store` applied the then-unmerged column and index to the live labeling store. No rows were written. The user chose to leave the column, which is what this change adds. PR #538 keeps pytest away from the live store.
+
 ## PR order
 
 | PR | Contents | Change class |

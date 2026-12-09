@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .record import SELECTION_RECORD_SCHEMA_ID, validate_selection_record
+from .task_split import split_rows_into_parts, split_task
 
 
 def mask_task_manifest(
@@ -15,6 +16,8 @@ def mask_task_manifest(
     record_path: str | Path,
     refined_run: str | None = None,
     priority: int = 0,
+    parts: int = 1,
+    assignees: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return ``{"tasks": [...]}`` for ``labeling_work import-tasks``.
 
@@ -22,6 +25,10 @@ def mask_task_manifest(
     ``scope.target_roi_indices``. That only works where labelers can edit the
     source in place, so a record made from a read-only analysis zarr is refused:
     its rows have to be copied into a review store first.
+
+    ``parts`` splits the selection into that many row-disjoint tasks, keeping
+    each whole swim bout in one task. ``assignees`` gives each part its own
+    labeler, so several labelers can share the one store.
     """
 
     record = validate_selection_record(record)
@@ -55,19 +62,22 @@ def mask_task_manifest(
     if refined_run:
         scope["refined_run"] = str(refined_run)
     safe_recording = re.sub(r"[^A-Za-z0-9_.-]+", "_", recording_id)
-    return {
-        "tasks": [
-            {
-                "task_id": f"mask-select-{safe_recording}-{component}-{digest[:12]}",
-                "title": f"{component} masks · {len(rows)} selected rows · {recording_id}",
-                "workflow_kind": "subject_mask_component",
-                "component_name": component,
-                "recording_id": recording_id,
-                "zarr_use": "training",
-                "stage_group": "refined_subject_masks_runs",
-                "run_name": str(refined_run) if refined_run else None,
-                "priority": int(priority),
-                "scope": scope,
-            }
-        ]
+    task = {
+        "task_id": f"mask-select-{safe_recording}-{component}-{digest[:12]}",
+        "title": f"{component} masks · {len(rows)} selected rows · {recording_id}",
+        "workflow_kind": "subject_mask_component",
+        "component_name": component,
+        "recording_id": recording_id,
+        "zarr_use": "training",
+        "stage_group": "refined_subject_masks_runs",
+        "run_name": str(refined_run) if refined_run else None,
+        "priority": int(priority),
+        "scope": scope,
     }
+    if assignees is not None and parts != len(assignees):
+        parts = len(assignees)
+    groups = [
+        [rows[position] for position in group]
+        for group in split_rows_into_parts(record["rows"], parts)
+    ]
+    return {"tasks": split_task(task, groups, assignees=assignees)}

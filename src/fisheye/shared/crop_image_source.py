@@ -541,13 +541,18 @@ def _check_external_video_live_gpu_available() -> tuple[bool, str]:
 
 def _read_external_video_live_gpu_batch(
     *,
-    video_path: Path,
+    cropper: Any,
     frame_indices: np.ndarray,
     roi_coordinates_full: np.ndarray,
     roi_shape: tuple[int, int],
-    video_shape: tuple[int, int],
     gpu_chunk_frames: int,
 ) -> np.ndarray:
+    """Read live ROI rows through a ``PynvvcLumaSequentialCropper``.
+
+    Rows may arrive in any order; the cropper decodes forward and reopens
+    only when a request starts before its current decode position.
+    """
+
     frame_indices_np = np.asarray(frame_indices, dtype=np.int64).reshape(-1)
     roi_coordinates_np = np.asarray(roi_coordinates_full, dtype=np.int32)
     if roi_coordinates_np.shape[0] != frame_indices_np.shape[0]:
@@ -560,63 +565,14 @@ def _read_external_video_live_gpu_batch(
     if frame_indices_np.size == 0:
         return batch
 
-    from fisheye.tracking import crop as tracking_crop
-
-    if (
-        tracking_crop.VideoReader is None
-        or tracking_crop.gpu is None
-        or tracking_crop.decord is None
+    for roi_ids, crops_gpu, _decode_s, _crop_s in cropper.iter_batches(
+        frame_indices=frame_indices_np,
+        roi_coordinates_full=roi_coordinates_np,
+        roi_shape=roi_shape,
+        frames_per_batch=max(1, int(gpu_chunk_frames)),
     ):
-        raise RuntimeError("GPU live ROI reads require Decord GPU video support.")
-    if not getattr(tracking_crop, "_TORCH_AVAILABLE", False):
-        raise RuntimeError("GPU live ROI reads require PyTorch.")
-
-    frame_to_roi: dict[int, list[int]] = {}
-    for local_roi_idx, frame_idx in enumerate(frame_indices_np.tolist()):
-        frame_to_roi.setdefault(int(frame_idx), []).append(int(local_roi_idx))
-
-    unique_frames = sorted(frame_to_roi.keys())
-    chunk_len = max(1, int(gpu_chunk_frames))
-    video_reader = None
-    try:
-        tracking_crop.decord.bridge.set_bridge("torch")
-        video_reader = tracking_crop.VideoReader(
-            str(video_path), ctx=tracking_crop.gpu(0)
-        )
-        for chunk_idx, start in enumerate(range(0, len(unique_frames), chunk_len)):
-            chunk_frames = unique_frames[start : start + chunk_len]
-            if not chunk_frames:
-                continue
-            frames_gpu = video_reader.get_batch(chunk_frames)
-            _, roi_ids, crops_cpu, _coords_cpu, _chunk_time = (
-                tracking_crop._process_chunk_gpu_from_top_left(
-                    chunk_idx,
-                    chunk_frames,
-                    frames_gpu,
-                    frame_to_roi,
-                    roi_coordinates_np,
-                    roi_shape,
-                    video_shape,
-                    return_device=False,
-                )
-            )
-            if roi_ids.size > 0:
-                batch[roi_ids] = crops_cpu
-            del frames_gpu
-    finally:
-        try:
-            if tracking_crop.decord is not None:
-                tracking_crop.decord.bridge.set_bridge("native")
-        except Exception:
-            pass
-        video_reader = None
-        torch_mod = getattr(tracking_crop, "torch", None)
-        try:
-            if torch_mod is not None and torch_mod.cuda.is_available():
-                torch_mod.cuda.empty_cache()
-        except Exception:
-            pass
-
+        batch[roi_ids] = crops_gpu.cpu().numpy()
+        del crops_gpu
     return batch
 
 
@@ -873,6 +829,7 @@ class CropImageSource:
     _roi_images: object | None = None
     _images_full: object | None = None
     _external_reader: _ExternalFrameReader | None = None
+    _external_luma_cropper: Any | None = None
     crop_video_frame_indices: np.ndarray | None = None
     crop_video_member_indices: np.ndarray | None = None
     source_pixel_kind_codes: np.ndarray | None = None
@@ -1878,12 +1835,18 @@ class CropImageSource:
                     "acquisition-frame window."
                 )
             try:
+                if self._external_luma_cropper is None:
+                    from fisheye.shared.flat_roi_cache import PynvvcLumaSequentialCropper
+
+                    self._external_luma_cropper = PynvvcLumaSequentialCropper(
+                        Path(self.frame_source_path),
+                        video_shape=self.frame_shape,
+                    )
                 return _read_external_video_live_gpu_batch(
-                    video_path=Path(self.frame_source_path),
+                    cropper=self._external_luma_cropper,
                     frame_indices=local_frames,
                     roi_coordinates_full=self.roi_coordinates_full[roi_indices],
                     roi_shape=self.roi_shape,
-                    video_shape=self.frame_shape,
                     gpu_chunk_frames=self.roi_live_gpu_chunk_frames,
                 )
             except Exception as exc:
@@ -2403,6 +2366,9 @@ class CropImageSource:
             self._supplemental_flat_cache.close()
         if self._external_reader is not None:
             self._external_reader.close()
+        if self._external_luma_cropper is not None:
+            self._external_luma_cropper.close()
+            self._external_luma_cropper = None
         if self._acquisition_crop_reader is not None:
             self._acquisition_crop_reader.close()
         if self._acquisition_crop_readers is not None:

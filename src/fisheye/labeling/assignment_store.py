@@ -16,6 +16,11 @@ from typing import Iterable, Mapping, Sequence
 
 from . import checkpoint_store as _checkpoint_store
 from . import peer_review as _peer_review
+from .task_assignee_sql import (
+    TASK_ASSIGNEE_COLUMNS_SQL as _TASK_ASSIGNEE_COLUMNS_SQL,
+    TASK_ASSIGNEE_SQL as _TASK_ASSIGNEE_SQL,
+    TASK_ASSIGNMENT_STATUS_SQL as _TASK_ASSIGNMENT_STATUS_SQL,
+)
 
 
 STORE_ENV_VAR = "PALETTE_LABELING_STORE_PATH"
@@ -40,6 +45,13 @@ TASK_SUPERSEDED_STATE = "superseded"
 CARRY_FORWARD_SESSION_CLIENT_LABEL = "carry_forward_tail_keypoints"
 # ``blocked`` is a non-startable task that is not finished.
 TASK_STATES = (*LABELER_START_TASK_STATES, "blocked", "complete", TASK_SUPERSEDED_STATE)
+# A task that still has work in it. Rules about who may hold a task, and about
+# two tasks covering the same rows, apply to these states only.
+OPEN_TASK_STATES = (*LABELER_START_TASK_STATES, "blocked")
+
+# Who a task belongs to is defined once, in task_assignee_sql.
+# upsert_task: leave a task's own assignee as it is.
+KEEP_TASK_ASSIGNEE = object()
 
 
 def _sql_in(column: str, values: Sequence[str]) -> str:
@@ -486,7 +498,8 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
                 notes TEXT,
                 created_at_utc TEXT NOT NULL,
                 updated_at_utc TEXT NOT NULL,
-                completed_at_utc TEXT
+                completed_at_utc TEXT,
+                task_assignee_user TEXT
             );
 
             CREATE TABLE IF NOT EXISTS labeling_sessions (
@@ -649,6 +662,21 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         # so SCHEMA_VERSION is unchanged and servers on older commits can keep
         # sharing the store.
         cur.executescript(_peer_review.FRAME_FLAGS_SCHEMA_SQL)
+        # Per-task assignee. Additive and nullable: SCHEMA_VERSION is unchanged.
+        # Code from before this column never sees a task-assigned task as
+        # someone else's, because such tasks are only allowed on recordings
+        # with no active recording assignment (see upsert_task), and older
+        # code shows a labeler only the tasks of recordings assigned to them.
+        task_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(labeling_tasks);").fetchall()
+        }
+        if "task_assignee_user" not in task_columns:
+            conn.execute("ALTER TABLE labeling_tasks ADD COLUMN task_assignee_user TEXT;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_labeling_tasks_task_assignee "
+            "ON labeling_tasks(task_assignee_user, state);"
+        )
         checkpoint_columns = {
             str(row["name"])
             for row in conn.execute(
@@ -1073,6 +1101,8 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             raise ValueError("assignee_user is required.")
         assigned_by_value = _normalize_optional_text(assigned_by)
         status_value = str(status or "active")
+        if status_value == "active":
+            self._require_no_open_task_assignees(recording_id)
         notes_value = _normalize_optional_text(notes)
         existing = self.get_assignment(recording_id)
         if existing is not None:
@@ -1191,6 +1221,8 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             raise ValueError("assignee_user is required.")
         assigned_by_value = _normalize_optional_text(assigned_by)
         requested_status = str(status or "active")
+        if requested_status == "active":
+            self._require_no_open_task_assignees(recording_id)
         notes_value = _normalize_optional_text(notes)
         with self._connection_lock:
             conn = self.conn
@@ -1765,7 +1797,16 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         priority: int = 0,
         notes: str | None = None,
         actor_user: str | None = None,
+        task_assignee_user: object = KEEP_TASK_ASSIGNEE,
     ) -> dict[str, object]:
+        """Create or update a task.
+
+        ``task_assignee_user`` gives the task its own labeler, so several
+        labelers can share one recording. Leave it out to keep what the task
+        has; pass ``None`` to clear it, which returns the task to whoever the
+        recording is assigned to.
+        """
+
         self.initialize()
         recording_id = str(recording_id).strip()
         workflow_kind = str(workflow_kind).strip()
@@ -1797,6 +1838,12 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             "notes": _normalize_optional_text(notes),
         }
         existing = self.get_task(resolved_task_id)
+        target["task_assignee_user"] = (
+            (existing or {}).get("task_assignee_user")
+            if task_assignee_user is KEEP_TASK_ASSIGNEE
+            else _normalize_optional_text(task_assignee_user)  # type: ignore[arg-type]
+        )
+        self._require_task_assignee_allowed(target, existing)
         if existing is not None:
             existing_target = {
                 "task_id": existing.get("task_id"),
@@ -1812,6 +1859,7 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
                 "state": existing.get("state"),
                 "priority": int(existing.get("priority") or 0),
                 "notes": existing.get("notes"),
+                "task_assignee_user": existing.get("task_assignee_user"),
             }
             if existing_target == target:
                 return existing
@@ -1822,9 +1870,10 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             INSERT INTO labeling_tasks (
                 task_id, recording_id, workflow_kind, dataset_id, zarr_use,
                 stage_group, run_name, component_name, title, scope_json,
-                state, priority, notes, created_at_utc, updated_at_utc, completed_at_utc
+                state, priority, notes, created_at_utc, updated_at_utc, completed_at_utc,
+                task_assignee_user
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 recording_id = excluded.recording_id,
                 workflow_kind = excluded.workflow_kind,
@@ -1839,7 +1888,8 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
                 priority = excluded.priority,
                 notes = excluded.notes,
                 updated_at_utc = excluded.updated_at_utc,
-                completed_at_utc = excluded.completed_at_utc;
+                completed_at_utc = excluded.completed_at_utc,
+                task_assignee_user = excluded.task_assignee_user;
             """,
             (
                 resolved_task_id,
@@ -1858,6 +1908,7 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
                 now,
                 now,
                 completed_at,
+                target["task_assignee_user"],
             ),
         )
         self.conn.commit()
@@ -1886,9 +1937,64 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
                 "created_at_utc": row.get("created_at_utc"),
                 "updated_at_utc": row.get("updated_at_utc"),
                 "completed_at_utc": row.get("completed_at_utc"),
+                "task_assignee_user": row.get("task_assignee_user"),
             },
         )
         return row
+
+    def _require_task_assignee_allowed(
+        self, target: Mapping[str, object], existing: Mapping[str, object] | None
+    ) -> None:
+        """Refuse a per-task assignee that would give a task two owners.
+
+        A recording is either assigned whole to one labeler, or shared through
+        per-task assignees; never both for open work. That keeps one answer to
+        "whose task is this", including for servers running code from before
+        per-task assignees, which only know the recording's assignee.
+        """
+
+        assignee = target.get("task_assignee_user")
+        previous = (existing or {}).get("task_assignee_user")
+        if assignee is not None and str(target.get("state")) in OPEN_TASK_STATES:
+            owner = self.conn.execute(
+                "SELECT assignee_user FROM recording_assignments "
+                "WHERE recording_id = ? AND status = 'active';",
+                (str(target.get("recording_id")),),
+            ).fetchone()
+            if owner is not None:
+                raise ValueError(
+                    f"Recording {target.get('recording_id')} is assigned whole to "
+                    f"{owner['assignee_user']}, so task {target.get('task_id')} cannot have "
+                    "its own assignee. End the recording assignment first."
+                )
+        if existing is not None and assignee != previous:
+            session = self.conn.execute(
+                "SELECT user FROM labeling_sessions "
+                "WHERE task_id = ? AND closed_at_utc IS NULL AND user != ? LIMIT 1;",
+                (str(target.get("task_id")), str(assignee or "")),
+            ).fetchone()
+            if session is not None:
+                raise RuntimeError(
+                    f"Task {target.get('task_id')} has an open session for "
+                    f"{session['user']}; close it before changing the task's assignee."
+                )
+
+    def _require_no_open_task_assignees(self, recording_id: str) -> None:
+        """Refuse to assign a recording whole while its open tasks have their own labelers."""
+
+        placeholders = ", ".join("?" for _ in OPEN_TASK_STATES)
+        row = self.conn.execute(
+            "SELECT task_id, task_assignee_user FROM labeling_tasks "
+            "WHERE recording_id = ? AND task_assignee_user IS NOT NULL "
+            f"AND state IN ({placeholders}) LIMIT 1;",
+            (str(recording_id), *OPEN_TASK_STATES),
+        ).fetchone()
+        if row is not None:
+            raise ValueError(
+                f"Recording {recording_id} is shared through per-task assignees "
+                f"(task {row['task_id']} belongs to {row['task_assignee_user']}), so it "
+                "cannot also be assigned whole to one labeler."
+            )
 
     def record_task_definition_event(
         self,
@@ -1972,7 +2078,9 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         self.initialize()
         row = self.conn.execute(
             """
-            SELECT t.*, a.assignee_user, a.status AS assignment_status
+            SELECT t.*, """
+            + _TASK_ASSIGNEE_COLUMNS_SQL
+            + """
             FROM labeling_tasks t
             LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
             WHERE t.task_id = ?;
@@ -1997,17 +2105,27 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             """
             SELECT
                 t.*,
-                a.assignee_user,
+                """
+            + _TASK_ASSIGNEE_SQL
+            + """ AS assignee_user,
                 a.assigned_at_utc,
                 a.notes AS assignment_notes,
-                a.status AS assignment_status
+                """
+            + _TASK_ASSIGNMENT_STATUS_SQL
+            + """ AS assignment_status
             FROM labeling_tasks t
-            JOIN recording_assignments a ON a.recording_id = t.recording_id
-            WHERE a.assignee_user = ?
-              AND a.status = 'active'
+            LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
+            WHERE (
+                t.task_assignee_user = ?
+                OR (
+                    t.task_assignee_user IS NULL
+                    AND a.assignee_user = ?
+                    AND a.status = 'active'
+                )
+            )
             """
         ]
-        params: list[object] = [user]
+        params: list[object] = [user, user]
         state_values = [str(item) for item in states or [] if str(item).strip()]
         if state_values:
             placeholders = ",".join("?" for _ in state_values)
@@ -2047,7 +2165,9 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         self.initialize()
         sql = [
             """
-            SELECT t.*, a.assignee_user, a.status AS assignment_status
+            SELECT t.*, """
+            + _TASK_ASSIGNEE_COLUMNS_SQL
+            + """
             FROM labeling_tasks t
             LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
             WHERE 1=1
@@ -2058,7 +2178,7 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             sql.append("AND t.recording_id = ?")
             params.append(str(recording_id))
         if assignee_user:
-            sql.append("AND a.assignee_user = ?")
+            sql.append(f"AND {_TASK_ASSIGNEE_SQL} = ?")
             params.append(str(assignee_user))
         if not include_completed:
             sql.append("AND t.state != 'complete'")
@@ -2185,16 +2305,24 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         rows = conn.execute(
             """
             SELECT s.*, t.title, t.dataset_id, t.component_name, t.state AS task_state,
-                   a.assignee_user, a.status AS assignment_status
+                   """
+            + _TASK_ASSIGNEE_COLUMNS_SQL
+            + """
             FROM labeling_sessions s
             JOIN labeling_tasks t ON t.task_id = s.task_id
             LEFT JOIN recording_assignments a ON a.recording_id = s.recording_id
             WHERE s.recording_id = ?
               AND s.closed_at_utc IS NULL
               AND (
-                a.recording_id IS NULL
-                OR a.status != 'active'
-                OR s.user != a.assignee_user
+                (t.task_assignee_user IS NOT NULL AND s.user != t.task_assignee_user)
+                OR (
+                    t.task_assignee_user IS NULL
+                    AND (
+                        a.recording_id IS NULL
+                        OR a.status != 'active'
+                        OR s.user != a.assignee_user
+                    )
+                )
               )
             ORDER BY s.created_at_utc DESC
             LIMIT ?;
@@ -2710,7 +2838,9 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         sql = [
             """
             SELECT s.*, t.title, t.dataset_id, t.component_name, t.state AS task_state,
-                   a.assignee_user, a.status AS assignment_status
+                   """
+            + _TASK_ASSIGNEE_COLUMNS_SQL
+            + """
             FROM labeling_sessions s
             JOIN labeling_tasks t ON t.task_id = s.task_id
             LEFT JOIN recording_assignments a ON a.recording_id = s.recording_id
@@ -2719,7 +2849,7 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         ]
         params: list[object] = []
         if assignee_user:
-            sql.append("AND a.assignee_user = ?")
+            sql.append(f"AND {_TASK_ASSIGNEE_SQL} = ?")
             params.append(str(assignee_user))
         if not include_closed:
             sql.append("AND s.closed_at_utc IS NULL")
@@ -3358,7 +3488,9 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         sql = [
             """
             SELECT e.*, t.workflow_kind, t.dataset_id, t.title, t.component_name,
-                   a.assignee_user, a.status AS assignment_status
+                   """
+            + _TASK_ASSIGNEE_COLUMNS_SQL
+            + """
             FROM labeling_task_events e
             JOIN labeling_tasks t ON t.task_id = e.task_id
             LEFT JOIN recording_assignments a ON a.recording_id = e.recording_id
@@ -3376,7 +3508,9 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
             sql.append("AND e.recording_id = ?")
             params.append(str(recording_id))
         if assignee_user:
-            sql.append("AND a.assignee_user = ? AND a.status = 'active'")
+            sql.append(
+                f"AND {_TASK_ASSIGNEE_SQL} = ? AND {_TASK_ASSIGNMENT_STATUS_SQL} = 'active'"
+            )
             params.append(str(assignee_user))
         if actor_user:
             sql.append("AND e.user = ?")
@@ -3425,7 +3559,7 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         rows = self.conn.execute(
             f"""
             SELECT e.*, t.workflow_kind, t.dataset_id, t.title, t.component_name,
-                   a.assignee_user, a.status AS assignment_status
+                   {_TASK_ASSIGNEE_COLUMNS_SQL}
             FROM labeling_task_events e
             JOIN labeling_tasks t ON t.task_id = e.task_id
             LEFT JOIN recording_assignments a ON a.recording_id = e.recording_id
@@ -3448,7 +3582,9 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
         row = self.conn.execute(
             """
             SELECT e.*, t.workflow_kind, t.dataset_id, t.title, t.component_name,
-                   t.scope_json, a.assignee_user, a.status AS assignment_status
+                   t.scope_json, """
+            + _TASK_ASSIGNEE_COLUMNS_SQL
+            + """
             FROM labeling_task_events e
             JOIN labeling_tasks t ON t.task_id = e.task_id
             LEFT JOIN recording_assignments a ON a.recording_id = e.recording_id

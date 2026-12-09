@@ -56,6 +56,17 @@ def _parser() -> argparse.ArgumentParser:
         help="Task manifest (JSON). Training zarr sources only.",
     )
     masks.add_argument("--refined-run", default=None)
+    masks.add_argument(
+        "--tasks",
+        type=int,
+        default=1,
+        help="Split the selection into this many row-disjoint tasks.",
+    )
+    masks.add_argument(
+        "--assignees",
+        default=None,
+        help="Comma-separated labelers, one per task (sets --tasks).",
+    )
     masks.add_argument("--priority", type=int, default=0)
     return parser
 
@@ -84,6 +95,12 @@ def _plan_masks(args: argparse.Namespace) -> int:
             record_path=output,
             refined_run=args.refined_run,
             priority=args.priority,
+            parts=args.tasks,
+            assignees=(
+                [name.strip() for name in args.assignees.split(",") if name.strip()]
+                if args.assignees
+                else None
+            ),
         )
         if tasks_output is not None
         else None

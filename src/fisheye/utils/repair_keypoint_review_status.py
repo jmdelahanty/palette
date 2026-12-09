@@ -10,6 +10,11 @@ from collections.abc import Mapping
 import numpy as np
 import zarr
 
+from fisheye.shared.keypoint_review_state import (
+    KeypointReviewStateError,
+    require_keypoint_review_state,
+    write_keypoint_review_status,
+)
 from fisheye.shared.zarr_discovery import iter_filesystem_zarrs, load_path_list
 
 
@@ -105,7 +110,7 @@ def _load_group_attrs(group_path: Path) -> Dict[str, object]:
 
 
 def _repair_one(path: Path, refined_run: Optional[str], dry_run: bool, no_latest: bool) -> Dict[str, int]:
-    counts = {"checked": 0, "already_set": 0, "repaired": 0, "missing": 0}
+    counts = {"checked": 0, "already_set": 0, "repaired": 0, "missing": 0, "invalid_state": 0}
     try:
         root = zarr.open_group(str(path), mode="r" if dry_run else "a", consolidated=False)
     except TypeError:
@@ -132,10 +137,18 @@ def _repair_one(path: Path, refined_run: Optional[str], dry_run: bool, no_latest
         if not recovered:
             counts["missing"] += 1
             continue
+        try:
+            require_keypoint_review_state(recovered.get("state"))
+        except KeypointReviewStateError as exc:
+            # Leave a status in an unknown state where it is; a
+            # person must re-review the run rather than have it restored.
+            print(f"skip {path} {run_name}: {exc}")
+            counts["invalid_state"] += 1
+            continue
 
         if not dry_run:
             run_attrs = dict(run.attrs)
-            run_attrs["keypoint_review_status"] = recovered
+            write_keypoint_review_status(run_attrs, recovered)
             run.attrs.put(run_attrs)
             if not no_latest:
                 parent_attrs = dict(refined_parent.attrs)
