@@ -52,7 +52,8 @@ def _write_manifest_templates_readme(
         "CSV notes:",
         "- Fully blank trailing rows are ignored.",
         "- Partially filled rows fail validation.",
-        "- Task scope_json cells must contain valid JSON, for example {\"frames\":[1,2,3]}.",
+        "- Task scope_json cells must contain valid JSON, for example {\"target_frames\":[1,2,3]}.",
+        "- To limit a task to some rows, use target_frames (keypoints, boxes) or target_roi_indices (keypoints, masks).",
         "- CSV dry-run and apply output include source_line so spreadsheet rows can be traced.",
         "",
     ]

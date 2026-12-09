@@ -61,7 +61,6 @@ from ..shared.crop_defaults import (
     DEFAULT_ZEBRAFISH_CROP_PURPOSE,
     DEFAULT_ZEBRAFISH_CROP_SIZE_HW,
 )
-from ..shared.grayscale import rgb_to_gray_unweighted_mean_torch
 from ..shared.crop_roi_layout import (
     DEFAULT_CANONICAL_CROP_ROI_CHUNK_LEN,
     DEFAULT_SCRATCH_ROI_CACHE_CHUNK_LEN,
@@ -75,8 +74,12 @@ from ..shared.crop_roi_layout import (
 )
 from ..shared.roi_pixel_contract import (
     CENTER_ROUNDING_NP_ROUND,
+    CONTAINER_COLOR_RANGE_FULL,
+    DECODE_BACKEND_PYNVVC_LUMA,
     crop_run_pixel_contract,
 )
+from ..shared.flat_roi_cache import iter_pynvvc_luma_roi_batches
+from ..shared.import_video_metadata import probe_video_colorimetry_attrs
 from ..shared.type_conversions import normalize_attr
 from ..shared.acquisition_publication_status import (
     ACQUISITION_AUTHORITY_PUBLISHED,
@@ -190,15 +193,10 @@ except ImportError:
     _KVIKIO_AVAILABLE = False
 
 try:
-    import decord
-    from decord import VideoReader, cpu, gpu
-    _DECORD_AVAILABLE = True
+    import PyNvVideoCodec as _pynvvc  # type: ignore  # noqa: F401
+    _PYNVVC_AVAILABLE = True
 except Exception:
-    decord = None  # type: ignore
-    VideoReader = None  # type: ignore
-    cpu = None  # type: ignore
-    gpu = None  # type: ignore
-    _DECORD_AVAILABLE = False
+    _PYNVVC_AVAILABLE = False
 
 import cv2  # For explicit CPU crop/inspection paths.
 
@@ -215,8 +213,8 @@ def check_gpu_crop_available() -> Tuple[bool, str]:
     if not _TORCH_AVAILABLE:
         return False, "PyTorch not installed"
     
-    if not _DECORD_AVAILABLE:
-        return False, "Decord not installed"
+    if not _PYNVVC_AVAILABLE:
+        return False, "PyNvVideoCodec not installed"
     
     if not torch.cuda.is_available():
         return False, "CUDA not available"
@@ -229,6 +227,32 @@ def _gpu_decode_unavailable(reason: str) -> RuntimeError:
         "GPU decode unavailable; refusing CPU fallback - pixels would differ from the "
         f"production path ({reason})"
     )
+
+
+def _probe_source_video_color_range(video_path: str | Path) -> Tuple[str, Dict[str, str]]:
+    """Return the ffprobe container color_range ('unknown' when absent) and attrs."""
+
+    attrs = probe_video_colorimetry_attrs(Path(video_path))
+    color_range = str(attrs.get("video_color_range") or "unknown").strip().lower()
+    return color_range, attrs
+
+
+def _require_cpu_decode_pixel_safe(video_path: str | Path, color_range: str) -> None:
+    """Refuse OpenCV crop decode unless the stream is tagged full range.
+
+    Orange cameras write full-range mono8 into the NV12 Y plane, but some
+    recordings carry a limited-range ('tv') container tag. OpenCV honours that
+    tag and stretches Y by about 255/219 around 16, clipping Y<=16 to 0 and
+    Y>=235 to 255. Only a 'pc'-tagged stream decodes to the source Y plane
+    exactly on CPU; anything else must use the PyNvVideoCodec luma path.
+    """
+
+    if color_range != CONTAINER_COLOR_RANGE_FULL:
+        raise RuntimeError(
+            f"CPU (OpenCV) crop decode refused for {video_path}: container color_range "
+            f"is {color_range!r}, not 'pc'. OpenCV would range-expand and clip the "
+            "full-range mono pixels. Use GPU acceleration (PyNvVideoCodec luma) instead."
+        )
 
 
 _VALID_CROP_STORAGE_MODES = {"materialized", "geometry_only"}
@@ -290,11 +314,13 @@ def _set_crop_pixel_contract_attrs(
     crop_storage_mode: str,
     video_source_type: str | None,
     acceleration: str | None,
+    decode_backend: str | None = None,
 ) -> dict[str, object]:
     contract = crop_run_pixel_contract(
         crop_storage_mode=crop_storage_mode,
         video_source_type=video_source_type,
         acceleration=acceleration,
+        decode_backend=decode_backend,
     )
     crop_group.attrs["roi_image_representation"] = contract.get("image_representation")
     crop_group.attrs["roi_pixel_contract"] = contract
@@ -1700,96 +1726,6 @@ def create_crop_batches(
     return batches
 
 
-def crop_batch_gpu(
-    video_reader: Any,
-    frame_indices: np.ndarray,
-    bbox_coords: np.ndarray,
-    roi_sz: Tuple[int, int],
-    video_shape: Tuple[int, int]
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Crop a batch of detections using GPU acceleration.
-    
-    Args:
-        video_reader: Decord VideoReader with GPU context
-        frame_indices: Frame index for each detection in batch
-        bbox_coords: Normalized bbox coordinates [N, 4]
-        roi_sz: (height, width) of ROI
-        video_shape: (height, width) of video
-    
-    Returns:
-        Tuple of (crops, coordinates)
-    """
-    # Get unique frames and create mapping
-    unique_frames = np.unique(frame_indices)
-    frame_to_idx = {int(f): i for i, f in enumerate(unique_frames)}
-    
-    console.print(
-        f"[debug] crop_batch_gpu: decoding {len(unique_frames)} frames starting at {int(unique_frames[0]) if len(unique_frames) else 'N/A'}"
-    )
-    decode_start = time.perf_counter()
-    # Decode frames on GPU
-    frames_gpu = video_reader.get_batch(unique_frames.tolist())  # [N, H, W, C]
-    decode_time = time.perf_counter() - decode_start
-    console.print(
-        f"[debug] crop_batch_gpu: decode completed in {decode_time*1000:.1f} ms"
-    )
-    
-    # Convert to grayscale on GPU
-    frames_gray = rgb_to_gray_unweighted_mean_torch(
-        frames_gpu,
-        accumulator_dtype=torch.float32,
-    )  # [N, H, W]
-    
-    # Prepare outputs
-    num_crops = len(frame_indices)
-    roi_h, roi_w = roi_sz
-    H, W = video_shape
-    
-    crops_gpu = torch.zeros((num_crops, roi_h, roi_w), dtype=torch.uint8, device='cuda')
-    coords_cpu = np.zeros((num_crops, 2), dtype=np.int32)
-    
-    # Extract each crop
-    for i, (frame_idx, bbox) in enumerate(zip(frame_indices, bbox_coords)):
-        frame_batch_idx = frame_to_idx[int(frame_idx)]
-        frame_tensor = frames_gray[frame_batch_idx]
-        
-        # Calculate crop coordinates
-        cx_norm, cy_norm = bbox[:2]
-        cx_px, cy_px = _round_crop_center_pixels(cx_norm, cy_norm, width=W, height=H)
-        
-        x1 = cx_px - roi_w // 2
-        y1 = cy_px - roi_h // 2
-        x2 = x1 + roi_w
-        y2 = y1 + roi_h
-        
-        coords_cpu[i] = (x1, y1)
-        
-        # Extract with bounds checking
-        if 0 <= x1 and x2 <= W and 0 <= y1 and y2 <= H:
-            crops_gpu[i] = frame_tensor[y1:y2, x1:x2]
-        else:
-            vy1 = max(0, y1); vy2 = min(H, y2)
-            vx1 = max(0, x1); vx2 = min(W, x2)
-            
-            if vy2 > vy1 and vx2 > vx1:
-                py1 = max(0, -y1)
-                px1 = max(0, -x1)
-                py2 = py1 + (vy2 - vy1)
-                px2 = px1 + (vx2 - vx1)
-                
-                crops_gpu[i, py1:py2, px1:px2] = frame_tensor[vy1:vy2, vx1:vx2]
-    
-    # Copy to CPU
-    crops_cpu = crops_gpu.cpu().numpy()
-    
-    # Cleanup
-    del frames_gpu, frames_gray, crops_gpu
-    torch.cuda.empty_cache()
-    
-    return crops_cpu, coords_cpu
-
-
 def crop_batch_cpu(
     video_path: str,
     frame_indices: np.ndarray,
@@ -1961,174 +1897,6 @@ def crop_batch_cpu_from_top_left(
     }
 
 
-def _process_chunk_gpu(
-    chunk_idx: int,
-    chunk_frames: List[int],
-    frames_gpu: "torch.Tensor",
-    frame_to_det: Dict[int, List[int]],
-    bbox_coords: np.ndarray,
-    roi_sz: Tuple[int, int],
-    video_shape: Tuple[int, int],
-    *,
-    return_device: bool = False,
-) -> Tuple[int, np.ndarray, Any, np.ndarray, float]:
-    """Process a contiguous chunk of frames on GPU and return crops/co-ordinates."""
-    start = time.perf_counter()
-    # Keep conversion in fp16 to reduce transient GPU memory on high-res frames.
-    frames_gray = rgb_to_gray_unweighted_mean_torch(
-        frames_gpu,
-        accumulator_dtype=torch.float16,
-    )
-    H, W = video_shape
-
-    chunk_det_indices: List[int] = []
-    chunk_coords_full: List[Tuple[int, int]] = []
-    chunk_rois: List[torch.Tensor] = []
-
-    for local_idx, frame_idx in enumerate(chunk_frames):
-        det_list = frame_to_det.get(int(frame_idx))
-        if not det_list:
-            continue
-
-        frame_tensor = frames_gray[local_idx]
-        for det_idx in det_list:
-            bbox = bbox_coords[det_idx]
-            cx_norm, cy_norm = bbox[:2]
-            cx_px, cy_px = _round_crop_center_pixels(cx_norm, cy_norm, width=W, height=H)
-
-            x1 = cx_px - roi_sz[1] // 2
-            y1 = cy_px - roi_sz[0] // 2
-            x2 = x1 + roi_sz[1]
-            y2 = y1 + roi_sz[0]
-
-            chunk_det_indices.append(det_idx)
-            chunk_coords_full.append((x1, y1))
-
-            if 0 <= x1 and x2 <= W and 0 <= y1 and y2 <= H:
-                roi_tensor = frame_tensor[y1:y2, x1:x2].clone()
-            else:
-                roi_tensor = torch.zeros((roi_sz[0], roi_sz[1]), dtype=torch.uint8, device=frame_tensor.device)
-                vy1 = max(0, y1); vy2 = min(H, y2)
-                vx1 = max(0, x1); vx2 = min(W, x2)
-                if vy2 > vy1 and vx2 > vx1:
-                    py1 = max(0, -y1); py2 = py1 + (vy2 - vy1)
-                    px1 = max(0, -x1); px2 = px1 + (vx2 - vx1)
-                    roi_tensor[py1:py2, px1:px2] = frame_tensor[vy1:vy2, vx1:vx2]
-
-            chunk_rois.append(roi_tensor)
-
-    chunk_time = time.perf_counter() - start
-
-    if not chunk_rois:
-        if return_device:
-            return (
-                chunk_idx,
-                np.array([], dtype=np.int64),
-                torch.empty((0, roi_sz[0], roi_sz[1]), dtype=torch.uint8, device=frames_gray.device),
-                np.empty((0, 2), dtype=np.int32),
-                chunk_time
-            )
-        return (
-            chunk_idx,
-            np.array([], dtype=np.int64),
-            np.empty((0, roi_sz[0], roi_sz[1]), dtype=np.uint8),
-            np.empty((0, 2), dtype=np.int32),
-            chunk_time
-        )
-
-    crops_gpu = torch.stack(chunk_rois, dim=0)
-    coords_full_cpu = np.array(chunk_coords_full, dtype=np.int32)
-    det_indices_np = np.array(chunk_det_indices, dtype=np.int64)
-    if return_device:
-        return chunk_idx, det_indices_np, crops_gpu, coords_full_cpu, chunk_time
-
-    crops_cpu = crops_gpu.cpu().numpy()
-
-    return chunk_idx, det_indices_np, crops_cpu, coords_full_cpu, chunk_time
-
-
-def _process_chunk_gpu_from_top_left(
-    chunk_idx: int,
-    chunk_frames: List[int],
-    frames_gpu: "torch.Tensor",
-    frame_to_roi: Dict[int, List[int]],
-    roi_coordinates_full: np.ndarray,
-    roi_sz: Tuple[int, int],
-    video_shape: Tuple[int, int],
-    *,
-    return_device: bool = False,
-) -> Tuple[int, np.ndarray, Any, np.ndarray, float]:
-    """Process a contiguous chunk of frames on GPU using stored ROI top-left coordinates."""
-    start = time.perf_counter()
-    frames_gray = rgb_to_gray_unweighted_mean_torch(
-        frames_gpu,
-        accumulator_dtype=torch.float16,
-    )
-    H, W = video_shape
-
-    chunk_roi_indices: List[int] = []
-    chunk_coords_full: List[Tuple[int, int]] = []
-    chunk_rois: List[torch.Tensor] = []
-
-    for local_idx, frame_idx in enumerate(chunk_frames):
-        roi_list = frame_to_roi.get(int(frame_idx))
-        if not roi_list:
-            continue
-
-        frame_tensor = frames_gray[local_idx]
-        for roi_idx in roi_list:
-            coord = roi_coordinates_full[roi_idx]
-            x1 = int(coord[0])
-            y1 = int(coord[1])
-            x2 = x1 + roi_sz[1]
-            y2 = y1 + roi_sz[0]
-
-            chunk_roi_indices.append(roi_idx)
-            chunk_coords_full.append((x1, y1))
-
-            if 0 <= x1 and x2 <= W and 0 <= y1 and y2 <= H:
-                roi_tensor = frame_tensor[y1:y2, x1:x2].clone()
-            else:
-                roi_tensor = torch.zeros((roi_sz[0], roi_sz[1]), dtype=torch.uint8, device=frame_tensor.device)
-                vy1 = max(0, y1); vy2 = min(H, y2)
-                vx1 = max(0, x1); vx2 = min(W, x2)
-                if vy2 > vy1 and vx2 > vx1:
-                    py1 = max(0, -y1); py2 = py1 + (vy2 - vy1)
-                    px1 = max(0, -x1); px2 = px1 + (vx2 - vx1)
-                    roi_tensor[py1:py2, px1:px2] = frame_tensor[vy1:vy2, vx1:vx2]
-
-            chunk_rois.append(roi_tensor)
-
-    chunk_time = time.perf_counter() - start
-
-    if not chunk_rois:
-        if return_device:
-            return (
-                chunk_idx,
-                np.array([], dtype=np.int64),
-                torch.empty((0, roi_sz[0], roi_sz[1]), dtype=torch.uint8, device=frames_gray.device),
-                np.empty((0, 2), dtype=np.int32),
-                chunk_time,
-            )
-        return (
-            chunk_idx,
-            np.array([], dtype=np.int64),
-            np.empty((0, roi_sz[0], roi_sz[1]), dtype=np.uint8),
-            np.empty((0, 2), dtype=np.int32),
-            chunk_time,
-        )
-
-    crops_gpu = torch.stack(chunk_rois, dim=0)
-    coords_full_cpu = np.array(chunk_coords_full, dtype=np.int32)
-    roi_indices_np = np.array(chunk_roi_indices, dtype=np.int64)
-    if return_device:
-        return chunk_idx, roi_indices_np, crops_gpu, coords_full_cpu, chunk_time
-
-    crops_cpu = crops_gpu.cpu().numpy()
-
-    return chunk_idx, roi_indices_np, crops_cpu, coords_full_cpu, chunk_time
-
-
 def _contiguous_detection_slice(det_ids: np.ndarray) -> Optional[slice]:
     """Return contiguous slice if det_ids form [start, start+1, ..., end-1]."""
     if det_ids.size == 0:
@@ -2196,6 +1964,9 @@ def materialize_external_roi_cache(
         use_gpu, gpu_reason = check_gpu_crop_available()
         if not use_gpu:
             raise _gpu_decode_unavailable(gpu_reason)
+    source_color_range, source_colorimetry_attrs = _probe_source_video_color_range(video_path)
+    if not use_gpu and total_rois > 0:
+        _require_cpu_decode_pixel_safe(video_path, source_color_range)
 
     use_kvikio_writes = False
     fallback_reason: Optional[str] = None
@@ -2250,7 +2021,10 @@ def materialize_external_roi_cache(
         crop_storage_mode="materialized",
         video_source_type="external",
         acceleration="gpu" if use_gpu else "cpu",
+        decode_backend=DECODE_BACKEND_PYNVVC_LUMA if use_gpu else "opencv",
     )
+    cache_root.attrs.update(source_colorimetry_attrs)
+    cache_root.attrs["source_video_color_range_observed"] = source_color_range
     cache_root.attrs["roi_image_representation"] = pixel_contract.get("image_representation")
     cache_root.attrs["roi_pixel_contract"] = pixel_contract
     cache_root.attrs["roi_pixel_contract_name"] = pixel_contract.get("name")
@@ -2259,7 +2033,6 @@ def materialize_external_roi_cache(
     compute_seconds = 0.0
     write_seconds = 0.0
     start_time = time.perf_counter()
-    video_reader = None
     try:
         if total_rois == 0:
             return {
@@ -2271,39 +2044,24 @@ def materialize_external_roi_cache(
             }
 
         if use_gpu:
-            decord.bridge.set_bridge('torch')
-            video_reader = VideoReader(str(video_path), ctx=gpu(0))
-            frame_to_roi: Dict[int, List[int]] = {}
-            for roi_idx, frame_idx in enumerate(frame_indices_np):
-                frame_to_roi.setdefault(int(frame_idx), []).append(int(roi_idx))
-
-            frame_min = int(frame_indices_np.min())
-            frame_max = int(frame_indices_np.max())
-            chunk_starts = list(range(frame_min, frame_max + 1, gpu_chunk_frames))
-            progress_every = max(1, len(chunk_starts) // 20) if chunk_starts else 1
+            unique_frame_count = int(np.unique(frame_indices_np).size)
+            batch_count = max(1, -(-unique_frame_count // gpu_chunk_frames))
+            progress_every = max(1, batch_count // 20)
             processed_total = 0
-            for chunk_idx, chunk_start in enumerate(chunk_starts):
-                chunk_end = min(chunk_start + gpu_chunk_frames, frame_max + 1)
-                chunk_frames = list(range(chunk_start, chunk_end))
-                if not any(frame in frame_to_roi for frame in chunk_frames):
-                    continue
-
-                decode_start = time.perf_counter()
-                frames_gpu = video_reader.get_batch(chunk_frames)
-                decode_seconds += time.perf_counter() - decode_start
-                compute_start = time.perf_counter()
-                _, roi_ids, crops_buf, _coords_cpu, _chunk_time = _process_chunk_gpu_from_top_left(
-                    chunk_idx,
-                    chunk_frames,
-                    frames_gpu,
-                    frame_to_roi,
-                    roi_coordinates_np,
-                    roi_sz,
-                    video_shape,
-                    return_device=use_kvikio_writes,
+            for chunk_idx, (roi_ids, crops_gpu, batch_decode_s, batch_crop_s) in enumerate(
+                iter_pynvvc_luma_roi_batches(
+                    video_path,
+                    frame_indices=frame_indices_np,
+                    roi_coordinates_full=roi_coordinates_np,
+                    roi_shape=roi_sz,
+                    video_shape=video_shape,
+                    frames_per_batch=gpu_chunk_frames,
                 )
-                compute_seconds += time.perf_counter() - compute_start
-                del frames_gpu
+            ):
+                decode_seconds += batch_decode_s
+                compute_seconds += batch_crop_s
+                crops_buf = crops_gpu if use_kvikio_writes else crops_gpu.cpu().numpy()
+                del crops_gpu
 
                 processed = int(roi_ids.size)
                 if not processed:
@@ -2361,8 +2119,6 @@ def materialize_external_roi_cache(
                         f"[dim]  Cache progress: {processed_total:,}/{total_rois:,} ROIs ({pct:.1f}%)[/dim]"
                     )
     finally:
-        if video_reader is not None:
-            video_reader = None
         if _TORCH_AVAILABLE and use_gpu and torch.cuda.is_available():
             torch.cuda.empty_cache()
         if store is not None:
@@ -2658,7 +2414,6 @@ def crop_from_external_video(
     )
     previous_latest_any = crop_parent_before.attrs.get("latest_any") if crop_parent_before is not None else None
     
-    video_reader = None
     crop_group: Optional[zarr.Group] = None
     run_name: Optional[str] = None
     success = False
@@ -2688,6 +2443,15 @@ def crop_from_external_video(
         console.print(f"Total detections: {total_detections:,}")
         console.print(f"Video dimensions: {video_width}x{video_height}")
         console.print(f"ROI size: {roi_sz[1]}x{roi_sz[0]}")
+
+        external_decode_backend: Optional[str] = None
+        source_color_range = "not_probed"
+        source_colorimetry_attrs: Dict[str, str] = {}
+        if crop_storage_mode != "geometry_only":
+            external_decode_backend = DECODE_BACKEND_PYNVVC_LUMA if actual_use_gpu else "opencv"
+            source_color_range, source_colorimetry_attrs = _probe_source_video_color_range(video_path)
+            if not actual_use_gpu:
+                _require_cpu_decode_pixel_safe(video_path, source_color_range)
         
         # Create crop group
         from ..shared.zarr.schema import get_run_group
@@ -2828,11 +2592,15 @@ def crop_from_external_video(
             crop_group.attrs['detect_review_status'] = review_status
         if selection_policy:
             crop_group.attrs['detection_selection_policy'] = selection_policy
+        if source_colorimetry_attrs:
+            crop_group.attrs.update(source_colorimetry_attrs)
+        crop_group.attrs['source_video_color_range_observed'] = source_color_range
         _set_crop_pixel_contract_attrs(
             crop_group,
             crop_storage_mode=crop_storage_mode,
             video_source_type="external",
             acceleration=str(crop_group.attrs.get("acceleration") or ""),
+            decode_backend=external_decode_backend,
         )
         effective_run_provenance = run_provenance if run_provenance is not None else cli_provenance
         if effective_run_provenance is not None:
@@ -2877,23 +2645,16 @@ def crop_from_external_video(
         
         # Geometry-only runs do not decode frames, so avoid touching the video reader.
         if crop_storage_mode != "geometry_only" and actual_use_gpu:
-            console.print("[green]Initializing GPU video decoder...[/green]")
-            try:
-                decord.bridge.set_bridge('torch')
-                video_reader = VideoReader(str(video_path), ctx=gpu(0))
-                console.print(f"[green]✓[/green] GPU decoder ready")
-            except Exception as gpu_exc:
-                if _DECORD_AVAILABLE:
-                    decord.bridge.set_bridge('native')
-                raise _gpu_decode_unavailable(f"Decord GPU crop decoder failed: {gpu_exc}") from gpu_exc
+            console.print("[green]Using GPU video decoder (PyNvVideoCodec NV12 luma)...[/green]")
         if crop_storage_mode != "geometry_only" and not actual_use_gpu:
-            console.print("[cyan]Using CPU video decoder...[/cyan]")
+            console.print("[cyan]Using CPU video decoder (OpenCV, full-range stream)...[/cyan]")
 
         _set_crop_pixel_contract_attrs(
             crop_group,
             crop_storage_mode=crop_storage_mode,
             video_source_type="external",
             acceleration=str(crop_group.attrs.get("acceleration") or ""),
+            decode_backend=external_decode_backend,
         )
         crop_group.attrs['crop_signature'] = build_crop_signature(crop_group.attrs)
         provenance_record = _build_crop_stage_provenance(
@@ -2990,19 +2751,16 @@ def crop_from_external_video(
         batch_times: List[float] = []
         if actual_use_gpu:
             chunk_size = max(1, int(external_gpu_chunk_frames))
-            console.print(f"[dim]  GPU frame chunk size: {chunk_size}[/dim]")
-            frame_to_det: Dict[int, List[int]] = {}
-            for det_idx, frame_idx in enumerate(frame_indices):
-                frame_to_det.setdefault(int(frame_idx), []).append(int(det_idx))
-
-            frame_min = int(frame_indices.min())
-            frame_max = int(frame_indices.max())
-            chunk_starts = list(range(frame_min, frame_max + 1, chunk_size))
-            total_chunks = len(chunk_starts)
+            console.print(f"[dim]  GPU frames per batch: {chunk_size}[/dim]")
+            roi_coordinates_full_np = np.asarray(
+                canonical_preflight.roi_coordinates_full, dtype=np.int32
+            )
+            frame_indices_np = np.asarray(frame_indices, dtype=np.int64)
+            unique_frame_count = int(np.unique(frame_indices_np).size)
+            total_chunks = max(1, -(-unique_frame_count // chunk_size))
 
             if verbose:
-                console.print(f"Processing {total_chunks} contiguous chunks... (use_gpu=True)")
-                iterator = enumerate(chunk_starts)
+                console.print(f"Processing ~{total_chunks} frame batches... (use_gpu=True)")
             else:
                 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
 
@@ -3018,37 +2776,24 @@ def crop_from_external_video(
                 )
                 progress_task = progress.add_task("Cropping ROIs (GPU)", total=total_detections, rate=0.0)
                 progress.__enter__()
-                iterator = enumerate(chunk_starts)
 
             try:
-                for chunk_idx, chunk_start in iterator:
-                    chunk_end = min(chunk_start + chunk_size, frame_max + 1)
-                    chunk_frames = list(range(chunk_start, chunk_end))
-                    if not any(frame in frame_to_det for frame in chunk_frames):
-                        continue
-
-                    if verbose:
-                        console.print(
-                            f"[debug] Chunk {chunk_idx + 1}/{total_chunks}: frames {chunk_frames[0]}-{chunk_frames[-1]} ({len(chunk_frames)} frames)"
-                        )
-
-                    decode_start = time.perf_counter()
-                    frames_gpu = video_reader.get_batch(chunk_frames)
-                    decode_seconds += time.perf_counter() - decode_start
-                    compute_start = time.perf_counter()
-                    _, det_ids, crops_buf, coords_full_cpu, chunk_time = _process_chunk_gpu(
-                        chunk_idx,
-                        chunk_frames,
-                        frames_gpu,
-                        frame_to_det,
-                        bbox_coords,
-                        roi_sz,
-                        (video_height, video_width),
-                        return_device=use_kvikio_writes,
+                for chunk_idx, (det_ids, crops_gpu, batch_decode_s, batch_crop_s) in enumerate(
+                    iter_pynvvc_luma_roi_batches(
+                        video_path,
+                        frame_indices=frame_indices_np,
+                        roi_coordinates_full=roi_coordinates_full_np,
+                        roi_shape=roi_sz,
+                        video_shape=(video_height, video_width),
+                        frames_per_batch=chunk_size,
                     )
-                    compute_seconds += time.perf_counter() - compute_start
-                    del frames_gpu
-                    batch_times.append(chunk_time)
+                ):
+                    decode_seconds += batch_decode_s
+                    compute_seconds += batch_crop_s
+                    batch_times.append(batch_decode_s + batch_crop_s)
+                    crops_buf = crops_gpu if use_kvikio_writes else crops_gpu.cpu().numpy()
+                    del crops_gpu
+                    coords_full_cpu = roi_coordinates_full_np[det_ids]
 
                     processed = int(det_ids.size)
                     if processed:
@@ -3075,7 +2820,8 @@ def crop_from_external_video(
 
                     if verbose:
                         console.print(
-                            f"[debug] <- Chunk {chunk_idx + 1}/{total_chunks}: {processed} detections in {chunk_time*1000:.1f} ms"
+                            f"[debug] <- Batch {chunk_idx + 1}: {processed} detections "
+                            f"(decode {batch_decode_s*1000:.1f} ms, crop {batch_crop_s*1000:.1f} ms)"
                         )
                     else:
                         elapsed_total = time.perf_counter() - start_time
@@ -3233,10 +2979,6 @@ def crop_from_external_video(
         raise
     finally:
         if actual_use_gpu:
-            # Dereference the video_reader to allow the garbage collector
-            # to release the underlying CUDA resources.
-            video_reader = None
-            
             # Clear PyTorch's cache of unused memory
             if _TORCH_AVAILABLE:
                 if verbose:
@@ -4148,6 +3890,14 @@ def _crop_detections_impl(
                     decision_note = f"auto mode threshold met ({total_detections:,} >= {gpu_threshold})"
                 else:
                     decision_note = f"auto mode threshold not met ({total_detections:,} < {gpu_threshold})"
+                    if crop_storage_mode_resolved != "geometry_only" and total_detections > 0:
+                        auto_range, _ = _probe_source_video_color_range(video_path)
+                        if auto_range != CONTAINER_COLOR_RANGE_FULL:
+                            use_gpu = True
+                            decision_note = (
+                                f"auto mode below threshold but source color_range={auto_range!r} "
+                                "is not CPU pixel-safe; using GPU"
+                            )
 
         if crop_storage_mode_resolved == "geometry_only":
             console.print("[green]✓ Using geometry-only crop writing[/green]")
