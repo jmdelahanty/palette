@@ -316,6 +316,10 @@ The Python LSF kernel in `src/fisheye/cluster/lsf/` exports `PALETTE_COMMIT`
 but nothing on the node checks it. Only the shell launchers re-check the
 commit inside the job.
 
+To see what training data, skeletons, models and per-recording outputs exist,
+or to give a collaborator read access in place, use
+`palette-training-data-export` (read-only catalogue + standalone reader).
+
 ## Skills by step
 
 | Step | Skill |
@@ -324,6 +328,7 @@ commit inside the job.
 | A delivery failed or was refused: diagnose, pick a recovery | `palette-intake-triage` |
 | Move live intake to a new commit, or roll back | `palette-intake-repin` |
 | Detect, detect quality, refined detect and crop geometry for registered recordings | `palette-detect-whole-video` |
+| Find training sets, skeletons, models and model outputs; catalogue them read-only for a collaborator | `palette-training-data-export` |
 
 More are being added one step at a time. A step without a skill here has no
 verified procedure yet.
