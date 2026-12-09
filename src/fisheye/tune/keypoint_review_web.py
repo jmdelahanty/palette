@@ -17,6 +17,7 @@ import numpy as np
 
 from ..registry.db import Registry, RegistryPaths
 from ..shared.zarr_helpers import archive_metadata_publication_lock
+from ..shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 
 if TYPE_CHECKING:
     from . import keypoint_review_backend
@@ -802,8 +803,8 @@ def _build_handler(
 
             if path == "/api/review_status":
                 requested_state = str(data.get("state") or "").strip().lower()
-                if requested_state not in {"approved", "pending", "rejected", "needs_review"}:
-                    self._write_bad_request("payload_validation", "`state` must be approved, pending, rejected, or needs_review.")
+                if requested_state not in KEYPOINT_REVIEW_STATES:
+                    self._write_bad_request("payload_validation", "`state` must be one of: " + ", ".join(KEYPOINT_REVIEW_STATES) + ".")
                     return True
                 try:
                     result = backend_module.apply_review_status(

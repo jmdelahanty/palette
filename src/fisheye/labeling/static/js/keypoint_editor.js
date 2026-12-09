@@ -31,7 +31,7 @@
     }
 
     function currentReviewState() {
-      return String(payload?.state?.review_status?.state || "pending");
+      return String(payload?.state?.review_status?.state || "");
     }
 
     // The control shows the saved state; it never preselects a value to apply.
@@ -40,7 +40,7 @@
       const current = currentReviewState();
       if (select && !reviewSelectTouched) select.value = current;
       const label = document.getElementById("review-current");
-      if (label) label.textContent = "Current: " + current;
+      if (label) label.textContent = "Current: " + (current || "not reviewed");
     }
 
     function reviewSelectChanged() {

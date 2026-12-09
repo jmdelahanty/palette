@@ -61,6 +61,8 @@ jobs:
           python scripts/check_tail_payload_receipt_access.py
           python scripts/check_paradigm_core_authority_access.py
           python scripts/check_heading_convention_access.py
+          python scripts/check_keypoint_review_vocabulary.py
+          git diff --exit-code -- scripts/keypoint_review_vocabulary_ratchet_baseline.json
 
   file-size-ratchet:
     name: file-size ratchet

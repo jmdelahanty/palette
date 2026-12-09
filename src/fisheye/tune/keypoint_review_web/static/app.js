@@ -783,11 +783,6 @@ function ensureEvents() {
       await applyReviewStatus("rejected");
       return;
     }
-    if (key === "P") {
-      event.preventDefault();
-      await applyReviewStatus("pending");
-      return;
-    }
     if (key === "r") {
       event.preventDefault();
       await loadCurrentRoi();
@@ -822,7 +817,6 @@ function ensureEvents() {
   document.getElementById("approve-btn").addEventListener("click", () => applyReviewStatus("approved"));
   document.getElementById("needs-review-btn").addEventListener("click", () => applyReviewStatus("needs_review"));
   document.getElementById("reject-btn").addEventListener("click", () => applyReviewStatus("rejected"));
-  document.getElementById("pending-btn").addEventListener("click", () => applyReviewStatus("pending"));
   if (datasetRefreshBtn) {
     datasetRefreshBtn.addEventListener("click", loadRegistryDatasets);
   }
