@@ -1411,6 +1411,7 @@ class RegistryRecordingIdentityMixin:
             "canvas_name",
             "protocol_name",
             "dish_design",
+            "dish_design_correction_id",
             "context_source",
             "recording_context_schema_version",
             "recording_intent",
