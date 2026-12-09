@@ -20,6 +20,9 @@ from fisheye.pose.metric_schema import (
     update_derived_metric_rows,
     write_widened_derived_metrics,
 )
+from fisheye.shared.keypoint_motion_authority import (
+    keypoint_source_crop_run_from_attributes,
+)
 from fisheye.shared.zarr_helpers import archive_metadata_publication_lock
 from fisheye.shared.type_conversions import normalize_attr as _as_text
 
@@ -223,7 +226,11 @@ def _widen_run_group(
     roi_diagonal = (
         float(stored_diagonal)
         if stored_diagonal is not None
-        else _resolve_roi_diagonal(root, _as_text(run_group.attrs.get("source_crop_run")))
+        # Without a stored normalization, the crop run comes from the shared
+        # lineage resolver, which refuses a missing or unsafe run name.
+        else _resolve_roi_diagonal(
+            root, keypoint_source_crop_run_from_attributes(run_group.attrs)
+        )
     )
     keypoints_roi = np.asarray(run_group["keypoints_roi"][:], dtype=np.float64)
     plan = plan_widened_derived_metrics(
