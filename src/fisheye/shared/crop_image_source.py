@@ -743,6 +743,8 @@ class _AcquisitionCropVideoFrameReader:
 
 def _collection_crop_video_readers(
     crop_group: zarr.Group,
+    *,
+    reader_factory: Any | None = None,
 ) -> dict[int, _AcquisitionCropVideoFrameReader]:
     raw_members = crop_group.attrs.get("source_media_members")
     if not isinstance(raw_members, list) or not raw_members:
@@ -783,7 +785,7 @@ def _collection_crop_video_readers(
             raise ValueError(
                 f"Crop-video collection member {member_index} changed after publication."
             )
-        readers[member_index] = _AcquisitionCropVideoFrameReader(path)
+        readers[member_index] = (reader_factory or _AcquisitionCropVideoFrameReader)(path)
     return readers
 
 
@@ -855,6 +857,7 @@ class CropImageSource:
         source_crop_row_start: int | None = None,
         source_crop_row_stop: int | None = None,
         console: Any | None = None,
+        acquisition_crop_reader_factory: Any | None = None,
     ) -> "CropImageSource":
         normalized_cache_policy = _normalize_roi_cache_policy(roi_cache_policy)
         normalized_live_acceleration = _normalize_roi_live_acceleration(
@@ -1016,7 +1019,7 @@ class CropImageSource:
                             f"{crop_video_member_indices.shape[0]} does not match roi count {total_rois}"
                         )
                     acquisition_crop_readers = _collection_crop_video_readers(
-                        crop_group
+                        crop_group, reader_factory=acquisition_crop_reader_factory
                     )
                     invalid_members = np.logical_and(
                         crop_video_member_indices >= 0,
@@ -1130,7 +1133,7 @@ class CropImageSource:
                 images_full = None
                 external_reader = None
                 if crop_video_path is not None:
-                    acquisition_crop_reader = _AcquisitionCropVideoFrameReader(
+                    acquisition_crop_reader = (acquisition_crop_reader_factory or _AcquisitionCropVideoFrameReader)(
                         Path(str(crop_video_path))
                     )
                 live_acceleration_effective = "pynvvc_luma"

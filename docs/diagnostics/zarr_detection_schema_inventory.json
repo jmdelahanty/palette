@@ -3257,7 +3257,7 @@
       "dtypes": [
         "int8"
       ],
-      "occurrence_count": 29,
+      "occurrence_count": 30,
       "path_patterns": [
         "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/detection_source",
         "<boundary.require_owned_run()>/detection_source",
@@ -3274,6 +3274,7 @@
         "<require_runs_parent(root, 'crop_runs')>/<run_name>/detection_source",
         "<require_runs_parent(root, 'subject_mask_runs')>/<run_name>/detection_source",
         "<require_runs_parent(root, 'subject_mask_runs')>/<target_run>/detection_source",
+        "<require_runs_parent(root, 'subject_mask_runs')>/review_seeds/detection_source",
         "<required-array-set:REQUIRED_RUN_ARRAYS>/detection_source",
         "<root.get('subject_mask_runs')>/<str(output_run)>/detection_source",
         "<run_group>/detection_source",
@@ -6680,6 +6681,23 @@
       "affiliation_role": "downstream_detection_lineage",
       "array_name": "detection_source",
       "array_name_expression": "'detection_source'",
+      "declaring_stage": "subject_masks",
+      "dtype": "int8",
+      "dtype_expression": null,
+      "evidence_id": "schema-writer-9cf1b76e3d78b426",
+      "evidence_kind": "writer_observed_schema",
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 528,
+      "path_pattern": "<require_runs_parent(root, 'subject_mask_runs')>/review_seeds/detection_source",
+      "shape_expression": "shape(detection_values)",
+      "shape_template": null,
+      "status": "current"
+    },
+    {
+      "affiliation_basis": "shared detection identity/lineage leaf",
+      "affiliation_role": "downstream_detection_lineage",
+      "array_name": "detection_source",
+      "array_name_expression": "'detection_source'",
       "declaring_stage": "refined_subject_masks",
       "dtype": "int8",
       "dtype_expression": null,
@@ -8579,13 +8597,13 @@
       "detection_implementation": 22,
       "detection_quality": 5,
       "detection_training": 27,
-      "downstream_detection_lineage": 100,
+      "downstream_detection_lineage": 101,
       "refined_detect": 50,
       "refined_detection": 25
     },
-    "schema_evidence_count": 292,
+    "schema_evidence_count": 293,
     "unresolved_conflict_count": 13,
-    "writer_evidence_count": 209
+    "writer_evidence_count": 210
   },
   "writer_evidence": [
     {
@@ -12236,6 +12254,31 @@
       "shards_expression": null,
       "status": "current",
       "writer_symbol": "fisheye.tracking.single_subject_per_arena:write_tracking_run",
+      "zarr_format_expression": null
+    },
+    {
+      "affiliation_basis": "shared detection identity/lineage leaf",
+      "affiliation_role": "downstream_detection_lineage",
+      "array_name": "detection_source",
+      "array_name_expression": "'detection_source'",
+      "call_kind": "direct_zarr_api",
+      "chunks_expression": null,
+      "compressor_expression": null,
+      "compressors_expression": null,
+      "declaring_stage": "subject_masks",
+      "dtype": "int8",
+      "dtype_expression": null,
+      "evidence_id": "writer-af6f6ae6bdb591b6",
+      "evidence_kind": "writer_site",
+      "file": "src/fisheye/training/mask_review_dataset.py",
+      "line": 528,
+      "path_pattern": "<require_runs_parent(root, 'subject_mask_runs')>/review_seeds/detection_source",
+      "serializer_expression": null,
+      "shape_expression": "shape(detection_values)",
+      "shape_template": null,
+      "shards_expression": null,
+      "status": "current",
+      "writer_symbol": "fisheye.training.mask_review_dataset:build_dataset",
       "zarr_format_expression": null
     },
     {
