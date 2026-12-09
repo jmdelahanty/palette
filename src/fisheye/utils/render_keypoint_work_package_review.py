@@ -27,6 +27,7 @@ from fisheye.shared.crop_pixel_work_package import (
     CropPixelWorkPackage,
     open_crop_pixel_work_package,
 )
+from fisheye.shared.review_row_selection import ReviewRowPicker, order_by_score
 from fisheye.shared.system_metadata import get_git_info
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
@@ -129,33 +130,19 @@ def select_review_rows(
     if int(low_confidence_per_provider) < 0 or int(spread_per_provider) < 0:
         raise ValueError("Review sample counts must be nonnegative.")
 
-    result: dict[str, list[int]] = {
-        "failures": np.flatnonzero(~success).astype(int).tolist()
-    }
-    used = set(result["failures"])
+    picker = ReviewRowPicker()
+    picker.take_first("failures", np.flatnonzero(~success))
     for provider_code in sorted(int(value) for value in np.unique(providers)):
         eligible = np.flatnonzero(success & (providers == provider_code))
-        finite_rank = np.where(np.isfinite(scores[eligible]), scores[eligible], np.inf)
-        order = np.argsort(finite_rank, kind="stable")
-        low = eligible[order[: int(low_confidence_per_provider)]].astype(int).tolist()
-        result[f"provider_{provider_code}_low_confidence"] = low
-        used.update(low)
-
-        remaining = np.asarray(
-            [int(row) for row in eligible.tolist() if int(row) not in used],
-            dtype=np.int64,
+        picker.take_first(
+            f"provider_{provider_code}_low_confidence",
+            order_by_score(eligible, scores[eligible]),
+            int(low_confidence_per_provider),
         )
-        count = min(int(spread_per_provider), int(remaining.shape[0]))
-        if count:
-            positions = np.rint(
-                np.linspace(0, int(remaining.shape[0]) - 1, count)
-            ).astype(np.int64)
-            spread = remaining[positions].astype(int).tolist()
-        else:
-            spread = []
-        result[f"provider_{provider_code}_spread"] = spread
-        used.update(spread)
-    return result
+        picker.take_spread(
+            f"provider_{provider_code}_spread", eligible, int(spread_per_provider)
+        )
+    return picker.result().as_lists()
 
 
 def _finite_xy(value: np.ndarray) -> tuple[int, int] | None:

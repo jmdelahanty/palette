@@ -36,6 +36,7 @@ from fisheye.shared.json_safety import strict_json_dumps
 from fisheye.shared.pynvvc_exact_seek import (
     decode_one_frame_from_preceding_keyframe as _decode_one_frame_from_preceding_keyframe,
 )
+from fisheye.shared.review_row_selection import spread_evenly
 from fisheye.shared.zarr_io import open_zarr_root
 
 SCHEMA_ID = "palette.diagnostics.arena_geometry_detection_gate_audit"
@@ -148,14 +149,9 @@ def select_review_rows(
         if len(rows) == 0:
             continue
         rows = rows[np.lexsort((rows, frames[rows]))]
-        if len(rows) <= max_per_category:
-            chosen = rows
-        else:
-            positions = np.rint(np.linspace(0, len(rows) - 1, max_per_category)).astype(
-                np.int64
-            )
-            chosen = rows[positions]
-        selected.extend(int(row) for row in chosen)
+        selected.extend(
+            int(row) for row in spread_evenly(rows, int(max_per_category))
+        )
     return np.asarray(
         sorted(set(selected), key=lambda row: (int(frames[row]), row)),
         dtype=np.int64,
