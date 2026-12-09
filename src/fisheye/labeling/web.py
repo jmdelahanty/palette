@@ -10799,7 +10799,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "recording_id": "recording-a",
                     "workflow_kind": "keypoints",
                     "title": "Review keypoints",
-                    "scope_json": {"frames": [1, 2, 3]},
+                    "scope_json": {"target_frames": [1, 2, 3]},
                     "priority": 5,
                     "notes": "First pass",
                     "state": "pending",
