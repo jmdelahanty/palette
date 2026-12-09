@@ -39,6 +39,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from fisheye.shared.keypoint_motion_authority import (
+    KeypointMotionAuthorityError,
+    keypoint_source_crop_run_from_attributes,
+)
+
 CATALOG_SCHEMA = "palette.training_data_catalog.v1"
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
@@ -227,6 +232,21 @@ def _root_authority_members(root_attrs: Mapping[str, Any]) -> set[str]:
     return members
 
 
+def _source_run(family: str, attrs: Mapping[str, Any]) -> str | None:
+    """The run this one was derived from, for the families where it is bound:
+    mask-fitted shapes name their refined mask run; keypoint runs name their
+    crop run through the shared keypoint lineage accessor."""
+
+    if family == "analysis/subject_shape_runs":
+        return attrs.get("source_refined_subject_masks_run")
+    if "keypoints" in family:
+        try:
+            return keypoint_source_crop_run_from_attributes(attrs)
+        except KeypointMotionAuthorityError:
+            return None
+    return None
+
+
 def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
     """One row per run in every prediction/label family of one Zarr root."""
 
@@ -282,7 +302,7 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                     "review_reviewer": review.get("reviewer") if isinstance(review, Mapping) else None,
                     "edit_revision": attrs.get("edit_revision"),
                     "method": attrs.get("method"),
-                    "source_run": attrs.get("source_refined_subject_masks_run") or attrs.get("source_crop_run"),
+                    "source_run": _source_run(family, attrs),
                     "point_coordinate_space": attrs.get("point_coordinate_space") or attrs.get("coordinate_system"),
                 }
             )
