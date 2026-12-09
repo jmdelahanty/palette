@@ -1,6 +1,6 @@
 # Training images for non-square cameras: a declared letterbox that matches the rig
 
-- **Status:** accepted for the mask-off recipe (the user answered questions 1–5 with yes on 2026-12-09). Question 6 (masked dish input) is open and does not block PRs 1–5. No code is written yet.
+- **Status:** accepted for the mask-off recipe (the user answered questions 1–5 with yes on 2026-12-09). Question 6 (masked dish input) is open and does not block PRs 1–5. PR 1 is #537.
 - **Owner:** palette-training-data session (for the user); last reviewed 2026-12-09.
 - **Requested by:** the user, after cluster-training-workload found that the standard training-zarr path cannot hold the rig's detector input for the 4512x1792 omnifin0 lane cameras.
 - **Builds on:**
@@ -106,7 +106,7 @@ v2 keeps the v1 keys and adds:
 
 A transform is accepted only if its `recipe_id` is registered and its parameters equal that recipe's. Padding value is a parameter of a recipe, not a free number: an agent cannot store 114, or 37, by setting an attribute.
 
-Recipes at the start: the two v1 behaviours as they are, and `rig_detector_letterbox_v1` for Orange with the input mask off (pad 114). A recipe for the masked input (pad 0 and the dish circle zeroed) is a separate recipe and a separate decision (question 6): it needs the dish geometry per recording, not only a pad value.
+One v2 recipe exists at the start: `rig_detector_letterbox_v1`, Orange with the input mask off (pad 114). The two v1 behaviours stay v1 documents; registering them as v2 recipes would mean pinning the pixel arithmetic of their writers, which nothing needs. A recipe also carries `proven_by_fixture`, false until section 7 is done; writers of production stores refuse an unproven recipe. A recipe for the masked input (pad 0 and the dish circle zeroed) is a separate recipe and a separate decision (question 6): it needs the dish geometry per recording, not only a pad value.
 
 ### 2. One implementation, with the box mapping the contract asked for
 
@@ -114,6 +114,8 @@ In `shared/zarr/training_image_storage.py`:
 
 - `apply_training_image_transform(frame, transform)`: the only code that makes a stored image from a source frame under a v2 recipe.
 - `source_to_stored_boxes(boxes, transform)` and `stored_to_source_boxes(boxes, transform)`: the forward and inverse box mapping that `sampled_training_detection_contract_20260806.md` says letterboxing requires.
+
+**The half-pixel term.** Orange samples without a half-pixel offset: stored pixel `i` reads source index `(i − pad) × factor`. With boxes in the usual convention (the image spans 0 to its width, pixel centres at half-integers), a source position `u` therefore appears at `u / factor + pad + 0.5 − 0.5 / factor`, not at `u / factor + pad`. For the lane camera the difference is 0.43 stored pixels, about 3 native pixels. The mapping includes it, and a test draws a blob at a known source position and finds it in the stored image where the mapping says.
 
 The offsets in the transform are the integers the image was made with. The review display reads them from the stored transform, so the 192.9-versus-193 difference goes away.
 
@@ -153,9 +155,11 @@ The two reviewed stores under `training/datasets/detect_omnifin0_palm3_lanes_v00
 | Today | After |
 |---|---|
 | In the set folder | `recordings/2026_12_06_17_24_56_Cam201009{5,6}/zarr/<recording>_training.zarr` |
-| Boxes normalised to the 640x640 padded image | boxes normalised to the source frame, through `stored_to_source_boxes` |
+| Boxes normalised to the 640x640 padded image | boxes normalised to the source frame |
 | Transform recorded under an invented id, `palm3.orange_exact_letterbox.v1` | the registered v2 recipe |
 | A per-frame split code (`palm3_split_codes`) | removed; the merged export makes the split |
+
+The reviewed boxes were written by the 2026-12-06 script as `native / factor + pad`, with the native head position in pixel-index coordinates. The migration recovers that native position with the inverse of the formula that wrote it and then expresses it in the usual convention; it does not run `stored_to_source_boxes` on them, which would move each box by about 3 native pixels. The new image transform is byte-identical to that script's on random 4512x1792 and 4512x4512 frames (checked locally on 2026-12-09).
 
 The pixels are kept if the Orange fixture reproduces (Orange has confirmed the arithmetic in words; the fixture checks the weight-before-clamp detail), and regenerated from the recording if not. Pad 114 is right for these two recordings: the rig ran them with the mask off. The reviewed stores are copied, not moved, and stay where they are until the new ones validate. Then a new merged detect set is exported from the v004 sources plus these two recordings.
 
@@ -171,7 +175,7 @@ Each is one change class, as `AGENTS.md` asks.
 
 | PR | Contents | Change class |
 |---|---|---|
-| 1 | v2 grammar, recipe registry, `apply_training_image_transform`, the two box mappings, tests (v1 documents byte-identical; round-trip of boxes; the Orange fixture when it exists). No callers. | New interface |
+| 1 (#537) | v2 grammar, recipe registry, `apply_training_image_transform`, the two box mappings, tests (v1 documents byte-identical; round-trip of boxes; the Orange fixture when it exists). No callers. | New interface |
 | 2 | Importer writes v2; the two stretch writers record v1 and refuse aspect-changing stretches | New option; enforcement correction |
 | 3 | Validator accepts registered v2 recipes | Enforcement correction |
 | 4 | Merged export: read transforms, map boxes, record them, refuse undeclared non-matching sources; contract v5; a test that every existing kind of source exports identical boxes | Schema version change |
@@ -193,4 +197,5 @@ Each is one change class, as `AGENTS.md` asks.
 
 - 2026-12-09: the user approved adding a versioned letterbox mode and asked for this design before code.
 - 2026-12-09: the user's answers. (1) Labels stay in source-image coordinates; the merged export converts. (2) Registered recipes only. (3) The recipe is unproven until Palette reproduces an Orange fixture. (4) The two stretch writers refuse non-square frames without a named recipe. (5) Orange's preprocessing goes into the shared contracts repository, owned by Orange. (7) The user will handle Orange's box conversion with the orange agent. (6) Open: the user asked which mask is meant.
+- 2026-12-09: PR 1 opened as #537. Two things settled while writing it: the box mapping carries a half-pixel term, and v2 starts with the rig recipe only.
 - 2026-12-09: the orange agent confirmed the arithmetic from the deployed build and reported that the pad value depends on the spatial mask. The design was revised: pad 114 is the mask-off recipe only.
