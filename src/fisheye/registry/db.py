@@ -47,6 +47,7 @@ from .recording_fish_resolutions import (
     RegistryRecordingFishResolutionsMixin,
     extract_recording_fish_resolution_rows,
 )
+from .recording_discovery import RegistryProtocolAssayAssignmentsMixin
 from .extractors.acquisition_video_streams import (
     _extract_acquisition_video_stream_rows,
     collection_video_facts,
@@ -1227,6 +1228,7 @@ class Registry(
     RegistryOrientationStatusMixin,
     RegistryAcquisitionVideoStreamEncodersMixin,
     RegistryRecordingFishResolutionsMixin,
+    RegistryProtocolAssayAssignmentsMixin,
     RegistryRecordingIdentityMixin,
     RegistryMigrationMixin,
 ):

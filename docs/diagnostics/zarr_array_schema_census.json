@@ -76099,10 +76099,10 @@
     "direct_zarr_api_site_count": 679,
     "dynamic_or_unresolved_writer_site_count": 370,
     "manual_zarr_metadata_site_count": 1,
-    "parsed_writer_candidate_module_count": 417,
+    "parsed_writer_candidate_module_count": 418,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 640,
-    "scanned_python_module_count": 1851,
+    "scanned_python_module_count": 1853,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,

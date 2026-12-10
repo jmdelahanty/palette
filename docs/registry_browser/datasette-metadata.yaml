@@ -125,8 +125,56 @@ databases:
             ON b.session_uuid = :run_b AND b.camera_id IS c.camera_id
           ORDER BY c.camera_id, run_a_recording_id, run_b_recording_id;
 
+      find_recordings:
+        title: Find recordings by species, dpf and assay (with file paths)
+        description: >-
+          Reads recording_discovery. Leave a field blank to ignore it. assay_family
+          comes from protocol_assay_assignments ('unclassified' = protocol not yet
+          assigned). Unified recordings have no single video file: use
+          full_clip_index_path, which lists the clip videos.
+        sql: |-
+          SELECT recording_name, recording_date, species, dpf_at_acquisition,
+                 line_strain, protocol_name, assay_family, assay_role, rig_id,
+                 subject_id, recording_path, full_video_path, full_clip_index_path,
+                 crop_video_path, analysis_zarr_path, training_zarr_path
+          FROM recording_discovery
+          WHERE source_available = 1
+            AND (:species = '' OR species = :species)
+            AND (:dpf = '' OR dpf_at_acquisition = CAST(:dpf AS INTEGER))
+            AND (:assay_family = '' OR assay_family = :assay_family)
+            AND (:assay_role = '' OR assay_role = :assay_role)
+          ORDER BY started_utc_iso, recording_name;
+
+      recordings_of_a_fish:
+        title: Every recording of one fish
+        sql: |-
+          SELECT recording_name, recording_date, dpf_at_acquisition, protocol_name,
+                 assay_family, recording_path
+          FROM recording_discovery
+          WHERE subject_id = :subject_id
+             OR EXISTS (SELECT 1 FROM json_each(effective_subject_ids_json)
+                        WHERE json_each.value = :subject_id)
+          ORDER BY started_utc_iso;
+
     # ----- Curated tables/views: titles, sort, facets -----
     tables:
+
+      recording_discovery:
+        title: Recording discovery (one row per recording; subject, assay and file paths)
+        description: >-
+          Species, dpf, line and fish ids of the recording's acquisition dataset
+          (dataset_context_current), assay family from protocol_assay_assignments,
+          stimulus/chaser evidence from the latest stimulus run, and zarr, video
+          or clip-index paths. genotype and line_strain hold the same line name
+          today. Rows with source_available = 0 have no live source dataset.
+        sort_desc: started_utc_iso
+        facets: [species, dpf_at_acquisition, assay_family, assay_role, protocol_name, rig_id, line_strain, source_available]
+        label_column: recording_name
+
+      protocol_assay_assignments:
+        title: Protocol assay families (applied from the reviewed assignment file)
+        facets: [assay_family, assay_role]
+        label_column: protocol_name
 
       datasets:
         title: Datasets (one row per registered zarr artifact)

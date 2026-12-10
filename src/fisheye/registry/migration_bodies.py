@@ -9528,3 +9528,31 @@ class RegistryMigrationMixin:
         if not self._table_exists("recordings"):
             return
         self._ensure_columns("recordings", {"dish_design_correction_id": "TEXT"})
+
+    def _migration_085_recording_discovery(self) -> None:
+        """Protocol assay families and the ``recording_discovery`` view.
+
+        Adds ``protocol_assay_assignments`` (empty until an assignment file is
+        applied with ``python -m fisheye.registry.protocol_assays --apply``)
+        and the view ``recording_discovery``: one row per recording with its
+        species, dpf, line, fish ids, protocol, assay family, stimulus and
+        chaser evidence, rig, start time, zarr paths and video or clip-index
+        paths (:mod:`fisheye.registry.recording_discovery` owns the SQL). The
+        view reads ``recording_overview`` and ``dataset_context_current``; a
+        later migration that redefines either must recreate this view after
+        it. Additive: a new empty table, its index and a new view.
+        """
+
+        from .recording_discovery import (
+            ASSAY_ASSIGNMENTS_INDEX_SQL,
+            ASSAY_ASSIGNMENTS_TABLE_SQL,
+            VIEW_DEPENDENCIES,
+            recording_discovery_sql,
+        )
+
+        self.conn.execute(ASSAY_ASSIGNMENTS_TABLE_SQL)
+        for statement in ASSAY_ASSIGNMENTS_INDEX_SQL:
+            self.conn.execute(statement)
+        self.conn.execute("DROP VIEW IF EXISTS recording_discovery;")
+        if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
+            self.conn.execute(recording_discovery_sql())
