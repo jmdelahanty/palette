@@ -163,3 +163,111 @@ def test_dry_run_reports_and_refusals_change_nothing(saved, tmp_path, capsys):
     with pytest.raises(RebaseRefused, match="Unknown task_id"):
         rebase_plan(store, "missing")
     assert store.list_events(task_id="pose", event_type=EVENT_TYPE) == []
+
+
+def _mark_row(store, position, action="mark_detection_issue"):
+    session = store.create_session(task_id="pose", user="reviewer")
+    route = f"/api/sessions/{session.session_id}/keypoints"
+    with _running_server(store, user="reviewer") as base:
+        status, nav = request(base, route + "/nav", {"position": position})
+        assert status == 200, nav
+        status, out = request(
+            base,
+            route + "/action",
+            {
+                "action": action,
+                "target_token": nav["state"]["target_token"],
+                "advance": False,
+            },
+        )
+        assert status == 200, out
+
+
+def _saves(store):
+    return {
+        int(row["roi_idx"]): (
+            str(row["checkpoint_id"]),
+            json.loads(row["payload_json"])["operation"],
+        )
+        for row in store.conn.execute(
+            "SELECT roi_idx, checkpoint_id, payload_json "
+            "FROM labeling_session_checkpoints WHERE state = 'active';"
+        )
+    }
+
+
+def test_a_stale_row_mark_is_resaved_as_the_same_mark_and_then_applies(saved, tmp_path):
+    store, run, points = saved
+    _mark_row(store, 1)
+    before = _saves(store)
+    assert {row: op for row, (_, op) in before.items()} == {
+        0: "replace_points",
+        1: "mark_detection_issue",
+    }
+    plan = rebase_plan(store, "pose")
+    assert plan["active_operations"] == {"mark_detection_issue": 1, "replace_points": 1}
+
+    # Both rows are rewritten under their saves.
+    for row in (0, 1):
+        moved = np.asarray(run["keypoints_roi"][row], dtype=float)
+        moved[1] += 0.5
+        run["keypoints_roi"][row] = moved
+    status, out = _apply(store)
+    assert status == 409 and "base row changed" in out["details"]
+
+    result = rebase(
+        store.path,
+        "pose",
+        actor="operator",
+        reason="rows repaired under the saves",
+        finish_apply=False,
+        resave=True,
+        backup_dir=tmp_path / "backups",
+    )
+    assert [
+        (r["roi_idx"], r["operation"], r["base_changed"]) for r in result["resaved"]
+    ] == [
+        (0, "replace_points", True),
+        (1, "mark_detection_issue", True),
+    ]
+    check = LabelingStore(store.path)
+    try:
+        after = _saves(check)
+        # Same operations as before (a save keeps its id when it is re-saved);
+        # nothing is applied yet.
+        assert {row: op for row, (_, op) in after.items()} == {
+            row: op for row, (_, op) in before.items()
+        }
+        status, out = _apply(check)
+    finally:
+        check.close()
+    assert status == 200 and out["result"]["applied"] is True, out
+    np.testing.assert_allclose(np.asarray(run["keypoints_roi"][0]), points)
+    # The mark was applied: the marked row holds no keypoints.
+    assert np.isnan(np.asarray(run["keypoints_roi"][1], dtype=float)).all()
+
+
+def test_an_unknown_saved_operation_refuses_before_any_row_is_resaved(saved, tmp_path):
+    store, run, points = saved
+    _mark_row(store, 1)
+    payload = json.dumps({"operation": "future_operation"})
+    store.conn.execute(
+        "UPDATE labeling_session_checkpoints SET payload_json = ? WHERE roi_idx = 1;",
+        (payload,),
+    )
+    store.conn.commit()
+    before = _saves(store)
+    with pytest.raises(RebaseRefused, match="Row 1 .*'future_operation'"):
+        rebase(
+            store.path,
+            "pose",
+            actor="operator",
+            reason="r",
+            finish_apply=False,
+            resave=True,
+            backup_dir=tmp_path / "backups",
+        )
+    # Row 0 comes first and was not re-saved: no partial result.
+    assert _saves(store) == before
+    assert not (tmp_path / "backups").exists()
+    assert store.list_events(task_id="pose", event_type=EVENT_TYPE) == []
