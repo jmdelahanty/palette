@@ -27,6 +27,8 @@ NOTIFICATION_TUNNEL_REMOTE_PORT_ENV_VAR = "PALETTE_LABELING_TUNNEL_REMOTE_PORT"
 NOTIFICATION_TUNNEL_SSH_TARGET_ENV_VAR = "PALETTE_LABELING_SSH_TARGET"
 NOTIFICATION_TUNNEL_REMOTE_HOST_ENV_VAR = "PALETTE_LABELING_REMOTE_HOST"
 NOTIFICATION_TUNNEL_REMOTE_BIND_HOST_ENV_VAR = "PALETTE_LABELING_REMOTE_BIND_HOST"
+FIXED_ROSTER_ENV_VAR = "PALETTE_LABELING_FIXED_ROSTER"
+DEFAULT_FIXED_ROSTER = "~/.palette/labeling_fixed_servers.tsv"
 SMTP_HOST_ENV_VAR = "PALETTE_LABELING_SMTP_HOST"
 SMTP_PORT_ENV_VAR = "PALETTE_LABELING_SMTP_PORT"
 SMTP_USERNAME_ENV_VAR = "PALETTE_LABELING_SMTP_USERNAME"
@@ -197,7 +199,8 @@ def _build_labeler_added_notification(
     status = str(user.get("status") or "active").strip() or "active"
     display_name = str(user.get("display_name") or user_id).strip() or user_id
     email = str(user.get("email") or "").strip()
-    queue_url = _labeler_queue_url(user_id, base_url=base_url)
+    connection = _labeler_connection(user_id, base_url=base_url)
+    queue_url = _labeler_queue_url(user_id, base_url=connection.base_url)
     subject = f"Palette labeling access added: {user_id}"
     body = "\n".join(
         [
@@ -211,7 +214,12 @@ def _build_labeler_added_notification(
             "",
             "Use this username when opening the labeling website.",
             f"Your labeling queue: {queue_url}",
-            *_fixed_user_tunnel_instruction_lines(user_id, base_url=base_url),
+            *_fixed_user_tunnel_instruction_lines(
+                user_id,
+                base_url=connection.base_url,
+                remote_port=connection.remote_port,
+                ssh_target=connection.ssh_target,
+            ),
             "",
             "If the page says your browser identity does not match, contact the operator and include the username above.",
         ]
@@ -236,7 +244,8 @@ def _build_assignment_available_notification(
     email = str((user or {}).get("email") or "").strip()
     recording_id = str(assignment.get("recording_id") or "").strip()
     notes = str(assignment.get("notes") or "").strip()
-    queue_url = _labeler_queue_url(assignee_user, base_url=base_url)
+    connection = _labeler_connection(assignee_user, base_url=base_url)
+    queue_url = _labeler_queue_url(assignee_user, base_url=connection.base_url)
     subject = f"Palette dataset available for labeling: {recording_id}"
     lines = [
         f"Hi {display_name},",
@@ -246,7 +255,12 @@ def _build_assignment_available_notification(
         f"Username: {assignee_user}",
         f"Recording: {recording_id}",
         f"Your labeling queue: {queue_url}",
-        *_fixed_user_tunnel_instruction_lines(assignee_user, base_url=base_url),
+        *_fixed_user_tunnel_instruction_lines(
+            assignee_user,
+            base_url=connection.base_url,
+            remote_port=connection.remote_port,
+            ssh_target=connection.ssh_target,
+        ),
     ]
     if notes:
         lines.extend(["", f"Operator notes: {notes}"])
@@ -445,13 +459,83 @@ def _failed_result(
     }
 
 
+def fixed_server_for_user(user_id: str) -> dict[str, str] | None:
+    """The labeler's row in the fixed-user server roster, if they have one.
+
+    The roster is the operator's list of one labeling server per labeler
+    (``scripts/labeling_web_fixed_roster.sh``; tab-separated ``user_id``,
+    ``server_port``, ``local_tunnel_port``, ``ssh_target``). It is read the way
+    that script reads it.
+    """
+
+    wanted = str(user_id or "").strip()
+    path = Path(os.environ.get(FIXED_ROSTER_ENV_VAR) or DEFAULT_FIXED_ROSTER).expanduser()
+    if not wanted or not path.is_file():
+        return None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split("\t")]
+        if fields[0] != wanted or len(fields) < 2 or not fields[1].isdigit():
+            continue
+        local_port = fields[2] if len(fields) > 2 and fields[2].isdigit() else fields[1]
+        return {
+            "user_id": wanted,
+            "server_port": fields[1],
+            "local_port": local_port,
+            "ssh_target": fields[3] if len(fields) > 3 else "",
+        }
+    return None
+
+
+@dataclass(frozen=True)
+class _LabelerConnection:
+    base_url: str | None
+    remote_port: str | None = None
+    ssh_target: str | None = None
+
+
+def _labeler_connection(user_id: str, *, base_url: str | None) -> _LabelerConnection:
+    """Where this labeler connects: their own server if the roster lists one.
+
+    With one fixed-user server per labeler there is no address that is right
+    for everyone, so a labeler in the roster is always sent to their own port
+    and tunnel. A configured non-local address (a shared service) is kept.
+    """
+
+    base_url = _normalize_base_url(base_url)
+    row = fixed_server_for_user(user_id)
+    if row is None:
+        return _LabelerConnection(base_url=base_url)
+    if base_url:
+        try:
+            host = urlparse(base_url).hostname
+        except Exception:
+            host = None
+        if host not in {"127.0.0.1", "localhost"}:
+            return _LabelerConnection(base_url=base_url)
+    return _LabelerConnection(
+        base_url=f"http://localhost:{row['local_port']}",
+        remote_port=row["server_port"],
+        ssh_target=row["ssh_target"] or None,
+    )
+
+
 def _labeler_queue_url(user_id: str, *, base_url: str | None = None) -> str:
     path = f"{LABELER_QUEUE_PAGE_PATH}?expected_user={quote(str(user_id or '').strip())}"
     base_url = _normalize_base_url(base_url if base_url is not None else os.environ.get(NOTIFICATION_BASE_URL_ENV_VAR))
     return f"{base_url}{path}" if base_url else path
 
 
-def _fixed_user_tunnel_instruction_lines(user_id: str, *, base_url: str | None) -> list[str]:
+def _fixed_user_tunnel_instruction_lines(
+    user_id: str,
+    *,
+    base_url: str | None,
+    remote_port: str | None = None,
+    ssh_target: str | None = None,
+) -> list[str]:
+    """Tunnel steps for a local address; roster values, when given, come first."""
+
     base_url = _normalize_base_url(base_url)
     if not base_url:
         return []
@@ -462,16 +546,20 @@ def _fixed_user_tunnel_instruction_lines(user_id: str, *, base_url: str | None) 
     if parsed.hostname not in {"127.0.0.1", "localhost"}:
         return []
     parsed_port = parsed.port
-    local_port = _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_LOCAL_PORT_ENV_VAR)) or (
-        str(parsed_port) if parsed_port is not None else ""
-    )
-    remote_port = _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_REMOTE_PORT_ENV_VAR)) or local_port
+    if remote_port:
+        # The address already is this labeler's own local port.
+        local_port = str(parsed_port) if parsed_port is not None else ""
+    else:
+        local_port = _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_LOCAL_PORT_ENV_VAR)) or (
+            str(parsed_port) if parsed_port is not None else ""
+        )
+        remote_port = _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_REMOTE_PORT_ENV_VAR)) or local_port
     if not local_port or not remote_port:
         return []
     remote_bind_host = (
         _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_REMOTE_BIND_HOST_ENV_VAR)) or "127.0.0.1"
     )
-    ssh_target = _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_SSH_TARGET_ENV_VAR))
+    ssh_target = ssh_target or _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_SSH_TARGET_ENV_VAR))
     if not ssh_target:
         remote_host = _normalize_optional_text(os.environ.get(NOTIFICATION_TUNNEL_REMOTE_HOST_ENV_VAR))
         if remote_host:
