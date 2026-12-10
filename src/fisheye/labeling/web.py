@@ -540,6 +540,8 @@ from .notification_events import (
     _notification_event_type,
     _notification_exception_result,
     _request_truthy,
+    notify_task_assignees,
+    task_assignee_groups,
 )
 from .notifications import (
     NOTIFICATION_MODES,
@@ -7056,6 +7058,9 @@ def build_parser() -> argparse.ArgumentParser:
     import_tasks.add_argument("--warnings-as-errors", action="store_true", help="Return nonzero and do not apply when task import warnings are present.")
     import_tasks.add_argument("--output", default=None, help="Optional JSON output path for archiving the task import report.")
     import_tasks.add_argument("--overwrite", action="store_true", help="Allow replacing an existing --output report.")
+    import_tasks.add_argument("--notify", action="store_true", help="Send or queue the dataset-available email to each labeler a task in the manifest is assigned to.")
+    import_tasks.add_argument("--notification-mode", choices=NOTIFICATION_MODES, default=None, help="Override PALETTE_LABELING_NOTIFICATION_MODE for these notifications.")
+    import_tasks.add_argument("--notification-base-url", default=None, help="Absolute labeling service URL to include in notification links.")
 
     task_state = sub.add_parser("set-task-state", help="Set task state for operator completion or reopen workflows.")
     task_state.add_argument("--task-id", required=True)
@@ -8505,6 +8510,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             if bool(args.apply) and not blocked_by_warnings:
                 _attach_mask_task_metric_upgrades(payload, store, [r["task"] for r in results])
+            if bool(args.notify):
+                if bool(args.apply) and not blocked_by_warnings:
+                    payload["notifications"] = notify_task_assignees(store, rows, actor_user=args.actor, mode=args.notification_mode, base_url=args.notification_base_url)
+                else:
+                    payload["would_notify"] = task_assignee_groups(rows)
             _write_optional_json_report(payload, args.output, overwrite=bool(args.overwrite), description="task import report")
             _print_json(payload)
             return 2 if blocked_by_warnings else 0
