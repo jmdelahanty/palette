@@ -1227,8 +1227,7 @@ class Registry(
     RegistryRealtimeProductsMixin,
     RegistryOrientationStatusMixin,
     RegistryAcquisitionVideoStreamEncodersMixin,
-    RegistryRecordingFishResolutionsMixin,
-    RegistryProtocolAssayAssignmentsMixin,
+    RegistryRecordingFishResolutionsMixin, RegistryProtocolAssayAssignmentsMixin,
     RegistryRecordingIdentityMixin,
     RegistryMigrationMixin,
 ):
