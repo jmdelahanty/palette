@@ -521,3 +521,129 @@ def test_two_labelers_save_and_apply_different_rows_of_one_mask_run(
             assert status in (401, 403, 404)
     finally:
         store.close()
+
+
+# --- telling labelers about per-task work ---------------------------------------
+
+
+def test_import_notifies_each_task_assignee_through_the_assignment_email(
+    tmp_path, capsys, monkeypatch
+):
+    from email import message_from_bytes
+
+    from fisheye.labeling.notifications import send_assignment_available_notification
+
+    store = LabelingStore(tmp_path / "labeling.sqlite")
+    store.upsert_labeling_user(
+        user_id="ana", status="active", email="ana@example.org", display_name="Ana"
+    )
+    store.upsert_labeling_user(
+        user_id="ben", status="active", email="ben@example.org", display_name="Ben"
+    )
+    store.upsert_labeling_user(user_id="cho", status="active")  # no email on file
+    store.assign_recording(recording_id="whole", assignee_user="cho")
+    store.close()
+    tasks = [
+        _mask_task("ana-body", [0, 1], assignee_user="ana"),
+        {
+            **_mask_task("ana-eye", [0, 1], assignee_user="ana"),
+            "component_name": "eye_left",
+        },
+        _mask_task("ben-body", [2, 3], assignee_user="ben"),
+        _mask_task("cho-body", [4, 5], assignee_user="cho"),
+        # No per-task assignee: this task reaches its labeler through the
+        # recording assignment, which has its own notification.
+        {**_mask_task("w", [0], zarr="/data/whole.zarr"), "recording_id": "whole"},
+    ]
+    manifest = tmp_path / "tasks.json"
+    manifest.write_text(json.dumps({"tasks": tasks}))
+    outbox = tmp_path / "outbox"
+
+    def run(*flags):
+        code = labeling_work.main(
+            [
+                "--store",
+                str(tmp_path / "labeling.sqlite"),
+                "import-tasks",
+                "--input",
+                str(manifest),
+                "--actor",
+                "admin",
+                "--notify",
+                "--notification-mode",
+                "outbox",
+                "--notification-base-url",
+                "http://labeling.example",
+                *flags,
+            ]
+        )
+        return code, json.loads(capsys.readouterr().out)
+
+    monkeypatch.setenv("PALETTE_LABELING_NOTIFICATION_OUTBOX", str(outbox))
+    # A dry run says who would be told and sends nothing.
+    code, out = run()
+    assert code == 0 and out["dry_run"] is True and "notifications" not in out
+    assert [(g["assignee_user"], g["task_ids"]) for g in out["would_notify"]] == [
+        ("ana", ["ana-body", "ana-eye"]),
+        ("ben", ["ben-body"]),
+        ("cho", ["cho-body"]),
+    ]
+    assert not outbox.exists()
+
+    code, out = run("--apply")
+    assert code == 0 and out["applied_count"] == 5
+    sent = {n["to_user"]: n for n in out["notifications"]}
+    # One message per labeler and recording, however many tasks are theirs.
+    assert sorted(sent) == ["ana", "ben", "cho"]
+    assert sent["ana"]["status"] == "queued" and sent["ana"]["task_ids"] == [
+        "ana-body",
+        "ana-eye",
+    ]
+    assert sent["ben"]["status"] == "queued"
+    assert sent["cho"]["status"] == "skipped"
+    assert sent["cho"]["reason"] == "missing_recipient_email"
+
+    messages = {
+        str(m["To"]): m
+        for m in (message_from_bytes(p.read_bytes()) for p in outbox.glob("*.eml"))
+    }
+    assert sorted(messages) == ["ana@example.org", "ben@example.org"]
+    store = LabelingStore(tmp_path / "labeling.sqlite")
+    try:
+        # It is the recording-assignment email itself, not a new message.
+        reference = send_assignment_available_notification(
+            user=store.get_labeling_user("ana"),
+            assignment={
+                "recording_id": "rec",
+                "assignee_user": "ana",
+                "status": "active",
+                "notes": "2 labeling tasks on this recording are assigned to you.",
+            },
+            actor_user="admin",
+            config=web._notification_config_from_values(
+                mode="outbox", base_url="http://labeling.example"
+            ),
+        )
+        ours = messages["ana@example.org"]
+        theirs = message_from_bytes(
+            open(str(reference["outbox_eml_path"]), "rb").read()
+        )
+        assert ours["Subject"] == theirs["Subject"]
+        assert ours["Subject"] == "Palette dataset available for labeling: rec"
+        assert ours.get_payload() == theirs.get_payload()
+        assert "Your labeling queue: http://labeling.example" in ours.get_payload()
+        assert ours["X-Palette-Labeling-Notification-Kind"] == "assignment_available"
+
+        events = [
+            e
+            for e in store.list_assignment_events(recording_id="rec")
+            if str(e["event_type"]).startswith("assignment_notification")
+        ]
+        assert sorted((e["event_type"], e["after"]["to_user"]) for e in events) == [
+            ("assignment_notification_queued", "ana"),
+            ("assignment_notification_queued", "ben"),
+            ("assignment_notification_skipped", "cho"),
+        ]
+        assert all(e["actor_user"] == "admin" for e in events)
+    finally:
+        store.close()
