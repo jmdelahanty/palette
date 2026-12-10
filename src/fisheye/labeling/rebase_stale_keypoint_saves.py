@@ -13,7 +13,9 @@ routes, in a private session:
     Retry the task's unfinished Apply under its own apply id, as the editor's
     retry does. The Apply's rows must now hold the state it intended.
 ``--resave``
-    Save each unapplied row again with exactly the points it was saved with.
+    Save each unapplied row again with exactly what it was saved with: the
+    same points, or the same row mark (no keypoints, detection issue, cleared
+    failure label).
     The new save is bound to the row as it is now. Nothing is applied; the
     labeler applies as usual afterwards.
 
@@ -44,6 +46,9 @@ from fisheye.labeling.assignment_store import LabelingStore
 from fisheye.labeling.store_backup import DEFAULT_BACKUP_DIR, backup_labeling_store
 
 EVENT_TYPE = "rebase_stale_keypoint_saves"
+# Row marks are saved through the editor's action route and carry no points.
+MARK_OPERATIONS = ("mark_no_keypoints", "mark_detection_issue", "clear_failure_label")
+RESAVED_OPERATIONS = ("replace_points", *MARK_OPERATIONS)
 
 
 class RebaseRefused(RuntimeError):
@@ -114,6 +119,14 @@ def rebase_plan(store: LabelingStore, task_id: str) -> dict[str, Any]:
             c["roi_idx"] for c in _checkpoints(store, task_id, "applying")
         ],
         "active_rows": [c["roi_idx"] for c in active],
+        "active_operations": {
+            operation: sum(
+                str(c["payload"].get("operation")) == operation for c in active
+            )
+            for operation in sorted(
+                {str(c["payload"].get("operation")) for c in active}
+            )
+        },
         "open_sessions": open_sessions,
     }
 
@@ -166,14 +179,24 @@ def _points(checkpoint: dict[str, Any]) -> np.ndarray:
     return np.asarray([[number(v) for v in point] for point in fields["keypoints_roi"]])
 
 
+def _require_resavable(saves: Sequence[dict[str, Any]]) -> None:
+    """Refuse the whole run, before any step, if one save cannot be re-saved."""
+
+    for save in saves:
+        operation = str(save["payload"].get("operation"))
+        if operation not in RESAVED_OPERATIONS:
+            raise RebaseRefused(
+                f"Row {save['roi_idx']} was saved with operation {operation!r}, "
+                "which this command does not re-save."
+            )
+
+
 def _resave(base: str, store: LabelingStore, task_id: str) -> list[dict[str, Any]]:
     done: list[dict[str, Any]] = []
-    for old in _checkpoints(store, task_id, "active"):
-        if str(old["payload"].get("operation")) != "replace_points":
-            raise RebaseRefused(
-                f"Row {old['roi_idx']} was saved with operation "
-                f"{old['payload'].get('operation')!r}; only point saves are re-saved."
-            )
+    saves = _checkpoints(store, task_id, "active")
+    _require_resavable(saves)
+    for old in saves:
+        operation = str(old["payload"].get("operation"))
         status, nav = _request(base, "/nav", {"position": old["roi_idx"]})
         current = (nav.get("state") or {}).get("current") or {}
         if status != 200 or int(current.get("roi_idx", -1)) != old["roi_idx"]:
@@ -182,15 +205,23 @@ def _resave(base: str, store: LabelingStore, task_id: str) -> list[dict[str, Any
             )
         # advance stays off: with it on, the editor moves to the next row, and
         # reports that row's still-stale save as the result of this one.
-        status, out = _request(
-            base,
-            "/save",
-            {
-                "points": old["payload"]["points"],
-                "target_token": nav["state"]["target_token"],
-                "advance": False,
-            },
-        )
+        token = nav["state"]["target_token"]
+        if operation == "replace_points":
+            status, out = _request(
+                base,
+                "/save",
+                {
+                    "points": old["payload"]["points"],
+                    "target_token": token,
+                    "advance": False,
+                },
+            )
+        else:
+            status, out = _request(
+                base,
+                "/action",
+                {"action": operation, "target_token": token, "advance": False},
+            )
         if status != 200:
             raise RebaseRefused(
                 f"Re-save of row {old['roi_idx']} was refused ({status}): {out.get('details')}"
@@ -200,16 +231,17 @@ def _resave(base: str, store: LabelingStore, task_id: str) -> list[dict[str, Any
             for c in _checkpoints(store, task_id, "active")
             if c["roi_idx"] == old["roi_idx"]
         )
-        if not np.allclose(
+        if str(new["payload"].get("operation")) != operation or not np.allclose(
             _points(new), _points(old), rtol=0, atol=1e-9, equal_nan=True
         ):
             raise RebaseRefused(
-                f"Row {old['roi_idx']}: the re-saved points differ from the saved ones."
+                f"Row {old['roi_idx']}: the re-saved row differs from the saved one."
             )
         binding = lambda c: c["metadata"]["binding"]["expected_row_state_sha256"]  # noqa: E731
         done.append(
             {
                 "roi_idx": old["roi_idx"],
+                "operation": operation,
                 "old_checkpoint_id": old["checkpoint_id"],
                 "old_saved_at_utc": old["created_at_utc"],
                 "new_checkpoint_id": new["checkpoint_id"],
@@ -241,6 +273,8 @@ def rebase(
             )
         if resave and receipts and not finish_apply:
             raise RebaseRefused("Finish the unfinished Apply first (--finish-apply).")
+        if resave:
+            _require_resavable(_checkpoints(store, task_id, "active"))
         backup = backup_labeling_store(
             store_path, backup_dir or DEFAULT_BACKUP_DIR, label=Path(store_path).stem
         )
