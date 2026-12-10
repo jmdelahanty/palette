@@ -334,6 +334,7 @@ merged export, and a new or changed file format needs Jeremy's word first.
 | A delivery failed or was refused: diagnose, pick a recovery | `palette-intake-triage` |
 | Move live intake to a new commit, or roll back | `palette-intake-repin` |
 | Detect, detect quality, refined detect and crop geometry for registered recordings | `palette-detect-whole-video` |
+| Find recordings by species, dpf, line, protocol/assay or fish, and their video paths (read-only) | `palette-find-recording` |
 | Find training sets, skeletons, models and model outputs; catalogue them read-only for a collaborator | `palette-training-data-export` |
 | Rules for training zarrs, splits, merged sets and new file formats (read before writing any) | `palette-training-data-layout` |
 
