@@ -31,6 +31,7 @@ from fisheye.utils.export_detect_training_zarr import (
 
 LANE_SOURCE_HW = (1792, 4512)
 STORED_HW = (640, 640)
+LANE_SOURCE_BOXES = ("source_image", 4512, 1792)
 BBOX_PATH = "refined_detect_runs/reviewed/instances/bbox_norm_coords"
 
 
@@ -44,8 +45,14 @@ def _write_source(
     raw_transform: Optional[dict[str, Any]] = None,
     images_ds_transform: Optional[dict[str, Any]] = None,
     images_full_shape: Optional[tuple[int, int, int]] = None,
+    original_resolution: Optional[tuple[int, int]] = None,
+    box_space: Optional[tuple[str, int, int]] = None,
 ) -> None:
-    """One positive box per frame, frames 0..F-1."""
+    """One positive box per frame, frames 0..F-1.
+
+    ``box_space`` is (bbox_norm_reference_space, reference width, reference
+    height), as refined_detect_curation writes it on the instances group.
+    """
 
     root = zarr.open_group(str(path), mode="w", zarr_format=3)
     if root_hw is not None:
@@ -54,6 +61,8 @@ def _write_source(
     raw.attrs.update({"pixel_contract_name": "test_gray_uint8_v1", "decode_backend": "test"})
     if raw_transform is not None:
         raw.attrs["downsample_transform"] = raw_transform
+    if original_resolution is not None:
+        raw.attrs["original_resolution"] = list(original_resolution)
     images_ds = raw.create_array(
         "images_ds", data=images, chunks=(1, images.shape[1], images.shape[2])
     )
@@ -70,6 +79,14 @@ def _write_source(
     parent = root.create_group("refined_detect_runs")
     parent.attrs["latest"] = "reviewed"
     instances = parent.create_group("reviewed").create_group("instances")
+    if box_space is not None:
+        instances.attrs.update(
+            {
+                "bbox_norm_reference_space": box_space[0],
+                "bbox_norm_reference_width": box_space[1],
+                "bbox_norm_reference_height": box_space[2],
+            }
+        )
     instances.create_array("bbox_norm_coords", data=boxes.astype(np.float32))
     instances.create_array("frame_indices", data=np.arange(count, dtype=np.int64))
     instances.create_array("source_kind_codes", data=np.full(count, 3, dtype=np.int8))
@@ -224,6 +241,7 @@ def test_padded_v1_letterbox_source_boxes_move_into_the_stored_image(tmp_path: P
         key_base=100,
         raw_transform=transform,
         images_ds_transform=transform,
+        box_space=("source_image", 32, 16),
     )
     out = _export(tmp_path, [_dataset(source, "v1_pad", (8, 8))])
 
@@ -268,6 +286,7 @@ def test_rig_letterbox_boxes_land_on_the_blob_in_the_stored_image(tmp_path: Path
         root_hw=LANE_SOURCE_HW,
         raw_transform=transform,
         images_ds_transform=transform,
+        box_space=LANE_SOURCE_BOXES,
     )
     out = _export(tmp_path, [_dataset(source, "lane", STORED_HW)])
 
@@ -320,6 +339,7 @@ def test_mixed_square_and_lane_sources_record_each_transform(tmp_path: Path) -> 
         root_hw=LANE_SOURCE_HW,
         raw_transform=transform,
         images_ds_transform=transform,
+        box_space=LANE_SOURCE_BOXES,
     )
     out = _export(
         tmp_path, [_dataset(square, "square", STORED_HW), _dataset(lane, "lane", STORED_HW)]
@@ -442,6 +462,7 @@ def test_validator_refuses_tampered_v5_records(
         root_hw=LANE_SOURCE_HW,
         raw_transform=transform,
         images_ds_transform=transform,
+        box_space=LANE_SOURCE_BOXES,
     )
     out = _export(tmp_path, [_dataset(source, "lane", STORED_HW)])
     root = zarr.open_group(str(out), mode="r+")
@@ -456,4 +477,124 @@ def test_validator_refuses_tampered_v5_records(
             dict(transform, padding_value_uint8=0)
         )
     with pytest.raises(ValueError, match=message):
+        validate_merged_training_zarr(out, expected_input_format="gray")
+
+
+def _lane_source_kwargs(**overrides: Any) -> dict[str, Any]:
+    transform = _lane_transform()
+    kwargs: dict[str, Any] = {
+        "root_hw": LANE_SOURCE_HW,
+        "raw_transform": transform,
+        "images_ds_transform": transform,
+        "box_space": LANE_SOURCE_BOXES,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+@pytest.mark.parametrize(
+    "box_space",
+    [
+        None,
+        ("inference_image", 640, 640),
+        ("source_image", 640, 640),
+        ("source_image", 4512, 4512),
+    ],
+)
+def test_refuses_to_move_boxes_not_declared_source_normalised(
+    tmp_path: Path, box_space: Optional[tuple[str, int, int]]
+) -> None:
+    # The palm-3 review stores hold boxes on the 640 canvas; mapping them again
+    # would move every box.
+    _refused(
+        tmp_path,
+        "must be declared normalised to the source frame",
+        **_lane_source_kwargs(box_space=box_space),
+    )
+
+
+def test_identity_source_needs_no_declared_box_space(tmp_path: Path) -> None:
+    source = tmp_path / "square.zarr"
+    _write_source(
+        source,
+        images=np.zeros((3, 8, 8), dtype=np.uint8),
+        boxes=SQUARE_BOXES,
+        key_base=100,
+        root_hw=(4512, 4512),
+        box_space=("inference_image", 640, 640),
+    )
+    out = _export(tmp_path, [_dataset(source, "square", (8, 8))])
+    assert _merged_boxes(out).tobytes() == SQUARE_BOXES.tobytes()
+
+
+def test_refuses_undeclared_source_whose_only_frame_size_is_root_attrs_equal_to_stored(
+    tmp_path: Path,
+) -> None:
+    _refused(tmp_path, "cannot distinguish a resize from a stretch", root_hw=STORED_HW)
+
+
+def test_original_resolution_is_frame_size_evidence(tmp_path: Path) -> None:
+    source = tmp_path / "square.zarr"
+    _write_source(
+        source,
+        images=np.zeros((3, 8, 8), dtype=np.uint8),
+        boxes=SQUARE_BOXES,
+        key_base=100,
+        original_resolution=(4512, 4512),
+    )
+    out = _export(tmp_path, [_dataset(source, "square", (8, 8))])
+    root = zarr.open_group(str(out), mode="r")
+    assert np.asarray(root["source_index/source_frame_shape_hw"][:]).tolist() == [[4512, 4512]]
+
+
+def test_refuses_original_resolution_that_disagrees_with_root_attrs(tmp_path: Path) -> None:
+    _refused(
+        tmp_path,
+        "recorded source frame sizes disagree",
+        root_hw=(4512, 4512),
+        original_resolution=LANE_SOURCE_HW,
+    )
+
+
+def test_declared_stretch_is_exported_and_flagged(tmp_path: Path) -> None:
+    transform = sampled_training_downsample_transform(
+        source_hw=LANE_SOURCE_HW, target_hw=STORED_HW, method="area", preserve_aspect=False
+    )
+    source = tmp_path / "stretch.zarr"
+    boxes = np.asarray([[0.5, 0.5, 141 / 4512, 141 / 1792]], dtype=np.float32)
+    _write_source(
+        source,
+        images=np.zeros((1, 640, 640), dtype=np.uint8),
+        boxes=boxes,
+        key_base=100,
+        raw_transform=transform,
+        images_ds_transform=transform,
+        original_resolution=LANE_SOURCE_HW,
+    )
+    out = _export(tmp_path, [_dataset(source, "stretch", STORED_HW)])
+
+    assert _merged_boxes(out).tobytes() == boxes.tobytes()
+    root = zarr.open_group(str(out), mode="r")
+    assert np.asarray(root["source_index/source_image_aspect_changed"][:]).tolist() == [True]
+    assert root.attrs["training_export"]["source_image_aspect_changed"] == [True]
+    validate_merged_training_zarr(out, expected_input_format="gray")
+
+
+def test_validator_refuses_a_cleared_aspect_changed_flag(tmp_path: Path) -> None:
+    transform = sampled_training_downsample_transform(
+        source_hw=LANE_SOURCE_HW, target_hw=STORED_HW, method="area", preserve_aspect=False
+    )
+    source = tmp_path / "stretch.zarr"
+    _write_source(
+        source,
+        images=np.zeros((1, 640, 640), dtype=np.uint8),
+        boxes=np.asarray([[0.5, 0.5, 0.03, 0.08]], dtype=np.float32),
+        key_base=100,
+        raw_transform=transform,
+        original_resolution=LANE_SOURCE_HW,
+    )
+    out = _export(tmp_path, [_dataset(source, "stretch", STORED_HW)])
+    root = zarr.open_group(str(out), mode="r+")
+    root["source_index/source_image_aspect_changed"][0] = False
+    with pytest.raises(ValueError, match="source_image_aspect_changed must be True"):
         validate_merged_training_zarr(out, expected_input_format="gray")

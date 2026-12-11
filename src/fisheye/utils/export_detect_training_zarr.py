@@ -107,6 +107,9 @@ class SourceImageGeometry:
     source_hw: Tuple[int, int]
     stored_hw: Tuple[int, int]
     identity: bool
+    # A declared v1 direct resize of a frame with another aspect ratio: its
+    # boxes are right, but the image is stretched and no rig detector sees it.
+    aspect_changed: bool = False
 
 
 @dataclass
@@ -644,6 +647,7 @@ def _validate_source_image_transforms(
             "source_dataset_id",
             "source_image_transform_kind",
             "source_image_transform_json",
+            "source_image_aspect_changed",
             "source_frame_shape_hw",
         )
     }
@@ -654,7 +658,12 @@ def _validate_source_image_transforms(
     kinds = [str(value) for value in np.asarray(root[paths["source_image_transform_kind"]][:])]
     documents = [str(value) for value in np.asarray(root[paths["source_image_transform_json"]][:])]
     source_shapes = np.asarray(root[paths["source_frame_shape_hw"]][:])
-    if len(kinds) != source_count or len(documents) != source_count:
+    aspect_changed = np.asarray(root[paths["source_image_aspect_changed"]][:], dtype=bool)
+    if (
+        len(kinds) != source_count
+        or len(documents) != source_count
+        or aspect_changed.shape != (source_count,)
+    ):
         errors.append("source image transform arrays must have one entry per source.")
         return errors
     if source_shapes.shape != (source_count, 2):
@@ -672,7 +681,9 @@ def _validate_source_image_transforms(
         if kind == UNDECLARED_SAME_ASPECT_TRANSFORM_KIND:
             if document:
                 errors.append(f"source {index}: an undeclared source records a transform.")
-            elif source_hw[0] * stored_hw[1] != source_hw[1] * stored_hw[0]:
+            elif bool(aspect_changed[index]):
+                errors.append(f"source {index}: an undeclared source is flagged aspect_changed.")
+            elif not _same_aspect(source_hw, stored_hw):
                 errors.append(
                     f"source {index}: undeclared source frame {source_hw} differs in "
                     f"aspect ratio from the stored images {stored_hw}."
@@ -695,6 +706,13 @@ def _validate_source_image_transforms(
             errors.append(
                 f"source {index}: transform source shape {transform['source_shape_hw']} "
                 f"!= recorded source frame {list(source_hw)}."
+            )
+        expected_changed = bool(
+            transform.get("mode") == "direct_resize" and not _same_aspect(source_hw, stored_hw)
+        )
+        if bool(aspect_changed[index]) != expected_changed:
+            errors.append(
+                f"source {index}: source_image_aspect_changed must be {expected_changed}."
             )
     return errors
 
@@ -1540,25 +1558,47 @@ def _positive_int(value: Any) -> Optional[int]:
     return int(value)
 
 
+_ROOT_SIZE_EVIDENCE = "root height/width attrs"
+
+
+def _same_aspect(source_hw: Tuple[int, int], stored_hw: Tuple[int, int]) -> bool:
+    return source_hw[0] * stored_hw[1] == source_hw[1] * stored_hw[0]
+
+
 def _recorded_source_frame_hw(
     root: zarr.Group, raw: zarr.Group, source_zarr: Path
-) -> Optional[Tuple[int, int]]:
-    """Return the source frame [height, width] the store records, if any."""
+) -> Tuple[Optional[Tuple[int, int]], Tuple[str, ...]]:
+    """Return the source frame [height, width] the store records, and where.
+
+    Evidence: ``raw_video/images_full``, ``raw_video.attrs.original_resolution``
+    ([height, width], written by every per-recording training writer) and root
+    ``height``/``width``. All that are present must agree.
+    """
 
     recorded: Dict[str, Tuple[int, int]] = {}
     if "images_full" in raw:
         shape = tuple(int(dim) for dim in raw["images_full"].shape)
         if len(shape) >= 3:
             recorded["raw_video/images_full"] = (shape[1], shape[2])
+    original = raw.attrs.get("original_resolution")
+    if original is not None:
+        values = list(original) if isinstance(original, (list, tuple)) else []
+        if len(values) != 2 or any(_positive_int(value) is None for value in values):
+            raise ValueError(
+                f"{source_zarr}: raw_video.original_resolution {original!r} is not "
+                "[height, width] of positive integers."
+            )
+        recorded["raw_video.original_resolution"] = (int(values[0]), int(values[1]))
     height = _positive_int(root.attrs.get("height"))
     width = _positive_int(root.attrs.get("width"))
     if height is not None and width is not None:
-        recorded["root height/width attrs"] = (height, width)
+        recorded[_ROOT_SIZE_EVIDENCE] = (height, width)
     if len(set(recorded.values())) > 1:
         raise ValueError(
             f"{source_zarr}: recorded source frame sizes disagree: {recorded}."
         )
-    return next(iter(recorded.values())) if recorded else None
+    hw = next(iter(recorded.values())) if recorded else None
+    return hw, tuple(sorted(recorded))
 
 
 def _resolve_source_image_geometry(
@@ -1585,7 +1625,7 @@ def _resolve_source_image_geometry(
             declared[f"raw_video/{name}.source_to_stored_transform"] = raw[name].attrs[
                 "source_to_stored_transform"
             ]
-    recorded_hw = _recorded_source_frame_hw(root, raw, source_zarr)
+    recorded_hw, evidence = _recorded_source_frame_hw(root, raw, source_zarr)
 
     if declared:
         documents = [_plain_json(value) for value in declared.values()]
@@ -1629,6 +1669,10 @@ def _resolve_source_image_geometry(
             source_hw=source_hw,
             stored_hw=stored_hw,
             identity=identity,
+            aspect_changed=bool(
+                transform.get("mode") == "direct_resize"
+                and not _same_aspect(source_hw, stored_hw)
+            ),
         )
 
     if recorded_hw is None:
@@ -1637,9 +1681,16 @@ def _resolve_source_image_geometry(
             "frame size (raw_video/images_full or root height/width), so the "
             "stored boxes cannot be shown to match the stored images."
         )
-    source_h, source_w = recorded_hw
-    stored_h, stored_w = stored_hw
-    if source_h * stored_w != source_w * stored_h:
+    if evidence == (_ROOT_SIZE_EVIDENCE,) and recorded_hw == stored_hw:
+        # Some writers set root height/width to the stored size; alone it
+        # cannot tell a square frame from a stretched non-square one.
+        raise ValueError(
+            f"{source_zarr}: no recorded image transform, and the only recorded "
+            f"frame size is root height/width {recorded_hw}, equal to the stored "
+            "images; that cannot distinguish a resize from a stretch. Record "
+            "raw_video.original_resolution or the image transform."
+        )
+    if not _same_aspect(recorded_hw, stored_hw):
         raise ValueError(
             f"{source_zarr}: source frame {recorded_hw} and stored images "
             f"{stored_hw} differ in aspect ratio and the store records no image "
@@ -1653,6 +1704,41 @@ def _resolve_source_image_geometry(
         stored_hw=stored_hw,
         identity=True,
     )
+
+
+def _require_source_normalised_boxes(
+    bbox_group: Optional[zarr.Group],
+    geometry: SourceImageGeometry,
+    *,
+    bbox_path: str,
+    source_zarr: Path,
+) -> None:
+    """Refuse to move boxes that are not declared normalised to the source frame.
+
+    Writers declare the box space per run (``bbox_norm_reference_space``, written
+    by ``refined_detect_curation``); boxes may already be normalised to an
+    inference image. For an identity geometry both spaces are the same numbers,
+    so nothing is required.
+    """
+
+    if geometry.identity:
+        return
+    attrs = bbox_group.attrs if bbox_group is not None else {}
+    space = attrs.get("bbox_norm_reference_space")
+    width = attrs.get("bbox_norm_reference_width")
+    height = attrs.get("bbox_norm_reference_height")
+    source_h, source_w = geometry.source_hw
+    if (
+        space != "source_image"
+        or _positive_int(width) != source_w
+        or _positive_int(height) != source_h
+    ):
+        raise ValueError(
+            f"{source_zarr}: {bbox_path} must be declared normalised to the "
+            f"source frame (bbox_norm_reference_space='source_image', reference "
+            f"width/height {source_w}x{source_h}) before transform {geometry.kind!r} "
+            f"can map it; found space={space!r}, width={width!r}, height={height!r}."
+        )
 
 
 def _source_boxes_to_stored(
@@ -1853,6 +1939,12 @@ def _discover_merge_sources(
             root,
             raw,
             stored_hw=(int(stored_shape[0]), int(stored_shape[1])),
+            source_zarr=source_zarr,
+        )
+        _require_source_normalised_boxes(
+            _resolve_bbox_parent_group(root, dataset.bbox_array_path),
+            image_geometry,
+            bbox_path=dataset.bbox_array_path,
             source_zarr=source_zarr,
         )
 
@@ -2492,6 +2584,13 @@ def _export_merged(
         ],
     )
     source_index_group.create_array(
+        "source_image_aspect_changed",
+        data=np.asarray(
+            [geometry.aspect_changed for geometry in source_geometries], dtype=bool
+        ),
+        overwrite=True,
+    )
+    source_index_group.create_array(
         "source_frame_shape_hw",
         data=np.asarray(
             [list(geometry.source_hw) for geometry in source_geometries], dtype=np.int64
@@ -2507,6 +2606,7 @@ def _export_merged(
                 "source_zarr_path",
                 "source_image_transform_kind",
                 "source_image_transform_json",
+                "source_image_aspect_changed",
                 "source_frame_shape_hw",
             ],
             "frame_axis_arrays": ["source_dataset_idx", "source_frame_idx"],
@@ -2531,6 +2631,9 @@ def _export_merged(
         "merged_export_contract_version": MERGED_DETECT_EXPORT_CONTRACT_VERSION,
         "bbox_coordinate_space": MERGED_BBOX_COORDINATE_SPACE,
         "source_image_transform_kinds": [geometry.kind for geometry in source_geometries],
+        "source_image_aspect_changed": [
+            bool(geometry.aspect_changed) for geometry in source_geometries
+        ],
         "sample_axis": "frame",
         "zero_instance_frame_semantics": "explicit_reviewed_negative",
         "total_supervised_frames": int(total_samples),
