@@ -3620,7 +3620,15 @@ class LabelingStore(AbstractContextManager["LabelingStore"]):
                     "component_counts": {},
                 },
             )
-        visible_recording_ids = set(recordings)
+        # A labeler's recordings are the ones assigned to them whole, plus
+        # the ones where a task is theirs through its own assignee: those
+        # recordings have no recording assignment at all.
+        own_task_user = str(user).strip()
+        visible_recording_ids = set(recordings) | {
+            str(task["recording_id"])
+            for task in all_tasks
+            if str(task.get("task_assignee_user") or "") == own_task_user
+        }
         for task in all_tasks:
             recording_id = str(task["recording_id"])
             if recording_id not in visible_recording_ids:
