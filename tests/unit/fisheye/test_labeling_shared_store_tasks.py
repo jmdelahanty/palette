@@ -15,7 +15,7 @@ from fisheye.labeling.selection.task_split import split_rows_into_parts, split_t
 from fisheye.labeling.task_assignee_sql import task_assignee_sql
 from fisheye.labeling.task_import_rules import scope_overlap, task_import_refusals
 from fisheye.utils import labeling_work
-from tests.unit.fisheye.test_labeling_web_routes import _running_server
+from tests.unit.fisheye.test_labeling_web_routes import _json_request, _running_server
 from tests.unit.fisheye.test_mask_tail_apply_refresh import reviewed_archive  # noqa: F401
 from tests.unit.fisheye.test_web_mask_tail_apply_integration import request
 
@@ -419,6 +419,109 @@ def test_split_refuses_impossible_counts_and_builds_importable_tasks(tmp_path):
     store = _store(tmp_path)
     try:
         assert task_import_refusals(store, tasks) == []
+    finally:
+        store.close()
+
+
+# --- each labeler finds their own tasks in the queue --------------------------
+
+
+def _queue_tasks(payload, key):
+    return {
+        task["task_id"]: task
+        for dataset in payload[key]
+        for recording in dataset["recordings"]
+        for task in recording["tasks"]
+    }
+
+
+def test_each_labeler_sees_only_their_own_tasks_in_the_queue(tmp_path):
+    """A recording shared by per-task assignees has no recording assignment.
+
+    The queue used to list only recordings with one, so labelers who had been
+    emailed found an empty page.
+    """
+
+    store = _store(tmp_path)
+    labelers = ("ana", "ben", "cho")
+    try:
+        for index, user in enumerate(labelers):
+            rows = [2 * index, 2 * index + 1]
+            store.upsert_task(
+                **_mask_task(f"body-{user}", rows), task_assignee_user=user
+            )
+            store.upsert_task(
+                **{
+                    **_mask_task(f"eye-{user}", rows),
+                    "component_name": "eye_left",
+                },
+                task_assignee_user=user,
+            )
+        assert store.list_assignments() == []
+        # A recording assigned whole keeps working, and so does one whose
+        # assignment is no longer active: its tasks stay hidden.
+        store.upsert_labeling_user(user_id="dee", status="active")
+        store.assign_recording(recording_id="solo", assignee_user="dee")
+        store.upsert_task(
+            recording_id="solo", task_id="solo-task", workflow_kind="keypoints"
+        )
+        store.assign_recording(recording_id="paused", assignee_user="dee")
+        store.upsert_task(
+            recording_id="paused", task_id="paused-task", workflow_kind="keypoints"
+        )
+        store.assign_recording(
+            recording_id="paused", assignee_user="dee", status="paused"
+        )
+
+        for user in labelers:
+            own = {f"body-{user}", f"eye-{user}"}
+            summary = store.task_summary_for_user(user)
+            assert summary["recording_count"] == 1
+            (recording,) = summary["recordings"]
+            assert recording["recording_id"] == "rec"
+            assert recording["assignee_user"] == user
+            assert {t["task_id"] for t in recording["tasks"]} == own
+            assert recording["total_task_count"] == 2
+            assert recording["startable_task_count"] == 2
+
+            with _running_server(store, user=user) as base:
+                status, lean = _json_request(
+                    base, f"/api/me/queue?expected_user={user}"
+                )
+                full_status, full = _json_request(
+                    base, f"/api/me/datasets?expected_user={user}"
+                )
+                assert status == full_status == 200
+                lean_tasks = _queue_tasks(lean, "datasets")
+                assert set(lean_tasks) == own
+                assert set(_queue_tasks(full, "dataset_queue")) == own
+                assert lean["progress"]["open_task_count"] == 2
+                assert full["dataset_queue_state"]["code"] != "no_open_dataset_work"
+                assert full["empty_state"]["code"] == "has_open_work"
+                for task_id in sorted(own):
+                    start = lean_tasks[task_id]["start"]
+                    assert start["ready"] is True
+                    assert start["endpoint"] == f"/api/tasks/{task_id}/open"
+                # The Start button opens their own task and refuses another's.
+                opened_status, opened = _json_request(
+                    base,
+                    f"/api/tasks/body-{user}/open",
+                    method="POST",
+                    payload={},
+                )
+                assert opened_status == 200 and opened["ok"] is True
+                other = next(name for name in labelers if name != user)
+                refused_status, _ = _json_request(
+                    base,
+                    f"/api/tasks/body-{other}/open",
+                    method="POST",
+                    payload={},
+                )
+                assert refused_status == 403, refused_status
+
+        solo = store.task_summary_for_user("dee")
+        assert [r["recording_id"] for r in solo["recordings"]] == ["solo"]
+        assert [t["task_id"] for t in solo["recordings"][0]["tasks"]] == ["solo-task"]
     finally:
         store.close()
 
