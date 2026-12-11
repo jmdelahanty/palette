@@ -784,7 +784,7 @@
             "schema-required-49e7bd9eff887a7e",
             "schema-required-c8429f2b384799db",
             "schema-required-ce391694415fd80d",
-            "schema-writer-0f37abc7d7d158f4"
+            "schema-writer-ed1c67444d2832e8"
           ],
           "shape": "<unresolved>"
         },
@@ -2395,7 +2395,7 @@
             "schema-required-7bfa6647438d2de3",
             "schema-required-8a98c5ee30a4c5ad",
             "schema-required-b49adb67a37ee632",
-            "schema-writer-8836e341a38ec994",
+            "schema-writer-5e1ffefa46dd6437",
             "schema-writer-ecf106f1d9523f09"
           ],
           "shape": "<unresolved>"
@@ -3603,7 +3603,7 @@
             "schema-required-be45bf19a77a34c4",
             "schema-required-e394324e26ed4b7e",
             "schema-required-fbd3b1e6bafc0a10",
-            "schema-writer-c6a0e01d51f0a9b7"
+            "schema-writer-1f258e1a9135fcd7"
           ],
           "shape": "<unresolved>"
         },
@@ -4281,7 +4281,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-3f76cae076d45f1e"
+            "schema-writer-550a1848aebae58e"
           ],
           "shape": "(total_samples, *gray_shape)"
         },
@@ -4328,7 +4328,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-e357db49b6e6ef3d"
+            "schema-writer-1225f857bce17e48"
           ],
           "shape": "(total_samples, *rgb_shape)"
         },
@@ -7718,7 +7718,7 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-0a96d8c92ecded93",
-            "schema-writer-1fb9076d589d5d5d"
+            "schema-writer-acdf52e3d8758576"
           ],
           "shape": "shape([spec.dataset_id for spec in source_specs])"
         }
@@ -7740,8 +7740,8 @@
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-2a5a7c468519dbf1",
             "schema-writer-b2c0c39e410238a2",
+            "schema-writer-b4f316d4fc750f1e",
             "schema-writer-eb6d8d7c46b07d4b"
           ],
           "shape": "(total_samples,)"
@@ -7787,14 +7787,14 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-e026834235913b60"
+            "schema-writer-71db0297a53c9b0a"
           ],
           "shape": "shape(source_detect_row_index)"
         },
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-58f6553552c9cf49"
+            "schema-writer-445b8fd13cdc3e80"
           ],
           "shape": "(total_instances,)"
         },
@@ -7873,8 +7873,8 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
+            "schema-writer-4a1e6426bffe08e0",
             "schema-writer-69cdc8a8529355e0",
-            "schema-writer-acd93584f51c594f",
             "schema-writer-cba81028e30a720a"
           ],
           "shape": "(total_samples,)"
@@ -8115,14 +8115,14 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-5f87067a4f66a3b4"
+            "schema-writer-17e118d884f9e113"
           ],
           "shape": "shape(source_refined_row_ids)"
         },
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-f5b776585d6605cf"
+            "schema-writer-7429e608a2bd5560"
           ],
           "shape": "(total_instances,)"
         },
@@ -8194,7 +8194,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-27ac0d909dbffec3"
+            "schema-writer-e82774efcddeee74"
           ],
           "shape": "(total_instances,)"
         },
@@ -8463,7 +8463,7 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-669ee6ea738f1be4",
-            "schema-writer-eb2b29cc3b35b0cf"
+            "schema-writer-9a7f7c9f1c11ffed"
           ],
           "shape": "shape([str(spec.source_zarr) for spec in source_specs])"
         }
@@ -8924,7 +8924,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-cefab9d827645f5d"
+            "schema-writer-f4389ab23ba2e18b"
           ],
           "shape": "test_idx.shape"
         }
@@ -9172,7 +9172,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-35ce54455bdc3e90"
+            "schema-writer-71ea0192afd31fcf"
           ],
           "shape": "train_idx.shape"
         }
@@ -9362,7 +9362,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-1533defbb9fc3e11"
+            "schema-writer-932c0f1144fc3f76"
           ],
           "shape": "val_idx.shape"
         }
@@ -69149,8 +69149,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 271,
-      "occurrence_id": "schema-writer-0f37abc7d7d158f4",
+      "line": 274,
+      "occurrence_id": "schema-writer-ed1c67444d2832e8",
       "path_pattern": "<unresolved-parent>/bbox_norm_coords",
       "required": null,
       "shape_expression": null,
@@ -69162,7 +69162,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-54553b67a1cfb81e"
+      "writer_site_id": "writer-0622177f7123e017"
     },
     {
       "access_pattern": "windowed",
@@ -69183,8 +69183,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 279,
-      "occurrence_id": "schema-writer-c6a0e01d51f0a9b7",
+      "line": 282,
+      "occurrence_id": "schema-writer-1f258e1a9135fcd7",
       "path_pattern": "<unresolved-parent>/frame_indices",
       "required": null,
       "shape_expression": null,
@@ -69196,7 +69196,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-cc0c516652254e5c"
+      "writer_site_id": "writer-182280ff93fa1636"
     },
     {
       "access_pattern": "windowed",
@@ -69217,8 +69217,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 294,
-      "occurrence_id": "schema-writer-5f87067a4f66a3b4",
+      "line": 297,
+      "occurrence_id": "schema-writer-17e118d884f9e113",
       "path_pattern": "<require_runs_parent(dest_root, 'crop_runs')>/<run_name>/source_refined_row_ids",
       "required": null,
       "shape_expression": "shape(source_refined_row_ids)",
@@ -69230,7 +69230,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-230237a129481b3c"
+      "writer_site_id": "writer-2994e359de1ec08c"
     },
     {
       "access_pattern": "windowed",
@@ -69251,8 +69251,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 300,
-      "occurrence_id": "schema-writer-e026834235913b60",
+      "line": 303,
+      "occurrence_id": "schema-writer-71db0297a53c9b0a",
       "path_pattern": "<require_runs_parent(dest_root, 'crop_runs')>/<run_name>/source_detect_row_index",
       "required": null,
       "shape_expression": "shape(source_detect_row_index)",
@@ -69264,7 +69264,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-0a2ca18efd06b3dd"
+      "writer_site_id": "writer-32cc4690bc7df4b7"
     },
     {
       "access_pattern": "unclassified",
@@ -69285,8 +69285,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 310,
-      "occurrence_id": "schema-writer-8836e341a38ec994",
+      "line": 313,
+      "occurrence_id": "schema-writer-5e1ffefa46dd6437",
       "path_pattern": "<unresolved-parent>/detection_source",
       "required": null,
       "shape_expression": null,
@@ -69298,7 +69298,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-f5c440c167073f7b"
+      "writer_site_id": "writer-5a297f8d33509844"
     },
     {
       "access_pattern": "unclassified",
@@ -69319,8 +69319,8 @@
       "dtype_expression": "np.int32",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2093,
-      "occurrence_id": "schema-writer-2a5a7c468519dbf1",
+      "line": 2099,
+      "occurrence_id": "schema-writer-b4f316d4fc750f1e",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_dataset_idx",
       "required": null,
       "shape_expression": "(total_samples,)",
@@ -69332,7 +69332,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-1147915e4b9963ce"
+      "writer_site_id": "writer-e1cc2e846114ca3e"
     },
     {
       "access_pattern": "windowed",
@@ -69353,8 +69353,8 @@
       "dtype_expression": "np.int64",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2100,
-      "occurrence_id": "schema-writer-acd93584f51c594f",
+      "line": 2106,
+      "occurrence_id": "schema-writer-4a1e6426bffe08e0",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_frame_idx",
       "required": null,
       "shape_expression": "(total_samples,)",
@@ -69366,7 +69366,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-406b23b75c7abbe2"
+      "writer_site_id": "writer-6ab686b004ab28df"
     },
     {
       "access_pattern": "unclassified",
@@ -69387,8 +69387,8 @@
       "dtype_expression": "np.int32",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2107,
-      "occurrence_id": "schema-writer-f3b7239f70be2aec",
+      "line": 2113,
+      "occurrence_id": "schema-writer-b60fdc2fc34a2407",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_instance_dataset_idx",
       "required": null,
       "shape_expression": "(total_instances,)",
@@ -69400,7 +69400,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-4beec33eae092a1a"
+      "writer_site_id": "writer-ee4b7ff6609ea003"
     },
     {
       "access_pattern": "unclassified",
@@ -69421,8 +69421,8 @@
       "dtype_expression": "np.int64",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2114,
-      "occurrence_id": "schema-writer-27ac0d909dbffec3",
+      "line": 2120,
+      "occurrence_id": "schema-writer-e82774efcddeee74",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_roi_idx",
       "required": null,
       "shape_expression": "(total_instances,)",
@@ -69434,7 +69434,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-c4af1acc542f098a"
+      "writer_site_id": "writer-d430319fd374949f"
     },
     {
       "access_pattern": "windowed",
@@ -69455,8 +69455,8 @@
       "dtype_expression": "np.int64",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2121,
-      "occurrence_id": "schema-writer-f5b776585d6605cf",
+      "line": 2127,
+      "occurrence_id": "schema-writer-7429e608a2bd5560",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_refined_row_ids",
       "required": null,
       "shape_expression": "(total_instances,)",
@@ -69468,7 +69468,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-3b939d3d0708e182"
+      "writer_site_id": "writer-b6fa01f841e3b600"
     },
     {
       "access_pattern": "windowed",
@@ -69489,8 +69489,8 @@
       "dtype_expression": "np.int32",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2128,
-      "occurrence_id": "schema-writer-58f6553552c9cf49",
+      "line": 2134,
+      "occurrence_id": "schema-writer-445b8fd13cdc3e80",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_detect_row_index",
       "required": null,
       "shape_expression": "(total_instances,)",
@@ -69502,7 +69502,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-49eb5443b6fbcc79"
+      "writer_site_id": "writer-cfe38a4a315eb0b0"
     },
     {
       "access_pattern": "per_row",
@@ -69523,8 +69523,8 @@
       "dtype_expression": "gray_dtype",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2142,
-      "occurrence_id": "schema-writer-3f76cae076d45f1e",
+      "line": 2148,
+      "occurrence_id": "schema-writer-550a1848aebae58e",
       "path_pattern": "<zarr-root:str(out_zarr)>/raw_video/images_ds",
       "required": null,
       "shape_expression": "(total_samples, *gray_shape)",
@@ -69536,7 +69536,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-34cb9902e698a95a"
+      "writer_site_id": "writer-959081772c6803a4"
     },
     {
       "access_pattern": "per_row",
@@ -69557,8 +69557,8 @@
       "dtype_expression": "rgb_dtype",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2158,
-      "occurrence_id": "schema-writer-e357db49b6e6ef3d",
+      "line": 2164,
+      "occurrence_id": "schema-writer-1225f857bce17e48",
       "path_pattern": "<zarr-root:str(out_zarr)>/raw_video/images_ds_rgb",
       "required": null,
       "shape_expression": "(total_samples, *rgb_shape)",
@@ -69570,7 +69570,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-93855446860d8263"
+      "writer_site_id": "writer-c88b0e54aeed606c"
     },
     {
       "access_pattern": "windowed",
@@ -69591,8 +69591,8 @@
       "dtype_expression": "train_idx.dtype",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2468,
-      "occurrence_id": "schema-writer-35ce54455bdc3e90",
+      "line": 2474,
+      "occurrence_id": "schema-writer-71ea0192afd31fcf",
       "path_pattern": "<zarr-root:str(out_zarr)>/splits/train_indices",
       "required": null,
       "shape_expression": "train_idx.shape",
@@ -69604,7 +69604,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-1e84e1ff0b1355da"
+      "writer_site_id": "writer-19091c3777c955fd"
     },
     {
       "access_pattern": "windowed",
@@ -69625,8 +69625,8 @@
       "dtype_expression": "val_idx.dtype",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2475,
-      "occurrence_id": "schema-writer-1533defbb9fc3e11",
+      "line": 2481,
+      "occurrence_id": "schema-writer-932c0f1144fc3f76",
       "path_pattern": "<zarr-root:str(out_zarr)>/splits/val_indices",
       "required": null,
       "shape_expression": "val_idx.shape",
@@ -69638,7 +69638,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-23aff2b13b9c015b"
+      "writer_site_id": "writer-edac4ac4e85b3b74"
     },
     {
       "access_pattern": "windowed",
@@ -69659,8 +69659,8 @@
       "dtype_expression": "test_idx.dtype",
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2483,
-      "occurrence_id": "schema-writer-cefab9d827645f5d",
+      "line": 2489,
+      "occurrence_id": "schema-writer-f4389ab23ba2e18b",
       "path_pattern": "<zarr-root:str(out_zarr)>/splits/test_indices",
       "required": null,
       "shape_expression": "test_idx.shape",
@@ -69672,7 +69672,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-5152605c58762e63"
+      "writer_site_id": "writer-1c83c61cf4e2e5b8"
     },
     {
       "access_pattern": "unclassified",
@@ -69693,8 +69693,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2568,
-      "occurrence_id": "schema-writer-1fb9076d589d5d5d",
+      "line": 2574,
+      "occurrence_id": "schema-writer-acdf52e3d8758576",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_dataset_id",
       "required": null,
       "shape_expression": "shape([spec.dataset_id for spec in source_specs])",
@@ -69706,7 +69706,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-54f6b3a7211ae8da"
+      "writer_site_id": "writer-1227427ffb5e3e42"
     },
     {
       "access_pattern": "unclassified",
@@ -69727,8 +69727,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2569,
-      "occurrence_id": "schema-writer-eb2b29cc3b35b0cf",
+      "line": 2575,
+      "occurrence_id": "schema-writer-9a7f7c9f1c11ffed",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_zarr_path",
       "required": null,
       "shape_expression": "shape([str(spec.source_zarr) for spec in source_specs])",
@@ -69740,7 +69740,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-717563db2732d021"
+      "writer_site_id": "writer-448f43e5c4a42349"
     },
     {
       "access_pattern": "unclassified",
@@ -69761,8 +69761,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2573,
-      "occurrence_id": "schema-writer-29619a2a5582493b",
+      "line": 2579,
+      "occurrence_id": "schema-writer-4d2ca50865389975",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_image_transform_kind",
       "required": null,
       "shape_expression": "shape([geometry.kind for geometry in source_geometries])",
@@ -69774,7 +69774,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-7eb48dc0a6a1bd2a"
+      "writer_site_id": "writer-8ccd6c7148009ec5"
     },
     {
       "access_pattern": "unclassified",
@@ -69795,8 +69795,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2578,
-      "occurrence_id": "schema-writer-220946f81e1beec2",
+      "line": 2584,
+      "occurrence_id": "schema-writer-a38ccd040b59131f",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_image_transform_json",
       "required": null,
       "shape_expression": "shape([_canonical_json(geometry.transform) if geometry.transform is not None else '' for geometry in source_geometries])",
@@ -69808,7 +69808,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-f47fc6faeb5222e8"
+      "writer_site_id": "writer-62d1b9576a4efa60"
     },
     {
       "access_pattern": "unclassified",
@@ -69829,8 +69829,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2586,
-      "occurrence_id": "schema-writer-a17fcf9af47f5f5b",
+      "line": 2592,
+      "occurrence_id": "schema-writer-31cb69ce7f8115d5",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_image_aspect_changed",
       "required": null,
       "shape_expression": "shape([geometry.aspect_changed for geometry in source_geometries])",
@@ -69842,7 +69842,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-c2827c0650104ac7"
+      "writer_site_id": "writer-8fb77766b04d0012"
     },
     {
       "access_pattern": "windowed",
@@ -69863,8 +69863,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_detect_training_zarr.py",
-      "line": 2593,
-      "occurrence_id": "schema-writer-2090a781c615a46f",
+      "line": 2599,
+      "occurrence_id": "schema-writer-6ec1333cbc1ebb37",
       "path_pattern": "<zarr-root:str(out_zarr)>/source_index/source_frame_shape_hw",
       "required": null,
       "shape_expression": "shape(np.asarray([list(geometry.source_hw) for geometry in source_geometries], dtype=np.int64).reshape(-1, 2))",
@@ -69876,7 +69876,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-dff7515f182238e7"
+      "writer_site_id": "writer-aac9201d636391d1"
     },
     {
       "access_pattern": "per_row",

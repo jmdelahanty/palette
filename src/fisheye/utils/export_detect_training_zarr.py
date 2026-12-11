@@ -42,6 +42,8 @@ from fisheye.shared.zarr_run_completion import (
 from fisheye.shared.system_metadata import build_invocation_record
 from fisheye.shared.zarr_metadata import get_downsample_array_name, get_downsample_array_path
 from fisheye.shared.zarr.training_image_storage import (
+    direct_resize_preserves_aspect,
+    require_proven_training_image_recipe,
     source_to_stored_boxes,
     validate_training_image_transform,
 )
@@ -90,6 +92,7 @@ SOURCE_INDEX_MAPPING_VERSION = 3
 # A source that records no transform but whose source frame has the stored
 # image's aspect ratio: a plain resize, so stored and source boxes are equal.
 UNDECLARED_SAME_ASPECT_TRANSFORM_KIND = "undeclared_same_aspect"
+MERGED_EXPORT_WRITER = "Merged detect export"
 
 
 @dataclass(frozen=True)
@@ -683,7 +686,7 @@ def _validate_source_image_transforms(
                 errors.append(f"source {index}: an undeclared source records a transform.")
             elif bool(aspect_changed[index]):
                 errors.append(f"source {index}: an undeclared source is flagged aspect_changed.")
-            elif not _same_aspect(source_hw, stored_hw):
+            elif not direct_resize_preserves_aspect(source_hw, stored_hw):
                 errors.append(
                     f"source {index}: undeclared source frame {source_hw} differs in "
                     f"aspect ratio from the stored images {stored_hw}."
@@ -692,6 +695,10 @@ def _validate_source_image_transforms(
         try:
             transform = json.loads(document)
             recorded_kind = validate_training_image_transform(transform)
+            if recorded_kind != "v1":
+                require_proven_training_image_recipe(
+                    recorded_kind, writer=MERGED_EXPORT_WRITER
+                )
         except ValueError as exc:
             errors.append(f"source {index}: {exc}")
             continue
@@ -708,7 +715,8 @@ def _validate_source_image_transforms(
                 f"!= recorded source frame {list(source_hw)}."
             )
         expected_changed = bool(
-            transform.get("mode") == "direct_resize" and not _same_aspect(source_hw, stored_hw)
+            transform.get("mode") == "direct_resize"
+            and not direct_resize_preserves_aspect(source_hw, stored_hw)
         )
         if bool(aspect_changed[index]) != expected_changed:
             errors.append(
@@ -1561,10 +1569,6 @@ def _positive_int(value: Any) -> Optional[int]:
 _ROOT_SIZE_EVIDENCE = "root height/width attrs"
 
 
-def _same_aspect(source_hw: Tuple[int, int], stored_hw: Tuple[int, int]) -> bool:
-    return source_hw[0] * stored_hw[1] == source_hw[1] * stored_hw[0]
-
-
 def _recorded_source_frame_hw(
     root: zarr.Group, raw: zarr.Group, source_zarr: Path
 ) -> Tuple[Optional[Tuple[int, int]], Tuple[str, ...]]:
@@ -1636,6 +1640,8 @@ def _resolve_source_image_geometry(
             )
         try:
             kind = validate_training_image_transform(transform)
+            if kind != "v1":
+                require_proven_training_image_recipe(kind, writer=MERGED_EXPORT_WRITER)
         except ValueError as exc:
             raise ValueError(f"{source_zarr}: {exc}") from exc
         source_hw = (
@@ -1671,7 +1677,7 @@ def _resolve_source_image_geometry(
             identity=identity,
             aspect_changed=bool(
                 transform.get("mode") == "direct_resize"
-                and not _same_aspect(source_hw, stored_hw)
+                and not direct_resize_preserves_aspect(source_hw, stored_hw)
             ),
         )
 
@@ -1690,7 +1696,7 @@ def _resolve_source_image_geometry(
             "images; that cannot distinguish a resize from a stretch. Record "
             "raw_video.original_resolution or the image transform."
         )
-    if not _same_aspect(recorded_hw, stored_hw):
+    if not direct_resize_preserves_aspect(recorded_hw, stored_hw):
         raise ValueError(
             f"{source_zarr}: source frame {recorded_hw} and stored images "
             f"{stored_hw} differ in aspect ratio and the store records no image "

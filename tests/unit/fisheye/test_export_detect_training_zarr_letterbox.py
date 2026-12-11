@@ -5,6 +5,7 @@ Design: docs/design/2026-12-09-training-image-letterbox/README.md, section 4.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any, Optional
@@ -14,6 +15,7 @@ import pytest
 import zarr
 
 from fisheye.diagnostics.prepare_detect_training import DatasetManifest, TrainingManifest
+from fisheye.shared.zarr import training_image_storage
 from fisheye.shared.zarr.training_image_storage import (
     RIG_DETECTOR_LETTERBOX_RECIPE_ID,
     apply_training_image_transform,
@@ -33,6 +35,22 @@ LANE_SOURCE_HW = (1792, 4512)
 STORED_HW = (640, 640)
 LANE_SOURCE_BOXES = ("source_image", 4512, 1792)
 BBOX_PATH = "refined_detect_runs/reviewed/instances/bbox_norm_coords"
+REGISTERED_RECIPES = training_image_storage.TRAINING_IMAGE_RECIPES
+
+
+@pytest.fixture(autouse=True)
+def _rig_recipe_marked_proven(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Treat the rig recipe as proven, so these tests reach the geometry.
+
+    The registered recipe is unproven until it reproduces Orange's fixture, and
+    the export refuses it; the two ``unproven`` tests below restore it.
+    """
+
+    proven = {
+        recipe_id: dataclasses.replace(recipe, proven_by_fixture=True)
+        for recipe_id, recipe in REGISTERED_RECIPES.items()
+    }
+    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", proven)
 
 
 def _write_source(
@@ -597,4 +615,42 @@ def test_validator_refuses_a_cleared_aspect_changed_flag(tmp_path: Path) -> None
     root = zarr.open_group(str(out), mode="r+")
     root["source_index/source_image_aspect_changed"][0] = False
     with pytest.raises(ValueError, match="source_image_aspect_changed must be True"):
+        validate_merged_training_zarr(out, expected_input_format="gray")
+
+
+def test_unproven_rig_recipe_is_refused_before_the_export_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", REGISTERED_RECIPES)
+    transform = _lane_transform()
+    _refused(
+        tmp_path,
+        "has not yet reproduced",
+        images=np.full((1, 640, 640), 114, dtype=np.uint8),
+        root_hw=LANE_SOURCE_HW,
+        raw_transform=transform,
+        images_ds_transform=transform,
+        box_space=LANE_SOURCE_BOXES,
+    )
+
+
+def test_validator_refuses_a_merged_set_holding_an_unproven_recipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transform = _lane_transform()
+    source = tmp_path / "lane.zarr"
+    _write_source(
+        source,
+        images=np.full((1, 640, 640), 114, dtype=np.uint8),
+        boxes=np.asarray([[0.5, 0.5, 0.03, 0.08]], dtype=np.float32),
+        key_base=100,
+        root_hw=LANE_SOURCE_HW,
+        raw_transform=transform,
+        images_ds_transform=transform,
+        box_space=LANE_SOURCE_BOXES,
+    )
+    out = _export(tmp_path, [_dataset(source, "lane", STORED_HW)])
+    validate_merged_training_zarr(out, expected_input_format="gray")
+    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", REGISTERED_RECIPES)
+    with pytest.raises(ValueError, match="has not yet reproduced"):
         validate_merged_training_zarr(out, expected_input_format="gray")

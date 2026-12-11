@@ -102,6 +102,7 @@ and per-recording stores, not the merged-export contract.
     source_zarr_path           (M,) UTF-8 string
     source_image_transform_kind (M,) UTF-8 string    # v5: "v1", a recipe id, or "undeclared_same_aspect"
     source_image_transform_json (M,) UTF-8 string    # v5: canonical JSON of the source's transform; "" if undeclared
+    source_image_aspect_changed (M,) bool            # v5: declared v1 direct_resize that stretched the frame
     source_frame_shape_hw      (M, 2) int64          # v5: the source frame [H, W]
     attrs:
       mapping_version          3                     # 2 before contract v5
@@ -147,6 +148,7 @@ Required keys:
 - `merged_export_contract_version`: `5` (absent on exports made before v5)
 - `bbox_coordinate_space`: `"stored_image_normalized_cxcywh"` (v5)
 - `source_image_transform_kinds`: list[str], one per source (v5)
+- `source_image_aspect_changed`: list[bool], one per source (v5)
 
 ## Box Space and Source Image Transforms (v5)
 
@@ -162,12 +164,29 @@ the source frame. Version 5 makes the export do that mapping:
   and `raw_video/images_ds{,_rgb}.attrs.source_to_stored_transform`. Every
   recorded copy must agree and pass `validate_training_image_transform`; its
   `stored_shape_hw` must equal the source's stored images, and its
-  `source_shape_hw` must equal any recorded source frame size
-  (`raw_video/images_full` or root `height`/`width`).
+  `source_shape_hw` must equal the recorded source frame size. Frame-size
+  evidence is `raw_video/images_full`, `raw_video.attrs.original_resolution`
+  ([height, width]) and root `height`/`width`; every one present must agree.
+- A v2 recipe must be proven (`require_proven_training_image_recipe`): it has
+  reproduced a fixture made by its producer. Until then the export refuses
+  the source before the destination exists, and the validator refuses a merged
+  set that records it.
 - A source that records no transform is accepted only when its recorded source
-  frame has the stored image's aspect ratio (`undeclared_same_aspect`). A
-  source with no transform and no recorded frame size is refused, as is one
-  whose aspect differs (for example a square frame stored as 768x1280).
+  frame has the stored image's aspect ratio (`undeclared_same_aspect`,
+  `direct_resize_preserves_aspect`, exact in integers). A source with no
+  transform and no recorded frame size is refused, as is one whose aspect
+  differs (for example a square frame stored as 768x1280), and one whose only
+  evidence is root `height`/`width` equal to the stored size, which cannot tell
+  a resize from a stretch.
+- Before any box is moved (any non-identity transform), the source's bbox parent
+  group must declare `bbox_norm_reference_space = source_image` with
+  `bbox_norm_reference_width`/`height` equal to the source frame. Boxes
+  declared in any other space are refused, never remapped.
+- A declared v1 `direct_resize` that changes the aspect ratio is exported (its
+  boxes are correct in the stretched image) and flagged in
+  `source_index/source_image_aspect_changed` and
+  `training_export.source_image_aspect_changed`; the validator recomputes the
+  flag. No rig detector sees a stretched image.
 - Boxes are written normalised to the stored image with `source_to_stored_boxes`.
   For an unpadded v1 resize and for `undeclared_same_aspect` sources the boxes
   are copied verbatim (the mapping is checked to be an identity), so every set
@@ -272,7 +291,8 @@ Behavior:
 - Validate source-index lookup integrity.
 - v5: validate `bbox_coordinate_space`, one transform record per source, each
   recorded transform well formed and matching the stored image and the
-  recorded source frame, and each undeclared source of matching aspect.
+  recorded source frame, every v2 recipe proven, each aspect_changed flag
+  equal to its recomputed value, and each undeclared source of matching aspect.
 - Write a summary JSON next to output with counts:
   - total samples
   - total instances and positive/negative frame counts
