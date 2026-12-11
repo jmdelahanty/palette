@@ -41,6 +41,12 @@ from fisheye.shared.zarr_run_completion import (
 )
 from fisheye.shared.system_metadata import build_invocation_record
 from fisheye.shared.zarr_metadata import get_downsample_array_name, get_downsample_array_path
+from fisheye.shared.zarr.training_image_storage import (
+    direct_resize_preserves_aspect,
+    require_proven_training_image_recipe,
+    source_to_stored_boxes,
+    validate_training_image_transform,
+)
 from fisheye.training.detection_frame_supervision import (
     DETECTION_TRAINING_SUPERVISION_GROUP,
     LABEL_STATE_NEGATIVE,
@@ -77,6 +83,38 @@ class ExportPlan:
     detection_source_type: str
 
 
+# Merged export contract v5 (docs/detection_merged_export_contract.md): every
+# source's image transform is read, boxes are written normalised to the stored
+# image, and each source's transform is recorded in source_index.
+MERGED_DETECT_EXPORT_CONTRACT_VERSION = 5
+MERGED_BBOX_COORDINATE_SPACE = "stored_image_normalized_cxcywh"
+SOURCE_INDEX_MAPPING_VERSION = 3
+# A source that records no transform but whose source frame has the stored
+# image's aspect ratio: a plain resize, so stored and source boxes are equal.
+UNDECLARED_SAME_ASPECT_TRANSFORM_KIND = "undeclared_same_aspect"
+MERGED_EXPORT_WRITER = "Merged detect export"
+
+
+@dataclass(frozen=True)
+class SourceImageGeometry:
+    """How one source's stored images were made from its source frames.
+
+    ``kind`` is ``"v1"``, a registered v2 recipe id, or
+    ``UNDECLARED_SAME_ASPECT_TRANSFORM_KIND``. ``identity`` is true only when
+    boxes normalised to the source frame are the same numbers on the stored
+    image; those boxes are then copied verbatim.
+    """
+
+    kind: str
+    transform: Optional[Dict[str, Any]]
+    source_hw: Tuple[int, int]
+    stored_hw: Tuple[int, int]
+    identity: bool
+    # A declared v1 direct resize of a frame with another aspect ratio: its
+    # boxes are right, but the image is stretched and no rig detector sees it.
+    aspect_changed: bool = False
+
+
 @dataclass
 class MergeSourceSpec:
     ordinal: int
@@ -111,6 +149,7 @@ class MergeSourceSpec:
     rgb_source_pixel_range: Optional[str] = None
     instance_count: int = 0
     supervision_plan: Optional[DetectionFrameSupervisionPlan] = None
+    image_geometry: Optional[SourceImageGeometry] = None
 
 
 @dataclass
@@ -583,6 +622,109 @@ def _format_raw_metadata_summary(
     }
 
 
+def _validate_source_image_transforms(
+    root: zarr.Group, raw: zarr.Group, training_export: Dict[str, Any]
+) -> List[str]:
+    """Check the contract v5 box space and per-source transform record.
+
+    Merged zarrs written before contract v5 declare no version and are left as
+    they are: their boxes were copied verbatim, which is what v5 writes for
+    every kind of source that existed then.
+    """
+
+    version = training_export.get("merged_export_contract_version")
+    if version is None:
+        return []
+    if isinstance(version, bool) or not isinstance(version, int) or version < 5:
+        return [f"training_export.merged_export_contract_version {version!r} is invalid."]
+    errors: List[str] = []
+    space = training_export.get("bbox_coordinate_space")
+    if space != MERGED_BBOX_COORDINATE_SPACE:
+        errors.append(
+            f"training_export.bbox_coordinate_space must be "
+            f"{MERGED_BBOX_COORDINATE_SPACE!r}, got {space!r}."
+        )
+    paths = {
+        name: f"source_index/{name}"
+        for name in (
+            "source_dataset_id",
+            "source_image_transform_kind",
+            "source_image_transform_json",
+            "source_image_aspect_changed",
+            "source_frame_shape_hw",
+        )
+    }
+    missing = [path for path in paths.values() if path not in root]
+    if missing:
+        return errors + [f"missing required array {path}." for path in missing]
+    source_count = int(np.asarray(root[paths["source_dataset_id"]][:]).shape[0])
+    kinds = [str(value) for value in np.asarray(root[paths["source_image_transform_kind"]][:])]
+    documents = [str(value) for value in np.asarray(root[paths["source_image_transform_json"]][:])]
+    source_shapes = np.asarray(root[paths["source_frame_shape_hw"]][:])
+    aspect_changed = np.asarray(root[paths["source_image_aspect_changed"]][:], dtype=bool)
+    if (
+        len(kinds) != source_count
+        or len(documents) != source_count
+        or aspect_changed.shape != (source_count,)
+    ):
+        errors.append("source image transform arrays must have one entry per source.")
+        return errors
+    if source_shapes.shape != (source_count, 2):
+        errors.append(
+            f"{paths['source_frame_shape_hw']} must have shape ({source_count}, 2), "
+            f"got {tuple(source_shapes.shape)}."
+        )
+        return errors
+    image_name = "images_ds" if "images_ds" in raw else "images_ds_rgb"
+    stored_hw = tuple(int(dim) for dim in raw[image_name].shape[1:3])
+    for index, (kind, document, source_hw) in enumerate(
+        zip(kinds, documents, source_shapes.tolist())
+    ):
+        source_hw = (int(source_hw[0]), int(source_hw[1]))
+        if kind == UNDECLARED_SAME_ASPECT_TRANSFORM_KIND:
+            if document:
+                errors.append(f"source {index}: an undeclared source records a transform.")
+            elif bool(aspect_changed[index]):
+                errors.append(f"source {index}: an undeclared source is flagged aspect_changed.")
+            elif not direct_resize_preserves_aspect(source_hw, stored_hw):
+                errors.append(
+                    f"source {index}: undeclared source frame {source_hw} differs in "
+                    f"aspect ratio from the stored images {stored_hw}."
+                )
+            continue
+        try:
+            transform = json.loads(document)
+            recorded_kind = validate_training_image_transform(transform)
+            if recorded_kind != "v1":
+                require_proven_training_image_recipe(
+                    recorded_kind, writer=MERGED_EXPORT_WRITER
+                )
+        except ValueError as exc:
+            errors.append(f"source {index}: {exc}")
+            continue
+        if recorded_kind != kind:
+            errors.append(f"source {index}: kind {kind!r} != transform {recorded_kind!r}.")
+        if tuple(transform["stored_shape_hw"]) != stored_hw:
+            errors.append(
+                f"source {index}: transform stored shape {transform['stored_shape_hw']} "
+                f"!= stored images {list(stored_hw)}."
+            )
+        if tuple(transform["source_shape_hw"]) != source_hw:
+            errors.append(
+                f"source {index}: transform source shape {transform['source_shape_hw']} "
+                f"!= recorded source frame {list(source_hw)}."
+            )
+        expected_changed = bool(
+            transform.get("mode") == "direct_resize"
+            and not direct_resize_preserves_aspect(source_hw, stored_hw)
+        )
+        if bool(aspect_changed[index]) != expected_changed:
+            errors.append(
+                f"source {index}: source_image_aspect_changed must be {expected_changed}."
+            )
+    return errors
+
+
 def validate_merged_training_zarr(
     zarr_path: Path,
     *,
@@ -898,6 +1040,8 @@ def validate_merged_training_zarr(
             opt_i64 = opt_arr.astype(np.int64, copy=False)
             if require_nonnegative and opt_i64.size > 0 and int(opt_i64.min()) < 0:
                 errors.append(f"{opt_path} contains negative indices.")
+
+    errors.extend(_validate_source_image_transforms(root, raw, training_export))
 
     if errors:
         raise ValueError("Merged training zarr validation failed:\n- " + "\n- ".join(errors))
@@ -1408,6 +1552,220 @@ def _register_merged_dataset_in_registry(
         registry.close()
 
 
+def _plain_json(value: Any) -> Any:
+    return json.loads(json.dumps(value))
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return int(value)
+
+
+_ROOT_SIZE_EVIDENCE = "root height/width attrs"
+
+
+def _recorded_source_frame_hw(
+    root: zarr.Group, raw: zarr.Group, source_zarr: Path
+) -> Tuple[Optional[Tuple[int, int]], Tuple[str, ...]]:
+    """Return the source frame [height, width] the store records, and where.
+
+    Evidence: ``raw_video/images_full``, ``raw_video.attrs.original_resolution``
+    ([height, width], written by every per-recording training writer) and root
+    ``height``/``width``. All that are present must agree.
+    """
+
+    recorded: Dict[str, Tuple[int, int]] = {}
+    if "images_full" in raw:
+        shape = tuple(int(dim) for dim in raw["images_full"].shape)
+        if len(shape) >= 3:
+            recorded["raw_video/images_full"] = (shape[1], shape[2])
+    original = raw.attrs.get("original_resolution")
+    if original is not None:
+        values = list(original) if isinstance(original, (list, tuple)) else []
+        if len(values) != 2 or any(_positive_int(value) is None for value in values):
+            raise ValueError(
+                f"{source_zarr}: raw_video.original_resolution {original!r} is not "
+                "[height, width] of positive integers."
+            )
+        recorded["raw_video.original_resolution"] = (int(values[0]), int(values[1]))
+    height = _positive_int(root.attrs.get("height"))
+    width = _positive_int(root.attrs.get("width"))
+    if height is not None and width is not None:
+        recorded[_ROOT_SIZE_EVIDENCE] = (height, width)
+    if len(set(recorded.values())) > 1:
+        raise ValueError(
+            f"{source_zarr}: recorded source frame sizes disagree: {recorded}."
+        )
+    hw = next(iter(recorded.values())) if recorded else None
+    return hw, tuple(sorted(recorded))
+
+
+def _resolve_source_image_geometry(
+    root: zarr.Group,
+    raw: zarr.Group,
+    *,
+    stored_hw: Tuple[int, int],
+    source_zarr: Path,
+) -> SourceImageGeometry:
+    """Read how a source's stored images were made, or refuse the source.
+
+    A recorded transform must be well formed (``validate_training_image_transform``),
+    agree wherever it is recorded, and match the stored image and any recorded
+    source frame size. A source with no recorded transform is accepted only when
+    its source frame has the stored image's aspect ratio, so that a plain resize
+    is the only thing that could have made it.
+    """
+
+    declared: Dict[str, Any] = {}
+    if "downsample_transform" in raw.attrs:
+        declared["raw_video.downsample_transform"] = raw.attrs["downsample_transform"]
+    for name in ("images_ds", "images_ds_rgb"):
+        if name in raw and "source_to_stored_transform" in raw[name].attrs:
+            declared[f"raw_video/{name}.source_to_stored_transform"] = raw[name].attrs[
+                "source_to_stored_transform"
+            ]
+    recorded_hw, evidence = _recorded_source_frame_hw(root, raw, source_zarr)
+
+    if declared:
+        documents = [_plain_json(value) for value in declared.values()]
+        transform = documents[0]
+        if any(document != transform for document in documents[1:]):
+            raise ValueError(
+                f"{source_zarr}: recorded image transforms disagree: {sorted(declared)}."
+            )
+        try:
+            kind = validate_training_image_transform(transform)
+            if kind != "v1":
+                require_proven_training_image_recipe(kind, writer=MERGED_EXPORT_WRITER)
+        except ValueError as exc:
+            raise ValueError(f"{source_zarr}: {exc}") from exc
+        source_hw = (
+            int(transform["source_shape_hw"][0]),
+            int(transform["source_shape_hw"][1]),
+        )
+        transform_stored_hw = (
+            int(transform["stored_shape_hw"][0]),
+            int(transform["stored_shape_hw"][1]),
+        )
+        if transform_stored_hw != stored_hw:
+            raise ValueError(
+                f"{source_zarr}: image transform stored shape {transform_stored_hw} "
+                f"!= stored images {stored_hw}."
+            )
+        if recorded_hw is not None and recorded_hw != source_hw:
+            raise ValueError(
+                f"{source_zarr}: image transform source shape {source_hw} != "
+                f"recorded source frame {recorded_hw}."
+            )
+        # A v2 recipe always shifts boxes (its sampling has no half-pixel
+        # offset), so only an unpadded v1 resize is an identity.
+        identity = (
+            kind == "v1"
+            and list(transform["padding_tblr"]) == [0, 0, 0, 0]
+            and list(transform["resized_shape_hw"]) == list(transform["stored_shape_hw"])
+        )
+        return SourceImageGeometry(
+            kind=kind,
+            transform=transform,
+            source_hw=source_hw,
+            stored_hw=stored_hw,
+            identity=identity,
+            aspect_changed=bool(
+                transform.get("mode") == "direct_resize"
+                and not direct_resize_preserves_aspect(source_hw, stored_hw)
+            ),
+        )
+
+    if recorded_hw is None:
+        raise ValueError(
+            f"{source_zarr}: no recorded image transform and no recorded source "
+            "frame size (raw_video/images_full or root height/width), so the "
+            "stored boxes cannot be shown to match the stored images."
+        )
+    if evidence == (_ROOT_SIZE_EVIDENCE,) and recorded_hw == stored_hw:
+        # Some writers set root height/width to the stored size; alone it
+        # cannot tell a square frame from a stretched non-square one.
+        raise ValueError(
+            f"{source_zarr}: no recorded image transform, and the only recorded "
+            f"frame size is root height/width {recorded_hw}, equal to the stored "
+            "images; that cannot distinguish a resize from a stretch. Record "
+            "raw_video.original_resolution or the image transform."
+        )
+    if not direct_resize_preserves_aspect(recorded_hw, stored_hw):
+        raise ValueError(
+            f"{source_zarr}: source frame {recorded_hw} and stored images "
+            f"{stored_hw} differ in aspect ratio and the store records no image "
+            "transform; a stretch or letterbox was never declared. Re-import "
+            "the source with a recorded transform."
+        )
+    return SourceImageGeometry(
+        kind=UNDECLARED_SAME_ASPECT_TRANSFORM_KIND,
+        transform=None,
+        source_hw=recorded_hw,
+        stored_hw=stored_hw,
+        identity=True,
+    )
+
+
+def _require_source_normalised_boxes(
+    bbox_group: Optional[zarr.Group],
+    geometry: SourceImageGeometry,
+    *,
+    bbox_path: str,
+    source_zarr: Path,
+) -> None:
+    """Refuse to move boxes that are not declared normalised to the source frame.
+
+    Writers declare the box space per run (``bbox_norm_reference_space``, written
+    by ``refined_detect_curation``); boxes may already be normalised to an
+    inference image. For an identity geometry both spaces are the same numbers,
+    so nothing is required.
+    """
+
+    if geometry.identity:
+        return
+    attrs = bbox_group.attrs if bbox_group is not None else {}
+    space = attrs.get("bbox_norm_reference_space")
+    width = attrs.get("bbox_norm_reference_width")
+    height = attrs.get("bbox_norm_reference_height")
+    source_h, source_w = geometry.source_hw
+    if (
+        space != "source_image"
+        or _positive_int(width) != source_w
+        or _positive_int(height) != source_h
+    ):
+        raise ValueError(
+            f"{source_zarr}: {bbox_path} must be declared normalised to the "
+            f"source frame (bbox_norm_reference_space='source_image', reference "
+            f"width/height {source_w}x{source_h}) before transform {geometry.kind!r} "
+            f"can map it; found space={space!r}, width={width!r}, height={height!r}."
+        )
+
+
+def _source_boxes_to_stored(
+    bbox: np.ndarray, geometry: SourceImageGeometry, *, source_zarr: Path
+) -> np.ndarray:
+    """Map source-normalised cxcywh boxes onto the stored image."""
+
+    if geometry.transform is None:
+        return bbox
+    mapped = source_to_stored_boxes(bbox, geometry.transform)
+    if geometry.identity:
+        # Copy verbatim so existing kinds of source export identical bytes;
+        # the mapping must agree that nothing moves.
+        if not np.allclose(mapped, bbox, rtol=0.0, atol=1e-6, equal_nan=True):
+            raise RuntimeError(
+                f"{source_zarr}: an unpadded resize moved boxes; refusing to export."
+            )
+        return bbox
+    return mapped.astype(np.float32)
+
+
 def _discover_merge_sources(
     manifest: TrainingManifest,
     *,
@@ -1578,6 +1936,24 @@ def _discover_merge_sources(
                         f"{source_zarr}: rgb dtype mismatch {dataset_rgb_dtype} != {rgb_dtype}."
                     )
 
+        stored_shape = dataset_gray_shape if need_gray and has_gray else dataset_rgb_shape
+        if stored_shape is None:
+            stored_shape = dataset_gray_shape or dataset_rgb_shape
+        if stored_shape is None:
+            raise ValueError(f"{source_zarr}: could not resolve the stored image shape.")
+        image_geometry = _resolve_source_image_geometry(
+            root,
+            raw,
+            stored_hw=(int(stored_shape[0]), int(stored_shape[1])),
+            source_zarr=source_zarr,
+        )
+        _require_source_normalised_boxes(
+            _resolve_bbox_parent_group(root, dataset.bbox_array_path),
+            image_geometry,
+            bbox_path=dataset.bbox_array_path,
+            source_zarr=source_zarr,
+        )
+
         fps = raw.attrs.get("fps")
         if isinstance(fps, (int, float)):
             fps_values.append(float(fps))
@@ -1616,6 +1992,7 @@ def _discover_merge_sources(
                 rgb_source_pixel_contract=dataset_rgb_source_pixel_contract,
                 gray_source_pixel_range=dataset_gray_source_pixel_range,
                 rgb_source_pixel_range=dataset_rgb_source_pixel_range,
+                image_geometry=image_geometry,
             )
         )
 
@@ -1855,6 +2232,8 @@ def _export_merged(
                 raise RuntimeError(
                     f"{spec.source_zarr}: missing detection frame-supervision plan."
                 )
+            if spec.image_geometry is None:
+                raise RuntimeError(f"{spec.source_zarr}: missing source image geometry.")
             bbox_all = np.asarray(root[spec.bbox_path][:], dtype=np.float32)
             source_image_axis = int(
                 root[
@@ -1986,7 +2365,9 @@ def _export_merged(
                 instance_offset, instance_offset + local_instance_count
             )
             frame_slice = slice(frame_offset, frame_offset + local_frame_count)
-            merged_bbox_norm[instance_slice] = bbox
+            merged_bbox_norm[instance_slice] = _source_boxes_to_stored(
+                bbox, spec.image_geometry, source_zarr=spec.source_zarr
+            )
             merged_source_kind_labels[instance_slice] = source_kind_labels
             merged_reason_labels[instance_slice] = reason_labels
             merged_manual_edit_flags[instance_slice] = manual_edit_flags
@@ -2192,10 +2573,48 @@ def _export_merged(
 
     _write_string_array(source_index_group, "source_dataset_id", [spec.dataset_id for spec in source_specs])
     _write_string_array(source_index_group, "source_zarr_path", [str(spec.source_zarr) for spec in source_specs])
+    source_geometries = [spec.image_geometry for spec in source_specs]
+    if any(geometry is None for geometry in source_geometries):
+        raise RuntimeError("A merge source has no resolved image geometry.")
+    _write_string_array(
+        source_index_group,
+        "source_image_transform_kind",
+        [geometry.kind for geometry in source_geometries],
+    )
+    _write_string_array(
+        source_index_group,
+        "source_image_transform_json",
+        [
+            _canonical_json(geometry.transform) if geometry.transform is not None else ""
+            for geometry in source_geometries
+        ],
+    )
+    source_index_group.create_array(
+        "source_image_aspect_changed",
+        data=np.asarray(
+            [geometry.aspect_changed for geometry in source_geometries], dtype=bool
+        ),
+        overwrite=True,
+    )
+    source_index_group.create_array(
+        "source_frame_shape_hw",
+        data=np.asarray(
+            [list(geometry.source_hw) for geometry in source_geometries], dtype=np.int64
+        ).reshape(-1, 2),
+        overwrite=True,
+    )
     source_index_group.attrs.update(
         {
-            "mapping_version": 2,
+            "mapping_version": SOURCE_INDEX_MAPPING_VERSION,
             "source_count": int(len(source_specs)),
+            "source_axis_arrays": [
+                "source_dataset_id",
+                "source_zarr_path",
+                "source_image_transform_kind",
+                "source_image_transform_json",
+                "source_image_aspect_changed",
+                "source_frame_shape_hw",
+            ],
             "frame_axis_arrays": ["source_dataset_idx", "source_frame_idx"],
             "instance_axis_arrays": [
                 "source_instance_dataset_idx",
@@ -2215,6 +2634,12 @@ def _export_merged(
         "source_type_requested": str(manifest.source_type),
         "source_type_resolved": "refined",
         "canonical_label_path": f"refined_detect_runs/{run_name}/instances",
+        "merged_export_contract_version": MERGED_DETECT_EXPORT_CONTRACT_VERSION,
+        "bbox_coordinate_space": MERGED_BBOX_COORDINATE_SPACE,
+        "source_image_transform_kinds": [geometry.kind for geometry in source_geometries],
+        "source_image_aspect_changed": [
+            bool(geometry.aspect_changed) for geometry in source_geometries
+        ],
         "sample_axis": "frame",
         "zero_instance_frame_semantics": "explicit_reviewed_negative",
         "total_supervised_frames": int(total_samples),
@@ -2484,6 +2909,8 @@ def _build_merged_manifest_payload(
         "pixel_contract_name": selected_pixel_contract_name,
         "pixel_contract_names_by_format": raw_metadata["pixel_contract_names_by_format"],
         "decode_backends_by_format": raw_metadata["decode_backends_by_format"],
+        "merged_export_contract_version": MERGED_DETECT_EXPORT_CONTRACT_VERSION,
+        "bbox_coordinate_space": MERGED_BBOX_COORDINATE_SPACE,
         "canonical_label_path": f"refined_detect_runs/{run_name}/instances",
         "sample_axis": "frame",
         "zero_instance_frame_semantics": "explicit_reviewed_negative",
