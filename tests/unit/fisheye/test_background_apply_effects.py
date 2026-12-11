@@ -41,9 +41,9 @@ def _request(base_url, path, payload=None, *, timeout=60):
 
 
 @contextmanager
-def _server(store, *, background=True, wait_seconds=300.0, admin_users=(), start_worker=False):
+def _server(store, *, background=True, wait_seconds=300.0, admin_users=(), start_worker=False, user="alice"):
     config = labeling_web.ServerConfig(
-        store_path=store.path, host="127.0.0.1", port=0, fixed_user="alice",
+        store_path=store.path, host="127.0.0.1", port=0, fixed_user=user,
         auth_header="X-Forwarded-User", session_ttl_seconds=600, admin_users=tuple(admin_users),
         background_apply_effects=background, background_apply_wait_seconds=wait_seconds,
     )
@@ -488,3 +488,107 @@ def test_launcher_rejects_an_unknown_background_effects_value(tmp_path):
              "PALETTE_LABELING_PID": str(tmp_path / "x.pid")},
     )
     assert done.returncode == 2 and "PALETTE_LABELING_BACKGROUND_APPLY_EFFECTS" in done.stderr
+
+
+# --- several labelers share one recording, each with their own tasks ----------
+
+
+def test_each_labelers_server_finishes_their_own_apply_on_a_shared_run(tmp_path, monkeypatch):
+    """Tasks assigned by task leave the recording with no recording assignment.
+
+    The worker used to ask only the recording who owned a receipt, so on a
+    shared recording no server ever finished an Apply, and that one pending
+    Apply blocked every later Apply on the run for every labeler.
+    """
+
+    from fisheye.tune import refined_subject_mask_review as review_mod
+    from tests.unit.fisheye.test_refined_subject_mask_review import _build_subject_review_root
+
+    monkeypatch.setenv("PALETTE_LABELING_NOTIFICATION_MODE", "outbox")
+    monkeypatch.setenv("PALETTE_LABELING_NOTIFICATION_OUTBOX", str(tmp_path / "outbox"))
+    zarr_path = tmp_path / "subject.zarr"
+    root = _build_subject_review_root(zarr_path=zarr_path)
+    review_mod.prepare_refined_subject_run(
+        root, subject_run="subject_masks_001", refined_run=RUN,
+        components=("subject_body", "swim_bladder"),
+    )
+    store = LabelingStore(tmp_path / "labeling_work.sqlite")
+    store.initialize()
+    # Two labelers on different rows of one component, a third on another
+    # component of the same run: one run, three owners, no recording owner.
+    plan = {
+        "ana": ("body-ana", "subject_body", [0]),
+        "ben": ("body-ben", "subject_body", [1]),
+        "cho": ("bladder-cho", "swim_bladder", [0, 1]),
+    }
+    leases = {}
+    try:
+        for user, (task_id, component, rows) in plan.items():
+            store.upsert_labeling_user(user_id=user, status="active")
+            store.upsert_task(
+                task_id=task_id, recording_id="rec-shared", workflow_kind="subject_mask_component",
+                component_name=component, run_name=RUN,
+                scope={"zarr_path": str(zarr_path), "subject_run": "subject_masks_001", "refined_run": RUN,
+                       "component_name": component, "target_roi_indices": rows},
+                task_assignee_user=user,
+            )
+            leases[user] = store.create_session(task_id=task_id, user=user, ttl_seconds=600)
+        assert store.list_assignments() == []
+
+        def pending(user):
+            return store.count_pending_session_checkpoint_apply_effects(task_id=plan[user][0])
+
+        def worker_for(user):
+            return worker_mod.ApplyEffectsWorker(
+                store, refresh_registry=lambda **kwargs: True, assignee_user=user,
+            )
+
+        def save_and_apply(user, *, wait_seconds=300.0):
+            with _server(store, user=user, wait_seconds=wait_seconds) as (base, _state):
+                token = _save_row(base, leases[user], 0, _edited())
+                return _apply(base, leases[user], f"apply-{user}", token)
+
+        status, applied = save_and_apply("ana")
+        assert status == 200, applied
+        assert pending("ana") == 1
+
+        # Another labeler's server leaves it alone ...
+        for other in ("ben", "cho"):
+            worker_for(other).run_once()
+        assert pending("ana") == 1
+        assert store.list_events(task_id="body-ana", event_type=effects_mod.ATTEMPT_EVENT) == []
+        # ... and while it is owed, nobody else can Apply on this run.
+        status, blocked = save_and_apply("ben", wait_seconds=0.2)
+        assert status != 200
+        assert blocked["error"] == "previous_update_still_running", blocked
+        assert pending("ben") == 0
+
+        # Her own server finishes it.
+        worker_for("ana").run_once()
+        assert pending("ana") == 0
+        attempts = store.list_events(task_id="body-ana", event_type=effects_mod.ATTEMPT_EVENT)
+        assert sorted(event["after"]["status"] for event in attempts) == ["complete", "running"]
+
+        # Now the others get through, each finished by their own server.
+        for user in ("ben", "cho"):
+            status, applied = save_and_apply(user)
+            assert status == 200, (user, applied)
+            assert pending(user) == 1
+            worker_for(user).run_once()
+            assert pending(user) == 0
+
+        # Nothing is left unapplied, so each labeler can complete their task.
+        for user, (task_id, _component, _rows) in plan.items():
+            with _server(store, user=user) as (base, _state):
+                token = _request(base, _route(leases[user], "/state"))[1]["state"]["target_token"]
+                status, reviewed = _request(base, _route(leases[user], "/review-status"), {
+                    "state": "needs_review", "target_token": token,
+                })
+                assert status == 200, (user, reviewed)
+                status, completed = _request(base, f"/api/tasks/{task_id}/complete", {
+                    "session_id": leases[user].session_id, "expected_user": user,
+                })
+            assert status == 200, (user, status, {k: completed.get(k) for k in ("error", "details", "message", "reason", "blockers", "completion_blockers", "not_ready_reason")})
+            assert store.get_task(task_id)["state"] == "complete"
+    finally:
+        store.close()
