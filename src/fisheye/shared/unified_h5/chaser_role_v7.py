@@ -16,7 +16,7 @@ agent-contracts ``citrus-palette/unified_h5_admission_v8.json`` (merge
 Every rule refuses the whole file (fail closed): no row is skipped, repaired
 or admitted on its own. A rule whose inputs are absent or unreadable refuses
 with that rule's code. One exception, by Jeremy's 2026-12-08 decision
-(agent-contracts #155): under bindings older than ``sham_ring_v1``,
+(agent-contracts #155, merged ``8ae7f502``): under bindings older than ``sham_ring_v1``,
 ``protocol_chaser_count_semantic_differs`` admits the file and is returned as
 an admission flag.
 
@@ -234,9 +234,9 @@ def validate_chaser_count_cap(h5, binding: Mapping) -> tuple[str, ...]:
     recordings for ``protocol_chaser_count_unknown``, so it is enforced only
     under ``sham_ring_v1``. On 2026-12-08 he decided on
     ``protocol_chaser_count_semantic_differs`` for older recordings: "don't
-    refuse so long as its noted" (agent-contracts #155). Under older bindings
-    a chaser step that fails the same test is admitted and the code is
-    returned once, with no detail, however many steps fail. A missing
+    refuse so long as its noted" (agent-contracts #155, merged ``8ae7f502``).
+    Under older bindings a chaser step that fails the same test is admitted
+    and the code is returned once, with no detail, however many steps fail. A missing
     semantic identity step list fails that test for every chaser step with a
     known count. A step whose count is unknown is not tested. A file without
     the semantic dataset raises no flag here; the protocol contract refuses it.
