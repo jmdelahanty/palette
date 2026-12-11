@@ -67,6 +67,9 @@ def _dataset_manifest(detection_source_path: str | None) -> DatasetManifest:
 
 def _write_detect_source_zarr(path: Path) -> None:
     root = zarr.open_group(str(path), mode="w")
+    # Contract v5 refuses a source that records neither a transform nor its
+    # source frame size; a real per-recording store records its frame size.
+    root.attrs.update({"width": 8, "height": 8})
     raw = root.create_group("raw_video")
     raw.attrs["pixel_contract_name"] = "legacy_gray_uint8_v1"
     raw.attrs["decode_backend"] = "legacy_import_gray"

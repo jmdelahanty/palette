@@ -1,9 +1,9 @@
 # Detection Merged Export Contract
 <!-- contract-meta
-version: 4
+version: 5
 status: active
 implementation: implemented
-last_verified: 2026-10-28
+last_verified: 2026-12-11
 -->
 
 Purpose: define the current contract for exporting one merged detection-training
@@ -100,9 +100,13 @@ and per-recording stores, not the merged-export contract.
     source_detect_row_index    (N,) int32
     source_dataset_id          (M,) UTF-8 string
     source_zarr_path           (M,) UTF-8 string
+    source_image_transform_kind (M,) UTF-8 string    # v5: "v1", a recipe id, or "undeclared_same_aspect"
+    source_image_transform_json (M,) UTF-8 string    # v5: canonical JSON of the source's transform; "" if undeclared
+    source_frame_shape_hw      (M, 2) int64          # v5: the source frame [H, W]
     attrs:
-      mapping_version          2
+      mapping_version          3                     # 2 before contract v5
       source_count             M
+      source_axis_arrays       [...]                 # v5
 
   attrs:
     zarr_purpose               "training"
@@ -140,6 +144,45 @@ Required keys:
 - `invocation`: JSON object
 - `source_dataset_ids`: list[str]
 - `source_zarr_paths`: list[str]
+- `merged_export_contract_version`: `5` (absent on exports made before v5)
+- `bbox_coordinate_space`: `"stored_image_normalized_cxcywh"` (v5)
+- `source_image_transform_kinds`: list[str], one per source (v5)
+
+## Box Space and Source Image Transforms (v5)
+
+Design: `docs/design/2026-12-09-training-image-letterbox/README.md`, section 4.
+
+A per-recording training Zarr stores boxes normalised to the **source frame**
+(`bbox_norm_reference_space = source_image`). The trainer reads the merged
+`bbox_norm_coords` as normalised to the **stored image** (`images_ds`). The
+two are the same numbers only when the stored image is an unpadded resize of
+the source frame. Version 5 makes the export do that mapping:
+
+- It reads each source's transform from `raw_video.attrs.downsample_transform`
+  and `raw_video/images_ds{,_rgb}.attrs.source_to_stored_transform`. Every
+  recorded copy must agree and pass `validate_training_image_transform`; its
+  `stored_shape_hw` must equal the source's stored images, and its
+  `source_shape_hw` must equal any recorded source frame size
+  (`raw_video/images_full` or root `height`/`width`).
+- A source that records no transform is accepted only when its recorded source
+  frame has the stored image's aspect ratio (`undeclared_same_aspect`). A
+  source with no transform and no recorded frame size is refused, as is one
+  whose aspect differs (for example a square frame stored as 768x1280).
+- Boxes are written normalised to the stored image with `source_to_stored_boxes`.
+  For an unpadded v1 resize and for `undeclared_same_aspect` sources the boxes
+  are copied verbatim (the mapping is checked to be an identity), so every set
+  that could be exported before v5 exports the same box bytes.
+- A registered v2 recipe (for example `rig_detector_letterbox_v1`) always moves
+  boxes: its sampling has no half-pixel offset, so a source position `u`
+  appears at `u / factor + pad + 0.5 - 0.5 / factor`. The export never does
+  its own box arithmetic.
+- All sources must have one stored size; mixed transforms are allowed because
+  each is recorded in `source_index`.
+- The trainer is unchanged.
+
+Merged Zarrs written before v5 carry no `merged_export_contract_version`; the
+validator leaves them as they are. Their boxes were copied verbatim, which v5
+also does for every kind of source that existed before it.
 
 ## Invariants
 
@@ -227,6 +270,9 @@ Behavior:
   used by preflight.
 - Validate split coverage/disjointness.
 - Validate source-index lookup integrity.
+- v5: validate `bbox_coordinate_space`, one transform record per source, each
+  recorded transform well formed and matching the stored image and the
+  recorded source frame, and each undeclared source of matching aspect.
 - Write a summary JSON next to output with counts:
   - total samples
   - total instances and positive/negative frame counts
