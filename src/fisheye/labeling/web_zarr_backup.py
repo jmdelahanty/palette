@@ -418,6 +418,24 @@ def _restore_assignment_conflicts_impl(
     for recording_id in sorted({str(item).strip() for item in recording_ids if str(item).strip()}):
         assignment = store.get_assignment(recording_id)
         if assignment is None:
+            # A recording shared by several labelers has no recording
+            # assignment; its open tasks each name their own labeler.
+            task_owners = sorted(
+                {
+                    str(task["task_assignee_user"])
+                    for task in store.list_tasks(recording_id=recording_id, include_completed=False)
+                    if task.get("task_assignee_user")
+                }
+            )
+            if task_owners:
+                conflicts.append(
+                    {
+                        "recording_id": recording_id,
+                        "assignee_user": ", ".join(task_owners),
+                        "status": "active",
+                        "details": "Recording has open tasks assigned to labelers one task at a time; complete or reassign them before restoring a Zarr backup.",
+                    }
+                )
             continue
         if str(assignment.get("status") or "") == "active":
             conflicts.append(
