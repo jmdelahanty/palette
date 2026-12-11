@@ -279,3 +279,166 @@ def test_legacy_multi_frame_chunk_setting_fails_before_decode(
             reader_factory=_unexpected_reader,
         )
     assert reader_opened is False
+
+
+# --- a registered training image recipe ---------------------------------------
+
+
+class _LaneReader:
+    """A non-square camera: 56 x 141, the lane camera's 1792 x 4512 over 32."""
+
+    def __init__(
+        self, video_path: Path, *, start_frame: int = 0, gpu_id: int = 0
+    ) -> None:
+        self.source_height = 56
+        self.source_width = 141
+        self._frames = np.random.default_rng(7).integers(
+            0, 256, size=(6, 56, 141), dtype=np.uint8
+        )
+
+    def iter_frames(self):
+        for frame in self._frames:
+            yield torch.from_numpy(frame.copy())
+
+    def close(self) -> None:
+        pass
+
+
+def _recipe_config(tmp_path: Path, extra: str = "") -> Path:
+    config = tmp_path / "import.yaml"
+    config.write_text(
+        "import:\n  resolutions: both\n  downsampled:\n    size: [20, 20]\n"
+        f"    recipe: rig_detector_letterbox_v1\n{extra}",
+        encoding="utf-8",
+    )
+    return config
+
+
+def _import_lane(tmp_path: Path, monkeypatch, config: Path, **kwargs):
+    video = tmp_path / "lane.mp4"
+    video.write_bytes(b"placeholder")
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    return import_sampled_training_pynvvc(
+        video_path=video,
+        zarr_path=tmp_path / "lane_training.zarr",
+        source_frame_count=6,
+        frame_step=2,
+        config_path=config,
+        require_cuda=False,
+        reader_factory=kwargs.pop("reader_factory", _LaneReader),
+        **kwargs,
+    )
+
+
+def test_recipe_images_are_the_registered_transform_of_the_full_frames(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fisheye.shared.zarr.training_image_storage import (
+        apply_training_image_transform,
+        training_image_transform_v2,
+        validate_training_image_transform,
+    )
+
+    _import_lane(
+        tmp_path, monkeypatch, _recipe_config(tmp_path), allow_unproven_recipe=True
+    )
+    root = zarr.open_group(str(tmp_path / "lane_training.zarr"), mode="r")
+    raw = root["raw_video"]
+    expected = training_image_transform_v2(
+        source_hw=(56, 141), target_hw=(20, 20), recipe_id="rig_detector_letterbox_v1"
+    )
+    assert dict(raw.attrs["downsample_transform"]) == expected
+    assert dict(raw["images_ds"].attrs["source_to_stored_transform"]) == expected
+    assert validate_training_image_transform(expected) == "rig_detector_letterbox_v1"
+    assert raw.attrs["downsample_recipe_id"] == "rig_detector_letterbox_v1"
+    assert raw.attrs["downsample_method"] == "bilinear"
+    assert raw.attrs["downsample_preserve_aspect"] is True
+
+    full, stored = np.asarray(raw["images_full"][:]), np.asarray(raw["images_ds"][:])
+    assert full.shape == (3, 56, 141) and stored.shape == (3, 20, 20)
+    for row in range(3):
+        assert np.array_equal(
+            stored[row], apply_training_image_transform(full[row], expected)
+        )
+    # The frame is letterboxed with the rig's pad value, not stretched or zero.
+    pad_top = expected["padding_tblr"][0]
+    assert pad_top > 0
+    assert np.all(stored[:, :pad_top, :] == 114)
+    assert np.all(stored[:, 20 - pad_top :, :] == 114)
+
+
+def test_an_unproven_recipe_is_refused_before_any_decode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def no_reader(*args, **kwargs):
+        raise AssertionError("an unproven recipe reached the decoder")
+
+    with pytest.raises(ValueError, match="has not yet reproduced"):
+        _import_lane(
+            tmp_path, monkeypatch, _recipe_config(tmp_path), reader_factory=no_reader
+        )
+    assert not (tmp_path / "lane_training.zarr").exists()
+
+
+@pytest.mark.parametrize(
+    "config_text,reason",
+    [
+        ("    recipe: made_up_v9\n", "unknown training image recipe"),
+        (
+            "    recipe: rig_detector_letterbox_v1\n    method: area\n",
+            "contradicts recipe",
+        ),
+        (
+            "    recipe: rig_detector_letterbox_v1\n    preserve_aspect: false\n",
+            "contradicts recipe",
+        ),
+    ],
+)
+def test_a_recipe_config_that_contradicts_itself_is_refused(
+    tmp_path: Path, monkeypatch, config_text: str, reason: str
+) -> None:
+    config = tmp_path / "import.yaml"
+    config.write_text(
+        "import:\n  downsampled:\n    size: [20, 20]\n" + config_text,
+        encoding="utf-8",
+    )
+
+    def no_reader(*args, **kwargs):
+        raise AssertionError("a refused config reached the decoder")
+
+    with pytest.raises(ValueError, match=reason):
+        _import_lane(
+            tmp_path,
+            monkeypatch,
+            config,
+            reader_factory=no_reader,
+            allow_unproven_recipe=True,
+        )
+
+
+def test_publication_validates_a_recipe_base_and_refuses_an_unproven_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fisheye.training.training_base_publication import (
+        validate_sampled_training_base,
+    )
+
+    _import_lane(
+        tmp_path, monkeypatch, _recipe_config(tmp_path), allow_unproven_recipe=True
+    )
+    path = tmp_path / "lane_training.zarr"
+    plan = {"source_frame_count": 6, "frame_step": 2, "skip_tail_frames": 0}
+
+    with pytest.raises(ValueError, match="has not yet reproduced"):
+        validate_sampled_training_base(path, **plan)
+    report = validate_sampled_training_base(path, allow_unproven_recipe=True, **plan)
+    assert report["valid"] is True
+    assert report["downsample_transform"]["padding_value_uint8"] == 114
+
+    # A hand-edited pad value is not the recipe's document.
+    root = zarr.open_group(str(path), mode="a")
+    edited = dict(root["raw_video"].attrs["downsample_transform"])
+    edited["padding_value_uint8"] = 0
+    root["raw_video"].attrs["downsample_transform"] = edited
+    with pytest.raises(ValueError, match="does not match the persisted image shapes"):
+        validate_sampled_training_base(path, allow_unproven_recipe=True, **plan)

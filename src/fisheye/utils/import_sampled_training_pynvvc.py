@@ -44,9 +44,13 @@ from fisheye.shared.roi_pixel_contract import (
 )
 from fisheye.shared.zarr.training_image_storage import (
     SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
+    TRAINING_IMAGE_RECIPES,
+    apply_training_image_transform,
     compute_letterbox_dimensions,
+    require_proven_training_image_recipe,
     sampled_training_downsample_transform,
     sampled_training_image_chunk_shape,
+    training_image_transform_v2,
 )
 
 
@@ -111,6 +115,65 @@ def _downsample_config(
     method = str(down_cfg.get("method", "area"))
     preserve_aspect = bool(down_cfg.get("preserve_aspect", False))
     return create_downsampled, target_hw, method, preserve_aspect
+
+
+def _downsample_recipe(config: dict[str, Any]) -> str | None:
+    """Return the registered recipe ``import.downsampled.recipe`` names, if any.
+
+    A recipe fixes the interpolation and the letterbox, so a config that also
+    sets a different ``method`` or turns ``preserve_aspect`` off contradicts
+    itself and is refused before any decode.
+    """
+
+    import_cfg = config.get("import") if isinstance(config.get("import"), dict) else {}
+    down_cfg = (
+        import_cfg.get("downsampled")
+        if isinstance(import_cfg.get("downsampled"), dict)
+        else {}
+    )
+    raw_recipe = down_cfg.get("recipe")
+    if raw_recipe is None:
+        return None
+    recipe_id = str(raw_recipe).strip()
+    recipe = TRAINING_IMAGE_RECIPES.get(recipe_id)
+    if recipe is None:
+        raise ValueError(
+            f"import.downsampled.recipe names unknown training image recipe "
+            f"{recipe_id!r}; registered: {', '.join(sorted(TRAINING_IMAGE_RECIPES))}."
+        )
+    if "method" in down_cfg and str(down_cfg["method"]) != recipe.interpolation:
+        raise ValueError(
+            f"import.downsampled.method={down_cfg['method']!r} contradicts recipe "
+            f"{recipe_id!r}, which uses {recipe.interpolation!r}. Remove method."
+        )
+    if "preserve_aspect" in down_cfg and not bool(down_cfg["preserve_aspect"]):
+        raise ValueError(
+            f"import.downsampled.preserve_aspect=false contradicts recipe "
+            f"{recipe_id!r}, which is a letterbox. Remove preserve_aspect."
+        )
+    return recipe_id
+
+
+def _downsample_transform(
+    *,
+    source_hw: tuple[int, int],
+    target_hw: tuple[int, int],
+    method: str,
+    preserve_aspect: bool,
+    recipe_id: str | None,
+) -> dict[str, Any]:
+    """The persisted source-to-``images_ds`` transform: v2 for a recipe, else v1."""
+
+    if recipe_id is not None:
+        return training_image_transform_v2(
+            source_hw=source_hw, target_hw=target_hw, recipe_id=recipe_id
+        )
+    return sampled_training_downsample_transform(
+        source_hw=source_hw,
+        target_hw=target_hw,
+        method=method,
+        preserve_aspect=preserve_aspect,
+    )
 
 
 def _write_batch_size(config: dict[str, Any]) -> int:
@@ -287,6 +350,7 @@ def _write_attrs(
     downsampled_hw: tuple[int, int] | None,
     downsample_method: str,
     downsample_preserve_aspect: bool,
+    downsample_recipe_id: str | None,
     camera_id: str | None,
     recording_dir: Path | None,
     h5_path: Path | None,
@@ -392,11 +456,12 @@ def _write_attrs(
     if source_video_colorimetry_attrs:
         raw_attrs.update(source_video_colorimetry_attrs)
     if downsampled_hw is not None:
-        downsample_transform = sampled_training_downsample_transform(
+        downsample_transform = _downsample_transform(
             source_hw=original_hw,
             target_hw=downsampled_hw,
             method=downsample_method,
             preserve_aspect=downsample_preserve_aspect,
+            recipe_id=downsample_recipe_id,
         )
         raw_attrs.update(
             {
@@ -413,6 +478,8 @@ def _write_attrs(
                 "downsample_transform": downsample_transform,
             }
         )
+        if downsample_recipe_id is not None:
+            raw_attrs["downsample_recipe_id"] = str(downsample_recipe_id)
     if camera_id:
         raw_attrs["camera_id"] = str(camera_id)
     if recording_dir is not None:
@@ -441,6 +508,7 @@ def import_sampled_training_pynvvc(
     gpu_id: int = 0,
     require_cuda: bool = True,
     reader_factory: Callable[..., Any] = PynvvcLumaRgbReader,
+    allow_unproven_recipe: bool = False,
 ) -> SampledTrainingImportResult:
     """Construct a sampled training Zarr using sequential PyNvVC luma decode.
 
@@ -467,6 +535,11 @@ def import_sampled_training_pynvvc(
     source_video_colorimetry_attrs = probe_video_colorimetry_attrs(video_path)
     config = _load_import_config(config_path)
     _validate_legacy_chunk_assertions(config)
+    down_recipe = _downsample_recipe(config)
+    if down_recipe is not None and not allow_unproven_recipe:
+        require_proven_training_image_recipe(
+            down_recipe, writer="The sampled training importer"
+        )
 
     frame_indices = _compute_frame_indices(
         int(source_frame_count),
@@ -484,6 +557,15 @@ def import_sampled_training_pynvvc(
     write_batch_size = _write_batch_size(config)
     create_downsampled, down_hw, down_method, down_preserve = _downsample_config(config)
     downsampled_hw = down_hw if create_downsampled else None
+    recipe_transform: dict[str, Any] | None = None
+    if down_recipe is not None:
+        # The recipe decides the interpolation and that the frame is letterboxed.
+        down_method = TRAINING_IMAGE_RECIPES[down_recipe].interpolation
+        down_preserve = True
+        if downsampled_hw is not None:
+            recipe_transform = training_image_transform_v2(
+                source_hw=original_hw, target_hw=downsampled_hw, recipe_id=down_recipe
+            )
 
     temp_path = zarr_path.with_name(f"{zarr_path.name}.__pynvvc_tmp_{os.getpid()}")
     if temp_path.exists():
@@ -543,11 +625,12 @@ def import_sampled_training_pynvvc(
                     "resolution": [ds_h, ds_w],
                     "storage_contract_schema_id": SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
                     "access_unit": "complete_sampled_frame",
-                    "source_to_stored_transform": sampled_training_downsample_transform(
+                    "source_to_stored_transform": _downsample_transform(
                         source_hw=original_hw,
                         target_hw=downsampled_hw,
                         method=down_method,
                         preserve_aspect=down_preserve,
+                        recipe_id=down_recipe,
                     ),
                 }
             )
@@ -569,6 +652,7 @@ def import_sampled_training_pynvvc(
             downsampled_hw=downsampled_hw,
             downsample_method=down_method,
             downsample_preserve_aspect=down_preserve,
+            downsample_recipe_id=down_recipe,
             camera_id=camera_id,
             recording_dir=recording_dir,
             h5_path=h5_path,
@@ -635,7 +719,12 @@ def import_sampled_training_pynvvc(
                     continue
                 luma = frame[:source_h, :source_w].contiguous()
                 full_batch.append(luma.to("cpu").numpy().copy())
-                if images_ds is not None:
+                if images_ds is not None and recipe_transform is not None:
+                    # A registered recipe has exactly one implementation.
+                    ds_batch.append(
+                        apply_training_image_transform(full_batch[-1], recipe_transform)
+                    )
+                elif images_ds is not None:
                     ds = _resize_luma(
                         luma,
                         target_hw=downsampled_hw or (source_h, source_w),
@@ -665,6 +754,7 @@ def import_sampled_training_pynvvc(
             downsampled_hw=downsampled_hw,
             downsample_method=down_method,
             downsample_preserve_aspect=down_preserve,
+            downsample_recipe_id=down_recipe,
             camera_id=camera_id,
             recording_dir=recording_dir,
             h5_path=h5_path,
