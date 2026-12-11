@@ -103,13 +103,12 @@ def flat_cache_pixel_contract_for_backend(decode_backend: str) -> dict[str, Any]
             source_frame_representation="PyNvVideoCodec decoded NV12 surface",
         )
     if decode_backend == "read_slice":
-        return roi_pixel_contract(
-            name="crop_image_source_uint8_grayscale",
-            color_conversion=(
-                "delegates to CropImageSource; materialized crops are read as stored, "
-                "geometry-only live reads use the configured live reader grayscale conversion"
-            ),
-            production_status="canonical_reader_path",
+        # read_slice copies CropImageSource pixels; one generic contract
+        # cannot say which reader produced them. Flat caches record the
+        # source's own contract instead (see flat_roi_cache).
+        raise ValueError(
+            "read_slice flat caches carry the CropImageSource pixel contract; "
+            "there is no backend-level contract for read_slice."
         )
     return roi_pixel_contract(
         name=f"{decode_backend}_uint8_grayscale",
@@ -189,12 +188,20 @@ def crop_run_pixel_contract(
     crop_storage_mode: str,
     video_source_type: str | None,
     acceleration: str | None,
+    decode_backend: str | None = None,
 ) -> dict[str, Any]:
-    """Return the best-known contract for pixels stored or implied by a crop run."""
+    """Return the best-known contract for pixels stored or implied by a crop run.
+
+    ``decode_backend`` is set by writers that know their decoder. When it is
+    omitted (inferring the contract of a historical run from its attrs), an
+    external GPU run resolves to the historical Decord contract, because every
+    external GPU crop written before the PyNvVideoCodec port used Decord.
+    """
 
     storage = str(crop_storage_mode or "").strip().lower()
     source = str(video_source_type or "").strip().lower()
     accel = str(acceleration or "").strip().lower()
+    backend = str(decode_backend or "").strip().lower()
 
     if storage == "geometry_only":
         return roi_pixel_contract(
@@ -206,6 +213,14 @@ def crop_run_pixel_contract(
             production_status="logical_contract_only",
             center_rounding=CENTER_ROUNDING_NP_ROUND,
         )
+
+    if source == "external" and backend == DECODE_BACKEND_PYNVVC_LUMA:
+        return orange_mono_pynvvc_luma_pixel_contract(
+            source_pixels=SOURCE_PIXELS_RAW_CAMERA_VIDEO,
+        )
+
+    if backend and backend not in {"decord_gpu", "opencv"}:
+        raise ValueError(f"Unsupported crop-run decode backend: {decode_backend!r}")
 
     if source == "external" and accel == "gpu":
         return roi_pixel_contract(
@@ -270,17 +285,8 @@ def crop_image_source_live_pixel_contract(
     if frame_source == "acquisition_crop_video":
         return orange_mono_pynvvc_luma_pixel_contract()
     if frame_source == "source_video_path" and accel == "gpu":
-        return roi_pixel_contract(
-            name="decord_gpu_channel_mean_uint8",
-            color_conversion="Decord GPU external-video read, then channel mean to uint8",
-            production_status="live_reader_contract",
-            source_frame_representation="Decord GPU frame tensor [H,W,C]",
-            source_pixels=SOURCE_PIXELS_ANALYSIS_RAW_VIDEO,
-            decode_backend="decord_gpu",
-            applied_range_semantics="decoder_default_yuv_to_rgb",
-            container_color_range_handling="decoder_default",
-            center_rounding=CENTER_ROUNDING_NP_ROUND,
-            grayscale_convention=UNWEIGHTED_MEAN.name,
+        return orange_mono_pynvvc_luma_pixel_contract(
+            source_pixels=SOURCE_PIXELS_RAW_CAMERA_VIDEO,
         )
     if frame_source == "source_video_path":
         return roi_pixel_contract(

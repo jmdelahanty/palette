@@ -10,10 +10,14 @@ from pathlib import Path
 import pytest
 
 from fisheye.shared import recording_dish_design as dish_design_module
+from fisheye.registry.db import Registry
+from fisheye.registry.migrations import ADDITIVE_MIGRATIONS, LATEST_MIGRATION_VERSION
 from fisheye.shared.recording_dish_design import (
     GEOMETRY_CONTRACT_RELATIVE,
     recording_dish_design,
+    recording_dish_design_and_correction,
     recording_dish_design_correction,
+    recording_dish_design_fields,
 )
 from fisheye.shared.recording_geometry import RecordingGeometryError
 
@@ -110,11 +114,13 @@ def test_current_source_import_projects_dish_design_to_recordings(
     monkeypatch.setattr(clipped, "_write_current_clipped_recording", with_contract)
     registry = clipped._registered_crop_collection(tmp_path, monkeypatch)
     try:
-        designs = [row[0] for row in registry.conn.execute("SELECT dish_design FROM recordings;")]
+        rows = registry.conn.execute(
+            "SELECT dish_design, dish_design_correction_id FROM recordings;"
+        ).fetchall()
     finally:
         registry.close()
 
-    assert designs == ["palm2"]
+    assert [tuple(row) for row in rows] == [("palm2", None)]
 
 
 # --- Recorded label corrections (palette.recording_dish_design_correction v1) --
@@ -261,3 +267,86 @@ def test_the_shipped_corrections_are_the_four_approved_2026_12_07_cameras() -> N
     for record in records.values():
         assert (record["stale_dish_design_id"], record["dish_design_id"]) == ("palm1", "palm2")
         assert record["approved_by"] == "Jeremy Delahanty"
+
+
+# --- Migration 084: recordings.dish_design_correction_id ---------------------
+
+
+def test_migration_084_is_additive_and_adds_the_column(tmp_path: Path) -> None:
+    assert 84 in ADDITIVE_MIGRATIONS
+    assert LATEST_MIGRATION_VERSION >= 84
+    path = tmp_path / "r.sqlite"
+    registry = Registry(path)
+    try:
+        columns = {row[1] for row in registry.conn.execute("PRAGMA table_info(recordings);")}
+        assert "dish_design_correction_id" in columns
+        # A registry at 083 (no column, no 084 row) gains the column on open.
+        registry.conn.execute("ALTER TABLE recordings DROP COLUMN dish_design_correction_id;")
+        registry.conn.execute("DELETE FROM schema_version WHERE version >= 84;")
+        registry.conn.commit()
+    finally:
+        registry.close()
+    registry = Registry(path)
+    try:
+        columns = {row[1] for row in registry.conn.execute("PRAGMA table_info(recordings);")}
+        versions = {row[0] for row in registry.conn.execute("SELECT version FROM schema_version;")}
+    finally:
+        registry.close()
+    assert "dish_design_correction_id" in columns
+    assert 84 in versions
+
+
+def test_one_read_returns_the_design_and_its_correction(tmp_path: Path, monkeypatch) -> None:
+    recording = _stale_recording(tmp_path)
+    _use(monkeypatch, tmp_path, [_record("2010093", _contract_sha(recording))])
+
+    assert recording_dish_design_and_correction(recording, "2010093") == ("palm2", "fix_2010093")
+    assert recording_dish_design_and_correction(recording, "2010095") == ("palm2", None)
+    assert recording_dish_design_and_correction(None, "2010093", declared="x") == ("x", None)
+    assert recording_dish_design_fields(recording, "2010093") == {
+        "dish_design": "palm2", "dish_design_correction_id": "fix_2010093",
+    }
+
+
+def test_current_source_import_projects_the_correction_it_relied_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = clipped._write_current_clipped_recording
+    camera = str(clipped.CAMERA)
+
+    def with_stale_contract(*args, **kwargs):
+        recording = original(*args, **kwargs)
+        _write(recording, {camera: _camera("palm2", rim="palm1")})
+        _use(monkeypatch, tmp_path, [_record(camera, _contract_sha(recording))])
+        return recording
+
+    monkeypatch.setattr(clipped, "_write_current_clipped_recording", with_stale_contract)
+    registry = clipped._registered_crop_collection(tmp_path, monkeypatch)
+    try:
+        rows = registry.conn.execute(
+            "SELECT dish_design, dish_design_correction_id FROM recordings;"
+        ).fetchall()
+    finally:
+        registry.close()
+
+    assert [tuple(row) for row in rows] == [("palm2", f"fix_{camera}")]
+
+
+def test_historical_upsert_keeps_the_correction_with_its_design(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "r.sqlite")
+    try:
+        def row():
+            return tuple(registry.conn.execute(
+                "SELECT dish_design, dish_design_correction_id FROM recordings WHERE recording_id='r';"
+            ).fetchone())
+
+        registry.upsert_recording(recording_id="r", dish_design="palm2", dish_design_correction_id="fix")
+        assert row() == ("palm2", "fix")
+        # An upsert that says nothing about the design leaves both alone.
+        registry.upsert_recording(recording_id="r", rig_id="omnifin0")
+        assert row() == ("palm2", "fix")
+        # A design resolved without a correction clears the stale one.
+        registry.upsert_recording(recording_id="r", dish_design="palm2")
+        assert row() == ("palm2", None)
+    finally:
+        registry.close()

@@ -296,6 +296,7 @@ from .web_validation_checklist import (
 from .web_config import LINK_SECRET_ENV_VAR, _link_secret_from_arg, _server_config_errors
 from .web_http import _parse_byte_range
 from .web_time import _parse_handoff_utc
+from .task_import_rules import task_assignee_argument, task_import_refusals
 from .web_manifests import (
     _assignment_rows_for_apply,
     _parse_assignment_manifest,
@@ -330,6 +331,7 @@ from .web_responses import (
     _read_json_body,
     _request_has_same_origin,
 )
+from .task_completion import check_task_completion_ready, operator_completion_details
 from .web_runtimes import (
     DetectAnalysisPromotionConfig,
     DetectRuntimeSession,
@@ -538,6 +540,8 @@ from .notification_events import (
     _notification_event_type,
     _notification_exception_result,
     _request_truthy,
+    notify_task_assignees,
+    task_assignee_groups,
 )
 from .notifications import (
     NOTIFICATION_MODES,
@@ -3813,7 +3817,36 @@ def _make_handler(state: ServerState):
                         for session in state.store.list_sessions(include_closed=False, limit=1000)
                         if str(session.get("task_id") or "") == task_id
                     ]
-                    updated = state.store.update_task_state(task_id=task_id, state=new_state, user=user)
+                    admin_completion_kwargs: dict[str, object] = {}
+                    if new_state == "complete" and str(before_task.get("state") or "") != "complete":
+                        # Admin completion refuses in the same cases as the
+                        # labeler's Complete button; there is no override.
+                        completion_check = check_task_completion_ready(
+                            state.store,
+                            before_task,
+                            background_apply_effects=bool(getattr(state.config, "background_apply_effects", False)),
+                        )
+                        if not completion_check.ready:
+                            self._write_json(
+                                _format_error(
+                                    completion_check.error,
+                                    details=completion_check.details,
+                                    status=HTTPStatus.CONFLICT,
+                                    extra={"completion_check": completion_check.as_dict()},
+                                ),
+                                status=HTTPStatus.CONFLICT,
+                            )
+                            return
+                        admin_completion_kwargs["completion_details"] = operator_completion_details(
+                            before_task,
+                            completion_check,
+                            operator_user=str(user or ""),
+                            completion_path="/api/admin/tasks/{task_id}/state",
+                            reason=str(body.get("reason") or "").strip() or None,
+                        )
+                    updated = state.store.update_task_state(
+                        task_id=task_id, state=new_state, user=user, **admin_completion_kwargs
+                    )
                     closed_session_ids = [
                         str(session.get("session_id") or "")
                         for session in open_sessions
@@ -7025,11 +7058,19 @@ def build_parser() -> argparse.ArgumentParser:
     import_tasks.add_argument("--warnings-as-errors", action="store_true", help="Return nonzero and do not apply when task import warnings are present.")
     import_tasks.add_argument("--output", default=None, help="Optional JSON output path for archiving the task import report.")
     import_tasks.add_argument("--overwrite", action="store_true", help="Allow replacing an existing --output report.")
+    import_tasks.add_argument("--notify", action="store_true", help="Send or queue the dataset-available email to each labeler a task in the manifest is assigned to.")
+    import_tasks.add_argument("--notification-mode", choices=NOTIFICATION_MODES, default=None, help="Override PALETTE_LABELING_NOTIFICATION_MODE for these notifications.")
+    import_tasks.add_argument("--notification-base-url", default=None, help="Absolute labeling service URL to include in notification links.")
 
     task_state = sub.add_parser("set-task-state", help="Set task state for operator completion or reopen workflows.")
     task_state.add_argument("--task-id", required=True)
     task_state.add_argument("--state", required=True, help="New task state, for example complete, pending, or in_progress.")
     task_state.add_argument("--user", required=True, help="Operator/user recorded on task-state audit events.")
+    task_state.add_argument(
+        "--reason",
+        default=None,
+        help="Why an operator is completing this task on the labeler's behalf; recorded on the task_completed event.",
+    )
     task_state.add_argument("--output", default=None, help="Optional JSON output path for archiving the task-state report.")
     task_state.add_argument("--overwrite", action="store_true", help="Allow replacing an existing --output report.")
 
@@ -8307,6 +8348,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2 if blocked_by_warnings else 0
         if args.command == "import-tasks":
             rows = _parse_task_manifest(args.input)
+            refusals = task_import_refusals(store, rows)
+            if refusals:  # checked for the whole manifest; nothing is imported
+                _print_json({"ok": False, "applied": False, "task_count": len(rows), "refusals": refusals})
+                return 2
             results: list[dict[str, object]] = []
             warnings: list[dict[str, object]] = []
             row_warnings_by_index: dict[int, list[dict[str, object]]] = {}
@@ -8319,7 +8364,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for row_index, row in enumerate(rows):
                 recording_id = str(row.get("recording_id") or "")
                 assignment = assignments_by_recording.get(recording_id)
-                if assignment is None:
+                if row.get("assignee_user"):
+                    pass  # the task has its own labeler; no recording assignment is needed
+                elif assignment is None:
                     warning = {
                         "code": "task_recording_missing_assignment",
                         "task_id": row.get("task_id"),
@@ -8424,9 +8471,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         priority=int(target["priority"]),
                         notes=target.get("notes"),
                         actor_user=args.actor,
+                        task_assignee_user=task_assignee_argument(row),
                     )
                 else:
-                    task_row = target
+                    task_row = {**target, **({"assignee_user": row["assignee_user"]} if "assignee_user" in row else {})}
                 results.append(
                     {
                         "task_id": task_id,
@@ -8462,19 +8510,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             if bool(args.apply) and not blocked_by_warnings:
                 _attach_mask_task_metric_upgrades(payload, store, [r["task"] for r in results])
+            if bool(args.notify):
+                if bool(args.apply) and not blocked_by_warnings:
+                    payload["notifications"] = notify_task_assignees(store, rows, actor_user=args.actor, mode=args.notification_mode, base_url=args.notification_base_url)
+                else:
+                    payload["would_notify"] = task_assignee_groups(rows)
             _write_optional_json_report(payload, args.output, overwrite=bool(args.overwrite), description="task import report")
             _print_json(payload)
             return 2 if blocked_by_warnings else 0
         if args.command == "set-task-state":
+            completion_kwargs: dict[str, object] = {}
+            completion_check_payload: dict[str, object] | None = None
+            before_task = store.get_task(args.task_id)
+            if (
+                before_task is not None
+                and str(args.state).strip() == "complete"
+                and str(before_task.get("state") or "") != "complete"
+            ):
+                # Operator completion refuses in the same cases as the
+                # labeler's Complete button; there is no override.
+                completion_check = check_task_completion_ready(store, before_task)
+                completion_check_payload = completion_check.as_dict()
+                if not completion_check.ready:
+                    payload = {
+                        "ok": False,
+                        "error": completion_check.error,
+                        "details": completion_check.details,
+                        "task": before_task,
+                        "completion_check": completion_check_payload,
+                    }
+                    _write_optional_json_report(payload, args.output, overwrite=bool(args.overwrite), description="task-state report")
+                    _print_json(payload)
+                    return 2
+                completion_kwargs["completion_details"] = operator_completion_details(
+                    before_task,
+                    completion_check,
+                    operator_user=str(args.user),
+                    completion_path="labeling_work set-task-state",
+                    reason=args.reason,
+                )
             updated = store.update_task_state(
                 task_id=args.task_id,
                 state=args.state,
                 user=args.user,
+                **completion_kwargs,
             )
             payload = {
                 "ok": True,
                 "task": updated,
             }
+            if completion_check_payload is not None:
+                payload["completion_check"] = completion_check_payload
             _write_optional_json_report(payload, args.output, overwrite=bool(args.overwrite), description="task-state report")
             _print_json(payload)
             return 0
@@ -10799,7 +10885,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "recording_id": "recording-a",
                     "workflow_kind": "keypoints",
                     "title": "Review keypoints",
-                    "scope_json": {"frames": [1, 2, 3]},
+                    "scope_json": {"target_frames": [1, 2, 3]},
                     "priority": 5,
                     "notes": "First pass",
                     "state": "pending",

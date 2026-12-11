@@ -1,5 +1,5 @@
 {
-  "bare_call_count": 213,
+  "bare_call_count": 212,
   "entries": {
     "src/fisheye/analysis/analyze_goodcopbadcop_approach_avoidance.py::roles::735bd058ae5cee80f754": 1,
     "src/fisheye/analysis/analyze_goodcopbadcop_bout_kinematics_distance.py::load::d1aedb517384921480ea": 1,
@@ -129,7 +129,6 @@
     "src/fisheye/utils/backfill_detection_profiles.py::_process_zarr_path::f4eef84a2ce3b565c436": 1,
     "src/fisheye/utils/backfill_keypoint_auto_review_policy.py::main::f4eef84a2ce3b565c436": 1,
     "src/fisheye/utils/backfill_keypoint_confidences.py::main::49a85041b1e4d9d23506": 1,
-    "src/fisheye/utils/backfill_keypoint_derived_metrics.py::main::49a85041b1e4d9d23506": 1,
     "src/fisheye/utils/backfill_keypoint_edge_distances.py::main::49a85041b1e4d9d23506": 1,
     "src/fisheye/utils/backfill_keypoint_profiles.py::_open_child_group::80f9c70b7412620ab19e": 1,
     "src/fisheye/utils/backfill_keypoint_profiles.py::_open_child_group::8bdce55fc3cabc65ab82": 1,

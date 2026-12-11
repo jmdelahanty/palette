@@ -1519,3 +1519,18 @@ def test_materialize_training_crops_rejects_named_but_changed_pixel_contract(
             target_crop_run="crop_v2_training_materialized",
             roi_cache_manifest=manifest_path,
         )
+
+
+def test_indexed_crop_reader_preserves_native_luma_and_backward_reads(monkeypatch):
+    frames=[np.arange(24,dtype=np.uint8).reshape(4,6)+i for i in range(5)]
+    decoder=_FakeIndexedPynvvcDecoder(frames)
+    monkeypatch.setattr(mod,"_open_pynvvc_luma_indexed_decoder",lambda path:decoder)
+    reader=mod.IndexedCropFrameReader(Path("fixture.mp4"))
+    try:
+        for row in [4,1,4]:
+            np.testing.assert_array_equal(reader.read_frame(row),frames[row])
+        assert decoder.requested==[4,1,4]
+        with pytest.raises(IndexError):
+            reader.read_frame(-1)
+    finally:
+        reader.close()

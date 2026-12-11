@@ -12,6 +12,9 @@ pairing revision 4 equalities and rule X4 read (``arena_config_json``,
 ``/metadata/session``, the rig pin, chaser rows). Every refusal case of the
 contract's reference checker is ported: copy, change one thing, expect one
 code. The two release branches no Citrus fixture covers are built here.
+
+The dish case (agent-contracts #154, Citrus ``0deb1c1`` fixture) is tested in
+``test_unified_h5_calibration_imaging_dish_underside.py`` with these helpers.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ from fisheye.shared.unified_h5.imaging_configuration import (
     validate_calibration_imaging,
 )
 from fisheye.shared.unified_h5.rig_provenance import GROUP as RIG_PIN
-from fisheye.shared.unified_h5.z_eff import CASES, DISH_INSERT, GROUP as ZE, HUNG_DISH
+from fisheye.shared.unified_h5.z_eff import CASES, DISH_INSERT, DISH_UNDERSIDE, GROUP as ZE, HUNG_DISH
 from tests.unit.fisheye.unified_h5_fixtures import (
     emit_fixture,
     receipt_for,
@@ -49,13 +52,16 @@ from tests.unit.fisheye.unified_h5_fixtures import (
 )
 
 CONTRACT_NAME = "citrus_palette_calibration_imaging_v1.json"
-# agent-contracts main 6ea4561c (ac#151 rules + ac#152 wording), citrus-palette/calibration_imaging_v1/.
-CONTRACT_SHA256 = "7c97ab3ddf83d88b66b77a0ca8ea58ddb2223c488c44f251c7a3083080e5b051"
+# agent-contracts main 2200fe28 (#154 merged: the dish_underside case on main 6ea4561c),
+# citrus-palette/calibration_imaging_v1/.
+CONTRACT_SHA256 = "83c4800fdf689eef718fd2178cba669040519c179ed49f77dcce2e350c77c613"
 CONTRACT_BYTES = resource_files("fisheye.shared").joinpath("contracts", CONTRACT_NAME).read_bytes()
 CONTRACT = json.loads(CONTRACT_BYTES)
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "citrus_calibration_imaging_v1"
+FROSTED_FIXTURES = FIXTURES.with_name("citrus_calibration_imaging_v1_0deb1c1")
 GCUP = "gel_cup_holder_palm2_unkeyed_release.h5"
 DISH = "gel_in_dish_palm2_keyed_release.h5"
+FROSTED = "frosted_dish_palm2_frosted_keyed_release.h5"
 SOURCE_ROOT = "/calibration_snapshot"
 V5 = PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY
 BOTH_FLAGS = [
@@ -95,7 +101,8 @@ def _recording(
 
     tmp_path.mkdir(parents=True, exist_ok=True)
     path = tmp_path / fixture
-    with h5py.File(FIXTURES / "attr_types" / fixture, "r") as source, h5py.File(path, "w") as h5:
+    root = FROSTED_FIXTURES if fixture == FROSTED else FIXTURES
+    with h5py.File(root / "attr_types" / fixture, "r") as source, h5py.File(path, "w") as h5:
         calibration = h5.create_group("/geometry/calibration")
         source.copy(source[f"{SOURCE_ROOT}/z_eff"], calibration, name="z_eff")
         source.copy(source[f"{SOURCE_ROOT}/imaging_configuration"], calibration, name="imaging_configuration")
@@ -165,14 +172,14 @@ def test_the_fixtures_are_the_published_bytes():
 
 def test_the_formula_cases_are_the_contracts():
     cases = CONTRACT["z_eff"]["cases"]
-    assert set(CASES) == set(cases) == {HUNG_DISH, DISH_INSERT}
+    assert set(CASES) == set(cases) == {HUNG_DISH, DISH_INSERT, DISH_UNDERSIDE}
     for formula, case in CASES.items():
         spec = cases[formula]
         assert case.attributes == spec["attributes"], formula
         assert sorted(case.optional) == spec["optional"], formula
         assert case.fixed_strings == spec["fixed_strings"], formula
         assert case.case == spec["case"], formula
-        assert len(case.attributes) == 25
+        assert len(case.attributes) == (23 if formula == DISH_UNDERSIDE else 25), formula
     # Pairing revision 4's names still describe the hung-dish case.
     assert z_eff_module.FORMULA_ID == HUNG_DISH
     assert z_eff_module.REQUIRED | {"rig_geometry_revision"} == set(cases[HUNG_DISH]["attributes"])

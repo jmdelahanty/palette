@@ -7164,7 +7164,10 @@ def test_write_manifest_templates_cli_writes_assignment_and_task_csvs(tmp_path, 
     assert assignment_rows[0]["assignee_user"] == "alice"
     assert task_rows[0]["task_id"] == "recording-a-keypoints-review"
     assert task_rows[0]["workflow_kind"] == "keypoints"
-    assert json.loads(task_rows[0]["scope_json"]) == {"frames": [1, 2, 3]}
+    # The sample uses a scope key the keypoint editor reads; "frames" was never read.
+    assert json.loads(task_rows[0]["scope_json"]) == {"target_frames": [1, 2, 3]}
+    assert '{"target_frames":[1,2,3]}' in readme
+    assert "target_roi_indices" in readme
     assert "Dry-run assignments" in readme
     assert "source_line" in readme
 
@@ -15701,6 +15704,10 @@ def test_apply_operator_evidence_templates_cli_marks_only_approved_template_gate
 
     rc = labeling_work.main(
         [
+            # An explicit store: without one this command opens the default
+            # store, which on a workstation is the live labeling database.
+            "--store",
+            str(tmp_path / "labeling.sqlite"),
             "apply-operator-evidence-templates",
             "--path",
             str(checklist_path),
