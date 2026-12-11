@@ -170,6 +170,62 @@ def sampled_training_downsample_transform(
     }
 
 
+def direct_resize_preserves_aspect(
+    source_hw: Sequence[int], stored_hw: Sequence[int]
+) -> bool:
+    """Whether resizing straight to ``stored_hw`` keeps the frame's proportions.
+
+    Exact, in integers: a source and a stored image have the same aspect ratio
+    only when ``source_h * stored_w == source_w * stored_h``. There is no
+    tolerance, because any tolerance is a distortion somebody chose silently.
+    """
+
+    source_h, source_w = (int(value) for value in source_hw)
+    stored_h, stored_w = (int(value) for value in stored_hw)
+    if min(source_h, source_w, stored_h, stored_w) <= 0:
+        raise ValueError("Source and stored image dimensions must be positive.")
+    return source_h * stored_w == source_w * stored_h
+
+
+def require_direct_resize_preserves_aspect(
+    source_hw: Sequence[int], stored_hw: Sequence[int], *, writer: str
+) -> None:
+    """Refuse a direct resize that would stretch the frame.
+
+    A stretched image is not what any rig detector sees, and boxes drawn on it
+    cannot be compared with boxes on the rig's input. A frame whose shape does
+    not match the stored image needs a registered recipe (see
+    ``TRAINING_IMAGE_RECIPES``), which this writer does not apply.
+    """
+
+    if direct_resize_preserves_aspect(source_hw, stored_hw):
+        return
+    source_h, source_w = (int(value) for value in source_hw)
+    stored_h, stored_w = (int(value) for value in stored_hw)
+    raise ValueError(
+        f"{writer} would stretch a {source_h}x{source_w} (height x width) frame "
+        f"into {stored_h}x{stored_w}, which changes its proportions. Make the "
+        "stored image with a registered training image recipe instead "
+        f"(registered: {', '.join(sorted(TRAINING_IMAGE_RECIPES))}); the sampled "
+        "training importer applies one when import.downsampled.recipe names it."
+    )
+
+
+def require_proven_training_image_recipe(recipe_id: str, *, writer: str) -> None:
+    """Refuse a recipe that has not reproduced its producer's own output."""
+
+    recipe = TRAINING_IMAGE_RECIPES.get(str(recipe_id))
+    if recipe is None:
+        raise ValueError(f"Unknown training image recipe {recipe_id!r}.")
+    if not recipe.proven_by_fixture:
+        raise ValueError(
+            f"{writer} refuses training image recipe {recipe_id!r}: it is a "
+            "reading of the producer's source code and has not yet reproduced "
+            "a fixture made by the producer. Production stores wait for that "
+            "fixture."
+        )
+
+
 def _shape_hw(value: object, name: str) -> tuple[int, int]:
     if (
         not isinstance(value, (list, tuple))
@@ -415,6 +471,9 @@ __all__ = [
     "TrainingImageRecipe",
     "apply_training_image_transform",
     "compute_letterbox_dimensions",
+    "direct_resize_preserves_aspect",
+    "require_direct_resize_preserves_aspect",
+    "require_proven_training_image_recipe",
     "sampled_training_downsample_transform",
     "sampled_training_image_chunk_shape",
     "source_to_stored_boxes",

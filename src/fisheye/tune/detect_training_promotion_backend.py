@@ -35,6 +35,11 @@ from fisheye.shared.refined_detect_curation import (
     _write_bbox_coordinate_attrs,
     _write_common_array,
 )
+from fisheye.shared.zarr.training_image_storage import (
+    direct_resize_preserves_aspect,
+    require_direct_resize_preserves_aspect,
+    validate_training_image_transform,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
@@ -447,6 +452,11 @@ def _resize_gray(image: np.ndarray, shape_hw: tuple[int, int]) -> np.ndarray:
     target_h, target_w = int(shape_hw[0]), int(shape_hw[1])
     if arr.shape == (target_h, target_w):
         return arr.astype(np.uint8, copy=False)
+    # A resize that changes the frame's proportions is not a training image
+    # any rig detector sees; such a camera needs a registered recipe.
+    require_direct_resize_preserves_aspect(
+        arr.shape[:2], (target_h, target_w), writer="Detect training promotion"
+    )
     import cv2
 
     return cv2.resize(arr, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.uint8, copy=False)
@@ -570,6 +580,41 @@ def _ensure_images_full(root: zarr.Group, *, initial_shape: tuple[int, int]) -> 
     return arr
 
 
+def _require_undistorted_analysis_images_ds(raw: zarr.Group) -> None:
+    """Refuse to copy an analysis ``images_ds`` that stretched its camera frame.
+
+    The copy keeps the stored shape, so the resize check alone cannot see that
+    the image was already stretched when the analysis archive was made. When
+    the archive declares its camera resolution and that differs in proportion
+    from ``images_ds``, the image is usable only if a registered recipe made it.
+    """
+
+    declared = raw.attrs.get("original_resolution")
+    if not isinstance(declared, (list, tuple)) or len(declared) != 2:
+        return
+    source_hw = (int(declared[0]), int(declared[1]))
+    stored_hw = tuple(int(value) for value in raw["images_ds"].shape[1:3])
+    if min(source_hw) <= 0 or direct_resize_preserves_aspect(source_hw, stored_hw):
+        return
+    transform = raw.attrs.get("downsample_transform")
+    try:
+        recipe = validate_training_image_transform(transform)
+    except ValueError:
+        recipe = None
+    if recipe is None or recipe == "v1" or [
+        int(value) for value in transform["source_shape_hw"]
+    ] != list(source_hw) or [
+        int(value) for value in transform["stored_shape_hw"]
+    ] != list(stored_hw):
+        raise ValueError(
+            f"Detect training promotion will not copy raw_video/images_ds: the "
+            f"camera frame is {source_hw[0]}x{source_hw[1]} (height x width) and "
+            f"the stored image is {stored_hw[0]}x{stored_hw[1]}, so it was "
+            "stretched or padded, and no registered training image recipe is "
+            "recorded for it."
+        )
+
+
 def _load_source_image(
     analysis_zarr: Path,
     analysis_root: zarr.Group,
@@ -579,6 +624,7 @@ def _load_source_image(
 ) -> tuple[np.ndarray, dict[str, object]]:
     raw = analysis_root.get("raw_video")
     if raw is not None and "images_ds" in raw and int(raw["images_ds"].shape[0]) > int(frame_idx):
+        _require_undistorted_analysis_images_ds(raw)
         image = _resize_gray(np.asarray(raw["images_ds"][int(frame_idx)]), shape_hw)
         return image, {
             "image_source": "analysis_raw_video_images_ds",
