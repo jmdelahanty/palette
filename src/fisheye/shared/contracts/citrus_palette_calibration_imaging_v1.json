@@ -307,7 +307,7 @@
     "field": "admission_flags",
     "value": "a sorted list of distinct flag codes from imaging_configuration.flags; an empty list when there are none. A flagged recording is admitted.",
     "carried_into": "Palette records the list unchanged with the recording's import evidence; which artifact carries it and that artifact's versioning are Palette's choice (adding it to the import receipt requires a new receipt schema version; existing v2 receipts stay valid)",
-    "registry": "out of scope for this revision. A registry column to filter by flag needs a migration and Jeremy's decision, which is pending."
+    "registry": "none. Jeremy, 2026-12-08: no registry column; the flags live only in Palette's import evidence (the admission claims carry the list when non-empty)."
   },
   "known_producer_gaps": [
     "Citrus 3dbec7f writes layers_from for a dish_insert configuration if the rig file gives one: START's selection check (CheckSelection, imaging_configuration.cpp:238; the skip is at :306-309) passes over dish_insert configurations, and parsing (:166-170) reads layers_from for every configuration, so nothing forbids it. This contract refuses it (imaging_configuration_attribute_set_not_closed). omnifin0 rev 18's gel_in_dish_on_solid_shelf declares layers_from: null, which Citrus parses as absent (:167-169), so no attr is written. Citrus #149 (a2c954fb on main, not installed) refuses a non-null layers_from on a dish_insert configuration at rig-file load (imaging_configuration_layers_from_unexpected:<id>). For rig_layer, the same START check already refuses anything but media_stack (imaging_configuration.cpp:313, imaging_configuration_media_stack_mismatch).",

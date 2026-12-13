@@ -15,7 +15,7 @@ from fisheye.labeling.selection.task_split import split_rows_into_parts, split_t
 from fisheye.labeling.task_assignee_sql import task_assignee_sql
 from fisheye.labeling.task_import_rules import scope_overlap, task_import_refusals
 from fisheye.utils import labeling_work
-from tests.unit.fisheye.test_labeling_web_routes import _running_server
+from tests.unit.fisheye.test_labeling_web_routes import _json_request, _running_server
 from tests.unit.fisheye.test_mask_tail_apply_refresh import reviewed_archive  # noqa: F401
 from tests.unit.fisheye.test_web_mask_tail_apply_integration import request
 
@@ -423,6 +423,129 @@ def test_split_refuses_impossible_counts_and_builds_importable_tasks(tmp_path):
         store.close()
 
 
+# --- each labeler finds their own tasks in the queue --------------------------
+
+
+def _queue_tasks(payload, key):
+    return {
+        task["task_id"]: task
+        for dataset in payload[key]
+        for recording in dataset["recordings"]
+        for task in recording["tasks"]
+    }
+
+
+def test_each_labeler_sees_only_their_own_tasks_in_the_queue(tmp_path):
+    """A recording shared by per-task assignees has no recording assignment.
+
+    The queue used to list only recordings with one, so labelers who had been
+    emailed found an empty page.
+    """
+
+    store = _store(tmp_path)
+    labelers = ("ana", "ben", "cho")
+    try:
+        for index, user in enumerate(labelers):
+            rows = [2 * index, 2 * index + 1]
+            store.upsert_task(
+                **_mask_task(f"body-{user}", rows), task_assignee_user=user
+            )
+            store.upsert_task(
+                **{
+                    **_mask_task(f"eye-{user}", rows),
+                    "component_name": "eye_left",
+                },
+                task_assignee_user=user,
+            )
+        assert store.list_assignments() == []
+        # A recording assigned whole keeps working, and so does one whose
+        # assignment is no longer active: its tasks stay hidden.
+        store.upsert_labeling_user(user_id="dee", status="active")
+        store.assign_recording(recording_id="solo", assignee_user="dee")
+        store.upsert_task(
+            recording_id="solo", task_id="solo-task", workflow_kind="keypoints"
+        )
+        store.assign_recording(recording_id="paused", assignee_user="dee")
+        store.upsert_task(
+            recording_id="paused", task_id="paused-task", workflow_kind="keypoints"
+        )
+        store.assign_recording(
+            recording_id="paused", assignee_user="dee", status="paused"
+        )
+
+        for user in labelers:
+            own = {f"body-{user}", f"eye-{user}"}
+            summary = store.task_summary_for_user(user)
+            assert summary["recording_count"] == 1
+            (recording,) = summary["recordings"]
+            assert recording["recording_id"] == "rec"
+            assert recording["assignee_user"] == user
+            assert {t["task_id"] for t in recording["tasks"]} == own
+            assert recording["total_task_count"] == 2
+            assert recording["startable_task_count"] == 2
+
+            with _running_server(store, user=user) as base:
+                status, lean = _json_request(
+                    base, f"/api/me/queue?expected_user={user}"
+                )
+                full_status, full = _json_request(
+                    base, f"/api/me/datasets?expected_user={user}"
+                )
+                assert status == full_status == 200
+                lean_tasks = _queue_tasks(lean, "datasets")
+                assert set(lean_tasks) == own
+                assert set(_queue_tasks(full, "dataset_queue")) == own
+                assert lean["progress"]["open_task_count"] == 2
+                assert full["dataset_queue_state"]["code"] != "no_open_dataset_work"
+                assert full["empty_state"]["code"] == "has_open_work"
+                for task_id in sorted(own):
+                    start = lean_tasks[task_id]["start"]
+                    assert start["ready"] is True
+                    assert start["endpoint"] == f"/api/tasks/{task_id}/open"
+                # The Start button opens their own task and refuses another's.
+                opened_status, opened = _json_request(
+                    base,
+                    f"/api/tasks/body-{user}/open",
+                    method="POST",
+                    payload={},
+                )
+                assert opened_status == 200 and opened["ok"] is True
+                other = next(name for name in labelers if name != user)
+                refused_status, _ = _json_request(
+                    base,
+                    f"/api/tasks/body-{other}/open",
+                    method="POST",
+                    payload={},
+                )
+                assert refused_status == 403, refused_status
+
+        solo = store.task_summary_for_user("dee")
+        assert [r["recording_id"] for r in solo["recordings"]] == ["solo"]
+        assert [t["task_id"] for t in solo["recordings"][0]["tasks"]] == ["solo-task"]
+    finally:
+        store.close()
+
+
+def test_restoring_a_backup_is_blocked_while_per_task_labelers_have_open_tasks(tmp_path):
+    from fisheye.labeling.web_zarr_backup import _restore_assignment_conflicts_impl
+
+    store = _store(tmp_path)
+    try:
+        store.upsert_task(**_mask_task("part-a", [0, 1]), task_assignee_user="ana")
+        store.upsert_task(**_mask_task("part-b", [2, 3]), task_assignee_user="ben")
+        assert store.get_assignment("rec") is None
+        (conflict,) = _restore_assignment_conflicts_impl(store, ["rec", "unknown-rec"])
+        assert conflict["recording_id"] == "rec"
+        assert conflict["assignee_user"] == "ana, ben"
+        assert "one task at a time" in conflict["details"]
+        # Finished work no longer blocks a restore.
+        for task_id in ("part-a", "part-b"):
+            store.update_task_state(task_id=task_id, state="complete")
+        assert _restore_assignment_conflicts_impl(store, ["rec"]) == []
+    finally:
+        store.close()
+
+
 # --- two labelers, one mask run, the real save and Apply path -------------------
 
 
@@ -519,5 +642,131 @@ def test_two_labelers_save_and_apply_different_rows_of_one_mask_run(
             assert status != 200 or nav["state"]["position"] == 0
             status, _ = request(base, routes["ben"] + "/nav", {"position": 0})
             assert status in (401, 403, 404)
+    finally:
+        store.close()
+
+
+# --- telling labelers about per-task work ---------------------------------------
+
+
+def test_import_notifies_each_task_assignee_through_the_assignment_email(
+    tmp_path, capsys, monkeypatch
+):
+    from email import message_from_bytes
+
+    from fisheye.labeling.notifications import send_assignment_available_notification
+
+    store = LabelingStore(tmp_path / "labeling.sqlite")
+    store.upsert_labeling_user(
+        user_id="ana", status="active", email="ana@example.org", display_name="Ana"
+    )
+    store.upsert_labeling_user(
+        user_id="ben", status="active", email="ben@example.org", display_name="Ben"
+    )
+    store.upsert_labeling_user(user_id="cho", status="active")  # no email on file
+    store.assign_recording(recording_id="whole", assignee_user="cho")
+    store.close()
+    tasks = [
+        _mask_task("ana-body", [0, 1], assignee_user="ana"),
+        {
+            **_mask_task("ana-eye", [0, 1], assignee_user="ana"),
+            "component_name": "eye_left",
+        },
+        _mask_task("ben-body", [2, 3], assignee_user="ben"),
+        _mask_task("cho-body", [4, 5], assignee_user="cho"),
+        # No per-task assignee: this task reaches its labeler through the
+        # recording assignment, which has its own notification.
+        {**_mask_task("w", [0], zarr="/data/whole.zarr"), "recording_id": "whole"},
+    ]
+    manifest = tmp_path / "tasks.json"
+    manifest.write_text(json.dumps({"tasks": tasks}))
+    outbox = tmp_path / "outbox"
+
+    def run(*flags):
+        code = labeling_work.main(
+            [
+                "--store",
+                str(tmp_path / "labeling.sqlite"),
+                "import-tasks",
+                "--input",
+                str(manifest),
+                "--actor",
+                "admin",
+                "--notify",
+                "--notification-mode",
+                "outbox",
+                "--notification-base-url",
+                "http://labeling.example",
+                *flags,
+            ]
+        )
+        return code, json.loads(capsys.readouterr().out)
+
+    monkeypatch.setenv("PALETTE_LABELING_NOTIFICATION_OUTBOX", str(outbox))
+    # A dry run says who would be told and sends nothing.
+    code, out = run()
+    assert code == 0 and out["dry_run"] is True and "notifications" not in out
+    assert [(g["assignee_user"], g["task_ids"]) for g in out["would_notify"]] == [
+        ("ana", ["ana-body", "ana-eye"]),
+        ("ben", ["ben-body"]),
+        ("cho", ["cho-body"]),
+    ]
+    assert not outbox.exists()
+
+    code, out = run("--apply")
+    assert code == 0 and out["applied_count"] == 5
+    sent = {n["to_user"]: n for n in out["notifications"]}
+    # One message per labeler and recording, however many tasks are theirs.
+    assert sorted(sent) == ["ana", "ben", "cho"]
+    assert sent["ana"]["status"] == "queued" and sent["ana"]["task_ids"] == [
+        "ana-body",
+        "ana-eye",
+    ]
+    assert sent["ben"]["status"] == "queued"
+    assert sent["cho"]["status"] == "skipped"
+    assert sent["cho"]["reason"] == "missing_recipient_email"
+
+    messages = {
+        str(m["To"]): m
+        for m in (message_from_bytes(p.read_bytes()) for p in outbox.glob("*.eml"))
+    }
+    assert sorted(messages) == ["ana@example.org", "ben@example.org"]
+    store = LabelingStore(tmp_path / "labeling.sqlite")
+    try:
+        # It is the recording-assignment email itself, not a new message.
+        reference = send_assignment_available_notification(
+            user=store.get_labeling_user("ana"),
+            assignment={
+                "recording_id": "rec",
+                "assignee_user": "ana",
+                "status": "active",
+                "notes": "2 labeling tasks on this recording are assigned to you.",
+            },
+            actor_user="admin",
+            config=web._notification_config_from_values(
+                mode="outbox", base_url="http://labeling.example"
+            ),
+        )
+        ours = messages["ana@example.org"]
+        theirs = message_from_bytes(
+            open(str(reference["outbox_eml_path"]), "rb").read()
+        )
+        assert ours["Subject"] == theirs["Subject"]
+        assert ours["Subject"] == "Palette dataset available for labeling: rec"
+        assert ours.get_payload() == theirs.get_payload()
+        assert "Your labeling queue: http://labeling.example" in ours.get_payload()
+        assert ours["X-Palette-Labeling-Notification-Kind"] == "assignment_available"
+
+        events = [
+            e
+            for e in store.list_assignment_events(recording_id="rec")
+            if str(e["event_type"]).startswith("assignment_notification")
+        ]
+        assert sorted((e["event_type"], e["after"]["to_user"]) for e in events) == [
+            ("assignment_notification_queued", "ana"),
+            ("assignment_notification_queued", "ben"),
+            ("assignment_notification_skipped", "cho"),
+        ]
+        assert all(e["actor_user"] == "admin" for e in events)
     finally:
         store.close()

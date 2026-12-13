@@ -27,6 +27,10 @@ from fisheye.utils.create_clipped_analysis_zarr import (
     _dish_mask_policy_attrs,
 )
 from fisheye.shared.system_metadata import get_environment_summary, get_git_info, get_platform_info
+from fisheye.shared.zarr.training_image_storage import (
+    require_direct_resize_preserves_aspect,
+    sampled_training_downsample_transform,
+)
 
 
 MODULE_NAME = "fisheye.utils.create_clipped_training_zarr"
@@ -241,10 +245,32 @@ def _decode_clip_frames(video_path: Path, frame_indices: Sequence[int]) -> dict[
     return decoded
 
 
+RESIZE_INTERPOLATION = "opencv_INTER_AREA"
+
+
+def _direct_resize_transform(
+    source_hw: Sequence[int], stored_hw: Sequence[int]
+) -> dict[str, Any]:
+    """The v1 record of this writer's resize; refuses one that would stretch."""
+
+    require_direct_resize_preserves_aspect(
+        source_hw, stored_hw, writer="The clipped training writer"
+    )
+    return sampled_training_downsample_transform(
+        source_hw=source_hw,
+        target_hw=stored_hw,
+        method=RESIZE_INTERPOLATION,
+        preserve_aspect=False,
+    )
+
+
 def _resize_gray(frame: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
     import cv2
 
     target_h, target_w = int(size_hw[0]), int(size_hw[1])
+    require_direct_resize_preserves_aspect(
+        frame.shape[:2], (target_h, target_w), writer="The clipped training writer"
+    )
     return cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.uint8, copy=False)
 
 
@@ -277,6 +303,9 @@ def _create_training_zarr(
     source_metadata_zarr: Path | None,
     command_line_args: Sequence[str] | None,
 ) -> zarr.Group:
+    if options.write_images_ds:
+        # Refuse a stretch before an existing output is removed.
+        _direct_resize_transform(frame_shape, options.downsample_size)
     if zarr_path.exists():
         if not options.overwrite:
             raise FileExistsError(f"Refusing to overwrite existing training Zarr: {zarr_path}")
@@ -373,7 +402,15 @@ def _create_training_zarr(
             serializer=serializer,
             compressors=compressors,
         )
-        raw["images_ds"].attrs.update({"format": "gray", "resolution": [ds_h, ds_w]})
+        transform = _direct_resize_transform((int(height), int(width)), (ds_h, ds_w))
+        raw["images_ds"].attrs.update(
+            {
+                "format": "gray",
+                "resolution": [ds_h, ds_w],
+                "source_to_stored_transform": transform,
+            }
+        )
+        raw.attrs["downsample_transform"] = transform
     raw.create_array(
         "original_frame_indices",
         data=np.asarray(selected["parent_frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64),
@@ -623,6 +660,8 @@ def materialize_training_frame_selection(
         raise ValueError("Selected acquisition frames must be unique and nonnegative")
     if not pixel_contract or frame_decoder is None:
         raise ValueError("Explicit frame provider and pixel contract are required")
+    # Before anything is created: a frame that 640x640 would stretch is refused.
+    transform = _direct_resize_transform(frame_shape, (640, 640))
     raw = root.create_group("raw_video")
     raw.attrs.update(
         original_resolution=list(frame_shape), imported_frame_count=selected.num_rows,
@@ -639,7 +678,9 @@ def materialize_training_frame_selection(
                      chunks=(1, 640, 640), dtype=np.uint8,
                      serializer=serializer, compressors=compressors)
     raw["images_ds"].attrs.update(format="gray", resolution=[640,640],
-                                 resize_method="opencv_INTER_AREA", source="images_full")
+                                 resize_method=RESIZE_INTERPOLATION, source="images_full",
+                                 source_to_stored_transform=transform)
+    raw.attrs["downsample_transform"] = transform
     raw.create_array("original_frame_indices", data=np.asarray(parent_frames,dtype=np.int64))
     result = _write_frames(root, selected, frame_shape=frame_shape,
                            options=ClippedTrainingOptions(chunk_size=1),

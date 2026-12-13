@@ -82,8 +82,10 @@ class UnifiedH5Admission:
     unverified_phototaxis_step_starts: int = 0
     # Calibration imaging v1 (agent-contracts #150/#151): sorted, distinct
     # codes for values admitted but flagged (placement_check / dish instance
-    # check not done). In the claims only when non-empty, like the two above,
-    # so the claims of every recording admitted before are unchanged.
+    # check not done), and admission revision 8's
+    # protocol_chaser_count_semantic_differs under older bindings
+    # (agent-contracts #155). In the claims only when non-empty, like the two
+    # above, so the claims of every recording admitted before are unchanged.
     admission_flags: tuple[str, ...] = ()
 
     def manifest_claims(self):
@@ -165,8 +167,9 @@ def validate_artifact(
     validate_subject_declaration(h5)
     binding = validate_capacity_preflight(h5)
     # Revision 8's chaser count cap, before the protocol contract so a v7
-    # file names the count rather than a trial index schema refusal.
-    validate_chaser_count_cap(h5, binding)
+    # file names the count rather than a trial index schema refusal. Under
+    # older bindings it returns semantic_differs as a flag (agent-contracts #155).
+    chaser_flags = validate_chaser_count_cap(h5, binding)
     validate_table_relations(h5, integrity.table_descriptors)
     correspondence = validate_component_correspondence(h5)
     snapshot, execution = validate_protocol(
@@ -239,5 +242,5 @@ def validate_artifact(
             **overlay.get("producer_defects", {}),
         },
         unverified_phototaxis_step_starts=phototaxis.get("unverified_step_start_rows", 0),
-        admission_flags=tuple(admission_flags),
+        admission_flags=tuple(sorted({*admission_flags, *chaser_flags})),
     )

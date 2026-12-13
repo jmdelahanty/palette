@@ -349,3 +349,31 @@ def test_box_mapping_agrees_with_where_the_pixels_actually_go(
     # The naive mapping (scale and pad only) is measurably wrong.
     naive_x = centre_x / 7.050000190734863
     assert abs(naive_x - found_x) == pytest.approx(0.5 - 0.5 / 7.05, abs=0.03)
+
+
+def test_direct_resize_aspect_check_is_exact() -> None:
+    from fisheye.shared.zarr.training_image_storage import (
+        direct_resize_preserves_aspect,
+        require_direct_resize_preserves_aspect,
+        require_proven_training_image_recipe,
+    )
+
+    assert direct_resize_preserves_aspect((4512, 4512), (640, 640))
+    assert direct_resize_preserves_aspect((1080, 1920), (360, 640))
+    assert not direct_resize_preserves_aspect((1792, 4512), (640, 640))
+    # One pixel off is a different shape: there is no tolerance.
+    assert not direct_resize_preserves_aspect((1080, 1920), (360, 641))
+    require_direct_resize_preserves_aspect((4512, 4512), (640, 640), writer="A writer")
+    with pytest.raises(ValueError, match="A writer would stretch a 1792x4512"):
+        require_direct_resize_preserves_aspect(
+            (1792, 4512), (640, 640), writer="A writer"
+        )
+    with pytest.raises(ValueError, match="positive"):
+        direct_resize_preserves_aspect((0, 5), (2, 2))
+    # The rig recipe has not reproduced an Orange fixture yet.
+    with pytest.raises(ValueError, match="has not yet reproduced"):
+        require_proven_training_image_recipe(
+            "rig_detector_letterbox_v1", writer="A writer"
+        )
+    with pytest.raises(ValueError, match="Unknown training image recipe"):
+        require_proven_training_image_recipe("made_up", writer="A writer")

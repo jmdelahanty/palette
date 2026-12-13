@@ -24,8 +24,11 @@ from fisheye.shared.zarr_helpers import (
 )
 from fisheye.shared.zarr.training_image_storage import (
     SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
+    TRAINING_IMAGE_RECIPES,
+    require_proven_training_image_recipe,
     sampled_training_downsample_transform,
     sampled_training_image_chunk_shape,
+    training_image_transform_v2,
 )
 from fisheye.utils.import_sampled_training_pynvvc import (
     SampledTrainingImportResult,
@@ -82,8 +85,13 @@ def validate_sampled_training_base(
     source_frame_count: int,
     frame_step: int,
     skip_tail_frames: int,
+    allow_unproven_recipe: bool = False,
 ) -> dict[str, Any]:
-    """Validate the exact mutable base surface and its physical access units."""
+    """Validate the exact mutable base surface and its physical access units.
+
+    ``allow_unproven_recipe`` exists for scratch checks of a recipe that has
+    not yet reproduced its producer's fixture. Publication never sets it.
+    """
 
     archive = Path(path).expanduser().resolve()
     root = open_zarr_group_direct(archive, mode="r")
@@ -134,12 +142,36 @@ def validate_sampled_training_base(
         raise ValueError("raw_video/downsample_method must be declared.")
     if "downsample_preserve_aspect" not in raw.attrs:
         raise ValueError("raw_video/downsample_preserve_aspect must be declared.")
-    expected_transform = sampled_training_downsample_transform(
-        source_hw=full.shape[1:],
-        target_hw=downsampled.shape[1:],
-        method=downsample_method,
-        preserve_aspect=bool(raw.attrs.get("downsample_preserve_aspect")),
-    )
+    recipe_id = raw.attrs.get("downsample_recipe_id")
+    if recipe_id is not None:
+        # A registered recipe: the transform is the recipe's own v2 document
+        # for these shapes, and a published base needs a proven recipe.
+        if str(recipe_id) not in TRAINING_IMAGE_RECIPES:
+            raise ValueError(f"Unknown training image recipe {recipe_id!r}.")
+        if not allow_unproven_recipe:
+            require_proven_training_image_recipe(
+                str(recipe_id), writer="Sampled training base publication"
+            )
+        recipe = TRAINING_IMAGE_RECIPES[str(recipe_id)]
+        if downsample_method != recipe.interpolation or not bool(
+            raw.attrs.get("downsample_preserve_aspect")
+        ):
+            raise ValueError(
+                "raw_video downsample_method/downsample_preserve_aspect do not "
+                f"match training image recipe {recipe_id!r}."
+            )
+        expected_transform = training_image_transform_v2(
+            source_hw=full.shape[1:],
+            target_hw=downsampled.shape[1:],
+            recipe_id=str(recipe_id),
+        )
+    else:
+        expected_transform = sampled_training_downsample_transform(
+            source_hw=full.shape[1:],
+            target_hw=downsampled.shape[1:],
+            method=downsample_method,
+            preserve_aspect=bool(raw.attrs.get("downsample_preserve_aspect")),
+        )
     if raw.attrs.get("downsample_transform") != expected_transform:
         raise ValueError(
             "raw_video/downsample_transform does not match the persisted image shapes."

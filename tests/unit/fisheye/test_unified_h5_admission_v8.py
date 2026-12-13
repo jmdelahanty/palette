@@ -37,7 +37,8 @@ from fisheye.shared.protocol_semantic_contract import (
     chaser_role_intake_errors,
     validate_protocol_semantic_snapshot,
 )
-from fisheye.shared.unified_h5 import UnifiedH5ContractError
+import fisheye.shared.unified_h5.admission as admission_module
+from fisheye.shared.unified_h5 import UnifiedH5ContractError, validate_unified_h5_artifact
 from fisheye.shared.unified_h5.chaser_role_v7 import (
     event_classes,
     semantic_policy,
@@ -62,6 +63,7 @@ from fisheye.shared.unified_h5.video_overlay import (
     validate_sham_ring_mask,
     validate_video_overlay_states,
 )
+from tests.unit.fisheye.unified_h5_fixtures import emit_fixture, receipt_for
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 V7_H5 = FIXTURES / "citrus_semantic_v7_h5"
@@ -548,8 +550,9 @@ def test_the_three_count_codes_under_sham_ring_v1(tmp_path):
 
 
 def test_older_bindings_enforce_only_the_cap_of_16(tmp_path):
-    """Jeremy (2026-12-01) decided more than 16 refuses; unknown and
-    semantic_differs on older bindings wait for the census and his decision."""
+    """Jeremy (2026-12-01) decided more than 16 refuses; (2026-12-05) unknown
+    is not refused on older bindings; (2026-12-08, agent-contracts #155)
+    semantic_differs on older bindings is admitted and flagged."""
 
     many = _unzip(V7_H5 / ADMITTED, tmp_path / "many.h5")
     _edit_json(many, TRIAL_INDEX, lambda i: _chasers(i).extend([_chasers(i)[0]] * 15))
@@ -557,15 +560,98 @@ def test_older_bindings_enforce_only_the_cap_of_16(tmp_path):
              lambda h5: validate_chaser_count_cap(h5, VIDEO_OVERLAY))
     sixteen = _unzip(V7_H5 / ADMITTED, tmp_path / "sixteen.h5")
     _edit_json(sixteen, TRIAL_INDEX, lambda i: _chasers(i).extend([_chasers(i)[0]] * 14))
-    with h5py.File(sixteen, "r") as h5:
-        validate_chaser_count_cap(h5, VIDEO_OVERLAY)
     unknown = _unzip(V7_H5 / ADMITTED, tmp_path / "unknown.h5")
     _edit_json(unknown, TRIAL_INDEX, lambda i: i["steps"][0]["features"].pop("chasers"))
-    differs = _unzip(V7_H5 / ADMITTED, tmp_path / "differs.h5")
-    _edit_json(differs, SEMANTIC, lambda s: s["identity"]["steps"][0]["parameters"].update(type="none"))
-    for path in (unknown, differs):
+    admitted = _unzip(V7_H5 / ADMITTED, tmp_path / "admitted.h5")
+    # The 16-chaser step's semantic step still names 4: admitted, flagged.
+    for path, flags in ((admitted, ()), (sixteen, (DIFFERS,)), (unknown, ())):
         with h5py.File(path, "r") as h5:
-            validate_chaser_count_cap(h5, VIDEO_OVERLAY)
+            assert validate_chaser_count_cap(h5, VIDEO_OVERLAY) == flags, path.name
+    with h5py.File(admitted, "r") as h5:
+        assert validate_chaser_count_cap(h5, SHAM_RING) == ()
+
+
+DIFFERS = "protocol_chaser_count_semantic_differs"
+
+SEMANTIC_DIFFERS_CHANGES = {
+    "fewer": lambda s: s["identity"]["steps"][0]["parameters"]["chasers"].pop(),
+    "untyped": lambda s: s["identity"]["steps"][0]["parameters"].update(type="none"),
+    "no_parameters": lambda s: s["identity"]["steps"][0].pop("parameters"),
+    "chasers_not_a_list": lambda s: s["identity"]["steps"][0]["parameters"].update(chasers=None),
+    "no_identity_steps": lambda s: s["identity"].pop("steps"),
+    "too_few_steps": lambda s: s["identity"].update(steps=[]),
+}
+
+
+@pytest.mark.parametrize("change", SEMANTIC_DIFFERS_CHANGES.values(), ids=SEMANTIC_DIFFERS_CHANGES)
+def test_semantic_differs_is_a_flag_under_older_bindings(tmp_path, change):
+    """The same test as under sham_ring_v1: refused there, flagged once here."""
+
+    path = _unzip(V7_H5 / ADMITTED, tmp_path / "differs.h5")
+    _edit_json(path, SEMANTIC, change)
+    with h5py.File(path, "r") as h5:
+        assert validate_chaser_count_cap(h5, VIDEO_OVERLAY) == (DIFFERS,)
+    _refuses(path, DIFFERS, lambda h5: validate_chaser_count_cap(h5, SHAM_RING))
+
+
+def test_semantic_differs_on_two_steps_is_flagged_once(tmp_path):
+    path = _variant(tmp_path, "admitted_v7_two_chaser_steps")
+
+    def both(semantic):
+        for step in semantic["identity"]["steps"][:2]:
+            step["parameters"]["chasers"].pop()
+
+    _edit_json(path, SEMANTIC, both)
+    with h5py.File(path, "r") as h5:
+        assert validate_chaser_count_cap(h5, VIDEO_OVERLAY) == (DIFFERS,)
+    _refuses(path, f"{DIFFERS}:step=0", lambda h5: validate_chaser_count_cap(h5, SHAM_RING))
+
+
+def test_an_unknown_count_is_not_tested_against_the_semantic_step(tmp_path):
+    path = _unzip(V7_H5 / ADMITTED, tmp_path / "unknown.h5")
+    _edit_json(path, TRIAL_INDEX, lambda i: i["steps"][0]["features"].pop("chasers"))
+    _edit_json(path, SEMANTIC, SEMANTIC_DIFFERS_CHANGES["fewer"])
+    with h5py.File(path, "r") as h5:
+        assert validate_chaser_count_cap(h5, VIDEO_OVERLAY) == ()
+
+
+def test_more_than_16_still_refuses_before_any_flag_under_older_bindings(tmp_path):
+    path = _unzip(V7_H5 / ADMITTED, tmp_path / "many.h5")
+    _edit_json(path, TRIAL_INDEX, lambda i: _chasers(i).extend([_chasers(i)[0]] * 15))
+    _refuses(path, "protocol_chaser_count_exceeds_rendered_16:step=0:chasers=17",
+             lambda h5: validate_chaser_count_cap(h5, VIDEO_OVERLAY))
+
+
+def test_without_the_semantic_dataset_older_bindings_raise_no_flag(tmp_path):
+    """The protocol contract refuses that file; the count cap leaves it to it."""
+
+    path = _unzip(V7_H5 / ADMITTED, tmp_path / "no_semantic.h5")
+    with h5py.File(path, "r+") as h5:
+        del h5[SEMANTIC]
+        assert validate_chaser_count_cap(h5, VIDEO_OVERLAY) == ()
+    _refuses(path, f"missing_json_dataset:{SEMANTIC}", lambda h5: validate_chaser_count_cap(h5, SHAM_RING))
+
+
+def test_admission_merges_the_chaser_flag_with_the_calibration_flags(tmp_path, monkeypatch):
+    """Sorted and distinct, in the claims only when non-empty (agent-contracts #155)."""
+
+    calibration = ["imaging_configuration_dish_instance_check_not_done",
+                   "imaging_configuration_placement_check_not_done"]
+    monkeypatch.setattr(admission_module, "validate_chaser_count_cap", lambda h5, binding: (DIFFERS,))
+    monkeypatch.setattr(admission_module, "validate_calibration_imaging", lambda h5, policy: list(calibration))
+    path = emit_fixture(tmp_path, "base")
+    with h5py.File(path, "r") as h5:
+        result = validate_unified_h5_artifact(h5, source_h5=path, finalization_receipt=receipt_for("base"))
+    expected = sorted([*calibration, DIFFERS])
+    assert result.admission_flags == tuple(expected)
+    assert result.manifest_claims()["admission_flags"] == expected
+
+
+def test_the_base_fixture_admission_raises_no_chaser_flag(tmp_path):
+    path = emit_fixture(tmp_path, "base")
+    with h5py.File(path, "r") as h5:
+        result = validate_unified_h5_artifact(h5, source_h5=path, finalization_receipt=receipt_for("base"))
+    assert DIFFERS not in result.admission_flags
 
 
 # --- protocol-identity-intake's two positives ---------------------------------

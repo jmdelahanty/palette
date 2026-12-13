@@ -152,6 +152,9 @@ def pytest_configure(config: pytest.Config) -> None:
     # Not created: code that opens the default store only when it exists finds
     # nothing, and code that opens it regardless gets an empty temporary store.
     os.environ["PALETTE_LABELING_STORE_PATH"] = str(session_dir / "labeling_work.sqlite")
+    # Labeling emails read the operator's fixed-server roster; tests must not
+    # pick up the real one from the home directory.
+    os.environ["PALETTE_LABELING_FIXED_ROSTER"] = str(session_dir / "labeling_fixed_servers.tsv")
     sqlite3.connect = _guarded_connect  # type: ignore[assignment]
 
 
