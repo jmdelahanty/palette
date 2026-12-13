@@ -10,7 +10,8 @@
     "uniform_luminance": "A uniform field (solid black or gray) for the whole protocol; baseline behaviour.",
     "visual_noise": "Full-field dynamic noise (snow).",
     "visual_battery": "A sequence of classic visual stimuli: gratings, looming dot, flashes, OMR.",
-    "feeding": "Feeding assay."
+    "feeding": "Feeding assay.",
+    "free_swimming": "Long freely swimming recordings with no stimulus protocol (registry behavior_mode 'free')."
   },
   "assignments": [
     {"protocol_name": "Batman", "assay_family": "chaser", "assay_role": "experimental"},
@@ -39,6 +40,8 @@
     {"protocol_name": "snow_1h", "assay_family": "visual_noise", "assay_role": "experimental"},
     {"protocol_name": "DefaultScreen", "assay_family": "visual_battery", "assay_role": "experimental"},
     {"protocol_name": "Blindfish_Flash_OMR_Loom", "assay_family": "visual_battery", "assay_role": "experimental"},
-    {"protocol_name": "Feeding", "assay_family": "feeding", "assay_role": "experimental"}
+    {"protocol_name": "Feeding", "assay_family": "feeding", "assay_role": "experimental"},
+    {"protocol_name": "sleepyfish", "assay_family": "free_swimming", "assay_role": "experimental", "note": "Sets of long-term freely swimming recordings (Jeremy, 2026-12-13)."},
+    {"protocol_name": "sickyfish", "assay_family": "free_swimming", "assay_role": "experimental", "note": "Probably freely swimming (Jeremy unsure, 2026-12-13); registry behavior_mode is 'free'."}
   ]
 }
