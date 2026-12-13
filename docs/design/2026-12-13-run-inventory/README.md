@@ -1,6 +1,6 @@
 # Run inventory: per-run tables in the registry, and a "find recordings + how processed" demo
 
-- **Status:** draft.
+- **Status:** accepted 2026-12-13 (see the decision log).
 - **Owner:** palette-registry-api-service session, for the user. Last reviewed 2026-12-13.
 - **Requested by:** the user, 2026-12-13, for a talk on Tuesday 2026-12-15. The talk should show a query such as "show me all 7 dpf AB fish that had a chaser protocol", with each recording's stage completion. A stretch goal is a link that opens the recording in Fileglancer.
 - **Builds on:**
@@ -109,7 +109,7 @@ Every cross-recording question about processing therefore needs an ad hoc disk s
 
 It joins to `recording_discovery` on `recording_id`.
 
-### Fileglancer links
+### Fileglancer links (deferred, 2026-12-13)
 
 Fileglancer's browse route is `<host>/browse/<file-share name>/<subpath>`, from `frontend/src/App.tsx` (`browse/:fspName/*`).
 - File-share names come from Janelia's file-share configuration, so Palette cannot derive them.
@@ -137,36 +137,39 @@ Fileglancer's browse route is `<host>/browse/<file-share name>/<subpath>`, from 
 | goodbatbadbat | 28 |
 | chaser_contrast_pilot dot0, dot20, dot27, sham | 8 each |
 
-### Freshness
+### Freshness: event-driven, no periodic full scan
 
-The user has not decided this yet; it is open question 1.
+The user decided on 2026-12-13 that a periodic scan of every zarr is not acceptable.
 
-| option | how | cost and risk |
-|---|---|---|
-| A. Scheduled rescan | cron on ws1 runs `scan --all --apply`, e.g. hourly | 30 s per run, one writer, no change to stage code. The view can be up to an hour stale. |
-| B. Rescan at stage completion | the stage-completion path rescans its dataset | always current, but touches every stage's publish path, and a scan failure must never fail a stage |
-| C. Both | B for freshness, A as the backstop | most work |
+The scanner's unit of work is **one dataset**. One zarr is about 10–40 small `zarr.json` reads, with no array data. Three things trigger it:
 
-**Recommendation: A now, B later.** A gives a live view of a running pipeline within the hour, adds no new failure mode to stage code, and can be built and observed separately.
+1. **At stage completion.**
+   - `fisheye.registry.stage_complete` is already the per-stage registry hook. Detection, crop, pose, refinement, arena assignment and others call it, and it writes `recording_step_status` today.
+   - After its existing writes, it rescans that one dataset and replaces its inventory rows.
+   - The rescan obeys the same `REGISTRY_WRITES_DISABLED_ENV` switch.
+   - It **fails open**: a scan error is logged and recorded as a `zarr_run_scans` row with `scan_status='error'`, and it never fails the stage.
+   - The cluster finalize path, `clipped_inference_registry_finalize` → `reconcile_dataset_from_root`, gets the same call.
+2. **At intake registration.** A newly registered recording is scanned once.
+3. **On request.** Use `scan --recording NAME`, or `--dataset ID`, when work landed without the hook. Examples: analysis campaigns, or the 12-02 bbox re-run, which wrote runs without calling `stage_complete`. The fact that `recording_step_status` has been stale since 2026-09-26 shows how much work bypasses the hook today.
 
-## Plan for Tuesday
+A **single full scan** runs once at deployment to seed the tables. It reads about 6,000 metadata files across 515 zarrs, roughly 30–60 s. After that, nothing scans everything on a timer.
 
-Migrations 085 and 086 will not be on the live registry by Tuesday. 085 is a draft awaiting review, CI and PR-monitor, and merging deploys it through auto-repin. So:
+`zarr_run_scans.scanned_utc` per dataset makes staleness visible. A family whose `zarr.json` mtime is newer than its scan can later be flagged cheaply on request, without a timer.
 
-1. **Demo on a snapshot, not live.**
-   - Take a backup with `scripts/backup_palette_registry.sh`.
-   - Copy it to `/groups/johnson/johnsonlab/jeremy/scratch/registry_demo_20261215/`.
-   - Open it with `Registry()`, which migrates 084 → 086 on the copy.
-   - Apply the reviewed assignment file to the copy.
-   - Run `run_inventory scan --all --apply --registry <copy>`.
-   - Serve Datasette `--immutable` on the copy.
+## Plan for Tuesday: on `main`
 
-   The live registry is not touched. The page shows the snapshot time.
-2. **Split the work.**
-   - **Parallel agent:** the migration-086 tables, the mixin, the scanner CLI and its tests, on a branch stacked on #545, in its own worktree.
-   - **This session:** the two views, the Fileglancer link, the canned query, the snapshot build, and the skill update.
-   - The interface between them is the column lists above.
-3. **Rehearse** on the snapshot on Monday: the form, one recording drill-down, one agent question.
+The user decided on 2026-12-13 to merge rather than demo on a snapshot.
+
+1. **#545 (migration 085).**
+   - The assignment file is marked `reviewed`, which needs the user's word.
+   - Required CI must be green.
+   - PR-monitor merges it.
+   - Deploying to the live registry follows the normal re-pin path, and needs the user's word.
+2. **Run inventory PR (migration 086), stacked on #545.**
+   - **Parallel agent:** tables, mixin, per-dataset scanner, CLI, tests.
+   - **This session:** the `stage_complete` hook, intake hook, views, canned query, and the skill update.
+3. **After deployment:** one seeding scan, `scan --all --apply`, on the live registry. This writes only the three new tables, and needs the user's word and a backup first.
+4. **Rehearse on Monday:** the Datasette form, one recording drill-down, and one agent question.
 
 ## Tests the build must include
 
@@ -186,11 +189,13 @@ Migrations 085 and 086 will not be on the live registry by Tuesday. 085 is a dra
 
 ## Open questions for the user
 
-1. **Freshness:** A (hourly cron), B (at stage completion), or C (both)?
-2. **Fileglancer:** paste one Fileglancer URL for any folder under `/groups/johnson/johnsonlab`.
-3. **Demo:** is a snapshot of the registry acceptable for Tuesday, rather than the live one?
-4. **Stage columns:** are the 14 listed under "Views" the right set for the talk?
+None blocking. Fileglancer links are deferred.
 
 ## Decision log
 
 - 2026-12-13: drafted. The demo uses AB, not Casper. Casper fish appear only in the 2026-01-28 recordings, as the user confirmed.
+- 2026-12-13, user decisions:
+  - Land on `main`, not a snapshot.
+  - No periodic full scan; freshness is event-driven, as above.
+  - Fileglancer links are deferred.
+  - The 14 stage columns are accepted.
