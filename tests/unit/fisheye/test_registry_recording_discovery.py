@@ -229,7 +229,7 @@ def test_migration_085_upgrades_an_084_registry_without_touching_rows(tmp_path: 
     # Roll the registry back to 084: drop 085's objects and its version row.
     registry.conn.execute("DROP VIEW recording_discovery;")
     registry.conn.execute("DROP TABLE protocol_assay_assignments;")
-    registry.conn.execute("DELETE FROM schema_version WHERE version = 85;")
+    registry.conn.execute("DELETE FROM schema_version WHERE version >= 85;")
     registry.conn.execute("PRAGMA user_version = 84;")
     registry.conn.commit()
     registry.close()

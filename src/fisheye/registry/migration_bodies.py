@@ -9556,3 +9556,22 @@ class RegistryMigrationMixin:
         self.conn.execute("DROP VIEW IF EXISTS recording_discovery;")
         if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
             self.conn.execute(recording_discovery_sql())
+
+    def _migration_086_run_inventory(self) -> None:
+        """Run inventory: one row per Zarr run, run family and dataset scan.
+
+        Adds ``zarr_run_scans``, ``zarr_run_families`` and ``zarr_runs``, empty
+        until ``python -m fisheye.registry.run_inventory scan --apply`` (or
+        ``rescan_dataset``) writes a dataset's scan
+        (:mod:`fisheye.registry.run_inventory` owns the SQL and the only
+        writer). The rows project the analysis Zarrs' run metadata; completion
+        follows ``fisheye.shared.zarr_run_completion``. Additive: three new
+        empty tables and their indexes; no existing table changes meaning.
+        """
+
+        from .run_inventory import RUN_INVENTORY_INDEX_SQL, RUN_INVENTORY_TABLE_SQL
+
+        if not self._table_exists("datasets"):
+            return
+        for statement in RUN_INVENTORY_TABLE_SQL + RUN_INVENTORY_INDEX_SQL:
+            self.conn.execute(statement)
