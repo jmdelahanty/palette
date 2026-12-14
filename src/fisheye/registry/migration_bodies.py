@@ -9565,13 +9565,23 @@ class RegistryMigrationMixin:
         ``rescan_dataset``) writes a dataset's scan
         (:mod:`fisheye.registry.run_inventory` owns the SQL and the only
         writer). The rows project the analysis Zarrs' run metadata; completion
-        follows ``fisheye.shared.zarr_run_completion``. Additive: three new
-        empty tables and their indexes; no existing table changes meaning.
+        follows ``fisheye.shared.zarr_run_completion``. Also adds the views
+        ``recording_stage_runs`` and ``recording_processing``
+        (:mod:`fisheye.registry.run_inventory.views`), which read
+        ``recording_overview``; a later migration that redefines it must
+        recreate them. Additive: three new empty tables, their indexes and
+        two new views; no existing table changes meaning.
         """
 
         from .run_inventory import RUN_INVENTORY_INDEX_SQL, RUN_INVENTORY_TABLE_SQL
+        from .run_inventory.views import VIEW_DEPENDENCIES, VIEW_SQL
 
         if not self._table_exists("datasets"):
             return
         for statement in RUN_INVENTORY_TABLE_SQL + RUN_INVENTORY_INDEX_SQL:
             self.conn.execute(statement)
+        for view_name, _ in VIEW_SQL:
+            self.conn.execute(f"DROP VIEW IF EXISTS {view_name};")
+        if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
+            for _, statement in VIEW_SQL:
+                self.conn.execute(statement)

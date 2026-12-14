@@ -199,3 +199,21 @@ None blocking. Fileglancer links are deferred.
   - No periodic full scan; freshness is event-driven, as above.
   - Fileglancer links are deferred.
   - The 14 stage columns are accepted.
+- 2026-12-13, as built (migration 086, branch `agent/palette/run-inventory-20261213`):
+  - **Tables and scanner:** as designed, with these additions:
+    - Run scopes (`provider`, `offline`) become their own families.
+    - Stage mapping adds the `STAGE_RUN_PARENTS` aliases (`tracking_runs` → tracks, `background_runs` → background).
+    - A post-cutover parent with no epoch is treated as strict.
+  - **Stage-completion hook:** runs after the status transaction, outside the writer lock, and fails open.
+    - On failure it prints a warning and **keeps the dataset's previous inventory**. It does not write an `error` scan row, because replacing a good inventory with an empty one on a transient failure loses information.
+    - It is skipped when `REGISTRY_WRITES_DISABLED_ENV=1` and when the registry predates 086.
+  - **Intake hook deferred:**
+    - Intake registers through the shadow-publication gateway on the live intake deployment.
+    - A newly imported recording has almost no runs.
+    - Until then, `scan --recording NAME --apply` covers new recordings.
+  - **Stage-column states in `recording_processing`:**
+    - The selected run, `<run> (complete, not selected)`, `<n> complete runs, none selected`, `no complete run`, or NULL.
+    - Naming a sole complete run describes the zarr; it selects nothing.
+  - **Measured on a copy of the live registry:**
+    - Scanning 494 datasets took about 65 s.
+    - AB + 7 dpf + chaser returns 120 recordings in 0.16 s through `recording_discovery ⋈ recording_processing`.

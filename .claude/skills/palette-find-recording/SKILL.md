@@ -13,6 +13,13 @@ gives queries that were run against the live registry, and lists the traps.
 Written 2026-12-09 against registry schema 84, main `37f458db`. Every query
 below was run read-only against the live registry that day.
 
+**Check `pragma user_version` first.** From schema 85 the view
+`recording_discovery` answers recipes 1–3 in one row per recording (species,
+dpf, line, fish ids, protocol, assay family and role, video or clip-index
+paths). From schema 86, `recording_processing` and `recording_stage_runs`
+answer "how has this recording been processed" (recipe 6). On an older schema,
+use the recipes below as written.
+
 ## Rules
 
 - **Registry:** `/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite`.
@@ -227,6 +234,55 @@ grep -oE '"(species|dpf_at_acquisition|line_strain|protocol_name)"\s*:\s*[^,}]{0
 
 If a folder declares no species, say so. Do not guess it from the date or rig.
 
+## Recipe 6: how has a recording been processed (schema 86+)
+
+The run inventory projects every analysis zarr's run metadata into
+`zarr_run_scans`, `zarr_run_families` and `zarr_runs`. A recording is
+rescanned when a stage completes through `stage_complete`; nothing rescans
+everything on a timer. So **always report `inventory_scanned_utc`**, and if
+work may have landed since then without the hook (analysis campaigns, cluster
+jobs with registry writes disabled), say so. Do not run the scanner yourself:
+`--apply` writes the registry and needs Jeremy's word. The dry run is
+read-only: `scripts/py -m fisheye.registry.run_inventory scan --recording NAME`.
+
+One row per recording, one column per stage:
+
+```sql
+SELECT d.recording_name, d.protocol_name, d.assay_role,
+       p.stages_with_complete_run, p.detect, p.keypoints, p.subject_masks,
+       p.subject_shape, p.body_frame, p.track_kinematics, p.swim_bouts,
+       p.inventory_scanned_utc
+FROM recording_discovery d
+JOIN recording_processing p ON p.recording_id = d.recording_id
+WHERE d.line_strain LIKE 'AB%' AND d.dpf_at_acquisition = 7
+  AND d.assay_family = 'chaser';
+```
+
+Reading a stage column:
+
+| value | meaning |
+|---|---|
+| a run name | the family selector names this run (`authoritative_run`, else `latest_complete`, else `latest`) |
+| `<run> (complete, not selected)` | the only complete run; no selector names it |
+| `<n> complete runs, none selected` | several complete runs and no selector: say which one a consumer would use is undecided |
+| `no complete run` | runs exist, none complete |
+| NULL | no runs for that stage |
+
+"Selected" is the family selector, **not** a scientific acceptance or
+authority claim. Never pick a run for the user from several unselected ones.
+
+Every run of one recording (families with no pipeline stage, such as the
+chaser analyses, have `stage_key` NULL):
+
+```sql
+SELECT family_path, stage_key, selected_run, complete_run_count, run_count
+FROM recording_stage_runs WHERE recording_name = :name ORDER BY family_path;
+-- run names and completion: zarr_runs WHERE dataset_id = <dataset_id>
+```
+
+"Which recordings have tail splines" is `p.subject_shape IS NOT NULL`;
+"masks" is `p.refined_subject_masks` or `p.subject_masks`.
+
 ## Answering a colleague
 
 Give:
@@ -238,8 +294,8 @@ Give:
 4. What you excluded or could not decide (controls, unregistered folders,
    NULL species, missing video rows), as a separate list.
 
-Known gaps, for whoever improves this: there is no discovery view joining
-subject, assay and video paths in one row; `query.py` has no `--species`
+Known gaps, for whoever improves this: before schema 85 there is no discovery
+view joining subject, assay and video paths in one row; `query.py` has no `--species`
 filter and opens the registry read-write; species is free text with no index;
 the discovery view ignores MZB corrections; stimulus/chaser extraction does
 not run for unified recordings.

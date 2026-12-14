@@ -6,8 +6,8 @@
 ## Summary
 
 - Tables: `72`
-- Views: `60`
-- Total columns: `3513`
+- Views: `62`
+- Total columns: `3549`
 
 ## Tables
 
@@ -9711,6 +9711,127 @@ CREATE VIEW recording_overview AS
             LEFT JOIN ce ON ce.dataset_id = acq.dataset_id
 ```
 
+### `recording_processing`
+
+#### Columns
+
+SQLite-inferred view affinities are intentionally omitted because they vary across SQLite releases.
+
+| Column | Type | Nullable | PK | Default |
+|---|---|---|---|---|
+| `recording_id` | `` | yes | no | `` |
+| `recording_name` | `` | yes | no | `` |
+| `protocol_name` | `` | yes | no | `` |
+| `dataset_id` | `` | yes | no | `` |
+| `inventory_scan_status` | `` | yes | no | `` |
+| `inventory_scanned_utc` | `` | yes | no | `` |
+| `stages_with_complete_run` | `` | yes | no | `` |
+| `detect` | `` | yes | no | `` |
+| `refined_detect` | `` | yes | no | `` |
+| `keypoints` | `` | yes | no | `` |
+| `refined_keypoints` | `` | yes | no | `` |
+| `subject_masks` | `` | yes | no | `` |
+| `refined_subject_masks` | `` | yes | no | `` |
+| `subject_shape` | `` | yes | no | `` |
+| `body_frame` | `` | yes | no | `` |
+| `tracks` | `` | yes | no | `` |
+| `track_kinematics` | `` | yes | no | `` |
+| `swim_bouts` | `` | yes | no | `` |
+| `stimulus` | `` | yes | no | `` |
+| `stimulus_epochs` | `` | yes | no | `` |
+| `arena_geometry_selection` | `` | yes | no | `` |
+
+#### Definition
+
+```sql
+CREATE VIEW recording_processing AS
+WITH stage_rollup AS (
+    SELECT
+        f.dataset_id,
+        COALESCE(f.stage_id, CASE WHEN f.family_path = 'analysis/body_frame_runs' THEN 'body_frame' END) AS stage_key,
+        GROUP_CONCAT(DISTINCT f.selected_run) AS selected,
+        SUM(f.complete_run_count) AS complete_runs,
+        SUM(f.run_count) AS runs
+    FROM zarr_run_families f
+    WHERE COALESCE(f.stage_id, CASE WHEN f.family_path = 'analysis/body_frame_runs' THEN 'body_frame' END) IN ('detect', 'refined_detect', 'keypoints', 'refined_keypoints', 'subject_masks', 'refined_subject_masks', 'subject_shape', 'body_frame', 'tracks', 'track_kinematics', 'swim_bouts', 'stimulus', 'stimulus_epochs', 'arena_geometry_selection')
+    GROUP BY f.dataset_id, stage_key
+),
+complete_named AS (
+    SELECT
+        r.dataset_id,
+        COALESCE(f.stage_id, CASE WHEN f.family_path = 'analysis/body_frame_runs' THEN 'body_frame' END) AS stage_key,
+        MIN(r.run_name) AS any_complete_run
+    FROM zarr_runs r
+    JOIN zarr_run_families f
+      ON f.dataset_id = r.dataset_id AND f.family_path = r.family_path
+    WHERE r.counts_as_complete = 1 AND COALESCE(f.stage_id, CASE WHEN f.family_path = 'analysis/body_frame_runs' THEN 'body_frame' END) IN ('detect', 'refined_detect', 'keypoints', 'refined_keypoints', 'subject_masks', 'refined_subject_masks', 'subject_shape', 'body_frame', 'tracks', 'track_kinematics', 'swim_bouts', 'stimulus', 'stimulus_epochs', 'arena_geometry_selection')
+    GROUP BY r.dataset_id, stage_key
+),
+stage_state AS (
+    SELECT
+        s.dataset_id,
+        s.stage_key,
+        s.complete_runs,
+        CASE
+            WHEN s.selected IS NOT NULL THEN s.selected
+            WHEN s.complete_runs = 1
+                THEN c.any_complete_run || ' (complete, not selected)'
+            WHEN s.complete_runs > 1
+                THEN s.complete_runs || ' complete runs, none selected'
+            WHEN s.runs > 0 THEN 'no complete run'
+        END AS state
+    FROM stage_rollup s
+    LEFT JOIN complete_named c
+      ON c.dataset_id = s.dataset_id AND c.stage_key = s.stage_key
+),
+pivot AS (
+    SELECT
+        dataset_id,
+        SUM(complete_runs > 0) AS stages_with_complete_run,
+        MAX(CASE WHEN stage_key = 'detect' THEN state END) AS detect,
+        MAX(CASE WHEN stage_key = 'refined_detect' THEN state END) AS refined_detect,
+        MAX(CASE WHEN stage_key = 'keypoints' THEN state END) AS keypoints,
+        MAX(CASE WHEN stage_key = 'refined_keypoints' THEN state END) AS refined_keypoints,
+        MAX(CASE WHEN stage_key = 'subject_masks' THEN state END) AS subject_masks,
+        MAX(CASE WHEN stage_key = 'refined_subject_masks' THEN state END) AS refined_subject_masks,
+        MAX(CASE WHEN stage_key = 'subject_shape' THEN state END) AS subject_shape,
+        MAX(CASE WHEN stage_key = 'body_frame' THEN state END) AS body_frame,
+        MAX(CASE WHEN stage_key = 'tracks' THEN state END) AS tracks,
+        MAX(CASE WHEN stage_key = 'track_kinematics' THEN state END) AS track_kinematics,
+        MAX(CASE WHEN stage_key = 'swim_bouts' THEN state END) AS swim_bouts,
+        MAX(CASE WHEN stage_key = 'stimulus' THEN state END) AS stimulus,
+        MAX(CASE WHEN stage_key = 'stimulus_epochs' THEN state END) AS stimulus_epochs,
+        MAX(CASE WHEN stage_key = 'arena_geometry_selection' THEN state END) AS arena_geometry_selection
+    FROM stage_state
+    GROUP BY dataset_id
+)
+SELECT
+    ro.recording_id,
+    ro.recording_name,
+    ro.protocol_name,
+    ro.acquisition_dataset_id AS dataset_id,
+    s.scan_status AS inventory_scan_status,
+    s.scanned_utc AS inventory_scanned_utc,
+    COALESCE(p.stages_with_complete_run, 0) AS stages_with_complete_run,
+    p.detect,
+    p.refined_detect,
+    p.keypoints,
+    p.refined_keypoints,
+    p.subject_masks,
+    p.refined_subject_masks,
+    p.subject_shape,
+    p.body_frame,
+    p.tracks,
+    p.track_kinematics,
+    p.swim_bouts,
+    p.stimulus,
+    p.stimulus_epochs,
+    p.arena_geometry_selection
+FROM recording_overview ro
+LEFT JOIN zarr_run_scans s ON s.dataset_id = ro.acquisition_dataset_id
+LEFT JOIN pivot p ON p.dataset_id = ro.acquisition_dataset_id
+```
+
 ### `recording_realtime_models`
 
 #### Columns
@@ -9903,6 +10024,54 @@ CREATE VIEW recording_runs AS
                 SUM(m.analysis_dataset_count) AS analysis_dataset_count
             FROM recording_run_members m
             GROUP BY m.session_uuid
+```
+
+### `recording_stage_runs`
+
+#### Columns
+
+SQLite-inferred view affinities are intentionally omitted because they vary across SQLite releases.
+
+| Column | Type | Nullable | PK | Default |
+|---|---|---|---|---|
+| `recording_id` | `` | yes | no | `` |
+| `recording_name` | `` | yes | no | `` |
+| `protocol_name` | `` | yes | no | `` |
+| `dataset_id` | `` | yes | no | `` |
+| `family_path` | `` | yes | no | `` |
+| `stage_id` | `` | yes | no | `` |
+| `stage_key` | `` | yes | no | `` |
+| `selected_run` | `` | yes | no | `` |
+| `selected_by` | `` | yes | no | `` |
+| `run_count` | `` | yes | no | `` |
+| `complete_run_count` | `` | yes | no | `` |
+| `latest_pending` | `` | yes | no | `` |
+| `authoritative_run` | `` | yes | no | `` |
+| `completion_epoch` | `` | yes | no | `` |
+| `scanned_utc` | `` | yes | no | `` |
+
+#### Definition
+
+```sql
+CREATE VIEW recording_stage_runs AS
+SELECT
+    ro.recording_id,
+    ro.recording_name,
+    ro.protocol_name,
+    f.dataset_id,
+    f.family_path,
+    f.stage_id,
+    COALESCE(f.stage_id, CASE WHEN f.family_path = 'analysis/body_frame_runs' THEN 'body_frame' END) AS stage_key,
+    f.selected_run,
+    f.selected_by,
+    f.run_count,
+    f.complete_run_count,
+    f.latest_pending,
+    f.authoritative_run,
+    f.completion_epoch,
+    f.scanned_utc
+FROM recording_overview ro
+JOIN zarr_run_families f ON f.dataset_id = ro.acquisition_dataset_id
 ```
 
 ### `recording_step_overview`
