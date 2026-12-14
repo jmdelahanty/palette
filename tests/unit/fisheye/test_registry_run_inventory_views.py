@@ -121,7 +121,7 @@ def test_stage_completion_refreshes_the_dataset_inventory(tmp_path: Path) -> Non
 
 
 def test_inventory_failure_never_fails_stage_completion_and_keeps_prior_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     registry, _ = _registry_with_recording(tmp_path)
     try:
@@ -136,6 +136,12 @@ def test_inventory_failure_never_fails_stage_completion_and_keeps_prior_rows(
         assert _emit(registry, console) is True
         assert "run inventory was not refreshed for dsA" in console.export_text()
         assert _processing(registry, "recA") == before
+
+        # Without a console the failure is still logged, never silent.
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="fisheye.registry.stage_complete"):
+            assert _emit(registry, None) is True
+        assert any("run inventory was not refreshed for dsA" in r.getMessage() for r in caplog.records)
     finally:
         registry.close()
 

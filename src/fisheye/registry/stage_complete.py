@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -26,6 +27,8 @@ from ..shared.run_provenance import CLI_RUN_PROVENANCE_ATTR
 from ..shared.run_provenance import RUN_PROVENANCE_ATTR
 from ..shared.run_provenance import validate_run_provenance
 from ..shared.zarr_run_completion import RUN_PROVENANCE_BYPASS_ATTR
+
+_LOGGER = logging.getLogger(__name__)
 from ..shared.zarr_run_completion import is_run_complete_in_parent
 from ..shared.zarr_run_completion import is_run_selector_eligible
 from ..shared.zarr_run_completion import requires_completion_provenance
@@ -348,9 +351,12 @@ def _refresh_run_inventory(
 ) -> None:
     """Rescan one dataset's run inventory after a stage publication; fail open.
 
-    Skipped when the registry has no inventory tables (before migration 086).
-    A scan or write failure prints a warning and leaves the dataset's previous
-    inventory rows in place; it never changes the stage completion result.
+    Runs only after the stage's status transaction has committed, so the
+    stage's own result is already decided. Skipped when the registry has no
+    inventory tables (before migration 086). A scan or write failure is always
+    logged (and printed when a console is given) and leaves the dataset's
+    previous inventory rows in place, whose ``scanned_utc`` then shows they
+    are older than the stage; it never changes the stage completion result.
     """
 
     exists = getattr(registry_db, "_sqlite_object_exists", None)
@@ -361,6 +367,9 @@ def _refresh_run_inventory(
 
         rescan_dataset(registry_db, dataset_id)
     except Exception as exc:  # fail open: inventory is a projection
+        _LOGGER.warning(
+            "run inventory was not refreshed for %s: %s", dataset_id, exc, exc_info=True
+        )
         if console is not None:
             console.print(
                 "[yellow]Warning:[/yellow] run inventory was not refreshed for "
