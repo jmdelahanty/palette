@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -26,6 +27,8 @@ from ..shared.run_provenance import CLI_RUN_PROVENANCE_ATTR
 from ..shared.run_provenance import RUN_PROVENANCE_ATTR
 from ..shared.run_provenance import validate_run_provenance
 from ..shared.zarr_run_completion import RUN_PROVENANCE_BYPASS_ATTR
+
+_LOGGER = logging.getLogger(__name__)
 from ..shared.zarr_run_completion import is_run_complete_in_parent
 from ..shared.zarr_run_completion import is_run_selector_eligible
 from ..shared.zarr_run_completion import requires_completion_provenance
@@ -343,6 +346,37 @@ def _resolve_registry_input(
     return Registry(inferred), True
 
 
+def _refresh_run_inventory(
+    registry_db: Any, dataset_id: str, *, console: Optional[Console]
+) -> None:
+    """Rescan one dataset's run inventory after a stage publication; fail open.
+
+    Runs only after the stage's status transaction has committed, so the
+    stage's own result is already decided. Skipped when the registry has no
+    inventory tables (before migration 086). A scan or write failure is always
+    logged (and printed when a console is given) and leaves the dataset's
+    previous inventory rows in place, whose ``scanned_utc`` then shows they
+    are older than the stage; it never changes the stage completion result.
+    """
+
+    exists = getattr(registry_db, "_sqlite_object_exists", None)
+    if not callable(exists) or not exists("zarr_run_scans", object_types=("table",)):
+        return
+    try:
+        from .run_inventory import rescan_dataset
+
+        rescan_dataset(registry_db, dataset_id)
+    except Exception as exc:  # fail open: inventory is a projection
+        _LOGGER.warning(
+            "run inventory was not refreshed for %s: %s", dataset_id, exc, exc_info=True
+        )
+        if console is not None:
+            console.print(
+                "[yellow]Warning:[/yellow] run inventory was not refreshed for "
+                f"{dataset_id}: {exc}"
+            )
+
+
 def emit_stage_completion(
     root: Optional[zarr.Group],
     zarr_path: Path,
@@ -498,6 +532,9 @@ def emit_stage_completion(
                         "downstream registry invalidation failed: "
                         + "; ".join(str(item) for item in invalidation["errors"])
                     )
+        # After the status transaction, outside the writer lock: the scan
+        # reads Zarr metadata, which must not hold the shared registry.
+        _refresh_run_inventory(registry_db, dataset_id, console=console)
         return True
     except Exception as exc:
         if console is not None:
