@@ -71480,10 +71480,10 @@
     "direct_zarr_api_site_count": 681,
     "dynamic_or_unresolved_writer_site_count": 370,
     "manual_zarr_metadata_site_count": 1,
-    "parsed_writer_candidate_module_count": 417,
+    "parsed_writer_candidate_module_count": 418,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 644,
-    "scanned_python_module_count": 1851,
+    "scanned_python_module_count": 1853,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,
@@ -71519,7 +71519,7 @@
     "writer_wrapper_call_site_count": 1003
   },
   "wrapper_analysis": {
-    "function_definition_count": 10764,
+    "function_definition_count": 10769,
     "writer_function_count": 255,
     "writer_functions": [
       "chaser_analysis.calculate_speed:save_speed_to_zarr",
