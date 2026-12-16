@@ -1,7 +1,8 @@
 {
   "schema_id": "palette.protocol_assay_assignments.v1",
   "vocabulary_id": "palette.assay_family.v1",
-  "status": "draft_for_review",
+  "status": "reviewed",
+  "reviewed_by": "Jeremy Delahanty",
   "assay_families": {
     "chaser": "One or more on-screen dots that move around and/or chase the fish (stimulus mode CHASER).",
     "dot_contrast": "Static or corner dots at set contrasts on a uniform background, without chasing.",
