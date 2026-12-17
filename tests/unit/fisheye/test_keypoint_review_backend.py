@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import zarr
 
+from fisheye.shared.keypoint_review_state import KeypointReviewStateError
 from fisheye.refinement.keypoint_quality import (
     compute_geometry_metrics,
     select_head_triangle_points,
@@ -1985,18 +1986,38 @@ def test_apply_review_status_delegates_existing_status_writer(monkeypatch) -> No
 
     result = mod.apply_review_status(
         session,
-        state="pending",
+        state="needs_review",
         method="manual",
         intended_use="training",
         reviewer="tester",
         notes="ok",
     )
 
-    assert result["review_status"]["state"] == "pending"
+    assert result["review_status"]["state"] == "needs_review"
     assert result["review_status"]["intended_use"] == "training"
     assert result["postprocess_summary"]["total_rois"] == 4
     assert parent.attrs["keypoint_review_status_latest"] == "refined_1"
     assert result["authoritative_approval"]["attempted"] is False
+
+
+def test_apply_review_status_refuses_unknown_state_before_any_write(monkeypatch) -> None:
+    session = _build_session(keypoint_count=5)
+    parent = _FakeGroup({"refined_1": session.refined}, attrs={})
+    session.root["refined_keypoints_runs"] = parent
+    calls: list[str] = []
+    monkeypatch.setattr(mod, "_apply_review_status", lambda *a, **k: calls.append("write"))
+    monkeypatch.setattr(
+        mod,
+        "_approve_authoritative_refined_keypoints",
+        lambda *a, **k: calls.append("authority"),
+    )
+
+    with pytest.raises(KeypointReviewStateError, match="Unsupported"):
+        mod.apply_review_status(session, state="accepted", reviewer="tester")
+
+    assert calls == []
+    assert "keypoint_review_status" not in session.refined.attrs
+    assert parent.attrs == {}
 
 
 def test_apply_review_status_approved_is_fail_closed_when_authoritative_approval_fails(

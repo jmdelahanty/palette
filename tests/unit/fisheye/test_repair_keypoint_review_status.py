@@ -76,3 +76,21 @@ def test_repair_one_backfills_review_status_from_parent_consolidated_metadata(tm
     assert isinstance(review_status, dict)
     assert review_status["state"] == "approved"
     assert review_status["intended_use"] == "training"
+
+
+def test_repair_one_does_not_restore_an_unknown_review_state(tmp_path: Path) -> None:
+    zarr_path = tmp_path / "sample.zarr"
+    group_name, run_name = _seed_archive_with_missing_review(zarr_path)
+    parent_zarr = zarr_path / group_name / "zarr.json"
+    payload = json.loads(parent_zarr.read_text(encoding="utf-8"))
+    attributes = payload["consolidated_metadata"]["metadata"][run_name]["attributes"]
+    attributes["keypoint_review_status"]["state"] = "accepted"
+    parent_zarr.write_text(json.dumps(payload), encoding="utf-8")
+
+    counts = _repair_one(zarr_path, refined_run=None, dry_run=False, no_latest=False)
+
+    assert counts["checked"] == 1
+    assert counts["repaired"] == 0
+    assert counts["invalid_state"] + counts["already_set"] == 1
+    direct = json.loads((zarr_path / group_name / run_name / "zarr.json").read_text())
+    assert "keypoint_review_status" not in direct.get("attributes", {})

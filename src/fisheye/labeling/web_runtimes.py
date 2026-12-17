@@ -196,6 +196,9 @@ def _get_keypoint_runtime(state: Any, session: Mapping[str, object]) -> Keypoint
         include_all=include_all,
         target_frames=_int_list_from_scope(scope, "target_frames"),
         target_roi_indices=_int_list_from_scope(scope, "target_roi_indices"),
+        # Name the labeler on immutable-snapshot delta partitions; without it
+        # every partition recorded editor "unknown".
+        editor=str(session.get("user") or "").strip() or None,
     )
     runtime = KeypointRuntimeSession(
         session_id=session_id,

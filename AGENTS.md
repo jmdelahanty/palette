@@ -112,6 +112,26 @@
   - The PR body and the deployment report must state the tier and a one-line
     reason, so a misclassification is visible afterwards.
 
+## Intake Auto-Deploy Rule
+
+Standing policy, approved by Jeremy on 2026-12-08.
+
+- A merge to `main` is deployed to live intake (re-pinned) automatically by
+  `fisheye.utils.intake_auto_repin` when all of these hold: the "Main
+  integration" workflow succeeded on that exact commit, every new registry
+  migration is listed in `ADDITIVE_MIGRATIONS`, and no delivery is in flight.
+  A merge word for such a change is also its deploy word.
+- Non-additive migrations, backfills, historical mutation, and any re-pin the
+  job refuses or rolls back still need Jeremy's word, in the intake owner's
+  session.
+- Never edit, loosen, or bypass the job's gates to get a deployment through.
+  In particular, `registration_failed` is never a settled state. Report the
+  refusal instead.
+- `~/.palette/repin/HOLD` pauses the job. Only Jeremy, or an agent on his
+  word, creates or removes it.
+- Design, gates, rollback, and activation:
+  `docs/design/2026-12-08-intake-auto-repin/README.md`.
+
 ## Collaborative Development and Contract Preservation
 
 <!-- collaborative-development-contract:v1 -->

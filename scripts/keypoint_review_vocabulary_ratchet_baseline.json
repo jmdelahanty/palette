@@ -1,0 +1,48 @@
+{
+  "retired_row_flag": {
+    "count": 18,
+    "entries": {
+      "src/fisheye/labeling/web_keypoint_checkpoints.py::<module>::a5a975031dd135fc4fea": 1,
+      "src/fisheye/labeling/web_keypoint_checkpoints.py::_fail_closed_recovered_rows::a5a975031dd135fc4fea": 1,
+      "src/fisheye/labeling/web_keypoint_checkpoints.py::_intended_row_state::a5a975031dd135fc4fea": 1,
+      "src/fisheye/labeling/web_keypoint_checkpoints.py::_recognized_intermediate_row_state::a5a975031dd135fc4fea": 1,
+      "src/fisheye/labeling/web_keypoint_checkpoints.py::_write_intended_rows::a5a975031dd135fc4fea": 5,
+      "src/fisheye/training/mask_tail_apply_refresh.py::_carry_labels_into::a5a975031dd135fc4fea": 3,
+      "src/fisheye/training/mask_tail_apply_refresh.py::regenerate_training_tail_version::a5a975031dd135fc4fea": 1,
+      "src/fisheye/training/mask_tail_keypoints.py::derive_tail_seed::a5a975031dd135fc4fea": 1,
+      "src/fisheye/tune/keypoint_review_backend.py::_clear_keypoint_solution::a5a975031dd135fc4fea": 1,
+      "src/fisheye/tune/keypoint_review_backend.py::save_roi_correction::a5a975031dd135fc4fea": 2,
+      "src/fisheye/tune/recovered_keypoint_review.py::is_recovered_roi_review::a5a975031dd135fc4fea": 1
+    }
+  },
+  "schema_version": 1,
+  "source_root": "src/fisheye",
+  "vocabulary_copy": {
+    "count": 26,
+    "entries": {
+      "src/fisheye/labeling/web.py::build_parser::9191241e91dc7bb1ab6f": 4,
+      "src/fisheye/labeling/web_runtimes.py::<module>::254f977dcecbc8f98a2a": 1,
+      "src/fisheye/registry/extractors/masks.py::_derive_review_lifecycle::3c1408fe6a25544f060c": 1,
+      "src/fisheye/registry/extractors/masks.py::_extract_eye_mask_performance_rows::3c1408fe6a25544f060c": 1,
+      "src/fisheye/tune/detect_review.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/tune/keypoint_review_web.py::parse_args::9191241e91dc7bb1ab6f": 1,
+      "src/fisheye/tune/refined_subject_mask_review.py::<module>::454bfed7940594460dac": 1,
+      "src/fisheye/utils/accept_detect_review.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/generate_review_list.py::main::15ae268f149a88fa13d9": 1,
+      "src/fisheye/utils/prepare_detect_training_from_registry.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/prepare_subject_mask_training_from_registry.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/review_crops.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/review_detect_batch.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/review_refined_detections.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/review_subject_body_masks_batch.py::<module>::454bfed7940594460dac": 1,
+      "src/fisheye/utils/review_subject_body_masks_batch.py::main::e5559816be9309569be2": 1,
+      "src/fisheye/utils/review_swim_bladder_masks_batch.py::<module>::454bfed7940594460dac": 1,
+      "src/fisheye/utils/review_swim_bladder_masks_batch.py::main::e5559816be9309569be2": 1,
+      "src/fisheye/utils/run_detect_training_pipeline.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/set_crop_review_status.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/utils/set_detect_review_status.py::main::454bfed7940594460dac": 1,
+      "src/fisheye/visualization/visualize_crops.py::build_parser::454bfed7940594460dac": 1,
+      "src/fisheye/visualization/visualize_swim_bladder_mask_patches.py::parse_args::454bfed7940594460dac": 1
+    }
+  }
+}

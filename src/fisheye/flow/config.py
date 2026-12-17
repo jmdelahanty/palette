@@ -12,6 +12,7 @@ CONFIG_SCHEMA = "palette.flow.intake_config.v1"
 V1_STATE_DIR_NAMES = frozenset({".processing_state", ".processing_logs"})
 _HOST = re.compile(r"[A-Za-z0-9_.@-]+")
 _WALLTIME = re.compile(r"\d+:\d{2}")
+_GPU = re.compile(r"[A-Za-z0-9=:_,.\-]+")
 
 
 class FlowConfigError(ValueError):
@@ -29,6 +30,8 @@ class LsfSettings:
     poll_s: int
     heartbeat_stale_s: int
     bjobs_min_interval_s: int
+    # ``bsub -gpu`` value (e.g. "num=1"); None requests no GPU.
+    gpu: str | None = None
 
 
 @dataclass(frozen=True)
@@ -114,10 +117,9 @@ def _reject_v1_state(name: str, path: Path) -> None:
         raise FlowConfigError(f"{name} must never be inside v1 intake state: {path}")
 
 
-def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
-    if raw.get("schema") != CONFIG_SCHEMA:
-        raise FlowConfigError(f"config schema must be {CONFIG_SCHEMA!r}")
-    lsf_raw = raw.get("lsf")
+def parse_lsf_settings(lsf_raw: Any) -> LsfSettings:
+    """Validate a runner config's ``lsf`` object (shared by every workflow)."""
+
     if not isinstance(lsf_raw, Mapping):
         raise FlowConfigError("config needs an 'lsf' object")
     host = lsf_raw.get("submit_host")
@@ -129,7 +131,10 @@ def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
     walltime = lsf_raw.get("walltime", "4:00")
     if not isinstance(walltime, str) or not _WALLTIME.fullmatch(walltime):
         raise FlowConfigError("lsf.walltime must look like H:MM")
-    lsf = LsfSettings(
+    gpu = lsf_raw.get("gpu")
+    if gpu is not None and (not isinstance(gpu, str) or not _GPU.fullmatch(gpu)):
+        raise FlowConfigError("lsf.gpu must be a plain bsub -gpu value such as 'num=1', or null")
+    return LsfSettings(
         submit_host=host,
         queue=queue,
         ncores=_int(lsf_raw, "ncores", 1, 1),
@@ -140,7 +145,14 @@ def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
         heartbeat_stale_s=_int(lsf_raw, "heartbeat_stale_s", 300, 60),
         # The login-node budget (Jeremy, 2026-10-07): never below 5 minutes.
         bjobs_min_interval_s=_int(lsf_raw, "bjobs_min_interval_s", 300, 300),
+        gpu=gpu,
     )
+
+
+def parse_config(raw: Mapping[str, Any]) -> IntakeFlowConfig:
+    if raw.get("schema") != CONFIG_SCHEMA:
+        raise FlowConfigError(f"config schema must be {CONFIG_SCHEMA!r}")
+    lsf = parse_lsf_settings(raw.get("lsf"))
     config = IntakeFlowConfig(
         flow_root=_path(raw, "flow_root"),
         staging_dir=_path(raw, "staging_dir"),
@@ -180,4 +192,5 @@ __all__ = [
     "LsfSettings",
     "load_config",
     "parse_config",
+    "parse_lsf_settings",
 ]

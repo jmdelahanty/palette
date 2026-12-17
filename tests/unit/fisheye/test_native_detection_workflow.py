@@ -167,3 +167,43 @@ def test_native_clip_spec_consumes_explicit_artifact_path_from_plan(
     assert spec.artifact_group_path.endswith(
         "detection_artifact_runs/detect_artifact_0"
     )
+
+
+def test_native_detection_frame_index_defaults_to_root_and_accepts_explicit_path(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    default_module = build_native_detection_fragment(_inputs(tmp_path))
+    root_index = str(tmp_path / "recording" / "recording_frame_index.parquet")
+    for job in (
+        default_module.fragment.jobs[0].execution_group.tasks[0],
+        default_module.fragment.jobs[1],
+    ):
+        assert f"--recording-frame-index {root_index}" in " ".join(job.command)
+
+    derived = tmp_path / "recording" / "derived" / "recording_frame_index.parquet"
+    module = build_native_detection_fragment(
+        replace(_inputs(tmp_path), recording_frame_index=derived)
+    )
+    for job in (
+        *module.fragment.jobs[0].execution_group.tasks,
+        module.fragment.jobs[1],
+    ):
+        rendered = " ".join(job.command)
+        assert f"--recording-frame-index {derived}" in rendered
+        assert root_index not in rendered
+
+
+def test_native_detection_refuses_frame_index_for_identity_mapping(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    clip = replace(_clips(tmp_path)[0], frame_mapping_mode="identity")
+    with pytest.raises(ValueError, match="requires indexed work units"):
+        replace(
+            _inputs(tmp_path),
+            clips=(clip,),
+            recording_frame_index=tmp_path / "index.parquet",
+        )

@@ -12,6 +12,12 @@ contact is limited to (docs/design/2026-10-07-workflow-runner §5.1):
 A running job proves liveness by touching ``heartbeat`` on NFS; it reports
 its result as ``result.json`` plus ``exit_code`` (both renamed into place).
 An LSF output footer with no ``exit_code`` means the job died: failed.
+
+A step may run inside the Palette cluster image (``ContainerSpec``): the job
+hashes the ``.sif`` on the node, records the digest beside the attempt, and
+refuses (exit ``EXIT_IMAGE_MISMATCH``) before running anything when it differs
+from the plan's. Without a container the job runs ``scripts/py`` in the
+pinned checkout, exactly as before.
 """
 
 from __future__ import annotations
@@ -39,6 +45,10 @@ LSF_FOOTER = "Resource usage summary"
 ENDED_STATES = frozenset({"DONE", "EXIT"})
 LIVE_STATES = frozenset({"PEND", "RUN", "PSUSP", "USUSP", "SSUSP", "PROV", "WAIT"})
 EXIT_LOST = 1
+EXIT_IMAGE_MISMATCH = 78
+IMAGE_SHA256_FILE = "image_sha256"
+CONTAINER_SCRATCH = "/scratchtmp"
+_SHA256_HEX = frozenset("0123456789abcdef")
 
 Runner = Callable[..., Any]
 Clock = Callable[[], float]
@@ -152,6 +162,35 @@ class BjobsCache:
 
 
 @dataclass(frozen=True)
+class ContainerSpec:
+    """Run the step's ``scripts/py`` inside an Apptainer image, pinned by sha256.
+
+    ``binds`` are host paths mounted at the same path; job scratch
+    (``/scratch/$USER/palette-<jobid>``) is mounted at ``/scratchtmp`` and
+    holds the Ultralytics and Matplotlib config directories, so nothing writes
+    to the read-only image or reaches for the network config in ``$HOME``.
+    """
+
+    sif_path: Path
+    sif_sha256: str
+    binds: tuple[str, ...] = ("/groups/johnson",)
+    env: tuple[tuple[str, str], ...] = ()
+    repo_in_image: str = "/opt/palette"
+
+    def __post_init__(self) -> None:
+        if not Path(self.sif_path).is_absolute():
+            raise ValueError(f"sif_path must be absolute: {self.sif_path}")
+        if len(self.sif_sha256) != 64 or not set(self.sif_sha256) <= _SHA256_HEX:
+            raise ValueError("sif_sha256 must be 64 lowercase hex characters")
+        for bind in self.binds:
+            if not bind.startswith("/") or ":" in bind or "," in bind:
+                raise ValueError(f"bind must be an absolute host path: {bind!r}")
+        for key, value in self.env:
+            if not key.isidentifier() or "," in value:
+                raise ValueError(f"unusable container env entry {key!r}")
+
+
+@dataclass(frozen=True)
 class AttemptResult:
     attempt_dir: Path
     job_id: str | None
@@ -160,9 +199,17 @@ class AttemptResult:
     reason: str
 
 
-def job_script(*, remote_repo: Path, attempt_dir: Path, argv: Sequence[str]) -> str:
+def job_script(
+    *,
+    remote_repo: Path,
+    attempt_dir: Path,
+    argv: Sequence[str],
+    container: ContainerSpec | None = None,
+) -> str:
     """The LSF job: heartbeat on NFS, run ``scripts/py <argv>``, publish result."""
 
+    if container is not None:
+        return _container_job_script(attempt_dir=attempt_dir, argv=argv, container=container)
     a = shell_join([str(attempt_dir)])
     return f"""#!/usr/bin/env bash
 set -uo pipefail
@@ -177,6 +224,49 @@ mv -f "$ATTEMPT/.result.json.tmp" "$ATTEMPT/result.json"
 printf '%s\\n' "$rc" >"$ATTEMPT/.exit_code.tmp"
 mv -f "$ATTEMPT/.exit_code.tmp" "$ATTEMPT/exit_code"
 exit "$rc"
+"""
+
+
+def _container_job_script(*, attempt_dir: Path, argv: Sequence[str], container: ContainerSpec) -> str:
+    a = shell_join([str(attempt_dir)])
+    sif = shell_join([str(container.sif_path)])
+    expect = shell_join([container.sif_sha256])
+    env = ",".join(
+        [f"YOLO_CONFIG_DIR={CONTAINER_SCRATCH}/yolo", f"MPLCONFIGDIR={CONTAINER_SCRATCH}/mpl"]
+        + [f"{key}={value}" for key, value in container.env]
+    )
+    binds = " ".join(f"-B {shell_join([bind])}" for bind in container.binds)
+    py = shell_join([f"{container.repo_in_image}/scripts/py"])
+    return f"""#!/usr/bin/env bash
+set -uo pipefail
+ATTEMPT={a}
+SIF={sif}
+EXPECTED_SIF_SHA256={expect}
+cd "$ATTEMPT" || exit 70
+( exec </dev/null >/dev/null 2>&1; while :; do touch "$ATTEMPT/heartbeat"; sleep 60; done ) &
+HEARTBEAT_PID=$!
+SCRATCH="/scratch/$USER/palette-${{LSB_JOBID:-$$}}"
+trap 'pkill -P "$HEARTBEAT_PID" 2>/dev/null; kill "$HEARTBEAT_PID" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
+publish_exit() {{
+  printf '%s\\n' "$1" >"$ATTEMPT/.exit_code.tmp"
+  mv -f "$ATTEMPT/.exit_code.tmp" "$ATTEMPT/exit_code"
+  exit "$1"
+}}
+actual="$(sha256sum "$SIF" | cut -d' ' -f1)"
+printf '%s\\n' "$actual" >"$ATTEMPT/.{IMAGE_SHA256_FILE}.tmp"
+mv -f "$ATTEMPT/.{IMAGE_SHA256_FILE}.tmp" "$ATTEMPT/{IMAGE_SHA256_FILE}"
+if [ "$actual" != "$EXPECTED_SIF_SHA256" ]; then
+  echo "image sha256 $actual does not match the plan's $EXPECTED_SIF_SHA256: $SIF" >"$ATTEMPT/payload.err"
+  publish_exit {EXIT_IMAGE_MISMATCH}
+fi
+mkdir -p "$SCRATCH/yolo" "$SCRATCH/mpl" || publish_exit 70
+apptainer exec --nv --cleanenv --no-home {binds} -B "$SCRATCH":{CONTAINER_SCRATCH} \\
+  --pwd {shell_join([container.repo_in_image])} \\
+  --env {shell_join([env])},PALETTE_IMAGE_SHA256="$actual" \\
+  "$SIF" {py} {shell_join(list(argv))} >"$ATTEMPT/.result.json.tmp" 2>"$ATTEMPT/payload.err"
+rc=$?
+mv -f "$ATTEMPT/.result.json.tmp" "$ATTEMPT/result.json"
+publish_exit "$rc"
 """
 
 
@@ -239,17 +329,21 @@ def submit(
     settings: LsfSettings,
     bsub_runner: Runner,
     clock: Clock = time.time,
+    container: ContainerSpec | None = None,
 ) -> str:
     attempt_dir.mkdir(parents=True, exist_ok=False)
     # ``{ATTEMPT}`` in argv names this attempt's directory (e.g. a fresh run dir).
     argv = [str(arg).replace(ATTEMPT_PLACEHOLDER, str(attempt_dir)) for arg in argv]
     script = attempt_dir / "job.sh"
-    script.write_text(job_script(remote_repo=remote_repo, attempt_dir=attempt_dir, argv=argv))
+    script.write_text(job_script(remote_repo=remote_repo, attempt_dir=attempt_dir, argv=argv,
+                                 container=container))
     command = ["bsub", "-J", job_name, "-n", str(settings.ncores), "-W", settings.walltime,
                "-R", f"rusage[mem={settings.mem_gb}G]",
                "-oo", str(attempt_dir / "lsf.out"), "-eo", str(attempt_dir / "lsf.err")]
     if settings.queue:
         command += ["-q", settings.queue]
+    if settings.gpu:
+        command += ["-gpu", settings.gpu]
     command += ["bash", str(script)]
     submitted_at = clock()
     completed = bsub_runner(command, cwd=attempt_dir)
@@ -265,6 +359,8 @@ def submit(
         "remote_repo": str(remote_repo),
         "argv": list(argv),
         "bsub": command,
+        **({"container": {"sif_path": str(container.sif_path), "sif_sha256": container.sif_sha256,
+                          "binds": list(container.binds)}} if container is not None else {}),
     })
     return job_id
 
@@ -340,6 +436,7 @@ def run_attempt(
     bsub_runner: Runner | None = None,
     clock: Clock = time.time,
     sleep: Callable[[float], None] = time.sleep,
+    container: ContainerSpec | None = None,
 ) -> AttemptResult:
     """Attach to a live earlier attempt, or submit a new one; then wait."""
 
@@ -352,7 +449,8 @@ def run_attempt(
         attempt_dir = next_attempt_dir(step_dir)
         runner = bsub_runner or build_ssh_bsub_runner(settings.submit_host)
         job_id = submit(attempt_dir=attempt_dir, job_name=job_name, remote_repo=remote_repo,
-                        argv=argv, settings=settings, bsub_runner=runner, clock=clock)
+                        argv=argv, settings=settings, bsub_runner=runner, clock=clock,
+                        container=container)
         print(f"submitted LSF job {job_id} ({attempt_dir})", file=sys.stderr)
     return wait(attempt_dir, settings=settings, cache=cache, clock=clock, sleep=sleep)
 
@@ -361,6 +459,9 @@ __all__ = [
     "ATTEMPT_PLACEHOLDER",
     "AttemptResult",
     "BjobsCache",
+    "ContainerSpec",
+    "EXIT_IMAGE_MISMATCH",
+    "IMAGE_SHA256_FILE",
     "attachable",
     "build_ssh_bjobs_runner",
     "job_script",

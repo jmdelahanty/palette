@@ -120,6 +120,7 @@ def test_preflight_versions_select_revisions_3_4_5():
         3: "unified_h5_admission_v5.json",
         4: "unified_h5_admission_v6.json",
         5: "unified_h5_admission_v7.json",
+        6: "unified_h5_admission_v8.json",
     }
 
 

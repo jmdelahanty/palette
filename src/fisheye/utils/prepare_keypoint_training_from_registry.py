@@ -19,6 +19,7 @@ import zarr
 
 from fisheye.pose.schema import resolve_ordered_skeleton_edges_from_attrs
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 from fisheye.shared.training_leakage_groups import resolve_training_leakage_group
 from fisheye.shared.type_conversions import normalize_attr as _shared_decode_attr
 from fisheye.training.config import PoseConfig
@@ -1280,7 +1281,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     )
     parser.add_argument(
         "--require-review-state",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         help="Require refined keypoint review status state.",
     )
     parser.add_argument(

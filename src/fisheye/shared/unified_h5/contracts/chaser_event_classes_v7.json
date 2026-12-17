@@ -1,0 +1,228 @@
+{
+  "events": [
+    {
+      "class": "step_level",
+      "event_name": "CHASER_PRE_PERIOD_START",
+      "event_type_id": 24
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_TRAINING_START",
+      "event_type_id": 25
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_POST_PERIOD_START",
+      "event_type_id": 26
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CHASE_SEQUENCE_START",
+      "event_type_id": 27
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CHASE_SEQUENCE_END",
+      "event_type_id": 28
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_POSITION_TRANSITION_START",
+      "event_type_id": 29
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_POSITION_TRANSITION_END",
+      "event_type_id": 30
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_AT_PRE_POSITION",
+      "event_type_id": 31
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_AT_POST_POSITION",
+      "event_type_id": 32
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_POSITIONING_START",
+      "event_type_id": 33
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_POSITIONING_END",
+      "event_type_id": 34
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_APPROACHING",
+      "event_type_id": 35
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_LOOM_START",
+      "event_type_id": 36
+    },
+    {
+      "class": "never_emitted",
+      "event_name": "CHASER_LOOM_MAX_SIZE",
+      "event_type_id": 37
+    },
+    {
+      "class": "never_emitted",
+      "event_name": "CHASER_ESCAPE_TRIGGERED",
+      "event_type_id": 38
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_RETREAT_START",
+      "event_type_id": 39
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_RETREAT_END",
+      "event_type_id": 40
+    },
+    {
+      "class": "never_emitted",
+      "event_name": "CHASER_RANDOM_TARGET_SET",
+      "event_type_id": 41
+    },
+    {
+      "class": "never_emitted",
+      "event_name": "CHASER_RANDOM_TARGET_REACHED",
+      "event_type_id": 42
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CAVE_DEFENSE_START",
+      "event_type_id": 43
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CAVE_DEFENSE_END",
+      "event_type_id": 44
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CAVE_EMERGE_START",
+      "event_type_id": 45
+    },
+    {
+      "class": "never_emitted",
+      "event_name": "CHASER_CAVE_APPROACHING",
+      "event_type_id": 46
+    },
+    {
+      "class": "never_emitted",
+      "event_name": "CHASER_CAVE_RETURN_START",
+      "event_type_id": 47
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CAVE_RETURN_END",
+      "event_type_id": 48
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_LOOM_END",
+      "event_type_id": 55
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_PRESENTATION_START",
+      "event_type_id": 87
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_PRESENTATION_END",
+      "event_type_id": 88
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_TARGET_OUTSIDE_EXPERIMENTAL_AREA",
+      "event_type_id": 103
+    },
+    {
+      "class": "step_level",
+      "event_name": "CHASER_TARGET_RETURNED_TO_EXPERIMENTAL_AREA",
+      "event_type_id": 104
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_BEHAVIOR_EPISODE_START",
+      "event_type_id": 105
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_BEHAVIOR_EPISODE_END",
+      "event_type_id": 106
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_BEHAVIOR_PHASE_START",
+      "event_type_id": 107
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_BEHAVIOR_PHASE_END",
+      "event_type_id": 108
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_RETREAT_PATH_UNAVAILABLE",
+      "event_type_id": 109
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_RETREAT_FEASIBILITY_AUDIT",
+      "event_type_id": 110
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_RETREAT_FEASIBILITY_WARNING",
+      "event_type_id": 111
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_POST_RETREAT_COOLDOWN_START",
+      "event_type_id": 112
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_POST_RETREAT_COOLDOWN_END",
+      "event_type_id": 113
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_SCHEDULE_PLANNED",
+      "event_type_id": 114
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_SCHEDULED_ONSET_DUE",
+      "event_type_id": 115
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_SCHEDULED_ONSET_MISSED",
+      "event_type_id": 116
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CHASE_MOTION_START",
+      "event_type_id": 117
+    },
+    {
+      "class": "per_chaser",
+      "event_name": "CHASER_CHASE_MOTION_END",
+      "event_type_id": 118
+    }
+  ],
+  "key": "event_type_id",
+  "schema_id": "citrus.chaser_event_classes",
+  "schema_version": 1,
+  "semantic_policy": "citrus.protocol.semantic.v7"
+}

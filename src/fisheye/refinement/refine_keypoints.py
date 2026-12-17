@@ -11,7 +11,6 @@ from __future__ import annotations
 import time
 import hashlib
 import json
-import os
 import re
 import uuid
 from collections.abc import Mapping
@@ -45,6 +44,7 @@ from .keypoint_quality import (
     select_head_triangle_points,
 )
 from ..registry.db import Registry, RegistryPaths
+from ..registry.write_policy import registry_writes_disabled
 from ..pose.heading import compute_heading_from_attrs
 from ..pose.heuristics import (
     heuristic_profile_from_package,
@@ -101,7 +101,6 @@ REFINED_KEYPOINT_GROUP = "refined_keypoints_runs"
 LEGACY_KEYPOINT_GROUP = "keypoints_refined_runs"
 _STEP_NAME_REFINED_KEYPOINTS = "refined_keypoints"
 _STATUS_SOURCE = "runtime_refine_keypoints"
-_DISABLE_REGISTRY_WRITES_ENV = "PALETTE_DISABLE_REGISTRY_WRITES"
 _TRADITIONAL_HEURISTIC_METHOD = "traditional_pose"
 _TRADITIONAL_FLIP_FAMILY = "traditional_eye_flip_v1"
 _DEFAULT_CONFIDENCE_THRESHOLD = 0.3
@@ -300,13 +299,6 @@ def _resolve_status_dataset_id(
     )
 
 
-def _registry_writes_disabled() -> bool:
-    value = os.environ.get(_DISABLE_REGISTRY_WRITES_ENV)
-    if value is None:
-        return False
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _resolve_status_context(zarr_path: str) -> Optional[_StatusContext]:
     resolved_zarr = Path(zarr_path).expanduser().resolve()
     registry_path = RegistryPaths.from_env(Path.cwd()).path.expanduser().resolve()
@@ -441,7 +433,7 @@ def _emit_refined_keypoint_status(
     details: Dict[str, object],
     console: Optional[Console],
 ) -> bool:
-    if _registry_writes_disabled():
+    if registry_writes_disabled():
         if console is not None:
             console.print(
                 "[yellow]Registry writes disabled:[/yellow] "

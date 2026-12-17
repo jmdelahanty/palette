@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import os
 import stat
 import subprocess
@@ -100,6 +101,12 @@ from fisheye.shared.subject_metadata import (
     publish_subject_metadata,
     read_h5_subject_metadata,
     resolve_subject_metadata,
+)
+from fisheye.shared.orange_start_declaration import (
+    check_declared_files,
+    parse_document,
+    stated_blank,
+    validate_confirmation_v2,
 )
 from fisheye.shared.zebrobot_subject_reference import resolve_subject_reference
 from fisheye.shared.zarr_run_completion import (
@@ -758,7 +765,10 @@ def import_zebrobot_subject_reference(
         camera=str(manifest.get("camera_id")),
         **({"fetch": fetch} if fetch is not None else {}),
     )
+    declaration = _start_declaration(plan.recording_dir, manifest, reference)
     root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
+    if declaration is not None:
+        root.attrs["orange_start_declaration"] = declaration
     # Orange's declared reference status, distinct from whether subject metadata
     # exists: a stimulus session's subject record comes from the Citrus H5.
     root.attrs["orange_subject_reference_status"] = resolved.status
@@ -815,6 +825,264 @@ ORANGE_REFERENCE_FROM_APP_CONFIG_DEFAULT = "app_config_default"
 _DEFAULT_PLACEHOLDER_REFERENCE_VERSIONS = frozenset({2})
 # Written by Orange GUI recordings from 3b9a754 on, with the per-camera panel.
 ORANGE_SUBJECT_CONFIRMATION = "subject_confirmation.json"
+ORANGE_SUBJECT_CONFIRMATION_SCHEMA_ID = "orange.recording_subject_confirmation"
+# confirmed_by -> origin label. "gui_operator": a person pressed Confirm in the
+# Subject panel (always, for schema v1). "local_control" (v2, Orange 8d8ef2d+):
+# a remote start whose request carried its own per-camera declaration.
+# "run_spec" (v2, Orange 86d02fc+): a headless orange_client start whose
+# experiment spec carries fixed.declaration.
+_CONFIRMATION_ORIGINS = {"gui_operator": "operator_confirmed",
+                         "local_control": "local_control_declared",
+                         "run_spec": "spec_declared"}
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_RUN_STAMP = re.compile(r"[0-9]{8}_[0-9]{6}")
+
+
+def sealed_empty_background_inputs(
+    recording_dir: Path,
+) -> Optional[tuple[Path, str, Mapping[str, Any]]]:
+    """Where a parent's sealed empty-dish capture is read from, or None.
+
+    Returns the acquisition folder, the parent's camera serial and the sealed
+    start snapshot (digest re-checked against the sealed inventory). None means
+    the recording was sealed without a start snapshot and predates the capture.
+    """
+
+    from fisheye.shared.acquisition_realtime_products import sealed_parent_files
+
+    manifest = _load_recording_manifest(recording_dir)
+    item = (sealed_parent_files(manifest) or {}).get("recording_snapshot_start.json")
+    if item is None:
+        return None
+    snapshot, _ = _sealed_json(recording_dir, item, name="recording_snapshot_start.json")
+    if not isinstance(snapshot, Mapping):
+        return None
+    return (
+        (Path(recording_dir) / item["relative_path"]).parent,
+        str(manifest.get("camera_id")),
+        snapshot,
+    )
+
+
+def import_empty_background(plan: RecordingAnalysisPlan) -> Optional[dict[str, Any]]:
+    """Store Orange's sealed empty-dish background as this parent's background run.
+
+    A recording without a sealed start snapshot predates the capture and is
+    left untouched. The record is also written to the archive root. A capture
+    that breaks its contract is recorded as refused and does not fail the import.
+    """
+
+    from fisheye.preprocessing.orange_empty_background_import import (
+        import_orange_empty_background,
+    )
+
+    inputs = sealed_empty_background_inputs(plan.recording_dir)
+    if inputs is None:
+        return None
+    acquisition_dir, camera_serial, snapshot = inputs
+    root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
+    return import_orange_empty_background(
+        root,
+        acquisition_dir=acquisition_dir,
+        camera_serial=camera_serial,
+        start_snapshot=snapshot,
+    )
+
+
+def import_video_keyframe_median_background(plan: RecordingAnalysisPlan) -> Optional[dict[str, Any]]:
+    """Store a background computed from the recording's own full-frame video.
+
+    The median of keyframes spread over the whole recording, at the native
+    raster and at 640 x 640. A recording without an external-recorder video and
+    keyframe list is left untouched. Written after Orange's empty-dish capture,
+    so it is the run ``latest`` selects.
+    """
+
+    from fisheye.preprocessing.video_keyframe_median_background import (
+        full_frame_video_inputs,
+        import_recording_background,
+    )
+
+    if full_frame_video_inputs(plan.recording_dir) is None:
+        return None
+    root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
+    return import_recording_background(root, plan.recording_dir, zarr_path=plan.zarr_path)
+
+
+def _sealed_spec_copy(recording_dir: Path, sealed: Mapping[str, dict], requester: Mapping[str, Any]) -> str | None:
+    """The organized path of the sealed run_spec copy, or None if it is not proven.
+
+    Orange copies the spec bytes it ran to ``run_spec/<spec_sha256>.json`` in
+    the recording folder; the sealer's inventory covers it, so it is the
+    authority for ``spec_sha256`` (Jeremy, 2026-11-14).
+    """
+
+    sha = requester["spec_sha256"]
+    source_path = f"run_spec/{sha}.json"
+    item = sealed.get(source_path)
+    if requester.get("spec_copy_relative_path") != source_path or item is None or item["sha256"] != sha:
+        return None
+    path = Path(recording_dir) / item["relative_path"]
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sha or len(data) != item["size_bytes"]:
+        raise ValueError(f"{source_path} differs from the sealed inventory: {path}")
+    return item["relative_path"]
+
+
+def _declaring_requester(
+    confirmed_by: str, requester: Mapping[str, Any], *, recording_dir: Path, sealed: Mapping[str, dict]
+) -> dict[str, Any] | None:
+    """Recorded requester fields for a declared start, or None if malformed."""
+
+    def nullable_str(value: Any) -> bool:
+        return isinstance(value, (str, type(None)))
+
+    if confirmed_by == "local_control":
+        peer = requester.get("peer")
+        if requester.get("transport") != "local_control_socket" or not (
+            peer is None or (isinstance(peer, Mapping) and "user" in peer and nullable_str(peer["user"]))
+        ):
+            return None
+        # peer.user is the OS account that sent it (null when the uid has no
+        # passwd entry); peer itself is null when the kernel reported none
+        # (agent-contracts #138: Orange cb4b65ee does not refuse that start).
+        recorded = {"orange_requester_user": None if peer is None else peer["user"]}
+        # agent-contracts #142 R6: a local_control orchard start has no run_spec
+        # copy; the sealed run_plan/ copies and this requester bind it, so the
+        # requester is recorded as provenance (claims, except SO_PEERCRED).
+        for field in ("uid", "gid", "pid"):
+            recorded[f"orange_requester_{field}"] = None if peer is None else peer.get(field)
+        for field in ("request_id", "operation_id", "command_source", "received_at_utc"):
+            recorded[f"orange_{field}"] = requester.get(field)
+        return recorded
+    stamp = requester.get("run_stamp")
+    sha = requester.get("spec_sha256")
+    if (requester.get("transport") != "run_spec"
+            or not isinstance(requester.get("spec_path"), str)
+            or not (isinstance(sha, str) and _SHA256_HEX.fullmatch(sha))
+            or not (stamp is None or (isinstance(stamp, str) and _RUN_STAMP.fullmatch(stamp)))
+            or not isinstance(requester.get("experiment_id"), str)
+            or "user" not in requester or not nullable_str(requester["user"])):
+        return None
+    spec_copy = _sealed_spec_copy(recording_dir, sealed, requester)
+    if spec_copy is None:
+        return None
+    # spec_path names the experiment_specs/ file orange_client read (provenance);
+    # the sealed copy proves spec_sha256.
+    return {
+        "orange_requester_user": requester["user"],
+        "orange_spec_path": requester["spec_path"],
+        "orange_spec_sha256": sha,
+        "orange_spec_copy_path": spec_copy,
+        "orange_run_stamp": stamp,
+        "orange_experiment_id": requester["experiment_id"],
+    }
+
+
+def _sealed_bytes(recording_dir: Path, item: Mapping[str, Any], *, name: str) -> tuple[bytes, str]:
+    path = Path(recording_dir) / item["relative_path"]
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != item["sha256"] or len(data) != item["size_bytes"]:
+        raise ValueError(f"{name} differs from the sealed inventory: {path}")
+    return data, digest
+
+
+def _sealed_json(recording_dir: Path, item: Mapping[str, Any], *, name: str) -> tuple[Any, str]:
+    data, digest = _sealed_bytes(recording_dir, item, name=name)
+    return json.loads(data), digest
+
+
+def _subject_confirmation_origin(recording_dir: Path, sealed: Mapping[str, dict]) -> dict[str, Any]:
+    """Origin of a sealed ``subject_confirmation.json``: who confirmed, and how.
+
+    Either way each camera's reference is a per-camera claim, so the caller's
+    strict cross-check is unchanged; only the recorded label differs.
+    """
+
+    data, digest = _sealed_bytes(
+        recording_dir, sealed[ORANGE_SUBJECT_CONFIRMATION], name=ORANGE_SUBJECT_CONFIRMATION
+    )
+    confirmation = json.loads(data)
+    if not isinstance(confirmation, Mapping) or (
+        confirmation.get("schema_id") != ORANGE_SUBJECT_CONFIRMATION_SCHEMA_ID
+    ):
+        raise ValueError(f"{ORANGE_SUBJECT_CONFIRMATION} is not {ORANGE_SUBJECT_CONFIRMATION_SCHEMA_ID}")
+    version = confirmation.get("schema_version")
+    confirmed_by = confirmation.get("confirmed_by")
+    allowed = {1: {"gui_operator"}, 2: set(_CONFIRMATION_ORIGINS)}.get(version)
+    if allowed is None or confirmed_by not in allowed:
+        raise ValueError(
+            f"{ORANGE_SUBJECT_CONFIRMATION}: unsupported schema_version {version!r} "
+            f"or confirmed_by {confirmed_by!r}"
+        )
+    if version == 2:
+        # agent-contracts #138: the pinned schemas and rules T1, R1-R3, R5, C1-C3.
+        validate_confirmation_v2(parse_document(data, label=ORANGE_SUBJECT_CONFIRMATION))
+    origin = {
+        "orange_reference_origin": _CONFIRMATION_ORIGINS[confirmed_by],
+        "orange_confirmed_by": confirmed_by,
+        "orange_subject_confirmation_sha256": digest,
+    }
+    if confirmed_by != "gui_operator":
+        declaration = confirmation.get("declaration")
+        requester = confirmation.get("requester")
+        recorded = _declaring_requester(
+            confirmed_by, requester if isinstance(requester, Mapping) else {},
+            recording_dir=recording_dir, sealed=sealed,
+        )
+        if not (isinstance(declaration, Mapping)
+                and isinstance(declaration.get("declared_by"), str) and recorded is not None):
+            raise ValueError(
+                f"{ORANGE_SUBJECT_CONFIRMATION}: a {confirmed_by} confirmation needs "
+                "declaration.declared_by and a well-formed requester"
+            )
+        # declared_by is the declaration's claim, not a verified identity.
+        origin["orange_declared_by"] = declaration["declared_by"]
+        origin.update(recorded)
+    if version == 2:
+        def read_sealed(source_path: str) -> bytes | None:
+            item = sealed.get(source_path)
+            return None if item is None else _sealed_bytes(recording_dir, item, name=source_path)[0]
+
+        # The sealed run_spec and run_plan/ copies the declaration names; its
+        # source is recorded verbatim as a claim.
+        origin.update(check_declared_files(confirmation, read_sealed))
+    return origin
+
+
+def _start_declaration(
+    recording_dir: Path, manifest: Mapping[str, Any], reference: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """The sealed ``subject_confirmation.json`` for this parent, checked and
+    recorded whatever the camera's reference status, or None without one.
+
+    A v2 declaration's stated blank (``{"blank": true}``) must be this camera's
+    ``not_collected`` / ``declared_blank`` reference and nothing else must be;
+    the confirmation's ``cameras`` view cannot tell a blank from undeclared.
+    """
+
+    from fisheye.shared.acquisition_realtime_products import sealed_parent_files
+
+    sealed = sealed_parent_files(manifest) or {}
+    if ORANGE_SUBJECT_CONFIRMATION not in sealed:
+        return None
+    origin = _subject_confirmation_origin(recording_dir, sealed)
+    confirmation, _ = _sealed_json(
+        recording_dir, sealed[ORANGE_SUBJECT_CONFIRMATION], name=ORANGE_SUBJECT_CONFIRMATION
+    )
+    if confirmation.get("schema_version") == 2:
+        camera = str(manifest.get("camera_id") or "")
+        if camera not in confirmation["cameras"]:
+            raise ValueError(f"{ORANGE_SUBJECT_CONFIRMATION}: camera {camera!r} is not confirmed")
+        declared_blank = reference.get("reason") == "declared_blank"
+        if stated_blank(confirmation, camera) != declared_blank:
+            raise ValueError(
+                f"{ORANGE_SUBJECT_CONFIRMATION}: camera {camera!r} stated blank "
+                f"{stated_blank(confirmation, camera)} but its reference reason is "
+                f"{reference.get('reason')!r}"
+            )
+    return origin
 
 
 def _orange_reference_origin(
@@ -830,9 +1098,9 @@ def _orange_reference_origin(
     (digest re-checked against the sealed inventory): the loaded app_config has
     no entry for this camera, its default names the reference's ``dish_id``,
     and the start snapshot's own reference for the camera equals the manifest's.
-    A sealed ``subject_confirmation.json`` means the operator confirmed each
-    camera's dish, so nothing is a placeholder. Anything else keeps the strict
-    cross-check.
+    A sealed ``subject_confirmation.json`` means each camera's dish was
+    confirmed in the panel or declared by a remote start, so nothing is a
+    placeholder. Anything else keeps the strict cross-check.
     """
 
     from fisheye.shared.acquisition_realtime_products import sealed_parent_files
@@ -843,18 +1111,14 @@ def _orange_reference_origin(
     camera = str(manifest.get("camera_id") or "")
     sealed = sealed_parent_files(manifest) or {}
     if ORANGE_SUBJECT_CONFIRMATION in sealed:
-        # Orange 3b9a754+: the operator confirmed every camera's dish at start
-        # (a blank camera row deliberately follows the default), so it is an
-        # observation that must agree.
-        return {"orange_reference_origin": "operator_confirmed"}
+        # Orange 3b9a754+: every camera's dish was confirmed or declared at
+        # start (a blank camera row deliberately follows the default), so it
+        # is an observation that must agree.
+        return _subject_confirmation_origin(recording_dir, sealed)
     item = sealed.get("recording_snapshot_start.json")
     if item is None:
         return unproven
-    path = Path(recording_dir) / item["relative_path"]
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != item["sha256"] or len(data) != item["size_bytes"]:
-        raise ValueError(f"recording_snapshot_start.json differs from the sealed inventory: {path}")
-    snapshot = json.loads(data)
+    snapshot, _ = _sealed_json(recording_dir, item, name="recording_snapshot_start.json")
     session = snapshot.get("session") if isinstance(snapshot.get("session"), Mapping) else {}
     declared = (session.get("subject_references") or {}).get(camera)
     if declared is not None and declared != reference:
@@ -876,8 +1140,26 @@ def _orange_reference_origin(
         return unproven
     return {
         "orange_reference_origin": ORANGE_REFERENCE_FROM_APP_CONFIG_DEFAULT,
-        "orange_app_config_sha256": app_config.get("sha256"),
+        "orange_app_config_sha256": _orange_app_config_sha256_token(app_config.get("sha256")),
     }
+
+
+def _orange_app_config_sha256_token(value: Any) -> Optional[str]:
+    """Orange's app_config digest as a ``sha256:<64 hex>`` token, or None.
+
+    Orange start snapshots before 2026-11-17 record a bare 64-hex digest and
+    later ones a ``sha256:`` token; both name the same bytes, so Palette stores
+    one form. Anything else is recorded as unknown rather than guessed at.
+    """
+
+    from fisheye.shared.canonical_onnx_model_manifest import sha256_token
+
+    if not isinstance(value, str):
+        return None
+    try:
+        return sha256_token(value)
+    except ValueError:
+        return None
 
 
 def _cross_check_h5_subject(
@@ -998,6 +1280,16 @@ def project_unified_subject_metadata(
                              "source_profile": UNIFIED_H5_PROFILE},
         )
         return None
+    member_fish_ids = _snapshot_member_fish_ids(snapshot, snapshot_admission)
+    if member_fish_ids:
+        # The members are snapshot-only (no attr carries them). Publish them
+        # with the subject so intake can refuse one fish in two arenas and
+        # consumers can key a group's recordings on its fish.
+        attributes = {**attributes, "member_fish_ids": member_fish_ids}
+        snapshot_admission = {
+            **snapshot_admission,
+            "member_fish_ids_source": f"{CITRUS_SNAPSHOT_PATH}#members",
+        }
     subject_metadata = normalize_subject_metadata(attributes)
     if not subject_metadata:
         return None
@@ -1014,6 +1306,24 @@ def project_unified_subject_metadata(
     return _publish_subject_and_setup(
         root, subject_metadata, source_artifact=source, translator="h5_attributes"
     )
+
+
+def _snapshot_member_fish_ids(
+    snapshot: Any, snapshot_admission: Mapping[str, Any]
+) -> list[str]:
+    """Sorted member fish ids of an admitted snapshot v4 dish group, else ``[]``.
+
+    Admission has already checked the list (schema, no repeat, and a non-empty
+    list naming exactly ``subject_count`` fish), so nothing is re-judged here.
+    """
+
+    if (
+        snapshot_admission.get("citrus_snapshot_status") != "admitted"
+        or snapshot_admission.get("citrus_snapshot_schema_version") != 4
+        or not isinstance(snapshot, Mapping)
+    ):
+        return []
+    return sorted(str(member["mzb_fish_id"]) for member in snapshot.get("members") or [])
 
 
 def _sealed_recording_refs(source_reader: Any) -> dict[str, Optional[str]]:
@@ -1531,6 +1841,36 @@ def process_recording_import(
             recording_dir=str(plan.recording_dir),
             zarr_path=str(plan.zarr_path),
             **subject_reference,
+        )
+
+    try:
+        empty_background = import_empty_background(plan)
+    except Exception as exc:
+        return RecordingImportResult(
+            ok=False, failed_step="import_empty_background", error=str(exc)
+        )
+    if empty_background is not None:
+        _log(
+            logger,
+            "empty_background_imported",
+            recording_dir=str(plan.recording_dir),
+            zarr_path=str(plan.zarr_path),
+            **empty_background,
+        )
+
+    try:
+        video_background = import_video_keyframe_median_background(plan)
+    except Exception as exc:
+        return RecordingImportResult(
+            ok=False, failed_step="import_video_keyframe_median_background", error=str(exc)
+        )
+    if video_background is not None:
+        _log(
+            logger,
+            "video_keyframe_median_background_imported",
+            recording_dir=str(plan.recording_dir),
+            zarr_path=str(plan.zarr_path),
+            **video_background,
         )
 
     crop_ledger = (

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
+from typing import Callable
 
 import pytest
 import zarr
@@ -30,11 +31,15 @@ from fisheye.utils import import_recording_analysis as importer
 def _publish_current_import(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    manifest_extra: Callable[[Path], dict[str, object]] | None = None,
 ) -> tuple[importer.RecordingAnalysisPlan, RecordingImportReceipt]:
+    """Import one current-source recording; ``manifest_extra`` may add sealed files."""
     recording_dir = tmp_path / "recordings" / "recording-a"
     video = recording_dir / "cams" / "Cam2010093.mp4"
     video.parent.mkdir(parents=True)
     video.write_bytes(b"bounded-video-fixture")
+    extra = manifest_extra(recording_dir) if manifest_extra is not None else {}
     (recording_dir / "recording_manifest.json").write_text(
         json.dumps(
             {
@@ -49,6 +54,7 @@ def _publish_current_import(
                 "recording_subtype": "free",
                 "behavior_mode": "free",
                 "artifact_schema_id": "behavior_v1",
+                **extra,
             }
         ),
         encoding="utf-8",

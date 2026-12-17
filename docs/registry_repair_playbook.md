@@ -570,6 +570,12 @@ sqlite3 "$REG" "
 "
 ```
 
+The built-in helper recomputes each changed set's subject and dish counts
+(`training_sets.distinct_subject_count` and siblings, from
+`fisheye.registry.training_set_counts`). The SQL equivalent does not: a
+trigger clears those columns to NULL whenever `dataset_ids_json` changes, so
+rows rewritten by SQL read "not counted" until the set is written again.
+
 Final validation:
 
 ```bash

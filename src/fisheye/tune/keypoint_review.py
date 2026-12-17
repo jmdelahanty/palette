@@ -28,6 +28,7 @@ from ..shared.frame_flags import (
 from ..shared.keypoint_temporal_heading import refresh_refined_keypoint_heading_fields
 from ..shared.zarr_run_completion import resolve_latest_complete_run_name
 from ..shared.zarr_io import open_zarr_root
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 
 
 def _get_latest_refined_run(root: zarr.Group) -> str:
@@ -490,7 +491,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     parser.add_argument(
         "--review-state",
         default="approved",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         help="Review state to set when approving in manual review.",
     )
     parser.add_argument(

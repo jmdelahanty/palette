@@ -329,7 +329,9 @@ class _DigestMemo:
     mtime and ctime are the ones recorded when its bytes were read. A ctime
     cannot be set from user space, so any rewrite, truncation, replacement,
     permission change or new hard link invalidates the entry and the file is
-    read again in full. Nothing is persisted: a new process starts empty.
+    read again in full. The one exception is a link, unlink or mode change
+    this process made itself and observed on both sides (:meth:`carry`).
+    Nothing is persisted: a new process starts empty.
     """
 
     def __init__(self) -> None:
@@ -349,6 +351,17 @@ class _DigestMemo:
         self.frame_map_hits = 0
         self.frame_map_misses = 0
         self.frame_map_unsettled = 0
+        # Pauses taken by :func:`wait_until_settled`, in seconds.
+        self.settle_waits: list[dict[str, Any]] = []
+        # Entries carried across this process's own link/unlink/chmod, and
+        # the memoized entries that could not be carried because the inode
+        # had changed in a way this process did not make.
+        self.carried = 0
+        self.not_carried = 0
+
+    def note_settle_wait(self, seconds: float, label: str) -> None:
+        with self._lock:
+            self.settle_waits.append({"label": label, "waited_s": seconds})
 
     def _note_unsettled(self, info: os.stat_result, label: str) -> int:
         """Count an entry that was not kept; return its age in nanoseconds."""
@@ -381,7 +394,58 @@ class _DigestMemo:
                     "misses": self.frame_map_misses,
                     "unsettled": self.frame_map_unsettled,
                 },
+                "settle_wait_s": sum(wait["waited_s"] for wait in self.settle_waits),
+                "settle_waits": list(self.settle_waits),
+                "carried": self.carried,
+                "not_carried": self.not_carried,
             }
+
+    def carry(self, before: os.stat_result, after: os.stat_result, label: str = "") -> bool:
+        """Carry an inode's entries across this process's own link, unlink or chmod.
+
+        Linking or unlinking a name and changing the mode move an inode's
+        ctime (and its link count or mode) but never its bytes. ``before`` is
+        the stat taken right after the file was verified and immediately
+        before the operation; ``after`` is the stat of the same inode right
+        after it. When ``before`` is exactly the signature the digest (and any
+        frame maps) are bound to, and ``after`` is the same inode with the same
+        size and mtime, the entries are rebound to ``after``, so the checks that
+        follow are hits instead of full reads. Anything else leaves the
+        entries alone and the next pass reads the file again.
+
+        Residual trust: a rewrite of the inode between ``before`` and the
+        operation that also restores the mtime would be carried. That needs
+        write permission on the staged file and a race within the gap, the
+        same adversary the settle window already concedes for a same-tick
+        rewrite; it is not caught by this method, where a full read after the
+        operation would have caught it.
+        """
+
+        key = (before.st_dev, before.st_ino)
+        same_inode = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        )
+        signature = _stat_signature(before)
+        rebound = _stat_signature(after)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                # Nothing to carry: the file was never memoized (attested by
+                # the sealer, or unsettled when it was read).
+                return False
+            if entry[0] != signature or not same_inode:
+                self.not_carried += 1
+                _log.debug("digest not carried across own operation: %s", label)
+                return False
+            self._entries[key] = (rebound, entry[1])
+            for frame_key, (bound, mapping) in list(self._frame_maps.items()):
+                if frame_key[:2] == key and bound == signature:
+                    self._frame_maps[frame_key] = (rebound, mapping)
+            self.carried += 1
+            return True
 
     def lookup_frame_map(self, info: os.stat_result, key: tuple) -> dict | None:
         signature = _stat_signature(info)
@@ -445,8 +509,44 @@ def _settled(info: os.stat_result) -> bool:
     return _now_ns() - info.st_ctime_ns >= DIGEST_MEMO_SETTLE_NS
 
 
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def wait_until_settled(newest_ctime_ns: int, label: str = "") -> float:
+    """Pause until a file whose ctime is ``newest_ctime_ns`` has left the settle window.
+
+    Hard-linking a staged file into its parent directory moves the inode's
+    ctime, so every verification pass that follows within the settle window
+    hashes the file again and keeps nothing (``unsettled``). One bounded pause
+    after the last link, before the first of those passes, lets the pass that
+    follows record every digest. Outside a :func:`digest_memo` block nothing
+    would be kept anyway, so nothing is waited for. Returns the seconds waited,
+    at most ``DIGEST_MEMO_SETTLE_NS``.
+    """
+
+    memo = active_digest_memo()
+    if memo is None:
+        return 0.0
+    remaining = DIGEST_MEMO_SETTLE_NS - (_now_ns() - int(newest_ctime_ns))
+    if remaining <= 0:
+        return 0.0
+    seconds = min(remaining, DIGEST_MEMO_SETTLE_NS) / 10**9
+    _log.debug("waiting %.3f s for linked files to settle: %s", seconds, label)
+    _sleep(seconds)
+    memo.note_settle_wait(seconds, label)
+    return seconds
+
+
 _log = logging.getLogger(__name__)
 _digest_memo_state = threading.local()
+
+
+def carry_digest(before: os.stat_result, after: os.stat_result, label: str = "") -> bool:
+    """:meth:`_DigestMemo.carry` on the active memo; ``False`` outside one."""
+
+    memo = active_digest_memo()
+    return memo is not None and memo.carry(before, after, label)
 
 
 def active_digest_memo() -> _DigestMemo | None:
@@ -1080,7 +1180,7 @@ def frame_map(
     known = memo.lookup_frame_map(before, key)
     if known is not None:
         return copy.deepcopy(known)
-    mapping = _frame_map_rows(path, kind, previous, crop_offset, None)
+    mapping = _frame_map_rows(path, kind, previous, crop_offset, None, before=before)
     after = path.lstat()
     if _stat_signature(before) == _stat_signature(after):
         memo.record_frame_map(after, key, mapping, str(path))
@@ -1093,12 +1193,24 @@ def _frame_map_rows(
     previous: int,
     crop_offset: int,
     on_row: Callable[[int, int, int, int], None] | None,
+    *,
+    before: os.stat_result | None = None,
 ) -> dict:
-    """Parse and validate every row of ``path`` (see :func:`frame_map`)."""
+    """Parse and validate every row of ``path`` (see :func:`frame_map`).
+
+    With ``before`` (the stat the caller is about to bind the result to) the
+    opened file must be that inode and must carry the same signature once the
+    rows are read, as :func:`_sha256_of_regular_file` requires of a hashed file.
+    """
 
     count = first = last = gaps = 0
     mapping_hash = hashlib.sha256()
     with path.open("r", encoding="utf-8", newline="") as stream:
+        if before is not None:
+            require(
+                os.fstat(stream.fileno()).st_ino == before.st_ino,
+                "metadata replaced during open",
+            )
 
         def lines():
             while line := stream.readline(MAX_CSV_LINE + 1):
@@ -1162,6 +1274,11 @@ def _frame_map_rows(
                 on_row(count, frame, timestamp, timestamp_sys)
             last = frame
             count += 1
+        if before is not None:
+            require(
+                _stat_signature(os.fstat(stream.fileno())) == _stat_signature(before),
+                f"metadata mutated while parsing: {path.name}",
+            )
     require(count > 0, "empty output frame domain")
     return {
         "recording_frame_id_field": "recording_frame_id",

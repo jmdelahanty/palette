@@ -381,3 +381,27 @@ def test_representative_file_counts(tmp_path, capsys):
     assert "crop" not in counts["v2"]
     assert counts["v2"]["seed"] < counts["v1"]["seed"] - 60
     assert v2_total < v1_total / 2
+
+
+def test_labeling_keypoint_session_names_the_labeler_as_delta_editor(paired):
+    """The real runtime builder passes the session user to the review session.
+
+    Before this, every delta partition written from the labeling app recorded
+    editor "unknown" (the session never passed one).
+    """
+    task = _task(paired.v2, "keypoints")
+    state = SimpleNamespace(keypoint_sessions={}, subject_mask_sessions={})
+    named = _get_keypoint_runtime(
+        state,
+        {"session_id": "kp-named", "workflow_kind": "keypoints", "user": "labeler-a",
+         "task_id": task["task_id"], "scope": task["scope"]},
+    )
+    anonymous = _get_keypoint_runtime(
+        state,
+        {"session_id": "kp-anonymous", "workflow_kind": "keypoints", "user": "  ",
+         "task_id": task["task_id"], "scope": task["scope"]},
+    )
+    assert named.review_session.delta_editor == "labeler-a"
+    # No user keeps the backend's explicit "unknown" rather than an empty name,
+    # which write_delta_partition's reader refuses.
+    assert anonymous.review_session.delta_editor == "unknown"

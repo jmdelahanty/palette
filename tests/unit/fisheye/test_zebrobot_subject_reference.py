@@ -394,14 +394,14 @@ H5_OTHER_DISH = {"dish_id": "19220_2", "dish_uuid": "11111111-1111-4111-8111-111
                  "subject_count": 1}
 
 
-def _with_start_snapshot(plan, reference, *, configured, tamper=False):
+def _with_start_snapshot(plan, reference, *, configured, tamper=False, app_config_sha256="a" * 64):
     """Seal a recording_snapshot_start.json into the parent's transfer mapping."""
 
     snapshot = {
         "session": {
             "subject_references": {"CAM-1": reference},
             "effective_configuration": {"app_config": {
-                "status": "loaded", "path": "/rig/app/default.json", "sha256": "a" * 64,
+                "status": "loaded", "path": "/rig/app/default.json", "sha256": app_config_sha256,
                 "size_bytes": 1, "error": None,
                 "contents": {"recording": {"subject_references": configured}},
             }},
@@ -445,7 +445,7 @@ def test_v2_app_config_default_dish_disagreement_is_recorded_not_refused(tmp_pat
     assert disagreement["h5"] == H5_OTHER_DISH["dish_uuid"] and disagreement["orange"] == UUID
     attrs = zarr.open_group(str(plan.zarr_path), mode="r").attrs
     assert attrs["orange_subject_reference_dish_disagreement"] == disagreement
-    assert attrs["orange_subject_reference_origin"]["orange_app_config_sha256"] == "a" * 64
+    assert attrs["orange_subject_reference_origin"]["orange_app_config_sha256"] == "sha256:" + "a" * 64
     # The H5 record stays the subject authority.
     root = zarr.open_group(str(plan.zarr_path), mode="r")
     assert resolve_subject_metadata(root).subject["dish_uuid"] == H5_OTHER_DISH["dish_uuid"]
@@ -473,6 +473,8 @@ def test_v2_app_config_default_that_agrees_records_no_disagreement(tmp_path):
         "config_not_loaded",
         "no_start_snapshot",
         "operator_confirmed",    # Orange 3b9a754+ seals subject_confirmation.json
+        "local_control_declared",  # a remote start's declaration is a claim too
+        "spec_declared",         # so is an experiment spec's fixed.declaration
     ],
 )
 def test_dish_disagreement_still_refuses_unless_default_is_proven(tmp_path, case):
@@ -489,13 +491,11 @@ def test_dish_disagreement_still_refuses_unless_default_is_proven(tmp_path, case
     if case != "no_start_snapshot":
         _with_start_snapshot(plan, snapshot_reference, configured=configured)
     if case == "operator_confirmed":
-        manifest_path = plan.recording_dir / "recording_manifest.json"
-        manifest = json.loads(manifest_path.read_text())
-        manifest["source_transfer"]["source_to_parent_files"].append({
-            "relative_path": "raw/acquisition/subject_confirmation.json",
-            "source": {"path": "subject_confirmation.json", "sha256": "b" * 64, "size_bytes": 1},
-        })
-        manifest_path.write_text(json.dumps(manifest))
+        _seal_confirmation(plan, CONFIRMED_V1)
+    elif case == "local_control_declared":
+        _seal_confirmation(plan, REMOTE_V2)
+    elif case == "spec_declared":
+        _seal_confirmation(plan, RUN_SPEC_V2)
     if case == "config_not_loaded":
         manifest = json.loads((plan.recording_dir / "recording_manifest.json").read_text())
         item = manifest["source_transfer"]["source_to_parent_files"][0]
@@ -514,4 +514,418 @@ def test_a_start_snapshot_that_differs_from_the_seal_refuses(tmp_path):
     importer, plan = _h5_dish_recording(tmp_path, _v2())
     _with_start_snapshot(plan, _v2(), configured=DEFAULT_ONLY, tamper=True)
     with pytest.raises(ValueError, match="differs from the sealed inventory"):
+        importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+
+
+# Shapes of Orange's orange.recording_subject_confirmation: v1 as sealed in
+# 2026_10_17_12_06_15, v2 (Orange 8d8ef2d) for a remote local_control start.
+_CONFIRMED_CAMERAS = {"CAM-1": {"dish_id": "19220_1", "subject_count": 1}}
+CONFIRMED_V1 = {
+    "cameras": _CONFIRMED_CAMERAS,
+    "config": {"cameras": _CONFIRMED_CAMERAS, "default": {"dish_id": "19234_3", "subject_count": 1},
+               "schema_version": 1},
+    "confirmed_at_utc": "2026-10-17T16:06:12Z",
+    "confirmed_by": "gui_operator",
+    "schema_id": "orange.recording_subject_confirmation",
+    "schema_version": 1,
+}
+PANEL_V2 = {**CONFIRMED_V1, "schema_version": 2, "declaration": None,
+            "requester": {"transport": "gui_panel", "user": "operator"}}
+# The declaration's subject_references is the confirmation's config (rule C1).
+_DECLARED_CONFIG = {"schema_version": 1, "cameras": _CONFIRMED_CAMERAS}
+REMOTE_V2 = {
+    **CONFIRMED_V1,
+    "schema_version": 2,
+    "confirmed_by": "local_control",
+    "config": _DECLARED_CONFIG,
+    "declaration": {"schema_id": "orange.recording_start_declaration", "schema_version": 1,
+                    "declared_by": "someone", "recording_intent": "recording_only",
+                    "subject_references": _DECLARED_CONFIG},
+    "requester": {"transport": "local_control_socket",
+                  "peer": {"uid": 1000, "gid": 1000, "pid": 4242, "user": "rigaccount"},
+                  "request_id": "r-1", "operation_id": "op-1", "command_source": "cli",
+                  "received_at_utc": "2026-11-14T19:59:20Z"},
+}
+
+# Orange 86d02fc: a headless orange_client start whose spec has fixed.declaration.
+# The spec bytes it ran are sealed at run_spec/<spec_sha256>.json.
+SPEC_BYTES = (json.dumps({"experiment_id": "chaser", "fixed": {"declaration": REMOTE_V2["declaration"]}},
+                         indent=2) + "\n").encode()
+SPEC_SHA = hashlib.sha256(SPEC_BYTES).hexdigest()
+RUN_SPEC_V2 = {
+    **REMOTE_V2,
+    "confirmed_by": "run_spec",
+    "requester": {"transport": "run_spec",
+                  "spec_path": "/home/rig/orange/experiment_specs/chaser.json",
+                  "spec_sha256": SPEC_SHA, "spec_copy_relative_path": f"run_spec/{SPEC_SHA}.json",
+                  "run_stamp": "20261114_195922",
+                  "experiment_id": "chaser_20261114_195922", "user": "rigaccount"},
+}
+
+
+# A malformed declared start is refused: by the pinned v2 schema and rules
+# (agent-contracts #138) when it breaks them, else by the requester check.
+DECLARED_REFUSAL = r"needs declaration|orange_start_declaration:"
+
+
+def _seal_file(plan, source_path, data, *, tamper=False):
+    """Seal one source file into the parent's transfer mapping, as organized."""
+
+    relative = f"raw/acquisition/{source_path}"
+    path = plan.recording_dir / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data + b" " if tamper else data)
+    manifest_path = plan.recording_dir / "recording_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.setdefault("source_transfer", {}).setdefault("source_to_parent_files", []).append({
+        "relative_path": relative,
+        "source": {"path": source_path,
+                   "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)},
+    })
+    manifest_path.write_text(json.dumps(manifest))
+    return hashlib.sha256(data).hexdigest()
+
+
+def _seal_confirmation(plan, confirmation, *, tamper=False, spec=SPEC_BYTES):
+    """Seal a subject_confirmation.json (and a run_spec's spec copy)."""
+
+    if confirmation.get("confirmed_by") == "run_spec" and spec is not None:
+        _seal_file(plan, f"run_spec/{hashlib.sha256(spec).hexdigest()}.json", spec)
+    return _seal_file(plan, "subject_confirmation.json", json.dumps(confirmation).encode(),
+                      tamper=tamper)
+
+
+def _agreeing_recording(tmp_path):
+    importer, plan = _recording(tmp_path, _v2())
+    root = zarr.open_group(str(plan.zarr_path), mode="r+")
+    publish_subject_metadata(root, {"dish_uuid": UUID, "subject_count": 1},
+                             source_artifact={"kind": "test_h5"})
+    return importer, plan
+
+
+@pytest.mark.parametrize(
+    "confirmation, expected",
+    [
+        (CONFIRMED_V1, {"orange_reference_origin": "operator_confirmed",
+                        "orange_confirmed_by": "gui_operator"}),
+        (PANEL_V2, {"orange_reference_origin": "operator_confirmed",
+                    "orange_confirmed_by": "gui_operator"}),
+        (REMOTE_V2, {"orange_reference_origin": "local_control_declared",
+                     "orange_confirmed_by": "local_control",
+                     "orange_declared_by": "someone",
+                     "orange_requester_user": "rigaccount",
+                     "orange_requester_uid": 1000, "orange_requester_gid": 1000,
+                     "orange_requester_pid": 4242, "orange_request_id": "r-1",
+                     "orange_operation_id": "op-1", "orange_command_source": "cli",
+                     "orange_received_at_utc": "2026-11-14T19:59:20Z",
+                     "orange_declaration_schema_version": 1}),
+        (RUN_SPEC_V2, {"orange_reference_origin": "spec_declared",
+                       "orange_confirmed_by": "run_spec",
+                       "orange_declared_by": "someone",
+                       "orange_requester_user": "rigaccount",
+                       "orange_spec_path": "/home/rig/orange/experiment_specs/chaser.json",
+                       "orange_spec_sha256": SPEC_SHA,
+                       "orange_spec_copy_path": f"raw/acquisition/run_spec/{SPEC_SHA}.json",
+                       "orange_run_stamp": "20261114_195922",
+                       "orange_experiment_id": "chaser_20261114_195922",
+                       "orange_declaration_schema_version": 1}),
+        ({**RUN_SPEC_V2, "requester": {**RUN_SPEC_V2["requester"], "run_stamp": None,
+                                       "experiment_id": "", "user": None}},
+         {"orange_reference_origin": "spec_declared", "orange_confirmed_by": "run_spec",
+          "orange_declared_by": "someone", "orange_requester_user": None,
+          "orange_spec_path": "/home/rig/orange/experiment_specs/chaser.json",
+          "orange_spec_sha256": SPEC_SHA,
+          "orange_spec_copy_path": f"raw/acquisition/run_spec/{SPEC_SHA}.json",
+          "orange_run_stamp": None,
+          "orange_experiment_id": "",
+          "orange_declaration_schema_version": 1}),
+    ],
+)
+def test_subject_confirmation_origin_names_who_confirmed(tmp_path, confirmation, expected):
+    importer, plan = _agreeing_recording(tmp_path)
+    digest = _seal_confirmation(plan, confirmation)
+    result = importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    assert result["cross_checked"] == "dish_uuid" and "dish_disagreement" not in result
+    origin = zarr.open_group(str(plan.zarr_path), mode="r").attrs["orange_subject_reference_origin"]
+    assert origin == {**expected, "orange_subject_confirmation_sha256": digest}
+
+
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        ("tamper", "differs from the sealed inventory"),
+        ({"schema_id": "orange.other"}, "is not orange.recording_subject_confirmation"),
+        ({"schema_version": 3}, "unsupported schema_version"),
+        ({"confirmed_by": "local_control"}, "unsupported schema_version"),  # v1 is panel-only
+        ({"schema_version": 2, "confirmed_by": "robot"}, "unsupported schema_version"),
+        ({**REMOTE_V2, "declaration": None}, DECLARED_REFUSAL),
+        ({**REMOTE_V2, "requester": {"transport": "gui_panel", "user": "x"}}, DECLARED_REFUSAL),
+        ({**REMOTE_V2, "requester": {**REMOTE_V2["requester"], "peer": {"uid": 1000}}},
+         DECLARED_REFUSAL),
+        ({"confirmed_by": "run_spec"}, "unsupported schema_version"),  # v1 is panel-only
+        ({**RUN_SPEC_V2, "declaration": None}, DECLARED_REFUSAL),
+        ({**RUN_SPEC_V2, "requester": REMOTE_V2["requester"]}, DECLARED_REFUSAL),
+        *[({**RUN_SPEC_V2, "requester": {**RUN_SPEC_V2["requester"], **bad}}, DECLARED_REFUSAL)
+          for bad in ({"spec_sha256": SPEC_SHA.upper()}, {"spec_sha256": SPEC_SHA[:63]},
+                      {"spec_sha256": "c" * 64},  # names a spec that was not sealed
+                      {"spec_copy_relative_path": None},
+                      {"spec_copy_relative_path": f"other/{SPEC_SHA}.json"},
+                      {"run_stamp": "2026-11-14"}, {"spec_path": None},
+                      {"experiment_id": None}, {"transport": "local_control_socket"})],
+        ({**RUN_SPEC_V2, "requester": {k: v for k, v in RUN_SPEC_V2["requester"].items()
+                                       if k != "user"}}, DECLARED_REFUSAL),
+    ],
+)
+def test_an_unreadable_subject_confirmation_refuses(tmp_path, mutate, match):
+    importer, plan = _agreeing_recording(tmp_path)
+    if mutate == "tamper":
+        _seal_confirmation(plan, CONFIRMED_V1, tamper=True)
+    else:
+        _seal_confirmation(plan, {**CONFIRMED_V1, **mutate})
+    with pytest.raises(ValueError, match=match):
+        importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+
+
+def test_a_null_requester_peer_user_is_recorded(tmp_path):
+    importer, plan = _agreeing_recording(tmp_path)
+    peer = {**REMOTE_V2["requester"]["peer"], "user": None}  # uid without a passwd entry
+    _seal_confirmation(plan, {**REMOTE_V2, "requester": {**REMOTE_V2["requester"], "peer": peer}})
+    importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    origin = zarr.open_group(str(plan.zarr_path), mode="r").attrs["orange_subject_reference_origin"]
+    assert origin["orange_requester_user"] is None
+
+
+# The first remote start, pancake0 2026_11_14_19_59_22 (no fish, every camera
+# blank), byte for byte: 2-space indent and a trailing newline, as Orange writes it.
+REAL_REMOTE_V2 = json.loads(
+    '{"cameras":{"2010093":{"dish_id":null,"subject_count":null},'
+    '"2010094":{"dish_id":null,"subject_count":null},'
+    '"2010095":{"dish_id":null,"subject_count":null},'
+    '"2010096":{"dish_id":null,"subject_count":null}},'
+    '"config":{"schema_version":1},"confirmed_at_utc":"2026-11-15T00:59:22Z",'
+    '"confirmed_by":"local_control","declaration":{"declared_by":"delahantyj",'
+    '"recording_intent":"recording_only","schema_id":"orange.recording_start_declaration",'
+    '"schema_version":1,"subject_references":{"schema_version":1}},'
+    '"requester":{"command_source":"orange_local_control_client",'
+    '"operation_id":"start-recording-fb5a4792-9dae-42f6-b857-17f48c79ad3b",'
+    '"peer":{"gid":1000,"pid":1928209,"uid":1000,"user":"jeremy"},'
+    '"received_at_utc":"2026-11-15T00:59:22Z",'
+    '"request_id":"fb5a4792-9dae-42f6-b857-17f48c79ad3b","transport":"local_control_socket"},'
+    '"schema_id":"orange.recording_subject_confirmation","schema_version":2}'
+)
+
+
+def test_the_first_real_remote_start_confirmation_is_labelled(tmp_path):
+    from fisheye.utils import import_recording_analysis as importer
+
+    data = (json.dumps(REAL_REMOTE_V2, indent=2) + "\n").encode()
+    digest = hashlib.sha256(data).hexdigest()
+    assert digest == "24a185289b068c519bca8e84b75fe034b16be0ef7fdc77841d02eceb44f23f79"
+    (tmp_path / "subject_confirmation.json").write_bytes(data)
+    item = {"relative_path": "subject_confirmation.json", "sha256": digest, "size_bytes": len(data)}
+    assert importer._subject_confirmation_origin(tmp_path, {"subject_confirmation.json": item}) == {
+        "orange_reference_origin": "local_control_declared",
+        "orange_confirmed_by": "local_control",
+        "orange_subject_confirmation_sha256": digest,
+        "orange_declared_by": "delahantyj",
+        "orange_requester_user": "jeremy",
+        "orange_requester_uid": 1000,
+        "orange_requester_gid": 1000,
+        "orange_requester_pid": 1928209,
+        "orange_request_id": "fb5a4792-9dae-42f6-b857-17f48c79ad3b",
+        "orange_operation_id": "start-recording-fb5a4792-9dae-42f6-b857-17f48c79ad3b",
+        "orange_command_source": "orange_local_control_client",
+        "orange_received_at_utc": "2026-11-15T00:59:22Z",
+        "orange_declaration_schema_version": 1,
+    }
+
+
+@pytest.mark.parametrize("spec, tamper", [(None, False), (b"{}\n", False), (SPEC_BYTES, True)])
+def test_a_run_spec_without_its_sealed_spec_bytes_refuses(tmp_path, spec, tamper):
+    importer, plan = _agreeing_recording(tmp_path)
+    if tamper:
+        _seal_confirmation(plan, RUN_SPEC_V2, spec=None)
+        _seal_file(plan, f"run_spec/{SPEC_SHA}.json", SPEC_BYTES, tamper=True)
+        match = "differs from the sealed inventory"
+    else:
+        _seal_confirmation(plan, RUN_SPEC_V2, spec=spec)  # none, or another spec
+        match = "needs declaration"
+    with pytest.raises(ValueError, match=match):
+        importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+
+
+# agent-contracts #138: a v2 declaration from an orchard plan, started through a
+# run spec, with its run_plan/ copies sealed beside the confirmation.
+_ORCHARD = (Path(__file__).resolve().parents[2] / "contracts"
+            / "orange_recording_start_declaration_v2" / "orchard_v2")
+DECLARED_BLANK = {**NOT_COLLECTED, "schema_version": 2, "reason": "declared_blank"}
+
+
+def _orchard_confirmation(camera_entry):
+    declaration = json.loads(next(_ORCHARD.glob("*.orange_declaration.json")).read_bytes())
+    declaration["subject_references"] = {"schema_version": 2, "cameras": {"CAM-1": camera_entry}}
+    spec = (json.dumps({"experiment_id": "plan", "fixed": {"declaration": declaration}}, indent=2)
+            + "\n").encode()
+    sha = hashlib.sha256(spec).hexdigest()
+    blank = camera_entry.get("blank", False)
+    confirmation = {
+        "schema_id": "orange.recording_subject_confirmation", "schema_version": 2,
+        "confirmed_by": "run_spec", "confirmed_at_utc": "2026-11-16T03:28:12Z",
+        "cameras": {"CAM-1": {"dish_id": None if blank else camera_entry["dish_id"],
+                              "subject_count": None if blank else camera_entry["subject_count"]}},
+        "config": declaration["subject_references"],
+        "declaration": declaration,
+        "requester": {"transport": "run_spec", "spec_path": "/home/rig/plan_spec.json",
+                      "spec_sha256": sha, "spec_copy_relative_path": f"run_spec/{sha}.json",
+                      "run_stamp": None, "experiment_id": "plan", "user": "jeremy"},
+    }
+    return confirmation, spec
+
+
+def _seal_orchard(plan, confirmation, spec, *, skip=()):
+    for path in sorted((_ORCHARD / "run_plan").rglob("*")):
+        relative = path.relative_to(_ORCHARD).as_posix()
+        if path.is_file() and relative not in skip:
+            _seal_file(plan, relative, path.read_bytes())
+    _seal_confirmation(plan, confirmation, spec=spec)
+
+
+def test_an_orchard_declaration_is_recorded_for_a_stated_blank_camera(tmp_path):
+    importer, plan = _recording(tmp_path, DECLARED_BLANK)
+    confirmation, spec = _orchard_confirmation({"blank": True})
+    _seal_orchard(plan, confirmation, spec)
+    result = importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    assert result == {"status": "not_collected", "reason": "declared_blank"}
+    record = zarr.open_group(str(plan.zarr_path), mode="r").attrs["orange_start_declaration"]
+    assert record["orange_reference_origin"] == "spec_declared"
+    assert record["orange_declaration_schema_version"] == 2
+    assert record["orange_declaration_source"] == confirmation["declaration"]["source"]
+    assert record["orange_run_plan_check"]["yaml_json_equivalence"] == "not_performed"
+    assert len(record["orange_run_plan_check"]["copies_verified"]) == 3
+
+
+@pytest.mark.parametrize(
+    "reference, entry",
+    [
+        (NOT_COLLECTED, {"blank": True}),  # stated blank, but the reference says undeclared
+        (DECLARED_BLANK, {"dish_id": "19220_1", "subject_count": 1}),  # blank nobody stated
+    ],
+)
+def test_a_stated_blank_must_match_the_cameras_reference(tmp_path, reference, entry):
+    importer, plan = _recording(tmp_path, reference)
+    _seal_orchard(plan, *_orchard_confirmation(entry))
+    with pytest.raises(ValueError, match="stated blank"):
+        importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+
+
+def test_a_confirmation_that_omits_this_camera_refuses(tmp_path):
+    importer, plan = _recording(tmp_path, DECLARED_BLANK)
+    confirmation, spec = _orchard_confirmation({"blank": True})
+    manifest_path = plan.recording_dir / "recording_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest_path.write_text(json.dumps({**manifest, "camera_id": "CAM-2"}))
+    _seal_orchard(plan, confirmation, spec)
+    with pytest.raises(ValueError, match="'CAM-2' is not confirmed"):
+        importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+
+
+def test_an_orchard_declaration_without_its_sealed_plan_copy_refuses(tmp_path):
+    importer, plan = _recording(tmp_path, DECLARED_BLANK)
+    confirmation, spec = _orchard_confirmation({"blank": True})
+    _seal_orchard(plan, confirmation, spec,
+                  skip={confirmation["declaration"]["source"]["plan_json_copy_relative_path"]})
+    with pytest.raises(ValueError, match="orange_start_declaration:run_plan_copy:"):
+        importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+
+
+def test_a_v2_local_control_start_without_a_kernel_peer_is_recorded(tmp_path):
+    importer, plan = _recording(tmp_path, NOT_COLLECTED)
+    _seal_confirmation(plan, {**REMOTE_V2, "requester": {**REMOTE_V2["requester"], "peer": None}})
+    importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    record = zarr.open_group(str(plan.zarr_path), mode="r").attrs["orange_start_declaration"]
+    assert record["orange_requester_user"] is None
+    assert (record["orange_requester_uid"], record["orange_requester_pid"]) == (None, None)
+    assert record["orange_operation_id"] == "op-1"
+    assert record["orange_reference_origin"] == "local_control_declared"
+
+
+def test_no_confirmation_records_no_declaration(tmp_path):
+    importer, plan = _recording(tmp_path, NOT_COLLECTED)
+    importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    assert "orange_start_declaration" not in zarr.open_group(str(plan.zarr_path), mode="r").attrs
+
+
+@pytest.mark.parametrize(
+    ("recorded", "stored"),
+    [
+        ("b" * 64, "sha256:" + "b" * 64),  # start snapshot before the token form
+        ("sha256:" + "b" * 64, "sha256:" + "b" * 64),  # token form, kept as is
+        ("B" * 64, None),  # malformed: not lowercase hex
+        ("sha256:" + "b" * 63, None),  # malformed: short
+        (None, None),  # absent
+    ],
+)
+def test_app_config_digest_is_stored_as_a_sha256_token(tmp_path, recorded, stored):
+    importer, plan = _h5_dish_recording(tmp_path, _v2())
+    _with_start_snapshot(plan, _v2(), configured=DEFAULT_ONLY, app_config_sha256=recorded)
+    result = importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    assert result["orange_reference_origin"] == "app_config_default"
+    attrs = zarr.open_group(str(plan.zarr_path), mode="r").attrs
+    assert attrs["orange_subject_reference_origin"]["orange_app_config_sha256"] == stored
+
+
+# Fish-free gate run G1 (scratch 2026_11_20_11_46_06, Orange .8 272fc685): a
+# plan-declared local_control start. Its sealed subject_confirmation.json and
+# run_plan/ copies are vendored byte for byte; the first pin (#138, f65f6991)
+# refused this route, the in-place relaxation (agent-contracts #142) admits it.
+_G1 = Path(__file__).resolve().parents[2] / "fixtures" / "orange_start_declaration_g1_2026_11_20_11_46_06"
+
+
+def _seal_g1(plan):
+    for path in sorted(_G1.rglob("*")):
+        if path.is_file():
+            _seal_file(plan, path.relative_to(_G1).as_posix(), path.read_bytes())
+
+
+@pytest.mark.parametrize("camera", ["2010093", "2010094", "2010095", "2010096"])
+def test_a_real_plan_declared_local_control_start_is_recorded(tmp_path, camera):
+    importer, plan = _recording(tmp_path, DECLARED_BLANK)
+    manifest_path = plan.recording_dir / "recording_manifest.json"
+    manifest_path.write_text(json.dumps({**json.loads(manifest_path.read_text()), "camera_id": camera}))
+    _seal_g1(plan)
+    result = importer.import_zebrobot_subject_reference(plan, fetch=_fetch())
+    assert result == {"status": "not_collected", "reason": "declared_blank"}
+    record = zarr.open_group(str(plan.zarr_path), mode="r").attrs["orange_start_declaration"]
+    source = json.loads((_G1 / "subject_confirmation.json").read_bytes())["declaration"]["source"]
+    assert {k: v for k, v in record.items() if k not in ("orange_declaration_source", "orange_run_plan_check")} == {
+        "orange_reference_origin": "local_control_declared",
+        "orange_confirmed_by": "local_control",
+        "orange_subject_confirmation_sha256": "905d4493f32f56069adf4fbdf73fb6ce098613642807c18c6b807c1b6e5ef371",
+        "orange_declared_by": "delahantyj",
+        "orange_requester_user": "jeremy",
+        "orange_requester_uid": 1000,
+        "orange_requester_gid": 1000,
+        "orange_requester_pid": 888337,
+        "orange_request_id": "orange_citrus_20261120T164541Z_c52cc21a:orange:start_recording",
+        "orange_operation_id": "orange_citrus_20261120T164541Z_c52cc21a",
+        "orange_command_source": "orange_citrus_orchestrator",
+        "orange_received_at_utc": "2026-11-20T16:46:05Z",
+        "orange_declaration_schema_version": 2,
+    }
+    assert record["orange_declaration_source"] == source
+    assert record["orange_run_plan_check"] == {
+        "copies_verified": sorted(source[k] for k in (
+            "plan_copy_relative_path", "plan_json_copy_relative_path", "sign_off_copy_relative_path")),
+        "yaml_json_equivalence": "not_performed",
+    }
+
+
+def test_a_real_plan_declared_start_without_its_sign_off_copy_refuses(tmp_path):
+    importer, plan = _recording(tmp_path, DECLARED_BLANK)
+    manifest_path = plan.recording_dir / "recording_manifest.json"
+    manifest_path.write_text(json.dumps({**json.loads(manifest_path.read_text()), "camera_id": "2010093"}))
+    for path in sorted(_G1.rglob("*")):
+        if path.is_file() and "sign_off" not in path.parts:
+            _seal_file(plan, path.relative_to(_G1).as_posix(), path.read_bytes())
+    with pytest.raises(ValueError, match="orange_start_declaration:run_plan_copy:"):
         importer.import_zebrobot_subject_reference(plan, fetch=_fetch())

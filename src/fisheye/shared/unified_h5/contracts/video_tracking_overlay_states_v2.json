@@ -1,0 +1,439 @@
+{
+  "schema_id": "citrus.experimental_h5.video_overlay_state",
+  "schema_version": 2,
+  "status": "draft, admitted by unified H5 admission revision 8 (sham_ring_v1) once merged; version 1 (video_tracking_overlay_states_v1.json) stays admitted under video_overlay_v1",
+  "producer": {
+    "repository": "JohnsonLabJanelia/citrus",
+    "definition": "src/logging/experimental_h5_records.def VideoOverlayState",
+    "catalog": "docs/schemas/experimental_h5_core_sham_ring_v1.json",
+    "module": "src/video_encoding/video_tracking_overlay.{h,cpp}",
+    "settings_writer": "src/video_encoding/video_tracking_overlay.cpp SettingsJson"
+  },
+  "path": "/components/video_tracking_overlay/states",
+  "component": "video_tracking_overlay",
+  "key_fields": "stimulus_frame_num",
+  "itemsize": 168,
+  "settings_path": "/components/video_tracking_overlay/settings_json",
+  "settings_schema": {
+    "schema_id": "citrus.video_tracking_overlay",
+    "schema_version": 2,
+    "required_keys": [
+      "schema_id",
+      "schema_version",
+      "enabled",
+      "radius_mm",
+      "radius_px",
+      "pixels_per_mm_projector",
+      "scale_authority",
+      "color_authored_rgba",
+      "color_quantised_rgba",
+      "color_quantiser",
+      "held_policy",
+      "position_rule",
+      "position_frame",
+      "video_flip_rule",
+      "source",
+      "pose_observation_enabled",
+      "heading_arrow",
+      "settings_load_status",
+      "video_px_per_canvas_px",
+      "sham_outline"
+    ],
+    "heading_arrow_keys": [
+      "enabled",
+      "active",
+      "length_mm",
+      "length_px",
+      "color_authored_rgba",
+      "color_quantised_rgba",
+      "thickness_px",
+      "origin_rule",
+      "direction_rule",
+      "probe_length_camera_px",
+      "heading_gate",
+      "pose_source"
+    ],
+    "closed": "the key set is exactly required_keys, heading_arrow exactly heading_arrow_keys and sham_outline exactly sham_outline_keys",
+    "sham_outline_keys": [
+      "color_rgba8",
+      "width_px",
+      "radius_rule",
+      "drawn_when"
+    ],
+    "constants": {
+      "video_px_per_canvas_px": 1,
+      "sham_outline.color_rgba8": [
+        0,
+        0,
+        0,
+        255
+      ],
+      "sham_outline.width_px": 2,
+      "sham_outline.radius_rule": "chaser_state_chaser_radius_px_outer_edge_v1",
+      "sham_outline.drawn_when": "sham_chaser_state_row_present_v1"
+    },
+    "presence": "sham_outline is present in every v2 settings document, sham or not; whether a ring is drawn follows from the sealed roles"
+  },
+  "row_rule": "one row per /frames/stimulus row while the video_tracking_overlay component is declared (video logging on and the overlay enabled), every stimulus mode; the decision is made from the arena tracking view of that update before the frame is offered to the encoder; drawn and arrow_drawn record what reached the encoded frame",
+  "missing_values": "typed validity, never NaN or sentinel: a field with a validity_field is meaningful only when that |u1 flag is 1, payload zero otherwise; fields without a validity field are zero when input_used is 0 (box fields) or heading_valid is 0 (heading fields)",
+  "fields": [
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "session stimulus frame key; zero valid",
+      "name": "stimulus_frame_num",
+      "offset": 0,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<i8",
+      "meaning": "Citrus session monotonic software state-output time; not photon timing",
+      "name": "timestamp_ns_session",
+      "offset": 8,
+      "units": "ns",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "index of this update's frame in the encoded session video; equals frames/stimulus video_frame_index when that is not -1",
+      "name": "video_frame_index",
+      "offset": 16,
+      "units": "1",
+      "validity_field": "video_frame_index_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "1 iff the encoder accepted the frame",
+      "name": "video_frame_index_valid",
+      "offset": 24,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "1 iff the overlay decided to draw the dot this update",
+      "name": "decision_draw",
+      "offset": 25,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "1 iff the dot was written into the encoded frame: decision_draw and video_frame_index_valid",
+      "name": "drawn",
+      "offset": 26,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "enum:/definitions/enums/video_overlay_input_used",
+      "name": "input_used",
+      "offset": 27,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 2,
+      "dtype": "<f4",
+      "meaning": "dot centre in arena-local pixels before the vertical flip: centre of the integer bounding rectangle of the four box corners projected through the camera-to-canvas homography, minus the arena origin (projected_bbox_rect_center_v1)",
+      "name": "position_arena_local_px",
+      "offset": 35,
+      "units": "px",
+      "validity_field": "position_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "explicit validity; invalid payload zero",
+      "name": "position_valid",
+      "offset": 43,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 2,
+      "dtype": "<f4",
+      "meaning": "box rect centre in source camera pixels: x_min + width / 2, y_min + height / 2 in binary32; zero when input_used is 0",
+      "name": "position_camera_px",
+      "offset": 44,
+      "units": "px",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "SHAMAN v2 numeric camera id of the slot that supplied the box",
+      "name": "source_camera_id",
+      "offset": 52,
+      "units": "1",
+      "validity_field": "source_camera_id_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "explicit validity; invalid payload zero",
+      "name": "source_camera_id_valid",
+      "offset": 60,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "SHAMAN v2 slot sequence that supplied the box (a held box keeps its own)",
+      "name": "box_sequence_id",
+      "offset": 61,
+      "units": "1",
+      "validity_field": "box_sequence_id_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "explicit validity; invalid payload zero",
+      "name": "box_sequence_id_valid",
+      "offset": 69,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "Orange recording_frame_id (frame identity v1) of the box slot; valid only inside a bound recording",
+      "name": "box_recording_frame_id",
+      "offset": 70,
+      "units": "1",
+      "validity_field": "box_recording_frame_id_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "explicit validity; invalid payload zero",
+      "name": "box_recording_frame_id_valid",
+      "offset": 78,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "the box's object index within its payload; zero when input_used is 0",
+      "name": "box_index_in_payload",
+      "offset": 79,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<i8",
+      "meaning": "Orange steady-clock publish time of the payload that supplied the box (bounding_boxes payload_timestamp_ns_monotonic), kept through a hold; zero when input_used is 0",
+      "name": "box_payload_timestamp_ns_monotonic",
+      "offset": 87,
+      "units": "ns",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "enum:/definitions/enums/phototaxis_heading_status",
+      "name": "heading_status",
+      "offset": 95,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<f4",
+      "meaning": "current pose heading, atan2_negative_y_x_degrees in source camera pixels (y down); same dtype and value as the pose object row",
+      "name": "heading_camera_angle_degrees",
+      "offset": 103,
+      "units": "deg",
+      "validity_field": "heading_valid"
+    },
+    {
+      "boolean": false,
+      "count": 2,
+      "dtype": "<f4",
+      "meaning": "current pose heading origin in source camera pixels, x then y; same value as the pose object row",
+      "name": "heading_origin_camera_px",
+      "offset": 107,
+      "units": "px",
+      "validity_field": "heading_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "1 iff heading_status == 7",
+      "name": "heading_valid",
+      "offset": 115,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 2,
+      "dtype": "<f4",
+      "meaning": "arrow origin: the pose heading origin projected through the camera-to-canvas homography (no bounding rectangle) minus the arena origin",
+      "name": "arrow_origin_arena_local_px",
+      "offset": 116,
+      "units": "px",
+      "validity_field": "midline_valid"
+    },
+    {
+      "boolean": false,
+      "count": 2,
+      "dtype": "<f4",
+      "meaning": "unit arrow direction in canvas (x right, y down) by the two-probe canvas midline rule (two_probe_canvas_midline_v1)",
+      "name": "arrow_direction_canvas",
+      "offset": 124,
+      "units": "1",
+      "validity_field": "midline_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "1 iff a canvas midline was produced; implies heading_valid",
+      "name": "midline_valid",
+      "offset": 132,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "1 iff the arrow was written into the encoded frame: drawn and midline_valid and settings heading_arrow.active",
+      "name": "arrow_drawn",
+      "offset": 133,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "SHAMAN v2 slot sequence of the current pose, the slot the heading came from",
+      "name": "pose_sequence_id",
+      "offset": 134,
+      "units": "1",
+      "validity_field": "pose_sequence_id_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "explicit validity; invalid payload zero",
+      "name": "pose_sequence_id_valid",
+      "offset": 142,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "Orange recording_frame_id of the pose slot; valid only inside a bound recording",
+      "name": "pose_recording_frame_id",
+      "offset": 143,
+      "units": "1",
+      "validity_field": "pose_recording_frame_id_valid"
+    },
+    {
+      "boolean": true,
+      "count": 1,
+      "dtype": "|u1",
+      "meaning": "explicit validity; invalid payload zero",
+      "name": "pose_recording_frame_id_valid",
+      "offset": 151,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "the pose object's index within its payload, equal to box_index_in_payload by construction; zero without a current pose",
+      "name": "pose_object_index_in_payload",
+      "offset": 152,
+      "units": "1",
+      "validity_field": ""
+    },
+    {
+      "boolean": false,
+      "count": 1,
+      "dtype": "<u8",
+      "meaning": "semantic v7 sham outline: bit i set iff a ring was requested for chaser_index i this update, i.e. chaser i is a sham with a chaser state row at this stimulus frame (held states included); test chasers' bits and bits 16-63 are always 0",
+      "name": "sham_ring_mask",
+      "offset": 160,
+      "units": "1",
+      "validity_field": ""
+    }
+  ],
+  "enums": {
+    "video_overlay_input_used": {
+      "0": "NONE",
+      "1": "CURRENT",
+      "2": "HELD"
+    },
+    "phototaxis_heading_status": "reused from /definitions/enums/phototaxis_heading_status (pose v2/v3 statuses 0-9)"
+  },
+  "arithmetic": {
+    "position_camera_px": "(x_min + width / 2.0f, y_min + height / 2.0f) in binary32 from the bounding_boxes v2 row fields",
+    "position_arena_local_px": "the four box corners (x_min, y_min), (x_min + width, y_min), (x_min + width, y_min + height), (x_min, y_min + height) projected per corner in double through the logical /calibration_snapshot/<camera_serial>/homography_matrix (CV_64F; resolved through /definitions/source_namespaces/current_geometry_json bindings, /calibration_snapshot -> /geometry/calibration in the unified file): w = h20*x + h21*y + h22; |w| <= 1e-12 => no position (position_valid 0); x' = (h00*x + h01*y + h02) / w, y' = (h10*x + h11*y + h12) / w (true division); each cast to float; cv::boundingRect of the four float points (OpenCV 4.10.0: xmin = floor(min x), xmax = floor(max x), width = xmax - xmin + 1, same for y); the integer rectangle converted to float, shifted by minus the integer arena origin: effective_geometry.arena_region.origin_px of the logical /runtime_geometry_contract/contract_json (/geometry/runtime/contract_json in the unified file), integer-valued, the value Citrus uses (ArenaConfig::GetArenaOriginX/YInCanvasPx); never canonical_geometry, which can differ after a daily registration, centre = rect.x + rect.width / 2.0f, rect.y + rect.height / 2.0f in binary32; checked exactly",
+    "arrow_origin_arena_local_px": "the pose heading origin projected exactly as one corner (double, true division, |w| <= 1e-12 => no midline, float cast), no bounding rectangle, minus the same integer effective_geometry.arena_region.origin_px in float",
+    "arrow_direction_canvas": "probes in binary32 camera px: forward = origin + 20.0f * d, left = origin + 20.0f * left_axis (d = the pose row unit direction, left_axis = (d.y, -d.x)), multiply then add, contraction off; each projected as the origin; dx, dy = forward' - origin' in binary32; len = sqrt(double(dx)^2 + double(dy)^2); len <= 1e-6 or any failed projection (left probe included) => midline_valid 0; else (float(double(dx)/len), float(double(dy)/len)); no hypot; unit length within 1e-6"
+  },
+  "invariants": [
+    "video_frame_index_valid equals the /frames/stimulus row's video_frame_index_valid for the same stimulus_frame_num, and when 1 the two video_frame_index values are equal",
+    "drawn == 1 iff decision_draw == 1 and video_frame_index_valid == 1",
+    "decision_draw == 1 implies position_valid == 1 and input_used in {1, 2}; input_used == 2 and settings held_policy == skip implies decision_draw == 0",
+    "input_used == 0 implies position_valid 0, the three box identities invalid and payload zero (position_camera_px, box_index_in_payload, box_payload_timestamp_ns_monotonic included)",
+    "input_used >= 1 implies source_camera_id_valid, box_sequence_id_valid and box_recording_frame_id_valid; source_camera_id equals binding_json shaman_numeric_camera_id; in a session bound to an Orange recording (every admitted file) Citrus never uses a box whose slot carries recording_frame_id 0 (published outside the recording, possible only around the recording start): such an update is recorded as input_used 0, so this invariant holds for every row",
+    "bounding-box cross-check, every row with input_used >= 1: a /observations/bounding_boxes v2 row must exist with payload_camera_id == source_camera_id, recording_frame_id == box_recording_frame_id and box_index_in_payload equal (absent => refuse); same payload_timestamp_ns_monotonic => position_camera_px equals that row's rect centre exactly; a later bbox timestamp => the overlay used an update the per-frame filter later replaced (accepted, centre not compared); an earlier bbox timestamp => refuse",
+    "box_sequence_id non-decreasing over valid rows; pose_sequence_id non-decreasing over valid rows; stimulus_frame_num strictly increasing",
+    "heading_valid == 1 iff heading_status == 7; midline_valid == 1 implies heading_valid == 1; heading fields payload zero when heading_valid 0, midline fields payload zero when midline_valid 0",
+    "heading_valid == 1 implies the /observations/pose update pose_sequence_id has camera_id == source_camera_id and its object pose_object_index_in_payload is status 7 with heading_angle_degrees and heading_origin_{x,y}_px bit-equal to heading_camera_angle_degrees and heading_origin_camera_px; pose_object_index_in_payload == box_index_in_payload",
+    "input_used == 2 (held box) implies heading_status 0 (the arrow never uses a held heading)",
+    "arrow_drawn == 1 iff drawn == 1 and midline_valid == 1 and settings heading_arrow.active",
+    "pose observation disabled for the session implies heading_status 0 on every row and settings heading_arrow.active false; active implies pose observation v3 present",
+    "settings: enabled true whenever the component exists; radius_px == radius_mm * pixels_per_mm_projector and heading_arrow.length_px == length_mm * pixels_per_mm_projector (the calibration snapshot camera attribute pixels_per_mm_projector); color_quantised_rgba == rgba8_round_half_up_v1(color_authored_rgba) for the dot and the arrow; thickness_px integer >= 1; held_policy in {draw, skip}",
+    "sham_ring_mask bit i == 1 iff the protocol trial index step of that stimulus frame seals chaser i as role sham and /components/chaser/states has a row for chaser_index i at the same stimulus_frame_num (held states included); test chasers' bits are 0; bits 16-63 are 0; a frame with no chaser state row has sham_ring_mask 0",
+    "settings v2: video_px_per_canvas_px == 1 and sham_outline equals the constants exactly; every v1 settings invariant holds"
+  ],
+  "witness_notes": "Citrus tests/fixtures/semantic_v7_h5/ (vendored under fixtures/semantic_v7_h5/): one admitted synthetic recording with a test chaser and a moving sham, and refused variants derived from it by rule, including a test chaser's bit set, bit 16 set, a missing sham bit, settings v2 without sham_outline and video_px_per_canvas_px 2",
+  "sham_ring": {
+    "what": "in the session video only (citsess_*.mp4), each sham chaser with a chaser state row is drawn as a black ring over the frame as projected; the projector output is unchanged; test chasers get nothing",
+    "radius_video_px": "f32 of the chaser row's chaser_radius_px for that stimulus frame, with no derivation (video_px_per_canvas_px 1); the 2-px line lies inside it, from r - 2 to r",
+    "centre": "the chaser row's logged position for that stimulus frame, in arena_local_px, under the v1 video_flip_rule video_y = height - y",
+    "draw_order": "a producer rule Palette cannot recheck from pixels; any pixel analysis of the session video must mask the ring"
+  }
+}

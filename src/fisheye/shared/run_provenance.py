@@ -13,6 +13,7 @@ import socket
 import subprocess
 from typing import Any, Mapping, Sequence
 
+from fisheye.shared import system_metadata
 from fisheye.shared.system_metadata import get_environment_summary, get_gpu_info
 
 RUN_PROVENANCE_SCHEMA = "palette.run_provenance.v1"
@@ -21,6 +22,21 @@ CLI_RUN_PROVENANCE_ATTR = "cli_provenance"
 
 VALUE_REQUIRED_FIELDS = ("git_sha", "config_hash")
 STRUCTURALLY_REQUIRED_FIELDS = ("params", "input_run_ids", "command", "fisheye_version")
+
+CODE_IDENTITY_SOURCE_GIT = "git"
+CODE_IDENTITY_SOURCE_IMAGE = "image_identity"
+# `git rev-parse --short HEAD` prints 9 characters in this repository today.
+IMAGE_IDENTITY_SHORT_SHA_LENGTH = 9
+# Set by the launcher outside the container. Recorded verbatim; this process
+# cannot verify them.
+CONTAINER_DECLARED_ENV_VARS = (
+    "PALETTE_IMAGE_SHA256",
+    "PALETTE_IMAGE_DIGEST",
+    "PALETTE_IMAGE_REF",
+    "PALETTE_CONTAINER_RUNTIME_VERSION",
+)
+CONTAINER_INVOCATION_RECORD_ENV_VAR = "PALETTE_CONTAINER_INVOCATION_RECORD"
+CONTAINER_INVOCATION_MAX_BYTES = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -112,20 +128,47 @@ def _run_git(args: Sequence[str], *, cwd: Path | None) -> tuple[str | None, str 
 
 
 def git_identity(*, cwd: Path | None = None) -> dict[str, Any]:
-    """Return the actual git state visible to this process."""
+    """Return the code identity visible to this process.
+
+    In a container image (source tree without ``.git`` and an accepted
+    ``IDENTITY.json``) the baked commit is reported and git is not consulted:
+    not in the source tree, and not in the working directory, which inside the
+    image is often a bound host path within an unrelated checkout. An archive
+    of a commit is clean by construction. ``code_identity_source`` says which
+    of the two answered.
+
+    Everywhere else git answers as before. A source root with ``.git`` never
+    reads the identity file, and an explicit ``cwd`` outside the source tree
+    asks git about that directory.
+    """
+
+    identity = system_metadata.image_identity_for(cwd)
+    if identity is not None:
+        commit = identity["palette_commit"]
+        out: dict[str, Any] = {
+            "git_sha": commit,
+            "git_short_sha": commit[:IMAGE_IDENTITY_SHORT_SHA_LENGTH],
+            "git_dirty": False,
+        }
+        if cwd is not None:
+            out["git_root"] = str(Path(cwd).expanduser().resolve())
+        out["code_identity_source"] = CODE_IDENTITY_SOURCE_IMAGE
+        return out
 
     git_cwd = _git_command_cwd(cwd)
     sha, sha_error = _run_git(["rev-parse", "HEAD"], cwd=git_cwd)
     short, _short_error = _run_git(["rev-parse", "--short", "HEAD"], cwd=git_cwd)
     status, dirty_error = _run_git(["status", "--porcelain"], cwd=git_cwd)
     dirty = None if status is None else bool(status.strip())
-    out: dict[str, Any] = {
+    out = {
         "git_sha": sha,
         "git_short_sha": short,
         "git_dirty": dirty,
     }
     if git_cwd is not None:
         out["git_root"] = str(git_cwd)
+    if sha is not None:
+        out["code_identity_source"] = CODE_IDENTITY_SOURCE_GIT
     if sha_error:
         out["git_unavailable_reason"] = sha_error
     elif dirty_error:
@@ -179,6 +222,81 @@ def scheduler_context() -> dict[str, Any]:
     if slurm:
         out["slurm"] = slurm
     return out
+
+
+def container_invocation() -> dict[str, Any]:
+    """Return the launcher's invocation record for embedding, or nothing.
+
+    The job wrapper (``fisheye.cluster.container_job``) writes the record
+    outside the container and names its in-container copy in
+    ``PALETTE_CONTAINER_INVOCATION_RECORD``. The whole record is embedded so
+    the store a run writes carries how its container was started. A named
+    record that cannot be read is reported, never raised.
+    """
+
+    record_path = os.environ.get(CONTAINER_INVOCATION_RECORD_ENV_VAR)
+    if not record_path:
+        return {}
+    try:
+        raw = Path(record_path).read_bytes()
+        if len(raw) > CONTAINER_INVOCATION_MAX_BYTES:
+            raise ValueError(f"record is {len(raw)} bytes")
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise ValueError("record is not a JSON object")
+    except Exception as exc:
+        return {
+            "invocation_unavailable_reason": f"{record_path}: {type(exc).__name__}: {exc}"
+        }
+    return {
+        "invocation": {
+            "source": "launcher_record",
+            "verified_in_process": False,
+            "read_from": record_path,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "record": json_ready(record),
+        }
+    }
+
+
+def container_context() -> dict[str, Any]:
+    """Return container identity, or an empty mapping outside a container.
+
+    Present when this source tree is an image (identity file accepted) or a
+    container runtime is detectable. ``declared`` holds what the launcher
+    passed in through the environment; it is recorded verbatim and is not
+    verified here. The image file is never hashed in-process.
+    """
+
+    try:
+        identity = system_metadata.load_image_identity()
+        image_path = os.environ.get("APPTAINER_CONTAINER") or os.environ.get(
+            "SINGULARITY_CONTAINER"
+        )
+        runtime: str | None = None
+        if image_path:
+            runtime = "apptainer"
+        elif Path("/run/.containerenv").exists() or os.environ.get("container") == "podman":
+            runtime = "podman"
+        if identity is None and runtime is None:
+            return {}
+        return {
+            **container_invocation(),
+            "runtime": runtime,
+            "image_path": image_path or None,
+            "image_identity": json_ready(identity) if identity is not None else None,
+            "declared": {
+                "source": "launcher_environment",
+                "verified_in_process": False,
+                "values": {
+                    name: os.environ[name]
+                    for name in CONTAINER_DECLARED_ENV_VARS
+                    if name in os.environ
+                },
+            },
+        }
+    except Exception:
+        return {}
 
 
 def _runtime_cpu_model() -> str:
@@ -264,6 +382,9 @@ def build_run_provenance(
     if scheduler:
         provenance["scheduler"] = scheduler
     provenance["runtime"] = runtime_context()
+    container = container_context()
+    if container:
+        provenance["container"] = container
     if include_system_context:
         provenance["system"] = system_context()
     return provenance

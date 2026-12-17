@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 import zarr
 
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 from fisheye.utils import prepare_keypoint_training_from_registry as prep_pose
 
 
@@ -271,7 +272,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--require-review-state",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         default="approved",
         help="Required review state for reviewed-choice analysis.",
     )

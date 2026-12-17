@@ -10,7 +10,17 @@ from typing import Any, Mapping, Protocol
 import pyarrow.parquet as pq
 
 from fisheye.cluster.native_detection import NativeDetectionAuthoritySpec
+from fisheye.shared.clipped_video_collection import (
+    SOURCE_VIDEO_COLLECTION_METADATA_SCHEMA_ID,
+    verify_clipped_video_collection_live_files,
+)
+from fisheye.shared.pixel_frame_authority import (
+    PixelFrameAuthorityError,
+    parse_acquisition_camera_frame,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+EXTERNAL_CLIPPED_FRAME_DOMAIN_MODE = "external_clipped_recording_frame_index_v1"
 
 
 class NativeDetectionTarget(Protocol):
@@ -65,6 +75,12 @@ def load_native_archive_authority(
 ) -> NativeArchiveAuthority:
     """Resolve the immutable acquisition record used for time and pixels."""
 
+    return _load_native_archive_record(target)[0]
+
+
+def _load_native_archive_record(
+    target: NativeDetectionTarget,
+) -> tuple[NativeArchiveAuthority, Mapping[str, Any]]:
     archive = target.analysis_zarr.expanduser().resolve()
     root_attrs = _zarr_attrs(archive)
     recording_identity = str(root_attrs.get("recording_id") or "").strip()
@@ -108,7 +124,7 @@ def load_native_archive_authority(
         record_ref=f"/{authority_path}@acquisition_camera_frame",
         record_sha256=digest,
     )
-    return NativeArchiveAuthority(
+    authority = NativeArchiveAuthority(
         recording_identity=recording_identity,
         camera_serial=camera_serial,
         n_frames=n_frames,
@@ -117,6 +133,7 @@ def load_native_archive_authority(
         frame=pointer,
         pixel=pointer,
     )
+    return authority, record
 
 
 def validate_recording_frame_index(path: Path, *, n_frames: int) -> None:
@@ -174,9 +191,131 @@ def recording_frame_work_unit_intervals(
     return intervals
 
 
+@dataclass(frozen=True)
+class NativeClipCollectionMember:
+    """One sealed clip and its half-open canonical recording-frame interval."""
+
+    clip_id: str
+    clip_index: int
+    video_path: Path
+    frame_count: int
+    frame_start: int
+    frame_stop: int
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "clip_id": self.clip_id,
+            "clip_index": self.clip_index,
+            "video_path": str(self.video_path),
+            "frame_count": self.frame_count,
+            "frame_start": self.frame_start,
+            "frame_stop": self.frame_stop,
+        }
+
+
+@dataclass(frozen=True)
+class NativeClipCollectionAuthority:
+    """Acquisition authority plus its sealed, live-verified clip collection."""
+
+    archive: NativeArchiveAuthority
+    recording_clip_index: Path
+    recording_frame_index: Path
+    recording_frame_index_sha256: str
+    collection_sha256: str
+    members: tuple[NativeClipCollectionMember, ...]
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "frame_domain_mode": EXTERNAL_CLIPPED_FRAME_DOMAIN_MODE,
+            "recording_clip_index": str(self.recording_clip_index),
+            "recording_frame_index": str(self.recording_frame_index),
+            "recording_frame_index_sha256": self.recording_frame_index_sha256,
+            "collection_sha256": self.collection_sha256,
+            "n_frames": self.archive.n_frames,
+            "members": [member.to_json() for member in self.members],
+        }
+
+
+def load_native_clip_collection_authority(
+    target: NativeDetectionTarget,
+    *,
+    recording_dir: Path,
+) -> NativeClipCollectionAuthority:
+    """Bind an external clipped source to its sealed acquisition frame domain.
+
+    The acquisition-camera record digest seals the clipped collection and its
+    recording-frame index digest. Live index files and member stat identities
+    are reverified, then the frame index itself must place every sealed member
+    on its declared canonical interval.
+    """
+
+    authority, raw_record = _load_native_archive_record(target)
+    try:
+        record = parse_acquisition_camera_frame(raw_record)
+    except PixelFrameAuthorityError as exc:
+        raise ValueError(f"Acquisition-camera record is invalid: {exc}") from exc
+    metadata = record.source_video_metadata
+    frame_domain = record.frame_domain
+    if (
+        metadata.get("schema_id") != SOURCE_VIDEO_COLLECTION_METADATA_SCHEMA_ID
+        or frame_domain.get("mode") != EXTERNAL_CLIPPED_FRAME_DOMAIN_MODE
+    ):
+        raise ValueError(
+            "Acquisition authority is not an external clipped-video collection: "
+            f"frame_domain.mode={frame_domain.get('mode')!r}."
+        )
+    files = verify_clipped_video_collection_live_files(recording_dir, metadata)
+    if files.collection_sha256 != frame_domain.get("collection_sha256"):
+        raise ValueError("Clipped collection digest differs from the frame domain.")
+    clip_index_path, frame_index_path, _manifest = files.index_paths
+    intervals = recording_frame_work_unit_intervals(
+        frame_index_path, n_frames=authority.n_frames
+    )
+    members: list[NativeClipCollectionMember] = []
+    for raw, video_path in zip(
+        metadata["collection"]["members"], files.member_paths, strict=True
+    ):
+        key = (int(raw["clip_index"]), str(raw["clip_id"]))
+        declared = (
+            int(raw["first_frame_index"]),
+            int(raw["last_frame_index_inclusive"]) + 1,
+        )
+        if intervals.get(key) != declared:
+            raise ValueError(
+                f"Recording frame index maps clip {key!r} to {intervals.get(key)!r}; "
+                f"the sealed collection declares {declared!r}."
+            )
+        members.append(
+            NativeClipCollectionMember(
+                clip_id=key[1],
+                clip_index=key[0],
+                video_path=video_path,
+                frame_count=int(raw["frame_count"]),
+                frame_start=declared[0],
+                frame_stop=declared[1],
+            )
+        )
+    if set(intervals) != {(item.clip_index, item.clip_id) for item in members}:
+        raise ValueError("Recording frame index has clips absent from the collection.")
+    return NativeClipCollectionAuthority(
+        archive=authority,
+        recording_clip_index=clip_index_path,
+        recording_frame_index=frame_index_path,
+        recording_frame_index_sha256=str(
+            frame_domain["recording_frame_index_sha256"]
+        ),
+        collection_sha256=files.collection_sha256,
+        members=tuple(members),
+    )
+
+
 __all__ = [
+    "EXTERNAL_CLIPPED_FRAME_DOMAIN_MODE",
     "NativeArchiveAuthority",
+    "NativeClipCollectionAuthority",
+    "NativeClipCollectionMember",
     "load_native_archive_authority",
+    "load_native_clip_collection_authority",
     "validate_recording_frame_index",
     "recording_frame_work_unit_intervals",
 ]

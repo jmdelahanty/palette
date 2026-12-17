@@ -490,7 +490,9 @@ def _resolve_video_shape(root: Any, crop_group: Any, video_path: Path | None = N
     metadata = root.attrs.get("source_video_metadata")
     metadata_height = metadata.get("height") if isinstance(metadata, Mapping) else None
     metadata_width = metadata.get("width") if isinstance(metadata, Mapping) else None
+    logical_dimensions = crop_group.attrs.get("logical_schema", {}).get("dimensions", {})
     height = _first_positive_int(
+        logical_dimensions.get("source_height"),
         crop_group.attrs.get("height"),
         crop_group.attrs.get("source_video_height"),
         root.attrs.get("height"),
@@ -499,6 +501,7 @@ def _resolve_video_shape(root: Any, crop_group: Any, video_path: Path | None = N
         metadata_height,
     )
     width = _first_positive_int(
+        logical_dimensions.get("source_width"),
         crop_group.attrs.get("width"),
         crop_group.attrs.get("source_video_width"),
         root.attrs.get("width"),
@@ -526,7 +529,8 @@ def _resolve_roi_shape(crop_group: Any) -> tuple[int, int]:
         return int(roi_size[0]), int(roi_size[1])
     if "roi_images" in crop_group and len(crop_group["roi_images"].shape) >= 3:
         return int(crop_group["roi_images"].shape[1]), int(crop_group["roi_images"].shape[2])
-    raise ValueError("Unable to resolve ROI size from crop attrs or roi_images shape.")
+    from fisheye.shared.crop_image_source import _resolve_roi_shape as resolve_source_roi_shape
+    return resolve_source_roi_shape(crop_group, crop_run_name=str(crop_group.name).split("/")[-1])
 
 
 def _load_original_frame_indices(root: Any) -> np.ndarray | None:
@@ -675,6 +679,37 @@ def _close_reader(reader: Any | None) -> None:
         pass
 
 
+
+class IndexedCropFrameReader:
+    """Adapt the existing native indexed decoder to CropImageSource's reader."""
+
+    def __init__(self, video_path: Path) -> None:
+        self.video_path = video_path
+        self._decoder = None
+        self.source_shape = None
+
+    def read_frame(self, frame_idx: int) -> np.ndarray:
+        import torch
+        if int(frame_idx) < 0:
+            raise IndexError("Negative crop-video frame index")
+        if self._decoder is None:
+            self._decoder = _open_pynvvc_luma_indexed_decoder(self.video_path)
+            self.source_shape = _decoder_dimensions(self._decoder)
+        decoded = self._decoder.get_batch_frames_by_index([int(frame_idx)])
+        if len(decoded) != 1:
+            raise RuntimeError(f"Indexed decoder did not return frame {frame_idx}")
+        image = _crop_pynvvc_luma_frame(
+            torch.from_dlpack(decoded[0]), roi_ids=[0],
+            roi_coordinates_full=np.zeros((1,2),dtype=np.int32),
+            roi_shape=self.source_shape, video_shape=self.source_shape,
+        )
+        return np.ascontiguousarray(image[0].cpu().numpy()).copy()
+
+    def close(self) -> None:
+        _close_reader(self._decoder)
+        self._decoder = None
+        self.source_shape = None
+
 def _choose_decode_mode(
     *,
     requested: str,
@@ -703,6 +738,13 @@ def _copy_source_array(
     source_row_count: int,
     selected_frame_indices: np.ndarray,
 ) -> None:
+    if name == "frame_counts":
+        from fisheye.shared.row_lineage import copy_selected_crop_row_lineage_arrays
+
+        copy_selected_crop_row_lineage_arrays(
+            target_group, source_group, source_row_ids, names=("frame_counts",)
+        )
+        return
     source = source_group[name]
     data = np.asarray(source[:])
     if name == "frame_row_offsets":
@@ -814,6 +856,10 @@ def regenerate_training_crops_pynvvc(
     roi_cache_manifest: str | Path | None = None,
     cache_copy_batch_rows: int = 1024,
     source_instance_keys: Sequence[int] | None = None,
+    source_crop_rows: Sequence[int] | None = None,
+    use_source_crop_pixels: bool = False,
+    source_pixel_crop_run: str | None = None,
+    source_use_consolidated: bool = False,
     source_frame_index_mode: str = "auto",
     decode_mode: str = "auto",
     decode_chunk_frames: int = 1,
@@ -845,7 +891,14 @@ def regenerate_training_crops_pynvvc(
         )
     if type(cache_copy_batch_rows) is not int or cache_copy_batch_rows <= 0:
         raise ValueError("cache_copy_batch_rows must be a positive exact integer.")
+    if use_source_crop_pixels and (cache_manifest_path is not None or video_path is not None):
+        raise ValueError("Source crop pixels cannot be combined with video/cache overrides.")
+    if source_pixel_crop_run is not None and not use_source_crop_pixels:
+        raise ValueError("source_pixel_crop_run requires use_source_crop_pixels.")
+    if source_crop_rows is not None and source_instance_keys is not None:
+        raise ValueError("Select crop rows or instance keys, not both.")
     materialization_provider = (
+        "crop_image_source_v1" if use_source_crop_pixels else
         VERIFIED_CACHE_MATERIALIZATION_PROVIDER
         if cache_manifest_path is not None
         else SOURCE_VIDEO_MATERIALIZATION_PROVIDER
@@ -865,7 +918,7 @@ def regenerate_training_crops_pynvvc(
     source_root = (
         root
         if source_archive_path == archive_path
-        else zarr.open_group(str(source_archive_path), mode="r", use_consolidated=False)
+        else zarr.open_group(str(source_archive_path), mode="r", use_consolidated=source_use_consolidated)
     )
     resolved_source_crop = _resolve_crop_run(source_root, source_crop_run)
     source_crop_parent = source_root.get("crop_runs")
@@ -936,6 +989,15 @@ def regenerate_training_crops_pynvvc(
             sorted(row_by_key[key] for key in requested_instance_keys),
             dtype=np.int64,
         )
+    if source_crop_rows is not None:
+        selected = np.asarray(source_crop_rows)
+        if selected.ndim != 1 or selected.dtype.kind not in "iu" or not selected.size:
+            raise ValueError("source_crop_rows must be a nonempty integer vector.")
+        source_row_ids = np.asarray(selected, dtype=np.int64)
+        if (np.any(source_row_ids < 0) or np.any(source_row_ids >= source_total_rois)
+                or np.unique(source_row_ids).size != source_row_ids.size):
+            raise ValueError("source_crop_rows must be unique and in range.")
+        source_row_ids.sort()
     frame_indices = all_frame_indices[source_row_ids]
     roi_coordinates_full = all_roi_coordinates_full[source_row_ids]
     total_rois = int(source_row_ids.shape[0])
@@ -965,7 +1027,7 @@ def regenerate_training_crops_pynvvc(
         cache_payload_sha256 = str(raw_cache_array.get("sha256") or "")
 
     clipped_mapping = None
-    if cache_manifest_path is None and video_path is None:
+    if not use_source_crop_pixels and cache_manifest_path is None and video_path is None:
         clipped_mapping = _load_clipped_source_frame_mapping(
             root=source_root,
             archive_path=source_archive_path,
@@ -973,7 +1035,7 @@ def regenerate_training_crops_pynvvc(
             mode=source_frame_index_mode,
         )
 
-    if cache_manifest_path is not None:
+    if use_source_crop_pixels or cache_manifest_path is not None:
         resolved_video_path = None
         video_shape = _resolve_video_shape(source_root, source_group, None)
         if "source_acquisition_frame_index" in source_group:
@@ -997,7 +1059,7 @@ def regenerate_training_crops_pynvvc(
         }
         frame_to_rows = _frame_to_roi_indices(source_frame_indices)
         max_frame = int(max(frame_to_rows)) if frame_to_rows else -1
-        decode_mode_effective = "flat_roi_cache"
+        decode_mode_effective = "crop_image_source" if use_source_crop_pixels else "flat_roi_cache"
     elif clipped_mapping is not None:
         resolved_video_path = None
         first_video = Path(str(clipped_mapping["video_paths"][0]))
@@ -1042,6 +1104,35 @@ def regenerate_training_crops_pynvvc(
             frame_to_rows=frame_to_rows,
             max_frame=max_frame,
         )
+    pixel_source = None
+    geometry_pixel_binding = None
+    if use_source_crop_pixels:
+        from fisheye.shared.crop_image_source import CropImageSource
+        pixel_source = CropImageSource.open(
+            source_root, crop_run=source_pixel_crop_run or resolved_source_crop,
+            zarr_path=source_archive_path, roi_cache_policy="never",
+            acquisition_crop_reader_factory=IndexedCropFrameReader,
+        )
+        if pixel_source.crop_run_name != resolved_source_crop:
+            geometry_pixel_binding = pixel_source.bind_geometry_crop(
+                resolved_source_crop, zarr_path=source_archive_path,
+            )
+            if not np.array_equal(pixel_source.source_crop_row_ids, np.arange(source_total_rois)):
+                pixel_source.close()
+                raise ValueError("Pixel supplier must preserve the complete ordered source rowset.")
+            # Consume pixels through their actual provider contract after proving
+            # the geometry join. The geometry-only run is not a pixel reader.
+            pixel_source.close()
+            pixel_source = CropImageSource.open(
+                source_root, crop_run=source_pixel_crop_run,
+                zarr_path=source_archive_path, roi_cache_policy="never",
+                acquisition_crop_reader_factory=IndexedCropFrameReader,
+            )
+        cache_pixel_contract = pixel_source.roi_pixel_contract
+        if not cache_pixel_contract:
+            pixel_source.close()
+            raise ValueError("Source crop pixels require a declared pixel contract.")
+        cache_pixel_contract_name = str(cache_pixel_contract.get("name") or "crop_image_source")
     color_range_video_paths: list[Path] = []
     if resolved_video_path is not None:
         color_range_video_paths.append(resolved_video_path)
@@ -1056,14 +1147,21 @@ def regenerate_training_crops_pynvvc(
                 manifest_path=cache_manifest_path,
             )
         )
-    (
-        observed_container_color_range,
-        container_color_range_observation,
-    ) = _resolve_observed_container_color_range(
-        source_root=source_root,
-        source_group=source_group,
-        video_paths=color_range_video_paths,
-    )
+    if pixel_source is not None:
+        observed_container_color_range = pixel_source.crop_group.attrs.get("container_color_range_observed")
+        container_color_range_observation = {
+            "policy": "preserve_source_pixels_no_new_color_range_observation",
+            "source": pixel_source.crop_group.attrs.get("container_color_range_observation"),
+        }
+    else:
+        (
+            observed_container_color_range,
+            container_color_range_observation,
+        ) = _resolve_observed_container_color_range(
+            source_root=source_root,
+            source_group=source_group,
+            video_paths=color_range_video_paths,
+        )
     contract = (
         dict(cache_pixel_contract)
         if cache_pixel_contract is not None
@@ -1084,6 +1182,7 @@ def regenerate_training_crops_pynvvc(
         "status": "dry_run" if dry_run else "planned",
         "zarr_path": str(archive_path),
         "source_zarr_path": str(source_archive_path),
+        "source_use_consolidated": source_use_consolidated,
         "source_crop_run": str(resolved_source_crop),
         "target_crop_run": str(resolved_target_crop),
         "video_path": str(resolved_video_path) if resolved_video_path is not None else None,
@@ -1094,7 +1193,8 @@ def regenerate_training_crops_pynvvc(
         "source_total_rois": int(source_total_rois),
         "source_row_selection": {
             "mode": (
-                "instance_key_subset" if requested_instance_keys is not None else "all"
+                "instance_key_subset" if requested_instance_keys is not None else
+                "crop_row_subset" if source_crop_rows is not None else "all"
             ),
             "row_count": int(total_rois),
             "source_row_ids_sha256": hashlib.sha256(
@@ -1134,6 +1234,8 @@ def regenerate_training_crops_pynvvc(
         "consolidate_metadata": bool(consolidate_metadata),
     }
     if dry_run:
+        if pixel_source is not None:
+            pixel_source.close()
         if cache_array is not None:
             cache_array.close()
         return plan
@@ -1220,6 +1322,25 @@ def regenerate_training_crops_pynvvc(
             )
             if cache_frame_source_path is not None:
                 target_attrs["source_video_path"] = cache_frame_source_path
+    if pixel_source is not None:
+        for key in ("source_pixels", "source_pixel_contract", "source_pixel_range", "center_rounding", "applied_range_semantics"):
+            target_attrs.pop(key, None)
+            if key in pixel_source.crop_group.attrs:
+                target_attrs[key] = pixel_source.crop_group.attrs[key]
+        target_attrs.update({
+            "decode_backend": "CropImageSource",
+            "decode_backend_family": "existing_crop_pixel_provider",
+            "decode_contract_status": "preserved_source_pixel_contract",
+            "source_decode_surface": "unchanged_source_uint8_roi",
+            "crop_pixel_migration_version": "crop_image_source_copy_v1",
+            "source_pixel_provider": {
+                "crop_run": source_pixel_crop_run or resolved_source_crop,
+                "read_mode": pixel_source.roi_read_mode,
+                "acquisition_crop_access": "existing_pynvvc_native_indexed_decoder",
+                "pixel_contract": pixel_source.roi_pixel_contract,
+                "geometry_rebase": geometry_pixel_binding,
+            },
+        })
     target_group.attrs.update(target_attrs)
     if cache_manifest_path is not None:
         target_group.attrs.update(
@@ -1367,7 +1488,23 @@ def regenerate_training_crops_pynvvc(
                 )
 
     try:
-        if cache_array is not None:
+        if pixel_source is not None:
+            copied_digest = hashlib.sha256()
+            for start in range(0, total_rois, int(cache_copy_batch_rows)):
+                end = min(start + int(cache_copy_batch_rows), total_rois)
+                batch = pixel_source.read_indices(source_row_ids[start:end])
+                if batch.dtype != np.uint8 or batch.shape != (end-start, *roi_shape):
+                    raise ValueError("CropImageSource returned incorrect pixel shape/dtype.")
+                roi_images[start:end] = batch
+                observed = np.asarray(roi_images[start:end])
+                if not np.array_equal(observed, batch):
+                    raise ValueError("Copied crop pixels differ from their source.")
+                copied_digest.update(np.ascontiguousarray(batch).tobytes())
+                rows_written_mask[start:end] = True
+                timing["rows_written"] = end
+            target_group.attrs["source_pixel_copy_sha256"] = copied_digest.hexdigest()
+            target_group.attrs["pixel_verification"] = "all_rows_byte_equal_to_declared_provider_v1"
+        elif cache_array is not None:
             for start in range(0, total_rois, int(cache_copy_batch_rows)):
                 end = min(start + int(cache_copy_batch_rows), total_rois)
                 read_started = time.perf_counter()
@@ -1512,6 +1649,8 @@ def regenerate_training_crops_pynvvc(
         raise
     finally:
         _close_reader(reader)
+        if pixel_source is not None:
+            pixel_source.close()
         if cache_array is not None:
             cache_array.close()
 
@@ -1577,6 +1716,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "indexed batches for sparse long training videos."
         ),
     )
+    parser.add_argument("--use-source-crop-pixels", action="store_true")
+    parser.add_argument("--source-pixel-crop-run")
+    parser.add_argument("--source-crop-rows", help="Comma-separated exact source crop rows.")
     parser.add_argument("--roi-chunk-len", type=int, default=DEFAULT_CANONICAL_CROP_ROI_CHUNK_LEN)
     parser.add_argument("--overwrite", action="store_true", help="Replace target crop run if it already exists.")
     parser.add_argument(
@@ -1606,6 +1748,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         roi_cache_manifest=args.roi_cache_manifest,
         cache_copy_batch_rows=args.cache_copy_batch_rows,
         source_instance_keys=_parse_instance_keys(args.source_instance_keys),
+        source_crop_rows=_parse_instance_keys(args.source_crop_rows),
+        use_source_crop_pixels=args.use_source_crop_pixels,
+        source_pixel_crop_run=args.source_pixel_crop_run,
         source_frame_index_mode=args.source_frame_index_mode,
         decode_mode=args.decode_mode,
         decode_chunk_frames=args.decode_chunk_frames,

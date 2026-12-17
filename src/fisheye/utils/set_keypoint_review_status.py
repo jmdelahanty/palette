@@ -10,6 +10,7 @@ from typing import Optional, Dict, Any
 
 import zarr
 
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES, write_keypoint_review_status
 from fisheye.shared.zarr_io import open_zarr_root
 
 
@@ -85,7 +86,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--state",
         default="approved",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         help="Review state (default: approved).",
     )
     parser.add_argument(
@@ -133,7 +134,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     payload = {key: value for key, value in payload.items() if value is not None}
 
     refined_attrs = dict(refined_run.attrs)
-    refined_attrs["keypoint_review_status"] = payload
+    write_keypoint_review_status(refined_attrs, payload)
 
     signature = refined_attrs.get("keypoint_signature")
     if not isinstance(signature, dict):

@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "orange.analytics.target_filter_recording_arm.v1",
+  "title": "Orange target filter recording arm (version 1)",
+  "description": "recording_geometry_contract.json analytics_runtime.target_filter: how the Orange target filter (agent-contracts citrus-orange/target_filter_v1_2026-12-01.md) was armed for one recording, sealed with the recording. Written by the GUI (src/orange.cpp) and the headless client (src/orange_headless_client.cpp) beside the spatial mask arm record, whose policies it rides on: the filter runs only with a resolved spatial mask policy, from whose registration it takes the pixel scale. parameters is the section 5 parameter object; config_digest is the sha256 of its canonical_json_utf8_sort_keys_compact_v1 bytes and config_hash_hex the first 8 bytes of that digest (SHAMAN v2 revision 5 target_filter_config_hash). cameras.<serial> holds what each camera applied. Closed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_id", "schema_version", "status", "mode"],
+  "properties": {
+    "schema_id": {
+      "const": "orange.analytics.target_filter_recording_arm"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": ["off", "armed", "armed_before_worker_start", "failed"],
+      "description": "off: the filter is not running. armed: every YOLO worker applied it before recording (GUI). armed_before_worker_start: requested before the workers started (headless). failed: arming failed and the start was refused."
+    },
+    "error": {
+      "type": "string",
+      "description": "Why arming failed (status failed)."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["off", "audit", "enforce"],
+      "description": "off: not running. audit: decisions computed and logged, crop, pose and SHAMAN output unchanged. enforce: crop, pose and SHAMAN follow the filter (needs SHAMAN v2 revision 5)."
+    },
+    "configuration_source": {
+      "type": "string",
+      "enum": ["default_off", "environment"],
+      "description": "default_off: nothing requested a mode. environment: ORANGE_TARGET_FILTER_MODE (the GUI exports analytics.target_filter from the app config as these variables; session.effective_configuration records the app config as their source)."
+    },
+    "rule_version": {
+      "const": 1,
+      "description": "target_filter_version of the rule (contract section 1)."
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_filter_version", "gate_min_mm", "max_speed_mm_per_s", "relocate_persist_ms",
+                   "relocate_cluster_mm", "candidate_gap_ms", "acquire_persist_ms", "hold_ms"],
+      "properties": {
+        "target_filter_version": {"const": 1},
+        "gate_min_mm": {"type": "integer", "minimum": 1},
+        "max_speed_mm_per_s": {"type": "integer", "minimum": 1},
+        "relocate_persist_ms": {"type": "integer", "minimum": 0},
+        "relocate_cluster_mm": {"type": "integer", "minimum": 0},
+        "candidate_gap_ms": {"type": "integer", "minimum": 1},
+        "acquire_persist_ms": {"type": "integer", "minimum": 0},
+        "hold_ms": {"type": "integer", "minimum": 0}
+      }
+    },
+    "config_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "config_hash_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "cameras": {
+      "type": "object",
+      "description": "Camera serial -> what that camera applied.",
+      "additionalProperties": {"$ref": "#/$defs/camera"}
+    }
+  },
+  "allOf": [
+    {
+      "description": "An armed filter says how and for which cameras.",
+      "if": {"properties": {"status": {"enum": ["armed", "armed_before_worker_start"]}}},
+      "then": {
+        "required": ["configuration_source", "rule_version", "parameters", "config_digest",
+                     "config_hash_hex", "cameras"]
+      }
+    },
+    {
+      "if": {"properties": {"status": {"const": "failed"}}},
+      "then": {"required": ["error"]}
+    }
+  ],
+  "$defs": {
+    "camera": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["registration_id", "pixels_per_mm", "region_count", "gate_min_px",
+                   "max_speed_px_per_ms", "cluster_px", "candidate_gap_ns", "relocate_persist_ns",
+                   "acquire_persist_ns", "hold_ns"],
+      "properties": {
+        "registration_id": {
+          "type": "string",
+          "description": "The registration the spatial mask policy resolved (same as analytics_runtime.yolo_spatial_mask.cameras.<serial>.registration_id)."
+        },
+        "pixels_per_mm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "The registration's accepted_inner_rim_boundary.camera_scale.pixels_per_mm (dish_top_rim plane)."
+        },
+        "region_count": {
+          "const": 1,
+          "description": "Version 1 tracks one target per camera (contract section 1.1)."
+        },
+        "gate_min_px": {"type": "number", "minimum": 0},
+        "max_speed_px_per_ms": {"type": "number", "minimum": 0},
+        "cluster_px": {"type": "number", "minimum": 0},
+        "candidate_gap_ns": {"type": "integer", "minimum": 0},
+        "relocate_persist_ns": {"type": "integer", "minimum": 0},
+        "acquire_persist_ns": {"type": "integer", "minimum": 0},
+        "hold_ns": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

@@ -27,6 +27,10 @@ from fisheye.utils.create_clipped_analysis_zarr import (
     _dish_mask_policy_attrs,
 )
 from fisheye.shared.system_metadata import get_environment_summary, get_git_info, get_platform_info
+from fisheye.shared.zarr.training_image_storage import (
+    require_direct_resize_preserves_aspect,
+    sampled_training_downsample_transform,
+)
 
 
 MODULE_NAME = "fisheye.utils.create_clipped_training_zarr"
@@ -241,10 +245,32 @@ def _decode_clip_frames(video_path: Path, frame_indices: Sequence[int]) -> dict[
     return decoded
 
 
+RESIZE_INTERPOLATION = "opencv_INTER_AREA"
+
+
+def _direct_resize_transform(
+    source_hw: Sequence[int], stored_hw: Sequence[int]
+) -> dict[str, Any]:
+    """The v1 record of this writer's resize; refuses one that would stretch."""
+
+    require_direct_resize_preserves_aspect(
+        source_hw, stored_hw, writer="The clipped training writer"
+    )
+    return sampled_training_downsample_transform(
+        source_hw=source_hw,
+        target_hw=stored_hw,
+        method=RESIZE_INTERPOLATION,
+        preserve_aspect=False,
+    )
+
+
 def _resize_gray(frame: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
     import cv2
 
     target_h, target_w = int(size_hw[0]), int(size_hw[1])
+    require_direct_resize_preserves_aspect(
+        frame.shape[:2], (target_h, target_w), writer="The clipped training writer"
+    )
     return cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.uint8, copy=False)
 
 
@@ -277,6 +303,9 @@ def _create_training_zarr(
     source_metadata_zarr: Path | None,
     command_line_args: Sequence[str] | None,
 ) -> zarr.Group:
+    if options.write_images_ds:
+        # Refuse a stretch before an existing output is removed.
+        _direct_resize_transform(frame_shape, options.downsample_size)
     if zarr_path.exists():
         if not options.overwrite:
             raise FileExistsError(f"Refusing to overwrite existing training Zarr: {zarr_path}")
@@ -373,7 +402,15 @@ def _create_training_zarr(
             serializer=serializer,
             compressors=compressors,
         )
-        raw["images_ds"].attrs.update({"format": "gray", "resolution": [ds_h, ds_w]})
+        transform = _direct_resize_transform((int(height), int(width)), (ds_h, ds_w))
+        raw["images_ds"].attrs.update(
+            {
+                "format": "gray",
+                "resolution": [ds_h, ds_w],
+                "source_to_stored_transform": transform,
+            }
+        )
+        raw.attrs["downsample_transform"] = transform
     raw.create_array(
         "original_frame_indices",
         data=np.asarray(selected["parent_frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64),
@@ -528,6 +565,8 @@ def _write_frames(
     *,
     frame_shape: tuple[int, int],
     options: ClippedTrainingOptions,
+    frame_decoder=None,
+    batch_frames: int | None = None,
 ) -> dict[str, Any]:
     raw = root["raw_video"]
     images_full = raw["images_full"]
@@ -539,10 +578,17 @@ def _write_frames(
     clips_written = 0
     frames_written = 0
     zarr_write_batches = 0
-    for video_text, rows in sorted(by_video.items()):
+    if batch_frames is not None and batch_frames <= 0:
+        raise ValueError("batch_frames must be positive")
+    batches = (
+        (video_text, rows[start:start + (batch_frames or len(rows))])
+        for video_text, rows in sorted(by_video.items())
+        for start in range(0, len(rows), batch_frames or len(rows))
+    )
+    for video_text, rows in batches:
         local_indices = [int(row["clip_local_frame_index"]) for row in rows]
         start = time.perf_counter()
-        decoded = _decode_clip_frames(Path(video_text), local_indices)
+        decoded = (frame_decoder or _decode_clip_frames)(Path(video_text), local_indices)
         decode_seconds += time.perf_counter() - start
         clips_written += 1
         for run_rows in _contiguous_sample_runs(rows):
@@ -557,10 +603,14 @@ def _write_frames(
                         f"Decoded frame shape mismatch for {video_text} frame {local_index}: "
                         f"{frame.shape} != {(expected_h, expected_w)}"
                     )
+                if frame.dtype != np.uint8:
+                    raise ValueError("Training full frames must be exact uint8 pixels")
                 frames.append(frame)
             batch = np.stack(frames, axis=0)
             start = time.perf_counter()
             images_full[sample_start:sample_stop] = batch
+            if frame_decoder is not None and not np.array_equal(images_full[sample_start:sample_stop], batch):
+                raise ValueError("Full-frame copy differs from the declared pixel provider")
             if images_ds is not None:
                 ds_batch = np.stack(
                     [_resize_gray(frame, options.downsample_size) for frame in frames],
@@ -578,6 +628,68 @@ def _write_frames(
         "zarr_write_batches": zarr_write_batches,
     }
 
+
+
+def materialize_training_frame_selection(
+    root: zarr.Group,
+    selected: pa.Table,
+    *,
+    frame_shape: tuple[int, int],
+    frame_decoder,
+    pixel_contract: Mapping[str, Any],
+    source_description: Mapping[str, Any],
+    batch_frames: int = 4,
+) -> dict[str, Any]:
+    """Extend a fresh training draft using the existing bounded frame writer.
+
+    ``selected`` uses the recording frame-index grammar: compact sample_index,
+    original parent_frame_index, and exact video/clip-local frame references.
+    The caller supplies a validated provider; no implicit decoder conversion.
+    """
+    if root.attrs.get("zarr_purpose") != "training":
+        raise ValueError("Full-frame selection requires a training destination")
+    if "raw_video" in root:
+        raise FileExistsError("Refusing to replace an existing raw_video group")
+    required = {"sample_index", "parent_frame_index", "video_path", "clip_local_frame_index"}
+    if not required.issubset(selected.column_names) or selected.num_rows <= 0:
+        raise ValueError("Incomplete training frame selection")
+    if not np.array_equal(selected["sample_index"].to_numpy(), np.arange(selected.num_rows)):
+        raise ValueError("Training sample_index must be compact and ordered")
+    parent_frames = selected["parent_frame_index"].to_numpy()
+    if np.any(parent_frames < 0) or len(np.unique(parent_frames)) != len(parent_frames):
+        raise ValueError("Selected acquisition frames must be unique and nonnegative")
+    if not pixel_contract or frame_decoder is None:
+        raise ValueError("Explicit frame provider and pixel contract are required")
+    # Before anything is created: a frame that 640x640 would stretch is refused.
+    transform = _direct_resize_transform(frame_shape, (640, 640))
+    raw = root.create_group("raw_video")
+    raw.attrs.update(
+        original_resolution=list(frame_shape), imported_frame_count=selected.num_rows,
+        original_frame_indices_semantics="source_acquisition_frame_index",
+        full_frame_pixel_contract=dict(pixel_contract), source_description=dict(source_description),
+        has_full_resolution=True, has_downsampled=True,
+    )
+    serializer, compressors = _create_array_codecs()
+    height, width = frame_shape
+    raw.create_array("images_full", shape=(selected.num_rows, height, width),
+                     chunks=(1, height, width), dtype=np.uint8,
+                     serializer=serializer, compressors=compressors)
+    raw.create_array("images_ds", shape=(selected.num_rows, 640, 640),
+                     chunks=(1, 640, 640), dtype=np.uint8,
+                     serializer=serializer, compressors=compressors)
+    raw["images_ds"].attrs.update(format="gray", resolution=[640,640],
+                                 resize_method=RESIZE_INTERPOLATION, source="images_full",
+                                 source_to_stored_transform=transform)
+    raw.attrs["downsample_transform"] = transform
+    raw.create_array("original_frame_indices", data=np.asarray(parent_frames,dtype=np.int64))
+    result = _write_frames(root, selected, frame_shape=frame_shape,
+                           options=ClippedTrainingOptions(chunk_size=1),
+                           frame_decoder=frame_decoder, batch_frames=batch_frames)
+    if result["frames_written"] != selected.num_rows:
+        raise ValueError("Full-frame writer returned an incomplete selection")
+    raw.attrs["pixel_verification"] = "all_rows_byte_equal_to_declared_provider_v1"
+    root.attrs.update(total_frames=selected.num_rows, height=height, width=width, has_raw_video=True)
+    return result
 
 def create_clipped_training_zarr(
     recording_dir: str | Path,

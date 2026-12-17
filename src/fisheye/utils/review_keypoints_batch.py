@@ -22,6 +22,7 @@ import numpy as np
 import zarr
 
 from fisheye.shared.detect_reason_codec import read_reason_labels
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 
 
 @dataclass
@@ -772,7 +773,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--review-state-filter",
         default="any",
-        choices=["any", "approved", "pending", "rejected", "needs_review", "missing", "not_approved"],
+        choices=["any", *KEYPOINT_REVIEW_STATES, "missing", "not_approved"],
         help="Filter candidate runs by review state before launching review.",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -817,7 +818,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--review-state",
         default="approved",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         help="Review state to set when approving in manual review.",
     )
     parser.add_argument(

@@ -298,11 +298,21 @@ def _clip_context(
     return context
 
 
+def clip_camera_artifact_group_path(
+    *, run_name: str, clip_id: str, camera_serial: str
+) -> str:
+    """Return the import target of one indexed clip-camera detection artifact."""
+
+    return f"clips/{clip_id}/cameras/{_safe_label(camera_serial)}/{RUN_FAMILY}/{run_name}"
+
+
 def _intended_target_group_path(*, run_name: str, clip_context: dict[str, Any]) -> str:
     clip_id = clip_context.get("clip_id")
     camera_serial = clip_context.get("camera_serial")
     if isinstance(clip_id, str) and clip_id and isinstance(camera_serial, str) and camera_serial:
-        return f"clips/{clip_id}/cameras/{_safe_label(camera_serial)}/{RUN_FAMILY}/{run_name}"
+        return clip_camera_artifact_group_path(
+            run_name=run_name, clip_id=clip_id, camera_serial=camera_serial
+        )
     return f"{RUN_FAMILY}/{run_name}"
 
 

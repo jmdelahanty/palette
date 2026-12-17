@@ -49,6 +49,7 @@ COMPLETION = "/metadata/completion_json"
 OUTCOMES = "/metadata/component_outcomes_json"
 MANIFEST = "/evidence/integrity/dependency_manifest_json"
 FINALIZATION = "/evidence/integrity/finalization_receipt_json"
+OFFLINE_SEAL = "/metadata/offline_seal"
 SELF_PATHS = (MANIFEST, FINALIZATION)
 COMPONENT_RECEIPTS = {
     "correspondence": "/correspondence/receipt_json",
@@ -57,6 +58,22 @@ COMPONENT_RECEIPTS = {
     # Optional per recording, required once declared; validated in .pose.
     POSE_COMPONENT: POSE_RECEIPT,
 }
+
+
+def refuse_offline_seal(h5) -> None:
+    """Refuse any file Citrus sealed offline (agent-contracts ac#144, 0af4ca51).
+
+    An offline seal records a session that never finalized; it is evidence,
+    not an admitted recording. The check is presence only: any object or link
+    at ``/metadata/offline_seal``, well formed or not, refuses. It runs before
+    every other gate so the refusal names this cause even when the status
+    check would also refuse.
+    """
+
+    require(
+        h5.get(OFFLINE_SEAL, getlink=True) is None,
+        "unified_offline_seal_not_admitted",
+    )
 
 
 def source_identity(h5, source_h5: Path) -> dict:

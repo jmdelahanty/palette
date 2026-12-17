@@ -20,6 +20,7 @@ from .common import (
     text,
     uint64,
 )
+from .chaser_role_v7 import validate_semantic_v7_catalog
 from .hdf5_types import dataset_bytes, iter_blocks
 from .integrity import internal_nodes
 from .schema import (
@@ -30,6 +31,7 @@ from .schema import (
     require_selected_catalog_versions,
     require_declared_core_tables,
     require_stimulus_angle_convention,
+    require_valid_protocol_snapshot,
     contract,
     describe_internal_dataset,
     describe_table,
@@ -233,11 +235,18 @@ def validate_capacity_preflight(h5) -> dict:
     # catalog_id select one admitted catalog binding, whose own preflight
     # schema then applies.
     binding = admitted_binding(h5, declared, document)
+    # Revision 8: semantic v7 only under sham_ring_v1 and sham_ring_v1 only
+    # with v7, named before the preflight schema and the angle declarations
+    # (a sham_ring_v1 file without a semantic identity is refused here).
+    validate_semantic_v7_catalog(h5, binding)
     _schema_check(document, binding["preflight_schema"], "capacity_preflight")
     require_declared_core_tables(
         h5, (table["path"] for table in document["tables"]), binding["catalog_file"]
     )
     require_selected_catalog_versions(h5, binding["catalog_file"])
+    # A protocol its producer refused carries no semantic identity to declare
+    # an angle convention; name that refusal first.
+    require_valid_protocol_snapshot(h5)
     # The binding fixes the stimulus angle convention; the file's session and
     # protocol declarations must agree with it (absent on legacy bindings).
     require_stimulus_angle_convention(h5, binding)

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .appearance import validate_appearance_witness
+from .chaser_role_v7 import validate_chaser_count_cap, validate_chaser_runtime
 from .citrus_subject_snapshot import SNAPSHOT_PATH as SUBJECT_SNAPSHOT_PATH
 from .citrus_subject_snapshot import check_receipt_subject_reference
 from .common import PROFILE, canonical_json, digest, require
@@ -14,9 +15,12 @@ from .correspondence import (
     validate_capacity_preflight,
     validate_component_correspondence,
 )
+from .declared_orientation import validate_declared_orientation
 from .geometry import validate_geometry
 from .identity import validate_recording_identity
+from .imaging_configuration import validate_calibration_imaging
 from .integrity import (
+    refuse_offline_seal,
     source_identity,
     validate_external_receipt,
     validate_internal_integrity,
@@ -25,7 +29,9 @@ from .phototaxis import validate_phototaxis_states
 from .pose import COMPONENT as POSE_COMPONENT
 from .pose import require_pose_version_for_binding
 from .protocol import validate_protocol
+from .rig_provenance import validate_rig_provenance
 from .rows import validate_table_relations
+from .subject_declaration import validate_subject_declaration
 from .schema import APPEARANCE, read_json
 from .video_overlay import STATES as VIDEO_OVERLAY_STATES
 from .video_overlay import validate_video_overlay_states
@@ -74,6 +80,13 @@ class UnifiedH5Admission:
     # in the claims only when non-empty, so earlier admissions are unchanged.
     producer_defects: dict = field(default_factory=dict)
     unverified_phototaxis_step_starts: int = 0
+    # Calibration imaging v1 (agent-contracts #150/#151): sorted, distinct
+    # codes for values admitted but flagged (placement_check / dish instance
+    # check not done), and admission revision 8's
+    # protocol_chaser_count_semantic_differs under older bindings
+    # (agent-contracts #155). In the claims only when non-empty, like the two
+    # above, so the claims of every recording admitted before are unchanged.
+    admission_flags: tuple[str, ...] = ()
 
     def manifest_claims(self):
         return {
@@ -100,6 +113,7 @@ class UnifiedH5Admission:
                 if self.unverified_phototaxis_step_starts
                 else {}
             ),
+            **({"admission_flags": list(self.admission_flags)} if self.admission_flags else {}),
         }
 
 
@@ -141,16 +155,29 @@ def _accounting(h5, integrity, correspondence):
 def validate_artifact(
     h5, *, source_h5: Path, finalization_receipt: dict
 ) -> UnifiedH5Admission:
+    refuse_offline_seal(h5)
     identity = validate_external_receipt(
         h5, source_h5=source_h5, receipt=finalization_receipt
     )
     integrity = validate_internal_integrity(h5)
+    # After the integrity gate: the sidecar bytes it compares against are sealed.
+    validate_rig_provenance(h5)
+    # Subject declaration v2 (agent-contracts #126): its bytes are bound by
+    # the integrity gate; its checksum attrs and the snapshot pairing here.
+    validate_subject_declaration(h5)
     binding = validate_capacity_preflight(h5)
+    # Revision 8's chaser count cap, before the protocol contract so a v7
+    # file names the count rather than a trial index schema refusal. Under
+    # older bindings it returns semantic_differs as a flag (agent-contracts #155).
+    chaser_flags = validate_chaser_count_cap(h5, binding)
     validate_table_relations(h5, integrity.table_descriptors)
     correspondence = validate_component_correspondence(h5)
     snapshot, execution = validate_protocol(
         h5, binding["stimulus_angle_convention"], binding["admits_heading_split"]
     )
+    # Revision 8: the runtime chaser-role rules (semantic v7), and no
+    # chaser_role before v7.
+    validate_chaser_runtime(h5, snapshot.semantic_payload.get("normalization_policy"))
     phototaxis = {}
     validate_phototaxis_states(
         h5, snapshot, execution, camera_serial=correspondence.camera_serial, report=phototaxis
@@ -158,6 +185,15 @@ def validate_artifact(
     geometry = validate_geometry(
         h5, read_json(h5, BINDING, canonical=True), integrity.table_descriptors
     )
+    # Recipes v5/v6's per-arena z_eff in its formula case, and Citrus's imaging
+    # configuration record (calibration imaging v1; after geometry: both read
+    # arena_config_json).
+    admission_flags = validate_calibration_imaging(
+        h5, snapshot.semantic_payload.get("normalization_policy")
+    )
+    # Citrus's declared-orientation check (agent-contracts #135; after
+    # geometry: it reads the active homography and the arena region).
+    validate_declared_orientation(h5)
     # Revision 7: pose v3 under video_overlay_v1, and the overlay states only
     # under a binding that admits them (after geometry: they read its
     # homography and arena origin).
@@ -206,4 +242,5 @@ def validate_artifact(
             **overlay.get("producer_defects", {}),
         },
         unverified_phototaxis_step_starts=phototaxis.get("unverified_step_start_rows", 0),
+        admission_flags=tuple(sorted({*admission_flags, *chaser_flags})),
     )

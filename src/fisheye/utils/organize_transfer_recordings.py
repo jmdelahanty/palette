@@ -914,20 +914,36 @@ def _materialize_file(
     destination: Path,
     expected: dict,
     identity: _SealedSourceIdentity | None = None,
-) -> None:
-    """Atomic no-clobber link, or bounded copy across filesystems."""
+) -> os.stat_result:
+    """Atomic no-clobber link, or bounded copy across filesystems.
+
+    Returns the destination's final stat; its ctime is when this call last
+    touched the inode (a fresh link or mode change), or older on a replay.
+
+    Under a digest memo the file is read once, here or when it was planned.
+    The link and the mode change move the inode's ctime, which would void the
+    memo's binding; each is observed on both sides and the verified digest is
+    carried across it (:func:`recording_transfer_snapshot.carry_digest`), so
+    the post-link check and the checks before further links of the same inode
+    are stat-identity hits. A cross-filesystem copy is a new inode and is read.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     _directory_identity(destination.parent)
     if destination.exists() or destination.is_symlink():
         _matches_file(destination.parent, destination.name, expected, identity)
+        observed = destination.lstat()
         _make_sealed_media_read_only(destination)
-        return
+        final = destination.lstat()
+        _transfer_snapshot.carry_digest(observed, final, destination.name)
+        return final
     _matches_file(source.parent, source.name, expected, identity)
+    observed: os.stat_result | None = source.lstat()
     try:
         os.link(source, destination, follow_symlinks=False)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
+        observed = None
         # A unique temporary belongs to this invocation only. Never overwrite
         # or remove a pre-existing destination on failure or retry.
         temporary = None
@@ -945,9 +961,17 @@ def _materialize_file(
         finally:
             if temporary is not None:
                 temporary.unlink()
+    if observed is not None:
+        linked = destination.lstat()
+        _transfer_snapshot.carry_digest(observed, linked, destination.name)
+        observed = linked
     # Before the final check, so a linked copy can be proven by identity.
     _make_sealed_media_read_only(destination)
+    final = destination.lstat()
+    if observed is not None:
+        _transfer_snapshot.carry_digest(observed, final, destination.name)
     _matches_file(destination.parent, destination.name, expected, identity)
+    return final
 
 
 def _verify_materialized_files(
@@ -1035,18 +1059,24 @@ def materialize_transfer_organization(plan: dict) -> dict:
             else:
                 _require_directory(directory, expected)
         identity = _SealedSourceIdentity(plan, state)
+        newest_ctime_ns = 0
         for item in plan["files"]:
             for target in item["destinations"]:
                 parent = _parent_directory(plan, target["recording_id"])
                 _require_directory(
                     parent, state["parent_directory_identities"][target["recording_id"]]
                 )
-                _materialize_file(
+                placed = _materialize_file(
                     source / item["source"]["path"],
                     parent / target["relative_path"],
                     item["source"],
                     identity,
                 )
+                newest_ctime_ns = max(newest_ctime_ns, placed.st_ctime_ns)
+        # Linking moved every inode's ctime (source and copies are one inode).
+        # One bounded pause here lets the checks that follow keep their digests
+        # instead of hashing the whole inventory again on each pass.
+        _transfer_snapshot.wait_until_settled(newest_ctime_ns, label=str(source.name))
         _validate_plan(plan, live_source=True)
         _verify_materialized_files(plan, state)
         state["status"] = "materialized"
@@ -1203,7 +1233,41 @@ def _video_sync_assessment(plan: dict, parent: dict) -> dict:
             f"Orange sync-sample evidence contradicts {relative}: {result.get('message')}",
         )
         assessments[relative] = result
+    _require_sealed_crop_qp(plan, assessments)
     return {"schema_id": "palette.transfer_parent_video_sync_assessment.v1", "videos": assessments}
+
+
+def _require_sealed_crop_qp(plan: dict, assessments: dict) -> None:
+    """A constant-QP crop's QP must be the one Orange sealed at record start.
+
+    Only videos admitted under ``palette.orange_crop_cqp_gop1.v1`` carry
+    ``orange_evidence.crop_compression``; lossless crops are not affected.
+    """
+
+    from fisheye.shared.orange_crop_compression import (
+        CropCompressionRefusal,
+        require_start_snapshot_qp,
+    )
+
+    compressed = {
+        relative: result["orange_evidence"]["crop_compression"]
+        for relative, result in assessments.items()
+        if isinstance(result.get("orange_evidence"), dict)
+        and result["orange_evidence"].get("crop_compression")
+    }
+    if not compressed:
+        return
+    snapshot_path = Path(plan["source_dir"]) / "recording_snapshot_start.json"
+    require(
+        snapshot_path.is_file(),
+        f"constant-QP crops need the start snapshot's sealed QP: {snapshot_path} is missing",
+    )
+    snapshot = strict_json(snapshot_path)
+    for relative, compression in compressed.items():
+        try:
+            require_start_snapshot_qp(snapshot, compression["qp"])
+        except CropCompressionRefusal as exc:
+            require(False, f"{relative}: {exc}")
 
 
 def _parent_manifest(plan: dict, parent: dict) -> dict:
@@ -1611,12 +1675,21 @@ def finalize_transfer_staging(
                 )
                 _matches_file(parent, target["relative_path"], item["source"], identity)
             if relative in current_files:
+                # Unlinking the staged name moves the shared inode's ctime;
+                # observe a surviving copy on both sides so the final check
+                # keeps the verified digest.
+                first = item["destinations"][0]
+                survivor = (
+                    _parent_directory(plan, first["recording_id"]) / first["relative_path"]
+                )
+                observed = survivor.lstat()
                 _retire_source_file(
                     source / relative,
                     item["source"],
                     state["retirement_files"][relative],
                     identity=identity,
                 )
+                _transfer_snapshot.carry_digest(observed, survivor.lstat(), relative)
             # Missing pending member covers unlink-success/journal-write-failure.
             # It is acknowledged only after all declared copies were rechecked.
             state["retired_files"].append(relative)

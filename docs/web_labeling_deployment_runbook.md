@@ -1299,6 +1299,27 @@ scripts/py -m fisheye.utils.labeling_work --store /path/to/labeling.sqlite \
   set-task-state --task-id TASK_ID --state complete --user OPERATOR
 ```
 
+Operator completion (this command, and the admin task page) refuses in the
+same cases as the labeler's Complete button, with the same error codes, and
+there is no override:
+
+- `unapplied_session_edits`: a labeler saved edits that were never applied.
+  Have them Apply, or discard the saves, first.
+- `component_review_pending` (subject-mask tasks): the component review status
+  is unset. Set it to `approved`, `needs_review` or `rejected` first.
+- `pending_apply_effects` (subject-mask tasks): Apply effects are still owed.
+  The CLI always waits for them; the admin page follows the server's
+  `--background-apply-effects` setting, as the browser does.
+- `detect_frame_review_pending` (detection tasks): a task frame has neither a
+  detection nor an explicit negative mark.
+
+A refused completion exits with status 2, prints `"ok": false` with a
+`completion_check` object, and leaves the task unchanged. A successful operator
+completion records `completed_by_operator`, `completed_on_behalf_of` (the
+assignee) and `completion_path` on the `task_completed` event; add
+`--reason TEXT` (CLI) or `"reason"` (admin API body) to record why. Reopening
+and same-state calls run no completion check.
+
 Use `--output /path/to/task-state-report.json` when the completion or reopen
 decision needs an archived operator report. Existing report files are not
 overwritten unless `--overwrite` is supplied.

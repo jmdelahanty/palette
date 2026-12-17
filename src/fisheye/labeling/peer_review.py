@@ -24,6 +24,7 @@ from typing import Any, Mapping
 import numpy as np
 
 from .admin_inspect import InspectError, _connect, _keypoint_sources, _mask_sources, _task
+from .task_assignee_sql import task_assignee_sql
 
 PEER_TASK_KINDS = ("subject_mask_component", "keypoints")
 FLAG_STATES = ("open", "resolved")
@@ -170,10 +171,11 @@ def peer_tasks(store_path: Path) -> dict[str, Any]:
         tasks = []
         for row in conn.execute(
             f"""
-            SELECT t.task_id, t.title, t.recording_id, t.workflow_kind, t.component_name, t.state, a.assignee_user
+            SELECT t.task_id, t.title, t.recording_id, t.workflow_kind, t.component_name, t.state,
+                   {task_assignee_sql(conn)} AS assignee_user
             FROM labeling_tasks t LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
             WHERE t.workflow_kind IN ({', '.join('?' for _ in PEER_TASK_KINDS)})
-            ORDER BY a.assignee_user, t.recording_id, t.component_name;
+            ORDER BY assignee_user, t.recording_id, t.component_name;
             """,
             PEER_TASK_KINDS,
         ):
@@ -321,8 +323,8 @@ def resolve_frame_flag(store: Any, *, flag_id: str, user: str, is_admin: bool = 
     store.initialize()
     flag = get_frame_flag(store, flag_id)
     owner_row = store.conn.execute(
-        """
-        SELECT a.assignee_user FROM labeling_tasks t
+        f"""
+        SELECT {task_assignee_sql(store.conn)} AS assignee_user FROM labeling_tasks t
         LEFT JOIN recording_assignments a ON a.recording_id = t.recording_id
         WHERE t.task_id = ?;
         """,

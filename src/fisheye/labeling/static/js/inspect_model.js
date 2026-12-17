@@ -71,10 +71,34 @@ export function taskGroups(tasks) {
   return [...groups.entries()].map(([assignee, items]) => ({ assignee, tasks: items }));
 }
 
+export function kindLabel(task) {
+  if (task.workflow_kind === "keypoints") return "Keypoints";
+  if (task.workflow_kind === "detect_training") return "Boxes";
+  return "Mask · " + String(task.component_name || "").replace(/^subject_/, "").replaceAll("_", " ");
+}
+
 export function taskLabel(task) {
-  const kind = task.workflow_kind === "keypoints" ? "Keypoints" : "Mask · " + String(task.component_name || "").replace(/^subject_/, "").replaceAll("_", " ");
+  const kind = kindLabel(task);
   const total = task.row_total === null || task.row_total === undefined ? "" : ` of ${task.row_total}`;
   return `${task.recording_id} · ${kind} · ${task.applied_rows} applied, ${task.saved_rows} saved${total}`;
+}
+
+// Image-pixel rectangles for normalized cx,cy,w,h boxes, using the box editor's
+// display transform (detect_editor.js bboxToRect): letterboxed and stretched
+// sources both map onto the stored frame.
+export function boxRects(detections, transform, imageWidth, imageHeight) {
+  const t = transform || {};
+  const num = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+  const x0 = num(t.content_x, 0), y0 = num(t.content_y, 0);
+  const w0 = num(t.content_width, 0) > 0 ? Number(t.content_width) : imageWidth;
+  const h0 = num(t.content_height, 0) > 0 ? Number(t.content_height) : imageHeight;
+  return (detections || [])
+    .map((d) => d && d.bbox_norm)
+    .filter((b) => Array.isArray(b) && b.length === 4 && b.every((v) => v !== null && Number.isFinite(Number(v))))
+    .map(([cx, cy, w, h]) => {
+      const pw = Number(w) * w0, ph = Number(h) * h0;
+      return { x: x0 + Number(cx) * w0 - pw / 2, y: y0 + Number(cy) * h0 - ph / 2, w: pw, h: ph };
+    });
 }
 
 export function adjacentRow(rows, roi, delta) {

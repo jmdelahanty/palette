@@ -1,0 +1,895 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "orange.yolo_event.v5",
+  "title": "Orange detector event log line (orange.yolo_event, version 5)",
+  "description": "One JSON object per line of Cam<serial>_yolo_events.jsonl (v5, 2026-12-01): version 4 with one change - the spatial_mask block of the session_header and of spatial_mask_policy lines is the orange.analytics.spatial_mask_runtime policy of version 1 or 2 (version 2: a dish top-rim observation v2 or v3). Orange writes v5 for a recording whose spatial mask or target filter is on (target_filter in the session_header and on frame lines, and target_filter_policy lines, are present exactly when the filter is on); every other recording keeps v3. v4 is never written (its mask block admitted only policy v1, which cannot describe a current daily registration). Orange writes v4 only for a recording whose target filter is on (audit or enforce); every other recording keeps v3. Differences from v3: the session_header carries target_filter (the filter as armed for this camera, policy_generation shared with the spatial mask, which it rides on); a target_filter_policy line is written whenever that generation changes, right after the spatial_mask_policy line; every yolo_result line carries target_filter, the filter's output for that frame: state, the decision on the frame's selected box (highest score after the spatial mask), its distance to the target and the gate radius in mm (when the filter was locked and there was a box), and the published position with its source frame (states fresh, relocated, held, lost). In audit mode detections, crops, pose and SHAMAN are unchanged by the filter. The first line is a session_header carrying the session-constant blocks: recording_id, camera, the detector model identity (engine sha256 computed over the bytes that ran, weights/onnx sha256 from the engine manifest), the spatial-mask policy and the Citrus live-IPC queue. A spatial_mask_policy line is written whenever the policy generation changes. Every other line is a yolo_result frame line carrying frame identity (frame.recording_frame_id is the join key), timestamps, the detector status, the detections (source-frame pixels, rounded to 0.001 px; confidences to 1e-4) and the per-frame spatial-mask result naming its policy_generation. event_sequence numbers frame lines only, from 1, so frame line i pairs with crop ledger row i. Header and policy lines carry no event_sequence.",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "event_kind"
+  ],
+  "oneOf": [
+    {
+      "title": "session_header",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_id",
+        "schema_version",
+        "event_kind",
+        "recording_id",
+        "camera_serial",
+        "camera_id",
+        "worker",
+        "frame_identity_key",
+        "source_frame",
+        "yolo",
+        "spatial_mask",
+        "citrus_live_ipc",
+        "line_format"
+      ],
+      "properties": {
+        "schema_id": {
+          "const": "orange.yolo_event"
+        },
+        "schema_version": {
+          "const": 5
+        },
+        "event_kind": {
+          "const": "session_header"
+        },
+        "recording_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "camera_serial": {
+          "type": "string",
+          "minLength": 1
+        },
+        "camera_id": {
+          "type": "integer"
+        },
+        "worker": {
+          "type": "string"
+        },
+        "frame_identity_key": {
+          "const": "frame.recording_frame_id"
+        },
+        "source_frame": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "width_px",
+            "height_px"
+          ],
+          "properties": {
+            "width_px": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "height_px": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "line_format": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "coordinate_decimals",
+            "confidence_decimals",
+            "latency_decimals"
+          ],
+          "properties": {
+            "coordinate_decimals": {
+              "const": 3
+            },
+            "confidence_decimals": {
+              "const": 4
+            },
+            "latency_decimals": {
+              "const": 3
+            }
+          }
+        },
+        "yolo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "worker",
+            "model_id",
+            "engine_path",
+            "engine_sha256",
+            "engine_bytes",
+            "weights_sha256",
+            "onnx_sha256",
+            "engine_manifest_run_id",
+            "gpu_id",
+            "coordinate_space",
+            "detection_source",
+            "synthetic_runtime_detection"
+          ],
+          "properties": {
+            "worker": {
+              "const": "YoloWorker"
+            },
+            "model_id": {
+              "type": "string"
+            },
+            "engine_path": {
+              "type": "string"
+            },
+            "engine_sha256": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{64})?$"
+            },
+            "engine_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "weights_sha256": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{64})?$"
+            },
+            "onnx_sha256": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{64})?$"
+            },
+            "engine_manifest_run_id": {
+              "type": "string"
+            },
+            "gpu_id": {
+              "type": "integer"
+            },
+            "coordinate_space": {
+              "const": "source_frame_pixels"
+            },
+            "detection_source": {
+              "enum": [
+                "model",
+                "synthetic_center_box"
+              ]
+            },
+            "synthetic_runtime_detection": {
+              "type": "boolean"
+            }
+          }
+        },
+        "spatial_mask": {
+          "type": "object",
+          "description": "The orange.analytics.spatial_mask_runtime policy (version 1 or 2) as the worker holds it (open: its own schema), plus policy_generation. Frame lines name the generation they were evaluated under.",
+          "required": [
+            "schema_id",
+            "schema_version",
+            "mode",
+            "policy_generation"
+          ],
+          "properties": {
+            "schema_id": {
+              "const": "orange.analytics.spatial_mask_runtime"
+            },
+            "schema_version": {
+              "minimum": 1,
+              "maximum": 2
+            },
+            "mode": {
+              "enum": [
+                "off",
+                "audit",
+                "gate_only",
+                "gate_and_input_mask"
+              ]
+            },
+            "policy_generation": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "citrus_live_ipc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "queue_name",
+            "enabled"
+          ],
+          "properties": {
+            "queue_name": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "target_filter": {
+          "$ref": "#/$defs/target_filter_policy_block"
+        }
+      }
+    },
+    {
+      "title": "spatial_mask_policy",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_id",
+        "schema_version",
+        "event_kind",
+        "camera_serial",
+        "frame",
+        "spatial_mask"
+      ],
+      "properties": {
+        "schema_id": {
+          "const": "orange.yolo_event"
+        },
+        "schema_version": {
+          "const": 5
+        },
+        "event_kind": {
+          "const": "spatial_mask_policy"
+        },
+        "camera_serial": {
+          "type": "string"
+        },
+        "frame": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "recording_frame_id"
+          ],
+          "properties": {
+            "recording_frame_id": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "spatial_mask": {
+          "type": "object",
+          "description": "The orange.analytics.spatial_mask_runtime policy (version 1 or 2) as the worker holds it (open: its own schema), plus policy_generation. Frame lines name the generation they were evaluated under.",
+          "required": [
+            "schema_id",
+            "schema_version",
+            "mode",
+            "policy_generation"
+          ],
+          "properties": {
+            "schema_id": {
+              "const": "orange.analytics.spatial_mask_runtime"
+            },
+            "schema_version": {
+              "minimum": 1,
+              "maximum": 2
+            },
+            "mode": {
+              "enum": [
+                "off",
+                "audit",
+                "gate_only",
+                "gate_and_input_mask"
+              ]
+            },
+            "policy_generation": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "target_filter_policy",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_id",
+        "schema_version",
+        "event_kind",
+        "camera_serial",
+        "frame",
+        "target_filter"
+      ],
+      "properties": {
+        "schema_id": {
+          "const": "orange.yolo_event"
+        },
+        "schema_version": {
+          "const": 5
+        },
+        "event_kind": {
+          "const": "target_filter_policy"
+        },
+        "camera_serial": {
+          "type": "string"
+        },
+        "frame": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "recording_frame_id"
+          ],
+          "properties": {
+            "recording_frame_id": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "target_filter": {
+          "$ref": "#/$defs/target_filter_policy_block"
+        }
+      }
+    },
+    {
+      "title": "yolo_result",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_id",
+        "schema_version",
+        "event_sequence",
+        "event_kind",
+        "camera_serial",
+        "frame",
+        "timestamps",
+        "yolo",
+        "spatial_mask",
+        "detections",
+        "citrus_live_ipc"
+      ],
+      "properties": {
+        "schema_id": {
+          "const": "orange.yolo_event"
+        },
+        "schema_version": {
+          "const": 5
+        },
+        "event_sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "event_kind": {
+          "const": "yolo_result"
+        },
+        "camera_serial": {
+          "type": "string"
+        },
+        "frame": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stream_frame_id",
+            "camera_frame_id",
+            "recording_frame_id",
+            "record_active"
+          ],
+          "properties": {
+            "stream_frame_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "camera_frame_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "recording_frame_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "record_active": {
+              "type": "boolean"
+            }
+          }
+        },
+        "timestamps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "camera_timestamp",
+            "timestamp_sys_ns",
+            "event_epoch_us",
+            "event_monotonic_us"
+          ],
+          "properties": {
+            "camera_timestamp": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "timestamp_sys_ns": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "event_epoch_us": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "event_monotonic_us": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "yolo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "detection_count",
+            "detection_source",
+            "synthetic_runtime_detection",
+            "production_detection_valid"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "detections",
+                "zero_detections",
+                "timeout",
+                "failed"
+              ]
+            },
+            "detection_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "detection_source": {
+              "enum": [
+                "model",
+                "synthetic_center_box"
+              ]
+            },
+            "synthetic_runtime_detection": {
+              "type": "boolean"
+            },
+            "production_detection_valid": {
+              "type": "boolean"
+            },
+            "error": {
+              "type": "string"
+            }
+          }
+        },
+        "spatial_mask": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "policy_generation",
+            "result",
+            "outside_detections"
+          ],
+          "properties": {
+            "policy_generation": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "result": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "raw_detection_count",
+                "inside_detection_count",
+                "outside_detection_count",
+                "downstream_detection_count"
+              ],
+              "properties": {
+                "raw_detection_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "inside_detection_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "outside_detection_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "downstream_detection_count": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "outside_detections": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "raw_index",
+                  "box",
+                  "centroid_px",
+                  "signed_boundary_distance_px",
+                  "decision",
+                  "rejected_reason"
+                ],
+                "properties": {
+                  "raw_index": {
+                    "type": "integer"
+                  },
+                  "box": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "x_px",
+                      "y_px",
+                      "width_px",
+                      "height_px",
+                      "label",
+                      "confidence"
+                    ],
+                    "properties": {
+                      "x_px": {
+                        "type": "number"
+                      },
+                      "y_px": {
+                        "type": "number"
+                      },
+                      "width_px": {
+                        "type": "number"
+                      },
+                      "height_px": {
+                        "type": "number"
+                      },
+                      "label": {
+                        "type": "integer"
+                      },
+                      "confidence": {
+                        "type": "number"
+                      }
+                    }
+                  },
+                  "centroid_px": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "properties": {
+                      "x": {
+                        "type": "number"
+                      },
+                      "y": {
+                        "type": "number"
+                      }
+                    }
+                  },
+                  "signed_boundary_distance_px": {
+                    "type": "number"
+                  },
+                  "decision": {
+                    "enum": [
+                      "rejected",
+                      "would_reject"
+                    ]
+                  },
+                  "rejected_reason": {
+                    "const": "outside_valid_detection_region"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "detections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "index",
+              "x_px",
+              "y_px",
+              "width_px",
+              "height_px",
+              "label",
+              "confidence"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "x_px": {
+                "type": "number"
+              },
+              "y_px": {
+                "type": "number"
+              },
+              "width_px": {
+                "type": "number"
+              },
+              "height_px": {
+                "type": "number"
+              },
+              "label": {
+                "type": "integer"
+              },
+              "confidence": {
+                "type": "number"
+              },
+              "keypoints": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "description": "present only when the engine emitted keypoints (flat x,y,conf triples); absent for detect-only engines"
+              }
+            }
+          }
+        },
+        "citrus_live_ipc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "requested",
+            "request_status"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "requested": {
+              "type": "boolean"
+            },
+            "request_status": {
+              "type": "string"
+            }
+          }
+        },
+        "target_filter": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The target filter output for this frame (contract sections 1-2).",
+          "required": [
+            "policy_generation",
+            "state",
+            "decision",
+            "rejected_this_frame"
+          ],
+          "properties": {
+            "policy_generation": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "enum": [
+                "disabled",
+                "acquiring",
+                "fresh",
+                "relocated",
+                "held",
+                "lost",
+                "unavailable"
+              ],
+              "description": "Contract section 2 states; unavailable: the filter is on but produced no trustworthy output for this frame (the detector result missed its deadline after the device and host copies diverged)."
+            },
+            "decision": {
+              "enum": [
+                "no_box",
+                "accepted",
+                "rejected",
+                "relocated",
+                "acquired"
+              ],
+              "description": "What the filter did with the frame's selected box: no_box, accepted (within the gate), rejected (fed a candidate that did not win), relocated (a persistent candidate became the target), acquired (the first lock)."
+            },
+            "rejected_this_frame": {
+              "type": "boolean"
+            },
+            "distance_mm": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Selected box centroid to the target, when the filter was locked and there was a box."
+            },
+            "gate_radius_mm": {
+              "type": "number",
+              "minimum": 0,
+              "description": "The gate used for that comparison."
+            },
+            "published": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The published position (states fresh, relocated, held, lost): the last accepted box, top-left + size in source-frame pixels, and its source frame.",
+              "required": [
+                "x_px",
+                "y_px",
+                "width_px",
+                "height_px",
+                "confidence",
+                "source_stream_frame_id",
+                "source_recording_frame_id",
+                "source_camera_timestamp_ns",
+                "age_ns"
+              ],
+              "properties": {
+                "x_px": {
+                  "type": "number"
+                },
+                "y_px": {
+                  "type": "number"
+                },
+                "width_px": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "height_px": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "confidence": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "source_stream_frame_id": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "source_recording_frame_id": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "source_camera_timestamp_ns": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "age_ns": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "target_filter_policy_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The target filter as armed for this camera (same values as recording_geometry_contract analytics_runtime.target_filter, orange.analytics.target_filter_recording_arm v1), with the spatial mask policy_generation it rides on.",
+      "required": [
+        "mode",
+        "rule_version",
+        "policy_generation",
+        "config_digest",
+        "config_hash_hex",
+        "parameters",
+        "registration_id",
+        "pixels_per_mm",
+        "region_count",
+        "applied"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "audit",
+            "enforce"
+          ]
+        },
+        "rule_version": {
+          "const": 1
+        },
+        "policy_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "config_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "config_hash_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "target_filter_version",
+            "gate_min_mm",
+            "max_speed_mm_per_s",
+            "relocate_persist_ms",
+            "relocate_cluster_mm",
+            "candidate_gap_ms",
+            "acquire_persist_ms",
+            "hold_ms"
+          ],
+          "properties": {
+            "target_filter_version": {
+              "const": 1
+            },
+            "gate_min_mm": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_speed_mm_per_s": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "relocate_persist_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "relocate_cluster_mm": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "candidate_gap_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "acquire_persist_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hold_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "registration_id": {
+          "type": "string"
+        },
+        "pixels_per_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "region_count": {
+          "const": 1
+        },
+        "applied": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "gate_min_px",
+            "max_speed_px_per_ms",
+            "cluster_px",
+            "candidate_gap_ns",
+            "relocate_persist_ns",
+            "acquire_persist_ns",
+            "hold_ns"
+          ],
+          "properties": {
+            "gate_min_px": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max_speed_px_per_ms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "cluster_px": {
+              "type": "number",
+              "minimum": 0
+            },
+            "candidate_gap_ns": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "relocate_persist_ns": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "acquire_persist_ns": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hold_ns": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

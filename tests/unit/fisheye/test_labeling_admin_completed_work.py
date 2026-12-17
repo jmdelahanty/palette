@@ -340,6 +340,8 @@ def test_admin_keypoint_correction_uses_task_scope_and_records_audit(
                 "crop_run": "crop-a",
                 "include_all": True,
                 "target_roi_indices": [7],
+                # Delta partitions name the admin, not "unknown".
+                "editor": "admin",
             },
         )
         assert calls[1] == ("load", 0)

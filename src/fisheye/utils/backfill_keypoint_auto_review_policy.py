@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from fisheye.shared.keypoint_review_state import write_keypoint_review_status
 from fisheye.shared.zarr_helpers import infer_zarr_use as _infer_zarr_use
 from fisheye.shared.zarr_discovery import iter_filesystem_zarrs as _iter_zarr
 import argparse
@@ -300,7 +301,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             if args.apply:
                 attrs = dict(run_group.attrs)
-                attrs["keypoint_review_status"] = patched_status
+                write_keypoint_review_status(attrs, patched_status)
                 run_group.attrs.put(attrs)
             counts.patched += 1
             if args.json:

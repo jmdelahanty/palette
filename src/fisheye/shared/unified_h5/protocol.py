@@ -12,7 +12,7 @@ from fisheye.shared.protocol_semantic_contract import (
 
 from .common import require, text
 from .hdf5_types import dataset_bytes
-from .schema import read_json
+from .schema import read_json, require_valid_protocol_snapshot
 
 
 def validate_protocol(
@@ -24,8 +24,8 @@ def validate_protocol(
 
     ``stimulus_angle_convention`` is the admitted binding's
     (``validate_capacity_preflight(h5)["stimulus_angle_convention"]``); it
-    selects the protocol contract (semantic v2 or recipes v3/v4 / trial index v3
-    for ``atan2_negative_y_x_degrees``). The recorded rates must agree with the
+    selects the protocol contract (semantic v2 or recipes v3/v4 with trial index
+    v3, or recipe v5 with trial index v4, for ``atan2_negative_y_x_degrees``). The recorded rates must agree with the
     identity's render rate (``validate_render_rate``). When omitted it is resolved from the
     file's capacity preflight binding, and a file without one is legacy
     (its admission revision predates capacity preflights). Likewise
@@ -46,11 +46,7 @@ def validate_protocol(
             version.shape == () and version.dtype == np.dtype("<i4"),
             "native_protocol_version_type",
         )
-    require(
-        authored.attrs.get("schema_id") == "citrus.protocol.snapshot"
-        and authored.attrs.get("contract_status") == "valid",
-        "native_protocol_snapshot_status",
-    )
+    require_valid_protocol_snapshot(h5)
     # Parse first with the bounded duplicate-key/nonfinite parser, even for v1.
     for path in (
         "protocol_definition_json",

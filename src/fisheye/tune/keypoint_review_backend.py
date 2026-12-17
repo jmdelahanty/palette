@@ -13,6 +13,7 @@ import numpy as np
 import zarr
 
 from ..pose.heading import compute_heading_from_attrs
+from ..shared.keypoint_review_state import require_keypoint_review_state
 from ..refinement.keypoint_quality import (
     compute_geometry_metrics,
     resolve_head_triangle_for_labels,
@@ -1684,6 +1685,8 @@ def apply_review_status(
     reviewer: Optional[str] = None,
     notes: Optional[str] = None,
 ) -> dict[str, object]:
+    # Refuse an unknown state before any authority or registry side effect.
+    require_keypoint_review_state(state)
     if session.recovered_roi_only:
         raise RuntimeError(
             "Recovered crop-only annotations cannot use recording authority approval. "

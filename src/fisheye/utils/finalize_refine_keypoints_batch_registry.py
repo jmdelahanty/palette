@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
 from fisheye.refinement import refine_keypoints as refine_mod
 from fisheye.shared.batch_logging import utc_now
 from fisheye.shared.type_conversions import normalize_attr
@@ -23,9 +24,6 @@ from fisheye.shared.zarr_run_completion import (
     RUN_COMPLETED_AT_ATTR,
     is_run_complete_in_parent,
 )
-
-
-_DISABLE_REGISTRY_WRITES_ENV = "PALETTE_DISABLE_REGISTRY_WRITES"
 
 
 @dataclass(frozen=True)
@@ -217,7 +215,7 @@ def finalize_refine_keypoints_batch_registry(
     errors: list[dict[str, Any]] = []
     upserted_status_rows = 0
 
-    previous_disable_value = os.environ.pop(_DISABLE_REGISTRY_WRITES_ENV, None)
+    previous_disable_value = os.environ.pop(REGISTRY_WRITES_DISABLED_ENV, None)
     try:
         for zarr_path in targets:
             try:
@@ -298,7 +296,7 @@ def finalize_refine_keypoints_batch_registry(
                     raise
     finally:
         if previous_disable_value is not None:
-            os.environ[_DISABLE_REGISTRY_WRITES_ENV] = previous_disable_value
+            os.environ[REGISTRY_WRITES_DISABLED_ENV] = previous_disable_value
 
     integrity_after = _check_registry_integrity(registry_file) if registry_file.exists() else "missing"
     if apply and integrity_after != "ok":

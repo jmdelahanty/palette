@@ -343,7 +343,10 @@ repeats the requested/effective queue, host, CPU model, and allocation size so
 benchmark comparisons can reject runs made on incompatible worker classes.
 Successful finalized analysis runs also persist the effective scheduler
 allocation under `run_provenance.scheduler` and lightweight host, CPU, and
-kernel identity under `run_provenance.runtime`. The sidecars remain necessary
+kernel identity under `run_provenance.runtime`. A run made from the cluster
+container image also records `run_provenance.container` and takes its commit
+from the image identity file, marked by `code_identity_source`; see
+[`containers/cluster/README.md`](../containers/cluster/README.md). The sidecars remain necessary
 for requested-resource provenance and for jobs that fail before publishing an
 immutable run.
 

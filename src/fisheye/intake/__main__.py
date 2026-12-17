@@ -139,6 +139,20 @@ def _parser() -> argparse.ArgumentParser:
                      help="Admit producer-declared synthetic data into a non-canonical registry.")
     sub.add_argument("--json", action="store_true")
 
+    sub = commands.add_parser(
+        "supersede-imports",
+        help="Re-import a retired delivery imported by another commit (operator recovery).",
+    )
+    sub.add_argument("snapshot_sha", type=_sha_argument)
+    sub.add_argument("--run-dir", type=Path, required=True)
+    sub.add_argument("--reason", required=True, help="Why the imports are superseded (recorded).")
+    sub.add_argument("--registry", type=Path, default=CANONICAL_REGISTRY,
+                     help="Registry read (mode=ro) to refuse a delivery it already binds.")
+    sub.add_argument("--parent-workers", type=int, default=None)
+    sub.add_argument("--dry-run", action="store_true", help="Print the supersession plan; write nothing.")
+    destination(sub)
+    sub.add_argument("--json", action="store_true")
+
     for name in ("probe-import", "probe-register"):
         sub = commands.add_parser(name, help="Read-only verdict from durable evidence.")
         sub.add_argument("snapshot_sha", type=_sha_argument)
@@ -184,6 +198,19 @@ def _run(args: argparse.Namespace) -> tuple[int, dict]:
             **execution,
         )
         return EXIT_DONE, result.to_json()
+    if args.command == "supersede-imports":
+        from fisheye.intake.supersede import supersede_imports
+
+        document = supersede_imports(
+            args.snapshot_sha,
+            args.run_dir,
+            reason=args.reason,
+            destination_root=destination,
+            registry=args.registry,
+            dry_run=args.dry_run,
+            parent_workers=args.parent_workers,
+        )
+        return EXIT_DONE, document
     result = register_delivery(
         args.snapshot_sha,
         writer=_writer(args),

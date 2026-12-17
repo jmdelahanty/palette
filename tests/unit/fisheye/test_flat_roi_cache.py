@@ -411,11 +411,11 @@ def test_build_flat_roi_cache_roundtrips_through_manifest(tmp_path: Path) -> Non
     assert manifest["builder"]["timing"]["write_seconds_total"] >= 0
     assert (
         manifest["builder"]["pixel_contract"]["name"]
-        == "crop_image_source_uint8_grayscale"
+        == "materialized_legacy_uint8_grayscale"
     )
     assert (
         manifest["builder"]["pixel_contract_name"]
-        == "crop_image_source_uint8_grayscale"
+        == "materialized_legacy_uint8_grayscale"
     )
 
     assert progress_events[0]["event"] == "start"
@@ -461,7 +461,7 @@ def test_crop_image_source_reads_flat_roi_cache_manifest(tmp_path: Path) -> None
         assert source.roi_cache_backend == "flat_bin_v1"
         assert source.roi_image_representation == "uint8_grayscale_roi_v1"
         assert source.roi_pixel_contract is not None
-        assert source.roi_pixel_contract["name"] == "crop_image_source_uint8_grayscale"
+        assert source.roi_pixel_contract["name"] == "materialized_legacy_uint8_grayscale"
         np.testing.assert_array_equal(
             source.read_indices([4, 0, 2]), roi_images[[4, 0, 2]]
         )
@@ -487,7 +487,7 @@ def test_flat_roi_cache_pixel_parity_passes_for_matching_cache(tmp_path: Path) -
     assert report["diff"]["byte_equal"] is True
     assert report["diff"]["max_abs_diff"] == 0
     assert report["source"]["cache_manifest_builder"]["pixel_contract"]["name"] == (
-        "crop_image_source_uint8_grayscale"
+        "materialized_legacy_uint8_grayscale"
     )
 
 
@@ -811,3 +811,279 @@ def test_build_flat_roi_cache_auto_refuses_read_slice_fallback_for_geometry_only
             batch_size=2,
             roi_decode_backend="auto",
         )
+
+
+# --- Reuse must match the pixel contract the request would produce ---------
+
+
+def _geometry_frames() -> list[np.ndarray]:
+    return [
+        np.arange(4 * 5, dtype=np.uint8).reshape(4, 5) + np.uint8(frame_idx * 20)
+        for frame_idx in range(3)
+    ]
+
+
+def _rewrite_manifest_contract(manifest: dict, contract: dict) -> None:
+    import json
+
+    manifest_path = Path(str(manifest["manifest_path"]))
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["builder"]["pixel_contract"] = contract
+    payload["builder"]["pixel_contract_name"] = contract.get("name")
+    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _legacy_read_slice_contract() -> dict:
+    from fisheye.shared.roi_pixel_contract import roi_pixel_contract
+
+    return roi_pixel_contract(
+        name=flat_cache_mod.LEGACY_READ_SLICE_PIXEL_CONTRACT_NAME,
+        color_conversion=(
+            "delegates to CropImageSource; materialized crops are read as stored, "
+            "geometry-only live reads use the configured live reader grayscale conversion"
+        ),
+        production_status="canonical_reader_path",
+    )
+
+
+def _no_decoder(_video_path: Path) -> object:
+    raise AssertionError("reuse must not decode")
+
+
+def test_flat_roi_cache_reuses_matching_pynvvc_cache_without_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    zarr_path, _expected = _make_geometry_only_crop_archive(tmp_path)
+    monkeypatch.setattr(
+        flat_cache_mod,
+        "_open_pynvvc_luma_reader",
+        lambda _video_path: _FakePynvvcReader(_geometry_frames()),
+    )
+    first = build_flat_roi_cache(
+        zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+    )
+    monkeypatch.setattr(flat_cache_mod, "_open_pynvvc_luma_reader", _no_decoder)
+    events: list[dict] = []
+    for backend in ("auto", "pynvvc_luma"):
+        again = build_flat_roi_cache(
+            zarr_path=zarr_path,
+            output_dir=tmp_path / "cache",
+            roi_decode_backend=backend,
+            progress_callback=events.append,
+        )
+        assert again["manifest_path"] == first["manifest_path"]
+        assert again["builder"]["pixel_contract"] == first["builder"]["pixel_contract"]
+    assert [event["event"] for event in events] == ["reuse_existing"] * 2
+
+
+def test_flat_roi_cache_refuses_reuse_across_decode_backends(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    zarr_path, _expected = _make_geometry_only_crop_archive(tmp_path)
+    (tmp_path / "fake.mp4").touch()
+    monkeypatch.setattr(
+        flat_cache_mod,
+        "_open_pynvvc_luma_reader",
+        lambda _video_path: _FakePynvvcReader(_geometry_frames()),
+    )
+    built = build_flat_roi_cache(
+        zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+    )
+    manifest_path = Path(str(built["manifest_path"]))
+    before = manifest_path.read_bytes()
+
+    with pytest.raises(ValueError, match="Refusing to reuse") as excinfo:
+        build_flat_roi_cache(
+            zarr_path=zarr_path,
+            output_dir=tmp_path / "cache",
+            roi_decode_backend="read_slice",
+            roi_live_acceleration="cpu",
+        )
+    message = str(excinfo.value)
+    assert "nv12_luma_plane_uint8" in message
+    assert "external_video_live_cpu_grayscale_uint8" in message
+    assert manifest_path.read_bytes() == before
+
+
+def test_flat_roi_cache_refuses_legacy_generic_contract_for_geometry_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Old read_slice manifests recorded one generic contract that does not say
+    # which live reader (decord GPU, decord CPU, OpenCV) produced the pixels.
+    zarr_path, expected = _make_geometry_only_crop_archive(tmp_path)
+    monkeypatch.setattr(
+        flat_cache_mod,
+        "_open_pynvvc_luma_reader",
+        lambda _video_path: _FakePynvvcReader(_geometry_frames()),
+    )
+    built = build_flat_roi_cache(
+        zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+    )
+    _rewrite_manifest_contract(built, _legacy_read_slice_contract())
+
+    with pytest.raises(ValueError, match="crop_image_source_uint8_grayscale"):
+        build_flat_roi_cache(
+            zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+        )
+
+    rebuilt = build_flat_roi_cache(
+        zarr_path=zarr_path,
+        output_dir=tmp_path / "cache",
+        roi_decode_backend="auto",
+        overwrite=True,
+    )
+    assert rebuilt["builder"]["pixel_contract"]["name"] == "nv12_luma_plane_uint8"
+    cache = open_flat_roi_cache(rebuilt["manifest_path"], expected_shape=expected.shape)
+    try:
+        np.testing.assert_array_equal(cache[:], expected)
+    finally:
+        cache.close()
+
+
+def test_flat_roi_cache_refuses_same_name_contract_with_different_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    zarr_path, _expected = _make_geometry_only_crop_archive(tmp_path)
+    monkeypatch.setattr(
+        flat_cache_mod,
+        "_open_pynvvc_luma_reader",
+        lambda _video_path: _FakePynvvcReader(_geometry_frames()),
+    )
+    built = build_flat_roi_cache(
+        zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+    )
+    tampered = dict(built["builder"]["pixel_contract"])
+    tampered["color_conversion"] = "something else"
+    _rewrite_manifest_contract(built, tampered)
+
+    with pytest.raises(ValueError, match="records a different 'nv12_luma_plane_uint8'"):
+        build_flat_roi_cache(
+            zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+        )
+
+
+def test_flat_roi_cache_refuses_manifest_without_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    zarr_path, _expected = _make_geometry_only_crop_archive(tmp_path)
+    monkeypatch.setattr(
+        flat_cache_mod,
+        "_open_pynvvc_luma_reader",
+        lambda _video_path: _FakePynvvcReader(_geometry_frames()),
+    )
+    built = build_flat_roi_cache(
+        zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+    )
+    manifest_path = Path(str(built["manifest_path"]))
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del payload["builder"]["pixel_contract"]
+    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="records pixel contract None"):
+        build_flat_roi_cache(
+            zarr_path=zarr_path, output_dir=tmp_path / "cache", roi_decode_backend="auto"
+        )
+
+
+def test_flat_roi_cache_reuse_keeps_legacy_generic_contract_for_materialized(
+    tmp_path: Path,
+) -> None:
+    # read_slice of a materialized run copies stored bytes, so the old generic
+    # contract still describes the same pixels and the cache stays reusable.
+    zarr_path, roi_images = _make_materialized_crop_archive(tmp_path)
+    built = build_flat_roi_cache(zarr_path=zarr_path, output_dir=tmp_path / "cache")
+    assert built["builder"]["pixel_contract"]["name"] == (
+        "materialized_legacy_uint8_grayscale"
+    )
+    _rewrite_manifest_contract(built, _legacy_read_slice_contract())
+
+    reused = build_flat_roi_cache(zarr_path=zarr_path, output_dir=tmp_path / "cache")
+    assert reused["builder"]["pixel_contract"]["name"] == (
+        flat_cache_mod.LEGACY_READ_SLICE_PIXEL_CONTRACT_NAME
+    )
+    cache = open_flat_roi_cache(reused["manifest_path"], expected_shape=roi_images.shape)
+    try:
+        np.testing.assert_array_equal(cache[:], roi_images)
+    finally:
+        cache.close()
+
+
+def test_flat_roi_cache_refuses_materialized_cache_with_other_contract(
+    tmp_path: Path,
+) -> None:
+    from fisheye.shared.roi_pixel_contract import flat_cache_pixel_contract_for_backend
+
+    zarr_path, _roi_images = _make_materialized_crop_archive(tmp_path)
+    built = build_flat_roi_cache(zarr_path=zarr_path, output_dir=tmp_path / "cache")
+    _rewrite_manifest_contract(built, flat_cache_pixel_contract_for_backend("pynvvc_luma"))
+
+    with pytest.raises(ValueError, match="Refusing to reuse"):
+        build_flat_roi_cache(zarr_path=zarr_path, output_dir=tmp_path / "cache")
+
+
+def test_flat_roi_cache_reuses_acquisition_crop_cache_with_required_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    zarr_path, crop_video, expected = _make_acquisition_crop_video_archive(tmp_path)
+
+    class _FakeAcquisitionReader:
+        source_height = 3
+        source_width = 5
+
+        def __init__(self, video_path: Path, *, start_frame: int = 0, gpu_id: int = 0):
+            assert Path(video_path) == crop_video
+
+        def iter_frames(self):
+            yield from expected
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(crop_source_mod, "PynvvcLumaRgbReader", _FakeAcquisitionReader)
+    built = build_flat_roi_cache(
+        zarr_path=zarr_path,
+        output_dir=tmp_path / "cache-acquisition",
+        roi_decode_backend="pynvvc_luma",
+    )
+
+    class _NoReader:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("reuse must not decode")
+
+    monkeypatch.setattr(crop_source_mod, "PynvvcLumaRgbReader", _NoReader)
+    for backend in ("pynvvc_luma", "auto"):
+        reused = build_flat_roi_cache(
+            zarr_path=zarr_path,
+            output_dir=tmp_path / "cache-acquisition",
+            roi_decode_backend=backend,
+        )
+        assert reused["manifest_path"] == built["manifest_path"]
+
+
+def test_flat_roi_cache_reuse_refuses_like_build_for_unsupported_backend(
+    tmp_path: Path,
+) -> None:
+    zarr_path, _roi_images = _make_materialized_crop_archive(tmp_path)
+    build_flat_roi_cache(zarr_path=zarr_path, output_dir=tmp_path / "cache")
+
+    with pytest.raises(RuntimeError, match="requires a geometry-only crop run"):
+        build_flat_roi_cache(
+            zarr_path=zarr_path,
+            output_dir=tmp_path / "cache",
+            roi_decode_backend="pynvvc_luma",
+        )
+
+
+def test_read_slice_has_no_backend_level_pixel_contract() -> None:
+    from fisheye.shared.roi_pixel_contract import flat_cache_pixel_contract_for_backend
+
+    with pytest.raises(ValueError, match="no backend-level contract"):
+        flat_cache_pixel_contract_for_backend("read_slice")

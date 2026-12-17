@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
 from fisheye.shared.zarr_discovery import iter_filesystem_zarrs as _iter_zarr_paths
 import argparse
 import json
@@ -223,7 +224,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--require-review-state",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         default="approved",
         help="Required review state when resolving reviewed runs.",
     )

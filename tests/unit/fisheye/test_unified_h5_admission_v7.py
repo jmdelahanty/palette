@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import h5py
+import numpy as np
 import pytest
 
 from fisheye.shared.unified_h5 import UnifiedH5ContractError
@@ -235,9 +237,10 @@ def test_pose_witnesses_are_refused_by_the_pose_v3_contract(name, reason):
 @pytest.mark.parametrize(
     ("name", "reason"),
     [
-        # States schema_version 2 exists in no pinned catalog, so Palette refuses
-        # it before catalog selection; it never falls back to phototaxis_v1.
-        ("video_overlay_v1_partial_adoption_refused.h5", "unsupported_table_version:/components/video_tracking_overlay/states"),
+        # States schema_version 2 is pinned only by sham_ring_v1 (revision 8),
+        # which a catalog_id video_overlay_v1 file cannot select; it never
+        # falls back to phototaxis_v1 (the README's catalog-first reading).
+        ("video_overlay_v1_partial_adoption_refused.h5", "catalog_id_mismatch"),
         ("video_overlay_v1_catalog_id_phototaxis_v1_refused.h5", "catalog_id_mismatch"),
     ],
 )
@@ -264,3 +267,32 @@ def test_a_phototaxis_v1_witness_has_no_overlay_and_is_unaffected():
         assert validate_video_overlay_states(h5, binding, camera_serial="CAM-42") == {
             "rows": 0, "superseded_box_rows": 0,
         }
+
+
+def _static_inputs_with_origin(tmp_path, axis, delta):
+    from fisheye.shared.unified_h5.geometry import INPUT, _matrix, _validate_static_inputs
+
+    copy = tmp_path / RIG
+    shutil.copyfile(OVERLAY / RIG, copy)
+    definition = contract("experimental_h5_geometry_v1.json")
+    with h5py.File(copy, "r+") as h5:
+        attrs = h5[INPUT].attrs
+        name = f"effective_arena_origin_{axis}_px"
+        original = attrs[name]
+        assert attrs[name].dtype == np.dtype("<f8")
+        attrs[name] = np.float64(float(original) + delta)
+        matrices = [_matrix(h5, INPUT + "/" + m) for m in definition["matrices"]]
+        _validate_static_inputs(h5, matrices)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_arena_origin_integral_float_is_accepted(tmp_path, axis):
+    # palette#377 section 6c: Citrus stores the integer origin as <f8 (640.0).
+    _static_inputs_with_origin(tmp_path, axis, 0.0)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("delta", [0.5, 0.25, 1e-9])
+def test_arena_origin_fractional_value_is_refused(tmp_path, axis, delta):
+    with pytest.raises(UnifiedH5ContractError, match="geometry_arena_origin_not_integral"):
+        _static_inputs_with_origin(tmp_path, axis, delta)

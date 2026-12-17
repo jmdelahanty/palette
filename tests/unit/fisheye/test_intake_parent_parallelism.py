@@ -397,6 +397,7 @@ def test_the_status_records_the_execution_resources_and_the_memo(tmp_path, monke
     assert set(memo["frame_maps"]) == {"hits", "misses", "unsettled"}
     assert memo["frame_maps"]["misses"] > 0 and memo["frame_maps"]["hits"] > 0
     assert isinstance(memo["unsettled_sample"], list)
+    assert isinstance(memo["settle_wait_s"], (int, float)) and isinstance(memo["settle_waits"], list)
 
     shutil.rmtree(tmp_path / "run")
     assert runner.main([*arguments, "--parent-workers", "1"]) == 1

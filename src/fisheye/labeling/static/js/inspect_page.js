@@ -5,8 +5,10 @@ import htm from "../vendor/htm.module.js";
 import {
   STATUS_LABELS,
   adjacentRow,
+  boxRects,
   filterRows,
   imageRgba,
+  kindLabel,
   maskDifference,
   maskOverlayRgba,
   taskGroups,
@@ -37,7 +39,9 @@ function Viewer({ row, view }) {
     if (!canvas || !row) return;
     const image = imageRgba(row.image);
     const box = canvas.parentElement.getBoundingClientRect();
-    const scale = Math.max(1, Math.min(box.width / image.width, (box.height || box.width) / image.height));
+    const fit = Math.min(box.width / image.width, (box.height || box.width) / image.height);
+    // Crops are enlarged to fit; whole frames (boxes) may need shrinking.
+    const scale = fit > 0 ? (row.workflow_kind === "detect_training" ? fit : Math.max(1, fit)) : 1;
     const dpr = window.devicePixelRatio || 1;
     canvas.style.width = Math.floor(image.width * scale) + "px";
     canvas.style.height = Math.floor(image.height * scale) + "px";
@@ -47,6 +51,18 @@ function Viewer({ row, view }) {
     g.imageSmoothingEnabled = false;
     g.drawImage(pixelCanvas(image), 0, 0, canvas.width, canvas.height);
     const k = canvas.width / image.width;
+    if (row.workflow_kind === "detect_training") {
+      const draw = (detections, stroke, dashed) => {
+        g.setLineDash(dashed ? [6 * dpr, 4 * dpr] : []);
+        g.lineWidth = 2 * dpr; g.strokeStyle = stroke;
+        boxRects(detections, row.bbox_display_transform, image.width, image.height)
+          .forEach((r) => g.strokeRect(r.x * k, r.y * k, r.w * k, r.h * k));
+      };
+      if (view !== "applied" && row.detections_before_edits) draw(row.detections_before_edits, "#ffb020", true);
+      if (view !== "saved") draw(row.detections, "#00c878", false);
+      g.setLineDash([]);
+      return;
+    }
     if (row.workflow_kind === "subject_mask_component") {
       const overlay = maskOverlayRgba(row.applied_mask, row.saved_mask, view);
       if (overlay) g.drawImage(pixelCanvas(overlay), 0, 0, canvas.width, canvas.height);
@@ -114,6 +130,8 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [rows]);
 
+  const isBoxes = task && task.workflow_kind === "detect_training";
+  const unit = isBoxes ? "Frame" : "ROI";
   const diff = row && row.workflow_kind === "subject_mask_component" ? maskDifference(row.applied_mask, row.saved_mask) : null;
   return html`
     <header class="topbar"><span class="brand">Palette admin · Inspect labels</span><span class="spacer"></span>
@@ -133,19 +151,21 @@ function App() {
               onClick=${() => setStatus(s)}>${s ? STATUS_LABELS[s] : "All"} ${s ? task.counts[s] : task.rows.length}</button>`)}
           </div>
           <ul>${rows.map((r) => html`<li><button type="button" class=${`row-item status-${r.status}`} aria-current=${r.roi_idx === roi}
-            onClick=${() => setRoi(r.roi_idx)}><span class="mono">ROI ${r.roi_idx}</span><span>${STATUS_LABELS[r.status]}</span></button></li>`)}</ul>
+            onClick=${() => setRoi(r.roi_idx)}><span class="mono">${unit} ${r.roi_idx}</span><span>${STATUS_LABELS[r.status]}</span></button></li>`)}</ul>
         </aside>
         <section class="card inspect-view">
           <div class="inspect-head">
-            <div><b>${task.recording_id}</b> · ${task.workflow_kind === "keypoints" ? "Keypoints" : `Mask · ${task.component_name}`} · ROI ${roi}
+            <div><b>${task.recording_id}</b> · ${kindLabel(task)} · ${unit} ${roi}
               <div class="muted small">${row ? `${STATUS_LABELS[row.status]}${row.labeler ? ` · ${row.labeler}` : ""}${row.saved_at_utc ? ` · ${row.saved_at_utc}` : ""}` : "Loading…"}</div></div>
             <span class="spacer"></span>
             <div class="segmented">${["both", "applied", "saved"].map((v) => html`<button type="button" class="btn btn-small"
-              aria-pressed=${view === v} onClick=${() => setView(v)}>${v === "both" ? "Both" : v === "applied" ? "Applied" : "Saved"}</button>`)}</div>
+              aria-pressed=${view === v} onClick=${() => setView(v)}>${v === "both" ? "Both" : v === "applied" ? (isBoxes ? "Current" : "Applied") : (isBoxes ? "Before edits" : "Saved")}</button>`)}</div>
           </div>
           ${row && html`<${Viewer} row=${row} view=${view} />`}
           <p class="muted small">
-            ${row && row.workflow_kind === "subject_mask_component"
+            ${row && row.workflow_kind === "detect_training"
+              ? html`Green: current boxes · dashed amber: boxes before the labeler's first save on this frame.${row.frame_label_state === "negative" ? ` Marked negative (${row.frame_label_reason}).` : ""}${row.last_save_change ? ` Last save: +${row.last_save_change.added ?? 0} added, ${row.last_save_change.updated ?? 0} moved, −${row.last_save_change.removed ?? 0} removed.` : ""}${row.edit_history && row.edit_history.length > 1 ? ` ${row.edit_history.length} edits on this frame.` : ""}`
+              : row && row.workflow_kind === "subject_mask_component"
               ? html`Green: applied mask · amber: saved, not applied · teal: both agree.${diff ? ` Saved edit adds ${diff.added} px and removes ${diff.removed} px.` : ""}`
               : html`Dots: applied landmarks · white rings: saved, not applied (lines show moved points).`}
             ${" "}<kbd>N</kbd>/<kbd>P</kbd> next / previous row.</p>

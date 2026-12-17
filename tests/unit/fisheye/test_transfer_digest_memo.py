@@ -52,9 +52,9 @@ def parses(monkeypatch):
     seen: list[str] = []
     real = transfer._frame_map_rows
 
-    def counting(path, kind, previous, crop_offset, on_row):
+    def counting(path, kind, previous, crop_offset, on_row, **kwargs):
         seen.append(Path(path).name)
-        return real(path, kind, previous, crop_offset, on_row)
+        return real(path, kind, previous, crop_offset, on_row, **kwargs)
 
     monkeypatch.setattr(transfer, "_frame_map_rows", counting)
     return seen
@@ -341,15 +341,19 @@ def test_organizing_under_a_memo_reports_the_fresh_digests_and_reads_each_file_a
             continue
         assert real_file_ref(root, relative) == seen, relative
 
-    # One read per (inode, size, mtime, ctime): a file is read when planned,
-    # once more after each hard link moved its ctime, and once more after
-    # retirement unlinked the staged name; never per verification pass (28
-    # and more reads per file without the memo).
+    # One read per (inode, size, mtime, ctime), and for a delivered file that
+    # is one read in all: it is read when planned, and the digest is carried
+    # across each hard link, mode change and the retirement unlink this job
+    # made itself (28 and more reads per file without the memo).
     assert len(signatures) == len(set(signatures)), names
     per_inode: dict[tuple, int] = {}
     for signature in signatures:
         per_inode[signature[:2]] = per_inode.get(signature[:2], 0) + 1
     assert max(per_inode.values()) <= 4, per_inode
+    inventory = {p.lstat().st_ino for p in (tmp_path / "recordings").rglob("*") if p.is_file()}
+    delivered = {key: n for key, n in per_inode.items() if key[1] in inventory}
+    assert delivered and set(delivered.values()) == {1}, delivered
+    assert memo.carried > 0 and memo.not_carried == 0
 
 
 def test_organizing_without_a_memo_reads_every_file_on_every_pass(tmp_path, reads, monkeypatch):
@@ -414,6 +418,167 @@ def test_a_file_written_moments_ago_is_not_memoized(tmp_path, reads, monkeypatch
         assert transfer.file_ref(root, rel) == transfer.file_ref(root, rel) == first
         assert (memo.hits, memo.misses, memo.unsettled) == (1, 1, 0)
     assert reads == ["a.json"] * 3
+
+
+# ------------------------------------------- carrying across own operations
+
+
+def test_carry_keeps_the_digest_across_an_own_mode_change(tmp_path, reads):
+    root, rel = _artifact(tmp_path)
+    with transfer.digest_memo() as memo:
+        first = transfer.file_ref(root, rel)
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        _bump_ctime_only(root / rel)
+        after = (root / rel).lstat()
+        assert after.st_ctime_ns != before.st_ctime_ns
+        assert memo.carry(before, after, rel) is True
+        assert transfer.file_ref(root, rel) == first
+        assert (memo.hits, memo.misses, memo.carried, memo.not_carried) == (1, 1, 1, 0)
+        report = memo.report()
+        assert (report["carried"], report["not_carried"]) == (1, 0)
+    assert reads == ["a.json"]
+
+
+def test_carry_keeps_the_digest_across_an_own_hard_link_for_both_names(tmp_path, reads):
+    root, rel = _artifact(tmp_path)
+    with transfer.digest_memo() as memo:
+        first = transfer.file_ref(root, rel)
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        os.link(root / rel, root / "copy.json")
+        assert transfer.carry_digest(before, (root / "copy.json").lstat(), rel)
+        assert transfer.file_ref(root, "copy.json") == {**first, "path": "copy.json"}
+        assert transfer.file_ref(root, rel) == first
+        assert (memo.hits, memo.misses) == (2, 1)
+    assert reads == ["a.json"]
+
+
+def test_carry_keeps_a_frame_map_bound_to_the_same_signature(tmp_path, parses):
+    path = _metadata(tmp_path)
+    with transfer.digest_memo() as memo:
+        first = transfer.frame_map(path, "full", 0, 0)
+        before = path.lstat()
+        _next_timestamp_tick(path)
+        _bump_ctime_only(path)
+        # Carrying needs a digest entry for the inode; a frame map alone is not one.
+        assert memo.carry(before, path.lstat(), path.name) is False
+        transfer.file_ref(path.parent, path.name)
+        before = path.lstat()
+        _next_timestamp_tick(path)
+        _bump_ctime_only(path)
+        assert memo.carry(before, path.lstat(), path.name) is True
+        # The frame map was bound to an older signature than the digest: not carried.
+        assert transfer.frame_map(path, "full", 0, 0) == first
+        assert (memo.frame_map_hits, memo.frame_map_misses) == (0, 2)
+        # Now both are bound to the current signature and both are carried.
+        before = path.lstat()
+        _next_timestamp_tick(path)
+        _bump_ctime_only(path)
+        assert memo.carry(before, path.lstat(), path.name) is True
+        assert transfer.frame_map(path, "full", 0, 0) == first
+        assert (memo.frame_map_hits, memo.frame_map_misses) == (1, 2)
+    assert parses == [path.name, path.name]
+
+
+def _rewrite_same_size_keep_mtime(path: Path) -> None:
+    info = path.lstat()
+    data = bytearray(path.read_bytes())
+    data[0] ^= 0x01
+    path.write_bytes(bytes(data))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        pytest.param(lambda p: p.write_bytes(b"other bytes!\n"), id="rewritten"),
+        pytest.param(lambda p: p.write_bytes(b"short\n"), id="truncated"),
+        pytest.param(
+            lambda p: (p.unlink(), p.write_bytes(b"exact bytes\n")), id="replaced-inode"
+        ),
+    ],
+)
+def test_carry_refuses_when_the_inode_size_or_mtime_differ(tmp_path, reads, tamper):
+    root, rel = _artifact(tmp_path)
+    with transfer.digest_memo() as memo:
+        transfer.file_ref(root, rel)
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        tamper(root / rel)
+        assert memo.carry(before, (root / rel).lstat(), rel) is False
+        assert memo.not_carried == 1
+        transfer.file_ref(root, rel)  # read again, as before this change
+    assert reads == ["a.json", "a.json"]
+
+
+def test_carry_refuses_a_before_stat_the_digest_is_not_bound_to(tmp_path, reads):
+    root, rel = _artifact(tmp_path)
+    (root / "b.json").write_bytes(b"never hashed\n")
+    with transfer.digest_memo() as memo:
+        transfer.file_ref(root, rel)
+        _next_timestamp_tick(root / rel)
+        _bump_ctime_only(root / rel)  # moved after verification, not observed by us
+        before = (root / rel).lstat()
+        _next_timestamp_tick(root / rel)
+        _bump_ctime_only(root / rel)
+        assert memo.carry(before, (root / rel).lstat(), rel) is False
+        unknown = (root / "b.json").lstat()
+        assert memo.carry(unknown, unknown, "b.json") is False
+        assert memo.not_carried == 1  # an inode that was never memoized is not an anomaly
+        transfer.file_ref(root, rel)
+    assert reads == ["a.json", "a.json"]
+    assert transfer.carry_digest(before, before, rel) is False  # no memo: nothing to carry
+
+
+def _organize_with_link_hook(tmp_path, monkeypatch, hook):
+    """Run a delivery whose ``os.link`` calls ``hook(source)`` first."""
+
+    source = _staging(tmp_path)
+    monkeypatch.setattr(
+        organizer,
+        "_verify_parent_imports",
+        lambda *args, **kwargs: {"fixture": "admission_stub_not_authority_evidence"},
+    )
+    real_link = os.link
+
+    def hooked(src, dst, *args, **kwargs):
+        if Path(src).name.endswith("_full.csv") and not Path(dst).exists():
+            hook(Path(src))
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", hooked)
+    with transfer.digest_memo():
+        plan = organizer.build_transfer_organization_plan(
+            source, destination_root=tmp_path / "recordings"
+        )
+        organizer.prepare_transfer_parent_recordings(plan)
+
+
+def test_organizer_refuses_a_source_rewritten_between_its_check_and_the_link(
+    tmp_path, reads, monkeypatch
+):
+    def rewrite(path: Path) -> None:
+        _next_timestamp_tick(path)
+        data = bytearray(path.read_bytes())
+        data[-2] ^= 0x01
+        path.write_bytes(bytes(data))  # same size; the mtime moved
+
+    with pytest.raises(ValueError, match="differs"):
+        _organize_with_link_hook(tmp_path, monkeypatch, rewrite)
+
+
+def test_organizer_refuses_a_source_replaced_between_its_check_and_the_link(
+    tmp_path, reads, monkeypatch
+):
+    def replace(path: Path) -> None:
+        data = bytearray(path.read_bytes())
+        data[-2] ^= 0x01
+        path.unlink()
+        path.write_bytes(bytes(data))
+
+    with pytest.raises(ValueError, match="differs"):
+        _organize_with_link_hook(tmp_path, monkeypatch, replace)
 
 
 # ------------------------------------------------------- unsettled entries
@@ -558,3 +723,200 @@ def test_a_changed_metadata_file_under_a_memo_is_refused_by_verification(tmp_pat
         path.write_bytes(b"".join(lines[:-1]))
         with pytest.raises(transfer.TransferSnapshotError):
             transfer.verify_transfer_snapshot(root)
+
+
+# ------------------------------------------------------- waiting to settle
+
+
+class _FakeClock:
+    """The real clock plus an offset that ``_sleep`` advances instead of waiting."""
+
+    def __init__(self):
+        self.offset_ns = 0
+        self.sleeps: list[float] = []
+
+    @property
+    def now_ns(self) -> int:
+        return time.time_ns() + self.offset_ns
+
+    @now_ns.setter
+    def now_ns(self, value: int) -> None:
+        self.offset_ns = int(value) - time.time_ns()
+
+    def now(self) -> int:
+        return self.now_ns
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.offset_ns += int(seconds * 10**9)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = _FakeClock()
+    monkeypatch.setattr(transfer, "_now_ns", fake.now)
+    monkeypatch.setattr(transfer, "_sleep", fake.sleep)
+    return fake
+
+
+def test_outside_a_memo_nothing_waits(tmp_path, clock):
+    root, rel = _artifact(tmp_path)
+    assert transfer.wait_until_settled((root / rel).lstat().st_ctime_ns) == 0.0
+    assert clock.sleeps == []
+
+
+def test_the_wait_covers_only_the_rest_of_the_window(tmp_path, clock):
+    root, rel = _artifact(tmp_path)
+    ctime = (root / rel).lstat().st_ctime_ns
+    clock.now_ns = ctime + 3 * 10**9  # linked 3 s ago
+    with transfer.digest_memo() as memo:
+        waited = transfer.wait_until_settled(ctime, label="delivery")
+    assert waited == pytest.approx(2.0, abs=0.5)
+    assert clock.sleeps == [waited]
+    assert memo.report()["settle_wait_s"] == waited
+    assert memo.report()["settle_waits"] == [{"label": "delivery", "waited_s": waited}]
+    # The file now counts as settled: its digest is kept on the next read.
+    with transfer.digest_memo_shared(memo):
+        transfer.file_ref(root, rel)
+        transfer.file_ref(root, rel)
+    assert (memo.hits, memo.unsettled) == (1, 0)
+
+
+def test_a_file_that_already_settled_needs_no_wait(tmp_path, clock):
+    root, rel = _artifact(tmp_path)
+    ctime = (root / rel).lstat().st_ctime_ns
+    clock.now_ns = ctime + transfer.DIGEST_MEMO_SETTLE_NS
+    with transfer.digest_memo() as memo:
+        assert transfer.wait_until_settled(ctime) == 0.0
+    assert clock.sleeps == [] and memo.report()["settle_wait_s"] == 0
+
+
+def test_the_wait_is_bounded_by_the_window_even_for_a_future_ctime(tmp_path, clock):
+    with transfer.digest_memo():
+        waited = transfer.wait_until_settled(clock.now_ns + 60 * 10**9)
+    assert waited == transfer.DIGEST_MEMO_SETTLE_NS / 10**9
+
+
+def _organize(tmp_path, monkeypatch):
+    source = _staging(tmp_path)
+    monkeypatch.setattr(
+        organizer,
+        "_verify_parent_imports",
+        lambda *args, **kwargs: {"fixture": "admission_stub_not_authority_evidence"},
+    )
+    inventory = {p.lstat().st_ino for p in source.rglob("*") if p.is_file()}
+    with transfer.digest_memo() as memo:
+        plan = organizer.build_transfer_organization_plan(
+            source, destination_root=tmp_path / "recordings"
+        )
+        organizer.prepare_transfer_parent_recordings(plan)
+        result = organizer.finalize_transfer_staging(plan)
+    assert result["status"] == "complete"
+    return memo, inventory
+
+
+def test_materializing_waits_once_after_the_last_link_and_the_next_pass_keeps_every_digest(
+    tmp_path, reads, monkeypatch, clock
+):
+    reads_before_wait: list[int] = []
+    fake_sleep = clock.sleep
+    monkeypatch.setattr(
+        transfer, "_sleep", lambda s: (reads_before_wait.append(len(reads)), fake_sleep(s))
+    )
+    memo, inventory = _organize(tmp_path, monkeypatch)
+    report = memo.report()
+    assert len(clock.sleeps) == 1 and 0 < clock.sleeps[0] <= transfer.DIGEST_MEMO_SETTLE_NS / 10**9
+    assert report["settle_wait_s"] == clock.sleeps[0]
+    assert report["settle_waits"][0]["label"] == "staging"
+    # After the pause no delivered file is hashed without its digest being
+    # kept: each (inode, size, mtime, ctime) of the inventory read after the
+    # wait is read exactly once. (Retirement moves the ctime again, once.)
+    after_wait = [s for s in reads.signatures[reads_before_wait[0]:] if s[1] in inventory]
+    assert after_wait and len(after_wait) == len(set(after_wait))
+    assert report["frame_maps"]["hits"] > 0
+
+
+def test_without_the_wait_the_same_delivery_hashes_linked_files_again(
+    tmp_path, reads, monkeypatch, clock
+):
+    reads_before_wait: list[int] = []
+    monkeypatch.setattr(
+        transfer, "_sleep", lambda s: (reads_before_wait.append(len(reads)), clock.sleeps.append(s))
+    )
+    memo, inventory = _organize(tmp_path, monkeypatch)
+    # The clock did not move, so the post-link passes could keep nothing.
+    assert memo.unsettled > 0
+    after_wait = [s for s in reads.signatures[reads_before_wait[0]:] if s[1] in inventory]
+    assert len(after_wait) > len(set(after_wait))
+
+
+def test_a_replay_of_an_organized_delivery_does_not_wait(tmp_path, reads, monkeypatch, clock):
+    source = _staging(tmp_path)
+    monkeypatch.setattr(
+        organizer,
+        "_verify_parent_imports",
+        lambda *args, **kwargs: {"fixture": "admission_stub_not_authority_evidence"},
+    )
+    plan = organizer.build_transfer_organization_plan(
+        source, destination_root=tmp_path / "recordings"
+    )
+    with transfer.digest_memo():
+        organizer.materialize_transfer_organization(plan)
+    first = list(clock.sleeps)
+    clock.now_ns += transfer.DIGEST_MEMO_SETTLE_NS
+    with transfer.digest_memo():
+        organizer.materialize_transfer_organization(plan)
+    assert len(first) == 1 and clock.sleeps == first
+
+
+# ------------------------------------------- the parser holds one inode
+
+
+def test_a_metadata_file_replaced_during_open_is_refused(tmp_path, parses, monkeypatch):
+    path = _metadata(tmp_path)
+    real_open = Path.open
+
+    held = []  # keeps the first inode alive so the replacement cannot reuse it
+
+    def swap_then_open(self, *args, **kwargs):
+        if self == path:
+            monkeypatch.setattr(Path, "open", real_open)
+            held.append(real_open(self, "rb"))
+            data = self.read_bytes()
+            self.unlink()
+            (self.parent / "fresh.csv").write_bytes(data)  # same bytes, other inode
+            os.rename(self.parent / "fresh.csv", self)
+        return real_open(self, *args, **kwargs)
+
+    try:
+        with transfer.digest_memo():
+            monkeypatch.setattr(Path, "open", swap_then_open)
+            with pytest.raises(transfer.TransferSnapshotError, match="replaced during open"):
+                transfer.frame_map(path, "full", 0, 0)
+    finally:
+        for stream in held:
+            stream.close()
+
+
+def test_a_metadata_file_rewritten_under_the_parser_is_refused(tmp_path, parses, monkeypatch):
+    """Same inode, same size, same rows, new ctime between the stat and the parse.
+
+    The hashed-file primitive refuses this ("mutated while hashing"); the
+    frame-map parser now holds the same line instead of silently not memoizing.
+    """
+    path = _metadata(tmp_path)
+    real_rows = transfer._frame_map_rows
+
+    def rewrite_then_parse(p, kind, previous, crop_offset, on_row, **kwargs):
+        data = p.read_bytes()
+        _next_timestamp_tick(p)
+        with p.open("r+b") as stream:
+            stream.write(data)
+        return real_rows(p, kind, previous, crop_offset, on_row, **kwargs)
+
+    monkeypatch.setattr(transfer, "_frame_map_rows", rewrite_then_parse)
+    with transfer.digest_memo():
+        with pytest.raises(transfer.TransferSnapshotError, match="mutated while parsing"):
+            transfer.frame_map(path, "full", 0, 0)
+    # Outside a memo the parser is not asked to hold an inode: it parses as before.
+    assert transfer.frame_map(path, "full", 0, 0)["frame_count"] > 0

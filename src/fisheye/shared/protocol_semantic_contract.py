@@ -87,14 +87,111 @@ PROTOCOL_SEMANTIC_RECIPE_V4_NORMALIZATION_POLICY = "citrus.protocol.semantic.v4"
 STIMULUS_RENDER_RATE_KEY = "stimulus_render_rate_hz"
 ADMITTED_STIMULUS_RENDER_RATES_HZ = frozenset({120, 240})
 PRE_V4_STIMULUS_RENDER_RATE_HZ = 120
+# Semantic recipe v5 (pairing revision 4, semantic_policy_pairing_v4.json;
+# Citrus #114, be2cd47): v4 with, on every chaser step, ``z_eff`` removed and
+# ``z_eff_source = "arena_media_stack"`` hashed, because Citrus now computes
+# z_eff per arena at START from the rig's measured media stack. v5 is the only
+# policy paired with trial index v4 (target ``z_eff_mm`` -> ``z_eff_source``).
+# There is no v4-to-v5 relabel: the rendered stimulus differs. The per-arena
+# value is a recording fact in /geometry/calibration/z_eff.
+PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY = "citrus.protocol.semantic.v5"
+Z_EFF_SOURCE_ARENA_MEDIA_STACK = "arena_media_stack"
+# Semantic recipe v6 (pairing revision 5, semantic_policy_pairing_v5.json;
+# Citrus #127): v5 with every chaser of every chaser step carrying a hashed
+# ``role``, "test" or "sham" (a sham is drawn in the background's displayed
+# code and never moves). v6 is the only policy paired with trial index v5,
+# whose chasers carry the same role. Render rate, ``z_eff_source`` and the
+# per-arena z_eff group are unchanged from v5. Pool v5 into v6 only through
+# ``semantic_v5_crosswalks_to_v6``.
+PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY = "citrus.protocol.semantic.v6"
+# Semantic recipe v7 (pairing revision 6, semantic_policy_pairing_v6.json,
+# agent-contracts 9543e5f7; Citrus moving sham): v6's identity fields under a
+# new label, because a v7 sham may move and v7 draws shams after test chasers.
+# Paired with trial index v5, like v6, so every role rule is selected by the
+# identity's normalization_policy. The intake recheck drops S3 (sham passive)
+# and T1 (test differs from background) and adds N16 (at most 16 chasers per
+# step). Only unified admission revision 8 (sham_ring_v1) admits a v7 file;
+# that pairing is checked by the unified H5 reader, not here.
+PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY = "citrus.protocol.semantic.v7"
+# The recipes whose chaser steps carry a hashed role.
+PROTOCOL_SEMANTIC_CHASER_ROLE_POLICIES = frozenset(
+    {
+        PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY,
+        PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY,
+    }
+)
+# Citrus renders at most 16 chasers per step (MAX_CHASERS, ChaserStimulus.h);
+# from v7 it refuses more at load.
+MAX_RENDERED_CHASERS = 16
+CHASER_ROLES = ("test", "sham")
+CHASER_ROLE_ABSENT_HASHES_AS = "test"
+PASSIVE_BEHAVIOR_MODE_ID = 1
+# The recipes whose chaser steps hash z_eff_source and carry the z_eff group.
+PROTOCOL_SEMANTIC_Z_EFF_SOURCE_POLICIES = frozenset(
+    {
+        PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY,
+        PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY,
+        PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY,
+    }
+)
 PROTOCOL_SEMANTIC_ANGLE_V1_NORMALIZATION_POLICIES = (
     PROTOCOL_SEMANTIC_ANGLE_V1_NORMALIZATION_POLICY,
     PROTOCOL_SEMANTIC_RECIPE_V3_NORMALIZATION_POLICY,
     PROTOCOL_SEMANTIC_RECIPE_V4_NORMALIZATION_POLICY,
+    PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY,
+    PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY,
+    PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY,
 )
 CHASER_STIMULUS_MODE_ID = 12
 PROTOCOL_TRIAL_INDEX_ANGLE_V1_SCHEMA_VERSION = 3
 PROTOCOL_TRIAL_INDEX_ANGLE_V1_NORMALIZATION_POLICY = "citrus.protocol.trial_index.v3"
+PROTOCOL_TRIAL_INDEX_RECIPE_V5_SCHEMA_VERSION = 4
+PROTOCOL_TRIAL_INDEX_RECIPE_V5_NORMALIZATION_POLICY = "citrus.protocol.trial_index.v4"
+PROTOCOL_TRIAL_INDEX_RECIPE_V6_SCHEMA_VERSION = 5
+PROTOCOL_TRIAL_INDEX_RECIPE_V6_NORMALIZATION_POLICY = "citrus.protocol.trial_index.v5"
+# Trial index v5 (Citrus src/schemas/protocol_trial_index_v5.schema.json,
+# vendored from agent-contracts; the pairing names its sha256).
+PROTOCOL_TRIAL_INDEX_V5_SCHEMA = (
+    "citrus_protocol_trial_index_v5.schema.json",
+    "f5f3047d746884ec09e26d414278305f20d1d5b56f2f91630a1e9fb39521c85c",
+)
+# Trial index versions whose chaser target names z_eff_source (v4 and v5).
+PROTOCOL_TRIAL_INDEX_Z_EFF_SOURCE_SCHEMA_VERSIONS = frozenset(
+    {
+        PROTOCOL_TRIAL_INDEX_RECIPE_V5_SCHEMA_VERSION,
+        PROTOCOL_TRIAL_INDEX_RECIPE_V6_SCHEMA_VERSION,
+    }
+)
+# Under angle_v1 the semantic policy fixes the trial index version; any other
+# pairing is corruption.
+PROTOCOL_TRIAL_INDEX_BY_ANGLE_V1_POLICY = MappingProxyType(
+    {
+        PROTOCOL_SEMANTIC_ANGLE_V1_NORMALIZATION_POLICY: (
+            PROTOCOL_TRIAL_INDEX_ANGLE_V1_SCHEMA_VERSION,
+            PROTOCOL_TRIAL_INDEX_ANGLE_V1_NORMALIZATION_POLICY,
+        ),
+        PROTOCOL_SEMANTIC_RECIPE_V3_NORMALIZATION_POLICY: (
+            PROTOCOL_TRIAL_INDEX_ANGLE_V1_SCHEMA_VERSION,
+            PROTOCOL_TRIAL_INDEX_ANGLE_V1_NORMALIZATION_POLICY,
+        ),
+        PROTOCOL_SEMANTIC_RECIPE_V4_NORMALIZATION_POLICY: (
+            PROTOCOL_TRIAL_INDEX_ANGLE_V1_SCHEMA_VERSION,
+            PROTOCOL_TRIAL_INDEX_ANGLE_V1_NORMALIZATION_POLICY,
+        ),
+        PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY: (
+            PROTOCOL_TRIAL_INDEX_RECIPE_V5_SCHEMA_VERSION,
+            PROTOCOL_TRIAL_INDEX_RECIPE_V5_NORMALIZATION_POLICY,
+        ),
+        PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY: (
+            PROTOCOL_TRIAL_INDEX_RECIPE_V6_SCHEMA_VERSION,
+            PROTOCOL_TRIAL_INDEX_RECIPE_V6_NORMALIZATION_POLICY,
+        ),
+        PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY: (
+            PROTOCOL_TRIAL_INDEX_RECIPE_V6_SCHEMA_VERSION,
+            PROTOCOL_TRIAL_INDEX_RECIPE_V6_NORMALIZATION_POLICY,
+        ),
+    }
+)
 
 # Reactive phototaxis v1 (agent-contracts #98 revision 5): a PHOTOTAXIS step
 # whose two-tone split follows the fish's midline declares
@@ -566,11 +663,17 @@ def _validate_heading_split_step(
             f"{name} with fill type heading_split requires features.fill.style "
             "and features.reactive."
         )
-    _require_exact(
-        trial_schema_version,
+    # Trial index v4 is a copy of v3 apart from chaser z_eff, and v5 a copy of
+    # v4 apart from chaser role, so all three carry it.
+    if trial_schema_version not in (
         PROTOCOL_TRIAL_INDEX_ANGLE_V1_SCHEMA_VERSION,
-        name=f"{name} trial index schema_version for fill type heading_split",
-    )
+        PROTOCOL_TRIAL_INDEX_RECIPE_V5_SCHEMA_VERSION,
+        PROTOCOL_TRIAL_INDEX_RECIPE_V6_SCHEMA_VERSION,
+    ):
+        raise ProtocolSemanticContractError(
+            f"{name} trial index schema_version for fill type heading_split "
+            "must be 3, 4 or 5."
+        )
     _require_exact(
         stimulus_mode_id,
         HEADING_SPLIT_STIMULUS_MODE_ID,
@@ -697,17 +800,36 @@ def _scaled_mm(value: object, *, name: str, positive: bool) -> None:
 
 
 def _validate_recipe_v3_chaser_parameters(
-    parameters: object, *, step_index: int
+    parameters: object, *, step_index: int, recipe_v5: bool = False
 ) -> None:
-    """The four chaser fields semantic recipe v3 newly hashes are well formed."""
+    """The four chaser fields semantic recipe v3 newly hashes are well formed.
+
+    Recipe v5 replaces ``z_eff`` with ``z_eff_source``; the other three stay.
+    Recipes v6 and v7 keep v5's fields (``recipe_v5`` is set for all three).
+    """
 
     name = f"semantic step {step_index}.parameters"
     if not isinstance(parameters, Mapping):
         raise ProtocolSemanticContractError(f"{name} must be one object.")
-    if "z_eff" not in parameters:
-        raise ProtocolSemanticContractError(f"{name}.z_eff is required by recipe v3.")
-    if parameters["z_eff"] is not None:
-        _scaled_mm(parameters["z_eff"], name=f"{name}.z_eff", positive=True)
+    if recipe_v5:
+        if "z_eff" in parameters:
+            raise ProtocolSemanticContractError(
+                f"{name}.z_eff must be absent under recipes v5, v6 and v7."
+            )
+        _require_exact(
+            parameters.get("z_eff_source"),
+            Z_EFF_SOURCE_ARENA_MEDIA_STACK,
+            name=f"{name}.z_eff_source",
+        )
+    else:
+        if "z_eff_source" in parameters:
+            raise ProtocolSemanticContractError(
+                f"{name}.z_eff_source is allowed only under recipe v5 or v6."
+            )
+        if "z_eff" not in parameters:
+            raise ProtocolSemanticContractError(f"{name}.z_eff is required by recipe v3.")
+        if parameters["z_eff"] is not None:
+            _scaled_mm(parameters["z_eff"], name=f"{name}.z_eff", positive=True)
     _scaled_mm(
         parameters.get("target_radius"), name=f"{name}.target_radius", positive=False
     )
@@ -823,13 +945,287 @@ def semantic_v3_relabels_to_v4(
     return "sha256:" + sha256(relabeled).hexdigest() == v4_semantic_hash
 
 
+def _canonical_json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+
+
+def semantic_v5_crosswalks_to_v6(
+    v5_semantic_json_bytes: bytes, v5_semantic_hash: str, v6_semantic_hash: str
+) -> bool:
+    """Whether a v5 recording may join a v6 protocol_semantic_hash group.
+
+    Pairing revision 5's ``relabel_pooling_rule.rule_v5_to_v6`` (a crosswalk,
+    not a byte relabel): the recorded bytes hash to the recorded v5 hash and
+    are its canonical JSON with the v5 policy; T sets the policy to v6 and
+    role "test" on every chaser of every chaser step (stimulus_mode_id 12);
+    the canonical bytes of T (sorted keys, ``(",", ":")``, UTF-8, no NaN)
+    hash to exactly the v6 hash. Every pre-v6 chaser was a test chaser, so a
+    v5 recording never joins a group with a sham, and the render rate stays
+    in the identity. Semantic hash only; the v5 trial index is read with every
+    chaser as role "test".
+    """
+
+    if type(v5_semantic_json_bytes) is not bytes:
+        raise TypeError("semantic_v5_crosswalks_to_v6 takes the recorded bytes.")
+    for value in (v5_semantic_hash, v6_semantic_hash):
+        if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
+            raise ProtocolSemanticContractError(
+                "protocol_semantic_hash must be 'sha256:' plus 64 lowercase hex digits."
+            )
+    if "sha256:" + sha256(v5_semantic_json_bytes).hexdigest() != v5_semantic_hash:
+        return False
+    try:
+        document = _parse_object(v5_semantic_json_bytes.decode("utf-8"), name="v5 semantic")
+    except (ProtocolSemanticContractError, UnicodeDecodeError):
+        return False
+    document = json.loads(json.dumps(document))
+    if (
+        _canonical_json_bytes(document) != v5_semantic_json_bytes
+        or document.get("normalization_policy") != PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY
+    ):
+        return False
+    identity = document.get("identity")
+    steps = identity.get("steps") if isinstance(identity, dict) else None
+    if not isinstance(steps, list):
+        return False
+    document["normalization_policy"] = PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY
+    for step in steps:
+        if not isinstance(step, dict) or step.get("stimulus_mode_id") != CHASER_STIMULUS_MODE_ID:
+            continue
+        parameters = step.get("parameters")
+        chasers = parameters.get("chasers") if isinstance(parameters, dict) else None
+        if not isinstance(chasers, list) or any(not isinstance(c, dict) or "role" in c for c in chasers):
+            return False
+        for chaser in chasers:
+            chaser["role"] = CHASER_ROLE_ABSENT_HASHES_AS
+    return "sha256:" + sha256(_canonical_json_bytes(document)).hexdigest() == v6_semantic_hash
+
+
 def _validate_recipe_v4_render_rate(identity: object) -> None:
     rate = identity.get(STIMULUS_RENDER_RATE_KEY) if isinstance(identity, Mapping) else None
     if type(rate) is not int or rate not in ADMITTED_STIMULUS_RENDER_RATES_HZ:
         raise ProtocolSemanticContractError(
             f"identity.{STIMULUS_RENDER_RATE_KEY} must be one JSON integer in "
-            f"{sorted(ADMITTED_STIMULUS_RENDER_RATES_HZ)} under recipe v4."
+            f"{sorted(ADMITTED_STIMULUS_RENDER_RATES_HZ)} under recipes v4, v5, v6 and v7."
         )
+
+
+def _validate_trial_target_z_eff(
+    features: Mapping[str, Any], *, step_index: int, trial_schema_version: int
+) -> None:
+    """Trial index v4 replaces chaser ``target.z_eff_mm`` with ``z_eff_source``;
+    v5 keeps it."""
+
+    name = f"trial step {step_index}.features.target"
+    target = features.get("target")
+    if trial_schema_version in PROTOCOL_TRIAL_INDEX_Z_EFF_SOURCE_SCHEMA_VERSIONS:
+        if not isinstance(target, Mapping) or "z_eff_mm" in target:
+            raise ProtocolSemanticContractError(
+                f"{name} must be one object without z_eff_mm under trial index v4 or v5."
+            )
+        _require_exact(
+            target.get("z_eff_source"),
+            Z_EFF_SOURCE_ARENA_MEDIA_STACK,
+            name=f"{name}.z_eff_source",
+        )
+    elif isinstance(target, Mapping) and "z_eff_source" in target:
+        raise ProtocolSemanticContractError(
+            f"{name}.z_eff_source is allowed only under trial index v4 or v5."
+        )
+
+
+def _chaser_list(container: object, *, name: str) -> list:
+    chasers = container.get("chasers", []) if isinstance(container, Mapping) else []
+    if not isinstance(chasers, list) or any(not isinstance(c, Mapping) for c in chasers):
+        raise ProtocolSemanticContractError(f"{name}.chasers must be a list of objects.")
+    return chasers
+
+
+def _validate_chaser_roles(
+    semantic_parameters: object,
+    features: Mapping[str, Any],
+    *,
+    step_index: int,
+    stimulus_mode_id: int,
+    recipe_v6: bool,
+) -> None:
+    """Recipes v6 and v7 (``recipe_v6``): every chaser of a chaser step carries
+    one role, the same in the semantic identity and the trial index (by list
+    position, which is ``chaser_index``); no role anywhere else, and none
+    before v6."""
+
+    semantic = _chaser_list(semantic_parameters, name=f"semantic step {step_index}.parameters")
+    trial = _chaser_list(features, name=f"trial step {step_index}.features")
+    if not recipe_v6 or stimulus_mode_id != CHASER_STIMULUS_MODE_ID:
+        if any("role" in chaser for chaser in semantic + trial):
+            raise ProtocolSemanticContractError(
+                f"step {step_index} chaser role is allowed only on a chaser step "
+                "under recipe v6 or v7."
+            )
+        return
+    for label, chasers in (("semantic", semantic), ("trial", trial)):
+        for position, chaser in enumerate(chasers):
+            role = chaser.get("role")
+            if type(role) is not str or role not in CHASER_ROLES:
+                raise ProtocolSemanticContractError(
+                    f"protocol_chaser_role_invalid: {label} step {step_index} "
+                    f"chasers[{position}].role must be one of {list(CHASER_ROLES)}."
+                )
+    if [c.get("chaser_index") for c in trial] != list(range(len(trial))):
+        raise ProtocolSemanticContractError(
+            f"trial step {step_index}.features.chasers must be ordered by chaser_index from 0."
+        )
+    if [c["role"] for c in semantic] != [c["role"] for c in trial]:
+        raise ProtocolSemanticContractError(
+            f"protocol_chaser_role_semantic_differs: step {step_index} chaser roles "
+            "differ between the semantic identity and the trial index."
+        )
+
+
+# semantic_v6.role_rules.intake_recheck (pairing revision 5) and
+# semantic_v7.role_rules.intake_recheck (pairing revision 6). Palette's codes
+# for Citrus's rules R-role, S1-S6, T1 and N16. N16 shares the code of the
+# unified H5 chaser count cap (admission revision 8).
+CHASER_ROLE_INTAKE_CODES = MappingProxyType(
+    {
+        "R-role": "protocol_chaser_role_invalid",
+        "S1": "protocol_chaser_sham_not_background_code",
+        "S2": "protocol_chaser_sham_with_background_edge_falloff",
+        "S3": "protocol_chaser_sham_not_passive",
+        "S4": "protocol_chaser_sham_with_appearance",
+        "S5": "protocol_chaser_sham_with_proximity_feedback",
+        "S6": "protocol_chaser_sham_with_drawn_danger_zone",
+        "T1": "protocol_chaser_test_equals_background_code",
+        "N16": "protocol_chaser_count_exceeds_rendered_16",
+    }
+)
+# Pairing revision 6 does not apply S3 or T1 to v7 (a v7 sham may move, and a
+# test chaser may be displayed in the background's code), and adds N16.
+CHASER_ROLE_RULES_NOT_APPLIED_TO_V7 = frozenset({"S3", "T1"})
+
+
+def _element_rgba8(elements: Mapping[str, Any], key: str, *, where: str) -> list:
+    element = elements.get(key)
+    color = element.get("resolved_color") if isinstance(element, Mapping) else None
+    rgba = color.get("rgba8") if isinstance(color, Mapping) else None
+    if (
+        not isinstance(rgba, list)
+        or len(rgba) != 4
+        or any(type(value) is not int or not 0 <= value <= 255 for value in rgba)
+    ):
+        raise ProtocolSemanticContractError(
+            f"protocol_chaser_role_displayed_code_missing: {where} "
+            f"features.appearance.elements.{key}.resolved_color.rgba8."
+        )
+    return rgba
+
+
+def chaser_role_intake_errors(
+    trial_index: Mapping[str, Any], *, recipe_v7: bool = False
+) -> list[str]:
+    """Every intake-recheck failure of a v6 or v7 trial index, as ``"<rule> <where>"``.
+
+    Port of agent-contracts ``intake_role_errors`` (the reference): sham S1-S6
+    and test T1 compare the displayed plain_v1 codes recorded in
+    ``features.appearance.elements``; an absent ``proximity_feedback`` or
+    ``danger_zone`` block counts as enabled, and an enabled danger zone with
+    ``draw`` false is admitted. A missing displayed code is refused outright.
+    Under ``recipe_v7`` (pairing revision 6) S3 and T1 are not applied and a
+    chaser step with more than 16 chasers fails N16.
+    """
+
+    errors: list[str] = []
+    for index, step in enumerate(trial_index.get("steps") or []):
+        if not isinstance(step, Mapping) or step.get("stimulus_mode_id") != CHASER_STIMULUS_MODE_ID:
+            continue
+        features = step.get("features")
+        features = features if isinstance(features, Mapping) else {}
+        appearance = features.get("appearance")
+        elements = appearance.get("elements") if isinstance(appearance, Mapping) else None
+        elements = elements if isinstance(elements, Mapping) else {}
+        chasers = _chaser_list(features, name=f"trial step {index}.features")
+        if recipe_v7 and len(chasers) > MAX_RENDERED_CHASERS:
+            errors.append(f"N16 steps[{index}]")
+        for chaser in chasers:
+            k = chaser.get("chaser_index")
+            where = f"steps[{index}].chasers[{k}]"
+            role = chaser.get("role")
+            if type(role) is not str or role not in CHASER_ROLES:
+                errors.append(f"R-role {where}")
+                continue
+            background = _element_rgba8(elements, "background", where=where)
+            displayed = _element_rgba8(elements, f"chaser_{k}", where=where)
+            if role == "test":
+                if displayed == background and not recipe_v7:
+                    errors.append(f"T1 {where}")
+                continue
+            element = elements[f"chaser_{k}"]
+            if displayed != background:
+                errors.append(f"S1 {where}")
+            if features.get("background_edge_falloff") is not None:
+                errors.append(f"S2 {where}")
+            mode = chaser.get("behavior_mode_id")
+            if not recipe_v7 and (type(mode) is not int or mode != PASSIVE_BEHAVIOR_MODE_ID):
+                errors.append(f"S3 {where}")
+            if "appearance" in chaser or element.get("contrast_profile_digest") is not None:
+                errors.append(f"S4 {where}")
+            feedback = features.get("proximity_feedback")
+            if not isinstance(feedback, Mapping) or feedback.get("enabled") is not False:
+                errors.append(f"S5 {where}")
+            zone = features.get("danger_zone")
+            zone = zone if isinstance(zone, Mapping) else {}
+            if (zone.get("enabled") is not False and zone.get("draw") is not False) or (
+                "danger_zone" in elements
+            ):
+                errors.append(f"S6 {where}")
+    return errors
+
+
+def _validate_chaser_role_intake(trial_index: Mapping[str, Any], *, recipe_v7: bool) -> None:
+    errors = chaser_role_intake_errors(trial_index, recipe_v7=recipe_v7)
+    if errors:
+        first = errors[0].split(" ")[0]
+        raise ProtocolSemanticContractError(
+            f"{CHASER_ROLE_INTAKE_CODES[first]}: trial index v5 fails the chaser "
+            f"role intake recheck: {errors}."
+        )
+
+
+_TRIAL_INDEX_V5_VALIDATOR: Any = None
+
+
+def _validate_trial_index_v5_schema(trial_index: Mapping[str, Any]) -> None:
+    """Trial index v5 against Citrus's own schema (pinned by sha256)."""
+
+    global _TRIAL_INDEX_V5_VALIDATOR
+    if _TRIAL_INDEX_V5_VALIDATOR is None:
+        from importlib.resources import files
+
+        from jsonschema import Draft202012Validator
+
+        name, expected = PROTOCOL_TRIAL_INDEX_V5_SCHEMA
+        data = files("fisheye.shared").joinpath("contracts").joinpath(name).read_bytes()
+        if sha256(data).hexdigest() != expected:
+            raise ProtocolSemanticContractError(f"packaged_contract_drift:{name}")
+        _TRIAL_INDEX_V5_VALIDATOR = Draft202012Validator(json.loads(data))
+    errors = sorted(
+        "/".join(str(part) for part in error.absolute_path) + ": " + error.message
+        for error in _TRIAL_INDEX_V5_VALIDATOR.iter_errors(_json_plain(trial_index))
+    )
+    if errors:
+        raise ProtocolSemanticContractError(
+            f"protocol_trial_index_v5_schema: {errors[0]}"
+        )
+
+
+def _json_plain(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(key): _json_plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_plain(item) for item in value]
+    return value
 
 
 def validate_protocol_semantic_snapshot(
@@ -848,9 +1244,13 @@ def validate_protocol_semantic_snapshot(
     ``stimulus_angle_convention`` is the convention the recording's admitted
     binding fixed (never read from the payloads). Under
     ``STIMULUS_ANGLE_CONVENTION`` the snapshot must be v2 with semantic policy
-    v2, recipe v3 or recipe v4 and trial index v3, each declaring that id
-    (recipes v3 and v4 also require their well-formed chaser fields, and v4
-    its integer ``identity.stimulus_render_rate_hz``); under the legacy default
+    v2, recipe v3 or recipe v4 with trial index v3, recipe v5 with trial
+    index v4, or recipe v6 or v7 with trial index v5, each declaring that id
+    (recipes v3-v7 also require their well-formed chaser fields, v5-v7
+    ``z_eff_source`` in place of ``z_eff``, v4-v7 the integer
+    ``identity.stimulus_render_rate_hz``, and v6 and v7 every chaser's role
+    plus the role intake recheck (v7: without S3 and T1, with N16) and the
+    trial index v5 schema); under the legacy default
     the historical contract applies unchanged. ``admits_heading_split`` is
     likewise fixed by the admitted binding: only admission revision 6 admits a
     reactive heading-split step, and no binding sets it yet.
@@ -900,8 +1300,19 @@ def validate_protocol_semantic_snapshot(
         name="protocol_semantic_json.schema_version",
     )
     semantic_policy = semantic.get("normalization_policy")
-    # Recipe v4 hashes everything v3 does, so it carries v3's chaser checks.
-    recipe_v4 = angle_v1 and semantic_policy == PROTOCOL_SEMANTIC_RECIPE_V4_NORMALIZATION_POLICY
+    # Recipes v4-v7 hash everything v3 does (v5-v7 with z_eff_source in
+    # place of z_eff), so they carry v3's chaser checks; v6 adds chaser role,
+    # and v7 is v6's identity under a new label (pairing revision 6).
+    recipe_v7 = angle_v1 and semantic_policy == PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY
+    recipe_v6 = recipe_v7 or (
+        angle_v1 and semantic_policy == PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY
+    )
+    recipe_v5 = recipe_v6 or (
+        angle_v1 and semantic_policy == PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY
+    )
+    recipe_v4 = recipe_v5 or (
+        angle_v1 and semantic_policy == PROTOCOL_SEMANTIC_RECIPE_V4_NORMALIZATION_POLICY
+    )
     if recipe_v4 or (
         angle_v1 and semantic_policy == PROTOCOL_SEMANTIC_RECIPE_V3_NORMALIZATION_POLICY
     ):
@@ -928,14 +1339,17 @@ def validate_protocol_semantic_snapshot(
         minimum=1,
     )
     if angle_v1:
+        expected_trial_version, expected_trial_policy = (
+            PROTOCOL_TRIAL_INDEX_BY_ANGLE_V1_POLICY[semantic_policy]
+        )
         _require_exact(
             trial_schema_version,
-            PROTOCOL_TRIAL_INDEX_ANGLE_V1_SCHEMA_VERSION,
+            expected_trial_version,
             name="protocol_trial_index_json.schema_version",
         )
         _require_exact(
             trial.get("normalization_policy"),
-            PROTOCOL_TRIAL_INDEX_ANGLE_V1_NORMALIZATION_POLICY,
+            expected_trial_policy,
             name="protocol_trial_index_json.normalization_policy",
         )
         for name, payload in (
@@ -974,7 +1388,7 @@ def validate_protocol_semantic_snapshot(
         _validate_recipe_v4_render_rate(identity)
     elif isinstance(identity, Mapping) and STIMULUS_RENDER_RATE_KEY in identity:
         raise ProtocolSemanticContractError(
-            f"identity.{STIMULUS_RENDER_RATE_KEY} is allowed only under recipe v4."
+            f"identity.{STIMULUS_RENDER_RATE_KEY} is allowed only under recipe v4, v5, v6 or v7."
         )
     semantic_steps = identity.get("steps") if isinstance(identity, Mapping) else None
     trial_steps = trial.get("steps")
@@ -1098,8 +1512,21 @@ def validate_protocol_semantic_snapshot(
         )
         if recipe_v3 and semantic_mode_id == CHASER_STIMULUS_MODE_ID:
             _validate_recipe_v3_chaser_parameters(
-                semantic_step.get("parameters"), step_index=expected_index
+                semantic_step.get("parameters"),
+                step_index=expected_index,
+                recipe_v5=recipe_v5,
             )
+        if angle_v1 and semantic_mode_id == CHASER_STIMULUS_MODE_ID:
+            _validate_trial_target_z_eff(
+                features, step_index=expected_index, trial_schema_version=trial_schema_version
+            )
+        _validate_chaser_roles(
+            semantic_step.get("parameters"),
+            features,
+            step_index=expected_index,
+            stimulus_mode_id=semantic_mode_id,
+            recipe_v6=recipe_v6,
+        )
         if semantic_mode_id == 4:
             parameters = semantic_step.get("parameters")
             if not isinstance(parameters, Mapping):
@@ -1138,6 +1565,13 @@ def validate_protocol_semantic_snapshot(
                 resolved_color_rgba8=_optional_rgba8(features),
             )
         )
+
+    if recipe_v6:
+        # Palette does not trust Citrus's load check alone (pairing revision 5
+        # intake_recheck; revision 6's for v7), then Citrus's own trial index
+        # v5 schema.
+        _validate_chaser_role_intake(trial, recipe_v7=recipe_v7)
+        _validate_trial_index_v5_schema(trial)
 
     computed_trial_hash = "sha256:" + sha256(
         trial_index_json.encode("utf-8")
@@ -1511,6 +1945,16 @@ __all__ = [
     "PROTOCOL_SEMANTIC_JSON_H5_PATH",
     "PROTOCOL_SEMANTIC_RECIPE_V3_NORMALIZATION_POLICY",
     "PROTOCOL_SEMANTIC_RECIPE_V4_NORMALIZATION_POLICY",
+    "PROTOCOL_SEMANTIC_RECIPE_V5_NORMALIZATION_POLICY",
+    "PROTOCOL_SEMANTIC_RECIPE_V6_NORMALIZATION_POLICY",
+    "PROTOCOL_SEMANTIC_RECIPE_V7_NORMALIZATION_POLICY",
+    "PROTOCOL_SEMANTIC_CHASER_ROLE_POLICIES",
+    "MAX_RENDERED_CHASERS",
+    "PROTOCOL_SEMANTIC_Z_EFF_SOURCE_POLICIES",
+    "CHASER_ROLES",
+    "CHASER_ROLE_INTAKE_CODES",
+    "PROTOCOL_TRIAL_INDEX_BY_ANGLE_V1_POLICY",
+    "Z_EFF_SOURCE_ARENA_MEDIA_STACK",
     "ADMITTED_STIMULUS_RENDER_RATES_HZ",
     "PRE_V4_STIMULUS_RENDER_RATE_HZ",
     "PROTOCOL_TRIAL_INDEX_JSON_H5_PATH",
@@ -1524,5 +1968,7 @@ __all__ = [
     "read_protocol_semantic_snapshot",
     "semantic_v2_relabels_to_v3",
     "semantic_v3_relabels_to_v4",
+    "semantic_v5_crosswalks_to_v6",
+    "chaser_role_intake_errors",
     "validate_protocol_semantic_snapshot",
 ]

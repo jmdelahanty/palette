@@ -28,6 +28,7 @@ class DependentTable:
 
 DEPENDENT_DATASET_TABLES: tuple[DependentTable, ...] = (
     DependentTable("acquisition_video_streams", ("dataset_id",)),
+    DependentTable("acquisition_video_stream_encoders", ("dataset_id",)),
     DependentTable("recording_realtime_products", ("dataset_id",)),
     DependentTable("crop_quality", ("dataset_id",)),
     DependentTable("dataset_lineage", ("child_dataset_id", "parent_dataset_id")),
@@ -43,6 +44,7 @@ DEPENDENT_DATASET_TABLES: tuple[DependentTable, ...] = (
     DependentTable("keypoint_quality", ("dataset_id",)),
     DependentTable("provenance", ("dataset_id",)),
     DependentTable("recording_chasers", ("dataset_id",)),
+    DependentTable("recording_fish_resolutions", ("dataset_id",)),
     DependentTable("recording_step_status", ("dataset_id",)),
     DependentTable("recording_step_status_history", ("dataset_id",)),
     DependentTable("recording_stimulus_modes", ("dataset_id",)),
@@ -53,6 +55,9 @@ DEPENDENT_DATASET_TABLES: tuple[DependentTable, ...] = (
     DependentTable("subject_mask_data_profile", ("dataset_id",)),
     DependentTable("subject_mask_performance", ("dataset_id",)),
     DependentTable("training_image_profile", ("dataset_id",)),
+    DependentTable("zarr_runs", ("dataset_id",)),
+    DependentTable("zarr_run_families", ("dataset_id",)),
+    DependentTable("zarr_run_scans", ("dataset_id",)),
 )
 
 # These rows are authority pointers, not ordinary dependents.  Generic stale

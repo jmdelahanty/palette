@@ -1,0 +1,17 @@
+{
+  "schema_id": "citrus.semantic_v7_h5_fixtures.v6_case",
+  "schema_version": 1,
+  "generator": "tools/generate_v7_h5_fixtures.py derive-v6",
+  "source_sha256": "sha256:828af1ca72895b87b3dca6c1db446560f4bfa18d2a568424b659c5ab98f888f3",
+  "source_policy": "citrus.protocol.semantic.v6",
+  "expected_admitted_untouched": true,
+  "files": [
+    {
+      "file": "refused_v6_with_chaser_role.h5",
+      "expected": "refused",
+      "mutation": "chaser_role added to the first CHASER_CHASE_SEQUENCE_START and the first chase trial row",
+      "sha256": "sha256:38cc2d4c757e49dac6c1b50a2e05cbc1eebe599a07afc73141bdfb0383a5c0d8"
+    }
+  ],
+  "source_recording": "2026_11_20_12_48_31 (11-20 chaser-contrast pilot S2; S1 = aborted 2026_11_20_12_32_47), arena dot20 H5; real fish data, not vendored"
+}

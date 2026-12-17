@@ -294,9 +294,10 @@ def test_another_bindings_policy_is_refused(tmp_path):
 
 def test_an_unknown_preflight_version_is_refused(tmp_path):
     copy = _copy(tmp_path)
-    # Preflight v3 selects revision 5 (angle_v1), v4 revision 6 (phototaxis_v1)
-    # and v5 revision 7 (video_overlay_v1); 6 is unknown.
-    _rewrite_preflight(copy, schema_version=6)
+    # Preflight v3 selects revision 5 (angle_v1), v4 revision 6 (phototaxis_v1),
+    # v5 revision 7 (video_overlay_v1) and v6 revision 8 (sham_ring_v1); 7 is
+    # unknown.
+    _rewrite_preflight(copy, schema_version=7)
     with h5py.File(copy, "r") as h5, pytest.raises(
         UnifiedH5ContractError, match="capacity_preflight_unknown_schema_version"
     ):

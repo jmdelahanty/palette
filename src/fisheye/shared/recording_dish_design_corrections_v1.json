@@ -1,0 +1,67 @@
+{
+  "schema_id": "palette.recording_dish_design_correction",
+  "schema_version": 1,
+  "description": "Rim dish_design_id labels that Orange sealed stale, each bound to one camera of one exact recording_geometry_contract.json (sha256 of its bytes). recording_dish_design accepts the disagreement only on an exact match; the sealed files are never edited.",
+  "corrections": [
+    {
+      "correction_id": "dish_design_label_2026_12_07_13_03_51_Cam2010093",
+      "recording_session": "2026_12_07_13_03_51",
+      "camera_serial": "2010093",
+      "geometry_contract_sha256": "fa2ec7dc3116af9c1a4281b73657b34695769714fdb52fac1b0d50477b1cba58",
+      "stale_dish_design_id": "palm1",
+      "dish_design_id": "palm2",
+      "stale_label_paths": [
+        "cameras.2010093.daily_registration_geometry.recording_snapshot_entry.accepted_inner_rim_boundary.physical_geometry.dish_design_id",
+        "cameras.2010093.daily_registration_geometry.recording_snapshot_entry.accepted_experimental_area_boundary.physical_geometry.dish_design_id"
+      ],
+      "evidence": "Rim boundaries accepted 2026-12-07T16:50:53Z in shadow daily registration dailyregtxn_2026_12_07T16_48_15Z_2688309_2153471147705046_1 (accepted_at_utc 16:51:02Z), which binds canvas sha256:da80471d98e07b11 (arenas 1-2 palm1). Jeremy's rig-GUI save switched arenas 1-2 to palm2 at shadow.json mtime 16:52:50Z; the session START bound canvas sha256:9cb6d36eac42400d (palm2 in every arena). The rim geometry is unchanged (accepted radius 2142.087 px / 40 mm); only its dish_design_id label is stale. Truth is palm2 (Jeremy, 2026-12-07).",
+      "approved_by": "Jeremy Delahanty",
+      "approved_on": "2026-12-07"
+    },
+    {
+      "correction_id": "dish_design_label_2026_12_07_13_03_51_Cam2010094",
+      "recording_session": "2026_12_07_13_03_51",
+      "camera_serial": "2010094",
+      "geometry_contract_sha256": "fa2ec7dc3116af9c1a4281b73657b34695769714fdb52fac1b0d50477b1cba58",
+      "stale_dish_design_id": "palm1",
+      "dish_design_id": "palm2",
+      "stale_label_paths": [
+        "cameras.2010094.daily_registration_geometry.recording_snapshot_entry.accepted_inner_rim_boundary.physical_geometry.dish_design_id",
+        "cameras.2010094.daily_registration_geometry.recording_snapshot_entry.accepted_experimental_area_boundary.physical_geometry.dish_design_id"
+      ],
+      "evidence": "Rim boundaries accepted 2026-12-07T16:50:53Z in shadow daily registration dailyregtxn_2026_12_07T16_48_15Z_2688309_2153471147705046_1 (accepted_at_utc 16:51:02Z), which binds canvas sha256:da80471d98e07b11 (arenas 1-2 palm1). Jeremy's rig-GUI save switched arenas 1-2 to palm2 at shadow.json mtime 16:52:50Z; the session START bound canvas sha256:9cb6d36eac42400d (palm2 in every arena). The rim geometry is unchanged (accepted radius 2142.087 px / 40 mm); only its dish_design_id label is stale. Truth is palm2 (Jeremy, 2026-12-07).",
+      "approved_by": "Jeremy Delahanty",
+      "approved_on": "2026-12-07"
+    },
+    {
+      "correction_id": "dish_design_label_2026_12_07_13_42_02_Cam2010093",
+      "recording_session": "2026_12_07_13_42_02",
+      "camera_serial": "2010093",
+      "geometry_contract_sha256": "2b58e22bfe964707d15733f471806a6e2490b9cb3b94ff85f47b740cd74e2c4a",
+      "stale_dish_design_id": "palm1",
+      "dish_design_id": "palm2",
+      "stale_label_paths": [
+        "cameras.2010093.daily_registration_geometry.recording_snapshot_entry.accepted_inner_rim_boundary.physical_geometry.dish_design_id",
+        "cameras.2010093.daily_registration_geometry.recording_snapshot_entry.accepted_experimental_area_boundary.physical_geometry.dish_design_id"
+      ],
+      "evidence": "Rim boundaries accepted 2026-12-07T16:50:53Z in shadow daily registration dailyregtxn_2026_12_07T16_48_15Z_2688309_2153471147705046_1 (accepted_at_utc 16:51:02Z), which binds canvas sha256:da80471d98e07b11 (arenas 1-2 palm1). Jeremy's rig-GUI save switched arenas 1-2 to palm2 at shadow.json mtime 16:52:50Z; the session START bound canvas sha256:9cb6d36eac42400d (palm2 in every arena). The rim geometry is unchanged (accepted radius 2142.087 px / 40 mm); only its dish_design_id label is stale. Truth is palm2 (Jeremy, 2026-12-07).",
+      "approved_by": "Jeremy Delahanty",
+      "approved_on": "2026-12-07"
+    },
+    {
+      "correction_id": "dish_design_label_2026_12_07_13_42_02_Cam2010094",
+      "recording_session": "2026_12_07_13_42_02",
+      "camera_serial": "2010094",
+      "geometry_contract_sha256": "2b58e22bfe964707d15733f471806a6e2490b9cb3b94ff85f47b740cd74e2c4a",
+      "stale_dish_design_id": "palm1",
+      "dish_design_id": "palm2",
+      "stale_label_paths": [
+        "cameras.2010094.daily_registration_geometry.recording_snapshot_entry.accepted_inner_rim_boundary.physical_geometry.dish_design_id",
+        "cameras.2010094.daily_registration_geometry.recording_snapshot_entry.accepted_experimental_area_boundary.physical_geometry.dish_design_id"
+      ],
+      "evidence": "Rim boundaries accepted 2026-12-07T16:50:53Z in shadow daily registration dailyregtxn_2026_12_07T16_48_15Z_2688309_2153471147705046_1 (accepted_at_utc 16:51:02Z), which binds canvas sha256:da80471d98e07b11 (arenas 1-2 palm1). Jeremy's rig-GUI save switched arenas 1-2 to palm2 at shadow.json mtime 16:52:50Z; the session START bound canvas sha256:9cb6d36eac42400d (palm2 in every arena). The rim geometry is unchanged (accepted radius 2142.087 px / 40 mm); only its dish_design_id label is stale. Truth is palm2 (Jeremy, 2026-12-07).",
+      "approved_by": "Jeremy Delahanty",
+      "approved_on": "2026-12-07"
+    }
+  ]
+}

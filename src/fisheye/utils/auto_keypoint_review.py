@@ -12,6 +12,7 @@ import numpy as np
 import zarr
 
 from fisheye.shared.detect_reason_codec import read_reason_labels
+from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES, write_keypoint_review_status
 
 
 @dataclass(frozen=True)
@@ -436,7 +437,7 @@ def apply_auto_review(
     latest_updated = False
     if not dry_run:
         run_attrs = dict(refined_group.attrs)
-        run_attrs["keypoint_review_status"] = payload
+        write_keypoint_review_status(run_attrs, payload)
         refined_group.attrs.put(run_attrs)
         if update_latest:
             parent_attrs = dict(parent.attrs)
@@ -488,12 +489,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--state-on-pass",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         default="approved",
     )
     parser.add_argument(
         "--state-on-fail",
-        choices=["approved", "pending", "rejected", "needs_review"],
+        choices=list(KEYPOINT_REVIEW_STATES),
         default="needs_review",
     )
     parser.add_argument("--reviewer", help="Reviewer identifier (default auto:<policy_id>).")

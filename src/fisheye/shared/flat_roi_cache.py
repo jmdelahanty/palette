@@ -16,12 +16,16 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 import zarr
 
-from fisheye.shared.roi_pixel_contract import flat_cache_pixel_contract_for_backend
+from fisheye.shared.composite_crop import COMPOSITE_CROP_STORAGE_MODE
+from fisheye.shared.roi_pixel_contract import (
+    flat_cache_pixel_contract_for_backend,
+    normalize_pixel_contract,
+)
 from fisheye.shared.zarr.crop_consumer import (
     authoritative_crop_roi_pixel_contract,
     build_crop_run_reference,
@@ -32,6 +36,13 @@ FLAT_ROI_CACHE_SCHEMA = "palette_roi_cache_flat_bin_v1"
 FLAT_ROI_CACHE_LAYOUT = "flat_bin_v1"
 FLAT_ROI_CACHE_PROGRESS_SCHEMA = "palette_roi_cache_flat_bin_progress_v1"
 FLAT_ROI_CACHE_DECODE_BACKENDS = ("auto", "read_slice", "pynvvc_luma")
+# Generic contract name that read_slice manifests recorded before they
+# recorded the exact CropImageSource contract. It does not identify which
+# live reader produced geometry-only pixels.
+LEGACY_READ_SLICE_PIXEL_CONTRACT_NAME = "crop_image_source_uint8_grayscale"
+_PIXEL_STORED_CROP_STORAGE_MODES = frozenset(
+    {"materialized", COMPOSITE_CROP_STORAGE_MODE}
+)
 
 
 class FlatRoiCacheArray:
@@ -425,6 +436,17 @@ def build_flat_roi_cache(
                 expected_crop_run=source.crop_run_name,
                 expected_shape=source.shape,
             )
+            _require_reusable_manifest_pixel_contract(
+                manifest,
+                source=source,
+                manifest_path=resolved_manifest_path,
+                expected_contract=_flat_cache_pixel_contract(
+                    source,
+                    decode_backend_effective=_effective_decode_backend(
+                        _plan_flat_cache_decode(source, decode_backend_requested)
+                    ),
+                ),
+            )
             manifest.setdefault("manifest_path", str(resolved_manifest_path))
             _emit_progress(
                 progress_callback,
@@ -541,14 +563,9 @@ def _build_manifest(
     decode_backend_effective: str,
 ) -> dict[str, Any]:
     roi_h, roi_w = source.roi_shape
-    required_contract = authoritative_crop_roi_pixel_contract(
-        source.crop_group,
-        run_id=source.crop_run_name,
-    )
-    pixel_contract = (
-        required_contract
-        if required_contract is not None
-        else flat_cache_pixel_contract_for_backend(decode_backend_effective)
+    pixel_contract = _flat_cache_pixel_contract(
+        source,
+        decode_backend_effective=decode_backend_effective,
     )
     strict_contract = strict_crop_required_roi_pixel_contract(
         source.crop_group,
@@ -618,10 +635,8 @@ def _write_flat_cache_payload(
     progress_every_batches: int,
     started: float,
 ) -> tuple[dict[str, Any], str | None, str]:
-    if decode_backend_requested in {
-        "auto",
-        "pynvvc_luma",
-    } and _source_is_pure_acquisition_crop_video(source):
+    plan = _plan_flat_cache_decode(source, decode_backend_requested)
+    if plan == _DECODE_PLAN_ACQUISITION_READ_SLICE:
         timing, payload_sha256, _ = _write_flat_cache_payload_read_slice(
             source=source,
             bin_tmp=bin_tmp,
@@ -634,10 +649,7 @@ def _write_flat_cache_payload(
             started=started,
         )
         return timing, payload_sha256, "pynvvc_luma"
-    if decode_backend_requested in {
-        "auto",
-        "pynvvc_luma",
-    } and _source_supports_pynvvc_luma(source):
+    if plan == "pynvvc_luma":
         try:
             return _write_flat_cache_payload_pynvvc_luma(
                 source=source,
@@ -662,20 +674,6 @@ def _write_flat_cache_payload(
                 "production path (flat ROI cache auto backend failed to open pynvvc_luma: "
                 f"{exc.__class__.__name__}: {exc})"
             ) from exc
-    elif decode_backend_requested == "pynvvc_luma":
-        raise RuntimeError(
-            "pynvvc_luma flat ROI cache backend requires a geometry-only crop run "
-            "with source_video_path and known frame dimensions."
-        )
-    elif (
-        decode_backend_requested == "auto"
-        and str(getattr(source, "frame_source_kind", "")) == "source_video_path"
-    ):
-        raise RuntimeError(
-            "GPU decode unavailable; refusing CPU fallback - pixels would differ from the "
-            "production path (flat ROI cache auto backend could not select pynvvc_luma for "
-            "geometry-only external-video source)."
-        )
 
     return _write_flat_cache_payload_read_slice(
         source=source,
@@ -946,6 +944,117 @@ def write_pynvvc_luma_roi_payload(
             duration_seconds=duration,
         ),
     }
+
+
+_DECODE_PLAN_ACQUISITION_READ_SLICE = "acquisition_crop_video_read_slice"
+
+
+def _plan_flat_cache_decode(source: Any, decode_backend_requested: str) -> str:
+    """Choose how a flat cache for ``source`` is decoded, or refuse.
+
+    Build and reuse share this decision, so an existing cache is reused only
+    when the request would have produced the same pixels.
+    """
+
+    if decode_backend_requested in {"auto", "pynvvc_luma"}:
+        if _source_is_pure_acquisition_crop_video(source):
+            return _DECODE_PLAN_ACQUISITION_READ_SLICE
+        if _source_supports_pynvvc_luma(source):
+            return "pynvvc_luma"
+    if decode_backend_requested == "pynvvc_luma":
+        raise RuntimeError(
+            "pynvvc_luma flat ROI cache backend requires a geometry-only crop run "
+            "with source_video_path and known frame dimensions."
+        )
+    if (
+        decode_backend_requested == "auto"
+        and str(getattr(source, "frame_source_kind", "")) == "source_video_path"
+    ):
+        raise RuntimeError(
+            "GPU decode unavailable; refusing CPU fallback - pixels would differ from the "
+            "production path (flat ROI cache auto backend could not select pynvvc_luma for "
+            "geometry-only external-video source)."
+        )
+    return "read_slice"
+
+
+def _effective_decode_backend(plan: str) -> str:
+    if plan == _DECODE_PLAN_ACQUISITION_READ_SLICE:
+        return "pynvvc_luma"
+    return plan
+
+
+def _flat_cache_pixel_contract(
+    source: Any,
+    *,
+    decode_backend_effective: str,
+) -> dict[str, Any]:
+    """Return the exact pixel contract a cache built this way carries."""
+
+    required_contract = authoritative_crop_roi_pixel_contract(
+        source.crop_group,
+        run_id=source.crop_run_name,
+    )
+    if required_contract is not None:
+        return required_contract
+    if decode_backend_effective == "pynvvc_luma":
+        return flat_cache_pixel_contract_for_backend("pynvvc_luma")
+    if decode_backend_effective == "read_slice":
+        # read_slice copies whatever CropImageSource returns, so the cache
+        # carries that source's exact contract: the stored contract for
+        # pixel-stored runs, or the live reader's contract for geometry-only.
+        observed = normalize_pixel_contract(getattr(source, "roi_pixel_contract", None))
+        if observed is None:
+            raise ValueError(
+                f"crop_runs/{source.crop_run_name} has no resolvable ROI pixel "
+                "contract; refusing to write a read_slice flat cache whose pixels "
+                "cannot be described."
+            )
+        return observed
+    raise ValueError(
+        f"Unsupported flat ROI cache decode backend {decode_backend_effective!r}."
+    )
+
+
+def _require_reusable_manifest_pixel_contract(
+    manifest: Mapping[str, Any],
+    *,
+    source: Any,
+    manifest_path: Path,
+    expected_contract: Mapping[str, Any],
+) -> None:
+    """Refuse to reuse a cache whose pixels differ from what is requested."""
+
+    builder = manifest.get("builder")
+    recorded = (
+        normalize_pixel_contract(builder.get("pixel_contract"))
+        if isinstance(builder, Mapping)
+        else None
+    )
+    expected = normalize_pixel_contract(dict(expected_contract))
+    if recorded is not None and recorded == expected:
+        return
+    if (
+        recorded is not None
+        and recorded.get("name") == LEGACY_READ_SLICE_PIXEL_CONTRACT_NAME
+        and str(getattr(source, "storage_mode", "")) in _PIXEL_STORED_CROP_STORAGE_MODES
+    ):
+        # Older read_slice manifests used one generic name. For pixel-stored
+        # runs read_slice copies the stored bytes, so the pixels are the same
+        # whichever reader was configured.
+        return
+    recorded_name = None if recorded is None else recorded.get("name")
+    expected_name = None if expected is None else expected.get("name")
+    detail = (
+        f"records pixel contract {recorded_name!r}"
+        if recorded_name != expected_name
+        else f"records a different {recorded_name!r} pixel contract"
+    )
+    raise ValueError(
+        f"Existing flat ROI cache {manifest_path} {detail}, but this request "
+        f"would produce {expected_name!r}. Refusing to reuse it; rebuild with "
+        "overwrite=True or request the decode backend it was built with."
+    )
 
 
 def _source_supports_pynvvc_luma(source: Any) -> bool:
@@ -1378,6 +1487,158 @@ def _crop_pynvvc_luma_frame(
     if not crops:
         return torch.empty((0, roi_h, roi_w), dtype=torch.uint8, device=y_plane.device)
     return torch.stack(crops, dim=0)
+
+
+class PynvvcLumaSequentialCropper:
+    """Crop ROI rows from the PyNvVideoCodec NV12 Y plane of one source video.
+
+    ``PynvvcLumaRgbReader`` decodes sequentially from frame 0 only. This class
+    keeps the reader open between calls so callers that request rows in
+    non-decreasing frame order (slice-by-slice live reads) decode each frame
+    once. A request for an earlier frame than the decoder's position reopens
+    the reader from frame 0.
+
+    Pixels follow ``orange_mono_pynvvc_luma_pixel_contract``: the Y plane is
+    read without any decoder range remap. Crops are copies, so they remain
+    valid after the decoder recycles its surfaces.
+    """
+
+    def __init__(self, video_path: str | Path, *, video_shape: tuple[int, int]) -> None:
+        self.video_path = Path(video_path)
+        self.video_shape = (int(video_shape[0]), int(video_shape[1]))
+        self._reader: Any | None = None
+        self._frame_iter: Iterator[Any] | None = None
+        self._next_frame = 0
+
+    def _open(self) -> None:
+        self.close()
+        reader = _open_pynvvc_luma_reader(self.video_path)
+        decoded_hw = (int(reader.source_height), int(reader.source_width))
+        if decoded_hw != self.video_shape:
+            reader.close()
+            raise ValueError(
+                f"PyNvVideoCodec decoded shape {decoded_hw} for {self.video_path} differs "
+                f"from the crop run's source frame shape {self.video_shape}."
+            )
+        self._reader = reader
+        self._frame_iter = iter(reader.iter_frames())
+        self._next_frame = 0
+
+    def iter_batches(
+        self,
+        *,
+        frame_indices: np.ndarray,
+        roi_coordinates_full: np.ndarray,
+        roi_shape: tuple[int, int],
+        frames_per_batch: int,
+    ) -> Iterator[tuple[np.ndarray, Any, float, float]]:
+        """Yield ``(row_ids, crops, decode_seconds, crop_seconds)`` batches.
+
+        ``row_ids`` index the given ``frame_indices``/``roi_coordinates_full``
+        rows; ``crops`` is a ``uint8`` CUDA tensor ``[len(row_ids), h, w]``
+        holding the rows of at most ``frames_per_batch`` decoded frames. Refuses
+        a source that ends before the last requested frame.
+        """
+
+        import torch
+
+        frames_np = np.asarray(frame_indices, dtype=np.int64).reshape(-1)
+        coords_np = np.asarray(roi_coordinates_full, dtype=np.int32)
+        if coords_np.ndim != 2 or coords_np.shape[1] != 2:
+            raise ValueError("roi_coordinates_full must have shape [rows, 2]")
+        if coords_np.shape[0] != frames_np.shape[0]:
+            raise ValueError(
+                "frame_indices and roi_coordinates_full must have matching leading dimensions"
+            )
+        if frames_np.size == 0:
+            return
+        if int(frames_np.min()) < 0:
+            raise ValueError(
+                f"Negative source-video frame index {int(frames_np.min())} requested."
+            )
+        frame_to_rows = _frame_to_roi_indices(frames_np)
+        max_frame = int(frames_np.max())
+        batch_limit = max(1, int(frames_per_batch))
+        if self._reader is None or int(frames_np.min()) < self._next_frame:
+            self._open()
+        assert self._frame_iter is not None
+
+        crop_batches: list[Any] = []
+        row_batches: list[np.ndarray] = []
+        decode_seconds = 0.0
+        crop_seconds = 0.0
+        while self._next_frame <= max_frame:
+            decode_started = time.perf_counter()
+            try:
+                frame_tensor = next(self._frame_iter)
+            except StopIteration:
+                decoded = self._next_frame
+                self.close()
+                raise RuntimeError(
+                    f"Source video {self.video_path} ended after {decoded} decoded frames; "
+                    f"crop rows require frame {max_frame}. Refusing to write zero-filled crops."
+                ) from None
+            decode_seconds += time.perf_counter() - decode_started
+            frame_idx = self._next_frame
+            self._next_frame += 1
+            rows = frame_to_rows.get(frame_idx)
+            if rows:
+                crop_started = time.perf_counter()
+                crop_batches.append(
+                    _crop_pynvvc_luma_frame(
+                        frame_tensor,
+                        roi_ids=rows,
+                        roi_coordinates_full=coords_np,
+                        roi_shape=roi_shape,
+                        video_shape=self.video_shape,
+                    )
+                )
+                row_batches.append(np.asarray(rows, dtype=np.int64))
+                crop_seconds += time.perf_counter() - crop_started
+            del frame_tensor
+            if crop_batches and (
+                len(crop_batches) >= batch_limit or self._next_frame > max_frame
+            ):
+                yield (
+                    np.concatenate(row_batches),
+                    torch.cat(crop_batches, dim=0),
+                    float(decode_seconds),
+                    float(crop_seconds),
+                )
+                crop_batches = []
+                row_batches = []
+                decode_seconds = 0.0
+                crop_seconds = 0.0
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+        self._reader = None
+        self._frame_iter = None
+        self._next_frame = 0
+
+
+def iter_pynvvc_luma_roi_batches(
+    video_path: str | Path,
+    *,
+    frame_indices: np.ndarray,
+    roi_coordinates_full: np.ndarray,
+    roi_shape: tuple[int, int],
+    video_shape: tuple[int, int],
+    frames_per_batch: int,
+) -> Iterator[tuple[np.ndarray, Any, float, float]]:
+    """One-pass form of ``PynvvcLumaSequentialCropper.iter_batches``."""
+
+    cropper = PynvvcLumaSequentialCropper(video_path, video_shape=video_shape)
+    try:
+        yield from cropper.iter_batches(
+            frame_indices=frame_indices,
+            roi_coordinates_full=roi_coordinates_full,
+            roi_shape=roi_shape,
+            frames_per_batch=frames_per_batch,
+        )
+    finally:
+        cropper.close()
 
 
 def _new_timing() -> dict[str, Any]:
