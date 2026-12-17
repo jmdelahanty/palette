@@ -1,11 +1,13 @@
 # Shared coordinate spaces: Orange, Citrus, Palette
 
-- **Status:** draft proposal. Jeremy asked for it on 2026-10-12. Palette drafts
-  it here. Orange and Citrus answered the questions in §7 (2026-10-12/13,
-  updated 2026-11-14). Jeremy decided the four open items on 2026-11-15
-  (§10). Once the producers agree, it
-  moves to agent-contracts as a three-party contract (proposed home:
-  `systems/coordinate_spaces_v1/`).
+- **Status:** Palette design record, merged on Jeremy's word (2026-12-17).
+  Jeremy asked for it on 2026-10-12, and Palette drafted it here. Orange and
+  Citrus answered the questions in §7 (2026-10-12/13, updated 2026-11-14).
+  Jeremy decided the open items on 2026-11-15, 2026-11-18 and 2026-12-17
+  (§10). The fixes it called for shipped as separate PRs (§10). The space
+  registry and transform-record schemas still move to agent-contracts as a
+  three-party contract. Once they do, this record is superseded for those
+  parts; the home is open (§10).
 - **Owner:** Jeremy Delahanty. **Last reviewed:** 2026-11-14 (citations
   re-verified against palette main `b04ec0d4` and agent-contracts main
   `de21c037`; see §9).
@@ -454,7 +456,7 @@ All other citations, including every `AC:` one, still hold.
   runtime geometry contract. That concerns registration status, not
   orientation, so it does not change any point here.
 
-## 10. Decisions and status (2026-11-15, updated 2026-11-18)
+## 10. Decisions and status (2026-11-15, updated 2026-12-17)
 
 Palette owner of this contract from 2026-11-15: the `coordinate_spaces`
 session, handed over by PR-monitor.
@@ -498,17 +500,44 @@ session, handed over by PR-monitor.
 - Every result has `camera_to_dish_parity: "declared"`.
 - On 382 real recording folders: 24 verified, 28 unified recordings unverified (no evidence), 330 legacy recordings with no unified Citrus H5.
 
-**Remaining (2026-11-18):**
+**Jeremy's decisions, 2026-11-18:**
+- §6d narrowed to the older writer's lookup (palette#470).
+- Project `orientation_status` into the registry first. Stamping it into provenance waits until analytics on unified recordings exist.
+- Left/right refusal applies to unified recordings only. Legacy recordings, which have no unified Citrus H5, keep today's behaviour, labelled "orientation not verified by #377".
+
+**Registry projection:** palette#471, merged `fa776d44` (2026-11-18).
+- Migration 078 (additive) adds `recording_orientation_status`, one row per recording, written by the resolver at registration and at every receipt-bound refresh.
+- Two session ids, never compared: the registry's `recordings.session_uuid` is the Orange session, the H5's is the Citrus `citsess_…` (stored as `citrus_session_uuid`). The cross-check is the camera. A verified result whose H5 camera differs from the registry's verified camera becomes `unverified` (`registry_camera_mismatch`).
+- Live in intake since re-pin `fa776d44` (2026-11-18 18:12Z). On Jeremy's word, the 52 unified recordings then registered were reconciled through the single-writer gateway the same day: 24 verified, 28 unverified.
+- Canonical registry, read 2026-12-17: 188 verified by the Citrus check, 24 verified by the 11-15 evidence, 28 unverified (`no_orientation_evidence`), 14 unverified (`no_manifest_citrus_h5`, recordings without a Citrus H5). All are omnifin0 except the 14 with no H5.
+
+**omnifin0 recommission, 2026-11-19 (Citrus, Jeremy's decision).** Release `commissioning_rig_canvas_commissioning_2026-11-19_full_recommission_after_refocus`, commissioning revision 4, canvas `shadow.json` `da80471d…` (supersedes `61f337e7…`), activated 2026-11-19T04:25:56Z.
+- The projector focus had drifted at an unknown time after 11-13, and the lens was refocused. Geometry moved by +0..+3 canvas px, scale by under 0.15%, det still < 0.
+- Palette pins no commissioning or canvas digest, so nothing changed in Palette. Each recording's orientation is checked against the homography sealed in its own H5.
+- Open: when the focus changed. Fish recordings between 11-13 and the refocus may have had softer, dimmer stimuli. That is a stimulus-quality question, not a handedness one.
+
+**Cross-checks on real chaser data (2026-12-10, read-only, by the pilot-analysis agents):**
+- The chain is: arena-local `chaser_pos`, plus `effective_arena_origin_{x,y}_px`, through `final_display_to_source_camera_homography`, to camera px.
+- On 142 omnifin0 chaser recordings over five days, it reproduces Citrus's logged `target_pos` to a median of 0.23 canvas px. det < 0 in every recording.
+- Larva-to-dot distances in camera mm (Orange's fish-plane scale, about 53 camera px/mm) agree with Citrus's `distance_to_target_mm` (projector mm) at a ratio of 0.995–0.998.
+- Citrus confirmed that pose `heading_origin_{x,y}_px` are full camera-native px, valid where `heading_status == 7` (Citrus `docs/pose_observation_h5_v1.md:121`).
+
+**Jeremy's decisions, 2026-12-17 (given directly in the Palette owner session):**
+
+| Item | Decision |
+|---|---|
+| #377 itself | Refresh §10 and merge as the Palette design record. |
+| Camera vs dish parity (finding 4) | **Stays declared.** Jeremy: omnifin0 has no camera image mirroring at present. The printed-target measurement and the mirror-count read-off are not required now. Every result keeps `camera_to_dish_parity: "declared"`. |
+| 11-15 evidence | **Copied to `/groups`**, copy only, on 2026-12-17: `/groups/johnson/johnsonlab/jeremy/calibrations/omnifin0/orientation_check_20261115/`. It holds the scan-out folder (12 files, its own `SHA256SUMS` all OK), the Orange guided-capture step 02 and the calibration session (byte-identical to pancake0), a `README.md`, and a `SHA256SUMS` over all 37 files. The cited digests `c8a07d0c…` and `0b4ec412…` match. The pancake0 originals stay. `palette_orientation_evidence_v1.json` is not edited: its bytes are digested into the registry's `evidence_sha256`. |
+| Distance mm (§6d) | **Camera mm is the standard** for larva-to-chaser distances: map dots into camera px through the stored homography and use the camera-side mm scale. Citrus's `distance_to_target_mm` and the `pixels_per_mm` column (canvas px/mm) are cross-checks only. Moving Palette's existing chaser-distance writers off `pixels_per_mm_projector` is a scientific change for its own PR. |
+
+**Remaining (2026-12-17):**
 - Jeremy's calls:
-  - whether to require a printed asymmetric target in a dish (camera-vs-dish parity, finding 4 below);
-  - a physical read-off of omnifin0's mirror count;
-  - copying the pancake0 orientation-check evidence to `/groups` (the evidence contract cites the files' hashes; the only copy is on pancake0);
-  - projector mm vs camera mm for chaser distances (§6d): compare them on the same recordings, and decide whether chaser distances move to `physical.camera_mm.v1`;
-  - for #377 itself: merge it as the Palette design record, marked superseded by agent-contracts, or close it.
-- Agent work, in order:
-  - record `orientation_status` in new runs' provenance;
-  - project `orientation_status` into the registry (needs a migration);
-  - have left/right-dependent analyses refuse `unverified` rows;
+  - the date the omnifin0 projector focus changed (between 11-13 and 11-19), for a dated note;
+  - whether left/right-dependent analyses refuse `unverified` unified recordings. This is an enforcement change. It belongs in the native unified readers, now owned by the palette-chaser-analytics session.
+- Agent work:
+  - record `orientation_status` in the provenance of runs from the native unified readers, now that those readers exist;
+  - move the existing chaser-distance writers to camera mm (scientific change, own PR);
   - fixtures with one preserved rig and one reflected rig (omnifin0 as the reflected one);
   - move the space registry and transform-record schemas to agent-contracts, next to `citrus-palette/coordinate_spaces_v1/` (`systems/` holds links only).
 
@@ -519,7 +548,7 @@ Run on Jeremy's go. Rig `omnifin0`, `rig_geometry_revision` 16, rig file
 
 **Pattern.** Citrus `static_dots`, white on black, in every arena: a 6 mm disk at the `top_left` preset and a 3 mm disk at `top_right`.
 
-**Evidence (held by its producers; nothing is transferred yet, which is Jeremy's to start):**
+**Evidence.** Held by its producers on pancake0 at the paths below. A verified copy of all of it has been on `/groups/johnson/johnsonlab/jeremy/calibrations/omnifin0/orientation_check_20261115/` since 2026-12-17, on Jeremy's word.
 - **Camera:** Orange guided capture, calibration session `calsess_2026_11_15T17_29_47Z_shadow`, commissioning record `omnifin0_20261115T172434Z_orientation_check_nir_filters_off_static_dots` step 02; 10 frames per camera at 10 ms, plus `black_reference`. On pancake0, read-only:
   - result JSON `/home/jeremy/orange_data/calibrations/commissioning/omnifin0_20261115T172434Z_orientation_check_nir_filters_off_static_dots/steps/02_static_dots_wet_tank_projected_surface_omnifin0_/orange_gui_guided_capture_20261115T172921Z.json`, sha256 `c8a07d0cebbbb351562b582e0146bf741e4564a412774eb089bee8bbb000f839`. The commanded `center_canvas_px`/`radius_px` are at `samples[1].workflow.citrus_scene_post_capture.static_dots`; large radius about 12.7 px, so about 4.23 canvas px/mm;
   - calibration session `/home/jeremy/orange_data/calibrations/sessions/calsess_2026_11_15T17_29_47Z_shadow`, `session_index.json` sha256 `0b4ec4121822aa49ac8af7466a3cbf995d8665a3f9e212495bc1aee8fc970185`;
@@ -529,7 +558,7 @@ Run on Jeremy's go. Rig `omnifin0`, `rig_geometry_revision` 16, rig file
     - 2010095 `1176435b…` (`bd7f865a…`);
     - 2010096 `af9058c4…` (`c48385b4…`).
   - Orange's camera centroids were thresholded at 153 DN on saturated disks, so they may be biased by up to one pixel. The result JSON does not pin the rig revision; revision 16 comes from the host at 17:29Z.
-- **Scan-out:** `xwd` of X screen `:1.1` (1920×1080) at 17:33:52Z, scene presented at 17:33:51.351Z; rig GUI `fde5467`. Files on pancake0: `screen_1_1.xwd` sha256 `74d30722bbe78f51a871751ec4ccc74607caa85f1096867ab8ec932c91c4e0de`, a PNG copy `ab1978e99ef085165e398d41cfef281d91eb3064f9677bf3f334fc60b9e33130`, and the scene status. Staged durably on pancake0 at `/mnt/Data2/palette_delivery/omnifin0-orientation-check-20261115/` with the scene status (`scene_status.json` sha256 `387f1400e333b844fb7647e28a1a4ca6fc08ee06d0d887d2d25e5cf34bbcb393`), Citrus logs, `README.md` and `SHA256SUMS` (12 entries). Copying them to `/groups` is Jeremy's call.
+- **Scan-out:** `xwd` of X screen `:1.1` (1920×1080) at 17:33:52Z, scene presented at 17:33:51.351Z; rig GUI `fde5467`. Files on pancake0: `screen_1_1.xwd` sha256 `74d30722bbe78f51a871751ec4ccc74607caa85f1096867ab8ec932c91c4e0de`, a PNG copy `ab1978e99ef085165e398d41cfef281d91eb3064f9677bf3f334fc60b9e33130`, and the scene status. Staged durably on pancake0 at `/mnt/Data2/palette_delivery/omnifin0-orientation-check-20261115/` with the scene status (`scene_status.json` sha256 `387f1400e333b844fb7647e28a1a4ca6fc08ee06d0d887d2d25e5cf34bbcb393`), Citrus logs, `README.md` and `SHA256SUMS` (12 entries). Copied to `/groups` on 2026-12-17 (above).
 - **Active homographies:** set `calgrp_2026_11_13T00_27_59Z` (`homography_grid_projected_surface_g4`). Per arena, `homography_arena_N_<serial>.yml`, sha256s:
   - arena 1: `033f7b05…`, det −6.397e−3;
   - arena 2: `7da8a26f…`, det −6.379e−3;
@@ -556,11 +585,11 @@ Run on Jeremy's go. Rig `omnifin0`, `rig_geometry_revision` 16, rig file
    - Palette checked independently with the homography sealed in the 10-17/18 phototaxis H5s, which is the same matrix in every Citrus H5 from 2026-10-09 to 2026-11-06, det < 0. It maps today's camera blobs onto the commanded dots within 0.2–8 px (≤ about 2 mm at 4.23 canvas px/mm). Every dot lands in its commanded corner.
    - The residual is the known November projector move (0.65–2.0 mm), a translation rather than a flip.
 3. **10-17/18 phototaxis sessions.** Per Jeremy's decision, this check plus his statement that projector orientation did not change since October lifts `orientation_unverified` for the camera ↔ canvas link of those sessions.
-4. **Still declared only: camera parity relative to the dish.** This check shows camera and projected canvas agree. It does not show the camera image is unmirrored relative to the fish. If it were, stimuli would still land on the body-frame "left", but that would be anatomical right. That link rests on Q-O2/Q-O4 (no ReverseX/Y nodes, dorsal view, `rig.yml` mirror count 0). A printed asymmetric target in a dish would measure it. Whether to require that is Jeremy's call.
+4. **Still declared only: camera parity relative to the dish.** This check shows camera and projected canvas agree. It does not show the camera image is unmirrored relative to the fish. If it were, stimuli would still land on the body-frame "left", but that would be anatomical right. That link rests on Q-O2/Q-O4 (no ReverseX/Y nodes, dorsal view, `rig.yml` mirror count 0). A printed asymmetric target in a dish would measure it. Jeremy, 2026-12-17: not required now. omnifin0 has no camera image mirroring at present, and the link stays declared. This link cannot change any distance. It affects only anatomical left/right, heading sign and rotation sense.
 5. *Unrelated:* Cam2010096 has a saturated spot near (754, 345) that is also in `black_reference`, so it is not from the projector.
 
-**Still blocking the move to agent-contracts:**
-- the presentation-parity check above and the asymmetric-pattern check;
+**Still blocking the move to agent-contracts (updated 2026-12-17):**
+- ~~the presentation-parity check above and the asymmetric-pattern check~~ (done 2026-11-15, above);
 - fixtures with one preserved rig and one reflected rig;
-- a physical read-off of omnifin0's mirror count;
+- ~~a physical read-off of omnifin0's mirror count~~ (Jeremy, 2026-12-17: not required; camera-vs-dish parity stays declared);
 - a home for the three-party registry and transform-record schemas. palette-agent-contracts notes that `systems/` holds links only, so the `systems/coordinate_spaces_v1/` proposed in the Status line needs replacing.
