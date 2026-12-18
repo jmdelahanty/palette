@@ -66,8 +66,11 @@ from fisheye.analysis_workflows.materializers.subject_position import (
 )
 from fisheye.analysis_workflows.materializers.swim_bouts import materialize_swim_bouts
 from fisheye.analysis_workflows.position_body_frame_motion import (
+    EXPLICIT_POSITION_BODY_FRAME_PROFILE_ID,
+    POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
     bind_position_body_frame_to_tracking,
     compose_position_body_frame_motion_authority,
+    compose_position_restricted_to_body_frame_rows_authority,
 )
 from fisheye.analysis_workflows.protocol_semantic_chaser_selection_publication import (
     load_protocol_semantic_chaser_selection_source_handle,
@@ -129,6 +132,10 @@ LEGACY_TASK_SCHEMA_VERSION = 1
 SEMANTIC_TASK_SCHEMA_VERSION = 2
 EXPLICIT_POSITION_TASK_SCHEMA_VERSION = 3
 RECEIPTED_TASK_SCHEMA_VERSION = 4
+# v5 is v4 plus one required field, ``position_body_frame_profile``: the named
+# rule that joins the position rows to the body-frame rows.  v4 always means
+# the exact rule.
+ROW_RULE_TASK_SCHEMA_VERSION = 5
 # Preserve the original constant for legacy task producers.
 TASK_SCHEMA_VERSION = LEGACY_TASK_SCHEMA_VERSION
 SUPPORTED_TASK_SCHEMA_VERSIONS = (
@@ -136,6 +143,7 @@ SUPPORTED_TASK_SCHEMA_VERSIONS = (
     SEMANTIC_TASK_SCHEMA_VERSION,
     EXPLICIT_POSITION_TASK_SCHEMA_VERSION,
     RECEIPTED_TASK_SCHEMA_VERSION,
+    ROW_RULE_TASK_SCHEMA_VERSION,
 )
 RESULT_SCHEMA_ID = "palette.provider_behavior_chain_result"
 RESULT_SCHEMA_VERSION = 1
@@ -176,7 +184,21 @@ RECEIPT_STAGE_DIGEST_FIELDS = {
 }
 
 _EXPLICIT_POSITION_TASK_SCHEMA_VERSIONS = frozenset(
-    {EXPLICIT_POSITION_TASK_SCHEMA_VERSION, RECEIPTED_TASK_SCHEMA_VERSION}
+    {
+        EXPLICIT_POSITION_TASK_SCHEMA_VERSION,
+        RECEIPTED_TASK_SCHEMA_VERSION,
+        ROW_RULE_TASK_SCHEMA_VERSION,
+    }
+)
+# Sealed task versions: an exact field set, a ``task_sha256`` and a receipt.
+SEALED_TASK_SCHEMA_VERSIONS = frozenset(
+    {RECEIPTED_TASK_SCHEMA_VERSION, ROW_RULE_TASK_SCHEMA_VERSION}
+)
+POSITION_BODY_FRAME_PROFILES = frozenset(
+    {
+        EXPLICIT_POSITION_BODY_FRAME_PROFILE_ID,
+        POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
+    }
 )
 _RECEIPTED_TASK_FIELDS = frozenset(
     {
@@ -193,6 +215,7 @@ _RECEIPTED_TASK_FIELDS = frozenset(
         "task_sha256",
     }
 )
+_ROW_RULE_TASK_FIELDS = _RECEIPTED_TASK_FIELDS | {"position_body_frame_profile"}
 _LEGACY_RECEIPT_FIELDS = frozenset(
     {
         "schema_id",
@@ -374,12 +397,26 @@ def _normalize_task(
         or schema_version not in SUPPORTED_TASK_SCHEMA_VERSIONS
     ):
         raise ProviderBehaviorChainError("Task schema identity is unsupported.")
-    receipted = schema_version == RECEIPTED_TASK_SCHEMA_VERSION
+    receipted = schema_version in SEALED_TASK_SCHEMA_VERSIONS
     persisted_task_sha256: str | None = None
     if receipted:
-        if set(payload) != _RECEIPTED_TASK_FIELDS:
+        if set(payload) != (
+            _ROW_RULE_TASK_FIELDS
+            if schema_version == ROW_RULE_TASK_SCHEMA_VERSION
+            else _RECEIPTED_TASK_FIELDS
+        ):
             raise ProviderBehaviorChainError(
-                "Provider behavior chain task v4 has an unexpected field set."
+                f"Provider behavior chain task v{schema_version} has an unexpected "
+                "field set."
+            )
+        if (
+            schema_version == ROW_RULE_TASK_SCHEMA_VERSION
+            and payload.get("position_body_frame_profile")
+            not in POSITION_BODY_FRAME_PROFILES
+        ):
+            raise ProviderBehaviorChainError(
+                "Provider behavior chain task v5 position_body_frame_profile must "
+                f"be one of: {', '.join(sorted(POSITION_BODY_FRAME_PROFILES))}."
             )
         persisted_task_sha256 = _sha256(
             payload.get("task_sha256"),
@@ -394,7 +431,7 @@ def _normalize_task(
     archive = Path(archive_text).expanduser().resolve()
     if receipted and archive_text != str(archive):
         raise ProviderBehaviorChainError(
-            "Provider behavior chain task v4 analysis_zarr must be one canonical "
+            f"Provider behavior chain task v{schema_version} analysis_zarr must be one canonical "
             "absolute path."
         )
     if not archive.is_dir():
@@ -409,7 +446,7 @@ def _normalize_task(
     position_is_explicit = schema_version in _EXPLICIT_POSITION_TASK_SCHEMA_VERSIONS
     if receipted and set(sources) != {"position", "body_frame", "stimulus"}:
         raise ProviderBehaviorChainError(
-            "Provider behavior chain task v4 source_runs has an unexpected field set."
+            f"Provider behavior chain task v{schema_version} source_runs has an unexpected field set."
         )
     if receipted and set(outputs) != {
         "tracking",
@@ -420,7 +457,7 @@ def _normalize_task(
         "epoch_summary",
     }:
         raise ProviderBehaviorChainError(
-            "Provider behavior chain task v4 output_runs has an unexpected field set."
+            f"Provider behavior chain task v{schema_version} output_runs has an unexpected field set."
         )
     if position_is_explicit and "keypoint" in sources:
         raise ProviderBehaviorChainError(
@@ -466,6 +503,7 @@ def _normalize_task(
             SEMANTIC_TASK_SCHEMA_VERSION,
             EXPLICIT_POSITION_TASK_SCHEMA_VERSION,
             RECEIPTED_TASK_SCHEMA_VERSION,
+            ROW_RULE_TASK_SCHEMA_VERSION,
         }
         and semantic_run is None
     ):
@@ -488,7 +526,7 @@ def _normalize_task(
         raise ProviderBehaviorChainError("fps must be one positive number.")
     if receipted and type(fps) is not float:
         raise ProviderBehaviorChainError(
-            "Provider behavior chain task v4 fps must use the canonical JSON "
+            f"Provider behavior chain task v{schema_version} fps must use the canonical JSON "
             "floating-point representation."
         )
     payload["fps"] = float(fps)
@@ -496,7 +534,7 @@ def _normalize_task(
         arena_id = payload.get("arena_id")
         if type(arena_id) is not int or arena_id < 0:
             raise ProviderBehaviorChainError(
-                "Provider behavior chain task v4 arena_id must be an integer >= 0."
+                f"Provider behavior chain task v{schema_version} arena_id must be an integer >= 0."
             )
     if payload.get("metric_disposition") != LINEAR_ONLY_DISPOSITION:
         raise ProviderBehaviorChainError(
@@ -508,17 +546,25 @@ def _normalize_task(
         and persisted_task_sha256 != _task_digest(payload)
     ):
         raise ProviderBehaviorChainError(
-            "Provider behavior chain task v4 is not in its canonical sealed form."
+            f"Provider behavior chain task v{schema_version} is not in its canonical sealed form."
         )
     return payload
 
 
 def build_receipted_task(value: Mapping[str, Any]) -> dict[str, Any]:
-    """Canonicalize and seal one explicit-position v4 task document."""
+    """Canonicalize and seal one explicit-position task document.
+
+    A task that names ``position_body_frame_profile`` is sealed as v5; one
+    that does not is sealed as v4, byte-for-byte as before.
+    """
 
     payload = json_attr_safe(_object(value, label="task"))
     payload["schema_id"] = TASK_SCHEMA_ID
-    payload["schema_version"] = RECEIPTED_TASK_SCHEMA_VERSION
+    payload["schema_version"] = (
+        ROW_RULE_TASK_SCHEMA_VERSION
+        if "position_body_frame_profile" in payload
+        else RECEIPTED_TASK_SCHEMA_VERSION
+    )
     payload.pop("task_sha256", None)
     archive_text = _text(payload.get("analysis_zarr"), label="analysis_zarr")
     payload["analysis_zarr"] = str(Path(archive_text).expanduser().resolve())
@@ -652,9 +698,9 @@ def build_chain_receipt(
     )
 
     normalized_task = _normalize_task(task, verify_receipted_digest=True)
-    if normalized_task["schema_version"] != RECEIPTED_TASK_SCHEMA_VERSION:
+    if normalized_task["schema_version"] not in SEALED_TASK_SCHEMA_VERSIONS:
         raise ProviderBehaviorChainError(
-            "A provider behavior chain receipt requires one sealed task v4."
+            "A provider behavior chain receipt requires one sealed task (v4 or v5)."
         )
     safe_stages = json_attr_safe(_object(stages, label="receipt stages"))
     if set(safe_stages) != set(RECEIPT_STAGE_NAMES) or any(
@@ -693,7 +739,7 @@ def build_chain_receipt(
             "status": "complete",
             "completed_at_utc": completed,
             "task_schema_id": TASK_SCHEMA_ID,
-            "task_schema_version": RECEIPTED_TASK_SCHEMA_VERSION,
+            "task_schema_version": normalized_task["schema_version"],
             "task_sha256": normalized_task["task_sha256"],
             "recording_id": normalized_task["recording_id"],
             "analysis_zarr": normalized_task["analysis_zarr"],
@@ -745,7 +791,8 @@ def validate_chain_receipt(
         receipt.get("schema_id") != RECEIPT_SCHEMA_ID
         or receipt.get("status") != "complete"
         or receipt.get("task_schema_id") != TASK_SCHEMA_ID
-        or receipt.get("task_schema_version") != RECEIPTED_TASK_SCHEMA_VERSION
+        or type(receipt.get("task_schema_version")) is not int
+        or receipt.get("task_schema_version") not in SEALED_TASK_SCHEMA_VERSIONS
         or receipt.get("metric_disposition") != LINEAR_ONLY_DISPOSITION
         or receipt.get("selector_updates") is not False
         or receipt.get("source_payloads_rewritten") is not False
@@ -1039,7 +1086,16 @@ def _motion(
         expected_selector_eligible=False,
         use_consolidated=True,
     )
-    authority = compose_position_body_frame_motion_authority(position, body_frame)
+    # v5 tasks name the row rule; every earlier version means the exact rule.
+    if (
+        task.get("position_body_frame_profile")
+        == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+    ):
+        authority = compose_position_restricted_to_body_frame_rows_authority(
+            position, body_frame
+        )
+    else:
+        authority = compose_position_body_frame_motion_authority(position, body_frame)
     tracked = bind_position_body_frame_to_tracking(authority, tracking)
     timing = load_provider_recording_timing_authority(
         archive,
@@ -1549,7 +1605,7 @@ def materialize_chain(task: Mapping[str, Any], *, scratch_root: Path) -> dict[st
         _epoch_selection,
     ) = _epochs(task, scratch)
     stages["epoch_summary"] = _summary(task, scratch)
-    if task["schema_version"] == RECEIPTED_TASK_SCHEMA_VERSION:
+    if task["schema_version"] in SEALED_TASK_SCHEMA_VERSIONS:
         return build_chain_receipt(task, stages, behavior_recipe=behavior_recipe)
     return json_attr_safe(
         {
@@ -1576,13 +1632,13 @@ def _parser() -> argparse.ArgumentParser:
         "--result-json",
         dest="result_json",
         type=Path,
-        help="legacy result path, also accepted for v4 receipts",
+        help="legacy result path, also accepted for sealed-task receipts",
     )
     destination.add_argument(
         "--receipt-json",
         dest="result_json",
         type=Path,
-        help="v4 receipt path",
+        help="sealed-task (v4 or v5) receipt path",
     )
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -1603,7 +1659,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         result = materialize_chain(task, scratch_root=args.scratch_root)
         write_json_atomic(args.result_json, result)
-        if task["schema_version"] == RECEIPTED_TASK_SCHEMA_VERSION:
+        if task["schema_version"] in SEALED_TASK_SCHEMA_VERSIONS:
             result = validate_chain_receipt(
                 args.result_json,
                 expected_task_sha256=task["task_sha256"],
@@ -1630,7 +1686,10 @@ __all__ = [
     "RECEIPT_SCHEMA_VERSION",
     "RECEIPT_STAGE_DIGEST_FIELDS",
     "RECEIPT_STAGE_NAMES",
+    "POSITION_BODY_FRAME_PROFILES",
     "RECEIPTED_TASK_SCHEMA_VERSION",
+    "ROW_RULE_TASK_SCHEMA_VERSION",
+    "SEALED_TASK_SCHEMA_VERSIONS",
     "SUMMARY_SPEED_LEVEL",
     "ProviderBehaviorChainError",
     "applied_provider_behavior_recipe_record",

@@ -35,6 +35,9 @@ import numpy as np
 import zarr
 
 from fisheye.analysis_workflows.materializers import provider_track_motion as writer
+from fisheye.analysis_workflows.position_body_frame_motion import (
+    POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID,
+)
 from fisheye.analysis_workflows.provider_recording_timing_authority import (
     NOMINAL_FRAME_TIME_POLICY_ID,
     PROVIDER_RECORDING_TIMING_AUTHORITY_SCHEMA_ID,
@@ -610,7 +613,11 @@ def _validate_exact_lengths(arrays: Mapping[str, np.ndarray]) -> tuple[int, int,
     return row_count, track_count, second_count
 
 
-def _validate_lineage_and_offsets(arrays: Mapping[str, np.ndarray]) -> None:
+def _validate_lineage_and_offsets(
+    arrays: Mapping[str, np.ndarray],
+    *,
+    source_authority_record: Mapping[str, Any],
+) -> None:
     row_count, _track_count, _second_count = _validate_exact_lengths(arrays)
     keys = arrays["track_sample_key"]
     if keys.shape != (row_count, 2) or np.unique(keys, axis=0).shape[0] != row_count:
@@ -629,6 +636,16 @@ def _validate_lineage_and_offsets(arrays: Mapping[str, np.ndarray]) -> None:
                 "Provider track-row offsets do not delimit their declared tracks."
             )
 
+    # Under the named restricted profile the motion rows are the body-frame
+    # rowset, selected out of larger position and tracking rowsets.  Those two
+    # lineages are then injective selections; every other profile, and the
+    # provider and body-frame lineages always, stay exact permutations.
+    selections = (
+        {"source_position_row_index", "source_tracking_row_index"}
+        if source_authority_record.get("profile_id")
+        == POSITION_RESTRICTED_TO_BODY_FRAME_ROWS_PROFILE_ID
+        else set()
+    )
     for path in (
         "source_provider_row_index",
         "source_position_row_index",
@@ -636,7 +653,12 @@ def _validate_lineage_and_offsets(arrays: Mapping[str, np.ndarray]) -> None:
         "source_tracking_row_index",
     ):
         values = arrays[path]
-        if np.any(values < 0) or not np.array_equal(
+        if path in selections:
+            if np.any(values < 0) or np.unique(values).shape[0] != row_count:
+                raise ProviderTrackMotionSourceHandleError(
+                    f"Provider {path!r} is not an injective source-row selection."
+                )
+        elif np.any(values < 0) or not np.array_equal(
             np.sort(values), np.arange(row_count, dtype=values.dtype)
         ):
             raise ProviderTrackMotionSourceHandleError(
@@ -1785,7 +1807,7 @@ def _load_once(
         writer._validate_arrays(arrays)
     except writer.ProviderTrackMotionError as exc:
         raise ProviderTrackMotionSourceHandleError(str(exc)) from exc
-    _validate_lineage_and_offsets(arrays)
+    _validate_lineage_and_offsets(arrays, source_authority_record=source_record)
     _validate_independent_validity(arrays)
     if timing_authority is not None:
         try:
