@@ -407,6 +407,190 @@ def test_chain_receipt_refuses_tampering(tmp_path: Path, field: str) -> None:
         mod.validate_chain_receipt(receipt)
 
 
+def test_behavior_recipe_v2_is_the_exact_registered_settings() -> None:
+    record = mod.provider_behavior_recipe_record()
+
+    assert record["recipe_id"] == mod.PROVIDER_BEHAVIOR_RECIPE_ID == "provider_behavior_recipe.v2"
+    assert record["track_motion"] == {
+        "smooth_seconds": 0.05,
+        "hysteresis_high_px": 4.0,
+        "hysteresis_low_px": 2.0,
+        "hysteresis_min_frames": 3,
+        "hysteresis_band_policy": "latch",
+        "smoothing_alignment": "causal",
+    }
+    assert record["swim_bouts"] == {
+        "method": "peak_event",
+        "default_level": "speed_exponential",
+        "exponential_source_level": "speed_filtered",
+        "exponential_tau_s": 0.025,
+        "min_peak_height_mm_s": None,
+        "min_peak_prominence_mm_s": 4.0,
+        "min_peak_distance_s": 0.1,
+        "peak_width_rel_height": 0.98,
+        "peak_event_boundary_mode": "relative_prominence_width",
+        "shape_split_policy": "none",
+        "min_bout_duration_s": 0.05,
+        "gap_merge_policy_active": False,
+        "layout": "compact_v2",
+    }
+    body = {key: value for key, value in record.items() if key != "parameters_sha256"}
+    assert record["parameters_sha256"] == canonical_json_sha256(body)
+    # The settings the chain actually passes are the registered ones.
+    assert mod.applied_provider_behavior_recipe_record() == record
+
+
+def test_historical_recipe_v1_differs_only_in_alignment_and_tau() -> None:
+    old = mod.provider_behavior_recipe_record(mod.HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID)
+    new = mod.provider_behavior_recipe_record()
+
+    differences = {
+        f"{section}.{name}": (old[section][name], new[section][name])
+        for section in ("track_motion", "swim_bouts")
+        for name in new[section]
+        if old[section][name] != new[section][name]
+    }
+    assert differences == {
+        "track_motion.smoothing_alignment": ("centered", "causal"),
+        "swim_bouts.exponential_tau_s": (0.25, 0.025),
+    }
+    assert old["parameters_sha256"] != new["parameters_sha256"]
+    with pytest.raises(mod.ProviderBehaviorChainError, match="Unknown provider behavior recipe"):
+        mod.provider_behavior_recipe_record("provider_behavior_recipe.v3")
+
+
+@pytest.mark.parametrize(
+    ("section", "name", "value"),
+    [
+        ("track_motion", "smooth_seconds", 0.1),
+        ("track_motion", "smoothing_alignment", "centered"),
+        ("swim_bouts", "exponential_tau_s", 0.25),
+        ("swim_bouts", "min_peak_prominence_mm_s", 5.0),
+    ],
+)
+def test_changed_setting_without_a_new_recipe_id_is_refused(
+    monkeypatch: pytest.MonkeyPatch, section: str, name: str, value: object
+) -> None:
+    if section == "track_motion":
+        live = dict(mod._provider_motion_recipe())
+        live[name] = value
+        monkeypatch.setattr(mod, "_provider_motion_recipe", lambda: live)
+    else:
+        live = dict(
+            mod.swim_bout_recorded_settings_for_arguments(mod.swim_bout_recipe_arguments())
+        )
+        live[name] = value
+        monkeypatch.setattr(
+            mod, "swim_bout_recorded_settings_for_arguments", lambda _arguments: live
+        )
+
+    with pytest.raises(
+        mod.ProviderBehaviorChainError,
+        match=rf"{section}\.{name}.*Register a new recipe id",
+    ):
+        mod.applied_provider_behavior_recipe_record()
+
+
+def test_chain_refuses_before_any_stage_when_settings_drifted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = (tmp_path / "recording_analysis.zarr").resolve()
+    archive.mkdir()
+    live = {**mod._provider_motion_recipe(), "hysteresis_high_px": 5.0}
+    monkeypatch.setattr(mod, "_provider_motion_recipe", lambda: live)
+    monkeypatch.setattr(
+        mod, "_position", lambda *_a, **_k: pytest.fail("a stage ran after a recipe drift")
+    )
+
+    with pytest.raises(mod.ProviderBehaviorChainError, match="Register a new recipe id"):
+        mod.materialize_chain(_receipted_task(archive), scratch_root=tmp_path / "scratch")
+
+
+def test_chain_receipt_v2_names_the_behavior_recipe(tmp_path: Path) -> None:
+    archive = (tmp_path / "recording_analysis.zarr").resolve()
+    archive.mkdir()
+    task = _receipted_task(archive)
+
+    receipt = mod.build_chain_receipt(
+        task, _receipt_stages(), completed_at_utc="2026-12-18T12:00:00+00:00"
+    )
+
+    assert receipt["schema_version"] == mod.RECEIPT_SCHEMA_VERSION == 2
+    assert receipt["behavior_recipe"] == mod.provider_behavior_recipe_record()
+    assert mod.validate_chain_receipt(receipt) == receipt
+
+
+def _resealed(receipt: dict) -> dict:
+    body = {key: value for key, value in receipt.items() if key != "receipt_sha256"}
+    return {**body, "receipt_sha256": canonical_json_sha256(body)}
+
+
+@pytest.mark.parametrize("change", ["value", "unknown_id", "other_registered_values", "missing"])
+def test_chain_receipt_refuses_a_recipe_that_is_not_the_registered_one(
+    tmp_path: Path, change: str
+) -> None:
+    archive = (tmp_path / "recording_analysis.zarr").resolve()
+    archive.mkdir()
+    receipt = mod.build_chain_receipt(
+        _receipted_task(archive),
+        _receipt_stages(),
+        completed_at_utc="2026-12-18T12:00:00+00:00",
+    )
+    if change == "value":
+        receipt["behavior_recipe"]["swim_bouts"]["exponential_tau_s"] = 0.25
+    elif change == "unknown_id":
+        receipt["behavior_recipe"]["recipe_id"] = "provider_behavior_recipe.v9"
+    elif change == "other_registered_values":
+        # The v1 settings under the v2 name.
+        historical = mod.provider_behavior_recipe_record(
+            mod.HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID
+        )
+        receipt["behavior_recipe"] = {**historical, "recipe_id": mod.PROVIDER_BEHAVIOR_RECIPE_ID}
+    else:
+        receipt.pop("behavior_recipe")
+
+    # Re-sealing the envelope must not make a wrong recipe acceptable.
+    with pytest.raises(mod.ProviderBehaviorChainError, match="recipe|field set"):
+        mod.validate_chain_receipt(_resealed(receipt))
+
+
+def test_legacy_v1_receipt_without_a_recipe_still_validates(tmp_path: Path) -> None:
+    """Receipts written before recipes were named keep their exact grammar."""
+
+    archive = (tmp_path / "recording_analysis.zarr").resolve()
+    archive.mkdir()
+    task = _receipted_task(archive)
+    stages = _receipt_stages()
+    body = {
+        "schema_id": mod.RECEIPT_SCHEMA_ID,
+        "schema_version": 1,
+        "status": "complete",
+        "completed_at_utc": "2026-09-10T12:00:00+00:00",
+        "task_schema_id": mod.TASK_SCHEMA_ID,
+        "task_schema_version": mod.RECEIPTED_TASK_SCHEMA_VERSION,
+        "task_sha256": task["task_sha256"],
+        "recording_id": task["recording_id"],
+        "analysis_zarr": task["analysis_zarr"],
+        "metric_disposition": mod.LINEAR_ONLY_DISPOSITION,
+        "selector_updates": False,
+        "source_payloads_rewritten": False,
+        "stages": stages,
+        "stage_sha256s": {
+            name: canonical_json_sha256(stages[name]) for name in mod.RECEIPT_STAGE_NAMES
+        },
+    }
+    legacy = {**body, "receipt_sha256": canonical_json_sha256(body)}
+
+    assert mod.validate_chain_receipt(legacy, expected_task_sha256=task["task_sha256"]) == legacy
+    # A v1 receipt may not carry a recipe, and a v2 receipt may not omit one.
+    with pytest.raises(mod.ProviderBehaviorChainError, match="field set"):
+        mod.validate_chain_receipt(
+            _resealed({**legacy, "behavior_recipe": mod.provider_behavior_recipe_record()})
+        )
+    with pytest.raises(mod.ProviderBehaviorChainError, match="field set"):
+        mod.validate_chain_receipt(_resealed({**legacy, "schema_version": 2}))
+
+
 def test_main_writes_and_reloads_v4_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
