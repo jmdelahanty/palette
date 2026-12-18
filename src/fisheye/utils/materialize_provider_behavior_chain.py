@@ -4,7 +4,9 @@ The task document freezes every source and destination run identity.  Versions
 3 and 4 consume a separately published, manifest-pinned subject-position
 provider; versions 1 and 2 retain their keypoint-triad position adapter.
 Version 4 additionally seals the task with a canonical digest and emits a
-self-verifiable receipt.  This utility never resolves ``latest`` and never
+self-verifiable receipt.  The receipt (v2) names the behaviour recipe: the
+exact motion and swim-bout settings the chain applied, under a registered id
+(``PROVIDER_BEHAVIOR_RECIPE_ID``).  This utility never resolves ``latest`` and never
 changes a production selector.  It exists to make commit-pinned cohort canaries
 retryable without combining scientific selection with publication.
 """
@@ -21,6 +23,11 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from fisheye.analysis.detect_bouts_multi_level import (
+    swim_bout_recipe_arguments,
+    swim_bout_recorded_settings_for_arguments,
+    swim_bout_recorded_settings_mismatches,
+)
 from fisheye.analysis.stimulus_epoch_runs import (
     build_stimulus_epoch_result,
     write_stimulus_epoch_run,
@@ -36,12 +43,14 @@ from fisheye.analysis.swim_bout_io import (
 from fisheye.analysis_workflows.body_frame_source_handle import (
     load_body_frame_source_handle,
 )
+from fisheye.analysis_workflows.execution import track_motion_recipe_parameters
 from fisheye.analysis_workflows.materializers.provider_epoch_behavior_summary import (
     materialize_provider_epoch_behavior_summary,
 )
 from fisheye.analysis_workflows.materializers.provider_track_motion import (
     plan_provider_track_motion_run,
     prepare_provider_track_motion,
+    provider_track_motion_hysteresis_band_policy,
     publish_provider_track_motion_run,
 )
 from fisheye.analysis_workflows.materializers.single_subject_tracking import (
@@ -131,7 +140,11 @@ SUPPORTED_TASK_SCHEMA_VERSIONS = (
 RESULT_SCHEMA_ID = "palette.provider_behavior_chain_result"
 RESULT_SCHEMA_VERSION = 1
 RECEIPT_SCHEMA_ID = "palette.provider_behavior_chain_receipt"
-RECEIPT_SCHEMA_VERSION = 1
+# Receipt v2 adds ``behavior_recipe``: the named motion and bout recipe the chain
+# applied.  Receipt v1 has no such statement; its runs' own recorded parameters
+# say which settings produced them.
+LEGACY_RECEIPT_SCHEMA_VERSION = 1
+RECEIPT_SCHEMA_VERSION = 2
 LINEAR_ONLY_DISPOSITION = "linear_motion_and_swim_bouts_only_heading_excluded_v1"
 KEYPOINT_BINDING_ID = "zebrafish_larva_keypoint_traditional_v2_v1"
 SUMMARY_SPEED_LEVEL = "filtered"
@@ -180,7 +193,7 @@ _RECEIPTED_TASK_FIELDS = frozenset(
         "task_sha256",
     }
 )
-_RECEIPT_FIELDS = frozenset(
+_LEGACY_RECEIPT_FIELDS = frozenset(
     {
         "schema_id",
         "schema_version",
@@ -199,6 +212,76 @@ _RECEIPT_FIELDS = frozenset(
         "receipt_sha256",
     }
 )
+_RECEIPT_FIELDS_BY_SCHEMA_VERSION = {
+    LEGACY_RECEIPT_SCHEMA_VERSION: _LEGACY_RECEIPT_FIELDS,
+    RECEIPT_SCHEMA_VERSION: _LEGACY_RECEIPT_FIELDS | {"behavior_recipe"},
+}
+
+# Named behaviour recipes: the motion and swim-bout settings the chain applies.
+#
+# A recipe id is bound to exact values.  The values themselves are owned by
+# ``fisheye.analysis.track_kinematics`` and the swim-bout writer; this table
+# freezes what each id means so that a later change to those defaults cannot
+# pass under an existing name.  To change a setting, register a new id here and
+# make it ``PROVIDER_BEHAVIOR_RECIPE_ID``; never edit a registered entry.
+#
+# ``provider_behavior_recipe.v1`` is the unnamed historical recipe (chain runs
+# published before 2026-12): centred smoothing and a 0.25 s exponential time
+# constant.  It is recorded for comparison only; this code no longer applies it.
+HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID = "provider_behavior_recipe.v1"
+PROVIDER_BEHAVIOR_RECIPE_ID = "provider_behavior_recipe.v2"
+_PROVIDER_BEHAVIOR_RECIPES: Mapping[str, Mapping[str, Mapping[str, Any]]] = {
+    HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID: {
+        "track_motion": {
+            "smooth_seconds": 0.05,
+            "hysteresis_high_px": 4.0,
+            "hysteresis_low_px": 2.0,
+            "hysteresis_min_frames": 3,
+            "hysteresis_band_policy": "latch",
+            "smoothing_alignment": "centered",
+        },
+        "swim_bouts": {
+            "method": "peak_event",
+            "default_level": "speed_exponential",
+            "exponential_source_level": "speed_filtered",
+            "exponential_tau_s": 0.25,
+            "min_peak_height_mm_s": None,
+            "min_peak_prominence_mm_s": 4.0,
+            "min_peak_distance_s": 0.1,
+            "peak_width_rel_height": 0.98,
+            "peak_event_boundary_mode": "relative_prominence_width",
+            "shape_split_policy": "none",
+            "min_bout_duration_s": 0.05,
+            "gap_merge_policy_active": False,
+            "layout": "compact_v2",
+        },
+    },
+    PROVIDER_BEHAVIOR_RECIPE_ID: {
+        "track_motion": {
+            "smooth_seconds": 0.05,
+            "hysteresis_high_px": 4.0,
+            "hysteresis_low_px": 2.0,
+            "hysteresis_min_frames": 3,
+            "hysteresis_band_policy": "latch",
+            "smoothing_alignment": "causal",
+        },
+        "swim_bouts": {
+            "method": "peak_event",
+            "default_level": "speed_exponential",
+            "exponential_source_level": "speed_filtered",
+            "exponential_tau_s": 0.025,
+            "min_peak_height_mm_s": None,
+            "min_peak_prominence_mm_s": 4.0,
+            "min_peak_distance_s": 0.1,
+            "peak_width_rel_height": 0.98,
+            "peak_event_boundary_mode": "relative_prominence_width",
+            "shape_split_policy": "none",
+            "min_bout_duration_s": 0.05,
+            "gap_merge_policy_active": False,
+            "layout": "compact_v2",
+        },
+    },
+}
 
 
 class ProviderBehaviorChainError(ValueError):
@@ -465,13 +548,108 @@ def load_task(source: str | Path | Mapping[str, Any]) -> dict[str, Any]:
     return _normalize_task(payload, verify_receipted_digest=True)
 
 
+def provider_behavior_recipe_record(
+    recipe_id: str = PROVIDER_BEHAVIOR_RECIPE_ID,
+) -> dict[str, Any]:
+    """Return the registered settings of one named behaviour recipe.
+
+    ``parameters_sha256`` covers the id together with every value, so a
+    recorded recipe can be checked without consulting this module's defaults.
+    """
+
+    if not isinstance(recipe_id, str) or recipe_id not in _PROVIDER_BEHAVIOR_RECIPES:
+        raise ProviderBehaviorChainError(
+            f"Unknown provider behavior recipe {recipe_id!r}; registered: "
+            + ", ".join(sorted(_PROVIDER_BEHAVIOR_RECIPES))
+        )
+    registered = _PROVIDER_BEHAVIOR_RECIPES[recipe_id]
+    body = json_attr_safe(
+        {
+            "recipe_id": recipe_id,
+            "track_motion": dict(registered["track_motion"]),
+            "swim_bouts": dict(registered["swim_bouts"]),
+        }
+    )
+    return {**body, "parameters_sha256": canonical_json_sha256(body)}
+
+
+def applied_provider_behavior_recipe_record() -> dict[str, Any]:
+    """Return the recipe this code applies, refusing if its settings drifted.
+
+    The chain reads its motion and bout settings from their owning modules.
+    They must equal the values registered for ``PROVIDER_BEHAVIOR_RECIPE_ID``;
+    a difference means a default was changed without registering a new recipe.
+    """
+
+    record = provider_behavior_recipe_record(PROVIDER_BEHAVIOR_RECIPE_ID)
+    live = {
+        "track_motion": _provider_motion_recipe(),
+        "swim_bouts": swim_bout_recorded_settings_for_arguments(
+            swim_bout_recipe_arguments()
+        ),
+    }
+    problems = []
+    for section, values in live.items():
+        registered = record[section]
+        for name in sorted(set(values) | set(registered)):
+            if name not in values or name not in registered:
+                problems.append(f"{section}.{name} is not in both setting lists")
+            elif not _same_recipe_value(values[name], registered[name]):
+                problems.append(
+                    f"{section}.{name} is {values[name]!r} "
+                    f"(recipe value {registered[name]!r})"
+                )
+    if problems:
+        raise ProviderBehaviorChainError(
+            "The maintained motion and swim-bout settings differ from "
+            f"{PROVIDER_BEHAVIOR_RECIPE_ID}: " + "; ".join(problems) + ". Register "
+            "a new recipe id instead of changing the settings of a named recipe."
+        )
+    return record
+
+
+def _same_recipe_value(live: Any, registered: Any) -> bool:
+    if isinstance(registered, bool) or registered is None or isinstance(registered, str):
+        return type(live) is type(registered) and live == registered
+    if isinstance(live, bool) or not isinstance(live, (int, float)):
+        return False
+    return float(live) == float(registered)
+
+
+def _validated_recipe_record(value: Any) -> dict[str, Any]:
+    recorded = _object(value, label="receipt behavior_recipe")
+    recipe_id = recorded.get("recipe_id")
+    try:
+        registered = provider_behavior_recipe_record(recipe_id)
+    except ProviderBehaviorChainError as exc:
+        raise ProviderBehaviorChainError(
+            "Provider behavior chain receipt names an unregistered behavior recipe."
+        ) from exc
+    if json_attr_safe(recorded) != registered:
+        raise ProviderBehaviorChainError(
+            f"Provider behavior chain receipt settings differ from {recipe_id}."
+        )
+    return registered
+
+
 def build_chain_receipt(
     task: Mapping[str, Any],
     stages: Mapping[str, Any],
     *,
     completed_at_utc: str | None = None,
+    behavior_recipe: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a task-bound receipt with exact stage and envelope digests."""
+    """Build a task-bound receipt with exact stage and envelope digests.
+
+    ``behavior_recipe`` is the record of the named recipe the stages were
+    computed or reuse-checked with; by default the recipe this code applies.
+    """
+
+    recipe_record = _validated_recipe_record(
+        applied_provider_behavior_recipe_record()
+        if behavior_recipe is None
+        else behavior_recipe
+    )
 
     normalized_task = _normalize_task(task, verify_receipted_digest=True)
     if normalized_task["schema_version"] != RECEIPTED_TASK_SCHEMA_VERSION:
@@ -522,6 +700,7 @@ def build_chain_receipt(
             "metric_disposition": LINEAR_ONLY_DISPOSITION,
             "selector_updates": False,
             "source_payloads_rewritten": False,
+            "behavior_recipe": recipe_record,
             "stages": safe_stages,
             "stage_sha256s": {
                 name: canonical_json_sha256(safe_stages[name])
@@ -537,7 +716,11 @@ def validate_chain_receipt(
     *,
     expected_task_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Validate a persisted v1 chain receipt without consulting mutable selectors."""
+    """Validate a persisted chain receipt without consulting mutable selectors.
+
+    Receipt v1 (no ``behavior_recipe``) and v2 are both accepted.  A v2 receipt
+    must name a registered recipe with exactly its registered settings.
+    """
 
     if isinstance(source, Mapping):
         receipt = json_attr_safe(_object(source, label="receipt"))
@@ -547,13 +730,19 @@ def validate_chain_receipt(
             json.loads(path.read_text(encoding="utf-8")),
             label="receipt",
         )
-    if set(receipt) != _RECEIPT_FIELDS:
+    receipt_schema_version = receipt.get("schema_version")
+    if (
+        type(receipt_schema_version) is not int
+        or receipt_schema_version not in _RECEIPT_FIELDS_BY_SCHEMA_VERSION
+        or set(receipt) != _RECEIPT_FIELDS_BY_SCHEMA_VERSION[receipt_schema_version]
+    ):
         raise ProviderBehaviorChainError(
             "Provider behavior chain receipt has an unexpected field set."
         )
+    if receipt_schema_version == RECEIPT_SCHEMA_VERSION:
+        _validated_recipe_record(receipt.get("behavior_recipe"))
     if (
         receipt.get("schema_id") != RECEIPT_SCHEMA_ID
-        or receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION
         or receipt.get("status") != "complete"
         or receipt.get("task_schema_id") != TASK_SCHEMA_ID
         or receipt.get("task_schema_version") != RECEIPTED_TASK_SCHEMA_VERSION
@@ -776,6 +965,67 @@ def _tracking(
     }
 
 
+# Track-motion recipe parameters that ``prepare_provider_track_motion`` accepts
+# and records in its computation record: the whole shared recipe.
+_PROVIDER_MOTION_RECIPE_PARAMETERS = (
+    "smooth_seconds",
+    "hysteresis_high_px",
+    "hysteresis_low_px",
+    "hysteresis_min_frames",
+    "hysteresis_band_policy",
+    "smoothing_alignment",
+)
+
+
+def _provider_motion_recipe() -> dict[str, Any]:
+    recipe = track_motion_recipe_parameters()
+    return {name: recipe[name] for name in _PROVIDER_MOTION_RECIPE_PARAMETERS}
+
+
+def _same_motion_setting(stored: Any, expected: Any) -> bool:
+    if isinstance(expected, str):
+        return isinstance(stored, str) and stored == expected
+    if isinstance(stored, bool) or not isinstance(stored, (int, float)):
+        return False
+    return float(stored) == float(expected)
+
+
+def _require_reused_motion_recipe(handle: Any) -> None:
+    """Refuse to reuse a provider-motion run computed with other settings."""
+
+    computation = getattr(handle, "computation_record", None)
+    parameters = (
+        computation.get("parameters") if isinstance(computation, Mapping) else None
+    )
+    if not isinstance(parameters, Mapping):
+        raise ProviderBehaviorChainError(
+            "Existing motion output has no computation parameters to compare "
+            "with the track-motion recipe; it cannot be reused."
+        )
+    problems = []
+    for name, expected in _provider_motion_recipe().items():
+        if name == "hysteresis_band_policy":
+            # Records sealed before this key existed carry the frozen legacy
+            # policy; the materializer owns that reading.
+            stored = provider_track_motion_hysteresis_band_policy(computation)
+            if stored != expected:
+                problems.append(
+                    f"parameters.{name} is {stored!r} (expected {expected!r})"
+                )
+        elif name not in parameters:
+            problems.append(f"parameters.{name} is missing (expected {expected!r})")
+        elif not _same_motion_setting(parameters[name], expected):
+            problems.append(
+                f"parameters.{name} is {parameters[name]!r} (expected {expected!r})"
+            )
+    if problems:
+        raise ProviderBehaviorChainError(
+            "Existing motion output was computed with other track-motion "
+            "settings and cannot be reused under this run name: "
+            + "; ".join(problems)
+        )
+
+
 def _motion(
     task: Mapping[str, Any], position: Any, tracking: Any, scratch: Path
 ) -> tuple[Any, dict[str, Any]]:
@@ -817,6 +1067,7 @@ def _motion(
             raise ProviderBehaviorChainError(
                 "Existing motion output binds another composed authority."
             )
+        _require_reused_motion_recipe(handle)
         return handle, {
             "status": "reused",
             "run_path": handle.run_path,
@@ -826,11 +1077,8 @@ def _motion(
     prepared = prepare_provider_track_motion(
         tracked,
         fps=float(task["fps"]),
-        smooth_seconds=0.05,
-        hysteresis_high_px=4.0,
-        hysteresis_low_px=2.0,
-        hysteresis_min_frames=3,
         temporal_authority=timing,
+        **_provider_motion_recipe(),
     )
     plan = plan_provider_track_motion_run(
         archive,
@@ -920,6 +1168,23 @@ def _load_matching_swim_bout(
     return consolidated
 
 
+def _require_reused_swim_bout_recipe(
+    tables: SwimBoutTables,
+    writer_arguments: Sequence[str],
+) -> None:
+    """Refuse to reuse a swim-bout run detected with other settings."""
+
+    problems = swim_bout_recorded_settings_mismatches(
+        tables.run_attrs,
+        writer_arguments,
+    )
+    if problems:
+        raise ProviderBehaviorChainError(
+            "Existing swim-bout output was detected with other settings and "
+            "cannot be reused under this run name: " + "; ".join(problems)
+        )
+
+
 def _swim_bouts(
     task: Mapping[str, Any], motion: Any, scratch: Path
 ) -> tuple[SwimBoutTables, dict[str, Any]]:
@@ -927,19 +1192,6 @@ def _swim_bouts(
     outputs = task["output_runs"]
     run_name = outputs["swim_bouts"]
     target = _path(archive, "analysis/swim_bout_runs", run_name)
-    if target.exists():
-        tables = _load_matching_swim_bout(
-            archive,
-            run_name=run_name,
-            motion=motion,
-        )
-        return tables, {
-            "status": "reused",
-            "run_path": tables.run_path,
-            "lineage_hash": tables.run_attrs["lineage_hash"],
-            "content_sha256": _swim_bout_content_sha256(tables),
-            "source_motion_manifest_sha256": motion.provider_manifest_sha256,
-        }
     writer_arguments = (
         "--track-kinematics-scope",
         "provider",
@@ -947,21 +1199,22 @@ def _swim_bouts(
         outputs["motion"],
         "--track-id",
         "0",
-        "--method",
-        "peak_event",
-        "--default-level",
-        "exponential",
-        "--exponential-tau-s",
-        "0.25",
-        "--min-peak-prominence-mm-s",
-        "4.0",
-        "--min-peak-distance-s",
-        "0.10",
-        "--peak-width-rel-height",
-        "0.98",
-        "--layout",
-        "compact_v2",
+        *swim_bout_recipe_arguments(),
     )
+    if target.exists():
+        tables = _load_matching_swim_bout(
+            archive,
+            run_name=run_name,
+            motion=motion,
+        )
+        _require_reused_swim_bout_recipe(tables, writer_arguments)
+        return tables, {
+            "status": "reused",
+            "run_path": tables.run_path,
+            "lineage_hash": tables.run_attrs["lineage_hash"],
+            "content_sha256": _swim_bout_content_sha256(tables),
+            "source_motion_manifest_sha256": motion.provider_manifest_sha256,
+        }
     result = materialize_swim_bouts(
         archive,
         scratch_root=scratch / "swim_bouts",
@@ -1276,6 +1529,8 @@ def materialize_chain(task: Mapping[str, Any], *, scratch_root: Path) -> dict[st
     archive = Path(str(task["analysis_zarr"]))
     if scratch == archive or scratch.is_relative_to(archive):
         raise ProviderBehaviorChainError("Scratch root must be outside the archive.")
+    # Refuse before any stage runs if the settings drifted from the named recipe.
+    behavior_recipe = applied_provider_behavior_recipe_record()
     stages: dict[str, Any] = {}
     position, stages["position"] = _position(task, scratch)
     tracking, stages["tracking"] = _tracking(task, position, scratch)
@@ -1295,7 +1550,7 @@ def materialize_chain(task: Mapping[str, Any], *, scratch_root: Path) -> dict[st
     ) = _epochs(task, scratch)
     stages["epoch_summary"] = _summary(task, scratch)
     if task["schema_version"] == RECEIPTED_TASK_SCHEMA_VERSION:
-        return build_chain_receipt(task, stages)
+        return build_chain_receipt(task, stages, behavior_recipe=behavior_recipe)
     return json_attr_safe(
         {
             "schema_id": RESULT_SCHEMA_ID,
@@ -1367,7 +1622,10 @@ if __name__ == "__main__":
 
 __all__ = [
     "EXPLICIT_POSITION_TASK_SCHEMA_VERSION",
+    "HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID",
+    "LEGACY_RECEIPT_SCHEMA_VERSION",
     "LINEAR_ONLY_DISPOSITION",
+    "PROVIDER_BEHAVIOR_RECIPE_ID",
     "RECEIPT_SCHEMA_ID",
     "RECEIPT_SCHEMA_VERSION",
     "RECEIPT_STAGE_DIGEST_FIELDS",
@@ -1375,9 +1633,11 @@ __all__ = [
     "RECEIPTED_TASK_SCHEMA_VERSION",
     "SUMMARY_SPEED_LEVEL",
     "ProviderBehaviorChainError",
+    "applied_provider_behavior_recipe_record",
     "build_chain_receipt",
     "build_receipted_task",
     "load_task",
     "materialize_chain",
+    "provider_behavior_recipe_record",
     "validate_chain_receipt",
 ]
