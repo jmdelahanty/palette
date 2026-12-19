@@ -249,20 +249,40 @@ def validate_recording_level_probe_source(
                 f"Arena-geometry {label} must belong to the recording."
             ) from exc
 
-    camera_dir = (recording / "cams").resolve()
-    if any(
-        path.parent != camera_dir
-        for path in (source.video_path, source.summary_path, source.keyframe_path)
+    stem = source.video_path.stem
+    # Two recording layouts hold a recording-level full-frame video:
+    #   organized whole video:  cams/<stem>.mp4 with <stem>_external_summary.json
+    #                           and <stem>_keyframe.json
+    #   unified source recording (one-clip collection):
+    #                           cams/acquisition/external_recorder/<stem>.mp4 with
+    #                           <stem>_summary.json and <stem>_keyframes.json
+    layouts = (
+        (
+            (recording / "cams").resolve(),
+            f"{stem}_external_summary.json",
+            f"{stem}_keyframe.json",
+        ),
+        (
+            (recording / "cams" / "acquisition" / "external_recorder").resolve(),
+            f"{stem}_summary.json",
+            f"{stem}_keyframes.json",
+        ),
+    )
+    matched = [
+        layout for layout in layouts if source.video_path.parent == layout[0]
+    ]
+    if not matched or any(
+        path.parent != matched[0][0]
+        for path in (source.summary_path, source.keyframe_path)
     ):
         raise ValueError(
             "Arena geometry must use the recording-level video and sidecars "
             "from the recording's cams directory."
         )
-    expected_summary = camera_dir / f"{source.video_path.stem}_external_summary.json"
-    expected_keyframes = camera_dir / f"{source.video_path.stem}_keyframe.json"
-    if source.summary_path != expected_summary:
+    camera_dir, summary_name, keyframe_name = matched[0]
+    if source.summary_path != camera_dir / summary_name:
         raise ValueError("Arena-geometry summary must match the source-video basename.")
-    if source.keyframe_path != expected_keyframes:
+    if source.keyframe_path != camera_dir / keyframe_name:
         raise ValueError(
             "Arena-geometry keyframe summary must match the source-video basename."
         )
