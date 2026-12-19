@@ -243,7 +243,7 @@ def _array_digest(values: np.ndarray) -> str:
     return digest.hexdigest()
 
 
-def _candidate_frame_reference_extent(
+def acquisition_frame_behind_source_camera_frame(
     root: Any,
     candidate_authority: Mapping[str, Any],
 ) -> dict[str, str] | None:
@@ -283,10 +283,17 @@ def _candidate_frame_reference_extent(
     except (KeyError, TypeError, ValueError):
         return None
     endpoint = source_frame.endpoint
+    try:
+        candidate_digest = _sha256_hex(
+            candidate_authority.get("record_sha256"),
+            label="candidate source-camera pixel frame digest",
+        )
+    except (TypeError, ValueError):
+        return None
     if endpoint.record_ref != record_ref or _sha256_hex(
         endpoint.record_sha256,
         label="source-camera pixel frame digest",
-    ) != candidate_authority.get("record_sha256"):
+    ) != candidate_digest:
         return None
     return {
         "record_ref": str(acquisition.record_ref),
@@ -389,7 +396,7 @@ def _detection_snapshot(
     if pixel_authority != expected_authority and (
         pixel_authority is None
         or pixel_authority
-        != _candidate_frame_reference_extent(root, expected_authority)
+        != acquisition_frame_behind_source_camera_frame(root, expected_authority)
     ):
         raise ValueError(
             "Detection source and comparison candidates do not share the exact "

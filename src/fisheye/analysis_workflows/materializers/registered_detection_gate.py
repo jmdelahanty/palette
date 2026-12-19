@@ -21,6 +21,9 @@ import zarr
 from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
     PALETTE_CANDIDATE_KIND,
 )
+from fisheye.analysis_workflows.materializers.arena_geometry_comparison import (
+    acquisition_frame_behind_source_camera_frame,
+)
 from fisheye.analysis_workflows.materializers.arena_geometry_selection import (
     MANUAL_PALETTE_SELECTION_RECORD_SCHEMA_VERSION,
     SELECTION_RECORD_SCHEMA_VERSION,
@@ -398,10 +401,28 @@ def build_registered_detection_gate_plan(
             or source["source_pixel_frame_record_sha256"]
             != selection["pixel_frame_record_sha256"]
         ):
-            raise ValueError(
-                "Modern boundary-aware geometry and detection source do not share "
-                "the exact persisted source-camera pixel authority."
+            # A detect run assembled from a clip collection binds the
+            # acquisition camera frame; the selected geometry binds the
+            # continuous source-camera frame built on it. Accept only that
+            # exact, verified link (see arena_geometry_comparison).
+            linked = acquisition_frame_behind_source_camera_frame(
+                root,
+                {
+                    "record_ref": selection["pixel_frame_record_ref"],
+                    "record_sha256": selection["pixel_frame_record_sha256"],
+                },
             )
+            observed = {
+                "record_ref": source["source_pixel_frame_record_ref"],
+                "record_sha256": str(
+                    source["source_pixel_frame_record_sha256"] or ""
+                ).removeprefix("sha256:"),
+            }
+            if linked is None or observed != linked:
+                raise ValueError(
+                    "Modern boundary-aware geometry and detection source do not "
+                    "share the exact persisted source-camera pixel authority."
+                )
     outer = _effective_shard_rows(shard_rows, inner_rows)
     identity = {
         "algorithm_version": GATE_ALGORITHM_VERSION,
