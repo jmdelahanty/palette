@@ -99,6 +99,39 @@ def subject_mask_publication_memory_gb(ncores: int) -> tuple[float, int]:
     return round(total, 2), max(1, int(math.ceil(total / workers)))
 
 
+# Recording-level subject-mask finalization (published_core_layout_v1 drafts).
+# Measured on the workstation (not on a cluster node), 2026-12-19, for a
+# 181,254-row, 4-component, 384x384 recording with 16 process-shard workers:
+# summed proportional set size (PSS) of the job's process tree peaked at
+# 24.0 GB (summed RSS 26.9 GB). The non-worker processes (launcher, pipeline
+# wrapper, finalizer driver) held 1.2 GB together; the largest worker held
+# 1.83 GB, which includes its buffered 1824-row masks_roi shard band (1.07 GB
+# of uint8 for 4 components). The estimate charges every worker the largest
+# worker's peak, adds 25% headroom and divides the total over the slots (LSF
+# rusage is per slot). Re-measure on a cluster node before tightening.
+SUBJECT_MASK_FINALIZATION_MEASURED_PARENT_GB = 1.2
+SUBJECT_MASK_FINALIZATION_MEASURED_WORKER_GB = 1.83
+SUBJECT_MASK_FINALIZATION_MEMORY_HEADROOM = 1.25
+SUBJECT_MASK_FINALIZATION_WORKERS = 16
+
+
+def subject_mask_finalization_memory_gb(ncores: int) -> tuple[float, int]:
+    """Return (estimated job total GB, per-slot mem_gb) for ``ncores`` workers."""
+
+    workers = max(1, int(ncores))
+    total = (
+        SUBJECT_MASK_FINALIZATION_MEASURED_PARENT_GB
+        + workers * SUBJECT_MASK_FINALIZATION_MEASURED_WORKER_GB
+    ) * SUBJECT_MASK_FINALIZATION_MEMORY_HEADROOM
+    return round(total, 2), max(1, int(math.ceil(total / workers)))
+
+
+DEFAULT_SUBJECT_MASK_FINALIZATION_RESOURCES = LsfResources(
+    queue="short",
+    ncores=SUBJECT_MASK_FINALIZATION_WORKERS,
+    mem_gb=subject_mask_finalization_memory_gb(SUBJECT_MASK_FINALIZATION_WORKERS)[1],
+)
+
 SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS = 1
 
 DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES = LsfResources(
@@ -1597,9 +1630,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         mask_inference_resources=LsfResources(
             queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
         ),
-        mask_finalization_resources=LsfResources(queue="short", ncores=16, mem_gb=32),
+        mask_finalization_resources=DEFAULT_SUBJECT_MASK_FINALIZATION_RESOURCES,
         mask_batch_size=args.batch_size_sm,
-        mask_finalize_num_workers=16,
+        mask_finalize_num_workers=SUBJECT_MASK_FINALIZATION_WORKERS,
         model_coverage_class=args.mask_model_coverage_class,
         model_component_coverage_key=args.mask_model_component_coverage_key,
         model_label_schema_id=args.mask_model_label_schema_id,

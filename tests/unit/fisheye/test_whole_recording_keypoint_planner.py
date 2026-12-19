@@ -1323,6 +1323,23 @@ def test_subject_mask_publication_memory_formula() -> None:
         assert per_slot * cores >= total
 
 
+def test_subject_mask_finalization_memory_follows_the_measurement(
+    monkeypatch,
+) -> None:
+    # Workstation-measured published-layout finalization: 1.2 GB of
+    # non-worker processes plus 1.83 GB per worker (largest worker), x 1.25.
+    estimate = analysis_planner.subject_mask_finalization_memory_gb
+    assert estimate(16) == (round((1.2 + 16 * 1.83) * 1.25, 2), 3)
+    for cores in (1, 2, 4, 8, 12, 16, 24, 32):
+        total, per_slot = estimate(cores)
+        assert per_slot * cores >= total
+    defaults = _cli_publication_resources(monkeypatch, [])
+    assert defaults["mask_finalization_resources"] == LsfResources(
+        queue="short", ncores=16, mem_gb=estimate(16)[1]
+    )
+    assert defaults["mask_finalize_num_workers"] == 16
+
+
 def test_mask_finalization_and_publication_pin_native_threads(
     tmp_path: Path, monkeypatch
 ) -> None:
