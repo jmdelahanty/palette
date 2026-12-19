@@ -56,7 +56,10 @@ from ..refinement.keypoint_quality import (
     select_head_triangle_points,
 )
 from ..registry.db import Registry, RegistryPaths
-from fisheye.shared.keypoint_review_state import write_keypoint_review_status
+from fisheye.shared.keypoint_review_state import (
+    declared_full_frame_size_parts,
+    write_keypoint_review_status,
+)
 
 
 _DEFAULT_LABELS = ("swim_bladder", "eye_left", "eye_right")
@@ -179,52 +182,8 @@ def _total_keypoints(refined: zarr.Group) -> int:
     return 0
 
 
-def _as_positive_int(value: object) -> Optional[int]:
-    try:
-        ivalue = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return ivalue if ivalue > 0 else None
-
-
 def _resolve_full_frame_dimensions(root: zarr.Group) -> tuple[int, int]:
-    raw = root.get("raw_video")
-    if raw is not None and "images_full" in raw:
-        full = raw["images_full"]
-        return int(full.shape[1]), int(full.shape[2])
-
-    width = (
-        _as_positive_int(root.attrs.get("width"))
-        or _as_positive_int(root.attrs.get("video_width"))
-        or _as_positive_int(root.attrs.get("palette_video_width"))
-        or _as_positive_int(root.attrs.get("source_full_width"))
-        or _as_positive_int(root.attrs.get("source_video_width"))
-    )
-    height = (
-        _as_positive_int(root.attrs.get("height"))
-        or _as_positive_int(root.attrs.get("video_height"))
-        or _as_positive_int(root.attrs.get("palette_video_height"))
-        or _as_positive_int(root.attrs.get("source_full_height"))
-        or _as_positive_int(root.attrs.get("source_video_height"))
-    )
-
-    if raw is not None:
-        original_resolution = raw.attrs.get("original_resolution")
-        if isinstance(original_resolution, (list, tuple, np.ndarray)) and len(original_resolution) == 2:
-            res_h = _as_positive_int(original_resolution[0])
-            res_w = _as_positive_int(original_resolution[1])
-            if height is None and res_h is not None:
-                height = res_h
-            if width is None and res_w is not None:
-                width = res_w
-
-        if "images_ds" in raw and (height is None or width is None):
-            ds = raw["images_ds"]
-            if height is None:
-                height = _as_positive_int(ds.shape[1])
-            if width is None:
-                width = _as_positive_int(ds.shape[2])
-
+    height, width = declared_full_frame_size_parts(root)
     return int(height or 640), int(width or 640)
 
 
