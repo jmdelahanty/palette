@@ -24,6 +24,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--shard-rows", type=int, default=131_072)
     parser.add_argument("--scratch-root", type=Path, default=None)
     parser.add_argument("--copy-backend", choices=("python", "rsync"), default="python")
+    parser.add_argument(
+        "--gate-margin-mm",
+        type=float,
+        default=None,
+        help=(
+            "Gate on the selected acquisition candidate's physical inner rim "
+            "widened by this many millimetres (rig camera scale). Omit for the "
+            "candidate's own valid_detection_region."
+        ),
+    )
+    parser.add_argument(
+        "--rim-observation",
+        type=Path,
+        default=None,
+        help="Explicit rim observation file bound by the candidate's SHA-256.",
+    )
     parser.add_argument("--apply", action="store_true")
     return parser
 
@@ -37,6 +53,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_run=args.output_run,
         inner_rows=args.inner_rows,
         shard_rows=args.shard_rows,
+        margin_mm=args.gate_margin_mm,
+        rim_observation_path=args.rim_observation,
     )
     result = {
         "status": "planned",
@@ -49,6 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "inner_rows": plan.inner_rows,
         "shard_rows": plan.shard_rows,
     }
+    if plan.gate_margin is not None:
+        result["gate_margin"] = dict(plan.gate_margin)
     if args.apply:
         scratch = args.scratch_root or Path(tempfile.gettempdir()) / "palette_geometry"
         result = publish_registered_detection_gate(

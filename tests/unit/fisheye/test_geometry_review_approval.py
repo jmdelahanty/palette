@@ -145,6 +145,7 @@ def _build_request(
     monkeypatch: pytest.MonkeyPatch,
     *,
     selected: str = "palette",
+    gate_margin_mm: float | None = None,
 ) -> approval.GeometryReviewApprovalRequest:
     zarr_path = tmp_path / "recording_analysis.zarr"
     zarr_path.mkdir(exist_ok=True)
@@ -224,6 +225,11 @@ def _build_request(
         reviewed_at_utc="2026-08-14T12:00:00Z",
         decision_reason="Palette follows the visible operational boundary better.",
         palette_commit="a" * 40,
+        **(
+            {"registered_gate_margin_mm": gate_margin_mm}
+            if gate_margin_mm is not None
+            else {}
+        ),
     )
 
 
@@ -557,3 +563,129 @@ def test_apply_sequence_preserves_raw_detection_authority(
     assert result["status"] == "complete"
     assert result["raw_detections_mutated"] is False
     assert result["source_detection_binding_unchanged"] is True
+
+
+def test_gate_margin_request_is_versioned_and_changes_gate_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain = _build_request(tmp_path, monkeypatch, selected="acquisition")
+    margin = _build_request(
+        tmp_path, monkeypatch, selected="acquisition", gate_margin_mm=1.5
+    )
+
+    assert plain.payload["schema_version"] == 1
+    assert "registered_gate" not in plain.payload["identity"]
+    assert "registered_gate_margin_mm" not in plain.payload["pipeline"]
+    assert approval.request_gate_margin_mm(plain) is None
+    assert margin.payload["schema_version"] == 2
+    assert margin.payload["identity"]["registered_gate"]["margin_mm"] == 1.5
+    assert margin.payload["identity"]["registered_gate"]["unit"] == "mm"
+    assert margin.payload["pipeline"]["registered_gate_margin_mm"] == 1.5
+    assert approval.request_gate_margin_mm(margin) == 1.5
+    assert margin.gate_run != plain.gate_run
+    assert margin.request_id != plain.request_id
+    assert approval.validate_geometry_review_approval_request(margin.payload) == margin
+
+    tampered = {
+        **margin.payload,
+        "pipeline": {**margin.payload["pipeline"], "registered_gate_margin_mm": 2.0},
+    }
+    with pytest.raises(approval.GeometryReviewApprovalError, match="pipeline"):
+        approval.validate_geometry_review_approval_request(tampered)
+    downgraded = {**margin.payload, "schema_version": 1}
+    with pytest.raises(approval.GeometryReviewApprovalError, match="version-1"):
+        approval.validate_geometry_review_approval_request(downgraded)
+    with pytest.raises(approval.GeometryReviewApprovalError, match="acquisition"):
+        _build_request(tmp_path, monkeypatch, selected="palette", gate_margin_mm=1.5)
+    with pytest.raises(approval.GeometryReviewApprovalError, match="non-negative"):
+        _build_request(
+            tmp_path, monkeypatch, selected="acquisition", gate_margin_mm=-1.0
+        )
+
+    plan = build_geometry_review_approval_workflow(
+        margin,
+        request_path=tmp_path / "request.json",
+        palette_repo=tmp_path / "palette-deployment",
+        run_root=tmp_path / "operations" / margin.request_id,
+    )
+    assert plan.workflow.metadata["registered_gate_margin_mm"] == 1.5
+    quality = [
+        job for job in plan.workflow.jobs if job.metadata["stage"] == "detect_quality"
+    ][0]
+    index = quality.command.index("--registered-gate-run")
+    assert quality.command[index + 1] == margin.gate_run
+    plain_plan = build_geometry_review_approval_workflow(
+        plain,
+        request_path=tmp_path / "request.json",
+        palette_repo=tmp_path / "palette-deployment",
+        run_root=tmp_path / "operations" / plain.request_id,
+    )
+    assert "registered_gate_margin_mm" not in plain_plan.workflow.metadata
+
+
+def test_apply_passes_the_frozen_margin_to_the_gate_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _build_request(
+        tmp_path, monkeypatch, selected="acquisition", gate_margin_mm=1.5
+    )
+    seen: dict[str, object] = {}
+    gate_plan = SimpleNamespace(
+        output_run=request.gate_run, gate_margin={"margin_mm": 1.5}
+    )
+    monkeypatch.setattr(apply_approval, "_git_commit", lambda _repo: "a" * 40)
+    monkeypatch.setattr(
+        apply_approval, "verify_geometry_review_registry_precondition", lambda _r: None
+    )
+    monkeypatch.setattr(
+        apply_approval,
+        "revalidate_geometry_review_approval_sources",
+        lambda _r: SimpleNamespace(
+            candidate_id="arena-geometry-palette-reviewed",
+            candidate_record_sha256="4" * 64,
+        ),
+    )
+    monkeypatch.setattr(apply_approval, "_conflicting_selection", lambda *_a, **_k: None)
+    for name in (
+        "publish_arena_geometry_candidate",
+        "publish_arena_geometry_comparison",
+        "publish_arena_geometry_selection",
+        "publish_registered_detection_gate",
+    ):
+        monkeypatch.setattr(apply_approval, name, lambda *_a, **_k: {"status": "ok"})
+    monkeypatch.setattr(
+        apply_approval,
+        "build_arena_geometry_comparison_plan",
+        lambda *_a, **_k: SimpleNamespace(
+            comparison_id="comparison-1", comparison_record_sha256="5" * 64
+        ),
+    )
+    monkeypatch.setattr(
+        apply_approval,
+        "build_arena_geometry_selection_plan",
+        lambda *_a, **_k: SimpleNamespace(
+            selection_id="selection-1", selection_record_sha256="6" * 64
+        ),
+    )
+
+    def build_gate(*_a, **kwargs):
+        seen.update(kwargs)
+        return gate_plan
+
+    monkeypatch.setattr(apply_approval, "build_registered_detection_gate_plan", build_gate)
+    monkeypatch.setattr(apply_approval, "open_zarr_root", lambda *_a, **_k: _Root())
+    monkeypatch.setattr(
+        apply_approval,
+        "detection_source_binding",
+        lambda *_a, **_k: request.payload["identity"]["detection_source"],
+    )
+    result = apply_approval.apply_geometry_review_approval(
+        request,
+        palette_repo=tmp_path / "palette",
+        scratch_root=tmp_path / "scratch",
+        apply=True,
+    )
+    assert seen["margin_mm"] == 1.5
+    assert seen["output_run"] == request.gate_run
+    assert result["gate_margin_mm"] == 1.5
+    assert result["gate_margin"] == {"margin_mm": 1.5}

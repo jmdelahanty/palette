@@ -169,9 +169,10 @@ class WholeVideoDetectionCohortPlan:
     crop_outputs: tuple[CropSnapshotFragmentOutputs, ...]
     max_concurrent: int
     lsf_workflow: LsfWorkflow
+    max_detections_per_frame: int | None = None
 
     def to_json(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": PLAN_SCHEMA,
             "run_label": self.run_label,
             "workflow_id": self.workflow_id,
@@ -205,6 +206,9 @@ class WholeVideoDetectionCohortPlan:
             },
             "lsf_workflow": self.lsf_workflow.to_json(),
         }
+        if self.max_detections_per_frame is not None:
+            payload["max_detections_per_frame"] = self.max_detections_per_frame
+        return payload
 
 
 def _recording_dir_for_zarr(zarr_path: Path) -> Path:
@@ -702,14 +706,26 @@ def build_plan(
     registered_gate_requirement: str = "off",
     registered_gate_run: str | None = None,
     selection_policy_id: str = "manual_review_only_v1",
+    max_detections_per_frame: int | None = None,
 ) -> WholeVideoDetectionCohortPlan:
-    """Resolve registry targets/model and build one immutable array plan."""
+    """Resolve registry targets/model and build one immutable array plan.
+
+    ``max_detections_per_frame`` overrides the detect config's ``max_det`` for
+    every work unit (recorded in each artifact's provenance).  Unset keeps the
+    config value and today's plan bytes.  Note that ungated detect quality
+    labels every row of a frame holding more rows than the expected subject
+    count as over-expected; keep several boxes only with a gate-aware quality.
+    """
 
     resolved_registry = registry_path.expanduser().resolve()
     resolved_repo = repo.expanduser().resolve()
     resolved_run_root = run_root.expanduser().resolve()
     if int(max_concurrent) <= 0:
         raise ValueError("max_concurrent must be positive.")
+    if max_detections_per_frame is not None and (
+        type(max_detections_per_frame) is not int or max_detections_per_frame <= 0
+    ):
+        raise ValueError("max_detections_per_frame must be a positive exact integer.")
     if type(include_postprocess) is not bool:
         raise TypeError("include_postprocess must be an exact bool.")
     if type(include_crop) is not bool:
@@ -859,6 +875,7 @@ def build_plan(
                 ),
                 detect_array_concurrency=int(max_concurrent),
                 recording_frame_index=target.recording_frame_index,
+                max_detections_per_frame=max_detections_per_frame,
             )
         )
     cohort = build_native_detection_cohort_fragment(
@@ -1059,6 +1076,7 @@ def build_plan(
             sum(len(item.target.work_units) for item in targets),
         ),
         lsf_workflow=workflow,
+        max_detections_per_frame=max_detections_per_frame,
     )
 
 
@@ -1123,6 +1141,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--detection-set-id", required=True)
     parser.add_argument("--detection-run-id", required=True)
     parser.add_argument("--max-concurrent", type=int, default=8)
+    parser.add_argument(
+        "--max-detections-per-frame",
+        type=int,
+        default=None,
+        help=(
+            "Override the detect config's max_det for every work unit "
+            "(default: config value, today's plan bytes)."
+        ),
+    )
     parser.add_argument("--include-postprocess", action="store_true")
     parser.add_argument("--include-crop", action="store_true")
     parser.add_argument(
@@ -1171,6 +1198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         registered_gate_requirement=args.registered_gate_requirement,
         registered_gate_run=args.registered_gate_run,
         selection_policy_id=args.selection_policy_id,
+        max_detections_per_frame=args.max_detections_per_frame,
     )
     result = (
         apply_plan(plan, submit_host=args.submit_host)

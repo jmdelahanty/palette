@@ -446,7 +446,12 @@ LEGACY_PLAN_GOLDEN_SHA256 = {
     # 2 cores / 30 GB (measured use). Only the resource request in the LSF
     # plan differs from the previous golden bytes.
     "raw": "3093b18f5a6004592b82c2b5c2ccc1a4ae1fbc6479c941c2d1a148d3882de537",
-    "geometry_required": "a7afc1bcb2b07d99576ff2d86faaaa7d788836a3bb5d63ddcb6d62ce893d8691",
+    # 2026-12-19: with a required exact gate the detect-quality command now
+    # carries "--registered-gate-run gate_v1" so rows outside the gate are
+    # excluded before per-frame counting. That argument is the only change;
+    # the ungated "raw" variant is byte-identical. Previous digest:
+    # a7afc1bcb2b07d99576ff2d86faaaa7d788836a3bb5d63ddcb6d62ce893d8691
+    "geometry_required": "7ca80a1a297ae4b3e60471b2ec21624ef51268c793932bc23aaacdf3856c75af",
 }
 
 
@@ -455,6 +460,7 @@ def _legacy_plan_bundle_digest(
     monkeypatch: pytest.MonkeyPatch,
     *,
     variant: str,
+    max_detections_per_frame: int | None = None,
 ) -> str:
     import hashlib
 
@@ -507,6 +513,11 @@ def _legacy_plan_bundle_digest(
         path_contains="goodbatbadbat",
         max_concurrent=4,
         **gate,
+        **(
+            {"max_detections_per_frame": max_detections_per_frame}
+            if max_detections_per_frame is not None
+            else {}
+        ),
     )
     materialize_plan_bundle(plan)
     digest = hashlib.sha256()
@@ -526,3 +537,66 @@ def test_legacy_whole_video_plan_bundle_bytes_are_preserved(
         _legacy_plan_bundle_digest(tmp_path, monkeypatch, variant=variant)
         == LEGACY_PLAN_GOLDEN_SHA256[variant]
     )
+
+
+def test_max_detections_per_frame_changes_only_the_detect_work_units(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    default_root = tmp_path / "default"
+    several_root = tmp_path / "several"
+    default_root.mkdir()
+    several_root.mkdir()
+    _legacy_plan_bundle_digest(default_root, monkeypatch, variant="raw")
+    _legacy_plan_bundle_digest(
+        several_root, monkeypatch, variant="raw", max_detections_per_frame=3
+    )
+
+    def load(root: Path, name: str) -> object:
+        text = (root / "run" / name).read_text(encoding="utf-8")
+        return json.loads(text.replace(str(root.resolve()), "<TMP>"))
+
+    plan = load(several_root, "plan.json")
+    assert plan.pop("max_detections_per_frame") == 3
+    commands = [
+        task["command"]
+        for job in plan["lsf_workflow"]["jobs"]
+        for task in (job.get("execution_group") or {}).get("tasks", [])
+    ]
+    assert commands and all(
+        command[command.index("--max-det") + 1] == "3" for command in commands
+    )
+
+    def strip(value: object) -> object:
+        if isinstance(value, dict):
+            return {
+                key: strip(item)
+                for key, item in value.items()
+                if key != "max_detections_per_frame"
+            }
+        if isinstance(value, list):
+            out = []
+            skip = False
+            for item in value:
+                if skip:
+                    skip = False
+                    continue
+                if item == "--max-det":
+                    skip = True
+                    continue
+                out.append(strip(item))
+            return out
+        if isinstance(value, str) and " --max-det 3" in value:
+            return value.replace(" --max-det 3", "")
+        return value
+
+    assert strip(plan) == load(default_root, "plan.json")
+    assert strip(load(several_root, "lsf_plan.json")) == load(
+        default_root, "lsf_plan.json"
+    )
+    with pytest.raises(ValueError, match="max_detections_per_frame"):
+        _legacy_plan_bundle_digest(
+            tmp_path / "bad", monkeypatch, variant="raw", max_detections_per_frame=0
+        )

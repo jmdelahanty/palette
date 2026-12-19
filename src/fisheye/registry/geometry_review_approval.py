@@ -34,6 +34,11 @@ from fisheye.analysis_workflows.materializers.arena_geometry_fit_review import (
     FIT_REVIEW_RUN_SCHEMA_ID,
     FIT_REVIEW_RUNS_PARENT,
 )
+from fisheye.analysis_workflows.materializers.registered_detection_gate_margin import (
+    CAMERA_SCALE_SOURCE,
+    MARGIN_BASE_CIRCLE,
+    normalize_margin_mm,
+)
 from fisheye.shared.coordinate_frame_record import array_values_sha256
 from fisheye.shared.crop_defaults import DEFAULT_ZEBRAFISH_CROP_SIZE_PX
 from fisheye.shared.detection_tables import (
@@ -53,6 +58,9 @@ from .geometry_review import GeometryReviewRegistryError, load_geometry_review_q
 
 APPROVAL_REQUEST_SCHEMA_ID = "palette.geometry_review_approval_request"
 APPROVAL_REQUEST_SCHEMA_VERSION = 1
+# Version 2 is written only when the request carries a millimetre gate margin;
+# requests without one keep version-1 bytes and identities.
+APPROVAL_REQUEST_MARGIN_SCHEMA_VERSION = 2
 APPROVAL_CHOICES = frozenset({"palette", "acquisition"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -532,6 +540,7 @@ def build_geometry_review_approval_request(
     palette_commit: str,
     crop_roi_width: int = DEFAULT_ZEBRAFISH_CROP_SIZE_PX,
     crop_roi_height: int = DEFAULT_ZEBRAFISH_CROP_SIZE_PX,
+    registered_gate_margin_mm: float | None = None,
 ) -> GeometryReviewApprovalRequest:
     """Build one exact request without writing the registry or analysis Zarr."""
 
@@ -643,21 +652,30 @@ def build_geometry_review_approval_request(
     }
     if int(crop_roi_width) <= 0 or int(crop_roi_height) <= 0:
         raise GeometryReviewApprovalError("Crop ROI dimensions must be positive.")
+    margin_mm: float | None = None
+    if registered_gate_margin_mm is not None:
+        try:
+            margin_mm = normalize_margin_mm(registered_gate_margin_mm)
+        except ValueError as exc:
+            raise GeometryReviewApprovalError(str(exc)) from exc
+        if choice != "acquisition":
+            raise GeometryReviewApprovalError(
+                "A millimetre gate margin needs the acquisition candidate: only it "
+                "carries the physical inner rim and the rig camera scale."
+            )
+        identity["registered_gate"] = _registered_gate_identity(margin_mm)
     identity_digest = _sha256(identity)
     request_id = f"geometry_review_approval_{identity_digest[:24]}"
     suffix = identity_digest[:20]
-    pipeline = {
-        "gate_run": f"registered_detection_gate_review_{suffix}",
-        "quality_run": f"detect_quality_geometry_review_{suffix}",
-        "refined_run": f"refined_detect_geometry_review_{suffix}",
-        "crop_run": f"crop_geometry_review_{suffix}",
-        "registered_gate_requirement": "required",
-        "selection_policy_id": MANUAL_REVIEW_POLICY_ID,
-    }
+    pipeline = _expected_pipeline(suffix, margin_mm)
     payload = _canonical(
         {
             "schema_id": APPROVAL_REQUEST_SCHEMA_ID,
-            "schema_version": APPROVAL_REQUEST_SCHEMA_VERSION,
+            "schema_version": (
+                APPROVAL_REQUEST_SCHEMA_VERSION
+                if margin_mm is None
+                else APPROVAL_REQUEST_MARGIN_SCHEMA_VERSION
+            ),
             "request_id": request_id,
             "identity": identity,
             "pipeline": pipeline,
@@ -670,6 +688,36 @@ def build_geometry_review_approval_request(
     )
 
 
+def _registered_gate_identity(margin_mm: float) -> dict[str, Any]:
+    return {
+        "margin_mm": float(margin_mm),
+        "unit": "mm",
+        "base_circle": MARGIN_BASE_CIRCLE,
+        "camera_scale_source": CAMERA_SCALE_SOURCE,
+    }
+
+
+def _expected_pipeline(suffix: str, margin_mm: float | None) -> dict[str, Any]:
+    pipeline: dict[str, Any] = {
+        "gate_run": f"registered_detection_gate_review_{suffix}",
+        "quality_run": f"detect_quality_geometry_review_{suffix}",
+        "refined_run": f"refined_detect_geometry_review_{suffix}",
+        "crop_run": f"crop_geometry_review_{suffix}",
+        "registered_gate_requirement": "required",
+        "selection_policy_id": MANUAL_REVIEW_POLICY_ID,
+    }
+    if margin_mm is not None:
+        pipeline["registered_gate_margin_mm"] = float(margin_mm)
+    return pipeline
+
+
+def request_gate_margin_mm(request: GeometryReviewApprovalRequest) -> float | None:
+    """Return the frozen gate margin in millimetres, or None for version 1."""
+
+    value = request.payload["pipeline"].get("registered_gate_margin_mm")
+    return None if value is None else float(value)
+
+
 def validate_geometry_review_approval_request(
     payload: Mapping[str, Any],
 ) -> GeometryReviewApprovalRequest:
@@ -678,10 +726,11 @@ def validate_geometry_review_approval_request(
         raise GeometryReviewApprovalError(
             "Approval request is not canonical JSON data."
         )
-    if (
-        payload.get("schema_id") != APPROVAL_REQUEST_SCHEMA_ID
-        or payload.get("schema_version") != APPROVAL_REQUEST_SCHEMA_VERSION
-    ):
+    schema_version = payload.get("schema_version")
+    if payload.get("schema_id") != APPROVAL_REQUEST_SCHEMA_ID or schema_version not in {
+        APPROVAL_REQUEST_SCHEMA_VERSION,
+        APPROVAL_REQUEST_MARGIN_SCHEMA_VERSION,
+    }:
         raise GeometryReviewApprovalError("Unsupported approval request schema.")
     identity = payload.get("identity")
     pipeline = payload.get("pipeline")
@@ -709,14 +758,29 @@ def validate_geometry_review_approval_request(
             "decision.reviewed_at_utc is not canonical UTC."
         )
     suffix = identity_digest[:20]
-    expected_pipeline = {
-        "gate_run": f"registered_detection_gate_review_{suffix}",
-        "quality_run": f"detect_quality_geometry_review_{suffix}",
-        "refined_run": f"refined_detect_geometry_review_{suffix}",
-        "crop_run": f"crop_geometry_review_{suffix}",
-        "registered_gate_requirement": "required",
-        "selection_policy_id": MANUAL_REVIEW_POLICY_ID,
-    }
+    registered_gate = identity.get("registered_gate")
+    margin_mm: float | None = None
+    if schema_version == APPROVAL_REQUEST_SCHEMA_VERSION:
+        if registered_gate is not None:
+            raise GeometryReviewApprovalError(
+                "A version-1 approval request cannot carry a gate margin."
+            )
+    else:
+        if not isinstance(registered_gate, Mapping):
+            raise GeometryReviewApprovalError(
+                "A version-2 approval request requires its gate margin."
+            )
+        try:
+            margin_mm = normalize_margin_mm(registered_gate.get("margin_mm"))
+        except ValueError as exc:
+            raise GeometryReviewApprovalError(str(exc)) from exc
+        if dict(registered_gate) != _registered_gate_identity(margin_mm):
+            raise GeometryReviewApprovalError("Approval gate margin identity disagrees.")
+        if decision.get("selected_candidate_kind") != "acquisition":
+            raise GeometryReviewApprovalError(
+                "A gate margin is only valid with the acquisition candidate."
+            )
+    expected_pipeline = _expected_pipeline(suffix, margin_mm)
     if dict(pipeline) != expected_pipeline:
         raise GeometryReviewApprovalError("Approval pipeline identity disagrees.")
     return GeometryReviewApprovalRequest(
@@ -874,6 +938,7 @@ __all__ = [
     "detection_source_binding",
     "load_geometry_review_approval_request",
     "persist_geometry_review_approval_request",
+    "request_gate_margin_mm",
     "revalidate_geometry_review_approval_sources",
     "validate_geometry_review_approval_request",
     "verify_geometry_review_registry_precondition",

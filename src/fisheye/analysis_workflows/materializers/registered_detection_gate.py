@@ -24,6 +24,13 @@ from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
 from fisheye.analysis_workflows.materializers.arena_geometry_comparison import (
     acquisition_frame_behind_source_camera_frame,
 )
+from fisheye.analysis_workflows.materializers.registered_detection_gate_margin import (
+    build_gate_margin_record,
+    margin_gate_geometry,
+    normalize_margin_mm,
+    resolve_rim_observation_camera_scale,
+    selected_acquisition_candidate_record,
+)
 from fisheye.analysis_workflows.materializers.arena_geometry_selection import (
     MANUAL_PALETTE_SELECTION_RECORD_SCHEMA_VERSION,
     SELECTION_RECORD_SCHEMA_VERSION,
@@ -65,6 +72,11 @@ GATE_RUN_SCHEMA_ID = "palette.registered_detection_gate_run"
 GATE_RUN_SCHEMA_VERSION = 1
 GATE_RUNS_PARENT = "detection_gate_runs"
 GATE_ALGORITHM_VERSION = 1
+# A millimetre-margin gate is a distinct persisted grammar: the circle is the
+# selected physical inner rim widened by ``gate_margin``, not the candidate's
+# own valid_detection_region.  Gates without a margin keep version 1 bytes.
+GATE_MARGIN_RUN_SCHEMA_VERSION = 2
+GATE_MARGIN_ALGORITHM_VERSION = 2
 GATE_PUBLISH_SCHEMA_ID = "palette.registered_detection_gate_publish"
 GATE_POLICY = "selected_geometry_instance_key_gate_v1"
 GATE_POLICY_ATTR = "registered_detection_gate_policy"
@@ -100,6 +112,7 @@ class RegisteredDetectionGatePlan:
     shard_rows: int
     run_provenance: Mapping[str, Any]
     allow_selector_ineligible_source: bool = False
+    gate_margin: Mapping[str, Any] | None = None
 
 
 def _canonical_copy(value: Any) -> Any:
@@ -373,9 +386,24 @@ def build_registered_detection_gate_plan(
     inner_rows: int = DEFAULT_INNER_ROWS,
     shard_rows: int = DEFAULT_SHARD_ROWS,
     allow_selector_ineligible_source: bool = False,
+    margin_mm: float | None = None,
+    rim_observation_path: str | Path | None = None,
+    camera_scale: Mapping[str, Any] | None = None,
 ) -> RegisteredDetectionGatePlan:
+    """Plan one gate; ``margin_mm`` widens the physical inner rim (see margin module).
+
+    ``camera_scale`` is only for rebuilding an existing margin gate from its
+    persisted, already verified scale; new margin gates read the scale from
+    the selected candidate's rim observation (``rim_observation_path`` or the
+    recording folder).
+    """
+
     if type(allow_selector_ineligible_source) is not bool:
         raise TypeError("allow_selector_ineligible_source must be an exact bool.")
+    if margin_mm is None and (
+        rim_observation_path is not None or camera_scale is not None
+    ):
+        raise ValueError("A camera scale source is only valid with a gate margin.")
     archive = Path(source_zarr).expanduser().resolve()
     root = open_zarr_root(archive, mode="r")
     source = _source_snapshot(
@@ -424,8 +452,32 @@ def build_registered_detection_gate_plan(
                     "share the exact persisted source-camera pixel authority."
                 )
     outer = _effective_shard_rows(shard_rows, inner_rows)
+    gate_margin: dict[str, Any] | None = None
+    if margin_mm is not None:
+        selected = selection["selection_record"]["selected_candidate"]
+        candidate_record = selected_acquisition_candidate_record(root, selected)
+        scale = (
+            camera_scale
+            if camera_scale is not None
+            else resolve_rim_observation_camera_scale(
+                root,
+                archive,
+                candidate_record,
+                rim_observation_path=rim_observation_path,
+            )
+        )
+        gate_margin = build_gate_margin_record(
+            margin_mm=normalize_margin_mm(margin_mm),
+            selected_candidate=selected,
+            candidate_record=candidate_record,
+            camera_scale=scale,
+        )
     identity = {
-        "algorithm_version": GATE_ALGORITHM_VERSION,
+        "algorithm_version": (
+            GATE_ALGORITHM_VERSION
+            if gate_margin is None
+            else GATE_MARGIN_ALGORITHM_VERSION
+        ),
         "source_group_path": source["group_path"],
         "source_signature": source["source_signature"],
         "selection_run": selection["run_name"],
@@ -433,6 +485,8 @@ def build_registered_detection_gate_plan(
         "inner_rows": int(inner_rows),
         "shard_rows": outer,
     }
+    if gate_margin is not None:
+        identity["gate_margin"] = gate_margin
     generated_name = f"registered_detection_gate_{_payload_sha256(identity)[:20]}"
     run_name = _safe_name(output_run or generated_name, label="output_run")
     provenance = build_writer_run_provenance(
@@ -466,7 +520,21 @@ def build_registered_detection_gate_plan(
         shard_rows=outer,
         run_provenance=provenance,
         allow_selector_ineligible_source=allow_selector_ineligible_source,
+        gate_margin=gate_margin,
     )
+
+
+def _gate_circle(plan: RegisteredDetectionGatePlan) -> tuple[float, float, float]:
+    if plan.gate_margin is not None:
+        center = plan.gate_margin["gate_center_px"]
+        radius = plan.gate_margin["gate_radius_px"]
+    else:
+        geometry = plan.selection_record["selected_candidate"][
+            "valid_detection_region"
+        ]["geometry"]
+        center = geometry["center_px"]
+        radius = geometry["radius_px"]
+    return float(center["x"]), float(center["y"]), float(radius)
 
 
 def _array_digest(array: Any, *, block_rows: int) -> str:
@@ -499,10 +567,17 @@ def _run_attrs(plan: RegisteredDetectionGatePlan) -> dict[str, Any]:
     selection_decision = plan.selection_record["decision"]
     comparison = selection_decision.get("comparison_binding")
     gate = selected["valid_detection_region"]["geometry"]
-    return {
+    margin = plan.gate_margin
+    attrs = {
         "schema_id": GATE_RUN_SCHEMA_ID,
-        "schema_version": GATE_RUN_SCHEMA_VERSION,
-        "algorithm_version": GATE_ALGORITHM_VERSION,
+        "schema_version": (
+            GATE_RUN_SCHEMA_VERSION
+            if margin is None
+            else GATE_MARGIN_RUN_SCHEMA_VERSION
+        ),
+        "algorithm_version": (
+            GATE_ALGORITHM_VERSION if margin is None else GATE_MARGIN_ALGORITHM_VERSION
+        ),
         "artifact_mutability": "immutable_snapshot",
         "source_detection_group_path": plan.source_group_path,
         "source_detection_signature": plan.source_signature,
@@ -543,6 +618,14 @@ def _run_attrs(plan: RegisteredDetectionGatePlan) -> dict[str, Any]:
         "row_shard_rows": plan.shard_rows,
         "run_provenance": _canonical_copy(plan.run_provenance),
     }
+    if margin is not None:
+        # Tolerance beyond the selected candidate's own valid_detection_region.
+        attrs["gate_geometry"] = _canonical_copy(margin_gate_geometry(margin))
+        attrs["additional_palette_tolerance_px"] = float(margin["gate_radius_px"]) - float(
+            margin["replaced_valid_detection_region_radius_px"]
+        )
+        attrs["gate_margin"] = _canonical_copy(margin)
+    return attrs
 
 
 def _materialize_local_gate(plan: RegisteredDetectionGatePlan, path: Path) -> None:
@@ -585,14 +668,7 @@ def _materialize_local_gate(plan: RegisteredDetectionGatePlan, path: Path) -> No
             chunks=(plan.inner_rows, *trailing),
             shards=(plan.shard_rows, *trailing),
         )
-    selected = plan.selection_record["selected_candidate"]
-    geometry = selected["valid_detection_region"]["geometry"]
-    center = geometry["center_px"]
-    cx, cy, radius = (
-        float(center["x"]),
-        float(center["y"]),
-        float(geometry["radius_px"]),
-    )
+    cx, cy, radius = _gate_circle(plan)
     input_group = source["group"]
     key_digest = hashlib.sha256()
     bbox_digest = hashlib.sha256()
@@ -798,6 +874,9 @@ def validate_registered_detection_gate_consumption(
     if attrs.get("source_detection_group_path") != _safe_group_path(source_group_path):
         raise ValueError("Registered gate binds a different detection source path.")
     selection_run = _safe_name(attrs.get("selection_run"), label="selection_run")
+    stored_margin = attrs.get("gate_margin")
+    if stored_margin is not None and not isinstance(stored_margin, Mapping):
+        raise ValueError("Registered gate margin binding is malformed.")
     plan = build_registered_detection_gate_plan(
         archive,
         source_group_path=source_group_path,
@@ -806,6 +885,12 @@ def validate_registered_detection_gate_consumption(
         inner_rows=int(attrs.get("row_chunk_rows") or 0),
         shard_rows=int(attrs.get("row_shard_rows") or 0),
         allow_selector_ineligible_source=allow_selector_ineligible_source,
+        margin_mm=(
+            stored_margin.get("margin_mm") if stored_margin is not None else None
+        ),
+        camera_scale=(
+            stored_margin.get("camera_scale") if stored_margin is not None else None
+        ),
     )
     comparison = plan.selection_record["decision"].get("comparison_binding")
     if require_comparison_bound_selection and (
@@ -863,7 +948,7 @@ def validate_registered_detection_gate_consumption(
         raise ValueError("Registered gate source-row identity is missing or reordered.")
     if frames.shape != expected.shape or inside.shape != expected.shape:
         raise ValueError("Registered gate row coverage is incomplete.")
-    return {
+    evidence: dict[str, Any] = {
         "inside": inside,
         "gate_run": run_name,
         "gate_group_path": path,
@@ -898,6 +983,9 @@ def validate_registered_detection_gate_consumption(
         "ordered_instance_key_coverage_exact": True,
         "source_row_identity_exact": True,
     }
+    if plan.gate_margin is not None:
+        evidence["gate_margin"] = _canonical_copy(plan.gate_margin)
+    return evidence
 
 
 def publish_registered_detection_gate(
@@ -1024,11 +1112,20 @@ def publish_registered_detection_gate(
             },
             activate_run=activate,
             payload_metadata={
-                "algorithm_version": GATE_ALGORITHM_VERSION,
+                "algorithm_version": (
+                    GATE_ALGORITHM_VERSION
+                    if plan.gate_margin is None
+                    else GATE_MARGIN_ALGORITHM_VERSION
+                ),
                 "source_detection_group_path": plan.source_group_path,
                 "source_detection_signature": plan.source_signature,
                 "selection_run": plan.selection_run,
                 "selection_record_sha256": plan.selection_record_sha256,
+                **(
+                    {"gate_margin": _canonical_copy(plan.gate_margin)}
+                    if plan.gate_margin is not None
+                    else {}
+                ),
             },
         )
     final = validate_registered_detection_gate_run(

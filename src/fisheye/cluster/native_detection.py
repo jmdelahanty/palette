@@ -136,10 +136,21 @@ class NativeDetectionFragmentInputs:
     upstream_job_keys: tuple[str, ...] = ()
     required_artifacts: tuple[str, ...] = ()
     recording_frame_index: Path | None = None
+    # None keeps the config's max_det (1) and the historical work-unit command.
+    max_detections_per_frame: int | None = None
 
     def __post_init__(self) -> None:
         if not self.clips:
             raise ValueError("Native detection requires at least one clip artifact.")
+        if self.max_detections_per_frame is not None and (
+            type(self.max_detections_per_frame) is not int
+            or self.max_detections_per_frame <= 0
+        ):
+            raise ValueError("max_detections_per_frame must be a positive exact integer.")
+        if self.max_detections_per_frame is not None and self.resume_existing_artifacts:
+            raise ValueError(
+                "max_detections_per_frame cannot apply to reused detection artifacts."
+            )
         if self.detect_array_concurrency <= 0:
             raise ValueError("detect_array_concurrency must be positive.")
         for name in ("n_frames", "source_width", "source_height"):
@@ -295,6 +306,8 @@ def build_native_detection_fragment(
             )
         if inputs.resume_existing_artifacts:
             command.append("--reuse-existing")
+        if inputs.max_detections_per_frame is not None:
+            command.extend(("--max-det", str(inputs.max_detections_per_frame)))
         tasks.append(
             build_execution_task(
                 run_root=inputs.run_root,
@@ -437,6 +450,11 @@ def build_native_detection_fragment(
             "selector_activation": "atomic_after_canonical_v3_validation",
             "registry_update": False,
             "outputs": outputs.to_json(),
+            **(
+                {"max_detections_per_frame": inputs.max_detections_per_frame}
+                if inputs.max_detections_per_frame is not None
+                else {}
+            ),
         },
     )
     return NativeDetectionWorkflowModule(fragment=fragment, outputs=outputs)

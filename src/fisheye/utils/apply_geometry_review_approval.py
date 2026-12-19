@@ -28,6 +28,7 @@ from fisheye.registry.geometry_review_approval import (
     GeometryReviewApprovalRequest,
     detection_source_binding,
     load_geometry_review_approval_request,
+    request_gate_margin_mm,
     revalidate_geometry_review_approval_sources,
     verify_geometry_review_registry_precondition,
 )
@@ -110,6 +111,9 @@ def apply_geometry_review_approval(
         "gate_run": pipeline["gate_run"],
         "raw_detections_mutated": False,
     }
+    gate_margin_mm = request_gate_margin_mm(request)
+    if gate_margin_mm is not None:
+        result["gate_margin_mm"] = gate_margin_mm
     if not apply:
         result["status"] = "dry_run_validated_prepublication"
         return result
@@ -169,6 +173,7 @@ def apply_geometry_review_approval(
         source_group_path=identity["detection_source"]["group_path"],
         selection_run=selection_plan.selection_id,
         output_run=pipeline["gate_run"],
+        margin_mm=gate_margin_mm,
     )
     gate_result = publish_registered_detection_gate(
         gate_plan,
@@ -200,6 +205,11 @@ def apply_geometry_review_approval(
             ),
             "gate_run": gate_plan.output_run,
             "gate_group_path": (f"analysis/detection_gate_runs/{gate_plan.output_run}"),
+            **(
+                {"gate_margin": dict(gate_plan.gate_margin)}
+                if gate_margin_mm is not None
+                else {}
+            ),
             "source_detection_binding_unchanged": True,
             "raw_detections_mutated": False,
         }

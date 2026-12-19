@@ -189,6 +189,11 @@ def build_geometry_review_approval_workflow(
             "selected_candidate_kind": identity["decision"]["selected_candidate_kind"],
             "source_detection_group_path": detection["group_path"],
             "registered_gate_run": pipeline["gate_run"],
+            **(
+                {"registered_gate_margin_mm": pipeline["registered_gate_margin_mm"]}
+                if "registered_gate_margin_mm" in pipeline
+                else {}
+            ),
             "processing_scope": "geometry_quality_refinement",
             "crop_submission": "deferred",
             "raw_detections_preserved": True,

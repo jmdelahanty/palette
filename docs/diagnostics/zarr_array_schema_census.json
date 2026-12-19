@@ -2360,7 +2360,7 @@
         {
           "dtype": "int8",
           "occurrence_ids": [
-            "schema-writer-de32738e2e0942d6"
+            "schema-writer-1f05b60c0a7f681a"
           ],
           "shape": "(row_count,)"
         },
@@ -4501,7 +4501,7 @@
         {
           "dtype": "uint64",
           "occurrence_ids": [
-            "schema-writer-b3807b0c40d4357b"
+            "schema-writer-3bb5e429cd6d1eae"
           ],
           "shape": "(row_count,)"
         },
@@ -6321,7 +6321,7 @@
         {
           "dtype": "int8",
           "occurrence_ids": [
-            "schema-writer-13f3e425a9eb7eaa"
+            "schema-writer-f91c91b965a603ad"
           ],
           "shape": "(resolved_frame_count,)"
         },
@@ -37383,8 +37383,8 @@
       "dtype_expression": "np.int8",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/detect_quality_collection.py",
-      "line": 1059,
-      "occurrence_id": "schema-writer-13f3e425a9eb7eaa",
+      "line": 1177,
+      "occurrence_id": "schema-writer-f91c91b965a603ad",
       "path_pattern": "<require_runs_parent(write_root, 'detect_quality_runs')>/<output_run>/quality_flags",
       "required": null,
       "shape_expression": "(resolved_frame_count,)",
@@ -37396,7 +37396,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-9dc78bbf816170b5"
+      "writer_site_id": "writer-68f66d72f4f70371"
     },
     {
       "access_pattern": "unclassified",
@@ -37417,8 +37417,8 @@
       "dtype_expression": "np.int8",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/detect_quality_collection.py",
-      "line": 1066,
-      "occurrence_id": "schema-writer-de32738e2e0942d6",
+      "line": 1184,
+      "occurrence_id": "schema-writer-1f05b60c0a7f681a",
       "path_pattern": "<require_runs_parent(write_root, 'detect_quality_runs')>/<output_run>/detection_quality_labels",
       "required": null,
       "shape_expression": "(row_count,)",
@@ -37430,7 +37430,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-ca22f6cf3afba708"
+      "writer_site_id": "writer-3e948b567595a33f"
     },
     {
       "access_pattern": "unclassified",
@@ -37451,8 +37451,8 @@
       "dtype_expression": "np.uint64",
       "dynamic_name": false,
       "file": "src/fisheye/refinement/detect_quality_collection.py",
-      "line": 1073,
-      "occurrence_id": "schema-writer-b3807b0c40d4357b",
+      "line": 1191,
+      "occurrence_id": "schema-writer-3bb5e429cd6d1eae",
       "path_pattern": "<require_runs_parent(write_root, 'detect_quality_runs')>/<output_run>/instance_key",
       "required": null,
       "shape_expression": "(row_count,)",
@@ -37464,7 +37464,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-57c9fcbf5607aae4"
+      "writer_site_id": "writer-d7fd32b0540a678e"
     },
     {
       "access_pattern": "unclassified",
@@ -76102,7 +76102,7 @@
     "parsed_writer_candidate_module_count": 417,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 640,
-    "scanned_python_module_count": 1851,
+    "scanned_python_module_count": 1852,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,

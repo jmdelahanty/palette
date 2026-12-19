@@ -218,3 +218,44 @@ def test_active_canonical_source_is_enforced_by_quality_refine_and_finalize(
             canonical_source_run="detect_native_canonical_v3",
             require_active_canonical_source=True,
         )
+
+
+def _whole_target(tmp_path: Path):
+    return whole_video_recording_target(
+        target_id="whole",
+        recording_id="recording",
+        recording_dir=tmp_path / "recording",
+        analysis_zarr=tmp_path / "recording" / "analysis.zarr",
+        video_path=tmp_path / "recording" / "video.mp4",
+        camera_serial="2010093",
+    )
+
+
+def test_required_exact_gate_is_applied_by_detect_quality(tmp_path: Path) -> None:
+    module = build_recording_detection_postprocess_fragment(
+        _inputs(tmp_path, _whole_target(tmp_path))
+    )
+    quality = module.fragment.jobs[0]
+    assert quality.metadata["stage"] == "detect_quality"
+    index = quality.command.index("--registered-gate-run")
+    assert quality.command[index + 1] == "gate_exact"
+
+
+@pytest.mark.parametrize(
+    "requirement,gate_run",
+    [("off", None), ("if_available", None), ("if_available", "gate_exact")],
+)
+def test_quality_command_is_ungated_without_a_required_gate(
+    tmp_path: Path, requirement: str, gate_run: str | None
+) -> None:
+    module = build_recording_detection_postprocess_fragment(
+        _inputs(
+            tmp_path,
+            _whole_target(tmp_path),
+            registered_gate_requirement=requirement,
+            registered_gate_run=gate_run,
+        )
+    )
+    quality = module.fragment.jobs[0]
+    assert quality.metadata["stage"] == "detect_quality"
+    assert "--registered-gate-run" not in quality.command

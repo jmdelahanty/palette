@@ -91,6 +91,7 @@ def prepare_geometry_review_approval_submission(
     submit: bool = False,
     submit_host: str | None = None,
     required_ci_success: bool = False,
+    gate_margin_mm: float | None = None,
 ) -> dict[str, Any]:
     """Persist an immutable request and optionally submit its complete DAG."""
 
@@ -118,6 +119,7 @@ def prepare_geometry_review_approval_submission(
         reviewed_at_utc=reviewed_at_utc,
         decision_reason=decision_reason,
         palette_commit=commit,
+        registered_gate_margin_mm=gate_margin_mm,
     )
     verify_geometry_review_registry_precondition(request)
     root = _durable_approval_root(
@@ -224,6 +226,16 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--submit-host")
     parser.add_argument("--required-ci-success", action="store_true")
     parser.add_argument("--submit", action="store_true")
+    parser.add_argument(
+        "--gate-margin-mm",
+        type=float,
+        default=None,
+        help=(
+            "Gate on the acquisition candidate's physical inner rim widened by "
+            "this many millimetres (rig camera scale). Requires --select "
+            "acquisition. Omit for the candidate's own valid_detection_region."
+        ),
+    )
     parser.add_argument("--result-json", type=Path)
     return parser
 
@@ -248,6 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         submit=bool(args.submit),
         submit_host=args.submit_host,
         required_ci_success=bool(args.required_ci_success),
+        gate_margin_mm=args.gate_margin_mm,
     )
     if args.result_json is not None:
         write_json_snapshot(args.result_json.expanduser().resolve(), result)
