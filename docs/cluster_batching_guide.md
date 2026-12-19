@@ -846,6 +846,83 @@ finalization must name both its mask-inference and refined-keypoint producers.
 The completed GoodCopBadCop baseline and validation gates are recorded in
 `docs/archive/goodcopbadcop_subject_mask_concurrent_dag_2026-07-12.md`.
 
+The two GPU jobs (keypoint prediction and subject-mask inference) carry no run
+limit unless one is given, so they get the queue's default (120 minutes on
+`gpu_l4`). Set `--prediction-walltime H:MM` and `--mask-inference-walltime
+H:MM` for long recordings: mask inference took 1,533 s on a 181k-frame
+recording.
+
+#### Crop stage before the combined planner
+
+The combined planner reads each target's crop-geometry run from the store when
+it plans, and its manifest names the hybrid crop's
+`roi_provider_record_sha256`. Both exist only after the crop stage has run, so
+that stage has its own planner. It needs no hand-written job scripts:
+
+```bash
+scripts/py -m fisheye.cluster.whole_recording_crop \
+  --manifest /path/to/crop_targets.json \
+  --run-label crop_YYYYMMDD \
+  --run-root /groups/.../staging/crop_YYYYMMDD \
+  --palette-repo /groups/.../palette-worktrees/<deployment> \
+  --palette-commit <full commit at that deployment> \
+  --hybrid-crop-run crop_hybrid_YYYYMMDD_v1 \
+  --geometry-crop-run crop_geometry_YYYYMMDD_v1 \
+  --submit-host login1-citrus-poller \
+  --dry-run
+```
+
+The manifest lists the recordings. Every field is required, unknown fields are
+refused, and the three paths must be absolute:
+
+```json
+{
+  "schema": "palette.whole_recording_crop_targets.v1",
+  "expected_target_count": 1,
+  "targets": [
+    {
+      "target_id": "2026_12_07_14_42_43_cam2010096",
+      "recording_id": "source_recording_<sha256>",
+      "recording_dir": "/groups/.../recordings/<recording>",
+      "analysis_zarr": "/groups/.../recordings/<recording>/zarr/<recording>_analysis.zarr",
+      "refined_detect_run": "refined_detect_geometry_review_<id>",
+      "camera_id": "2010096",
+      "roi_cache_manifest": "/nrs/.../flat_roi_cache/<campaign>/<recording>/flat_roi_cache.json"
+    }
+  ]
+}
+```
+
+Per target the plan holds `hybrid_crop:<target_id>` (`gpu_l4`, one GPU, 2
+slots, 1:00) and then `crop_geometry:<target_id>` (`short`, 2 slots, 0:30),
+which waits for it. One last job, `keypoint_mask_targets`, waits for every
+crop-geometry job, checks each target's two result files against the plan, and
+writes `<run-root>/keypoint_mask_targets.json`. That file is the `--manifest`
+for the combined planner (with `--roi-cache-policy build`, since
+`roi_cache_manifest` is passed through and the cache is not built yet). Plan
+the combined run only after that file exists.
+
+`roi_cache_manifest` is not read or written by this stage. The hybrid crop's
+supplemental cache (`hybrid_supplement.manifest.json`) is written in the same
+folder, or under `--supplemental-cache-root <root>/<recording folder name>/`
+when that option is given. Result, status and log files go under
+`<run-root>/results`, `status` and `logs`. Jobs run with registry writes
+disabled and do not update the registry.
+
+Planning refuses when either crop run, or the supplemental cache, already
+exists for a target, when the refined detect run is missing, or when
+`--palette-commit` is not the commit checked out at `--palette-repo`. The jobs
+themselves do not re-check the deployment's commit when they start. Override
+resources with `--hybrid-queue`, `--hybrid-ncores`, `--hybrid-mem-gb`,
+`--hybrid-gpus`, `--hybrid-walltime`, and the matching `--geometry-*` options
+(no `--geometry-gpus`). To rebuild the targets file by hand from a finished
+run root:
+
+```bash
+scripts/py -m fisheye.cluster.whole_recording_crop write-targets \
+  --plan <run-root>/plan.json
+```
+
 For GPU keypoint jobs, pass `--queue gpu_l4 --gpus 1`. The submitter will request
 `-gpu num=1` from LSF and, unless `--device` is already supplied, will pass
 `--device 0` into the per-recording keypoint command. Keypoint runs record the
