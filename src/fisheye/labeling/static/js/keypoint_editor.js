@@ -379,10 +379,10 @@
       const recoveredReview = Boolean(state.recovered_roi_only);
       const mutableReviewControls = document.getElementById("mutable-review-controls");
       const immutableReviewNote = document.getElementById("immutable-delta-review-note");
-      if (mutableReviewControls) mutableReviewControls.hidden = immutableDeltaReview || recoveredReview;
+      if (mutableReviewControls) mutableReviewControls.hidden = immutableDeltaReview;
       if (immutableReviewNote) {
         immutableReviewNote.hidden = !immutableDeltaReview && !recoveredReview;
-        if (recoveredReview) immutableReviewNote.textContent = "Training labels are checkpointed per row and written with Apply. Registry approval and export are separate steps.";
+        if (recoveredReview && !immutableDeltaReview) immutableReviewNote.textContent = "Crop-only training labels: rows are checkpointed and written with Apply. Setting the review records it for training only; it never selects the recording's keypoints.";
       }
       const editStorage = immutableDeltaReview
         ? `delta ${state.delta_run || ""}/${state.delta_generation || ""}`

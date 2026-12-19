@@ -12,6 +12,7 @@ import zarr
 
 from fisheye.shared.keypoint_review_state import (
     KeypointReviewStateError,
+    record_keypoint_review_status_latest,
     require_keypoint_review_state,
     write_keypoint_review_status,
 )
@@ -154,8 +155,11 @@ def _repair_one(path: Path, refined_run: Optional[str], dry_run: bool, no_latest
                 parent_attrs = dict(refined_parent.attrs)
                 latest_refined = parent_attrs.get("latest")
                 latest_status = parent_attrs.get("keypoint_review_status_latest")
-                if latest_status is None or latest_status == "" or str(latest_refined) == run_name:
-                    parent_attrs["keypoint_review_status_latest"] = run_name
+                if (
+                    latest_status is None or latest_status == "" or str(latest_refined) == run_name
+                ) and record_keypoint_review_status_latest(
+                    parent_attrs, run_name, root=root, zarr_path=path
+                ):
                     refined_parent.attrs.put(parent_attrs)
         counts["repaired"] += 1
 

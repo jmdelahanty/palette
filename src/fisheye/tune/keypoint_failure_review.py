@@ -58,6 +58,8 @@ from ..refinement.keypoint_quality import (
 from ..registry.db import Registry, RegistryPaths
 from fisheye.shared.keypoint_review_state import (
     declared_full_frame_size_parts,
+    infer_zarr_use,
+    record_keypoint_review_status_latest,
     write_keypoint_review_status,
 )
 
@@ -885,6 +887,8 @@ def _apply_review_status(
     notes: Optional[str],
     registry_path: Optional[Path] = None,
     auto_review: Optional[Dict[str, object]] = None,
+    sync_registry: bool = True,
+    archive_root: Optional[zarr.Group] = None,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     now_utc = datetime.now(timezone.utc).isoformat()
     payload: Dict[str, object] = {
@@ -909,7 +913,17 @@ def _apply_review_status(
         refined.attrs["keypoint_signature"] = signature
     refined.attrs["keypoint_review_signature"] = signature
 
-    refined_parent.attrs["keypoint_review_status_latest"] = refined_run
+    # ``archive_root`` only decides whether the single-run slot may be set; the
+    # registry sync below keeps reading ``root`` exactly as before.
+    selector_root = archive_root if archive_root is not None else root
+    if selector_root is None:
+        selector_root = open_zarr_root(Path(zarr_path).expanduser(), mode="r")
+    record_keypoint_review_status_latest(
+        refined_parent.attrs, refined_run, root=selector_root, zarr_path=zarr_path
+    )
+    if not sync_registry:
+        # An unanchored run is never a recording's refined_keypoints step.
+        return payload, {"synced": False, "reason": "unanchored_run_not_synced"}
     sync_result = _sync_registry_after_review_status(
         root=root,
         zarr_path=zarr_path,
@@ -929,16 +943,7 @@ def _normalize_optional_text(raw: object) -> Optional[str]:
 
 
 def _infer_zarr_use(root: zarr.Group, zarr_path: str) -> Optional[str]:
-    for key in ("zarr_use", "zarr_purpose"):
-        value = _normalize_optional_text(root.attrs.get(key))
-        if value in {"analysis", "training"}:
-            return value
-    name = Path(zarr_path).name.lower()
-    if name.endswith("_analysis.zarr"):
-        return "analysis"
-    if name.endswith("_training.zarr"):
-        return "training"
-    return None
+    return infer_zarr_use(root, zarr_path)
 
 
 def _resolve_review_intended_use(

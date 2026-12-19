@@ -120,6 +120,13 @@ and reset select the first missing point. Saving requires every point to be
 finite and inside the crop. `training_eligible` is false until a complete save
 passes the existing head-geometry QC. Rejecting/clearing a row clears eligibility.
 The required points include the snout; a row with a missing snout is incomplete.
+
+The run as a whole can carry a review state (`pending`, `needs_review`,
+`approved` or `rejected`), set from the editor's review controls. For these
+crop-only runs the review is always for training: approval records the review
+on the run and never makes the run a recording's selected keypoints (no
+`palette approve`, no `authoritative_run`, no `keypoint_review_status_latest`).
+See `docs/design/2026-12-09-one-keypoint-labelling-workflow`, section 4.
 No new merged export or model training is performed by recovery. A future
 export adapter must consume this explicit schema and its eligibility/visibility
 checks; these runs do not masquerade as the existing head-only crop product.
