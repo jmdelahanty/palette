@@ -11,6 +11,7 @@ import numpy as np
 import zarr
 
 from .mask_store import MaskStoreError, open_mask_store
+from .subject_mask_chunks import whole_array_row_shards
 from .zarr_row_chunk_updates import update_rows_by_chunk
 
 COMPONENT_CONTOUR_SCHEMA_ID = "component_contours_v1"
@@ -649,6 +650,7 @@ def write_sampled_component_contours(
     boundary_policy: str = DEFAULT_BOUNDARY_POLICY,
     coordinate_space: str = DEFAULT_CONTOUR_COORDINATE_SPACE,
     min_points: int = 2,
+    whole_array_shard: bool = False,
 ) -> SampledComponentContourSummary:
     """Write a fixed-K sampled display contour cache for one component."""
 
@@ -671,6 +673,7 @@ def write_sampled_component_contours(
         boundary_policy=boundary_policy,
         coordinate_space=coordinate_space,
         min_points=int(min_points),
+        whole_array_shard=bool(whole_array_shard),
     )
 
 
@@ -689,8 +692,13 @@ def write_sampled_component_contour_arrays(
     boundary_policy: str = DEFAULT_BOUNDARY_POLICY,
     coordinate_space: str = DEFAULT_CONTOUR_COORDINATE_SPACE,
     min_points: int = 2,
+    whole_array_shard: bool = False,
 ) -> SampledComponentContourSummary:
-    """Persist a precomputed fixed-K sampled contour payload."""
+    """Persist a precomputed fixed-K sampled contour payload.
+
+    ``whole_array_shard`` stores each array as one shard of ``row_chunk``-row
+    inner chunks instead of one file per row chunk.
+    """
 
     points_xy = np.asarray(points_xy, dtype=np.float32)
     valid = np.asarray(valid, dtype=bool).reshape(-1)
@@ -747,18 +755,28 @@ def write_sampled_component_contour_arrays(
             "row_chunk": int(chunk),
         }
     )
+    def _layout(chunks: tuple[int, ...]) -> dict[str, object]:
+        if not whole_array_shard:
+            return {"chunks": chunks}
+        return {
+            "chunks": chunks,
+            "shards": whole_array_row_shards(chunks, total_rois),
+        }
+
     sampled_group.create_array(
         "points_xy",
         data=points_xy,
-        chunks=(chunk, sample_count, 2),
         overwrite=True,
+        **_layout((chunk, sample_count, 2)),
     )
-    sampled_group.create_array("valid", data=valid, chunks=(chunk,), overwrite=True)
+    sampled_group.create_array(
+        "valid", data=valid, overwrite=True, **_layout((chunk,))
+    )
     sampled_group.create_array(
         "source_point_count",
         data=source_point_count,
-        chunks=(chunk,),
         overwrite=True,
+        **_layout((chunk,)),
     )
     return SampledComponentContourSummary(
         component=str(component),
@@ -1495,6 +1513,7 @@ def write_refined_subject_sampled_component_contours(
     row_chunk: int = DEFAULT_SAMPLED_CONTOUR_ROW_CHUNK,
     min_points: int = 2,
     read_chunk_size: int = 256,
+    whole_array_shard: bool = False,
 ) -> list[SampledComponentContourSummary]:
     """Build fixed-K sampled contours directly from authoritative masks."""
 
@@ -1539,6 +1558,7 @@ def write_refined_subject_sampled_component_contours(
                 source_mask_run=source_mask_run,
                 source_mask_label_schema_id=source_label_schema,
                 min_points=int(min_points),
+                whole_array_shard=bool(whole_array_shard),
             )
         )
     return summaries

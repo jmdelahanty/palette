@@ -27,6 +27,26 @@ SUBJECT_MASK_METRIC_ROW_CHUNK = 256
 REFINED_SUBJECT_MASK_DASK_CHUNK_ALIGNMENT = "refined_subject_mask_metric_row_chunk"
 
 
+def whole_array_row_shards(
+    chunks: tuple[int, ...] | list[int], total_rows: int
+) -> tuple[int, ...]:
+    """Return a shard shape that holds every row of a row-chunked array.
+
+    The inner chunks (the read and edit unit) are unchanged; the array is
+    stored as one shard object instead of one file per row chunk. A
+    whole-array write encodes it once. A later row edit re-encodes the touched
+    inner chunk and rewrites that one object, so concurrent writers must not
+    share such an array.
+    """
+
+    inner = tuple(int(value) for value in chunks)
+    if not inner or inner[0] <= 0:
+        raise ValueError(f"chunks must have a positive row chunk; got {chunks!r}.")
+    rows = max(1, int(total_rows))
+    outer_rows = ((rows + inner[0] - 1) // inner[0]) * inner[0]
+    return (int(outer_rows), *inner[1:])
+
+
 def _clamp_positive_chunk(preferred: int, total: int) -> int:
     if preferred <= 0:
         raise ValueError("preferred chunk size must be positive.")

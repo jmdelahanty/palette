@@ -547,3 +547,98 @@ def test_one_row_edit_rewrites_one_shard_and_reencodes_one_inner_chunk(
     )
     fresh[...] = expected
     assert _stored_files(tmp_path / "fresh.zarr" / "masks_roi") == after
+
+
+def _stored_object_counts(run_dir: Path) -> dict[str, int]:
+    counts = {}
+    for path in _array_paths(run_dir):
+        counts[path] = sum(
+            1
+            for item in (run_dir / path).rglob("*")
+            if item.is_file() and item.name != "zarr.json"
+        )
+    return counts
+
+
+def test_published_draft_stores_every_other_array_as_one_shard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Non-publishable draft arrays: one stored object each, same values.
+
+    600 rows spans several historical 256-row (reason, eye geometry) and
+    sampled-contour chunks, so the explicit draft has many files per array.
+    """
+
+    _patch_provenance(monkeypatch)
+    _small_shard_layout(monkeypatch)
+    n_rows = 600
+    zarr_path = tmp_path / "files.zarr"
+    root = _build_root(zarr_path, n_rows, seed=5)
+    common = dict(
+        subject_run="subject_probs_001",
+        components=("subject_body", "eye_left", "eye_right", "swim_bladder"),
+        chunk_size=64,
+        write_component_contours=False,
+        write_sampled_component_contours=True,
+        sampled_contour_row_chunk=128,
+        execution_backend="process_shards",
+        num_workers=2,
+    )
+    mod.finalize_subject_mask_run(
+        root,
+        zarr_path=zarr_path,
+        refined_run="explicit",
+        dense_mask_layout=REFINED_MASKS_LAYOUT_EXPLICIT,
+        **common,
+    )
+    mod.finalize_subject_mask_run(
+        root,
+        zarr_path=zarr_path,
+        refined_run="published",
+        dense_mask_layout=REFINED_MASKS_LAYOUT_PUBLISHED,
+        **common,
+    )
+    explicit_dir = zarr_path / "refined_subject_masks_runs" / "explicit"
+    published_dir = zarr_path / "refined_subject_masks_runs" / "published"
+    explicit_counts = _stored_object_counts(explicit_dir)
+    published_counts = _stored_object_counts(published_dir)
+    assert set(explicit_counts) == set(published_counts)
+    assert explicit_counts["components/subject_body/reason_bytes"] > 1
+    assert explicit_counts["components/eye_left/geometry/ellipse_params"] > 1
+    assert explicit_counts["components/subject_body/sampled_contours/points_xy"] > 1
+    for path, count in published_counts.items():
+        if path == "masks_roi":
+            # One shard per (band, component): 600 rows / 16-row bands.
+            assert count <= 38 * 4, count
+            continue
+        assert count <= 1, (path, count)
+    # masks_roi is excluded: the test grid's 16-row bands are smaller than
+    # the explicit 128-row chunks (production bands are 1824 rows).
+    assert sum(v for k, v in published_counts.items() if k != "masks_roi") < sum(
+        v for k, v in explicit_counts.items() if k != "masks_roi"
+    )
+
+    explicit = root["refined_subject_masks_runs/explicit"]
+    published = root["refined_subject_masks_runs/published"]
+    for path in published_counts:
+        left = np.asarray(explicit[path][...])
+        right = np.asarray(published[path][...])
+        assert left.dtype == right.dtype, path
+        assert left.tobytes() == right.tobytes(), path
+        declaration = json.loads((published_dir / path / "zarr.json").read_text())
+        explicit_declaration = json.loads(
+            (explicit_dir / path / "zarr.json").read_text()
+        )
+        if published_counts[path] and path not in publishable_subject_mask_array_paths(
+            _KIND
+        ):
+            # Inner chunk (the edit unit) is the historical chunk.
+            codec = declaration["codecs"][0]
+            assert codec["name"] == "sharding_indexed", path
+            assert codec["configuration"]["chunk_shape"] == (
+                explicit_declaration["chunk_grid"]["configuration"]["chunk_shape"]
+            ), path
+    # The explicit draft writes no sharding codec anywhere.
+    for path in explicit_counts:
+        declaration = json.loads((explicit_dir / path / "zarr.json").read_text())
+        assert declaration["codecs"][0]["name"] != "sharding_indexed", path

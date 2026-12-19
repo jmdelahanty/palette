@@ -5,6 +5,8 @@ from typing import Any, Optional
 import numpy as np
 import zarr
 
+from fisheye.shared.subject_mask_chunks import whole_array_row_shards
+
 REASON_BYTES_ENCODING = "utf8-null-terminated"
 REASON_BYTES_MIN_WIDTH = 64
 
@@ -64,22 +66,29 @@ def write_reason_columns(
     chunk_size: int,
     *,
     overwrite: bool = False,
+    whole_array_shard: bool = False,
 ) -> list[str]:
     """Write the canonical fixed-width reason column.
 
     ``reason`` remains a supported read-only compatibility surface for old
     archives.  New writes intentionally remove that variable-length mirror so
     callers cannot leave two independently mutable reason authorities behind.
+    ``whole_array_shard`` stores the column as one shard of ``chunk_size``-row
+    inner chunks instead of one file per chunk.
     """
     labels = np.asarray(reason, dtype=str).reshape(-1)
     det_chunk = max(1, int(chunk_size))
 
     reason_bytes = encode_reason_bytes(labels)
+    chunks = (det_chunk, int(reason_bytes.shape[1]))
+    layout: dict[str, object] = {"chunks": chunks}
+    if whole_array_shard:
+        layout["shards"] = whole_array_row_shards(chunks, int(reason_bytes.shape[0]))
     group.create_array(
         "reason_bytes",
         data=reason_bytes,
-        chunks=(det_chunk, int(reason_bytes.shape[1])),
         overwrite=overwrite,
+        **layout,
     )
 
     # Publish the new authority before retiring the legacy mirror.  A failed

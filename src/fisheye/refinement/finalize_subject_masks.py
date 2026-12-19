@@ -97,6 +97,7 @@ from ..shared.subject_mask_chunks import (
     refined_subject_mask_metric_row_chunk,
     refined_subject_mask_storage_row_chunk,
     refined_subject_mask_storage_chunks,
+    whole_array_row_shards,
 )
 from ..shared.subject_mask_component_support import (
     COMPONENT_AREA_SUPPORT_DERIVATION_METHOD,
@@ -3259,15 +3260,57 @@ def _create_filled_array(
     dtype: object,
     chunks: Sequence[int],
     fill_value: object = 0,
+    shards: Sequence[int] | None = None,
 ) -> Any:
+    layout: dict[str, object] = {"chunks": tuple(int(dim) for dim in chunks)}
+    if shards is not None:
+        layout["shards"] = tuple(int(dim) for dim in shards)
     return group.create_array(
         name,
         shape=tuple(int(dim) for dim in shape),
         dtype=np.dtype(dtype),
-        chunks=tuple(int(dim) for dim in chunks),
         fill_value=fill_value,
         overwrite=True,
+        **layout,
     )
+
+
+def _published_draft_layout(run_group: zarr.Group) -> bool:
+    """Whether this refined draft declares the published layout.
+
+    The run shell stamps ``dense_mask_layout`` before any array is written, so
+    the driver and the postcompute entry (which reopens the run) agree.
+    """
+
+    return str(run_group.attrs.get("dense_mask_layout") or "") == (
+        REFINED_MASKS_LAYOUT_PUBLISHED
+    )
+
+
+def _draft_row_shards(
+    run_group: zarr.Group, chunks: Sequence[int], total_rows: int
+) -> tuple[int, ...] | None:
+    """One shard per non-publishable draft array under the published layout.
+
+    These arrays are written once, whole, by the driver; the inner chunk (the
+    edit unit) is the historical chunk. Explicit-layout drafts are unchanged.
+    """
+
+    if not _published_draft_layout(run_group):
+        return None
+    return whole_array_row_shards(tuple(int(dim) for dim in chunks), total_rows)
+
+
+def _draft_array_layout(
+    run_group: zarr.Group, chunks: Sequence[int], total_rows: int
+) -> dict[str, object]:
+    """``create_array`` chunk (and, when published, shard) keyword arguments."""
+
+    layout: dict[str, object] = {"chunks": tuple(int(dim) for dim in chunks)}
+    shards = _draft_row_shards(run_group, chunks, total_rows)
+    if shards is not None:
+        layout["shards"] = shards
+    return layout
 
 
 def _common_derived_metric_row_chunk(total_rows: int) -> int:
@@ -3376,12 +3419,17 @@ def _create_component_shell(
     )
     derived_metric_chunks = (_common_derived_metric_row_chunk(total_rows),)
     live_metric_chunks = (refined_subject_mask_metric_row_chunk(total_rows),)
+    # Driver-written derived arrays; the live edit/audit arrays keep chunks.
+    derived_metric_shards = _draft_row_shards(
+        run_group, derived_metric_chunks, total_rows
+    )
     _create_filled_array(
         component_group,
         "mask_present",
         shape=(total_rows,),
         dtype=bool,
         chunks=derived_metric_chunks,
+        shards=derived_metric_shards,
     )
     _create_filled_array(
         component_group,
@@ -3389,6 +3437,7 @@ def _create_component_shell(
         shape=(total_rows,),
         dtype=np.float32,
         chunks=derived_metric_chunks,
+        shards=derived_metric_shards,
     )
     _create_filled_array(
         component_group,
@@ -3406,6 +3455,7 @@ def _create_component_shell(
         shape=(total_rows,),
         dtype=np.uint64,
         chunks=derived_metric_chunks,
+        shards=derived_metric_shards,
     )
     _create_filled_array(
         component_group,
@@ -3478,6 +3528,7 @@ def _create_component_shell(
             shape=(total_rows,),
             dtype=dtype,
             chunks=derived_metric_chunks,
+            shards=derived_metric_shards,
         )
     for metric_name, dtype, fill_value in (
         ("sigma_noise", np.float32, np.nan),
@@ -3492,6 +3543,7 @@ def _create_component_shell(
             dtype=dtype,
             chunks=derived_metric_chunks,
             fill_value=fill_value,
+            shards=derived_metric_shards,
         )
     return component_group
 
@@ -3503,9 +3555,15 @@ def _create_finalization_metric_shell(
     metric_names: Sequence[str] = (),
     total_rows: int,
     write_policy: str = FINALIZATION_METRIC_WRITE_POLICY,
+    whole_array_shards: bool = False,
 ) -> None:
     metrics_group = component_group.require_group("finalization_metrics")
     metric_chunks = (max(1, min(int(FINALIZATION_METRIC_ROW_CHUNK), int(total_rows))),)
+    metric_shards = (
+        whole_array_row_shards(metric_chunks, total_rows)
+        if whole_array_shards
+        else None
+    )
     names_source = metric_names or (batch.metrics if batch is not None else ())
     names = sorted(str(name) for name in names_source)
     for metric_name in names:
@@ -3516,6 +3574,7 @@ def _create_finalization_metric_shell(
                 shape=(total_rows,),
                 dtype=np.float32,
                 chunks=metric_chunks,
+                shards=metric_shards,
             )
     if "quality_code" not in metrics_group:
         _create_filled_array(
@@ -3524,6 +3583,7 @@ def _create_finalization_metric_shell(
             shape=(total_rows,),
             dtype=np.int16,
             chunks=metric_chunks,
+            shards=metric_shards,
         )
     if "quality_score" not in metrics_group:
         _create_filled_array(
@@ -3532,6 +3592,7 @@ def _create_finalization_metric_shell(
             shape=(total_rows,),
             dtype=np.float32,
             chunks=metric_chunks,
+            shards=metric_shards,
         )
     metrics_group.attrs["schema_id"] = (
         "refined_subject_component_finalization_metrics_v1"
@@ -3655,6 +3716,10 @@ def _create_refined_run_shell(
     future_canonical = bool(source.canonical_coordinates)
 
     run_group = refined_parent.create_group(target_run)
+    if published_layout:
+        # Declared before any array is written; every draft writer (including
+        # the postcompute entry that reopens the run) reads it.
+        run_group.attrs["dense_mask_layout"] = REFINED_MASKS_LAYOUT_PUBLISHED
     # Production-proof worker outputs are immutable drafts.  They cannot be
     # selected independently of the recording-level raw/refined/quality
     # bundle that later validates their cross-stage bindings.
@@ -3676,11 +3741,18 @@ def _create_refined_run_shell(
     if not future_canonical:
         if source.detection_source is None:
             raise ValueError("Legacy refined output requires source detection_source.")
+        detection_chunks = (refined_subject_mask_metric_row_chunk(total_rows),)
+        detection_shards = (
+            whole_array_row_shards(detection_chunks, total_rows)
+            if published_layout
+            else None
+        )
         run_group.create_array(
             "detection_source",
             data=np.asarray(source.detection_source[:], dtype=np.int8),
-            chunks=(refined_subject_mask_metric_row_chunk(total_rows),),
+            chunks=detection_chunks,
             overwrite=True,
+            **({"shards": detection_shards} if detection_shards else {}),
         )
     if create_dense_masks and published_layout:
         _published(run_group, "masks_roi", "masks_roi")
@@ -3742,6 +3814,7 @@ def _create_refined_run_shell(
                 if name not in _PUBLISHABLE_REFINED_LINEAGE_ARRAYS
             ),
             total_rois=total_rows,
+            whole_array_shards=True,
         )
         for name in _PUBLISHABLE_REFINED_LINEAGE_ARRAYS:
             source_array = lineage.get(name)
@@ -5007,14 +5080,14 @@ def _write_sharded_eye_geometry(
         geometry_group.create_array(
             "ellipse_params",
             data=ellipse_params[:, eye_idx, :],
-            chunks=(max(1, int(chunk_rois)), 5),
             overwrite=True,
+            **_draft_array_layout(run_group, (max(1, int(chunk_rois)), 5), total_rois),
         )
         geometry_group.create_array(
             "ellipse_success",
             data=ellipse_success[:, eye_idx],
-            chunks=(max(1, int(chunk_rois)),),
             overwrite=True,
+            **_draft_array_layout(run_group, (max(1, int(chunk_rois)),), total_rois),
         )
         if write_component_contours:
             pack = _merge_contour_packs(
@@ -5045,14 +5118,14 @@ def _write_sharded_eye_geometry(
     relation_metrics.create_array(
         "separation_px",
         data=separation_px,
-        chunks=(max(1, int(chunk_rois)),),
         overwrite=True,
+        **_draft_array_layout(run_group, (max(1, int(chunk_rois)),), total_rois),
     )
     relation_metrics.create_array(
         "separation_valid",
         data=separation_valid,
-        chunks=(max(1, int(chunk_rois)),),
         overwrite=True,
+        **_draft_array_layout(run_group, (max(1, int(chunk_rois)),), total_rois),
     )
 
     run_group.attrs["eye_geometry_schema_id"] = EYE_GEOMETRY_SCHEMA_ID
@@ -5170,6 +5243,7 @@ def _write_sharded_sampled_component_contours(
             source_mask_run=refined_run,
             source_mask_label_schema_id=source_label_schema,
             min_points=2,
+            whole_array_shard=_published_draft_layout(run_group),
         )
         payload = asdict(summary)
         payload["postcompute_backend"] = str(postcompute_backend)
@@ -5262,6 +5336,7 @@ def _write_sampled_component_contours_from_raw_shards(
             source_mask_run=refined_run,
             source_mask_label_schema_id=source_label_schema,
             min_points=2,
+            whole_array_shard=_published_draft_layout(run_group),
         )
         payload = asdict(summary)
         payload["postcompute_backend"] = str(postcompute_backend)
@@ -6148,6 +6223,7 @@ def _write_finalization_metrics_component(
         batch=source_batch,
         metric_names=tuple(str(name) for name in metric_arrays),
         total_rows=total_rows,
+        whole_array_shards=_published_draft_layout(run_group),
     )
     metrics_group = component_group["finalization_metrics"]
     for metric_name, values in metric_arrays.items():
@@ -8233,6 +8309,7 @@ def finalize_subject_mask_run(
                     reason_labels_by_component[component_name],
                     chunk_size=max(1, min(256, total_rows)),
                     overwrite=True,
+                    whole_array_shard=_published_draft_layout(run_group),
                 )
         phase_name = f"write_component_provenance_{component_name}"
         with progress.phase(phase_name, component=component_name):
@@ -8489,6 +8566,7 @@ def finalize_subject_mask_run(
                         source_mask_run=target_run,
                         row_chunk=normalized_sampled_contour_row_chunk,
                         read_chunk_size=max(1, min(256, total_rows)),
+                        whole_array_shard=_published_draft_layout(run_group),
                     )
                 )
                 sampled_contour_summaries.extend(serial_sampled_summaries)
