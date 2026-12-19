@@ -1311,6 +1311,87 @@ def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
     )
 
 
+def _cli_gpu_job_resources(monkeypatch, extra: list[str]) -> dict:
+    captured: dict = {}
+
+    def capture_keypoints(**kwargs):
+        captured["prediction_resources"] = kwargs["prediction_resources"]
+        return object()
+
+    def capture_analysis(**kwargs):
+        captured["mask_inference_resources"] = kwargs["mask_inference_resources"]
+        raise _StopAfterBuildPlan
+
+    monkeypatch.setattr(analysis_planner.keypoints, "build_plan", capture_keypoints)
+    monkeypatch.setattr(analysis_planner, "build_plan", capture_analysis)
+    argv = [
+        "--manifest", "m.json", "--run-label", "r", "--run-root", "root",
+        "--model-set-id", "s", "--model-run-id", "m",
+        "--model-input-contract", "c.json", "--palette-commit", "a" * 40,
+        "--dry-run",
+        *extra,
+    ]
+    with pytest.raises(_StopAfterBuildPlan):
+        analysis_planner.main(argv)
+    return captured
+
+
+def test_gpu_job_run_limits_are_cli_options_and_unset_by_default(monkeypatch) -> None:
+    defaults = _cli_gpu_job_resources(monkeypatch, [])
+    assert defaults["prediction_resources"] == LsfResources(
+        queue="gpu_l4", ncores=4, mem_gb=32, gpus=1
+    )
+    assert defaults["mask_inference_resources"] == LsfResources(
+        queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+    )
+    assert defaults["prediction_resources"].walltime is None
+    assert defaults["mask_inference_resources"].walltime is None
+
+    custom = _cli_gpu_job_resources(
+        monkeypatch,
+        ["--prediction-walltime", "3:00", "--mask-inference-walltime", "4:00"],
+    )
+    assert custom["prediction_resources"] == LsfResources(
+        queue="gpu_l4", ncores=4, mem_gb=32, gpus=1, walltime="3:00"
+    )
+    assert custom["mask_inference_resources"] == LsfResources(
+        queue="gpu_l4", ncores=8, mem_gb=48, gpus=1, walltime="4:00"
+    )
+    # Each option changes only its own job.
+    only_masks = _cli_gpu_job_resources(
+        monkeypatch, ["--mask-inference-walltime", "4:00"]
+    )
+    assert only_masks["prediction_resources"].walltime is None
+    assert only_masks["mask_inference_resources"].walltime == "4:00"
+
+
+def test_mask_inference_run_limit_reaches_the_bsub_command(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=1)
+    resources = LsfResources(queue="short", ncores=1, mem_gb=8, walltime="1:00")
+    walltimes: dict[str | None, str | None] = {}
+    for walltime in (None, "4:00"):
+        plan = analysis_planner.build_plan(
+            keypoint_plan=keypoint_plan,
+            run_root=tmp_path / f"analysis_{walltime}",
+            mask_run_label="masks_test",
+            mask_inference_resources=LsfResources(
+                queue="gpu_l4", ncores=8, mem_gb=48, gpus=1, walltime=walltime
+            ),
+            mask_finalization_resources=resources,
+        )
+        inference = next(
+            job
+            for job in plan.lsf_workflow.jobs
+            if job.job_key.startswith("mask_infer:")
+        )
+        bsub = analysis_planner.build_bsub_command(inference)
+        walltimes[walltime] = bsub[bsub.index("-W") + 1] if "-W" in bsub else None
+    assert walltimes == {None: None, "4:00": "4:00"}
+
+
 def test_subject_mask_publication_memory_formula() -> None:
     # Workstation-measured driver peak (3.2 / 9.4 / 9.9 GB at 1 / 8 / 16
     # workers) plus 0.45 GB per spawned worker, x 1.25.

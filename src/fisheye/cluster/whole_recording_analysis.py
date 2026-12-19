@@ -1397,6 +1397,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--validation-sample-rows", type=int, default=32)
     parser.add_argument(
+        "--prediction-walltime",
+        default=None,
+        help=(
+            "Run limit (H:MM) for each keypoint prediction job. Default: none, "
+            "so the queue's default limit applies."
+        ),
+    )
+    parser.add_argument(
+        "--mask-inference-walltime",
+        default=None,
+        help=(
+            "Run limit (H:MM) for each subject-mask inference job. Default: "
+            "none, so the queue's default limit applies."
+        ),
+    )
+    parser.add_argument(
         "--publication-queue",
         default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.queue,
         help="LSF queue for each recording's subject-mask bundle publication.",
@@ -1610,7 +1626,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         ),
         progress_every_batches=1,
-        prediction_resources=LsfResources(queue="gpu_l4", ncores=4, mem_gb=32, gpus=1),
+        prediction_resources=LsfResources(
+            queue="gpu_l4",
+            ncores=4,
+            mem_gb=32,
+            gpus=1,
+            walltime=args.prediction_walltime,
+        ),
         refinement_resources=LsfResources(
             queue="short", ncores=4, mem_gb=16, walltime="1:00"
         ),
@@ -1631,7 +1653,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_root=run_root,
         mask_run_label=args.mask_run_label or f"{args.run_label}_subject_masks",
         mask_inference_resources=LsfResources(
-            queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+            queue="gpu_l4",
+            ncores=8,
+            mem_gb=48,
+            gpus=1,
+            walltime=args.mask_inference_walltime,
         ),
         mask_finalization_resources=DEFAULT_SUBJECT_MASK_FINALIZATION_RESOURCES,
         mask_batch_size=args.batch_size_sm,
