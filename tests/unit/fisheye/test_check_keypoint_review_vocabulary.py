@@ -48,6 +48,19 @@ def test_every_direct_status_write_outside_owner_is_forbidden(tmp_path: Path) ->
     ) == 1
 
 
+def test_direct_latest_slot_writes_outside_owner_are_forbidden(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "src/fisheye/writer.py",
+        "def a(parent, parent_attrs, run):\n"
+        "    parent.attrs['keypoint_review_status_latest'] = run\n"
+        "    parent_attrs['keypoint_review_status_latest'] = run\n"
+        "    parent.attrs.update({'keypoint_review_status_latest': run})\n"
+        "    return parent.attrs.get('keypoint_review_status_latest')\n",
+    )
+    _, forbidden = mod.collect(tmp_path / "src/fisheye", repo_root=tmp_path)
+    assert [item.line for item in forbidden] == [2, 3, 4]
+
+
 def test_report_dicts_and_reads_are_not_status_writes(tmp_path: Path) -> None:
     _write(
         tmp_path / "src/fisheye/report.py",

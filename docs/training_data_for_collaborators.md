@@ -78,9 +78,13 @@ lr.extra.get("training_eligible")  # 19-point runs: rows fit for training
 ```
 
 These per-recording runs mix finished labels with seeds and unfinished
-labelling. Use a run only if its `review_state` is `approved`, or, for 19-point
-runs, only rows whose `training_eligible` is true. Runs with no review state are
-model seeds or older runs.
+labelling. Use a run only if its `review_state` is `approved`, and within it
+only rows whose `usable_keypoints` is true. Older 19-point runs with no review
+state carry `training_eligible`, which equals `usable_keypoints` on every run;
+treat such a run as not yet reviewed. Other runs with no review state are model
+seeds or older runs. One training zarr can hold an approved run for each
+skeleton, so choose a run by its skeleton and review state, not by the parent
+group's `latest` or `authoritative_run` attribute.
 
 ## Reading a training set
 

@@ -4,8 +4,11 @@
 Three rules over ``src/fisheye``:
 
 1. Only ``fisheye.shared.keypoint_review_state`` writes the
-   ``keypoint_review_status`` attribute (``attrs[...] = ...``,
-   ``attrs.update({...})``, ``attrs.setdefault(...)``). Any other write fails.
+   ``keypoint_review_status`` attribute or the ``keypoint_review_status_latest``
+   slot (``attrs[...] = ...``, ``attrs.update({...})``,
+   ``attrs.setdefault(...)``). Any other write fails. The slot goes through
+   ``record_keypoint_review_status_latest``, which never sets it in a
+   training zarr.
 2. ``training_eligible`` is a retired row flag; rows are gated by
    ``usable_keypoints``. Existing uses are listed in the baseline, which may
    only shrink. A new use fails.
@@ -34,6 +37,8 @@ DEFAULT_BASELINE = Path(__file__).with_name(
 )
 CANONICAL_OWNER = "src/fisheye/shared/keypoint_review_state.py"
 STATUS_ATTR = "keypoint_review_status"
+STATUS_LATEST_ATTR = "keypoint_review_status_latest"
+OWNED_ATTRS = frozenset({STATUS_ATTR, STATUS_LATEST_ATTR})
 RETIRED_ROW_FLAGS = frozenset({"training_eligible"})
 VOCABULARY_ANCHOR = "approved"
 VOCABULARY_PARTNERS = frozenset({"needs_review", "pending", "rejected"})
@@ -74,7 +79,7 @@ def _is_attrs_expression(node: ast.AST) -> bool:
 
 def _dict_has_status_key(node: ast.AST) -> bool:
     return isinstance(node, ast.Dict) and any(
-        _literal(key) == STATUS_ATTR for key in node.keys
+        _literal(key) in OWNED_ATTRS for key in node.keys
     )
 
 
@@ -135,7 +140,7 @@ class _Visitor(ast.NodeVisitor):
         if (
             isinstance(node.ctx, ast.Store)
             and _is_attrs_expression(node.value)
-            and _literal(node.slice) == STATUS_ATTR
+            and _literal(node.slice) in OWNED_ATTRS
         ):
             self._forbid(node)
         self.generic_visit(node)
@@ -148,13 +153,13 @@ class _Visitor(ast.NodeVisitor):
             ):
                 self._forbid(node)
             if func.attr == "update" and any(
-                keyword.arg == STATUS_ATTR for keyword in node.keywords
+                keyword.arg in OWNED_ATTRS for keyword in node.keywords
             ):
                 self._forbid(node)
             if (
                 func.attr == "setdefault"
                 and node.args
-                and _literal(node.args[0]) == STATUS_ATTR
+                and _literal(node.args[0]) in OWNED_ATTRS
             ):
                 self._forbid(node)
         self.generic_visit(node)
@@ -268,7 +273,8 @@ def check(
     if forbidden:
         print(
             "Only fisheye.shared.keypoint_review_state may write "
-            f"attrs[{STATUS_ATTR!r}]; use write_keypoint_review_status():",
+            f"attrs[{STATUS_ATTR!r}] or attrs[{STATUS_LATEST_ATTR!r}]; use "
+            "write_keypoint_review_status() or record_keypoint_review_status_latest():",
             file=sys.stderr,
         )
         for item in forbidden:

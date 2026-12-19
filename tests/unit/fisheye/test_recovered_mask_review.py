@@ -72,9 +72,14 @@ def test_producer_opens_in_existing_mask_and_pose_editors(review_archive):
         str(path), refined_run=paths["pose_edit"].split("/")[1], include_all=True
     )
     assert session.recovered_roi_only and session.roi_coordinates_full is None
-    with pytest.raises(RuntimeError, match="recording authority approval"):
-        editor.apply_review_status(session, state="approved")
+    # Design step 3: a crop-only run is reviewable at run level for training,
+    # and never becomes the recording's keypoints.
+    review = editor.apply_review_status(session, state="approved")
+    assert review["review_status"]["state"] == "approved"
+    assert review["review_status"]["intended_use"] == "training"
+    assert review["authoritative_approval"]["attempted"] is False
     assert "authoritative_run" not in root["refined_keypoints_runs"].attrs
+    assert "keypoint_review_status_latest" not in root["refined_keypoints_runs"].attrs
     payload = editor.load_roi_payload(session, 0)
     assert payload["points"][14:18] == [[None, None]] * 4
     assert len(payload["points"]) == 19

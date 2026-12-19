@@ -6,13 +6,17 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Dict, Mapping, Optional, Sequence
 
 import numpy as np
 import zarr
 
 from fisheye.shared.detect_reason_codec import read_reason_labels
-from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES, write_keypoint_review_status
+from fisheye.shared.keypoint_review_state import (
+    KEYPOINT_REVIEW_STATES,
+    record_keypoint_review_status_latest,
+    write_keypoint_review_status,
+)
 
 
 @dataclass(frozen=True)
@@ -441,9 +445,11 @@ def apply_auto_review(
         refined_group.attrs.put(run_attrs)
         if update_latest:
             parent_attrs = dict(parent.attrs)
-            parent_attrs["keypoint_review_status_latest"] = selected_run
-            parent.attrs.put(parent_attrs)
-            latest_updated = True
+            latest_updated = record_keypoint_review_status_latest(
+                parent_attrs, selected_run, root=root, zarr_path=zarr_path
+            )
+            if latest_updated:
+                parent.attrs.put(parent_attrs)
 
     return {
         "zarr_path": str(zarr_path),
