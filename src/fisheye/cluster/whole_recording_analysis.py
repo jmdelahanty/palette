@@ -71,8 +71,8 @@ PLAN_SCHEMA = "palette.whole_recording_analysis_bsub_plan.v1"
 #     (measured max RSS 9.4-10 GB at 8 workers);
 #   * quality/contour process pools: parent ~1.5 GB plus ~0.45 GB per worker
 #     at 56-113-row blocks.
-# The job total gets 25% headroom and is divided over the slots. The site may
-# reserve more per slot than requested (~15 GB/slot floor observed).
+# The job total gets 25% headroom and is divided over the slots (LSF rusage
+# is per slot). Re-measure on a cluster node before tightening.
 SUBJECT_MASK_PUBLICATION_PARENT_GB = 1.5
 SUBJECT_MASK_PUBLICATION_BAND_GB = 1.08
 SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB = 0.45
