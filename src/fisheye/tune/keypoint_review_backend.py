@@ -13,7 +13,11 @@ import numpy as np
 import zarr
 
 from ..pose.heading import compute_heading_from_attrs
-from ..shared.keypoint_review_state import crop_anchoring_gaps, require_keypoint_review_state
+from ..shared.keypoint_review_state import (
+    crop_anchoring_gaps,
+    require_keypoint_review_state,
+    review_selects_recording_run,
+)
 from ..refinement.keypoint_quality import (
     compute_geometry_metrics,
     resolve_head_triangle_for_labels,
@@ -1696,11 +1700,23 @@ def apply_review_status(
 ) -> dict[str, object]:
     # Refuse an unknown state before any authority or registry side effect.
     require_keypoint_review_state(state)
-    if session.recovered_roi_only:
-        raise RuntimeError(
-            "Recovered crop-only annotations cannot use recording authority approval. "
-            "Save or reject individual rows; export and registry approval are separate steps."
-        )
+    # Recording the review always happens. Selecting the recording's
+    # keypoints (``palette approve`` and the single-run slots) happens only for
+    # an anchored run outside a training zarr: an unanchored run has no
+    # camera-frame position, and a training zarr may hold several approved
+    # runs, one per skeleton.
+    anchored = not session.recovered_roi_only
+    selects_recording_run = anchored and review_selects_recording_run(
+        session.root, session.zarr_path
+    )
+    if not anchored:
+        requested_use = str(intended_use or "").strip().lower()
+        if requested_use not in ("", "training"):
+            raise RuntimeError(
+                "A crop-only (unanchored) run can only be reviewed for training; "
+                f"intended use {intended_use!r} is refused."
+            )
+        intended_use = "training"
     if session.immutable_base:
         raise RuntimeError(
             "An immutable refined-keypoint base plus review deltas cannot be approved in place. Freeze and compact the delta generation into a new validated immutable snapshot first."
@@ -1714,13 +1730,23 @@ def apply_review_status(
         root=session.root,
         zarr_path=session.zarr_path,
     )
-    authoritative_approval = _approve_authoritative_refined_keypoints(
-        session,
-        state=str(state),
-        reviewer=reviewer,
-        notes=notes,
-    )
-    if str(state).strip().lower() == "approved" and not _authoritative_approval_ok(
+    if selects_recording_run:
+        authoritative_approval = _approve_authoritative_refined_keypoints(
+            session,
+            state=str(state),
+            reviewer=reviewer,
+            notes=notes,
+        )
+    else:
+        authoritative_approval = {
+            "attempted": False,
+            "reason": (
+                "unanchored_run_review_only"
+                if not anchored
+                else "training_zarr_review_only"
+            ),
+        }
+    if selects_recording_run and str(state).strip().lower() == "approved" and not _authoritative_approval_ok(
         authoritative_approval
     ):
         return {
@@ -1742,6 +1768,8 @@ def apply_review_status(
         session.refined_run,
         session.refined,
         zarr_path=session.zarr_path,
+        sync_registry=anchored,
+        archive_root=session.root,
         state=str(state),
         method=str(method),
         intended_use=resolved_intended_use,

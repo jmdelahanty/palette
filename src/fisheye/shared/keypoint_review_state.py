@@ -23,6 +23,16 @@ use the same four words, with ``pending`` written when a run is created.
 ``scripts/check_keypoint_review_vocabulary.py`` keeps writes of the status
 attribute inside this module and stops new copies of the state list.
 
+Review records; selection is separate
+-------------------------------------
+
+Setting a review state records how a person judged one run. Selecting the run
+a recording uses (``authoritative_run``, the ``keypoint_review_status_latest``
+slot) is a second job. A training zarr may hold several approved runs, one per
+skeleton, so a review in a training zarr records the review and sets no
+selector (``review_selects_recording_run``). Analysis zarrs keep their single
+selected run.
+
 Crop anchoring
 --------------
 
@@ -36,11 +46,14 @@ or a point count instead.
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 KEYPOINT_REVIEW_STATUS_ATTR = "keypoint_review_status"
+# Single slot on ``refined_keypoints_runs`` naming the run reviewed last.
+KEYPOINT_REVIEW_STATUS_LATEST_ATTR = "keypoint_review_status_latest"
 
 PENDING = "pending"
 NEEDS_REVIEW = "needs_review"
@@ -199,3 +212,57 @@ def crop_anchoring(root: Any, crop: Any) -> str:
     """
 
     return UNANCHORED if crop_anchoring_gaps(root, crop) else ANCHORED
+
+
+ZARR_USES = ("analysis", "training")
+
+
+def infer_zarr_use(root: Any, zarr_path: object = None) -> str | None:
+    """Return ``"analysis"``, ``"training"`` or None for an archive.
+
+    The root's ``zarr_use`` or ``zarr_purpose`` attribute decides; otherwise
+    the file name (``*_analysis.zarr``, ``*_training.zarr``).
+    """
+
+    attrs = getattr(root, "attrs", None) or {}
+    for key in ("zarr_use", "zarr_purpose"):
+        value = attrs.get(key)
+        text = str(value).strip().lower() if value is not None else ""
+        if text in ZARR_USES:
+            return text
+    if zarr_path is not None:
+        name = Path(str(zarr_path)).name.lower()
+        if name.endswith("_analysis.zarr"):
+            return "analysis"
+        if name.endswith("_training.zarr"):
+            return "training"
+    return None
+
+
+def review_selects_recording_run(root: Any, zarr_path: object = None) -> bool:
+    """Whether a review of a run in this archive may set a single-run selector.
+
+    False for training zarrs: they may hold several approved runs (one per
+    skeleton), and consumers choose by skeleton and review state, not by slot.
+    """
+
+    return infer_zarr_use(root, zarr_path) != "training"
+
+
+def record_keypoint_review_status_latest(
+    parent_attrs: MutableMapping[str, Any],
+    run_name: str,
+    *,
+    root: Any,
+    zarr_path: object = None,
+) -> bool:
+    """Point ``keypoint_review_status_latest`` at ``run_name`` unless the archive is a training zarr.
+
+    Returns True when the slot was written. ``parent_attrs`` may be the zarr
+    attributes or a dict the caller writes back.
+    """
+
+    if not review_selects_recording_run(root, zarr_path):
+        return False
+    parent_attrs[KEYPOINT_REVIEW_STATUS_LATEST_ATTR] = str(run_name)
+    return True
