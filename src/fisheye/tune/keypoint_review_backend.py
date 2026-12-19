@@ -13,7 +13,7 @@ import numpy as np
 import zarr
 
 from ..pose.heading import compute_heading_from_attrs
-from ..shared.keypoint_review_state import require_keypoint_review_state
+from ..shared.keypoint_review_state import crop_anchoring_gaps, require_keypoint_review_state
 from ..refinement.keypoint_quality import (
     compute_geometry_metrics,
     resolve_head_triangle_for_labels,
@@ -741,9 +741,18 @@ def resolve_review_session(
         raise RuntimeError("Crop run is missing frame_indices.")
     if "roi_images" not in crop:
         raise RuntimeError("Crop run is missing roi_images.")
-    recovered_roi_only = is_recovered_roi_review(root, refined, crop)
-    if "roi_coordinates_full" not in crop and not recovered_roi_only:
-        raise RuntimeError("Crop run is missing roi_coordinates_full.")
+    anchoring_gaps = crop_anchoring_gaps(root, crop)
+    # The recovered contract validators still run (and raise on a malformed
+    # crop-only run); whether the editor works in crop-only mode is decided by
+    # anchoring alone.
+    recovered_contract = is_recovered_roi_review(root, refined, crop)
+    if anchoring_gaps and not recovered_contract:
+        if "roi_coordinates_full" not in crop:
+            raise RuntimeError("Crop run is missing roi_coordinates_full.")
+        raise RuntimeError(
+            "Crop run is not anchored: " + "; ".join(anchoring_gaps) + "."
+        )
+    recovered_roi_only = bool(anchoring_gaps)
 
     if "keypoints_roi" not in refined:
         raise RuntimeError("Refined run is missing keypoints_roi.")

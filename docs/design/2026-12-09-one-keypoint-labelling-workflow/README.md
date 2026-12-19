@@ -1,6 +1,6 @@
 # Keypoints: one labelling and review workflow for every skeleton
 
-- **Status:** accepted (the user decided the direction and every open question, 2026-12-09). Nothing is implemented yet, apart from PR #528, which is queued to merge.
+- **Status:** accepted (the user decided the direction and every open question, 2026-12-09). PR #528 is merged. Step 1 (`crop_anchoring`) is built; the other steps are not.
 - **Owner:** training-data-export session (for the user); last reviewed 2026-12-09.
 - **Requested by:** the user. Keypoint labels carried two review conventions: run-level `keypoint_review_status`, and a per-row `training_eligible` used only by 19-point runs. The user wants one convention, and "for future training data, no special case for the 19-point editor alone."
 - **Builds on:**
@@ -222,3 +222,4 @@ None at the moment.
 - 2026-12-09: the user decided `pending` is the explicit "not looked at yet" state for keypoints too, not a synonym of `needs_review`. PR #528 was revised to keep it (c7a87fddd). New keypoint runs should be stamped `pending` when they are created (section 9). Runs with no status are read as pending.
 - 2026-12-09: the user decided detection, subject-mask and crop review get the same treatment as keypoints (section 10).
 - 2026-12-09: the user decided a training zarr may hold several approved runs (section 11).
+- 2026-12-19: the user asked the training-data-export session to build step 1, then step 3 together with section 11. Step 1 built: `crop_anchoring` and `crop_anchoring_gaps` in `fisheye.shared.keypoint_review_state`; the editor and the tail-refresh gate read it. A read-only census of all 334 refined keypoint runs under the recordings root found no run whose editor mode changes (183 anchored, 45 recovered and 7 native crop-only, 99 with no crop run, which the editor cannot open before or after). Malformed crops that are neither anchored nor a valid crop-only contract are now refused instead of opened with a guessed 640x640 frame; no stored run is such a crop.

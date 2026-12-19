@@ -80,6 +80,7 @@ from fisheye.training.recovered_mask_review_payload import (
     run_paths,
 )
 from fisheye.tune import keypoint_review_backend as editor
+from fisheye.shared.keypoint_review_state import UNANCHORED, crop_anchoring
 from fisheye.tune.recovered_keypoint_review import is_recovered_roi_review
 from fisheye.utils.extend_keypoint_skeleton import _schema_to_attr_payload
 
@@ -209,7 +210,9 @@ def _capture(
     pose = root[f"refined_keypoints_runs/{pose_name}"]
     crop_name = keypoint_source_crop_run_from_attributes(pose.attrs)
     crop = root[f"crop_runs/{crop_name}"]
-    if not is_recovered_roi_review(root, pose, crop):
+    if crop_anchoring(root, crop) != UNANCHORED or not is_recovered_roi_review(
+        root, pose, crop
+    ):
         raise ValueError("Tail refresh requires a supported crop-only training review")
     if (
         mask.attrs.get("schema_id") != pose.attrs.get("schema_id")
