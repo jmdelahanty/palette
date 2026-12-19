@@ -348,6 +348,32 @@ Standing policy, approved by Jeremy on 2026-12-08.
 - Record both requested and effective worker chunking in provenance when Dask chunk sizes are adjusted for Zarr write safety.
 - See `docs/dask_zarr_write_safety.md` before modifying Dask-backed Zarr writers.
 
+## Final Storage Layout Rule
+
+- An array that will be published is written in its published physical layout
+  the first time it is written: the same chunk grid, shard grid, codecs, dtype
+  and fill value. Worker, draft and staging outputs are not exempt.
+- Each array family has one owner for that layout definition. Producers and
+  the publisher import it; do not restate chunk or shard shapes at call sites
+  or as CLI defaults.
+- An array with more than one chunk uses the sharding codec. A small array is
+  one chunk. Do not create arrays that spread into thousands of small files.
+- Parallel writers divide their work on shard boundaries (see the Dask /
+  Parallel Zarr Write Rule above), so the files a worker writes are final
+  files.
+- Publishing such an array copies or moves its stored shards and verifies
+  them. It does not decode and re-encode. A publisher that has to change an
+  array's chunk layout is evidence of a defect in the producer, not a stage to
+  optimise.
+- Changing a published layout is a declared, versioned layout change with a
+  compatibility decision. Existing stores are not rewritten as a side effect.
+- Keep a test per array family that fails when a producer's layout differs
+  from the owner's definition.
+- Known violation when this rule was written (2026-12-19): subject-mask
+  inference and finalization drafts (2048/32-row shards and unsharded 256-row
+  chunks) against the published 1824/8-row shards, which made publication
+  decode, hash and re-encode 187 GB of pixels per recording.
+
 ## Subject Mask Direction
 
 - Treat eye-mask-specific stages as legacy compatibility surfaces.
