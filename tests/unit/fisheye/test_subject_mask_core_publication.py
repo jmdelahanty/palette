@@ -237,6 +237,8 @@ def _expected_band_write_receipt(
         "physical_write_count": len(starts),
         "encoded_physical_unit_copy_count": 0,
         "boundary_reencode_count": len(starts),
+        "same_layout_stored_unit_copy_count": 0,
+        "same_layout_stored_object_copy_count": 0,
         "encoded_object_copy_count": 0,
         "encoded_bytes_copied": 0,
         "effective_physical_unit_workers": min(workers, len(starts)),

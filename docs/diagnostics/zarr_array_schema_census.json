@@ -242,7 +242,7 @@
       "array_name": "area_px",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 16,
+      "signature_count": 15,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -280,13 +280,6 @@
             "schema-writer-c62acc4434011e36"
           ],
           "shape": "(roi_count, n_channels)"
-        },
-        {
-          "dtype": "float32",
-          "occurrence_ids": [
-            "schema-writer-c9c689cdb0cc139a"
-          ],
-          "shape": "(total_rois, n_channels)"
         },
         {
           "dtype": "float32",
@@ -436,7 +429,8 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-required-e990e01fdc156433"
+            "schema-required-e990e01fdc156433",
+            "schema-writer-f46a4e8d7602e493"
           ],
           "shape": "<unresolved>"
         },
@@ -465,7 +459,7 @@
         {
           "dtype": "bool",
           "occurrence_ids": [
-            "schema-writer-277ec7cf168fec82"
+            "schema-writer-2e6b5719649f59c0"
           ],
           "shape": "(n_channels,)"
         },
@@ -1003,7 +997,7 @@
       "array_name": "bbox_valid",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 10,
+      "signature_count": 9,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -1027,13 +1021,6 @@
             "schema-writer-d7a4bfbd06436a70"
           ],
           "shape": "(roi_count, n_channels)"
-        },
-        {
-          "dtype": "bool",
-          "occurrence_ids": [
-            "schema-writer-b786c415dc015ba1"
-          ],
-          "shape": "(total_rois, n_channels)"
         },
         {
           "dtype": "bool",
@@ -1089,7 +1076,7 @@
       "array_name": "bbox_xyxy",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 12,
+      "signature_count": 11,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -1120,13 +1107,6 @@
             "schema-writer-be32de8d49ced0a7"
           ],
           "shape": "(roi_count, n_channels, 4)"
-        },
-        {
-          "dtype": "float32",
-          "occurrence_ids": [
-            "schema-writer-9740820ae6d05e42"
-          ],
-          "shape": "(total_rois, n_channels, 4)"
         },
         {
           "dtype": "float32",
@@ -1403,7 +1383,7 @@
       "array_name": "centroid_valid",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 10,
+      "signature_count": 9,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -1427,13 +1407,6 @@
             "schema-writer-e8b7b36cde8055f1"
           ],
           "shape": "(roi_count, n_channels)"
-        },
-        {
-          "dtype": "bool",
-          "occurrence_ids": [
-            "schema-writer-7768921c4fc2ae28"
-          ],
-          "shape": "(total_rois, n_channels)"
         },
         {
           "dtype": "bool",
@@ -1489,7 +1462,7 @@
       "array_name": "centroid_xy",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 10,
+      "signature_count": 9,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -1513,13 +1486,6 @@
             "schema-writer-81f191f4a84062f3"
           ],
           "shape": "(roi_count, n_channels, 2)"
-        },
-        {
-          "dtype": "float32",
-          "occurrence_ids": [
-            "schema-writer-8d1037ef85fe8c73"
-          ],
-          "shape": "(total_rois, n_channels, 2)"
         },
         {
           "dtype": "float32",
@@ -2446,7 +2412,7 @@
         {
           "dtype": "int8",
           "occurrence_ids": [
-            "schema-writer-a9d4bc86690e4625"
+            "schema-writer-2f4fb52e9ad7b8e9"
           ],
           "shape": "(total_rois,)"
         },
@@ -4487,7 +4453,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-f322cfd2ee6ed4ae"
+            "schema-writer-ec6f5838b0b83685"
           ],
           "shape": "shape(selected['instance_key'])"
         },
@@ -4917,14 +4883,14 @@
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-a78cb42074d351c9"
+            "schema-writer-be9c00f4a557b4af"
           ],
           "shape": "(int(roi_count),)"
         },
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-193904609db92e13"
+            "schema-writer-f8c23b0b865c4224"
           ],
           "shape": "(total_rois,)"
         },
@@ -5004,7 +4970,7 @@
       "array_name": "mask_present",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 15,
+      "signature_count": 14,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -5035,13 +5001,6 @@
             "schema-writer-4666ff1c7578a707"
           ],
           "shape": "(roi_count, n_channels)"
-        },
-        {
-          "dtype": "bool",
-          "occurrence_ids": [
-            "schema-writer-c6f0a7792d76ccdb"
-          ],
-          "shape": "(total_rois, n_channels)"
         },
         {
           "dtype": "bool",
@@ -5134,8 +5093,8 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-39c0937584fb392f",
-            "schema-writer-b815c6a24e7cfc88"
+            "schema-writer-53b3df0d45905c37",
+            "schema-writer-ba515b4c006f5fe2"
           ],
           "shape": "(total_rois, n_channels, height, width)"
         },
@@ -5150,6 +5109,7 @@
           "dtype": "<unresolved>",
           "occurrence_ids": [
             "schema-writer-289ddf2815788169",
+            "schema-writer-2d9ba4993f1ee919",
             "schema-writer-eb96d6dc853dc88a"
           ],
           "shape": "<unresolved>"
@@ -5157,7 +5117,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-4e0a0af2fa120fc8"
+            "schema-writer-8b850c54ca6d1ffe"
           ],
           "shape": "shape"
         },
@@ -5311,7 +5271,7 @@
         {
           "dtype": "uint8",
           "occurrence_ids": [
-            "schema-writer-c2a76c45f2321500"
+            "schema-writer-389d8cb04c5413ce"
           ],
           "shape": "(total_rois, n_channels, height, width)"
         },
@@ -6090,7 +6050,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-4e8b40d48ebd2114"
+            "schema-writer-62b591f2df053702"
           ],
           "shape": "shape(np.concatenate(point_chunks, axis=0).astype(np.float32, copy=False) if point_chunks else np.zeros((1, 2), dtype=np.float32))"
         },
@@ -6104,14 +6064,14 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-201e98a2bebeab18"
+            "schema-writer-9ec8985571af8065"
           ],
           "shape": "(1, 2)"
         },
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-e6be625d1e80f8af"
+            "schema-writer-4951ccef306e9b2c"
           ],
           "shape": "shape(points_xy)"
         },
@@ -6209,7 +6169,7 @@
       "array_name": "prob_max",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 6,
+      "signature_count": 5,
       "signatures": [
         {
           "dtype": "float32",
@@ -6225,13 +6185,6 @@
             "schema-writer-ebe75a724fb74572"
           ],
           "shape": "(roi_count, n_channels)"
-        },
-        {
-          "dtype": "float32",
-          "occurrence_ids": [
-            "schema-writer-1f1ea9c1b98aaace"
-          ],
-          "shape": "(total_rois, n_channels)"
         },
         {
           "dtype": "float32",
@@ -6268,14 +6221,14 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-07aa87164886a15e"
+            "schema-writer-4cf290e9511c6c8c"
           ],
           "shape": "(int(roi_count),)"
         },
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-5d746271ae7d5811"
+            "schema-writer-55ca0780125a58cd"
           ],
           "shape": "(total_rois,)"
         },
@@ -7054,7 +7007,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-17bfc3a462b1319c"
+            "schema-writer-38e99ab74281b172"
           ],
           "shape": "(int(roi_count),)"
         },
@@ -7345,7 +7298,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-7b65350e6db20a8e"
+            "schema-writer-3816958156c350e6"
           ],
           "shape": "shape(selected['source_acquisition_frame_index'])"
         },
@@ -7544,7 +7497,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-52a83439387c7d95"
+            "schema-writer-d3c582ecec2dbbcc"
           ],
           "shape": "shape(selected['source_crop_row_ids'])"
         },
@@ -7645,7 +7598,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-795b8f7a65c7a8f4"
+            "schema-writer-fd0436faa61f1124"
           ],
           "shape": "shape(np.ascontiguousarray(selected['source_crop_xywh']))"
         },
@@ -7666,7 +7619,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-329551cddce238ed"
+            "schema-writer-2ca5795e4270290c"
           ],
           "shape": "shape(selected['source_crop_xywh'])"
         },
@@ -9377,7 +9330,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-51e0852aa937cd07"
+            "schema-writer-a4c26a9fb46cbf90"
           ],
           "shape": "shape(np.asarray(valid, dtype=bool).reshape(-1))"
         },
@@ -40268,8 +40221,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 1109,
-      "occurrence_id": "schema-writer-52a83439387c7d95",
+      "line": 1115,
+      "occurrence_id": "schema-writer-d3c582ecec2dbbcc",
       "path_pattern": "<run_group>/source_crop_row_ids",
       "required": null,
       "shape_expression": "shape(selected['source_crop_row_ids'])",
@@ -40281,7 +40234,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-dd77ed19c5e5080b"
+      "writer_site_id": "writer-95cbf2435bc9b0ea"
     },
     {
       "access_pattern": "unclassified",
@@ -40302,8 +40255,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 1115,
-      "occurrence_id": "schema-writer-f322cfd2ee6ed4ae",
+      "line": 1121,
+      "occurrence_id": "schema-writer-ec6f5838b0b83685",
       "path_pattern": "<run_group>/instance_key",
       "required": null,
       "shape_expression": "shape(selected['instance_key'])",
@@ -40315,7 +40268,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-41e968f97b107726"
+      "writer_site_id": "writer-8f1e57265f464edb"
     },
     {
       "access_pattern": "windowed",
@@ -40336,8 +40289,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 1121,
-      "occurrence_id": "schema-writer-7b65350e6db20a8e",
+      "line": 1127,
+      "occurrence_id": "schema-writer-3816958156c350e6",
       "path_pattern": "<run_group>/source_acquisition_frame_index",
       "required": null,
       "shape_expression": "shape(selected['source_acquisition_frame_index'])",
@@ -40349,7 +40302,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-7929e459c3a92ca7"
+      "writer_site_id": "writer-a5a856df15f4bcfb"
     },
     {
       "access_pattern": "unclassified",
@@ -40370,8 +40323,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 1128,
-      "occurrence_id": "schema-writer-795b8f7a65c7a8f4",
+      "line": 1134,
+      "occurrence_id": "schema-writer-fd0436faa61f1124",
       "path_pattern": "<run_group>/source_crop_xywh",
       "required": null,
       "shape_expression": "shape(np.ascontiguousarray(selected['source_crop_xywh']))",
@@ -40383,7 +40336,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-9c8208614f3173d6"
+      "writer_site_id": "writer-0877b38fcec9059e"
     },
     {
       "access_pattern": "unclassified",
@@ -40404,8 +40357,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 1225,
-      "occurrence_id": "schema-writer-329551cddce238ed",
+      "line": 1231,
+      "occurrence_id": "schema-writer-2ca5795e4270290c",
       "path_pattern": "<run_group>/source_crop_xywh",
       "required": null,
       "shape_expression": "shape(selected['source_crop_xywh'])",
@@ -40417,7 +40370,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-20c8b36cf900405d"
+      "writer_site_id": "writer-0b25b6abd12d921f"
     },
     {
       "access_pattern": "per_row",
@@ -40438,8 +40391,8 @@
       "dtype_expression": "source.dtype",
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2540,
-      "occurrence_id": "schema-writer-4e0a0af2fa120fc8",
+      "line": 2546,
+      "occurrence_id": "schema-writer-8b850c54ca6d1ffe",
       "path_pattern": "<run_group>/mask_probs_roi",
       "required": null,
       "shape_expression": "shape",
@@ -40451,7 +40404,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-3c4613f2c5f97412"
+      "writer_site_id": "writer-e6ae76dd19b69c04"
     },
     {
       "access_pattern": "per_row",
@@ -40472,8 +40425,8 @@
       "dtype_expression": "np.uint8",
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2663,
-      "occurrence_id": "schema-writer-c2a76c45f2321500",
+      "line": 2677,
+      "occurrence_id": "schema-writer-389d8cb04c5413ce",
       "path_pattern": "<run_group>/masks_roi",
       "required": null,
       "shape_expression": "(total_rois, n_channels, height, width)",
@@ -40485,7 +40438,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-910b70c6bd9ba650"
+      "writer_site_id": "writer-b105d4ae6bc90ca7"
     },
     {
       "access_pattern": "per_row",
@@ -40506,8 +40459,8 @@
       "dtype_expression": "stored_prob_dtype",
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2674,
-      "occurrence_id": "schema-writer-b815c6a24e7cfc88",
+      "line": 2688,
+      "occurrence_id": "schema-writer-53b3df0d45905c37",
       "path_pattern": "<run_group>/mask_probs_roi",
       "required": null,
       "shape_expression": "(total_rois, n_channels, height, width)",
@@ -40519,7 +40472,41 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-736d45a073c261c1"
+      "writer_site_id": "writer-4e491418d09e4bb9"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "mask_probs_roi",
+      "array_name_expression": "MASK_PROBS_CANONICAL_ARRAY",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_and_probable_crimson",
+      "consumer_basis": "name is in the known viewer-facing archive families; verify per path",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
+      "line": 2699,
+      "occurrence_id": "schema-writer-2d9ba4993f1ee919",
+      "path_pattern": "<run_group>/mask_probs_roi",
+      "required": null,
+      "shape_expression": null,
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-3158b91aff370a07"
     },
     {
       "access_pattern": "per_row",
@@ -40540,8 +40527,8 @@
       "dtype_expression": "stored_prob_dtype",
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2685,
-      "occurrence_id": "schema-writer-39c0937584fb392f",
+      "line": 2723,
+      "occurrence_id": "schema-writer-ba515b4c006f5fe2",
       "path_pattern": "<run_group>/mask_probs_roi",
       "required": null,
       "shape_expression": "(total_rois, n_channels, height, width)",
@@ -40553,7 +40540,41 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-307a78550db990a9"
+      "writer_site_id": "writer-21879d9febd45cae"
+    },
+    {
+      "access_pattern": "unclassified",
+      "access_pattern_basis": "no high-confidence static access rule",
+      "array_name": "available_channels",
+      "array_name_expression": "'available_channels'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "unclassified",
+      "consumer_basis": "consumer is not provable from static creation/declaration",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
+      "line": 2753,
+      "occurrence_id": "schema-writer-f46a4e8d7602e493",
+      "path_pattern": "<run_group>/available_channels",
+      "required": null,
+      "shape_expression": null,
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-3511807b4b39e2a0"
     },
     {
       "access_pattern": "unclassified",
@@ -40574,8 +40595,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2712,
-      "occurrence_id": "schema-writer-277ec7cf168fec82",
+      "line": 2765,
+      "occurrence_id": "schema-writer-2e6b5719649f59c0",
       "path_pattern": "<run_group>/available_channels",
       "required": null,
       "shape_expression": "(n_channels,)",
@@ -40587,245 +40608,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-41ca76a3178fa9a6"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "prob_max",
-      "array_name_expression": "'prob_max'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "float32",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2902,
-      "occurrence_id": "schema-writer-1f1ea9c1b98aaace",
-      "path_pattern": "<run_group>/metrics/prob_max",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-6bc4ac2e5c303d06"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "mask_present",
-      "array_name_expression": "'mask_present'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "palette_and_probable_crimson",
-      "consumer_basis": "name is in the known viewer-facing archive families; verify per path",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "bool",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2905,
-      "occurrence_id": "schema-writer-c6f0a7792d76ccdb",
-      "path_pattern": "<run_group>/metrics/mask_present",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-dfeedd31f01b87f7"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "area_px",
-      "array_name_expression": "'area_px'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "float32",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2911,
-      "occurrence_id": "schema-writer-c9c689cdb0cc139a",
-      "path_pattern": "<run_group>/metrics/area_px",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-12571263aed53c78"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "centroid_xy",
-      "array_name_expression": "'centroid_xy'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "float32",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2914,
-      "occurrence_id": "schema-writer-8d1037ef85fe8c73",
-      "path_pattern": "<run_group>/metrics/centroid_xy",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels, 2)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1990123987dbb16e"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "centroid_valid",
-      "array_name_expression": "'centroid_valid'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "bool",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2920,
-      "occurrence_id": "schema-writer-7768921c4fc2ae28",
-      "path_pattern": "<run_group>/metrics/centroid_valid",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-6098345a374aaab4"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "bbox_xyxy",
-      "array_name_expression": "'bbox_xyxy'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "float32",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2926,
-      "occurrence_id": "schema-writer-9740820ae6d05e42",
-      "path_pattern": "<run_group>/metrics/bbox_xyxy",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels, 4)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-55437317971eb25d"
-    },
-    {
-      "access_pattern": "unclassified",
-      "access_pattern_basis": "no high-confidence static access rule",
-      "array_name": "bbox_valid",
-      "array_name_expression": "'bbox_valid'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.segmentation.infer_unet_subject_masks:_write_subject_mask_outputs",
-      "declaring_stage": "subject_masks",
-      "declaring_stage_basis": "writer module is specific to subject masks",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": "bool",
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 2932,
-      "occurrence_id": "schema-writer-b786c415dc015ba1",
-      "path_pattern": "<run_group>/metrics/bbox_valid",
-      "required": null,
-      "shape_expression": "(total_rois, n_channels)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-98283253ad35942b"
+      "writer_site_id": "writer-c036ed6fe1ad81be"
     },
     {
       "access_pattern": "unclassified",
@@ -40846,8 +40629,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/segmentation/infer_unet_subject_masks.py",
-      "line": 3739,
-      "occurrence_id": "schema-writer-a9d4bc86690e4625",
+      "line": 3918,
+      "occurrence_id": "schema-writer-2f4fb52e9ad7b8e9",
       "path_pattern": "<boundary.require_owned_run()>/detection_source",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -40859,7 +40642,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-35a2f936765f9ce1"
+      "writer_site_id": "writer-c2784828f0dfba8c"
     },
     {
       "access_pattern": "unclassified",
@@ -44113,8 +43896,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 350,
-      "occurrence_id": "schema-writer-e6be625d1e80f8af",
+      "line": 433,
+      "occurrence_id": "schema-writer-4951ccef306e9b2c",
       "path_pattern": "<component_group>/sampled_contours/points_xy",
       "required": null,
       "shape_expression": "shape(points_xy)",
@@ -44126,7 +43909,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-98d4406cb2c87e20"
+      "writer_site_id": "writer-93cc4f306731233e"
     },
     {
       "access_pattern": "unclassified",
@@ -44147,8 +43930,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 356,
-      "occurrence_id": "schema-writer-51e0852aa937cd07",
+      "line": 439,
+      "occurrence_id": "schema-writer-a4c26a9fb46cbf90",
       "path_pattern": "<component_group>/sampled_contours/valid",
       "required": null,
       "shape_expression": "shape(np.asarray(valid, dtype=bool).reshape(-1))",
@@ -44160,7 +43943,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-7975a911c53195f6"
+      "writer_site_id": "writer-ef3bd95949102f68"
     },
     {
       "access_pattern": "unclassified",
@@ -44181,8 +43964,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 357,
-      "occurrence_id": "schema-writer-b40138fea54971b2",
+      "line": 440,
+      "occurrence_id": "schema-writer-9f1cbabfe47ae4e9",
       "path_pattern": "<component_group>/sampled_contours/source_point_count",
       "required": null,
       "shape_expression": "shape(np.asarray(source_point_count, dtype=np.int32).reshape(-1))",
@@ -44194,7 +43977,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-3c44622eee65ba4f"
+      "writer_site_id": "writer-604c88f1bf7b887e"
     },
     {
       "access_pattern": "indexed",
@@ -44215,8 +43998,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 505,
-      "occurrence_id": "schema-writer-5d746271ae7d5811",
+      "line": 588,
+      "occurrence_id": "schema-writer-55ca0780125a58cd",
       "path_pattern": "<component_group>/contours/ptr",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -44228,7 +44011,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-bcf91d6a91b4532c"
+      "writer_site_id": "writer-ba1b873594723fab"
     },
     {
       "access_pattern": "indexed",
@@ -44249,8 +44032,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 508,
-      "occurrence_id": "schema-writer-193904609db92e13",
+      "line": 591,
+      "occurrence_id": "schema-writer-f8c23b0b865c4224",
       "path_pattern": "<component_group>/contours/len",
       "required": null,
       "shape_expression": "(total_rois,)",
@@ -44262,7 +44045,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-eca021b2217bc5e4"
+      "writer_site_id": "writer-2a08b55810bef738"
     },
     {
       "access_pattern": "indexed",
@@ -44283,8 +44066,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 511,
-      "occurrence_id": "schema-writer-4e8b40d48ebd2114",
+      "line": 594,
+      "occurrence_id": "schema-writer-62b591f2df053702",
       "path_pattern": "<component_group>/contours/points_xy",
       "required": null,
       "shape_expression": "shape(np.concatenate(point_chunks, axis=0).astype(np.float32, copy=False) if point_chunks else np.zeros((1, 2), dtype=np.float32))",
@@ -44296,7 +44079,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1fedd0962ddf8e11"
+      "writer_site_id": "writer-58f2f7407afc3451"
     },
     {
       "access_pattern": "unclassified",
@@ -44317,8 +44100,8 @@
       "dtype_expression": "np.int64",
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 597,
-      "occurrence_id": "schema-writer-17bfc3a462b1319c",
+      "line": 680,
+      "occurrence_id": "schema-writer-38e99ab74281b172",
       "path_pattern": "<component_group>/row_revision",
       "required": null,
       "shape_expression": "(int(roi_count),)",
@@ -44330,7 +44113,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-77f7501e1c398192"
+      "writer_site_id": "writer-a47eea47954fcd63"
     },
     {
       "access_pattern": "unclassified",
@@ -44351,8 +44134,8 @@
       "dtype_expression": "np.uint8",
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 605,
-      "occurrence_id": "schema-writer-ec1d0c254e999255",
+      "line": 688,
+      "occurrence_id": "schema-writer-61e4b535fdc3301b",
       "path_pattern": "<component_group>/row_updated_at_utc_bytes",
       "required": null,
       "shape_expression": "(int(roi_count), ROW_UPDATE_TIMESTAMP_WIDTH)",
@@ -44364,7 +44147,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-bfd208435996aa06"
+      "writer_site_id": "writer-b701d4e785002cf8"
     },
     {
       "access_pattern": "unclassified",
@@ -44385,8 +44168,8 @@
       "dtype_expression": "np.uint8",
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 613,
-      "occurrence_id": "schema-writer-b8b04e06e5549e64",
+      "line": 696,
+      "occurrence_id": "schema-writer-d6a5c1183eec1c8b",
       "path_pattern": "<component_group>/row_update_reason_bytes",
       "required": null,
       "shape_expression": "(int(roi_count), int(reason_width))",
@@ -44398,7 +44181,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-bdac1779dd12abd7"
+      "writer_site_id": "writer-fdb4cc4dd14ab471"
     },
     {
       "access_pattern": "indexed",
@@ -44419,8 +44202,8 @@
       "dtype_expression": "np.int64",
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 721,
-      "occurrence_id": "schema-writer-07aa87164886a15e",
+      "line": 804,
+      "occurrence_id": "schema-writer-4cf290e9511c6c8c",
       "path_pattern": "<component_group>/contours/ptr",
       "required": null,
       "shape_expression": "(int(roi_count),)",
@@ -44432,7 +44215,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c182d9d3cfefbc9a"
+      "writer_site_id": "writer-d878bf91b4856a74"
     },
     {
       "access_pattern": "indexed",
@@ -44453,8 +44236,8 @@
       "dtype_expression": "np.int32",
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 729,
-      "occurrence_id": "schema-writer-a78cb42074d351c9",
+      "line": 812,
+      "occurrence_id": "schema-writer-be9c00f4a557b4af",
       "path_pattern": "<component_group>/contours/len",
       "required": null,
       "shape_expression": "(int(roi_count),)",
@@ -44466,7 +44249,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-83157fdc51dcca7c"
+      "writer_site_id": "writer-9d4808b7406c22a7"
     },
     {
       "access_pattern": "indexed",
@@ -44487,8 +44270,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/shared/refined_subject_component_contours.py",
-      "line": 739,
-      "occurrence_id": "schema-writer-201e98a2bebeab18",
+      "line": 822,
+      "occurrence_id": "schema-writer-9ec8985571af8065",
       "path_pattern": "<component_group>/contours/points_xy",
       "required": null,
       "shape_expression": "(1, 2)",
@@ -44500,7 +44283,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-e605826f9b1c20c4"
+      "writer_site_id": "writer-2dc6feb6770c46b1"
     },
     {
       "access_pattern": "unclassified",
@@ -76096,33 +75879,33 @@
     "array_spec_declaration_count": 450,
     "array_spec_unique_leaf_name_count": 270,
     "array_spec_unique_signature_count": 343,
-    "direct_zarr_api_site_count": 679,
-    "dynamic_or_unresolved_writer_site_count": 370,
+    "direct_zarr_api_site_count": 673,
+    "dynamic_or_unresolved_writer_site_count": 374,
     "manual_zarr_metadata_site_count": 1,
-    "parsed_writer_candidate_module_count": 417,
+    "parsed_writer_candidate_module_count": 418,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 640,
     "scanned_python_module_count": 1853,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,
-      "unmapped": 1800
+      "unmapped": 1795
     },
     "schema_occurrences_by_source_kind": {
       "array_spec_stage_binding": 306,
       "array_spec_unbound_declaration": 144,
       "reader_required_array_declaration": 117,
-      "writer_observed_schema": 1311
+      "writer_observed_schema": 1306
     },
-    "writer_site_count": 1681,
-    "writer_site_with_chunks_expression_count": 746,
+    "writer_site_count": 1680,
+    "writer_site_with_chunks_expression_count": 740,
     "writer_site_with_codec_expression_count": 19,
     "writer_site_with_shards_expression_count": 17,
-    "writer_site_with_stage_classification_count": 504,
-    "writer_site_without_dtype_evidence_count": 1039,
-    "writer_site_without_shape_evidence_count": 170,
+    "writer_site_with_stage_classification_count": 503,
+    "writer_site_without_dtype_evidence_count": 1045,
+    "writer_site_without_shape_evidence_count": 175,
     "writer_sites_by_status": {
-      "current": 1557,
+      "current": 1556,
       "unclear": 124
     },
     "writer_sites_by_surface": {
@@ -76131,10 +75914,10 @@
       "diagnostic": 14,
       "legacy": 38,
       "migration_or_maintenance": 47,
-      "production": 1243,
+      "production": 1242,
       "publication": 73,
       "training": 217
     },
-    "writer_wrapper_call_site_count": 1001
+    "writer_wrapper_call_site_count": 1006
   }
 }

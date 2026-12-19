@@ -45,7 +45,6 @@ def _args(tmp_path: Path, *, stage: str) -> SimpleNamespace:
         geometry_crop_run="crop_strict_geometry_v2",
         device="0",
         batch_size=128,
-        mask_probs_shard_rois=2048,
         finalize_num_workers=16,
         model_coverage_class="dense_all_components",
         model_component_coverage_key="body+eyes+swim_bladder",
@@ -119,7 +118,12 @@ def test_inference_pipeline_has_no_keypoint_dependency(tmp_path: Path) -> None:
         "subject_mask_shard_runs"
     )
     assert "--require-production-proof" in command
-    assert command[command.index("--mask-probs-shard-rois") + 1] == "2048"
+    # Raw drafts are written in the published layout; no restated numbers.
+    assert command[command.index("--mask-probs-layout") + 1] == (
+        "published_core_layout_v1"
+    )
+    assert "--mask-probs-shard-rois" not in command
+    assert "--mask-probs-chunk-rois" not in command
     assert command[command.index("--crop-run") + 1] == "crop_hybrid_pixels"
     assert command[command.index("--model-set-id") + 1] == (
         "subject_mask_set_exact"

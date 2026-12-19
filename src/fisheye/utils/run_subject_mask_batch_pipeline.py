@@ -45,7 +45,11 @@ from fisheye.shared.subject_mask_registry_status import (
     emit_refined_subject_mask_stage_completion,
     emit_subject_mask_stage_completion,
 )
-from fisheye.shared.subject_mask_chunks import DEFAULT_MASK_PROBS_SHARD_ROIS
+from fisheye.shared.subject_mask_chunks import (
+    DEFAULT_MASK_PROBS_SHARD_ROIS,
+    MASK_PROBS_LAYOUT_EXPLICIT,
+    MASK_PROBS_LAYOUT_PUBLISHED,
+)
 from fisheye.shared.workflow_profile import WorkflowProfiler
 from fisheye.shared.zarr_helpers import consolidate_metadata_capture_expected_warnings
 from fisheye.shared.zarr_run_completion import (
@@ -534,8 +538,6 @@ def _inference_command(
         str(args.batch_size),
         "--mask-probs-dtype",
         args.mask_probs_dtype,
-        "--mask-probs-chunk-rois",
-        str(args.mask_probs_chunk_rois),
         "--no-write-masks-roi",
         "--async-output",
         "--output-queue-size",
@@ -560,11 +562,19 @@ def _inference_command(
                 str(plan.assignment_keypoint_run),
             ]
         )
+    mask_probs_layout = getattr(args, "mask_probs_layout", MASK_PROBS_LAYOUT_EXPLICIT)
     mask_probs_shard_rois = getattr(args, "mask_probs_shard_rois", None)
-    if mask_probs_shard_rois is not None:
-        cmd.extend(["--mask-probs-shard-rois", str(int(mask_probs_shard_rois))])
+    if mask_probs_layout == MASK_PROBS_LAYOUT_PUBLISHED:
+        # The published layout owner supplies chunk and shard rows.
+        cmd.extend(["--mask-probs-layout", MASK_PROBS_LAYOUT_PUBLISHED])
+    elif mask_probs_layout != MASK_PROBS_LAYOUT_EXPLICIT:
+        raise ValueError(f"Unsupported mask_probs_layout {mask_probs_layout!r}.")
     else:
-        cmd.append("--no-mask-probs-sharding")
+        cmd.extend(["--mask-probs-chunk-rois", str(args.mask_probs_chunk_rois)])
+        if mask_probs_shard_rois is not None:
+            cmd.extend(["--mask-probs-shard-rois", str(int(mask_probs_shard_rois))])
+        else:
+            cmd.append("--no-mask-probs-sharding")
     if args.model_require_unique:
         cmd.append("--model-require-unique")
     if args.model_include_non_success:
@@ -1477,6 +1487,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--roi-live-gpu-chunk-frames", type=int, default=32)
     parser.add_argument("--mask-probs-dtype", choices=("uint8", "float16"), default="uint8")
     parser.add_argument("--mask-probs-chunk-rois", type=int, default=32)
+    parser.add_argument(
+        "--mask-probs-layout",
+        choices=(MASK_PROBS_LAYOUT_EXPLICIT, MASK_PROBS_LAYOUT_PUBLISHED),
+        default=MASK_PROBS_LAYOUT_EXPLICIT,
+        help=(
+            f"{MASK_PROBS_LAYOUT_PUBLISHED!r} writes the raw core in the published "
+            "layout and ignores --mask-probs-chunk-rois/--mask-probs-shard-rois."
+        ),
+    )
     probability_storage = parser.add_mutually_exclusive_group()
     probability_storage.add_argument(
         "--mask-probs-shard-rois",

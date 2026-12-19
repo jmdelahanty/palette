@@ -1249,6 +1249,12 @@ def publish_recording_subject_mask_bundle(
                 if int(core_physical_unit_workers) == 1
                 else "bounded_threaded_disjoint_whole_physical_row_bands_v1"
             ),
+            "raw_same_layout_stored_unit_copies": dict(
+                raw_publication.same_layout_stored_unit_copies or {}
+            ),
+            "refined_same_layout_stored_unit_copies": dict(
+                refined_publication.same_layout_stored_unit_copies or {}
+            ),
             "raw_phase_seconds": dict(raw_publication.phase_seconds),
             "refined_phase_seconds": dict(refined_publication.phase_seconds),
             "quality_phase_seconds": dict(quality_publication.phase_seconds),

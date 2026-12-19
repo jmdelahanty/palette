@@ -11,6 +11,7 @@ from fisheye.shared.flat_roi_cache import (
     cleanup_staged_flat_roi_cache,
     stage_flat_roi_cache_manifest,
 )
+from fisheye.shared.subject_mask_chunks import MASK_PROBS_LAYOUT_PUBLISHED
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.utils import run_subject_mask_batch_pipeline as pipeline
 
@@ -130,10 +131,10 @@ def _pipeline_args(args: argparse.Namespace, *, cache_manifest: Path | None) -> 
         str(args.batch_size),
         "--mask-probs-dtype",
         "uint8",
-        "--mask-probs-chunk-rois",
-        "32",
-        "--mask-probs-shard-rois",
-        str(args.mask_probs_shard_rois),
+        # Raw drafts are written in the published layout from the start; the
+        # layout owner (subject_mask_storage) supplies every chunk/shard number.
+        "--mask-probs-layout",
+        MASK_PROBS_LAYOUT_PUBLISHED,
         "--output-queue-size",
         "2",
         "--model-coverage-class",
@@ -260,7 +261,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--roi-cache-staging-dir", type=Path)
     parser.add_argument("--device", default="0")
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--mask-probs-shard-rois", type=int, default=2048)
     parser.add_argument("--finalize-num-workers", type=int, default=16)
     parser.add_argument("--model-coverage-class", default="dense_all_components")
     parser.add_argument(

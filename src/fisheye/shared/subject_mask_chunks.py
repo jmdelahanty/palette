@@ -9,6 +9,11 @@ from __future__ import annotations
 
 SUBJECT_MASK_STORAGE_ROW_CHUNK = 16
 DEFAULT_MASK_PROBS_SHARD_ROIS = 2048
+# Raw probability layout policies accepted by inference and its launchers.
+# ``published_core_layout_v1`` (owned by fisheye.shared.zarr.subject_mask_storage)
+# takes no chunk/shard numbers; the explicit policy keeps the row arguments.
+MASK_PROBS_LAYOUT_EXPLICIT = "explicit_chunk_shard_rows_v1"
+MASK_PROBS_LAYOUT_PUBLISHED = "published_core_layout_v1"
 REFINED_SUBJECT_MASK_STORAGE_ROW_CHUNK = 128
 REFINED_SUBJECT_MASK_BITPACKED_ROW_CHUNK = 512
 REFINED_SUBJECT_MASK_BITPACKED_COMPONENT_CHUNK = 4
