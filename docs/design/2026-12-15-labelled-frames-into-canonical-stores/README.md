@@ -1,6 +1,6 @@
 # Getting existing labelled detection frames into canonical training stores
 
-- **Status:** draft for the user's decision. Nothing here is built. Four questions at the end.
+- **Status:** draft. Questions 2 and 4 were answered on 2026-12-19 (build both steps); PR 1 is #560. Questions 1 and 3 are open.
 - **Owner:** palette-training-data session (for the user); written 2026-12-15.
 - **Requested by:** the user on 2026-12-15, with this rule: "they must have the exact representation currently expected by the canonical format and not be changed with one off tools. In the future, generating any training data can't be done outside of the typical workflow."
 - **Builds on:** `docs/design/2026-12-09-training-image-letterbox/README.md` (PRs #537, #550, #549 are merged), `docs/detection_merged_export_contract.md` (version 5), `docs/diagnostics/merged_pose_detect_recovery_full_2026_09_14.md`, `docs/diagnostics/training_decode_parity_2026-11-30.md`.
@@ -86,3 +86,6 @@ With no video, the workflow cannot run. Three ways forward:
 ## Decision log
 
 - 2026-12-15: the user asked for this design and set the rule quoted at the top.
+- 2026-12-19: the user approved building PR 1 (publisher frame list) and PR 2 (reviewed-box import): "Lets do this for now". This answers questions 4 and 2: frame lists are the standard step for chosen frames, and the palm-3 boxes accepted on 2026-12-09 come in through the reviewed-box import. PR 1 is #560.
+- 2026-12-19: separately, the user decided detect promotion must fail when the canonical decoder fails ("It should fail I think"); that is #559.
+- Questions 1 (groups A and C) and 3 (sleepyfish) remain open. No data run is approved.
