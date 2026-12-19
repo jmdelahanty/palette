@@ -22,14 +22,21 @@ import uuid
 import numpy as np
 import zarr
 
-from fisheye.analysis.compute_speed import HYSTERESIS_BAND_POLICIES
+from fisheye.analysis.compute_speed import (
+    HYSTERESIS_BAND_POLICIES,
+    HYSTERESIS_GAP_POLICIES,
+    TRANSITION_REASON_CODES,
+    TRANSITION_REASON_CODES_V1,
+)
 from fisheye.analysis.track_kinematics import (
     ANGULAR_SAMPLE_REASON_CODES,
     DEFAULT_HYSTERESIS_BAND_POLICY,
+    DEFAULT_HYSTERESIS_GAP_POLICY,
     DEFAULT_SMOOTHING_ALIGNMENT,
+    DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY,
     LINEAR_SAMPLE_REASON_CODES,
     TRACK_SAMPLE_VALIDITY_INDEPENDENT_PROFILE,
-    TRANSITION_REASON_CODES,
+    TRANSITION_SAMPLE_VALIDITY_POLICIES,
 )
 from fisheye.analysis_workflows.position_body_frame_motion import (
     BoundTrackedProviderMotionInput,
@@ -151,6 +158,18 @@ PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_VERSION = 2
 # not an alias of ``DEFAULT_HYSTERESIS_BAND_POLICY``: a later change of the
 # live default must not reinterpret historical runs.
 PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY = "latch"
+# Computation records sealed before the speed kernel had a gap policy or a
+# sample-validity policy were computed with the only behaviour that existed:
+# hysteresis state survives an invalid transition (``carry``) and the sample
+# validity mask does not gate transitions (``ignore``).  Those records carry
+# neither key and the six-code transition catalogue.  Both values are frozen
+# literals for the same reason as the band policy above.
+PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_GAP_POLICY = "carry"
+PROVIDER_TRACK_MOTION_LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY = "ignore"
+_SPEED_KERNEL_POLICY_PARAMETERS = (
+    "hysteresis_gap_policy",
+    "transition_sample_validity_policy",
+)
 
 _RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _SELECTOR_ATTRS = (
@@ -820,6 +839,81 @@ def provider_track_motion_hysteresis_band_policy(
     return policy
 
 
+def provider_track_motion_speed_kernel_policy(
+    computation_record: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Return ``(hysteresis_gap_policy, transition_sample_validity_policy)``.
+
+    A record that carries neither key was computed with the frozen legacy pair
+    (``carry``, ``ignore``); that is also how a run prepared with that pair is
+    written today, so its record stays byte-identical to historical ones.  Any
+    other pair is recorded with both keys.  One key without the other, or the
+    legacy pair written out, is contradictory and rejected; an unsupported
+    value is rejected, never defaulted.
+    """
+
+    parameters = (
+        computation_record.get("parameters")
+        if isinstance(computation_record, Mapping)
+        else None
+    )
+    if not isinstance(parameters, Mapping):
+        raise ProviderTrackMotionError(
+            "Provider-motion computation lacks an exact parameters object."
+        )
+    present = [name for name in _SPEED_KERNEL_POLICY_PARAMETERS if name in parameters]
+    legacy = (
+        PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_GAP_POLICY,
+        PROVIDER_TRACK_MOTION_LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY,
+    )
+    if not present:
+        return legacy
+    if len(present) != len(_SPEED_KERNEL_POLICY_PARAMETERS):
+        raise ProviderTrackMotionError(
+            "Provider-motion computation must record hysteresis_gap_policy and "
+            "transition_sample_validity_policy together or not at all."
+        )
+    gap_policy = parameters["hysteresis_gap_policy"]
+    validity_policy = parameters["transition_sample_validity_policy"]
+    if type(gap_policy) is not str or gap_policy not in HYSTERESIS_GAP_POLICIES:
+        raise ProviderTrackMotionError(
+            "Provider-motion computation hysteresis_gap_policy is not one of: "
+            f"{', '.join(HYSTERESIS_GAP_POLICIES)}."
+        )
+    if (
+        type(validity_policy) is not str
+        or validity_policy not in TRANSITION_SAMPLE_VALIDITY_POLICIES
+    ):
+        raise ProviderTrackMotionError(
+            "Provider-motion computation transition_sample_validity_policy is "
+            f"not one of: {', '.join(TRANSITION_SAMPLE_VALIDITY_POLICIES)}."
+        )
+    if (gap_policy, validity_policy) == legacy:
+        raise ProviderTrackMotionError(
+            "Provider-motion computation records the legacy speed-kernel "
+            "policies explicitly; that pair is written by omitting both keys."
+        )
+    return gap_policy, validity_policy
+
+
+def _transition_reason_codes_for_speed_kernel_policy(
+    gap_policy: str, validity_policy: str
+) -> dict[str, str]:
+    """The transition catalogue a run with these policies persists.
+
+    The legacy pair keeps the frozen six-code catalogue, so its computation
+    record is unchanged.  Every declared pair persists the current catalogue,
+    which appends ``sample_invalid``.
+    """
+
+    if (gap_policy, validity_policy) == (
+        PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_GAP_POLICY,
+        PROVIDER_TRACK_MOTION_LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY,
+    ):
+        return dict(TRANSITION_REASON_CODES_V1)
+    return dict(TRANSITION_REASON_CODES)
+
+
 def prepare_provider_track_motion(
     tracked: BoundTrackedProviderMotionInput,
     *,
@@ -829,6 +923,10 @@ def prepare_provider_track_motion(
     hysteresis_low_px: float | None = None,
     hysteresis_min_frames: int | None = None,
     hysteresis_band_policy: str = DEFAULT_HYSTERESIS_BAND_POLICY,
+    hysteresis_gap_policy: str = DEFAULT_HYSTERESIS_GAP_POLICY,
+    transition_sample_validity_policy: str = (
+        DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY
+    ),
     smoothing_method: str = "moving_average",
     smoothing_alignment: str = DEFAULT_SMOOTHING_ALIGNMENT,
     savgol_polyorder: int = 3,
@@ -844,6 +942,13 @@ def prepare_provider_track_motion(
     ``DEFAULT_SMOOTHING_ALIGNMENT`` (causal).  Runs prepared before that change
     defaulted to ``centered``; every run records its effective alignment in
     ``parameters.smoothing_alignment``.
+
+    ``hysteresis_gap_policy`` and ``transition_sample_validity_policy`` default
+    to the maintained core constants and are always handed to the numerical
+    builder explicitly.  A run records both, except for the legacy pair
+    (``carry``, ``ignore``): that pair reproduces runs prepared before the
+    policies existed and is recorded, as they were, by the absence of both keys
+    and the six-code transition catalogue.
     """
 
     if type(tracked) is not BoundTrackedProviderMotionInput:
@@ -872,6 +977,23 @@ def prepare_provider_track_motion(
         raise ProviderTrackMotionError(
             "hysteresis_band_policy must be one of: "
             f"{', '.join(HYSTERESIS_BAND_POLICIES)}."
+        )
+    if (
+        type(hysteresis_gap_policy) is not str
+        or hysteresis_gap_policy not in HYSTERESIS_GAP_POLICIES
+    ):
+        raise ProviderTrackMotionError(
+            "hysteresis_gap_policy must be one of: "
+            f"{', '.join(HYSTERESIS_GAP_POLICIES)}."
+        )
+    if (
+        type(transition_sample_validity_policy) is not str
+        or transition_sample_validity_policy
+        not in TRANSITION_SAMPLE_VALIDITY_POLICIES
+    ):
+        raise ProviderTrackMotionError(
+            "transition_sample_validity_policy must be one of: "
+            f"{', '.join(TRANSITION_SAMPLE_VALIDITY_POLICIES)}."
         )
     if type(allow_pixel_only) is not bool:
         raise ProviderTrackMotionError("allow_pixel_only must be the exact boolean.")
@@ -917,7 +1039,21 @@ def prepare_provider_track_motion(
         "smoothing_alignment": str(smoothing_alignment),
         "savgol_polyorder": int(savgol_polyorder),
     }
-    tracks, _summaries = tracked.build_track_datasets(**parameters)
+    # The builder always receives both speed-kernel policies; it never falls
+    # back to its own defaults on this path.
+    tracks, _summaries = tracked.build_track_datasets(
+        **parameters,
+        hysteresis_gap_policy=hysteresis_gap_policy,
+        transition_sample_validity_policy=transition_sample_validity_policy,
+    )
+    if (hysteresis_gap_policy, transition_sample_validity_policy) != (
+        PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_GAP_POLICY,
+        PROVIDER_TRACK_MOTION_LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY,
+    ):
+        parameters["hysteresis_gap_policy"] = hysteresis_gap_policy
+        parameters["transition_sample_validity_policy"] = (
+            transition_sample_validity_policy
+        )
     arrays = _flatten_motion(tracks, include_physical=physical is not None)
     _validate_arrays(arrays)
     physical_record = (
@@ -954,7 +1090,12 @@ def prepare_provider_track_motion(
             "validity_profile": TRACK_SAMPLE_VALIDITY_INDEPENDENT_PROFILE,
             "linear_sample_reason_codes": dict(LINEAR_SAMPLE_REASON_CODES),
             "angular_sample_reason_codes": dict(ANGULAR_SAMPLE_REASON_CODES),
-            "transition_reason_codes": dict(TRANSITION_REASON_CODES),
+            "transition_reason_codes": (
+                _transition_reason_codes_for_speed_kernel_policy(
+                    hysteresis_gap_policy,
+                    transition_sample_validity_policy,
+                )
+            ),
             "parameters": parameters,
             "physical_outputs": {
                 "status": (
@@ -1433,6 +1574,19 @@ def _validate_computation_record(record: object) -> Mapping[str, Any]:
         )
     # Optional in both computation versions: absent on historical records.
     provider_track_motion_hysteresis_band_policy(record)
+    # Optional in both computation versions as well.  The transition catalogue
+    # must be the one the recorded policies persist: six codes for the legacy
+    # pair (every record sealed before the policies existed), seven otherwise.
+    recorded_codes = record["transition_reason_codes"]
+    if not isinstance(recorded_codes, Mapping) or dict(
+        recorded_codes
+    ) != _transition_reason_codes_for_speed_kernel_policy(
+        *provider_track_motion_speed_kernel_policy(record)
+    ):
+        raise ProviderTrackMotionError(
+            "Provider-motion transition reason codes do not match the recorded "
+            "speed-kernel policies."
+        )
     if version == PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_VERSION:
         temporal = record["temporal_authority"]
         if not isinstance(temporal, Mapping) or set(temporal) != {
@@ -2307,6 +2461,8 @@ __all__ = [
     "PROVIDER_TRACK_MOTION_COMPUTATION_SCHEMA_VERSION",
     "PROVIDER_TRACK_MOTION_LEGACY_COMPUTATION_SCHEMA_VERSION",
     "PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY",
+    "PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_GAP_POLICY",
+    "PROVIDER_TRACK_MOTION_LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY",
     "PROVIDER_TRACK_MOTION_MANIFEST_ATTR",
     "PROVIDER_TRACK_MOTION_PAYLOAD_INTEGRITY_RECEIPT_ATTR",
     "PROVIDER_TRACK_MOTION_PAYLOAD_RECEIPT_PROFILE_ATTR",
@@ -2322,6 +2478,7 @@ __all__ = [
     "plan_provider_track_motion_run",
     "prepare_provider_track_motion",
     "provider_track_motion_hysteresis_band_policy",
+    "provider_track_motion_speed_kernel_policy",
     "provider_track_motion_manifest_digest",
     "publish_provider_track_motion_run",
     "validate_provider_track_motion_run",

@@ -5,8 +5,9 @@ batch pipeline must run the same detector and track-motion settings.  The
 golden command lines below were captured from the core workflow at
 ``origin/main`` db51627a1, before its literals were replaced by the shared
 recipes, and pin that the replacement left its command text unchanged.  The
-only later difference is the removal of the gap-merge arguments that the
-``peak_event`` method never applied.
+only later differences are the removal of the gap-merge arguments that the
+``peak_event`` method never applied, and the two speed-kernel policies
+(``track_kinematics.v2``) that every orchestrator now passes explicitly.
 """
 
 from __future__ import annotations
@@ -39,6 +40,16 @@ _GOLDEN_TRACK_MOTION = (
     "--hysteresis-high-px 4.0 --hysteresis-low-px 2.0 --hysteresis-min-frames 3 "
     "--hysteresis-band-policy latch --smooth-seconds 0.05 "
     "--smoothing-alignment causal"
+)
+# Added with ``track_kinematics.v2``, directly after the band policy.
+_ADDED_SPEED_KERNEL_POLICY_ARGUMENTS = (
+    "--hysteresis-gap-policy reset "
+    "--transition-sample-validity-policy require_linear_sample_valid "
+)
+_BAND_POLICY_ARGUMENT = "--hysteresis-band-policy latch "
+_CURRENT_TRACK_MOTION = _GOLDEN_TRACK_MOTION.replace(
+    _BAND_POLICY_ARGUMENT,
+    _BAND_POLICY_ARGUMENT + _ADDED_SPEED_KERNEL_POLICY_ARGUMENTS,
 )
 _GOLDEN_SWIM_BOUT_DETECTION = (
     "--track-id 0 --method peak_event --layout compact_v2 "
@@ -193,10 +204,11 @@ def test_core_workflow_command_lines_match_main_minus_ignored_gap_arguments(
     is_swim_bouts = key[0] == "swim_bouts"
 
     assert golden.count(_REMOVED_PEAK_EVENT_GAP_ARGUMENTS) == int(is_swim_bouts)
+    assert golden.count(_GOLDEN_TRACK_MOTION) == int(key[0] == "track_kinematics")
     assert " ".join(_core_command(*key)) == golden.replace(
         _REMOVED_PEAK_EVENT_GAP_ARGUMENTS,
         "",
-    )
+    ).replace(_GOLDEN_TRACK_MOTION, _CURRENT_TRACK_MOTION)
 
 
 def test_no_orchestrator_passes_gap_merge_arguments_to_peak_event(
@@ -282,7 +294,10 @@ def test_three_orchestrators_pass_identical_track_motion_recipe(
     batch_motion, _batch_bouts = _batch_commands([])
     chain = _capture_chain_motion_parameters(monkeypatch, tmp_path)
 
-    assert " ".join(recipe_arguments) == _GOLDEN_TRACK_MOTION
+    assert " ".join(recipe_arguments) == _CURRENT_TRACK_MOTION
+    assert _CURRENT_TRACK_MOTION.replace(
+        _ADDED_SPEED_KERNEL_POLICY_ARGUMENTS, ""
+    ) == _GOLDEN_TRACK_MOTION
     assert core == recipe_arguments
     assert _contains_run(tuple(batch_motion), recipe_arguments)
     # The chain states the whole shared recipe explicitly.
@@ -297,6 +312,10 @@ def test_track_motion_recipe_values_are_owned_by_track_kinematics() -> None:
         "hysteresis_low_px": track_kinematics.DEFAULT_HYSTERESIS_LOW_PX,
         "hysteresis_min_frames": track_kinematics.DEFAULT_HYSTERESIS_MIN_FRAMES,
         "hysteresis_band_policy": track_kinematics.DEFAULT_HYSTERESIS_BAND_POLICY,
+        "hysteresis_gap_policy": track_kinematics.DEFAULT_HYSTERESIS_GAP_POLICY,
+        "transition_sample_validity_policy": (
+            track_kinematics.DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY
+        ),
         "smooth_seconds": track_kinematics.DEFAULT_SMOOTH_SECONDS,
         "smoothing_alignment": track_kinematics.DEFAULT_SMOOTHING_ALIGNMENT,
     }

@@ -35,8 +35,17 @@ def _fresh_full_motion_run(
     source_rows: np.ndarray | None = None,
     source_position_dtype: np.dtype | type = np.float64,
     refined_keypoints: bool = False,
+    historical_v1_speed_kernel: bool = False,
     _return_template_source: bool = False,
 ):
+    """Write and seal one full-motion run.
+
+    ``historical_v1_speed_kernel`` reproduces what the ``track_kinematics.v1``
+    writer persisted: legacy kernel arguments, the v1 parameter inventory (no
+    gap or sample-validity policy), ``method_version = track_kinematics.v1``
+    and the frozen v1 transition reason-code grammar.
+    """
+
     world = _world(convention="continuous", archive_token=object())
     source = _canonical_crop_position_surface(
         world,
@@ -177,6 +186,14 @@ def _fresh_full_motion_run(
         smoothing_alignment="centered",
         source_row_index=source_rows,
         source_temporal_authority=source.temporal_authority,
+        **(
+            {
+                "hysteresis_gap_policy": "carry",
+                "transition_sample_validity_policy": "ignore",
+            }
+            if historical_v1_speed_kernel
+            else {}
+        ),
     )
     run_name = "motion_physical" if physical else "motion_pixel"
     runs = _WritableGroup(
@@ -197,6 +214,23 @@ def _fresh_full_motion_run(
         physical_authority=physical_authority,
         track_id_to_arena_id={7: 3},
     )
+    if historical_v1_speed_kernel:
+        # The v1 writer stamped the frozen six-code transition grammar.
+        run["tracks/id_7"].attrs.update(
+            {
+                "transition_validity_schema_id": (
+                    "palette.track_transition_validity.v1"
+                ),
+                "transition_reason_codes": {
+                    "0": "ok",
+                    "1": "first_sample",
+                    "2": "frame_gap",
+                    "3": "nonpositive_dt",
+                    "4": "position_nan",
+                    "5": "teleport",
+                },
+            }
+        )
     if bout_auxiliary:
         bouts = run["tracks/id_7"].create_group("swim_bouts")
         bouts.attrs["source_swim_bout_run"] = "bout_1"
@@ -256,15 +290,23 @@ def _fresh_full_motion_run(
         # A disabled filter still persists its valid effective policy.  The
         # policy is inactive, not undefined.
         "hysteresis_band_policy": "reset",
+        # track_kinematics.v2: the builder defaults used above.
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
     }
-    run.attrs.update(
-        mod._track_kinematics_contract_attrs(
-            run_type="offline",
-            method="track_kinematics_offline",
-            parameters=parameters,
-            inputs=inputs,
-        )
+    contract_attrs = mod._track_kinematics_contract_attrs(
+        run_type="offline",
+        method="track_kinematics_offline",
+        parameters=parameters,
+        inputs=inputs,
     )
+    if historical_v1_speed_kernel:
+        # A v1 run has neither policy key; their absence means carry/ignore.
+        del parameters["hysteresis_gap_policy"]
+        del parameters["transition_sample_validity_policy"]
+        contract_attrs["parameters"] = dict(parameters)
+        contract_attrs["method_version"] = "track_kinematics.v1"
+    run.attrs.update(contract_attrs)
     stage_provenance = {
         "stage": "track_kinematics",
         "parameters": copy.deepcopy(parameters),
@@ -692,16 +734,26 @@ def _expected_public_pixel_surface_input_refs(track_path: str) -> dict[str, list
         "angular_velocity_deg_s": [ref("angular_velocity_raw_deg_s")],
         "delta_frames": [ref("source_acquisition_frame_index")],
         "delta_seconds": [ref("delta_frames"), run_ref],
+        # track_kinematics.v2 with require_linear_sample_valid: both endpoint
+        # samples must be linearly valid, i.e. observed, source-observed and
+        # position-finite.  (The frozen v1 contract, without the last three
+        # refs, is pinned in test_speed_kernel_gap_validity.py.)
         "transition_valid": [
             ref("delta_frames"),
             ref("delta_seconds"),
             ref("positions_px"),
+            ref("sample_observed"),
+            ref("source_observed"),
+            ref("position_finite"),
         ],
         "transition_reason_code": [
             ref("transition_valid"),
             ref("delta_frames"),
             ref("delta_seconds"),
             ref("positions_px"),
+            ref("sample_observed"),
+            ref("source_observed"),
+            ref("position_finite"),
         ],
         "second_indices": [ref("source_acquisition_frame_index"), run_ref],
         "speed_per_second_px": [
@@ -2254,6 +2306,8 @@ def test_online_derivation_binds_exact_position_path_and_descriptor(
         "hysteresis_low_px": None,
         "hysteresis_min_frames": None,
         "hysteresis_band_policy": "latch",
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
     }
     online.attrs.update(
         {
