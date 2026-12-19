@@ -140,6 +140,16 @@ starts, so the operator decides once per session and not once per recording:
 | `--registry-update` | `job` | `none` leaves out the registry job for a later workstation-side rescan |
 | `--reviewer` | the server's login name | reviewer stored in the request |
 
+The top of the page lists every recording with its state, re-read on a timer
+and after each decision: `○` waiting, `…` accepted with jobs running, `✓`
+accepted with all jobs done, `✗` accepted with a failed job, `·` dry-run plan
+only. The same marker leads each entry in the recording picker. After a
+decision the picker moves to the next recording that has none, and the
+outcome of the last decision stays shown at the top. With
+`--review-queue-json`, listed recordings stay in the list after they are
+decided. The states are read from the approval root (requests, submission and
+job status files); they are a display aid, not an authority.
+
 Accept is offered only when the recording has exactly one acquisition
 candidate and one complete raw detection run. Otherwise, and for any
 recording that needs a different circle, record or reason, the collapsed

@@ -16,6 +16,8 @@ def _():
     import marimo as mo
 
     from apps.marimo.components.geometry_review import (
+        approval_progress_by_dataset,
+        approval_status_text,
         discover_fit_review_runs,
         discover_geometry_approval_inputs,
         dropdown_label_for_value,
@@ -36,6 +38,8 @@ def _():
     return (
         Path,
         REGISTERED_GEOMETRY_STAGES,
+        approval_progress_by_dataset,
+        approval_status_text,
         datetime,
         discover_fit_review_runs,
         discover_geometry_approval_inputs,
@@ -110,8 +114,11 @@ def _(Path, discover_geometry_review_queue, mo, one_click_approval_defaults):
     is_registry_mode = bool(registry_raw)
     if registry_raw:
         registry_path = Path(str(registry_raw)).expanduser().resolve()
+        # With a triage list, keep its recordings listed after they are decided,
+        # so the list shows what was accepted and not only what is left.
         queue_items = discover_geometry_review_queue(
-            registry_path, include_inactive=include_inactive
+            registry_path,
+            include_inactive=include_inactive or bool(review_queue_raw),
         )
         queue_scope = (
             "all geometry states" if include_inactive else "waiting for approval"
@@ -168,22 +175,50 @@ def _(Path, discover_geometry_review_queue, mo, one_click_approval_defaults):
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    # Bumped after each recorded approval so the list and its statuses rebuild.
+    get_accept_tick, set_accept_tick = mo.state(0)
+    # The last approval's outcome, shown at the top after the list moves on.
+    get_last_action, set_last_action = mo.state(None)
+    status_refresh = mo.ui.refresh(
+        options=["15s", "30s", "1m", "5m"],
+        default_interval="30s",
+        label="Refresh statuses every",
+    )
+    return (
+        get_accept_tick,
+        get_last_action,
+        set_accept_tick,
+        set_last_action,
+        status_refresh,
+    )
+
+
+@app.cell(hide_code=True)
 def _(
+    approval_progress_by_dataset,
+    approval_root,
+    approval_status_text,
     direct_path,
     dropdown_label_for_value,
+    get_accept_tick,
     is_registry_mode,
     mo,
     queue_items,
     queue_labels,
     requested_dataset_id,
 ):
+    accept_tick = get_accept_tick()
     if is_registry_mode and queue_items:
+        picker_progress = approval_progress_by_dataset(approval_root)
         recording_options = {
             (
-                f"{queue_labels[item.dataset_id]} · {item.geometry_state}"
-                if item.dataset_id in queue_labels
-                else f"{item.recording_id} · {item.geometry_state} · "
-                f"{item.dataset_id}"
+                f"{approval_status_text(picker_progress.get(item.dataset_id))} — "
+                + (
+                    queue_labels[item.dataset_id]
+                    if item.dataset_id in queue_labels
+                    else f"{item.recording_id} · {item.dataset_id}"
+                )
             ): item.dataset_id
             for item in queue_items
         }
@@ -193,11 +228,18 @@ def _(
                 f"Requested dataset ID is not in the registry geometry queue: "
                 f"{requested_dataset_id}"
             )
-        initial_dataset = (
-            requested_dataset_id
-            if requested_dataset_id in dataset_ids
-            else queue_items[0].dataset_id
-        )
+        still_waiting = [
+            item.dataset_id
+            for item in queue_items
+            if item.dataset_id not in picker_progress
+        ]
+        if accept_tick == 0 and requested_dataset_id in dataset_ids:
+            initial_dataset = requested_dataset_id
+        elif still_waiting:
+            # After an approval the list moves to the next recording not yet decided.
+            initial_dataset = still_waiting[0]
+        else:
+            initial_dataset = queue_items[0].dataset_id
     elif is_registry_mode:
         if requested_dataset_id:
             raise ValueError(
@@ -225,7 +267,82 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(approval_mode, mo, mode_label, recording_picker):
+def _(
+    approval_progress_by_dataset,
+    approval_root,
+    approval_status_text,
+    get_accept_tick,
+    get_last_action,
+    is_registry_mode,
+    json,
+    mo,
+    queue_items,
+    queue_labels,
+    status_refresh,
+):
+    # Re-read on a timer and after each approval, so finished and failed jobs show.
+    status_refresh.value
+    get_accept_tick()
+    if not (is_registry_mode and queue_items):
+        queue_status_output = mo.md("")
+    else:
+        status_progress = approval_progress_by_dataset(approval_root)
+        status_rows = [
+            {
+                "Status": approval_status_text(status_progress.get(item.dataset_id)),
+                "Recording": queue_labels.get(item.dataset_id, item.recording_id),
+            }
+            for item in queue_items
+        ]
+        decided = sum(1 for item in queue_items if item.dataset_id in status_progress)
+        failed = sum(
+            1
+            for item in queue_items
+            if item.dataset_id in status_progress
+            and status_progress[item.dataset_id].state == "failed"
+        )
+        headline = f"**{decided} of {len(queue_items)} recordings decided**"
+        if decided == len(queue_items):
+            headline += " — nothing left to review on this list"
+        if failed:
+            headline += f" · **{failed} with a failed job**"
+        status_parts = [mo.md(headline)]
+        last_action = get_last_action()
+        if last_action is not None:
+            status_parts.append(
+                mo.callout(
+                    mo.vstack(
+                        [
+                            mo.md(last_action["message"]),
+                            mo.accordion(
+                                {
+                                    "Details": mo.md(
+                                        "```json\n"
+                                        + json.dumps(
+                                            last_action["details"],
+                                            indent=2,
+                                            sort_keys=True,
+                                            default=str,
+                                        )
+                                        + "\n```"
+                                    )
+                                }
+                            ),
+                        ]
+                    ),
+                    kind=last_action["kind"],
+                )
+            )
+        status_parts.append(
+            mo.ui.table(status_rows, selection=None, page_size=25)
+        )
+        status_parts.append(status_refresh)
+        queue_status_output = mo.vstack(status_parts, gap=1)
+    return (queue_status_output,)
+
+
+@app.cell(hide_code=True)
+def _(approval_mode, mo, mode_label, queue_status_output, recording_picker):
     if approval_mode == "disabled":
         authority_callout = mo.callout(
             "Read-only mode: this process cannot record a decision, submit jobs, "
@@ -251,6 +368,7 @@ def _(approval_mode, mo, mode_label, recording_picker):
             mo.md("# Registered-dish geometry evidence review"),
             authority_callout,
             mo.md(mode_label),
+            queue_status_output,
             recording_picker,
         ]
     )
@@ -926,10 +1044,13 @@ def _(
     mo,
     palette_repo,
     prepare_geometry_review_approval_submission,
+    queue_labels,
     registry_path,
     required_ci_success,
     selected_queue_item,
     selected_zarr_path,
+    set_accept_tick,
+    set_last_action,
     submit_host,
 ):
     if accept_button is not None and accept_button.value and accept_values is not None:
@@ -971,6 +1092,18 @@ def _(
                 if status in {"planned", "submitted", "already_submitted"}
                 else "warn"
             )
+            # Keep the outcome visible at the top, then move the list on.
+            set_last_action(
+                {
+                    "kind": kind,
+                    "message": (
+                        f"Last decision: `{status}` for "
+                        f"{queue_labels.get(selected_queue_item.dataset_id, selected_queue_item.recording_id)}"
+                    ),
+                    "details": approval_result,
+                }
+            )
+            set_accept_tick(lambda value: value + 1)
             approval_result_output = mo.vstack(
                 [
                     mo.callout(f"Approval status: `{status}`", kind=kind),
@@ -995,6 +1128,17 @@ def _(
                 "Approval was refused and nothing was submitted.\n\n"
                 f"`{type(exc).__name__}: {exc}`",
                 kind="danger",
+            )
+            set_last_action(
+                {
+                    "kind": "danger",
+                    "message": (
+                        "Last decision was REFUSED and nothing was submitted for "
+                        f"{queue_labels.get(selected_queue_item.dataset_id, selected_queue_item.recording_id)}: "
+                        f"`{type(exc).__name__}: {exc}`"
+                    ),
+                    "details": {"error": f"{type(exc).__name__}: {exc}"},
+                }
             )
     approval_result_output
     return

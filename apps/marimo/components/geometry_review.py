@@ -255,6 +255,146 @@ def one_click_approval_values(
     }
 
 
+@dataclass(frozen=True)
+class GeometryApprovalProgress:
+    """Where one recording's approval stands, read from the approval root."""
+
+    request_id: str
+    reviewed_at_utc: str
+    selected_candidate_kind: str
+    gate_margin_mm: float | None
+    submitted: bool
+    jobs_expected: int
+    jobs_succeeded: int
+    jobs_failed: int
+
+    @property
+    def state(self) -> str:
+        if not self.submitted:
+            return "planned"
+        if self.jobs_failed:
+            return "failed"
+        if self.jobs_expected and self.jobs_succeeded >= self.jobs_expected:
+            return "done"
+        return "running"
+
+    @property
+    def summary(self) -> str:
+        when = self.reviewed_at_utc[11:16] + "Z" if len(self.reviewed_at_utc) >= 16 else ""
+        if self.state == "planned":
+            return f"dry-run plan {when}, not submitted"
+        progress = f"{self.jobs_succeeded}/{self.jobs_expected} jobs done"
+        if self.state == "failed":
+            return f"accepted {when} · A JOB FAILED ({progress})"
+        if self.state == "done":
+            return f"accepted {when} · {progress}"
+        return f"accepted {when} · {progress}, running"
+
+
+APPROVAL_STATE_MARKERS = {
+    "waiting": "○",
+    "planned": "·",
+    "running": "…",
+    "done": "✓",
+    "failed": "✗",
+}
+_APPROVAL_REQUEST_CACHE: dict[str, tuple[int, tuple[str, str, str, float | None] | None]] = {}
+
+
+def _approval_request_summary(path: Path) -> tuple[str, str, str, float | None] | None:
+    """Return (dataset id, review time, selected kind, margin) of one request file."""
+
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    cached = _APPROVAL_REQUEST_CACHE.get(str(path))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    summary: tuple[str, str, str, float | None] | None = None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        identity = document["identity"]
+        margin = document.get("pipeline", {}).get("registered_gate_margin_mm")
+        summary = (
+            str(identity["dataset"]["dataset_id"]),
+            str(identity["decision"]["reviewed_at_utc"]),
+            str(identity["decision"]["selected_candidate_kind"]),
+            float(margin) if margin is not None else None,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        summary = None
+    _APPROVAL_REQUEST_CACHE[str(path)] = (stamp, summary)
+    return summary
+
+
+def approval_progress_by_dataset(
+    approval_root: Path | str | None,
+) -> dict[str, GeometryApprovalProgress]:
+    """Read each dataset's latest approval request and the state of its jobs.
+
+    Read-only. A job that was resubmitted has more than one status file; the
+    newest one per job key counts. Unreadable files are skipped: this is a
+    display aid, not an authority.
+    """
+
+    if approval_root is None:
+        return {}
+    root = Path(approval_root)
+    latest: dict[str, tuple[str, Path, str, float | None]] = {}
+    for path in sorted((root / "requests").glob("*.json")):
+        summary = _approval_request_summary(path)
+        if summary is None:
+            continue
+        dataset_id, reviewed_at, kind, margin = summary
+        if dataset_id not in latest or reviewed_at > latest[dataset_id][0]:
+            latest[dataset_id] = (reviewed_at, path, kind, margin)
+    progress: dict[str, GeometryApprovalProgress] = {}
+    for dataset_id, (reviewed_at, path, kind, margin) in latest.items():
+        request_id = path.stem
+        run_root = root / "runs" / request_id
+        expected = 0
+        submitted = False
+        try:
+            submission = json.loads(
+                (run_root / "lsf_submission.json").read_text(encoding="utf-8")
+            )
+            expected = len(submission.get("jobs") or ())
+            submitted = True
+        except (OSError, ValueError):
+            pass
+        newest: dict[str, tuple[int, str]] = {}
+        for status_path in (run_root / "status").glob("*.json"):
+            try:
+                stamp = status_path.stat().st_mtime_ns
+                record = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            key = str(record.get("job_key") or status_path.name)
+            if key not in newest or stamp > newest[key][0]:
+                newest[key] = (stamp, str(record.get("status") or ""))
+        states = [state for _, state in newest.values()]
+        progress[dataset_id] = GeometryApprovalProgress(
+            request_id=request_id,
+            reviewed_at_utc=reviewed_at,
+            selected_candidate_kind=kind,
+            gate_margin_mm=margin,
+            submitted=submitted,
+            jobs_expected=max(expected, len(states)),
+            jobs_succeeded=states.count("succeeded"),
+            jobs_failed=states.count("failed"),
+        )
+    return progress
+
+
+def approval_status_text(progress: GeometryApprovalProgress | None) -> str:
+    """One marker-led phrase for a recording's place in the review list."""
+
+    if progress is None:
+        return f"{APPROVAL_STATE_MARKERS['waiting']} waiting for review"
+    return f"{APPROVAL_STATE_MARKERS[progress.state]} {progress.summary}"
+
+
 def dropdown_label_for_value(
     options: Mapping[str, str],
     *,
@@ -938,11 +1078,14 @@ __all__ = [
     "GeometryEvidenceError",
     "GeometryApprovalCandidateOption",
     "GeometryApprovalDetectionOption",
+    "GeometryApprovalProgress",
     "GeometryLifecycleEvidence",
     "GeometryReviewEvidence",
     "GeometryRunSelectionRequired",
     "OneClickApprovalDefaults",
     "VerifiedEvidenceArtifact",
+    "approval_progress_by_dataset",
+    "approval_status_text",
     "discover_fit_review_runs",
     "discover_geometry_approval_inputs",
     "dropdown_label_for_value",
