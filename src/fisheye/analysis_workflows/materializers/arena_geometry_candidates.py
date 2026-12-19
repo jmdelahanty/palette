@@ -711,6 +711,61 @@ def _source_camera_candidate_binding(
     return coordinate, arena, source_video_metadata
 
 
+def _single_video_source_identity(
+    source_video_metadata: Mapping[str, Any],
+    *,
+    recording_root: Path,
+) -> tuple[int, str, Path | None]:
+    """Size, file name and (when known) exact path of the one source video.
+
+    A whole-video analysis Zarr records ``file_fingerprint`` and ``source_video``
+    directly. A unified source recording records a clip collection; when that
+    collection has exactly one member, that member is the recording-level video.
+    """
+
+    if source_video_metadata.get("layout") == "clipped_video_collection":
+        collection = _required_mapping(
+            source_video_metadata.get("collection"),
+            label="root.source_video_metadata.collection",
+        )
+        members = collection.get("members")
+        if not isinstance(members, list) or len(members) != 1:
+            raise RecordingGeometryError(
+                "A single-video Palette fit can bind only a one-member video "
+                "collection."
+            )
+        member = _required_mapping(
+            members[0], label="root.source_video_metadata.collection.members[0]"
+        )
+        relative = _required_text(
+            member.get("relative_path"),
+            label="root.source_video_metadata.collection.members[0].relative_path",
+        )
+        if int(member.get("frame_count", -1)) != int(
+            source_video_metadata.get("total_frames", -2)
+        ):
+            raise RecordingGeometryError(
+                "One-member video collection frame count disagrees with its total."
+            )
+        fingerprint = _required_mapping(
+            member.get("file_fingerprint"),
+            label=(
+                "root.source_video_metadata.collection.members[0].file_fingerprint"
+            ),
+        )
+        path = (recording_root / relative).expanduser().resolve()
+        return int(fingerprint.get("size_bytes", 0)), path.name, path
+    fingerprint = _required_mapping(
+        source_video_metadata.get("file_fingerprint"),
+        label="root.source_video_metadata.file_fingerprint",
+    )
+    return (
+        int(fingerprint.get("size_bytes", 0)),
+        str(source_video_metadata.get("source_video")),
+        None,
+    )
+
+
 def build_reviewed_palette_geometry_candidate_record(
     *,
     source_zarr: str | Path,
@@ -794,18 +849,20 @@ def build_reviewed_palette_geometry_candidate_record(
         )
     source_mode = str(source.get("mode") or "single_video")
     if source_mode == "single_video":
+        expected_size, expected_name, expected_path = _single_video_source_identity(
+            source_video_metadata,
+            recording_root=zarr_path.parent.parent,
+        )
+        fit_video_path = Path(str(source.get("video_path")))
         if (
             int(source.get("frame_count", 0))
             != int(source_video_metadata.get("total_frames", 0))
-            or int(source.get("video_size_bytes", 0))
-            != int(
-                _required_mapping(
-                    source_video_metadata.get("file_fingerprint"),
-                    label="root.source_video_metadata.file_fingerprint",
-                ).get("size_bytes", 0)
+            or int(source.get("video_size_bytes", 0)) != expected_size
+            or fit_video_path.name != expected_name
+            or (
+                expected_path is not None
+                and fit_video_path.expanduser().resolve() != expected_path
             )
-            or Path(str(source.get("video_path"))).name
-            != str(source_video_metadata.get("source_video"))
         ):
             raise RecordingGeometryError(
                 "Palette fit source video does not match the analysis Zarr source identity."
