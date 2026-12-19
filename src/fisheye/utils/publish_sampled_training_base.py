@@ -19,7 +19,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scratch-root", type=Path, required=True)
     parser.add_argument("--video-path", type=Path, required=True)
     parser.add_argument("--source-frame-count", type=int, required=True)
-    parser.add_argument("--frame-step", type=int, required=True)
+    frames = parser.add_mutually_exclusive_group(required=True)
+    frames.add_argument(
+        "--frame-step", type=int, help="Take every Nth frame of the video."
+    )
+    frames.add_argument(
+        "--frame-list",
+        type=Path,
+        help=(
+            "Take the frames named in this palette.sampled_training_frame_list "
+            "JSON document (strictly increasing source frame indices)."
+        ),
+    )
     parser.add_argument("--skip-tail-frames", type=int, default=0)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--camera-id")
@@ -36,7 +47,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         scratch_root=args.scratch_root,
         video_path=args.video_path,
         source_frame_count=int(args.source_frame_count),
-        frame_step=int(args.frame_step),
+        frame_step=int(args.frame_step) if args.frame_step is not None else None,
+        frame_list_path=args.frame_list,
         skip_tail_frames=int(args.skip_tail_frames),
         config_path=args.config,
         camera_id=str(args.camera_id) if args.camera_id is not None else None,

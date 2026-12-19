@@ -269,13 +269,18 @@ def _profile_required(
                 (
                     "import_method",
                     "decode_backend",
-                    "frame_step",
                     "source_frame_count",
                     "pixel_contract_name",
                 ),
                 prefix="raw_video.attrs",
             )
         )
+        # The frames were chosen by a fixed step, or by an explicit list that
+        # the base declares (the list itself is original_frame_indices).
+        if not _has_any_attr(attrs, ("frame_step",)) and (
+            _first_attr(attrs, ("frame_selection",)) != "explicit_frame_list"
+        ):
+            missing.append("raw_video.attrs.frame_step")
         if not _has_any_attr(attrs, SOURCE_VIDEO_PATH_ATTRS):
             missing.append("root_or_raw_video.attrs.source_video_path")
         return missing

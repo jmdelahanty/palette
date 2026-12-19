@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -42,6 +42,11 @@ from fisheye.shared.roi_pixel_contract import (
     SOURCE_PIXELS_RAW_CAMERA_VIDEO,
     orange_mono_pynvvc_luma_pixel_contract,
 )
+from fisheye.shared.sampled_training_frame_list import (
+    FRAME_SELECTION_EXPLICIT_FRAME_LIST,
+    FRAME_SELECTION_FIXED_STEP,
+    validate_sampled_training_frame_list,
+)
 from fisheye.shared.zarr.training_image_storage import (
     SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
     TRAINING_IMAGE_RECIPES,
@@ -64,12 +69,14 @@ class SampledTrainingImportResult:
     source_video_path: Path
     imported_frame_count: int
     source_frame_count: int
-    frame_step: int
+    # None when the frames came from an explicit list.
+    frame_step: int | None
     skip_tail_frames: int
     original_resolution: tuple[int, int]
     downsampled_resolution: tuple[int, int] | None
     decode_backend: str
     duration_s: float
+    frame_selection: str = FRAME_SELECTION_FIXED_STEP
 
 
 def _compute_frame_indices(
@@ -344,7 +351,7 @@ def _write_attrs(
     source_video_path: Path,
     source_frame_count: int,
     frame_indices: list[int],
-    frame_step: int,
+    frame_step: int | None,
     skip_tail_frames: int,
     original_hw: tuple[int, int],
     downsampled_hw: tuple[int, int] | None,
@@ -364,6 +371,17 @@ def _write_attrs(
     observed_container_color_range = _observed_container_color_range(
         source_video_colorimetry_attrs
     )
+    # A fixed-step base records its step, exactly as before. A base built from
+    # an explicit frame list has no step; it says so instead. The chosen
+    # frames themselves are raw_video/original_frame_indices in both cases.
+    frame_plan_attrs: dict[str, Any] = (
+        {"frame_step": int(frame_step)}
+        if frame_step is not None
+        else {
+            "frame_selection": FRAME_SELECTION_EXPLICIT_FRAME_LIST,
+            "selected_frame_count": len(frame_indices),
+        }
+    )
     source_video_fingerprint_attrs = optional_source_stat_fingerprint_attrs(
         source_video_path,
         attr_prefix="source_video",
@@ -371,7 +389,7 @@ def _write_attrs(
             "width": int(original_hw[1]),
             "height": int(original_hw[0]),
             "frame_count": int(source_frame_count),
-            "frame_step": int(frame_step),
+            **frame_plan_attrs,
             "skip_tail_frames": int(skip_tail_frames),
             "decode_backend": PYNVVC_LUMA_DECODE_BACKEND,
         },
@@ -444,7 +462,11 @@ def _write_attrs(
         "original_video_length": int(source_frame_count),
         "effective_video_length": int(source_frame_count) - int(skip_tail_frames),
         "skip_tail_frames": int(skip_tail_frames),
-        "frame_step": int(frame_step),
+        **(
+            {"frame_step": int(frame_step)}
+            if frame_step is not None
+            else {"frame_selection": FRAME_SELECTION_EXPLICIT_FRAME_LIST}
+        ),
         "total_frames": len(frame_indices),
         "imported_frame_count": len(frame_indices),
         "original_resolution": [int(original_hw[0]), int(original_hw[1])],
@@ -498,7 +520,7 @@ def import_sampled_training_pynvvc(
     video_path: Path,
     zarr_path: Path,
     source_frame_count: int,
-    frame_step: int,
+    frame_step: int | None = None,
     skip_tail_frames: int = 0,
     config_path: Path | None = None,
     overwrite: bool = False,
@@ -509,6 +531,7 @@ def import_sampled_training_pynvvc(
     require_cuda: bool = True,
     reader_factory: Callable[..., Any] = PynvvcLumaRgbReader,
     allow_unproven_recipe: bool = False,
+    frame_list: Sequence[int] | None = None,
 ) -> SampledTrainingImportResult:
     """Construct a sampled training Zarr using sequential PyNvVC luma decode.
 
@@ -516,7 +539,15 @@ def import_sampled_training_pynvvc(
     public publisher performs checked copy and atomic destination visibility.
     The local path is created by renaming a sibling temp Zarr only after decode
     and writes complete, avoiding partial scratch artifacts on GPU failures.
+
+    The frames are chosen by exactly one of ``frame_step`` (every Nth frame)
+    or ``frame_list`` (the given source frame indices, strictly increasing).
     """
+
+    if (frame_step is None) == (frame_list is None):
+        raise ValueError(
+            "Give exactly one of frame_step or frame_list to choose the frames."
+        )
 
     video_path = video_path.expanduser().resolve()
     zarr_path = zarr_path.expanduser().resolve()
@@ -541,11 +572,23 @@ def import_sampled_training_pynvvc(
             down_recipe, writer="The sampled training importer"
         )
 
-    frame_indices = _compute_frame_indices(
-        int(source_frame_count),
-        int(frame_step),
-        skip_tail_frames=int(skip_tail_frames),
-    )
+    if frame_list is not None:
+        frame_indices = [
+            int(value)
+            for value in validate_sampled_training_frame_list(
+                frame_list,
+                source_frame_count=int(source_frame_count),
+                skip_tail_frames=int(skip_tail_frames),
+            )
+        ]
+        frame_selection = FRAME_SELECTION_EXPLICIT_FRAME_LIST
+    else:
+        frame_indices = _compute_frame_indices(
+            int(source_frame_count),
+            int(frame_step),
+            skip_tail_frames=int(skip_tail_frames),
+        )
+        frame_selection = FRAME_SELECTION_FIXED_STEP
     if not frame_indices:
         raise ValueError("No sampled frames selected")
 
@@ -646,7 +689,7 @@ def import_sampled_training_pynvvc(
             source_video_path=video_path,
             source_frame_count=int(source_frame_count),
             frame_indices=frame_indices,
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
             skip_tail_frames=int(skip_tail_frames),
             original_hw=original_hw,
             downsampled_hw=downsampled_hw,
@@ -748,7 +791,7 @@ def import_sampled_training_pynvvc(
             source_video_path=video_path,
             source_frame_count=int(source_frame_count),
             frame_indices=frame_indices,
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
             skip_tail_frames=int(skip_tail_frames),
             original_hw=original_hw,
             downsampled_hw=downsampled_hw,
@@ -770,12 +813,13 @@ def import_sampled_training_pynvvc(
             source_video_path=video_path,
             imported_frame_count=len(frame_indices),
             source_frame_count=int(source_frame_count),
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
             skip_tail_frames=int(skip_tail_frames),
             original_resolution=original_hw,
             downsampled_resolution=downsampled_hw,
             decode_backend=PYNVVC_LUMA_DECODE_BACKEND,
             duration_s=duration,
+            frame_selection=frame_selection,
         )
     except Exception:
         try:

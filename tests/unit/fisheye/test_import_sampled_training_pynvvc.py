@@ -442,3 +442,217 @@ def test_publication_validates_a_recipe_base_and_refuses_an_unproven_one(
     root["raw_video"].attrs["downsample_transform"] = edited
     with pytest.raises(ValueError, match="does not match the persisted image shapes"):
         validate_sampled_training_base(path, allow_unproven_recipe=True, **plan)
+
+
+# --- frames chosen by an explicit list ----------------------------------------
+
+
+def _import_listed(tmp_path: Path, monkeypatch, frame_list, **kwargs):
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"placeholder")
+    config = tmp_path / "import.yaml"
+    config.write_text(
+        "import:\n  resolutions: both\n  downsampled:\n    size: [2, 3]\n"
+        "    method: nearest\n    preserve_aspect: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    return import_sampled_training_pynvvc(
+        video_path=video,
+        zarr_path=tmp_path / "listed_training.zarr",
+        source_frame_count=10,
+        frame_list=frame_list,
+        config_path=config,
+        require_cuda=False,
+        reader_factory=kwargs.pop("reader_factory", _FakePynvvcReader),
+        **kwargs,
+    )
+
+
+def test_a_frame_list_base_holds_exactly_the_listed_frames(
+    tmp_path: Path, monkeypatch
+) -> None:
+    result = _import_listed(tmp_path, monkeypatch, [1, 4, 5, 8], skip_tail_frames=1)
+
+    assert result.imported_frame_count == 4
+    assert result.frame_step is None
+    assert result.frame_selection == "explicit_frame_list"
+    root = zarr.open_group(str(tmp_path / "listed_training.zarr"), mode="r")
+    raw = root["raw_video"]
+    assert raw["original_frame_indices"].dtype == np.dtype("int32")
+    assert raw["original_frame_indices"][:].tolist() == [1, 4, 5, 8]
+    # The fake video's frame N is filled with the value N.
+    assert raw["images_full"][:, 0, 0].tolist() == [1, 4, 5, 8]
+    assert raw["images_ds"][:, 0, 0].tolist() == [1, 4, 5, 8]
+    assert raw.attrs["frame_selection"] == "explicit_frame_list"
+    assert "frame_step" not in raw.attrs
+    assert raw.attrs["imported_frame_count"] == 4
+    assert raw.attrs["import_mode"] == "sampled"
+    assert raw.attrs["decode_backend"] == "pynvvc_luma"
+    payload = raw.attrs["source_video_fingerprint_payload"]
+    assert payload["frame_selection"] == "explicit_frame_list"
+    assert payload["selected_frame_count"] == 4
+    assert "frame_step" not in payload
+
+
+def test_a_fixed_step_base_is_unchanged_by_the_frame_list_option(
+    tmp_path: Path, monkeypatch
+) -> None:
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"placeholder")
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    result = import_sampled_training_pynvvc(
+        video_path=video,
+        zarr_path=tmp_path / "stepped_training.zarr",
+        source_frame_count=10,
+        frame_step=3,
+        skip_tail_frames=1,
+        require_cuda=False,
+        reader_factory=_FakePynvvcReader,
+    )
+
+    assert result.frame_step == 3
+    assert result.frame_selection == "fixed_step"
+    raw = zarr.open_group(str(tmp_path / "stepped_training.zarr"), mode="r")["raw_video"]
+    assert raw.attrs["frame_step"] == 3
+    assert "frame_selection" not in raw.attrs
+    payload = raw.attrs["source_video_fingerprint_payload"]
+    assert payload["frame_step"] == 3
+    assert "frame_selection" not in payload
+    assert "selected_frame_count" not in payload
+
+
+@pytest.mark.parametrize(
+    "plan,reason",
+    [
+        ({"frame_step": 3, "frame_list": [0, 3]}, "exactly one of frame_step or frame_list"),
+        ({}, "exactly one of frame_step or frame_list"),
+        ({"frame_list": [0, 9], "skip_tail_frames": 1}, "last frame that may be selected is 8"),
+        ({"frame_list": [4, 2]}, "strictly increasing"),
+    ],
+)
+def test_a_bad_frame_plan_is_refused_before_the_decoder_opens(
+    tmp_path: Path, monkeypatch, plan: dict[str, object], reason: str
+) -> None:
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"placeholder")
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+
+    def no_reader(*args, **kwargs):
+        raise AssertionError("a refused frame plan reached the decoder")
+
+    with pytest.raises(ValueError, match=reason):
+        import_sampled_training_pynvvc(
+            video_path=video,
+            zarr_path=tmp_path / "out.zarr",
+            source_frame_count=10,
+            require_cuda=False,
+            reader_factory=no_reader,
+            **plan,
+        )
+    assert not (tmp_path / "out.zarr").exists()
+
+
+def test_validation_holds_a_frame_list_base_to_its_list(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fisheye.training.training_base_publication import (
+        validate_sampled_training_base,
+    )
+
+    _import_listed(tmp_path, monkeypatch, [1, 4, 5, 8])
+    path = tmp_path / "listed_training.zarr"
+    plan = {"source_frame_count": 10, "frame_step": None, "skip_tail_frames": 0}
+
+    report = validate_sampled_training_base(path, frame_list=[1, 4, 5, 8], **plan)
+    assert report["valid"] is True
+    assert report["frame_selection"] == "explicit_frame_list"
+    assert report["row_count"] == 4
+    assert (report["first_source_frame"], report["last_source_frame"]) == (1, 8)
+
+    # Another list of the same length is not this base's plan.
+    with pytest.raises(ValueError, match="does not equal the declared sampling plan"):
+        validate_sampled_training_base(path, frame_list=[1, 4, 5, 9], **plan)
+    # Nor can a list-built base pass as a fixed-step one.
+    with pytest.raises(ValueError, match="must not declare raw_video frame_selection"):
+        validate_sampled_training_base(
+            path, source_frame_count=10, frame_step=3, skip_tail_frames=0
+        )
+    with pytest.raises(ValueError, match="exactly one of frame_step or frame_list"):
+        validate_sampled_training_base(path, **plan)
+
+
+def test_validation_refuses_a_fixed_step_base_offered_as_a_frame_list(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fisheye.training.training_base_publication import (
+        validate_sampled_training_base,
+    )
+
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"placeholder")
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    import_sampled_training_pynvvc(
+        video_path=video,
+        zarr_path=tmp_path / "stepped_training.zarr",
+        source_frame_count=10,
+        frame_step=3,
+        require_cuda=False,
+        reader_factory=_FakePynvvcReader,
+    )
+
+    with pytest.raises(ValueError, match="must declare raw_video frame_selection"):
+        validate_sampled_training_base(
+            tmp_path / "stepped_training.zarr",
+            source_frame_count=10,
+            frame_step=None,
+            skip_tail_frames=0,
+            frame_list=[0, 3, 6, 9],
+        )
+
+
+def test_a_frame_list_base_of_a_lane_camera_uses_the_registered_recipe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fisheye.shared.zarr.training_image_storage import (
+        apply_training_image_transform,
+        training_image_transform_v2,
+    )
+    from fisheye.training.training_base_publication import (
+        validate_sampled_training_base,
+    )
+
+    video = tmp_path / "lane.mp4"
+    video.write_bytes(b"placeholder")
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    import_sampled_training_pynvvc(
+        video_path=video,
+        zarr_path=tmp_path / "lane_training.zarr",
+        source_frame_count=6,
+        frame_list=[0, 1, 5],
+        config_path=_recipe_config(tmp_path),
+        require_cuda=False,
+        reader_factory=_LaneReader,
+        allow_unproven_recipe=True,
+    )
+
+    raw = zarr.open_group(str(tmp_path / "lane_training.zarr"), mode="r")["raw_video"]
+    source = np.random.default_rng(7).integers(0, 256, size=(6, 56, 141), dtype=np.uint8)
+    transform = training_image_transform_v2(
+        source_hw=(56, 141), target_hw=(20, 20), recipe_id="rig_detector_letterbox_v1"
+    )
+    for row, frame in enumerate([0, 1, 5]):
+        np.testing.assert_array_equal(raw["images_full"][row], source[frame])
+        np.testing.assert_array_equal(
+            raw["images_ds"][row], apply_training_image_transform(source[frame], transform)
+        )
+    assert raw.attrs["downsample_transform"] == transform
+    report = validate_sampled_training_base(
+        tmp_path / "lane_training.zarr",
+        source_frame_count=6,
+        frame_step=None,
+        skip_tail_frames=0,
+        frame_list=[0, 1, 5],
+        allow_unproven_recipe=True,
+    )
+    assert report["valid"] is True
