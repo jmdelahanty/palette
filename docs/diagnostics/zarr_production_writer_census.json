@@ -41072,7 +41072,7 @@
       "enclosing_symbol": "fisheye.refinement.refine_detect:create_refined_run",
       "file": "src/fisheye/refinement/refine_detect.py",
       "filters_expression": null,
-      "line": 2040,
+      "line": 2071,
       "parent_path_pattern": "<require_runs_parent(root, refined_family_path)>/<run_name>/visualizations",
       "path_pattern": "<require_runs_parent(root, refined_family_path)>/<run_name>/visualizations/<array_name>",
       "receiver_expression": "vis_group",
@@ -41080,7 +41080,7 @@
       "shape_expression": "shape(np.frombuffer(png_bytes, dtype=np.uint8))",
       "shape_template": null,
       "shards_expression": null,
-      "site_id": "writer-8f6ef446a53153d2",
+      "site_id": "writer-841504f79fa139a6",
       "status": "current",
       "status_basis": "packaged Palette module without a maintenance marker",
       "surface_class": "production",
@@ -71347,7 +71347,7 @@
     "writer_wrapper_call_site_count": 1001
   },
   "wrapper_analysis": {
-    "function_definition_count": 10755,
+    "function_definition_count": 10756,
     "writer_function_count": 255,
     "writer_functions": [
       "chaser_analysis.calculate_speed:save_speed_to_zarr",
