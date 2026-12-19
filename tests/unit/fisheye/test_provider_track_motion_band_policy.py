@@ -133,7 +133,12 @@ def test_recorded_band_policy_reaches_the_speed_kernel(tmp_path, monkeypatch) ->
         assert kernel_kwargs
         assert {call["hysteresis_band_policy"] for call in kernel_kwargs} == {policy}
         # Replay exactly the kernel arguments the provider path issued.
-        speeds = real_kernel(frames.copy(), positions.copy(), **kernel_kwargs[0])
+        # The sample-validity mask belongs to the fixture's rows; this series
+        # is all valid.
+        replay = dict(kernel_kwargs[0])
+        if replay.get("sample_valid") is not None:
+            replay["sample_valid"] = np.ones(frames.shape[0], dtype=bool)
+        speeds = real_kernel(frames.copy(), positions.copy(), **replay)
         filtered[policy] = speeds.speed_filtered.tolist()
         digests[policy] = prepared.computation_sha256
 
@@ -179,6 +184,10 @@ def test_historical_run_without_band_policy_still_validates_unchanged(
         smooth_seconds=0.0,
         smoothing_alignment="centered",
         hysteresis_band_policy=PROVIDER_TRACK_MOTION_LEGACY_HYSTERESIS_BAND_POLICY,
+        # Runs of that time also predate the speed-kernel gap and
+        # sample-validity policies: the legacy pair, recorded by absence.
+        hysteresis_gap_policy="carry",
+        transition_sample_validity_policy="ignore",
         allow_pixel_only=True,
     )
     historical = _as_written_before_band_policy(current)
@@ -224,6 +233,8 @@ def test_historical_timed_run_without_band_policy_still_loads_receipt_bound(
             fps=10.0,
             smooth_seconds=0.0,
             smoothing_alignment="centered",
+            hysteresis_gap_policy="carry",
+            transition_sample_validity_policy="ignore",
             allow_pixel_only=True,
             temporal_authority=timing,
         )

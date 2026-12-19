@@ -166,6 +166,11 @@ _TRACK_MOTION_RECIPE_FLAGS: tuple[tuple[str, str], ...] = (
     ("--hysteresis-low-px", "hysteresis_low_px"),
     ("--hysteresis-min-frames", "hysteresis_min_frames"),
     ("--hysteresis-band-policy", "hysteresis_band_policy"),
+    ("--hysteresis-gap-policy", "hysteresis_gap_policy"),
+    (
+        "--transition-sample-validity-policy",
+        "transition_sample_validity_policy",
+    ),
     ("--smooth-seconds", "smooth_seconds"),
     ("--smoothing-alignment", "smoothing_alignment"),
 )
@@ -183,11 +188,13 @@ def track_motion_recipe_parameters() -> dict[str, object]:
 
     from fisheye.analysis.track_kinematics import (
         DEFAULT_HYSTERESIS_BAND_POLICY,
+        DEFAULT_HYSTERESIS_GAP_POLICY,
         DEFAULT_HYSTERESIS_HIGH_PX,
         DEFAULT_HYSTERESIS_LOW_PX,
         DEFAULT_HYSTERESIS_MIN_FRAMES,
         DEFAULT_SMOOTH_SECONDS,
         DEFAULT_SMOOTHING_ALIGNMENT,
+        DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY,
     )
 
     return {
@@ -195,6 +202,10 @@ def track_motion_recipe_parameters() -> dict[str, object]:
         "hysteresis_low_px": DEFAULT_HYSTERESIS_LOW_PX,
         "hysteresis_min_frames": DEFAULT_HYSTERESIS_MIN_FRAMES,
         "hysteresis_band_policy": DEFAULT_HYSTERESIS_BAND_POLICY,
+        "hysteresis_gap_policy": DEFAULT_HYSTERESIS_GAP_POLICY,
+        "transition_sample_validity_policy": (
+            DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY
+        ),
         "smooth_seconds": DEFAULT_SMOOTH_SECONDS,
         "smoothing_alignment": DEFAULT_SMOOTHING_ALIGNMENT,
     }

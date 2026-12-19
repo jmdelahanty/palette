@@ -33,8 +33,13 @@ from rich.table import Table
 
 from .compute_speed import (  # re-exported for compatibility
     HYSTERESIS_BAND_POLICIES,
+    HYSTERESIS_GAP_POLICIES,
+    LEGACY_HYSTERESIS_GAP_POLICY,
     SMOOTHING_ALIGNMENTS,
     TRANSITION_REASON_CODES,
+    TRANSITION_REASON_CODES_V1,
+    TRANSITION_VALIDITY_SCHEMA_ID_V1,
+    TRANSITION_VALIDITY_SCHEMA_ID_V2,
     TrackSpeeds,
     compute_track_speed,
     load_arena_ids,
@@ -272,9 +277,40 @@ DEFAULT_HYSTERESIS_MIN_FRAMES = 3
 DEFAULT_HYSTERESIS_BAND_POLICY = "latch"
 DEFAULT_SMOOTHING_ALIGNMENT = "causal"
 
+# Whether the per-sample linear validity mask gates transition validity.
+# ``ignore`` is the historical ``track_kinematics.v1`` behaviour: only frame
+# continuity, dt, finiteness and the teleport bound decide.  With
+# ``require_linear_sample_valid`` a transition is additionally valid only when
+# both endpoint samples have ``linear_sample_valid`` (observed track sample,
+# observed source row, usable position).
+TRANSITION_SAMPLE_VALIDITY_POLICY_IGNORE = "ignore"
+TRANSITION_SAMPLE_VALIDITY_POLICY_REQUIRE_LINEAR = "require_linear_sample_valid"
+TRANSITION_SAMPLE_VALIDITY_POLICIES = (
+    TRANSITION_SAMPLE_VALIDITY_POLICY_IGNORE,
+    TRANSITION_SAMPLE_VALIDITY_POLICY_REQUIRE_LINEAR,
+)
+LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY = TRANSITION_SAMPLE_VALIDITY_POLICY_IGNORE
+
+# Maintained defaults (``track_kinematics.v2``).  They are a scientific
+# correction relative to v1: hysteresis state no longer survives an invalid
+# transition, and a sample that is not linearly valid no longer contributes to
+# speed even when its position is finite.
+DEFAULT_HYSTERESIS_GAP_POLICY = "reset"
+DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY = (
+    TRANSITION_SAMPLE_VALIDITY_POLICY_REQUIRE_LINEAR
+)
+
 TRACK_KINEMATICS_RUN_SCHEMA_ID = "analysis.track_kinematics_runs"
 TRACK_KINEMATICS_RUN_SCHEMA_VERSION = 1
-TRACK_KINEMATICS_METHOD_VERSION = "track_kinematics.v1"
+# v1: historical speed kernel.  Its closed parameter inventory has no gap or
+# sample-validity policy; that absence MEANS ``carry`` / ``ignore``.
+# v2: both policies are explicit, required run parameters.
+TRACK_KINEMATICS_LEGACY_METHOD_VERSION = "track_kinematics.v1"
+TRACK_KINEMATICS_METHOD_VERSION = "track_kinematics.v2"
+SUPPORTED_TRACK_KINEMATICS_METHOD_VERSIONS = (
+    TRACK_KINEMATICS_LEGACY_METHOD_VERSION,
+    TRACK_KINEMATICS_METHOD_VERSION,
+)
 TRACK_KINEMATICS_ROW_AXIS = "track_samples"
 CANONICAL_OFFLINE_POSITION_SOURCE_KIND = (
     "canonical_crop_rows_source_camera_centers"
@@ -349,6 +385,31 @@ _CANONICAL_OFFLINE_PARAMETER_KEYS = (
     _CANONICAL_TRACK_BASE_PARAMETER_KEYS | {"distance_interpolation_seconds"}
 )
 _CANONICAL_ONLINE_PARAMETER_KEYS = _CANONICAL_TRACK_BASE_PARAMETER_KEYS
+# The sets above are the frozen ``track_kinematics.v1`` inventories.  v2 adds
+# exactly these keys; a v1 run that carries either of them is rejected, and a
+# v2 run that lacks either of them is rejected.
+_TRACK_SPEED_KERNEL_POLICY_PARAMETER_KEYS = frozenset(
+    {
+        "hysteresis_gap_policy",
+        "transition_sample_validity_policy",
+    }
+)
+_CANONICAL_TRACK_PARAMETER_KEYS_BY_METHOD_VERSION = {
+    TRACK_KINEMATICS_LEGACY_METHOD_VERSION: {
+        "offline": _CANONICAL_OFFLINE_PARAMETER_KEYS,
+        "online": _CANONICAL_ONLINE_PARAMETER_KEYS,
+    },
+    TRACK_KINEMATICS_METHOD_VERSION: {
+        "offline": (
+            _CANONICAL_OFFLINE_PARAMETER_KEYS
+            | _TRACK_SPEED_KERNEL_POLICY_PARAMETER_KEYS
+        ),
+        "online": (
+            _CANONICAL_ONLINE_PARAMETER_KEYS
+            | _TRACK_SPEED_KERNEL_POLICY_PARAMETER_KEYS
+        ),
+    },
+}
 _CANONICAL_CHASER_METRICS_INPUT_KEYS = frozenset(
     {
         "metrics_run",
@@ -1027,6 +1088,112 @@ def _track_kinematics_source_refs(
     return refs
 
 
+@dataclass(frozen=True)
+class TrackSpeedKernelPolicy:
+    """Effective speed-kernel policies declared by one track-kinematics run."""
+
+    method_version: str
+    hysteresis_gap_policy: str
+    transition_sample_validity_policy: str
+
+    @property
+    def requires_linear_sample_validity(self) -> bool:
+        return (
+            self.transition_sample_validity_policy
+            == TRANSITION_SAMPLE_VALIDITY_POLICY_REQUIRE_LINEAR
+        )
+
+    @property
+    def transition_validity_schema_id(self) -> str:
+        """Transition reason-code grammar persisted by this method version."""
+
+        if self.method_version == TRACK_KINEMATICS_LEGACY_METHOD_VERSION:
+            return TRANSITION_VALIDITY_SCHEMA_ID_V1
+        return TRANSITION_VALIDITY_SCHEMA_ID_V2
+
+    @property
+    def transition_reason_codes(self) -> dict[str, str]:
+        if self.method_version == TRACK_KINEMATICS_LEGACY_METHOD_VERSION:
+            return dict(TRANSITION_REASON_CODES_V1)
+        return dict(TRANSITION_REASON_CODES)
+
+
+def resolve_track_speed_kernel_policy(
+    *,
+    method_version: Any,
+    parameters: Mapping[str, Any],
+) -> TrackSpeedKernelPolicy:
+    """Resolve the speed-kernel policies a persisted run was computed with.
+
+    ``track_kinematics.v1`` runs (and pre-contract runs with no
+    ``method_version``) never recorded these policies: their absence means the
+    historical ``carry`` / ``ignore`` behaviour, and a v1 run that does carry
+    one of the keys is contradictory and rejected.  ``track_kinematics.v2``
+    runs must record both.  Nothing is inferred from current defaults.
+    """
+
+    if not isinstance(parameters, Mapping):
+        raise ValueError("Track speed-kernel policy resolution requires parameters.")
+    present = sorted(_TRACK_SPEED_KERNEL_POLICY_PARAMETER_KEYS & set(parameters))
+    if method_version is None or method_version == (
+        TRACK_KINEMATICS_LEGACY_METHOD_VERSION
+    ):
+        if present:
+            raise ValueError(
+                "A track_kinematics.v1 run cannot declare speed-kernel policy "
+                f"parameters {present!r}; they are defined only for "
+                f"{TRACK_KINEMATICS_METHOD_VERSION!r}."
+            )
+        return TrackSpeedKernelPolicy(
+            method_version=TRACK_KINEMATICS_LEGACY_METHOD_VERSION,
+            hysteresis_gap_policy=LEGACY_HYSTERESIS_GAP_POLICY,
+            transition_sample_validity_policy=(
+                LEGACY_TRANSITION_SAMPLE_VALIDITY_POLICY
+            ),
+        )
+    if method_version != TRACK_KINEMATICS_METHOD_VERSION:
+        raise ValueError(
+            f"Unsupported track-kinematics method_version {method_version!r}; "
+            f"expected one of {SUPPORTED_TRACK_KINEMATICS_METHOD_VERSIONS!r}."
+        )
+    missing = sorted(_TRACK_SPEED_KERNEL_POLICY_PARAMETER_KEYS - set(parameters))
+    if missing:
+        raise ValueError(
+            f"A {TRACK_KINEMATICS_METHOD_VERSION} run must declare speed-kernel "
+            f"policy parameters {missing!r}."
+        )
+    gap_policy = parameters["hysteresis_gap_policy"]
+    if type(gap_policy) is not str or gap_policy not in HYSTERESIS_GAP_POLICIES:
+        raise ValueError(
+            f"Track hysteresis_gap_policy {gap_policy!r} is not one of "
+            f"{HYSTERESIS_GAP_POLICIES!r}."
+        )
+    validity_policy = parameters["transition_sample_validity_policy"]
+    if (
+        type(validity_policy) is not str
+        or validity_policy not in TRANSITION_SAMPLE_VALIDITY_POLICIES
+    ):
+        raise ValueError(
+            f"Track transition_sample_validity_policy {validity_policy!r} is not "
+            f"one of {TRANSITION_SAMPLE_VALIDITY_POLICIES!r}."
+        )
+    return TrackSpeedKernelPolicy(
+        method_version=TRACK_KINEMATICS_METHOD_VERSION,
+        hysteresis_gap_policy=gap_policy,
+        transition_sample_validity_policy=validity_policy,
+    )
+
+
+def _run_track_speed_kernel_policy(run_group: Any) -> TrackSpeedKernelPolicy:
+    parameters = run_group.attrs.get("parameters")
+    if not isinstance(parameters, Mapping):
+        raise ValueError("Track speed-kernel policy resolution requires parameters.")
+    return resolve_track_speed_kernel_policy(
+        method_version=run_group.attrs.get("method_version"),
+        parameters=parameters,
+    )
+
+
 def _track_kinematics_contract_attrs(
     *,
     run_type: str,
@@ -1037,6 +1204,13 @@ def _track_kinematics_contract_attrs(
 ) -> Dict[str, Any]:
     """Return the shared derived-run contract attrs for track kinematics."""
 
+    # Every new run is stamped with the current method version, so it must
+    # declare the speed-kernel policies that version makes explicit.  This is
+    # a write-time guard against a v2 run that silently inherited defaults.
+    resolve_track_speed_kernel_policy(
+        method_version=TRACK_KINEMATICS_METHOD_VERSION,
+        parameters=parameters,
+    )
     attrs = {
         "schema_id": TRACK_KINEMATICS_RUN_SCHEMA_ID,
         "schema_version": TRACK_KINEMATICS_RUN_SCHEMA_VERSION,
@@ -3499,12 +3673,40 @@ def build_track_datasets(
     position_valid: Optional[np.ndarray] = None,
     heading_valid: Optional[np.ndarray] = None,
     validity_profile: str = TRACK_SAMPLE_VALIDITY_COMPATIBILITY_PROFILE,
+    hysteresis_gap_policy: str = DEFAULT_HYSTERESIS_GAP_POLICY,
+    transition_sample_validity_policy: str = (
+        DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY
+    ),
 ) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, float]]]:
     """Assemble per-track data arrays and summary statistics.
 
     Optionally applies hysteresis filtering to remove micro-jitter during speed computation.
     Optionally applies Savitzky-Golay smoothing for shape-preserving filtering.
+
+    ``hysteresis_gap_policy`` and ``transition_sample_validity_policy`` select
+    the speed-kernel behaviour and must be recorded in the run parameters by
+    every writer.  Their defaults are the maintained ``track_kinematics.v2``
+    behaviour (``reset`` / ``require_linear_sample_valid``).  Passing
+    ``hysteresis_gap_policy="carry"`` together with
+    ``transition_sample_validity_policy="ignore"`` reproduces
+    ``track_kinematics.v1`` bit-for-bit.
     """
+
+    if hysteresis_gap_policy not in HYSTERESIS_GAP_POLICIES:
+        raise ValueError(
+            f"Unsupported hysteresis gap policy {hysteresis_gap_policy!r}; "
+            f"expected one of: {', '.join(HYSTERESIS_GAP_POLICIES)}"
+        )
+    if transition_sample_validity_policy not in TRANSITION_SAMPLE_VALIDITY_POLICIES:
+        raise ValueError(
+            "Unsupported transition sample validity policy "
+            f"{transition_sample_validity_policy!r}; expected one of: "
+            f"{', '.join(TRANSITION_SAMPLE_VALIDITY_POLICIES)}"
+        )
+    gate_transitions_on_linear_validity = (
+        transition_sample_validity_policy
+        == TRANSITION_SAMPLE_VALIDITY_POLICY_REQUIRE_LINEAR
+    )
 
     source_row_indices = None
     source_instance_rows = None
@@ -3642,6 +3844,9 @@ def build_track_datasets(
             for name, values in sample_validity.items()
         }
 
+        # ``sample_validity`` was reordered above with the same stable frame
+        # permutation as ``track_frames``/``coords_px``, so the mask handed to
+        # the kernel is aligned with the rows it describes.
         speeds = compute_track_speed(
             track_frames.copy(),
             coords_px.copy(),
@@ -3654,6 +3859,16 @@ def build_track_datasets(
             smoothing_method=smoothing_method,
             smoothing_alignment=smoothing_alignment,
             savgol_polyorder=savgol_polyorder,
+            sample_valid=(
+                np.array(
+                    sample_validity["linear_sample_valid"],
+                    dtype=bool,
+                    copy=True,
+                )
+                if gate_transitions_on_linear_validity
+                else None
+            ),
+            hysteresis_gap_policy=hysteresis_gap_policy,
         )
 
         # Freeze every public pixel payload before producing a physical peer.
@@ -4890,8 +5105,15 @@ def _motion_track_surface_contract(
     relative_path: str,
     *,
     physical_authority_sha256: str | None,
+    requires_linear_sample_validity: bool = False,
 ) -> dict[str, Any]:
-    """Return controlled domain/units/derivation semantics for one array."""
+    """Return controlled domain/units/derivation semantics for one array.
+
+    ``requires_linear_sample_validity`` is the run's declared transition
+    sample-validity policy.  It only changes the declared derivation of
+    ``transition_valid`` and ``transition_reason_code``; ``False`` yields the
+    frozen ``track_kinematics.v1`` contract.
+    """
 
     run_derivation_ref = "#/run_derivation"
     input_authority_ref = "#/input_authority/fields"
@@ -4909,6 +5131,7 @@ def _motion_track_surface_contract(
             track_group,
             pixel_peer,
             physical_authority_sha256=physical_authority_sha256,
+            requires_linear_sample_validity=requires_linear_sample_validity,
         )
         alias_of = _motion_alias_target(relative_path)
         return {
@@ -5197,6 +5420,39 @@ def _motion_track_surface_contract(
             ],
         ),
     }
+    if requires_linear_sample_validity:
+        # Both endpoint samples must be linearly valid.  Maintained track runs
+        # do not persist ``linear_sample_valid`` itself; in their compatibility
+        # validity profile it is exactly the conjunction of these three
+        # persisted sample arrays.
+        linear_sample_validity_refs = [
+            ref("sample_observed"),
+            ref("source_observed"),
+            ref("position_finite"),
+        ]
+        transition_specs["transition_valid"] = (
+            "bool",
+            "palette.track_motion.transition_valid.v2",
+            "track_transition_validity_v2",
+            [
+                ref("delta_frames"),
+                ref("delta_seconds"),
+                ref("positions_px"),
+                *linear_sample_validity_refs,
+            ],
+        )
+        transition_specs["transition_reason_code"] = (
+            "reason_code",
+            "palette.track_motion.transition_reason_code.v2",
+            "track_transition_validity_reason_v2",
+            [
+                ref("transition_valid"),
+                ref("delta_frames"),
+                ref("delta_seconds"),
+                ref("positions_px"),
+                *linear_sample_validity_refs,
+            ],
+        )
     if relative_path == "angular_velocity_deg_s":
         return {
             "authority_scope": "public_derived_motion",
@@ -5598,19 +5854,32 @@ def _validate_track_parameter_inventory(
     *,
     run_type: str,
     parameters: Mapping[str, Any],
+    method_version: Any,
 ) -> None:
-    expected = (
-        _CANONICAL_OFFLINE_PARAMETER_KEYS
-        if run_type == "offline"
-        else _CANONICAL_ONLINE_PARAMETER_KEYS
+    inventories = (
+        _CANONICAL_TRACK_PARAMETER_KEYS_BY_METHOD_VERSION.get(method_version)
+        if isinstance(method_version, str)
+        else None
     )
+    if inventories is None:
+        raise ValueError(
+            f"Unsupported track-kinematics method_version {method_version!r}; "
+            f"expected one of {SUPPORTED_TRACK_KINEMATICS_METHOD_VERSIONS!r}."
+        )
+    expected = inventories["offline" if run_type == "offline" else "online"]
     missing = sorted(set(expected) - set(parameters))
     unsupported = sorted(set(parameters) - set(expected))
     if missing or unsupported:
         raise ValueError(
             f"Canonical {run_type} track parameter inventory is not closed "
+            f"for {method_version} "
             f"(missing={missing!r}, unsupported={unsupported!r})."
         )
+    # Validates the declared policy values (v2) or their required absence (v1).
+    resolve_track_speed_kernel_policy(
+        method_version=method_version,
+        parameters=parameters,
+    )
 
 
 def _validate_chaser_metrics_input(
@@ -5883,6 +6152,7 @@ def _motion_run_derivation_record(
     _validate_track_parameter_inventory(
         run_type=run_type,
         parameters=parameters,
+        method_version=record["method_version"],
     )
     if run_type == "offline":
         if record["method"] != "track_kinematics_offline":
@@ -7937,15 +8207,18 @@ def _validate_motion_group_semantic_attrs(
                 f"(expected={sorted(expected_names)!r}, "
                 f"found={sorted(attrs)!r})."
             )
+        # The transition reason-code grammar is owned by the run's method
+        # version: v1 runs keep the frozen six-code catalog they persisted.
+        kernel_policy = _run_track_speed_kernel_policy(run_group)
         fixed = {
             "track_id": int(track_id),
             "num_samples": int(track_group["track_sample_key"].shape[0]),
             "sample_validity_schema_id": "palette.track_sample_validity.v1",
             "sample_reason_codes": dict(SAMPLE_REASON_CODES),
             "transition_validity_schema_id": (
-                "palette.track_transition_validity.v1"
+                kernel_policy.transition_validity_schema_id
             ),
-            "transition_reason_codes": dict(TRANSITION_REASON_CODES),
+            "transition_reason_codes": kernel_policy.transition_reason_codes,
             "motion_smoothing_windows": _expected_motion_smoothing_windows(
                 run_group,
                 sample_count=int(track_group["track_sample_key"].shape[0]),
@@ -8228,11 +8501,13 @@ def _motion_surface_record(
     second_identity_sha256: str,
     physical_authority_sha256: str | None,
     source_identity_domain: str,
+    requires_linear_sample_validity: bool = False,
 ) -> dict[str, Any]:
     contract = _motion_track_surface_contract(
         track_group,
         relative_path,
         physical_authority_sha256=physical_authority_sha256,
+        requires_linear_sample_validity=requires_linear_sample_validity,
     )
     _validate_motion_array_semantic_attrs(
         node,
@@ -8567,6 +8842,13 @@ def _validate_motion_core_numeric_invariants(
             "Track hysteresis_band_policy must remain one valid effective "
             f"policy even when hysteresis is disabled; got {hysteresis_policy!r}."
         )
+    # The gap and sample-validity policies are never defaulted from current
+    # code: a v1 run recomputes with the historical kernel behaviour, a v2 run
+    # with exactly the policies it declared.
+    kernel_policy = resolve_track_speed_kernel_policy(
+        method_version=run_group.attrs.get("method_version"),
+        parameters=parameters,
+    )
 
     frames = np.array(
         track_group["source_acquisition_frame_index"][:],
@@ -8643,6 +8925,15 @@ def _validate_motion_core_numeric_invariants(
         smoothing_method=smoothing_method,
         smoothing_alignment=smoothing_alignment,
         savgol_polyorder=savgol_polyorder,
+        # Maintained track runs use the compatibility validity profile, whose
+        # linear mask is sample_observed & source_observed & position_finite;
+        # each of those persisted arrays was verified exactly just above.
+        sample_valid=(
+            np.array(validity["linear_sample_valid"], dtype=bool, copy=True)
+            if kernel_policy.requires_linear_sample_validity
+            else None
+        ),
+        hysteresis_gap_policy=kernel_policy.hysteresis_gap_policy,
     )
     exact_speed_surfaces = {
         "delta_frames": recomputed.delta_frames,
@@ -9313,6 +9604,9 @@ def _build_track_motion_publication_manifest(
         position_lineage=position_lineage,
     )
     run_derivation = _motion_run_derivation_record(run_group, positions)
+    # Resolved only after the derivation record proved the method version and
+    # its closed parameter inventory.
+    kernel_policy = _run_track_speed_kernel_policy(run_group)
     run_root_attrs = _motion_run_root_attrs_record(run_group, positions)
     manifest_context: dict[str, Any] = {
         "source_authority": source_authority,
@@ -9432,6 +9726,9 @@ def _build_track_motion_publication_manifest(
                 physical_authority_sha256=physical_sha256,
                 source_identity_domain=(
                     positions.source_temporal_authority.record.source_identity_domain
+                ),
+                requires_linear_sample_validity=(
+                    kernel_policy.requires_linear_sample_validity
                 ),
             )
             for path, node in sorted(surface_nodes.items())
@@ -10297,7 +10594,9 @@ def save_track_kinematics_tracks(
                 "num_samples": sample_count,
                 "sample_validity_schema_id": "palette.track_sample_validity.v1",
                 "sample_reason_codes": dict(SAMPLE_REASON_CODES),
-                "transition_validity_schema_id": "palette.track_transition_validity.v1",
+                # New runs are always ``track_kinematics.v2`` and persist the
+                # v2 transition grammar (v1 codes plus ``sample_invalid``).
+                "transition_validity_schema_id": TRANSITION_VALIDITY_SCHEMA_ID_V2,
                 "transition_reason_codes": dict(TRANSITION_REASON_CODES),
                 "motion_smoothing_windows": copy.deepcopy(
                     data["motion_smoothing_windows"]
@@ -13513,6 +13812,32 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         ),
     )
     parser.add_argument(
+        "--hysteresis-gap-policy",
+        choices=HYSTERESIS_GAP_POLICIES,
+        default=DEFAULT_HYSTERESIS_GAP_POLICY,
+        help=(
+            "How an invalid transition (frame gap, non-finite position, "
+            "teleport, invalid sample) affects the hysteresis state: 'reset' "
+            "returns to not-moving with a zero exit debounce, so motion after "
+            "a gap must re-cross the high threshold; 'carry' reproduces the "
+            "historical track_kinematics.v1 behavior, where state survives "
+            f"the gap (default: {DEFAULT_HYSTERESIS_GAP_POLICY})."
+        ),
+    )
+    parser.add_argument(
+        "--transition-sample-validity-policy",
+        choices=TRANSITION_SAMPLE_VALIDITY_POLICIES,
+        default=DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY,
+        help=(
+            "Whether per-sample linear validity gates speed transitions: "
+            "'require_linear_sample_valid' makes a transition valid only when "
+            "both endpoint samples are observed, source-observed and have a "
+            "usable position; 'ignore' reproduces the historical "
+            "track_kinematics.v1 behavior, where any finite position "
+            f"contributes (default: {DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY})."
+        ),
+    )
+    parser.add_argument(
         "--no-hysteresis",
         action="store_true",
         help="Disable hysteresis filter in offline analysis (allow all sub-pixel frame path-distance increments).",
@@ -13806,6 +14131,10 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
                     online_source_row_index
                 ),
                 source_temporal_authority=online_source_temporal_authority,
+                hysteresis_gap_policy=args.hysteresis_gap_policy,
+                transition_sample_validity_policy=(
+                    args.transition_sample_validity_policy
+                ),
             )
 
             if not summaries_online:
@@ -13881,6 +14210,12 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
                         "hysteresis_min_frames": None,
                         "hysteresis_band_policy": (
                             DEFAULT_HYSTERESIS_BAND_POLICY
+                        ),
+                        # track_kinematics.v2: the effective policies handed
+                        # to build_track_datasets above, never inferred.
+                        "hysteresis_gap_policy": args.hysteresis_gap_policy,
+                        "transition_sample_validity_policy": (
+                            args.transition_sample_validity_policy
                         ),
                         "coordinate_space": saved_coordinate_space,
                     }
@@ -14249,6 +14584,10 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
                     source_temporal_authority=(
                         offline_source_temporal_authority
                     ),
+                    hysteresis_gap_policy=args.hysteresis_gap_policy,
+                    transition_sample_validity_policy=(
+                        args.transition_sample_validity_policy
+                    ),
                 )
 
                 if not summaries_offline:
@@ -14426,6 +14765,12 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
                             "hysteresis_low_px": float(args.hysteresis_low_px) if not args.no_hysteresis else None,
                             "hysteresis_min_frames": int(args.hysteresis_min_frames) if not args.no_hysteresis else None,
                             "hysteresis_band_policy": args.hysteresis_band_policy,
+                            # track_kinematics.v2: the effective policies
+                            # handed to build_track_datasets above.
+                            "hysteresis_gap_policy": args.hysteresis_gap_policy,
+                            "transition_sample_validity_policy": (
+                                args.transition_sample_validity_policy
+                            ),
                         }
                         offline_provenance = build_stage_provenance(
                             stage="track_kinematics",
@@ -14553,8 +14898,16 @@ __all__ = [
     "BoundTrackPositionBindings",
     "DeferredTrackKinematicsSelectorActivation",
     "TrackPhysicalAuthority",
+    "TrackSpeedKernelPolicy",
     "TrackSpeeds",
+    "DEFAULT_HYSTERESIS_GAP_POLICY",
+    "DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY",
+    "HYSTERESIS_GAP_POLICIES",
+    "SUPPORTED_TRACK_KINEMATICS_METHOD_VERSIONS",
+    "TRACK_KINEMATICS_LEGACY_METHOD_VERSION",
+    "TRACK_KINEMATICS_METHOD_VERSION",
     "TRACK_MOTION_STAGED_SCIENTIFIC_VALIDATION_ATTR",
+    "TRANSITION_SAMPLE_VALIDITY_POLICIES",
     "_ordered_track_arena_ids",
     "bind_staged_offline_track_kinematics_run",
     "build_track_motion_staged_scientific_validation",
@@ -14565,6 +14918,7 @@ __all__ = [
     "load_completed_ineligible_bound_track_motion_run",
     "load_bound_track_position_bindings",
     "resolve_dimensions",
+    "resolve_track_speed_kernel_policy",
     "rollback_deferred_track_kinematics_selector_activation",
     "resolve_track_physical_authority",
     "stage_offline_track_kinematics_run",

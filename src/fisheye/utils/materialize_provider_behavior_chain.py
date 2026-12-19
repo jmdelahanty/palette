@@ -51,6 +51,7 @@ from fisheye.analysis_workflows.materializers.provider_track_motion import (
     plan_provider_track_motion_run,
     prepare_provider_track_motion,
     provider_track_motion_hysteresis_band_policy,
+    provider_track_motion_speed_kernel_policy,
     publish_provider_track_motion_run,
 )
 from fisheye.analysis_workflows.materializers.single_subject_tracking import (
@@ -251,8 +252,23 @@ _RECEIPT_FIELDS_BY_SCHEMA_VERSION = {
 # ``provider_behavior_recipe.v1`` is the unnamed historical recipe (chain runs
 # published before 2026-12): centred smoothing and a 0.25 s exponential time
 # constant.  It is recorded for comparison only; this code no longer applies it.
+#
+# ``provider_behavior_recipe.v2`` (named 2026-12) is causal smoothing and a
+# 0.025 s time constant with the speed kernel that existed then: hysteresis
+# state survives an invalid transition and sample validity does not gate
+# transitions.  Its motion settings list neither policy, exactly as its motion
+# runs record neither.  The 80-recording bounding-box campaign of 2026-12 ran
+# with these settings from a deployment that predates recipe names, so its
+# receipts are schema 1 and name no recipe.  This code no longer applies v2;
+# ``prepare_provider_track_motion`` reproduces its motion output when given
+# ``carry`` and ``ignore``.
+#
+# ``provider_behavior_recipe.v3`` is v2 with ``hysteresis_gap_policy`` =
+# ``reset`` and ``transition_sample_validity_policy`` =
+# ``require_linear_sample_valid``.
 HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID = "provider_behavior_recipe.v1"
-PROVIDER_BEHAVIOR_RECIPE_ID = "provider_behavior_recipe.v2"
+GAP_CARRY_PROVIDER_BEHAVIOR_RECIPE_ID = "provider_behavior_recipe.v2"
+PROVIDER_BEHAVIOR_RECIPE_ID = "provider_behavior_recipe.v3"
 _PROVIDER_BEHAVIOR_RECIPES: Mapping[str, Mapping[str, Mapping[str, Any]]] = {
     HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID: {
         "track_motion": {
@@ -279,6 +295,31 @@ _PROVIDER_BEHAVIOR_RECIPES: Mapping[str, Mapping[str, Mapping[str, Any]]] = {
             "layout": "compact_v2",
         },
     },
+    GAP_CARRY_PROVIDER_BEHAVIOR_RECIPE_ID: {
+        "track_motion": {
+            "smooth_seconds": 0.05,
+            "hysteresis_high_px": 4.0,
+            "hysteresis_low_px": 2.0,
+            "hysteresis_min_frames": 3,
+            "hysteresis_band_policy": "latch",
+            "smoothing_alignment": "causal",
+        },
+        "swim_bouts": {
+            "method": "peak_event",
+            "default_level": "speed_exponential",
+            "exponential_source_level": "speed_filtered",
+            "exponential_tau_s": 0.025,
+            "min_peak_height_mm_s": None,
+            "min_peak_prominence_mm_s": 4.0,
+            "min_peak_distance_s": 0.1,
+            "peak_width_rel_height": 0.98,
+            "peak_event_boundary_mode": "relative_prominence_width",
+            "shape_split_policy": "none",
+            "min_bout_duration_s": 0.05,
+            "gap_merge_policy_active": False,
+            "layout": "compact_v2",
+        },
+    },
     PROVIDER_BEHAVIOR_RECIPE_ID: {
         "track_motion": {
             "smooth_seconds": 0.05,
@@ -286,6 +327,8 @@ _PROVIDER_BEHAVIOR_RECIPES: Mapping[str, Mapping[str, Mapping[str, Any]]] = {
             "hysteresis_low_px": 2.0,
             "hysteresis_min_frames": 3,
             "hysteresis_band_policy": "latch",
+            "hysteresis_gap_policy": "reset",
+            "transition_sample_validity_policy": "require_linear_sample_valid",
             "smoothing_alignment": "causal",
         },
         "swim_bouts": {
@@ -1020,6 +1063,8 @@ _PROVIDER_MOTION_RECIPE_PARAMETERS = (
     "hysteresis_low_px",
     "hysteresis_min_frames",
     "hysteresis_band_policy",
+    "hysteresis_gap_policy",
+    "transition_sample_validity_policy",
     "smoothing_alignment",
 )
 
@@ -1050,8 +1095,22 @@ def _require_reused_motion_recipe(handle: Any) -> None:
             "with the track-motion recipe; it cannot be reused."
         )
     problems = []
+    # Records sealed before the speed-kernel policies existed carry neither
+    # key; the materializer owns their reading (``carry`` / ``ignore``).
+    kernel_policy = dict(
+        zip(
+            ("hysteresis_gap_policy", "transition_sample_validity_policy"),
+            provider_track_motion_speed_kernel_policy(computation),
+        )
+    )
     for name, expected in _provider_motion_recipe().items():
-        if name == "hysteresis_band_policy":
+        if name in kernel_policy:
+            if kernel_policy[name] != expected:
+                problems.append(
+                    f"parameters.{name} is {kernel_policy[name]!r} "
+                    f"(expected {expected!r})"
+                )
+        elif name == "hysteresis_band_policy":
             # Records sealed before this key existed carry the frozen legacy
             # policy; the materializer owns that reading.
             stored = provider_track_motion_hysteresis_band_policy(computation)
@@ -1678,6 +1737,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "EXPLICIT_POSITION_TASK_SCHEMA_VERSION",
+    "GAP_CARRY_PROVIDER_BEHAVIOR_RECIPE_ID",
     "HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID",
     "LEGACY_RECEIPT_SCHEMA_VERSION",
     "LINEAR_ONLY_DISPOSITION",

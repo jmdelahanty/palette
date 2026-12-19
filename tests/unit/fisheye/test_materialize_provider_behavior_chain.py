@@ -413,16 +413,18 @@ def test_chain_receipt_refuses_tampering(tmp_path: Path, field: str) -> None:
         mod.validate_chain_receipt(receipt)
 
 
-def test_behavior_recipe_v2_is_the_exact_registered_settings() -> None:
+def test_behavior_recipe_v3_is_the_exact_registered_settings() -> None:
     record = mod.provider_behavior_recipe_record()
 
-    assert record["recipe_id"] == mod.PROVIDER_BEHAVIOR_RECIPE_ID == "provider_behavior_recipe.v2"
+    assert record["recipe_id"] == mod.PROVIDER_BEHAVIOR_RECIPE_ID == "provider_behavior_recipe.v3"
     assert record["track_motion"] == {
         "smooth_seconds": 0.05,
         "hysteresis_high_px": 4.0,
         "hysteresis_low_px": 2.0,
         "hysteresis_min_frames": 3,
         "hysteresis_band_policy": "latch",
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
         "smoothing_alignment": "causal",
     }
     assert record["swim_bouts"] == {
@@ -446,10 +448,47 @@ def test_behavior_recipe_v2_is_the_exact_registered_settings() -> None:
     assert mod.applied_provider_behavior_recipe_record() == record
 
 
-def test_historical_recipe_v1_differs_only_in_alignment_and_tau() -> None:
-    old = mod.provider_behavior_recipe_record(mod.HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID)
-    new = mod.provider_behavior_recipe_record()
+def test_recipe_v2_is_frozen_and_v3_adds_only_the_two_kernel_policies() -> None:
+    v2 = mod.provider_behavior_recipe_record(mod.GAP_CARRY_PROVIDER_BEHAVIOR_RECIPE_ID)
+    v3 = mod.provider_behavior_recipe_record()
 
+    assert v2["recipe_id"] == "provider_behavior_recipe.v2"
+    # The record a receipt naming v2 carries, as produced at origin/main
+    # 47c62f008.  It must never change.
+    assert (
+        v2["parameters_sha256"]
+        == "ea4f234d393205f767c2a64722363e950a9004cb881cfd952c5114490d9f2d45"
+    )
+    assert v2["track_motion"] == {
+        "smooth_seconds": 0.05,
+        "hysteresis_high_px": 4.0,
+        "hysteresis_low_px": 2.0,
+        "hysteresis_min_frames": 3,
+        "hysteresis_band_policy": "latch",
+        "smoothing_alignment": "causal",
+    }
+    assert v3["swim_bouts"] == v2["swim_bouts"]
+    assert {
+        name: value
+        for name, value in v3["track_motion"].items()
+        if v2["track_motion"].get(name, "<absent>") != value
+    } == {
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
+    }
+    assert set(v2["track_motion"]) <= set(v3["track_motion"])
+    assert v2["parameters_sha256"] != v3["parameters_sha256"]
+
+
+def test_historical_recipe_v1_differs_from_v2_only_in_alignment_and_tau() -> None:
+    old = mod.provider_behavior_recipe_record(mod.HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID)
+    new = mod.provider_behavior_recipe_record(mod.GAP_CARRY_PROVIDER_BEHAVIOR_RECIPE_ID)
+
+    # As produced at origin/main 47c62f008.
+    assert (
+        old["parameters_sha256"]
+        == "19e58fd2e4030e012bf32e2050fee4ba57e378b7187dd39ecf777f95f5ceb496"
+    )
     differences = {
         f"{section}.{name}": (old[section][name], new[section][name])
         for section in ("track_motion", "swim_bouts")
@@ -462,7 +501,23 @@ def test_historical_recipe_v1_differs_only_in_alignment_and_tau() -> None:
     }
     assert old["parameters_sha256"] != new["parameters_sha256"]
     with pytest.raises(mod.ProviderBehaviorChainError, match="Unknown provider behavior recipe"):
-        mod.provider_behavior_recipe_record("provider_behavior_recipe.v3")
+        mod.provider_behavior_recipe_record("provider_behavior_recipe.v4")
+
+
+def test_receipt_naming_recipe_v2_still_validates(tmp_path: Path) -> None:
+    archive = (tmp_path / "recording_analysis.zarr").resolve()
+    archive.mkdir()
+    receipt = mod.build_chain_receipt(
+        _receipted_task(archive),
+        _receipt_stages(),
+        completed_at_utc="2026-12-18T12:00:00+00:00",
+        behavior_recipe=mod.provider_behavior_recipe_record(
+            mod.GAP_CARRY_PROVIDER_BEHAVIOR_RECIPE_ID
+        ),
+    )
+    assert receipt["behavior_recipe"]["recipe_id"] == "provider_behavior_recipe.v2"
+    assert "hysteresis_gap_policy" not in receipt["behavior_recipe"]["track_motion"]
+    mod.validate_chain_receipt(receipt)
 
 
 @pytest.mark.parametrize(
@@ -547,7 +602,7 @@ def test_chain_receipt_refuses_a_recipe_that_is_not_the_registered_one(
     elif change == "unknown_id":
         receipt["behavior_recipe"]["recipe_id"] = "provider_behavior_recipe.v9"
     elif change == "other_registered_values":
-        # The v1 settings under the v2 name.
+        # The v1 settings under the applied recipe's name.
         historical = mod.provider_behavior_recipe_record(
             mod.HISTORICAL_PROVIDER_BEHAVIOR_RECIPE_ID
         )
@@ -1007,12 +1062,24 @@ def _recorded_motion_parameters(**changes: object) -> dict[str, object]:
         "hysteresis_high_px": 4.0,
         "hysteresis_low_px": 2.0,
         "hysteresis_min_frames": 3,
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
         "smoothing_method": "moving_average",
         "smoothing_alignment": "causal",
         "savgol_polyorder": 3,
     }
     parameters.update(changes)
     return parameters
+
+
+def _recorded_recipe_v2_motion_parameters() -> dict[str, object]:
+    """Parameters of a 2026-12 run: neither speed-kernel policy is recorded."""
+
+    return {
+        name: value
+        for name, value in _recorded_motion_parameters().items()
+        if name not in {"hysteresis_gap_policy", "transition_sample_validity_policy"}
+    }
 
 
 def _install_motion_stage_fakes(
@@ -1114,6 +1181,8 @@ def test_motion_publication_passes_the_shared_recipe_explicitly(
         "hysteresis_low_px": 2.0,
         "hysteresis_min_frames": 3,
         "hysteresis_band_policy": "latch",
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
         "smoothing_alignment": "causal",
     }
     # The chain states the whole shared recipe; nothing is inherited.
@@ -1141,6 +1210,22 @@ def test_motion_publication_passes_the_shared_recipe_explicitly(
                 )
             },
             r"parameters\.hysteresis_band_policy is 'reset' \(expected 'latch'\)",
+        ),
+        (
+            # A run made under provider_behavior_recipe.v2 cannot be reused.
+            {"parameters": _recorded_recipe_v2_motion_parameters()},
+            r"parameters\.hysteresis_gap_policy is 'carry' \(expected 'reset'\); "
+            r"parameters\.transition_sample_validity_policy is 'ignore' "
+            r"\(expected 'require_linear_sample_valid'\)",
+        ),
+        (
+            {
+                "parameters": _recorded_motion_parameters(
+                    transition_sample_validity_policy="ignore"
+                )
+            },
+            r"parameters\.transition_sample_validity_policy is 'ignore' "
+            r"\(expected 'require_linear_sample_valid'\)",
         ),
         (
             {"parameters": _recorded_motion_parameters(hysteresis_high_px=None)},

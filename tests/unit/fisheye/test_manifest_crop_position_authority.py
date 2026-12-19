@@ -297,6 +297,9 @@ def test_real_geometry_crop_publisher_round_trips_track_motion_v2(
         "hysteresis_low_px": None,
         "hysteresis_min_frames": None,
         "hysteresis_band_policy": "reset",
+        # track_kinematics.v2: the builder defaults used above.
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
     }
     run.attrs.update(
         track_mod._track_kinematics_contract_attrs(

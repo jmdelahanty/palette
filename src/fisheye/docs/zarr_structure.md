@@ -1855,8 +1855,76 @@ Track-level arrays remain unchanged between online and offline runs; only the ro
 
 Current run attrs include `schema_id = "analysis.track_kinematics_runs"`,
 `schema_version = 1`, `method = "track_kinematics"`,
-`method_version = "track_kinematics.v1"`, `row_axis = "track_samples"`, and
+`method_version = "track_kinematics.v2"`, `row_axis = "track_samples"`, and
 exact `source_refs` for tracking, keypoint, and refined-keypoint inputs.
+Historical runs carry `method_version = "track_kinematics.v1"` and remain
+valid and readable under their own contract (below).
+
+**Speed-kernel method versions and transition validity**:
+
+Every per-track speed, path-distance, and turning surface is defined on
+transitions between consecutive samples and anchored at the destination
+sample. `delta_frames` / `delta_seconds` describe the frame clock;
+`transition_valid` (`bool`) says whether the transition may carry motion, and
+`transition_reason_code` (`int16`) says why not. An invalid transition has NaN
+speed and zero frame path distance. The first sample of a track is always
+invalid (`first_sample`).
+
+| `method_version` | `parameters` | Speed-kernel behavior |
+| --- | --- | --- |
+| `track_kinematics.v1` | No `hysteresis_gap_policy` and no `transition_sample_validity_policy` key. Absence **means** `carry` / `ignore`; a v1 run that carries either key is rejected. | A transition is valid when frames are consecutive, `dt > 0`, both positions are finite, and the displacement is under 500 px. The hysteresis state (`moving` flag and exit debounce counter) is left untouched by invalid transitions, so it survives frame gaps, non-finite positions, and teleports. Per-sample validity is not consulted: a finite position on an unobserved, source-unobserved, or position-invalid sample contributes to speed. |
+| `track_kinematics.v2` | Both keys are required. Writer defaults: `hysteresis_gap_policy = "reset"`, `transition_sample_validity_policy = "require_linear_sample_valid"`. | `reset`: every invalid transition returns the hysteresis state to not-moving with a zero debounce counter, so motion after any gap must exceed `hysteresis_high_px` again. `require_linear_sample_valid`: a transition is additionally valid only when **both** endpoint samples are linearly valid (`sample_observed & source_observed & position_finite` in the maintained compatibility validity profile). `carry` / `ignore` remain selectable and reproduce the v1 arrays bit-for-bit under a v2 declaration. |
+
+The two policies are scientific parameters, not execution settings: they are
+recorded in `parameters` (and therefore in stage provenance, `run_provenance`,
+its `config_hash`, and the publication manifest's `run_derivation`), and
+revalidation recomputes each run with exactly the policies it declares. Current
+defaults are never applied to a run that did not record them. On a track with
+no frame gaps, no non-finite positions, no teleports, and no linearly invalid
+samples, v1 and v2 produce bit-identical arrays.
+
+`transition_reason_code` grammar, declared per track group by
+`transition_validity_schema_id` and `transition_reason_codes`:
+
+| Code | Name | `palette.track_transition_validity.v1` | `palette.track_transition_validity.v2` |
+| --- | --- | --- | --- |
+| 0 | `ok` | yes | yes |
+| 1 | `first_sample` | yes | yes |
+| 2 | `frame_gap` | yes | yes |
+| 3 | `nonpositive_dt` | yes | yes |
+| 4 | `position_nan` | yes | yes |
+| 5 | `teleport` | yes | yes |
+| 6 | `sample_invalid` | not defined | yes |
+
+`track_kinematics.v1` runs persist the v1 grammar and `track_kinematics.v2`
+runs the v2 grammar; existing codes keep their numbers and names. When several
+reasons apply, the persisted code is the first that matches in the order
+`nonpositive_dt`, `frame_gap`, `position_nan`, `teleport`, `sample_invalid`.
+`sample_invalid` therefore marks exactly the transitions that pass every v1
+rule and are invalid only because an endpoint sample is not linearly valid; a
+transition labelled 2-5 keeps that label under either policy. In the
+publication manifest, runs that gate on sample validity declare
+`transition_valid` and `transition_reason_code` with operation
+`track_transition_validity_v2` / `track_transition_validity_reason_v2` and add
+`sample_observed`, `source_observed`, and `position_finite` to their input
+refs; all other runs keep the v1 operation and inputs.
+
+The legacy `fisheye.analysis.compute_speed` CLI is unchanged: it never supplies
+a sample mask, keeps `carry`, and writes the v1 grammar.
+
+Provider-motion successors (`analysis/track_kinematics_runs/provider/<run>`)
+record the same two policies in the `parameters` of their computation record.
+A record with neither key was computed with `carry` / `ignore` and lists the
+six v1 codes in `transition_reason_codes`; runs prepared with that pair today
+are written the same way, so they stay byte-identical to earlier runs. Every
+other pair is recorded with both keys and the seven-code catalogue. One key
+without the other, the legacy pair written out, or a catalogue that does not
+match the recorded policies is rejected. The provider behavior chain applies
+`provider_behavior_recipe.v3` (`reset` / `require_linear_sample_valid`).
+`provider_behavior_recipe.v2` names the settings in use before the policies
+existed (`carry` / `ignore`); a receipt that names it stays valid, it is no
+longer applied, and a motion run made with those settings is not reused under
+v3.
 
 ### `analysis/swim_bout_runs/`
 

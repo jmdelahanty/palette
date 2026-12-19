@@ -1266,3 +1266,45 @@ def test_plan_rejects_materializer_owned_legacy_writer_arguments(
             run_name="track_1",
             writer_arguments=(argument,),
         )
+
+
+@pytest.mark.parametrize(
+    ("method_version", "accepted"),
+    [
+        ("track_kinematics.v1", True),
+        # Stamped by the writer since the speed-kernel gap and sample-validity
+        # policies became explicit run parameters.
+        ("track_kinematics.v2", True),
+        ("track_kinematics.v3", False),
+        (None, False),
+    ],
+)
+def test_stage_validation_accepts_exactly_the_writer_supported_method_versions(
+    tmp_path: Path,
+    method_version: str | None,
+    accepted: bool,
+) -> None:
+    assert mod.track_writer.SUPPORTED_TRACK_KINEMATICS_METHOD_VERSIONS == (
+        "track_kinematics.v1",
+        "track_kinematics.v2",
+    )
+    assert mod.track_writer.TRACK_KINEMATICS_METHOD_VERSION == "track_kinematics.v2"
+    staging = tmp_path / "staging.zarr"
+    run = _populate_unbound_stage(staging, run_name="track_1")
+    if method_version is None:
+        del run.attrs["method_version"]
+    else:
+        run.attrs["method_version"] = method_version
+
+    report = mod._validate_track_run(  # noqa: SLF001
+        staging / "analysis" / "track_kinematics_runs" / "offline" / "track_1",
+        require_sharded=False,
+        expected_binding_status=mod.UNBOUND_STAGE_STATUS,
+        require_complete=True,
+        expected_selector_eligible=False,
+    )
+
+    message = "missing or invalid track-kinematics method_version"
+    assert (message not in report["errors"]) is accepted
+    if accepted:
+        assert report["errors"] == []

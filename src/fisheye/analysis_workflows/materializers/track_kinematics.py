@@ -409,7 +409,12 @@ def _validate_track_run(
         errors.append("missing or invalid track-kinematics schema_id")
     if int(group.attrs.get("schema_version", -1)) != 1:
         errors.append("missing or invalid track-kinematics schema_version")
-    if str(group.attrs.get("method_version")) != "track_kinematics.v1":
+    # v1 runs predate the speed-kernel gap and sample-validity policies; the
+    # writer now stamps v2.  Both grammars are owned and validated by the writer.
+    if (
+        group.attrs.get("method_version")
+        not in track_writer.SUPPORTED_TRACK_KINEMATICS_METHOD_VERSIONS
+    ):
         errors.append("missing or invalid track-kinematics method_version")
     if str(group.attrs.get("row_axis")) != "track_samples":
         errors.append("missing or invalid track-kinematics row_axis")
