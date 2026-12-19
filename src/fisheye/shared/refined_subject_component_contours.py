@@ -80,6 +80,24 @@ def _group_source_path(group: zarr.Group) -> str:
     return str(getattr(group, "name", "") or "")
 
 
+def foreground_bounding_crop(
+    foreground: np.ndarray,
+) -> tuple[int, int, int, int] | None:
+    """Return the foreground bounding box grown by one pixel, clipped to the ROI."""
+
+    rows = np.flatnonzero(foreground.any(axis=1))
+    if rows.size == 0:
+        return None
+    columns = np.flatnonzero(foreground.any(axis=0))
+    height, width = (int(foreground.shape[0]), int(foreground.shape[1]))
+    return (
+        max(0, int(rows[0]) - 1),
+        min(height, int(rows[-1]) + 2),
+        max(0, int(columns[0]) - 1),
+        min(width, int(columns[-1]) + 2),
+    )
+
+
 def extract_largest_external_contour(
     mask: np.ndarray,
     *,
@@ -87,10 +105,59 @@ def extract_largest_external_contour(
 ) -> np.ndarray | None:
     """Return the largest external contour in ``(x, y)`` coordinates."""
 
-    mask_u8 = (np.asarray(mask, dtype=np.uint8) > 0).astype(np.uint8, copy=False)
-    if int(np.count_nonzero(mask_u8)) == 0:
+    values = np.asarray(mask)
+    if values.dtype == np.bool_:
+        foreground = values
+    elif values.dtype == np.uint8:
+        foreground = values != 0
+    else:
+        # Other dtypes keep the historical cast-then-threshold semantics.
+        foreground = np.asarray(values, dtype=np.uint8) > 0
+    if foreground.ndim != 2:
+        mask_u8 = foreground.astype(np.uint8)
+        if int(np.count_nonzero(mask_u8)) == 0:
+            return None
+        contours, _ = cv2.findContours(
+            mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+        )
+        return _select_largest_contour(contours, min_points=min_points)
+    crop = foreground_bounding_crop(foreground)
+    if crop is None:
         return None
-    contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    return largest_external_contour_in_crop(foreground, crop, min_points=min_points)
+
+
+def largest_external_contour_in_crop(
+    foreground: np.ndarray,
+    crop: tuple[int, int, int, int],
+    *,
+    min_points: int = 2,
+) -> np.ndarray | None:
+    """Largest external contour of a 2-D bool mask, traced inside ``crop``.
+
+    ``crop`` must be :func:`foreground_bounding_crop` of ``foreground``.
+    Border following is local and OpenCV pads the image with zeros, so the
+    foreground bounding box plus a one-pixel background margin (clipped at the
+    ROI edge) yields the identical contour point sequences; ``offset``
+    restores ROI coordinates.
+    """
+
+    row_start, row_stop, column_start, column_stop = crop
+    contours, _ = cv2.findContours(
+        np.ascontiguousarray(
+            foreground[row_start:row_stop, column_start:column_stop],
+            dtype=np.uint8,
+        ),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_NONE,
+        offset=(int(column_start), int(row_start)),
+    )
+    return _select_largest_contour(contours, min_points=min_points)
+
+
+def _select_largest_contour(
+    contours: Sequence[np.ndarray], *, min_points: int
+) -> np.ndarray | None:
     if not contours:
         return None
     candidates = tuple(
@@ -99,13 +166,29 @@ def extract_largest_external_contour(
         )
         for contour in contours
     )
-    contour = min(
-        candidates,
-        key=lambda points: (
-            -float(abs(cv2.contourArea(points.reshape(-1, 1, 2)))),
-            tuple(float(value) for value in points.ravel()),
-        ),
-    )
+    # Equivalent to min(key=(-|area|, coordinates)): the largest |area| wins
+    # and the coordinate tuple only breaks exact area ties (first minimum).
+    if len(candidates) == 1:
+        contour = candidates[0]
+    else:
+        areas = [
+            float(abs(cv2.contourArea(points.reshape(-1, 1, 2))))
+            for points in candidates
+        ]
+        largest = max(areas)
+        tied = [
+            points
+            for points, area in zip(candidates, areas, strict=True)
+            if area == largest
+        ]
+        contour = (
+            tied[0]
+            if len(tied) == 1
+            else min(
+                tied,
+                key=lambda points: tuple(float(value) for value in points.ravel()),
+            )
+        )
     if int(contour.shape[0]) < int(min_points):
         return None
     return contour

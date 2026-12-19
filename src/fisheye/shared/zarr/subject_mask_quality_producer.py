@@ -9,6 +9,7 @@ accepted review decision.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Mapping
 
 import cv2
@@ -16,7 +17,7 @@ import numpy as np
 
 from fisheye.shared.mask_geometry import connected_component_labels, hole_stats
 from fisheye.shared.refined_subject_component_contours import (
-    extract_largest_external_contour,
+    largest_external_contour_in_crop,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_quality_schema import (
@@ -347,40 +348,113 @@ def _array_values(value: Any) -> np.ndarray:
         return np.asarray(value)
 
 
-def _component_metric_row(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+@lru_cache(maxsize=8)
+def _roi_border_mask(height: int, width: int) -> np.ndarray:
+    border = np.zeros((int(height), int(width)), dtype=bool)
+    border[0, :] = True
+    border[-1, :] = True
+    border[:, 0] = True
+    border[:, -1] = True
+    border.setflags(write=False)
+    return border
+
+
+@dataclass(frozen=True)
+class _ForegroundBox:
+    """Tight foreground bounds and the one-pixel-margin crop for one mask."""
+
+    area: int
+    rows: tuple[int, int]
+    columns: tuple[int, int]
+    crop: tuple[int, int, int, int]
+
+    @property
+    def tight(self) -> tuple[slice, slice]:
+        return (slice(*self.rows), slice(*self.columns))
+
+
+def _foreground_box(
+    row_any: np.ndarray, column_any: np.ndarray, area: int
+) -> _ForegroundBox | None:
+    if int(area) <= 0:
+        return None
+    rows = np.flatnonzero(row_any)
+    columns = np.flatnonzero(column_any)
+    height, width = (int(row_any.shape[0]), int(column_any.shape[0]))
+    first_row, last_row = (int(rows[0]), int(rows[-1]))
+    first_column, last_column = (int(columns[0]), int(columns[-1]))
+    return _ForegroundBox(
+        area=int(area),
+        rows=(first_row, last_row + 1),
+        columns=(first_column, last_column + 1),
+        crop=(
+            max(0, first_row - 1),
+            min(height, last_row + 2),
+            max(0, first_column - 1),
+            min(width, last_column + 2),
+        ),
+    )
+
+
+def _component_metric_row(
+    mask: np.ndarray, *, box: _ForegroundBox | None = None, area: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     binary = np.asarray(mask, dtype=bool)
     height, width = (int(binary.shape[0]), int(binary.shape[1]))
-    area = int(np.count_nonzero(binary))
+    if area is None:
+        area = int(np.count_nonzero(binary))
+        box = _foreground_box(binary.any(axis=1), binary.any(axis=0), area)
+    area = int(area)
     values = np.full((8,), np.nan, dtype=np.float32)
     valid = np.zeros((8,), dtype=bool)
 
     values[0] = np.float32(area / float(height * width))
     valid[0] = True
-    labels, component_count = connected_component_labels(binary)
+    if area <= 0:
+        # An empty mask has no foreground components and no holes.
+        values[1] = np.float32(0)
+        valid[1] = True
+        values[3] = np.float32(0)
+        valid[3] = True
+        return values, valid
+    assert box is not None and box.area == area
+
+    # Components, holes and the external contour all lie inside the
+    # foreground bounding box. Every background pixel outside that box has a
+    # straight background path to the ROI edge, so the box grown by one
+    # background pixel (clipped at the ROI edge) gives identical component
+    # counts and sizes, hole counts and areas, and contour points.
+    row_start, row_stop, column_start, column_stop = box.crop
+    local = binary[row_start:row_stop, column_start:column_stop]
+    labels, component_count = connected_component_labels(local)
     values[1] = np.float32(component_count)
     valid[1] = True
-    hole_count, hole_fraction, _hole_area = hole_stats(binary)
+    hole_count, hole_fraction, _hole_area = hole_stats(local)
     values[3] = np.float32(hole_count)
     valid[3] = True
-    if area <= 0:
-        return values, valid
 
-    sizes = np.bincount(labels[binary].reshape(-1))
+    sizes = np.bincount(labels[local].reshape(-1))
     largest_area = int(np.max(sizes[1:])) if sizes.size > 1 else 0
     values[2] = np.float32(largest_area / float(area))
     valid[2] = True
     values[4] = np.float32(hole_fraction)
     valid[4] = True
 
-    border = np.zeros(binary.shape, dtype=bool)
-    border[0, :] = True
-    border[-1, :] = True
-    border[:, 0] = True
-    border[:, -1] = True
-    values[6] = np.float32(np.count_nonzero(binary & border) / float(area))
+    touches_border = (
+        box.rows[0] == 0
+        or box.columns[0] == 0
+        or box.rows[1] == height
+        or box.columns[1] == width
+    )
+    border_count = (
+        int(np.count_nonzero(binary & _roi_border_mask(height, width)))
+        if touches_border
+        else 0
+    )
+    values[6] = np.float32(border_count / float(area))
     valid[6] = True
 
-    contour = extract_largest_external_contour(binary, min_points=3)
+    contour = largest_external_contour_in_crop(binary, box.crop, min_points=3)
     if contour is None:
         return values, valid
     contour_cv = contour.reshape(-1, 1, 2)
@@ -399,18 +473,32 @@ def _component_metric_row(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return values, valid
 
 
-def _outside_fraction(component: np.ndarray, body: np.ndarray) -> float:
-    area = int(np.count_nonzero(component))
-    if area <= 0:
+def _boxed_outside_fraction(
+    component: np.ndarray, body: np.ndarray, box: _ForegroundBox | None
+) -> float:
+    """Fraction of the component outside the body, counted in its tight box."""
+
+    if box is None:
         return np.nan
-    return float(np.count_nonzero(component & ~body) / float(area))
+    tight = box.tight
+    return float(
+        np.count_nonzero(component[tight] & ~body[tight]) / float(box.area)
+    )
 
 
-def _intersection_over_smaller_area(left: np.ndarray, right: np.ndarray) -> float:
-    smaller = min(int(np.count_nonzero(left)), int(np.count_nonzero(right)))
-    if smaller <= 0:
+def _boxed_intersection_over_smaller_area(
+    left: np.ndarray,
+    right: np.ndarray,
+    left_box: _ForegroundBox | None,
+    right_box: _ForegroundBox | None,
+) -> float:
+    """Pair intersection over the smaller area, counted in the left tight box."""
+
+    if left_box is None or right_box is None:
         return np.nan
-    return float(np.count_nonzero(left & right) / float(smaller))
+    smaller = min(left_box.area, right_box.area)
+    tight = left_box.tight
+    return float(np.count_nonzero(left[tight] & right[tight]) / float(smaller))
 
 
 def compute_subject_mask_quality_block(
@@ -432,7 +520,8 @@ def compute_subject_mask_quality_block(
     available = np.asarray(available_channels)
     if masks.ndim != 4 or int(masks.shape[1]) != len(components.labels):
         raise ValueError("masks_roi must have shape (N,4,H,W).")
-    if masks.dtype != np.dtype(np.uint8) or np.any((masks != 0) & (masks != 1)):
+    # For uint8, "every value is 0 or 1" is exactly "the maximum is at most 1".
+    if masks.dtype != np.dtype(np.uint8) or (masks.size and int(masks.max()) > 1):
         raise ValueError("masks_roi must contain exact binary uint8 values.")
     n_rois, n_channels = (int(masks.shape[0]), int(masks.shape[1]))
     if available.shape != (n_channels,) or available.dtype != np.dtype(bool):
@@ -443,8 +532,23 @@ def compute_subject_mask_quality_block(
     component_flags = np.zeros((n_rois, n_channels), dtype=np.uint16)
     proposed_component_usable = np.zeros((n_rois, n_channels), dtype=bool)
 
-    binary = masks.astype(bool, copy=False)
+    # Values are exactly 0/1 uint8 (checked above), so a bool view is exact.
+    binary = np.ascontiguousarray(masks).view(bool)
     present = np.any(binary, axis=(2, 3))
+    # Block-level reductions replace per-mask full-ROI passes; the per-mask
+    # geometry then runs inside each mask's foreground bounding box.
+    areas = np.count_nonzero(binary.reshape(n_rois, n_channels, -1), axis=2)
+    row_any = binary.any(axis=3)
+    column_any = binary.any(axis=2)
+    boxes = [
+        [
+            _foreground_box(
+                row_any[row, channel], column_any[row, channel], areas[row, channel]
+            )
+            for channel in range(n_channels)
+        ]
+        for row in range(n_rois)
+    ]
     for channel in range(n_channels):
         if not bool(available[channel]):
             component_flags[:, channel] |= np.uint16(
@@ -452,7 +556,11 @@ def compute_subject_mask_quality_block(
             )
             continue
         for row in range(n_rois):
-            metric_values, metric_valid = _component_metric_row(binary[row, channel])
+            metric_values, metric_valid = _component_metric_row(
+                binary[row, channel],
+                box=boxes[row][channel],
+                area=int(areas[row, channel]),
+            )
             component_values[row, channel] = metric_values
             component_valid[row, channel] = metric_valid
             if not bool(present[row, channel]):
@@ -501,13 +609,23 @@ def compute_subject_mask_quality_block(
         left = binary[row, left_index]
         right = binary[row, right_index]
         bladder = binary[row, bladder_index]
+        row_boxes = boxes[row]
+        body_box = row_boxes[body_index]
+        left_box = row_boxes[left_index]
+        right_box = row_boxes[right_index]
+        bladder_box = row_boxes[bladder_index]
+        del body_box  # Body area is not a denominator of any relation.
         relation_values = (
-            _outside_fraction(left, body),
-            _outside_fraction(right, body),
-            _outside_fraction(bladder, body),
-            _intersection_over_smaller_area(left, right),
-            _intersection_over_smaller_area(left, bladder),
-            _intersection_over_smaller_area(right, bladder),
+            _boxed_outside_fraction(left, body, left_box),
+            _boxed_outside_fraction(right, body, right_box),
+            _boxed_outside_fraction(bladder, body, bladder_box),
+            _boxed_intersection_over_smaller_area(left, right, left_box, right_box),
+            _boxed_intersection_over_smaller_area(
+                left, bladder, left_box, bladder_box
+            ),
+            _boxed_intersection_over_smaller_area(
+                right, bladder, right_box, bladder_box
+            ),
         )
         relation_availability = (
             available[body_index] and available[left_index],
