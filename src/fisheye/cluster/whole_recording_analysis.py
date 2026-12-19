@@ -138,7 +138,10 @@ DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES = LsfResources(
     queue="short",
     ncores=8,
     mem_gb=subject_mask_publication_memory_gb(8)[1],
-    walltime="2:00",
+    # The short queue's hard run limit is 61 minutes; a larger value is refused
+    # at submission. Publication took under 5 minutes at 8 workers on the
+    # workstation (2026-12-19).
+    walltime="1:00",
 )
 
 

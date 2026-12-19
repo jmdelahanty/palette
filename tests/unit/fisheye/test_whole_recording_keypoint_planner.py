@@ -1209,7 +1209,7 @@ def test_subject_mask_publication_gets_its_own_default_resources_and_workers(
     jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
     default = analysis_planner.DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES
     assert default == LsfResources(
-        queue="short", ncores=8, mem_gb=3, walltime="2:00"
+        queue="short", ncores=8, mem_gb=3, walltime="1:00"
     )
     for key in ("mask_publish:target_0", "mask_publish:target_1"):
         job = jobs[key]
@@ -1284,7 +1284,7 @@ def _cli_publication_resources(monkeypatch, extra: list[str]) -> dict:
 def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
     defaults = _cli_publication_resources(monkeypatch, [])
     assert defaults["publication_resources"] == LsfResources(
-        queue="short", ncores=8, mem_gb=3, walltime="2:00"
+        queue="short", ncores=8, mem_gb=3, walltime="1:00"
     )
     # The CLI's one-core validation job keeps its own resources.
     assert defaults["validation_resources"] == LsfResources(

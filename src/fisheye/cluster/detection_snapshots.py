@@ -40,7 +40,8 @@ class DetectionSnapshotFragmentInputs:
         queue="short",
         ncores=4,
         mem_gb=32,
-        walltime="2:00",
+        # The short queue refuses a run limit over 61 minutes.
+        walltime="1:00",
         span_hosts=1,
     )
 

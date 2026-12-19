@@ -773,3 +773,38 @@ def test_task_group_runs_bounded_bundle_and_writes_summary(tmp_path: Path) -> No
     assert summary["status"] == "succeeded"
     assert summary["max_concurrent"] == 2
     assert [task["status"] for task in summary["tasks"]] == ["succeeded"] * 4
+
+
+def test_lsf_workflow_refuses_walltime_over_known_queue_limit() -> None:
+    # bsub refuses -W 2:00 on the short queue ("RUNLIMIT: Cannot exceed
+    # queue's hard limit(s)"), which once stopped a workflow submission after
+    # five of eight jobs. The plan must fail before anything is submitted.
+    def resources(walltime: str | None, queue: str = "short") -> LsfResources:
+        return LsfResources(queue=queue, ncores=1, mem_gb=1, walltime=walltime)
+
+    assert resources("1:00").run_limit_violation() is None
+    assert resources("45").run_limit_violation() is None
+    assert resources(None).run_limit_violation() is None
+    # Queues without a recorded limit are not checked.
+    assert resources("8:00", queue="local").run_limit_violation() is None
+    # A recorded job's refused value can still be read back as resources.
+    assert "run limit of queue 'short'" in resources("2:00").run_limit_violation()
+    assert "run limit of queue 'short'" in resources("61").run_limit_violation()
+    with pytest.raises(ValueError, match=r"\[H:\]MM"):
+        resources("one hour").run_limit_violation()
+
+    def job(key: str, walltime: str) -> LsfJob:
+        return LsfJob(
+            job_key=key,
+            job_name=key,
+            command=("bash", f"{key}.sh"),
+            resources=resources(walltime),
+            stdout_path=Path(f"/logs/{key}.%J.out"),
+            stderr_path=Path(f"/logs/{key}.%J.err"),
+        )
+
+    LsfWorkflow(workflow_id="w", family="f", jobs=(job("a", "1:00"),))
+    with pytest.raises(ValueError, match="'b' cannot be submitted: walltime 2:00"):
+        LsfWorkflow(
+            workflow_id="w", family="f", jobs=(job("a", "1:00"), job("b", "2:00"))
+        )
