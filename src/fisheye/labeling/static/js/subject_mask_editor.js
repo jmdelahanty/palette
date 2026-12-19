@@ -216,6 +216,7 @@
     }
 
     const viewport = createImageCanvasViewport(canvas, draw);
+    if (typeof attachImageDisplayControls === "function") attachImageDisplayControls(viewport);
     canvas.style.cursor = "none";
 
     function decodeBytes(rawBase64) {
