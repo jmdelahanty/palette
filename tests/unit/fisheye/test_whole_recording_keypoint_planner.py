@@ -1216,9 +1216,10 @@ def test_subject_mask_publication_gets_its_own_default_resources_and_workers(
         # Publication no longer inherits the one-core validation resources.
         assert job.resources == default
         assert job.metadata["publication_workers"] == 8
+        assert job.metadata["quality_compute_workers"] == 1
         assert _publication_worker_flags(job.command) == {
             "--core-physical-unit-workers": "8",
-            "--quality-compute-workers": "8",
+            "--quality-compute-workers": "1",
             "--cache-compute-workers": "8",
         }
     assert jobs["analysis_validate"].resources == validation
@@ -1237,7 +1238,7 @@ def test_subject_mask_publication_resources_change_only_publication_jobs(
         assert custom_jobs[key].resources == custom
         assert _publication_worker_flags(custom_jobs[key].command) == {
             "--core-physical-unit-workers": "3",
-            "--quality-compute-workers": "3",
+            "--quality-compute-workers": "1",
             "--cache-compute-workers": "3",
         }
     custom_json = custom_plan.to_json()

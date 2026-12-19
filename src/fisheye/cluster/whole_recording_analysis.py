@@ -95,6 +95,8 @@ def subject_mask_publication_memory_gb(ncores: int) -> tuple[float, int]:
     return round(total, 2), max(1, int(math.ceil(total / workers)))
 
 
+SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS = 1
+
 DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES = LsfResources(
     queue="short",
     ncores=8,
@@ -652,8 +654,14 @@ def _build_subject_mask_publication_job(
         str(expected_work_units_manifest),
         "--core-physical-unit-workers",
         str(workers),
+        # QC compute is one inline worker: the block kernel holds the GIL
+        # between short OpenCV/numpy calls, so a thread pool is slower than
+        # inline (workstation, 8 threads: 1,300 vs 4,600 rows/s per process;
+        # quality phase 194 s threaded vs 102 s inline at 8 slots). Decode and
+        # the source digest still overlap it on their own threads. A process
+        # pool needs a new truthful source_compute_execution value first.
         "--quality-compute-workers",
-        str(workers),
+        str(SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS),
         "--cache-compute-workers",
         str(workers),
         "--json",
@@ -701,6 +709,7 @@ def _build_subject_mask_publication_job(
             "selector_activation": False,
             "publication_contract": "atomic_inactive_subject_mask_bundle_v1",
             "publication_workers": workers,
+            "quality_compute_workers": SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS,
             "native_thread_environment": dict(SUBJECT_MASK_JOB_THREAD_ENV),
             "requested_resources": resources.to_json(),
             "estimated_memory_total_gb": subject_mask_publication_memory_gb(
