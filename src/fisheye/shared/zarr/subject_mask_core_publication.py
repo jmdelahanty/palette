@@ -1213,6 +1213,9 @@ def _composable_identity_units(
     return result
 
 
+_MAX_PENDING_DIGEST_BANDS = 2
+
+
 def _write_physical_units(
     destination: Any,
     source: Any,
@@ -1283,6 +1286,71 @@ def _write_physical_units(
         else None
     )
     pending: deque[Future[None]] = deque()
+
+    def verify_expected_units(
+        start: int, stop: int, values: np.ndarray[Any, Any]
+    ) -> None:
+        nonlocal expected_unit_index, expected_unit_digest
+        assert expected_units is not None
+        cursor = int(start)
+        while cursor < int(stop):
+            if expected_unit_index >= len(expected_units):
+                raise RuntimeError(
+                    "Bytes streamed into the subject-mask publication differ "
+                    "from the validated source receipt."
+                )
+            expected = expected_units[expected_unit_index]
+            expected_start = int(expected["start_row"])
+            expected_stop = int(expected["stop_row"])
+            if not (expected_start <= cursor < expected_stop):
+                raise RuntimeError(
+                    "Bytes streamed into the subject-mask publication differ "
+                    "from the validated source receipt."
+                )
+            segment_stop = min(int(stop), expected_stop)
+            local_start = cursor - int(start)
+            local_stop = segment_stop - int(start)
+            segment = np.ascontiguousarray(values[local_start:local_stop])
+            expected_unit_digest.update(segment.view(np.uint8))
+            if segment_stop == expected_stop:
+                if expected_unit_digest.hexdigest() != expected.get("sha256"):
+                    raise RuntimeError(
+                        "Bytes streamed into the subject-mask publication "
+                        "differ from the validated source receipt."
+                    )
+                expected_unit_index += 1
+                expected_unit_digest = hashlib.sha256()
+            cursor = segment_stop
+
+    # The two streaming digests (whole-array logical digest and the worker
+    # receipt-unit check) are order-dependent, so each runs on its own single
+    # FIFO thread. hashlib releases the GIL, so both overlap the decode and
+    # encode on the driver and writer threads. At most
+    # _MAX_PENDING_DIGEST_BANDS decoded bands wait for their digests.
+    logical_digest_executor = (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="subject-mask-logical-digest"
+        )
+        if not use_composable_identity
+        else None
+    )
+    receipt_digest_executor = (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="subject-mask-receipt-digest"
+        )
+        if expected_units is not None
+        else None
+    )
+    pending_digests: deque[tuple[Future[Any], ...]] = deque()
+
+    def drain_digests(*, keep: int) -> None:
+        while pending_digests and (
+            len(pending_digests) > keep
+            or all(future.done() for future in pending_digests[0])
+        ):
+            for future in pending_digests.popleft():
+                future.result()
+
     try:
         for index, start in enumerate(starts):
             stop = min(shape[0], start + max(1, int(unit[0])))
@@ -1303,43 +1371,26 @@ def _write_physical_units(
                 if values.dtype.hasobject:
                     raise TypeError("Subject-mask core arrays cannot use object dtype.")
                 unit_bytes = values.view(np.uint8)
-                if not use_composable_identity:
-                    logical_digest.update(unit_bytes)
+                band_digests: list[Future[Any]] = []
+                if logical_digest_executor is not None:
+                    band_digests.append(
+                        logical_digest_executor.submit(
+                            logical_digest.update, unit_bytes
+                        )
+                    )
+                if receipt_digest_executor is not None:
+                    band_digests.append(
+                        receipt_digest_executor.submit(
+                            verify_expected_units, int(start), int(stop), values
+                        )
+                    )
+                if band_digests:
+                    pending_digests.append(tuple(band_digests))
                 if is_reopen_sample or encoded_unit is not None:
                     unit_sha256 = hashlib.sha256(unit_bytes).hexdigest()
+                drain_digests(keep=_MAX_PENDING_DIGEST_BANDS)
             else:
                 unit_sha256 = str(encoded_unit.logical_sha256)
-            if expected_units is not None:
-                assert values is not None
-                cursor = int(start)
-                while cursor < int(stop):
-                    if expected_unit_index >= len(expected_units):
-                        raise RuntimeError(
-                            "Bytes streamed into the subject-mask publication differ "
-                            "from the validated source receipt."
-                        )
-                    expected = expected_units[expected_unit_index]
-                    expected_start = int(expected["start_row"])
-                    expected_stop = int(expected["stop_row"])
-                    if not (expected_start <= cursor < expected_stop):
-                        raise RuntimeError(
-                            "Bytes streamed into the subject-mask publication differ "
-                            "from the validated source receipt."
-                        )
-                    segment_stop = min(int(stop), expected_stop)
-                    local_start = cursor - int(start)
-                    local_stop = segment_stop - int(start)
-                    segment = np.ascontiguousarray(values[local_start:local_stop])
-                    expected_unit_digest.update(segment.view(np.uint8))
-                    if segment_stop == expected_stop:
-                        if expected_unit_digest.hexdigest() != expected.get("sha256"):
-                            raise RuntimeError(
-                                "Bytes streamed into the subject-mask publication "
-                                "differ from the validated source receipt."
-                            )
-                        expected_unit_index += 1
-                        expected_unit_digest = hashlib.sha256()
-                    cursor = segment_stop
             if encoded_unit is not None:
                 if encoded_unit.stop_row != int(stop) or (
                     not use_composable_identity
@@ -1394,11 +1445,15 @@ def _write_physical_units(
                     }
                 )
             writes += 1
+        drain_digests(keep=0)
         for future in pending:
             future.result()
     finally:
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
+        for digest_executor in (logical_digest_executor, receipt_digest_executor):
+            if digest_executor is not None:
+                digest_executor.shutdown(wait=True, cancel_futures=True)
     logical_sha256 = logical_digest.hexdigest()
     if source_validation_record is not None and not use_composable_identity:
         if expected_units is not None:
