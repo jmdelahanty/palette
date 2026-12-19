@@ -426,6 +426,39 @@ def test_submit_lsf_workflow_records_incremental_dependency_state(tmp_path: Path
     assert saved["jobs"][1]["dependency"] == "done(101)"
 
 
+def test_submit_lsf_workflow_creates_missing_log_folders(tmp_path: Path) -> None:
+    """LSF drops a job's output when its log folder does not exist."""
+
+    log_dir = tmp_path / "runs" / "request_a" / "logs"
+    job = LsfJob(
+        job_key="refine",
+        job_name="refine",
+        command=("bash", "refine.sh"),
+        resources=LsfResources(queue="short", ncores=1, mem_gb=8),
+        stdout_path=log_dir / "refine.%J.out",
+        stderr_path=log_dir / "refine.%J.err",
+    )
+    workflow = LsfWorkflow(workflow_id="workflow_logs", family="test", jobs=(job,))
+    seen: list[bool] = []
+
+    def fake_runner(argv, **kwargs):
+        del argv, kwargs
+        seen.append(log_dir.is_dir())
+        return SimpleNamespace(
+            returncode=0, stdout="", stderr="Job <7> is submitted to queue <short>."
+        )
+
+    submit_lsf_workflow(
+        workflow,
+        cwd=tmp_path,
+        plan_path=tmp_path / "lsf_plan.json",
+        submission_path=tmp_path / "lsf_submission.json",
+        runner=fake_runner,
+    )
+
+    assert seen == [True]
+
+
 def test_submit_lsf_workflow_preserves_partial_state_on_parse_failure(
     tmp_path: Path,
 ) -> None:
