@@ -212,3 +212,8 @@ def test_finalization_pipeline_binds_exact_keypoints_and_sampled_contours(
     assert command[command.index("--crop-run") + 1] == (
         "crop_strict_geometry_v2"
     )
+    # The refined draft is written in the published layout; no restated rows.
+    assert command[command.index("--finalize-mask-layout") + 1] == (
+        "published_core_layout_v1"
+    )
+    assert "--finalize-dense-mask-row-chunk" not in command

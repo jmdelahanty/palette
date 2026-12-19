@@ -11,7 +11,10 @@ from fisheye.shared.flat_roi_cache import (
     cleanup_staged_flat_roi_cache,
     stage_flat_roi_cache_manifest,
 )
-from fisheye.shared.subject_mask_chunks import MASK_PROBS_LAYOUT_PUBLISHED
+from fisheye.shared.subject_mask_chunks import (
+    MASK_PROBS_LAYOUT_PUBLISHED,
+    REFINED_MASKS_LAYOUT_PUBLISHED,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.utils import run_subject_mask_batch_pipeline as pipeline
 
@@ -160,8 +163,10 @@ def _pipeline_args(args: argparse.Namespace, *, cache_manifest: Path | None) -> 
         "invariants",
         "--finalize-chunk-size",
         "256",
-        "--finalize-dense-mask-row-chunk",
-        "256",
+        # The refined draft is written in the published layout too; its chunk
+        # and shard rows come from the layout owner, not from this launcher.
+        "--finalize-mask-layout",
+        REFINED_MASKS_LAYOUT_PUBLISHED,
         "--finalize-execution-backend",
         "process_shards",
         "--finalize-num-workers",

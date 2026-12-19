@@ -14,6 +14,12 @@ DEFAULT_MASK_PROBS_SHARD_ROIS = 2048
 # takes no chunk/shard numbers; the explicit policy keeps the row arguments.
 MASK_PROBS_LAYOUT_EXPLICIT = "explicit_chunk_shard_rows_v1"
 MASK_PROBS_LAYOUT_PUBLISHED = "published_core_layout_v1"
+# Refined dense-mask (finalizer) layout policies. The explicit policy keeps the
+# --dense-mask-row-chunk argument (historical drafts); the published policy
+# takes every chunk/shard number of the publishable refined arrays from
+# fisheye.shared.zarr.subject_mask_storage and divides workers on its shards.
+REFINED_MASKS_LAYOUT_EXPLICIT = "explicit_dense_row_chunk_v1"
+REFINED_MASKS_LAYOUT_PUBLISHED = "published_core_layout_v1"
 REFINED_SUBJECT_MASK_STORAGE_ROW_CHUNK = 128
 REFINED_SUBJECT_MASK_BITPACKED_ROW_CHUNK = 512
 REFINED_SUBJECT_MASK_BITPACKED_COMPONENT_CHUNK = 4

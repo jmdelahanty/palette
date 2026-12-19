@@ -49,6 +49,8 @@ from fisheye.shared.subject_mask_chunks import (
     DEFAULT_MASK_PROBS_SHARD_ROIS,
     MASK_PROBS_LAYOUT_EXPLICIT,
     MASK_PROBS_LAYOUT_PUBLISHED,
+    REFINED_MASKS_LAYOUT_EXPLICIT,
+    REFINED_MASKS_LAYOUT_PUBLISHED,
 )
 from fisheye.shared.workflow_profile import WorkflowProfiler
 from fisheye.shared.zarr_helpers import consolidate_metadata_capture_expected_warnings
@@ -683,7 +685,23 @@ def _finalization_command(
         cmd.extend(["--subject-run", subject_run])
     if args.finalize_num_workers is not None:
         cmd.extend(["--num-workers", str(args.finalize_num_workers)])
-    if args.finalize_dense_mask_row_chunk is not None:
+    finalize_mask_layout = getattr(
+        args, "finalize_mask_layout", REFINED_MASKS_LAYOUT_EXPLICIT
+    )
+    if finalize_mask_layout == REFINED_MASKS_LAYOUT_PUBLISHED:
+        # The published layout owner supplies the refined chunk and shard rows.
+        if args.finalize_dense_mask_row_chunk not in (
+            None,
+            DEFAULT_FINALIZE_DENSE_MASK_ROW_CHUNK,
+        ):
+            raise ValueError(
+                "--finalize-mask-layout published_core_layout_v1 takes its rows from "
+                "the published layout; do not pass --finalize-dense-mask-row-chunk."
+            )
+        cmd.extend(["--dense-mask-layout", REFINED_MASKS_LAYOUT_PUBLISHED])
+    elif finalize_mask_layout != REFINED_MASKS_LAYOUT_EXPLICIT:
+        raise ValueError(f"Unsupported finalize_mask_layout {finalize_mask_layout!r}.")
+    elif args.finalize_dense_mask_row_chunk is not None:
         cmd.extend(["--dense-mask-row-chunk", str(args.finalize_dense_mask_row_chunk)])
     if args.write_eye_geometry:
         cmd.append("--write-eye-geometry")
@@ -1581,6 +1599,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "Rows per physical Zarr chunk for dense refined masks_roi "
             f"(default: {DEFAULT_FINALIZE_DENSE_MASK_ROW_CHUNK}, current batch production candidate). "
             "Pass 16 explicitly for the historical small-chunk dense layout."
+        ),
+    )
+    parser.add_argument(
+        "--finalize-mask-layout",
+        choices=(REFINED_MASKS_LAYOUT_EXPLICIT, REFINED_MASKS_LAYOUT_PUBLISHED),
+        default=REFINED_MASKS_LAYOUT_EXPLICIT,
+        help=(
+            f"{REFINED_MASKS_LAYOUT_PUBLISHED!r} writes the refined draft's publishable "
+            "arrays in the published layout and ignores --finalize-dense-mask-row-chunk "
+            "(refused when it differs from the default)."
         ),
     )
     parser.add_argument(
