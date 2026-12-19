@@ -339,6 +339,52 @@ def validate_training_image_transform(transform: object) -> str:
     raise ValueError(f"Unknown training image transform schema {schema_id!r}.")
 
 
+def _fused_multiply_add_float32(
+    a: np.ndarray, c: np.ndarray, addend: np.ndarray
+) -> np.ndarray:
+    """``a * c + addend`` in float32 with one rounding, as a hardware FMA gives.
+
+    numpy has no fused multiply-add. The product of two float32 values is
+    exact in float64. Adding ``addend`` in float64 may round, and rounding
+    that sum again to float32 is wrong only when the float64 sum lands exactly
+    halfway between two float32 values while the true sum does not. The exact
+    error of the float64 addition (TwoSum) says which side the true sum is on.
+    """
+
+    product = a.astype(np.float64) * c.astype(np.float64)
+    term = np.broadcast_to(addend.astype(np.float64), product.shape)
+    total = product + term
+    partial = total - product
+    residual = (product - (total - partial)) + (term - partial)
+    rounded = total.astype(np.float32)
+    back = rounded.astype(np.float64)
+    upper = np.nextafter(rounded, np.float32(np.inf))
+    lower = np.nextafter(rounded, np.float32(-np.inf))
+    halfway_above = (total > back) & ((total - back) == (upper.astype(np.float64) - total))
+    halfway_below = (total < back) & ((back - total) == (total - lower.astype(np.float64)))
+    rounded = np.where(halfway_above & (residual > 0), upper, rounded)
+    rounded = np.where(halfway_below & (residual < 0), lower, rounded)
+    return rounded.astype(np.float32, copy=False)
+
+
+def _rig_lerp(a: np.ndarray, b: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    """One bilinear step exactly as the rig's compiled kernel evaluates it.
+
+    The kernel computes ``a * (1 - w) + b * w``, which its compiler contracts
+    to ``fma(a, 1 - w, b * w)``: ``b * w`` is rounded to float32 first, then
+    the fused multiply-add is rounded once. The textbook ``a + (b - a) * w``
+    differs by a few float32 ulp, which is enough to round a value near a .5
+    tie to the other uint8 level (Orange's fixture, 2026-12-19: one pixel in
+    five frames).
+    """
+
+    f32 = np.float32
+    weight = weight.astype(f32, copy=False)
+    one_minus_weight = (f32(1.0) - weight).astype(f32)
+    weighted_b = (b.astype(np.float64) * weight.astype(np.float64)).astype(f32)
+    return _fused_multiply_add_float32(a, one_minus_weight, weighted_b)
+
+
 def apply_training_image_transform(
     frame: np.ndarray, transform: Mapping[str, Any]
 ) -> np.ndarray:
@@ -378,11 +424,14 @@ def apply_training_image_transform(
     x0 = np.clip(np.floor(source_x).astype(np.int64), 0, source_w - 1)
     y1 = np.minimum(y0 + 1, source_h - 1)
     x1 = np.minimum(x0 + 1, source_w - 1)
-    top = source[y0][:, x0].astype(f32)
-    top = top + (source[y0][:, x1].astype(f32) - top) * weight_x
-    bottom = source[y1][:, x0].astype(f32)
-    bottom = bottom + (source[y1][:, x1].astype(f32) - bottom) * weight_x
-    value = top + (bottom - top) * weight_y
+    # Lerp in x on both rows, then in y, each in the rig's own float32 form.
+    top = _rig_lerp(
+        source[y0][:, x0].astype(f32), source[y0][:, x1].astype(f32), weight_x
+    )
+    bottom = _rig_lerp(
+        source[y1][:, x0].astype(f32), source[y1][:, x1].astype(f32), weight_x
+    )
+    value = _rig_lerp(top, bottom, weight_y)
     stored = np.full(
         (stored_h, stored_w), int(transform["padding_value_uint8"]), dtype=np.uint8
     )

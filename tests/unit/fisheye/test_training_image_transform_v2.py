@@ -1,13 +1,18 @@
 """The v2 training image transform: registered recipes, pixels and box mapping.
 
 The rig recipe here is a reading of Orange's source that the orange agent
-confirmed in words on 2026-12-09. It has NOT yet reproduced a fixture of
-Orange's own output; ``proven_by_fixture`` stays false until it does.
+confirmed in words on 2026-12-09. On 2026-12-19 Orange built a fixture from
+the production kernel and compared hashes: the recipe's arithmetic was changed
+to the kernel's fused form so that it reproduces all six fixture outputs.
+``proven_by_fixture`` stays false until that fixture is published in
+agent-contracts and pinned here from there.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -184,6 +189,30 @@ def test_v1_cannot_carry_a_pad_value_either() -> None:
 # --- pixels -------------------------------------------------------------------
 
 
+def _exact_float32(value: Fraction) -> np.float32:
+    """The float32 nearest an exact rational, ties to even."""
+    guess = np.float32(float(value))
+    candidates = [
+        guess,
+        np.nextafter(guess, np.float32(np.inf)),
+        np.nextafter(guess, np.float32(-np.inf)),
+    ]
+    return min(
+        candidates,
+        key=lambda c: (abs(Fraction(float(c)) - value), int(c.view(np.uint32)) & 1),
+    )
+
+
+def _exact_rig_lerp(a, b, weight) -> np.float32:
+    """fma(a, 1 - w, b * w) in float32, by exact rational arithmetic."""
+    f32 = np.float32
+    one_minus = f32(1.0) - f32(weight)
+    weighted_b = _exact_float32(Fraction(float(b)) * Fraction(float(weight)))
+    return _exact_float32(
+        Fraction(float(a)) * Fraction(float(one_minus)) + Fraction(float(weighted_b))
+    )
+
+
 def _reference_pixel(frame, transform, row, col):
     """One stored pixel, computed the slow way from the documented formula."""
     f32 = np.float32
@@ -195,14 +224,14 @@ def _reference_pixel(frame, transform, row, col):
         return transform["padding_value_uint8"]
     scale_x, scale_y = (f32(v) for v in transform["axis_scale_xy"])
     sy, sx = f32(row - pad_top) * scale_y, f32(col - pad_left) * scale_x
-    wy, wx = sy - np.floor(sy), sx - np.floor(sx)
+    wy, wx = f32(sy - np.floor(sy)), f32(sx - np.floor(sx))
     height, width = frame.shape
     y0 = int(min(max(np.floor(sy), 0), height - 1))
     x0 = int(min(max(np.floor(sx), 0), width - 1))
     y1, x1 = min(y0 + 1, height - 1), min(x0 + 1, width - 1)
-    top = f32(frame[y0, x0]) + (f32(frame[y0, x1]) - f32(frame[y0, x0])) * wx
-    bottom = f32(frame[y1, x0]) + (f32(frame[y1, x1]) - f32(frame[y1, x0])) * wx
-    return int(np.clip(np.rint(top + (bottom - top) * wy), 0, 255))
+    top = _exact_rig_lerp(f32(frame[y0, x0]), f32(frame[y0, x1]), wx)
+    bottom = _exact_rig_lerp(f32(frame[y1, x0]), f32(frame[y1, x1]), wx)
+    return int(np.clip(np.rint(_exact_rig_lerp(top, bottom, wy)), 0, 255))
 
 
 def test_stored_image_has_gray_bands_and_the_documented_pixels() -> None:
@@ -228,6 +257,121 @@ def test_stored_image_has_gray_bands_and_the_documented_pixels() -> None:
         assert stored[row, col] == _reference_pixel(frame, transform, row, col)
     for row, col in rng.integers(0, 640, size=(200, 2)).tolist():
         assert stored[row, col] == _reference_pixel(frame, transform, row, col)
+
+
+# Orange's letterbox fixture v1 (built 2026-12-19 on pancake0 from the
+# production kernel; SHA256SUMS sha256 96c3cbe5c440d0e3e56fe9a34f07925d7606b3fa
+# e04fbac602e7a52b1a3009a3). Reported by the orange agent; not yet published
+# in agent-contracts, so the recipe stays unproven and these are pinned here
+# only as the rig's observed behaviour.
+ORANGE_SYNTHETIC_EDGE_INPUT_SHA256 = (
+    "56c3a3a9cfe7632adcd8854d0e4c3844bd0dadb80d5b1db4089bad65035a81b4"
+)
+ORANGE_SYNTHETIC_EDGE_OUTPUT_SHA256 = (
+    "ca2b00bd9be0e29f265c871635828a216696ad05efc5c8196c7ea937f640dbec"
+)
+
+
+def _orange_synthetic_edge_frame() -> np.ndarray:
+    """The fixture's synthetic frame, from Orange's generator."""
+    height, width = LANE_HW
+    y, x = np.mgrid[0:height, 0:width]
+    image = ((x * 37 + y * 11) % 256).astype(np.uint8)
+    image[:, width - 64 :] = np.where(
+        ((y[:, width - 64 :] // 3 + x[:, width - 64 :]) % 2) == 0, 255, 0
+    )
+    image[height - 64 :, :] = np.where(
+        ((x[height - 64 :] // 3 + y[height - 64 :]) % 2) == 0, 0, 255
+    )
+    image[:, width - 1] = 255
+    image[height - 1, :] = 0
+    return image
+
+
+def test_the_rig_fixtures_synthetic_frame_is_reproduced_to_the_byte() -> None:
+    frame = _orange_synthetic_edge_frame()
+    assert (
+        hashlib.sha256(frame.tobytes()).hexdigest()
+        == ORANGE_SYNTHETIC_EDGE_INPUT_SHA256
+    )
+
+    stored = apply_training_image_transform(frame, _rig())
+
+    # The rig emits float32 value / 255; the fixture hash is of
+    # uint8(rint(float32(tensor * 255))), row-major 640x640, mask off.
+    assert (
+        hashlib.sha256(stored.tobytes()).hexdigest()
+        == ORANGE_SYNTHETIC_EDGE_OUTPUT_SHA256
+    )
+
+
+def test_a_value_near_a_tie_rounds_the_way_the_rig_rounds() -> None:
+    """The one pixel where the textbook lerp and the rig's lerp disagree.
+
+    Fixture frame Cam2010095 n=1000, stored pixel (x=18, y=329): the four
+    source pixels are 250, 255 over 250, 255 and the x weight is 0.9000015.
+    The rig's fma(a, 1 - w, b * w) gives 254.50001526, which rounds to 255.
+    The textbook a + (b - a) * w gives exactly 254.5, which ties to 254.
+    """
+    frame = np.full(LANE_HW, 250, dtype=np.uint8)
+    frame[:, 127] = 255
+    transform = _rig()
+
+    stored = apply_training_image_transform(frame, transform)
+
+    assert stored[329, 18] == 255
+    assert stored[329, 18] == _reference_pixel(frame, transform, 329, 18)
+    f32 = np.float32
+    weight = f32(18) * f32(transform["axis_scale_xy"][0])
+    weight = f32(weight - np.floor(weight))
+    textbook = f32(250) + (f32(255) - f32(250)) * weight
+    assert float(textbook) == 254.5 and int(np.rint(textbook)) == 254
+
+
+def test_the_fused_multiply_add_matches_exact_arithmetic() -> None:
+    from fisheye.shared.zarr.training_image_storage import (
+        _fused_multiply_add_float32,
+    )
+
+    rng = np.random.default_rng(11)
+    f32 = np.float32
+    a = rng.uniform(0, 255, 3000).astype(f32)
+    c = rng.uniform(0, 1, 3000).astype(f32)
+    addend = rng.uniform(0, 255, 3000).astype(f32)
+    # The double-rounding trap: the true sum is a hair to one side of the
+    # point halfway between two float32 values. Adding in float64 lands
+    # exactly on the halfway point, and rounding that to float32 then goes to
+    # the even neighbour, which is the wrong one half of the time.
+    base = rng.uniform(1, 200, 400).astype(f32)
+    upper = np.nextafter(base, f32(np.inf))
+    half_step = (upper.astype(np.float64) - base.astype(np.float64)) / 2.0
+    just_under_half = ((1.0 - 2.0**-23) * half_step).astype(f32)
+    one_plus = np.full(400, 1.0 + 2.0**-23, dtype=f32)  # product = half_step * (1 - 2**-46)
+    trap_a = np.concatenate([one_plus, one_plus])
+    trap_c = np.concatenate([just_under_half, -just_under_half])
+    trap_addend = np.concatenate([base, upper])
+    trap_expected = np.concatenate([base, upper])
+    naive = (
+        trap_a.astype(np.float64) * trap_c.astype(np.float64)
+        + trap_addend.astype(np.float64)
+    ).astype(f32)
+    assert np.count_nonzero(naive != trap_expected) > 100
+    np.testing.assert_array_equal(
+        _fused_multiply_add_float32(trap_a, trap_c, trap_addend), trap_expected
+    )
+    a = np.concatenate([a, trap_a])
+    c = np.concatenate([c, trap_c])
+    addend = np.concatenate([addend, trap_addend])
+
+    got = _fused_multiply_add_float32(a, c, addend)
+
+    assert got.dtype == np.float32
+    for index in range(a.shape[0]):
+        exact = _exact_float32(
+            Fraction(float(a[index])) * Fraction(float(c[index]))
+            + Fraction(float(addend[index]))
+        )
+        assert got[index] == exact, (index, a[index], c[index], addend[index])
 
 
 def test_a_constant_frame_stays_constant_and_a_square_frame_has_no_bands() -> None:

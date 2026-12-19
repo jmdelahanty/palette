@@ -46,6 +46,16 @@ Read from c99296de (`orange-v2026.12.08.1`, installed and running on omnifin0), 
 
 This matches the reproduction made on 2026-12-06 for the palm-3 review images, except the "weight before clamp" detail, which the Orange fixture (section 7) will test.
 
+**What Orange's fixture showed (orange agent, 2026-12-19)**
+
+Orange built `letterbox_fixture_v1` from the production kernel (unchanged since ee50d373): six 4512x1792 frames (five decoded from the 2026-12-06 lane recording, one synthetic edge frame) and the float32 plane the rig produces for each, mask off. It is on the rig machine and not yet in agent-contracts.
+
+- The rig's output is float32 (`value / 255`, three identical planes), not uint8. The stored uint8 image is compared as `rint(float32(tensor * 255))`.
+- Each bilinear step is `a * (1 - w) + b * w`, which the kernel's compiler contracts to `fma(a, 1 - w, b * w)`: `b * w` is rounded to float32 first, then the fused multiply-add is rounded once. The first implementation here used `a + (b - a) * w`. The two differ by a few float32 ulp, and a value within that distance of a .5 tie rounds to the other uint8 level.
+- Hash comparison of the five real frames (same decode on both sides, inputs identical): four outputs matched, one differed in one pixel by one level (Cam2010095 frame 1000, stored pixel x=18, y=329: rig 255, old form 254).
+- `apply_training_image_transform` now uses the rig's form, with a correctly rounded float32 fused multiply-add. It reproduces the uint8 hash of all six fixture outputs. The palm-3 review images of 2026-12-06 were made with the old form, so a store built by the recipe can differ from them by one level in about one content pixel per million.
+- The recipe stays unproven until the fixture is published in agent-contracts and pinned from there.
+
 **The pad value is not one number.** It depends on Orange's spatial mask for the session:
 
 | Session setting | Letterbox padding | Pixels outside the dish circle |
@@ -201,3 +211,4 @@ Each is one change class, as `AGENTS.md` asks.
 - 2026-12-09: PR 1 opened as #537. Two things settled while writing it: the box mapping carries a half-pixel term, and v2 starts with the rig recipe only.
 - 2026-12-09: the orange agent confirmed the arithmetic from the deployed build and reported that the pad value depends on the spatial mask. The design was revised: pad 114 is the mask-off recipe only.
 - 2026-12-11: PR 2 written. The sentence claiming every existing merged set keeps identical numbers was corrected to what was actually checked. PR 4 (merged export) is being written by cluster-training-workload against the functions from PR 1.
+- 2026-12-19: Orange built its fixture and compared hashes with Palette's output. One pixel in five frames differed by one level, traced to the kernel's fused multiply-add. The recipe's arithmetic was changed to the kernel's form and now reproduces all six fixture outputs. Still unproven until the fixture is in agent-contracts.
