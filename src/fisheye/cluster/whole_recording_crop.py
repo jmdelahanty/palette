@@ -958,7 +958,15 @@ def write_keypoint_mask_targets(
             raise FileExistsError(
                 f"A different keypoint-and-mask targets file already exists: {output}"
             )
-    return write_json_snapshot(output, payload)
+    written = write_json_snapshot(output, payload)
+    # The file is only useful if the keypoint-and-mask planner's own loader
+    # accepts it; do not leave one behind that it would refuse.
+    try:
+        keypoints.load_target_manifest(output)
+    except Exception:
+        output.unlink(missing_ok=True)
+        raise
+    return written
 
 
 def _build_write_targets_parser() -> argparse.ArgumentParser:

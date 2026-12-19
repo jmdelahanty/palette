@@ -740,6 +740,20 @@ def test_targets_writer_refuses_unfinished_or_mismatched_results(
     assert not (plan_path.parent / "keypoint_mask_targets.json").exists()
 
 
+def test_targets_writer_leaves_no_file_the_keypoint_mask_loader_refuses(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan_path = _finished_plan(tmp_path, monkeypatch, target_count=1)
+
+    def refuse(_path):
+        raise ValueError("Target manifest recording_id values must be unique.")
+
+    monkeypatch.setattr(crop_planner.keypoints, "load_target_manifest", refuse)
+    with pytest.raises(ValueError, match="recording_id values must be unique"):
+        crop_planner.write_keypoint_mask_targets(plan_path)
+    assert not (plan_path.parent / "keypoint_mask_targets.json").exists()
+
+
 def test_targets_writer_refuses_a_plan_of_another_kind(tmp_path: Path) -> None:
     plan_path = tmp_path / "plan.json"
     _write_json(plan_path, {"schema": "palette.whole_recording_analysis_bsub_plan.v1"})
