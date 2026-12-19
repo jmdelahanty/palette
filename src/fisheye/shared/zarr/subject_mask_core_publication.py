@@ -1293,6 +1293,11 @@ def _write_physical_units(
                 else None
             )
             values: np.ndarray[Any, Any] | None = None
+            # A per-band digest is consumed only by the bounded reopen samples
+            # (first and last band) and by the encoded-unit equality check.
+            # Every other band contributes only to the streaming digests.
+            is_reopen_sample = index == 0 or index == len(starts) - 1
+            unit_sha256: str | None = None
             if not (use_composable_identity and encoded_unit is not None):
                 values = np.ascontiguousarray(np.asarray(source[selection]))
                 if values.dtype.hasobject:
@@ -1300,7 +1305,8 @@ def _write_physical_units(
                 unit_bytes = values.view(np.uint8)
                 if not use_composable_identity:
                     logical_digest.update(unit_bytes)
-                unit_sha256 = hashlib.sha256(unit_bytes).hexdigest()
+                if is_reopen_sample or encoded_unit is not None:
+                    unit_sha256 = hashlib.sha256(unit_bytes).hexdigest()
             else:
                 unit_sha256 = str(encoded_unit.logical_sha256)
             if expected_units is not None:
@@ -1378,7 +1384,8 @@ def _write_physical_units(
                 )
                 if len(pending) >= effective_workers:
                     pending.popleft().result()
-            if index == 0 or index == len(starts) - 1:
+            if is_reopen_sample:
+                assert unit_sha256 is not None
                 samples.append(
                     {
                         "start_row": int(start),
