@@ -386,10 +386,12 @@ def build_plan(
                 repo=resolved_repo,
                 run_root=resolved_run_root,
                 registry_path=resolved_registry,
+                # Sized from a measured fit (2026-12-19): about one core and
+                # 0.9 GB for 76 s. Two slots leave headroom.
                 probe_resources=LsfResources(
                     queue=queue,
-                    ncores=8,
-                    mem_gb=32,
+                    ncores=2,
+                    mem_gb=30,
                     gpus=1,
                     walltime="1:00",
                     span_hosts=1,

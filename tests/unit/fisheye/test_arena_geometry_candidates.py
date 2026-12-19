@@ -1137,3 +1137,61 @@ def test_candidate_reread_rejects_changed_stable_provenance_inputs(
 
     assert validation["valid"] is False
     assert validation["errors"] == ["run provenance input_artifacts mismatch"]
+
+
+def _one_member_collection_metadata(members: int = 1) -> dict:
+    member = {
+        "clip_id": "clip_0000",
+        "relative_path": "cams/acquisition/external_recorder/Cam1_external.mp4",
+        "frame_count": 100,
+        "file_fingerprint": {"strategy": "stat_v1", "size_bytes": 4096},
+    }
+    return {
+        "schema_id": "palette.source_video_collection_metadata.v1",
+        "layout": "clipped_video_collection",
+        "total_frames": 100,
+        "collection": {"members": [dict(member) for _ in range(members)]},
+    }
+
+
+def test_single_video_identity_reads_one_member_collection(tmp_path) -> None:
+    from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
+        _single_video_source_identity,
+    )
+
+    size, name, path = _single_video_source_identity(
+        _one_member_collection_metadata(), recording_root=tmp_path
+    )
+
+    assert size == 4096
+    assert name == "Cam1_external.mp4"
+    assert path == (
+        tmp_path / "cams" / "acquisition" / "external_recorder" / "Cam1_external.mp4"
+    ).resolve()
+
+
+def test_single_video_identity_refuses_multi_member_collection(tmp_path) -> None:
+    import pytest
+
+    from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
+        _single_video_source_identity,
+    )
+    from fisheye.shared.recording_geometry import RecordingGeometryError
+
+    with pytest.raises(RecordingGeometryError, match="one-member"):
+        _single_video_source_identity(
+            _one_member_collection_metadata(members=2), recording_root=tmp_path
+        )
+
+
+def test_single_video_identity_keeps_whole_video_shape(tmp_path) -> None:
+    from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
+        _single_video_source_identity,
+    )
+
+    size, name, path = _single_video_source_identity(
+        {"source_video": "Cam1.mp4", "file_fingerprint": {"size_bytes": 7}},
+        recording_root=tmp_path,
+    )
+
+    assert (size, name, path) == (7, "Cam1.mp4", None)

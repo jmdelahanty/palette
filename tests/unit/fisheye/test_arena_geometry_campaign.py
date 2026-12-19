@@ -129,6 +129,63 @@ def test_target_manifest_accepts_producer_native_folder_without_recovery_receipt
     assert target.recovery_receipt_path is None
 
 
+def _unified_layout_row(paths: dict[str, Path]) -> dict[str, str]:
+    recorder = paths["recording"] / "cams" / "acquisition" / "external_recorder"
+    recorder.mkdir(parents=True)
+    video = recorder / "Cam1_external.mp4"
+    summary = recorder / "Cam1_external_summary.json"
+    keyframes = recorder / "Cam1_external_keyframes.json"
+    video.write_text("{}\n")
+    keyframes.write_text("{}\n")
+    summary.write_text(paths["summary"].read_text())
+    row = _manifest_row(paths)
+    row.pop("recovery_receipt")
+    row.update(
+        {
+            "video": str(video),
+            "summary": str(summary),
+            "keyframes": str(keyframes),
+            "geometry_source": "producer-folder",
+            "geometry_camera_serial": "1",
+            "geometry_arena_id": "arena_1",
+        }
+    )
+    return row
+
+
+def test_target_manifest_accepts_unified_external_recorder_layout(
+    tmp_path: Path,
+) -> None:
+    paths = _target_files(tmp_path)
+    row = _unified_layout_row(paths)
+    manifest = tmp_path / "targets.json"
+    manifest.write_text(
+        json.dumps({"schema": TARGET_MANIFEST_SCHEMA, "targets": [row]})
+    )
+
+    (target,) = load_target_manifest(manifest)
+
+    assert target.video_path == Path(row["video"]).resolve()
+    assert target.summary_path == Path(row["summary"]).resolve()
+    assert target.keyframe_path == Path(row["keyframes"]).resolve()
+    assert target.probe_source().to_json()["source_kind"] == (
+        "recording_level_whole_video"
+    )
+
+
+def test_target_manifest_rejects_mixed_whole_video_layouts(tmp_path: Path) -> None:
+    paths = _target_files(tmp_path)
+    row = _unified_layout_row(paths)
+    row["keyframes"] = str(paths["keyframes"])
+    manifest = tmp_path / "targets.json"
+    manifest.write_text(
+        json.dumps({"schema": TARGET_MANIFEST_SCHEMA, "targets": [row]})
+    )
+
+    with pytest.raises(ValueError, match="cams directory"):
+        load_target_manifest(manifest)
+
+
 def test_target_manifest_rejects_source_outside_recording(tmp_path: Path) -> None:
     paths = _target_files(tmp_path)
     outside = tmp_path / "other.mp4"

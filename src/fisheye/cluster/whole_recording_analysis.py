@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,6 +24,7 @@ from fisheye.cluster.flat_roi_cache import (
 )
 from fisheye.cluster.lsf import (
     CommandRunner,
+    build_ssh_bsub_runner,
     LsfDependency,
     LsfJob,
     LsfResources,
@@ -1318,6 +1320,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROI_CACHE_CLEANUP_ROOT,
     )
     mode = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument(
+        "--submit-host",
+        default=os.environ.get("PALETTE_LSF_SUBMIT_HOST"),
+        help=(
+            "SSH host that runs each bsub command in --apply mode (for example "
+            "login1-citrus-poller), so the planner can run on a workstation "
+            "without LSF. Unset: bsub runs on this machine, as before."
+        ),
+    )
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -1468,7 +1479,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         roi_cache_bundles=tuple(bundle.to_json() for bundle in cache_bundle_plans),
     )
     if args.apply:
-        result = apply_plan(plan)
+        submit_host = str(args.submit_host or "").strip()
+        result = apply_plan(
+            plan,
+            runner=(
+                build_ssh_bsub_runner(submit_host) if submit_host else subprocess.run
+            ),
+        )
         print(
             json.dumps(result, indent=2, sort_keys=True)
             if args.json
