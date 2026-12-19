@@ -4274,7 +4274,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-51363544b60e89dd"
+            "schema-writer-0281f6808c23b5e1"
           ],
           "shape": "(len(frame_indices), ds_h, ds_w)"
         },
@@ -4355,7 +4355,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-36e3ebf0c029f19e"
+            "schema-writer-21a1aae2866c8657"
           ],
           "shape": "(len(frame_indices), source_h, source_w)"
         },
@@ -5831,7 +5831,7 @@
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-07a5a6f65871c6e6"
+            "schema-writer-fe9b3e33a2c7cedb"
           ],
           "shape": "shape(frame_indices)"
         },
@@ -49921,7 +49921,7 @@
       "declaration_symbol": "RAW_VIDEO_SPEC",
       "declaring_stage": "raw_video",
       "declaring_stage_basis": "bound by StageSpec",
-      "description": "Present when frame_step > 1.",
+      "description": "Present when frame_step > 1 or the frames came from an explicit list.",
       "dtype": "int32",
       "dtype_expression": "'int32'",
       "dynamic_name": false,
@@ -73303,8 +73303,8 @@
       "dtype_expression": "'uint8'",
       "dynamic_name": false,
       "file": "src/fisheye/utils/import_sampled_training_pynvvc.py",
-      "line": 589,
-      "occurrence_id": "schema-writer-36e3ebf0c029f19e",
+      "line": 632,
+      "occurrence_id": "schema-writer-21a1aae2866c8657",
       "path_pattern": "<zarr-root:str(temp_path)>/raw_video/images_full",
       "required": null,
       "shape_expression": "(len(frame_indices), source_h, source_w)",
@@ -73316,7 +73316,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-2cdb548a08a0c7bf"
+      "writer_site_id": "writer-8662a9134005242a"
     },
     {
       "access_pattern": "per_row",
@@ -73337,8 +73337,8 @@
       "dtype_expression": "'uint8'",
       "dynamic_name": false,
       "file": "src/fisheye/utils/import_sampled_training_pynvvc.py",
-      "line": 611,
-      "occurrence_id": "schema-writer-51363544b60e89dd",
+      "line": 654,
+      "occurrence_id": "schema-writer-0281f6808c23b5e1",
       "path_pattern": "<zarr-root:str(temp_path)>/raw_video/images_ds",
       "required": null,
       "shape_expression": "(len(frame_indices), ds_h, ds_w)",
@@ -73350,7 +73350,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-acd4d3d7c28c407c"
+      "writer_site_id": "writer-b0fa6f7576f2348e"
     },
     {
       "access_pattern": "windowed",
@@ -73371,8 +73371,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/import_sampled_training_pynvvc.py",
-      "line": 637,
-      "occurrence_id": "schema-writer-07a5a6f65871c6e6",
+      "line": 680,
+      "occurrence_id": "schema-writer-fe9b3e33a2c7cedb",
       "path_pattern": "<zarr-root:str(temp_path)>/raw_video/original_frame_indices",
       "required": null,
       "shape_expression": "shape(frame_indices)",
@@ -73384,7 +73384,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-02d6918f819ab061"
+      "writer_site_id": "writer-bf1f860daa7fb6e1"
     },
     {
       "access_pattern": "windowed",
@@ -76242,7 +76242,7 @@
     "parsed_writer_candidate_module_count": 418,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 644,
-    "scanned_python_module_count": 1858,
+    "scanned_python_module_count": 1859,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,
