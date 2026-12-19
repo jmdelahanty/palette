@@ -21,6 +21,8 @@ def _():
         dropdown_label_for_value,
         load_geometry_review_evidence,
         numerical_fit_rows,
+        one_click_approval_defaults,
+        one_click_approval_values,
         open_published_geometry_workspace,
     )
     from apps.marimo.components.registry import discover_geometry_review_queue
@@ -43,6 +45,8 @@ def _():
         load_geometry_review_evidence,
         mo,
         numerical_fit_rows,
+        one_click_approval_defaults,
+        one_click_approval_values,
         open_published_geometry_workspace,
         prepare_geometry_review_approval_submission,
         timezone,
@@ -50,7 +54,7 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(Path, discover_geometry_review_queue, mo):
+def _(Path, discover_geometry_review_queue, mo, one_click_approval_defaults):
     cli_args = mo.cli_args()
     direct_raw = cli_args.get("zarr-path")
     registry_raw = cli_args.get("registry")
@@ -77,6 +81,13 @@ def _(Path, discover_geometry_review_queue, mo):
     approval_root_raw = str(cli_args.get("approval-root") or "").strip()
     submit_host = str(cli_args.get("submit-host") or "").strip() or None
     reviewer_default = str(cli_args.get("reviewer") or "").strip()
+    if not reviewer_default:
+        import getpass as _getpass
+
+        reviewer_default = _getpass.getuser()
+    # What one press of Accept records: --accept-gate, --accept-edge-relationship,
+    # --gate-margin-mm, --accept-reason and --registry-update, fixed at launch.
+    accept_defaults = one_click_approval_defaults(cli_args)
     review_queue_raw = str(cli_args.get("review-queue-json") or "").strip()
     queue_labels = {}
     if approval_mode != "disabled":
@@ -138,6 +149,7 @@ def _(Path, discover_geometry_review_queue, mo):
         queue_items = []
         mode_label = f"Direct single-Zarr mode: `{direct_path}`"
     return (
+        accept_defaults,
         approval_mode,
         approval_root,
         direct_path,
@@ -720,6 +732,7 @@ def _(
 
 @app.cell(hide_code=True)
 def _(
+    accept_defaults,
     approval_blocker,
     approval_candidates,
     approval_detections,
@@ -727,18 +740,53 @@ def _(
     datetime,
     dropdown_label_for_value,
     mo,
+    one_click_approval_values,
     reviewer_default,
     timezone,
 ):
+    accept_button = None
+    accept_values = None
     if approval_blocker is not None:
         approval_form = None
         approval_controls_output = mo.vstack(
             [
-                mo.md("## Operator approval"),
+                mo.md("## Approval"),
                 mo.callout(approval_blocker, kind="info"),
             ]
         )
     else:
+        reviewed_at_default = (
+            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        outcome = (
+            "submits the LSF workflow"
+            if approval_mode == "submit"
+            else "builds the dry-run plan and submits nothing"
+        )
+        try:
+            accept_values = one_click_approval_values(
+                accept_defaults,
+                candidates=approval_candidates,
+                detections=approval_detections,
+                reviewer=reviewer_default,
+                reviewed_at_utc=reviewed_at_default,
+            )
+            accept_note = mo.md(
+                f"**Accept** uses {accept_defaults.gate_description} as the gate "
+                f"for this recording and {outcome}. Recorded as reviewer "
+                f"`{reviewer_default}`."
+            )
+            accept_button = mo.ui.run_button(label="Accept", kind="success")
+            accept_block = [accept_note, accept_button]
+        except Exception as exc:
+            accept_block = [
+                mo.callout(
+                    f"One-press Accept is unavailable for this recording: {exc} "
+                    "Use the other choices below.",
+                    kind="warn",
+                )
+            ]
+
         candidate_options = {
             (
                 f"{candidate.run_id} · "
@@ -753,69 +801,64 @@ def _(
             ): detection.group_path
             for detection in approval_detections
         }
-        first_candidate = approval_candidates[0].run_id
-        first_detection = approval_detections[0].group_path
         choice_options = {
-            "Use Palette fit as the centroid gate": "palette",
-            "Use acquisition fit as the centroid gate": "acquisition",
+            "Use the rig's dish as the gate": "acquisition",
+            "Use Palette's fit as the gate": "palette",
         }
         semantic_options = {
-            "Different projected edge confirmed": "different_feature_confirmed",
-            "Same physical feature confirmed": "same_feature_confirmed",
-            "Projected edge identity remains unresolved": "projected_edges_unresolved",
+            "Not decided which edge each circle follows": "projected_edges_unresolved",
+            "The two circles follow different edges": "different_feature_confirmed",
+            "The two circles follow the same edge": "same_feature_confirmed",
         }
-        reviewed_at_default = (
-            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        )
 
         def _validate_approval(value):
             if not isinstance(value, dict):
-                return "Complete the approval form."
-            reviewer = str(value.get("reviewer") or "").strip()
-            reason = str(value.get("decision_reason") or "").strip()
-            selected = str(value.get("selected_candidate_kind") or "").strip()
-            confirmation = str(value.get("confirmation") or "").strip()
-            if not reviewer:
-                return "Reviewer identity is required."
-            if not reason:
-                return "A decision reason is required."
-            expected = f"SELECT {selected.upper()}"
-            if confirmation != expected:
-                return f"Type {expected} exactly to confirm this decision."
+                return "Complete the form."
+            if not str(value.get("reviewer") or "").strip():
+                return "Reviewer is required."
+            if not str(value.get("decision_reason") or "").strip():
+                return "A reason is required."
             return None
 
         approval_fields = mo.ui.dictionary(
             {
                 "selected_candidate_kind": mo.ui.radio(
                     options=choice_options,
-                    value="Use Palette fit as the centroid gate",
-                    label="Geometry to use for bounding-box-centroid gating",
+                    value=dropdown_label_for_value(
+                        choice_options,
+                        selected_value=accept_defaults.selected_candidate_kind,
+                    ),
+                    label="Circle to use as the gate",
                 ),
                 "semantic_compatibility": mo.ui.dropdown(
                     options=semantic_options,
-                    value="Different projected edge confirmed",
-                    label="Relationship between visible edges",
+                    value=dropdown_label_for_value(
+                        semantic_options,
+                        selected_value=accept_defaults.semantic_compatibility,
+                    ),
+                    label="Which edge the circles follow",
                     full_width=True,
                 ),
                 "acquisition_candidate_run": mo.ui.dropdown(
                     options=candidate_options,
                     value=dropdown_label_for_value(
-                        candidate_options, selected_value=first_candidate
+                        candidate_options,
+                        selected_value=approval_candidates[0].run_id,
                     ),
-                    label="Exact acquisition candidate",
+                    label="Rig dish record",
                     full_width=True,
                 ),
                 "source_detection_group_path": mo.ui.dropdown(
                     options=detection_options,
                     value=dropdown_label_for_value(
-                        detection_options, selected_value=first_detection
+                        detection_options,
+                        selected_value=approval_detections[0].group_path,
                     ),
-                    label="Exact immutable raw detection source",
+                    label="Raw detection run",
                     full_width=True,
                 ),
                 "reviewer": mo.ui.text(
                     value=reviewer_default,
-                    placeholder="operator identity",
                     label="Reviewer",
                     full_width=True,
                 ),
@@ -826,53 +869,55 @@ def _(
                     full_width=True,
                 ),
                 "decision_reason": mo.ui.text_area(
-                    placeholder=(
-                        "Explain why the selected circle is the better operational "
-                        "centroid gate for this recording."
-                    ),
-                    label="Decision reason",
-                    rows=4,
-                    full_width=True,
-                ),
-                "confirmation": mo.ui.text(
-                    placeholder="SELECT PALETTE or SELECT ACQUISITION",
-                    label="Typed confirmation",
+                    value=accept_defaults.decision_reason,
+                    label="Reason",
+                    rows=3,
                     full_width=True,
                 ),
             }
         )
-        submit_label = (
-            "Freeze approval and submit LSF workflow"
-            if approval_mode == "submit"
-            else "Freeze approval and build dry-run plan"
-        )
         approval_form = mo.ui.form(
             approval_fields,
-            submit_button_label=submit_label,
+            submit_button_label="Approve with these choices",
             clear_on_submit=False,
             validate=_validate_approval,
-            label="Geometry approval",
+            label="Other choices",
+        )
+        margin_note = (
+            f" The {accept_defaults.gate_margin_mm:g} mm margin is added only when "
+            "the rig's dish is chosen."
+            if accept_defaults.gate_margin_mm is not None
+            else ""
         )
         approval_controls_output = mo.vstack(
             [
-                mo.md("## Operator approval"),
-                mo.callout(
-                    "This decision selects only the post-detection bounding-box-centroid "
-                    "gate. It does not reinterpret the physical inner-rim raster mask. "
-                    "The exact request is immutable and all source bindings are checked "
-                    "again by the publication job.",
-                    kind="warn",
+                mo.md("## Approval"),
+                *accept_block,
+                mo.accordion(
+                    {
+                        "Other choices": mo.vstack(
+                            [
+                                mo.md(
+                                    "Only needed to pick a different circle, record "
+                                    "or reason." + margin_note
+                                ),
+                                approval_form,
+                            ]
+                        )
+                    }
                 ),
-                approval_form,
             ],
             gap=2,
         )
     approval_controls_output
-    return (approval_form,)
+    return accept_button, accept_values, approval_form
 
 
 @app.cell(hide_code=True)
 def _(
+    accept_button,
+    accept_defaults,
+    accept_values,
     approval_form,
     approval_mode,
     approval_root,
@@ -887,10 +932,15 @@ def _(
     selected_zarr_path,
     submit_host,
 ):
-    if approval_form is None or approval_form.value is None:
+    if accept_button is not None and accept_button.value and accept_values is not None:
+        form_value = accept_values
+    elif approval_form is not None and approval_form.value is not None:
+        form_value = approval_form.value
+    else:
+        form_value = None
+    if form_value is None:
         approval_result_output = mo.md("")
     else:
-        form_value = approval_form.value
         try:
             approval_result = prepare_geometry_review_approval_submission(
                 registry_path=registry_path,
@@ -910,6 +960,10 @@ def _(
                 submit=approval_mode == "submit",
                 submit_host=submit_host,
                 required_ci_success=required_ci_success,
+                gate_margin_mm=accept_defaults.margin_for(
+                    form_value["selected_candidate_kind"]
+                ),
+                registry_update=accept_defaults.registry_update,
             )
             status = str(approval_result["status"])
             kind = (
@@ -919,19 +973,26 @@ def _(
             )
             approval_result_output = mo.vstack(
                 [
-                    mo.callout(f"Approval operation status: `{status}`", kind=kind),
-                    mo.md(
-                        "```json\n"
-                        + json.dumps(
-                            approval_result, indent=2, sort_keys=True, default=str
-                        )
-                        + "\n```"
+                    mo.callout(f"Approval status: `{status}`", kind=kind),
+                    mo.accordion(
+                        {
+                            "Details": mo.md(
+                                "```json\n"
+                                + json.dumps(
+                                    approval_result,
+                                    indent=2,
+                                    sort_keys=True,
+                                    default=str,
+                                )
+                                + "\n```"
+                            )
+                        }
                     ),
                 ]
             )
         except Exception as exc:
             approval_result_output = mo.callout(
-                "Approval failed closed. No automatic fallback was attempted.\n\n"
+                "Approval was refused and nothing was submitted.\n\n"
                 f"`{type(exc).__name__}: {exc}`",
                 kind="danger",
             )

@@ -127,6 +127,134 @@ class GeometryApprovalDetectionOption:
     binding_sha256: str
 
 
+ONE_CLICK_GATE_LABELS = {
+    "acquisition": "the rig's dish",
+    "palette": "Palette's fit",
+}
+ONE_CLICK_DEFAULT_GATE = "acquisition"
+ONE_CLICK_DEFAULT_EDGE_RELATIONSHIP = "projected_edges_unresolved"
+
+
+@dataclass(frozen=True)
+class OneClickApprovalDefaults:
+    """The decision one press of Accept records, fixed when the app starts."""
+
+    selected_candidate_kind: str
+    semantic_compatibility: str
+    gate_margin_mm: float | None
+    decision_reason: str
+    registry_update: str
+
+    @property
+    def gate_description(self) -> str:
+        text = ONE_CLICK_GATE_LABELS[self.selected_candidate_kind]
+        if self.gate_margin_mm is not None:
+            text += f" plus {self.gate_margin_mm:g} mm"
+        return text
+
+    def margin_for(self, selected_candidate_kind: str) -> float | None:
+        """A millimetre margin exists only on the rig's dish."""
+
+        return self.gate_margin_mm if selected_candidate_kind == "acquisition" else None
+
+
+def one_click_approval_defaults(
+    cli_args: Mapping[str, Any],
+) -> OneClickApprovalDefaults:
+    """Read the Accept button's decision from the app's launch arguments."""
+
+    from fisheye.analysis_workflows.materializers.arena_geometry_comparison import (
+        SEMANTIC_COMPATIBILITY_STATES,
+    )
+    from fisheye.analysis_workflows.materializers.registered_detection_gate_margin import (
+        normalize_margin_mm,
+    )
+    from fisheye.cluster.registry_update_policy import REGISTRY_UPDATE_CHOICES
+
+    def text(name: str, default: str) -> str:
+        return str(cli_args.get(name) or default).strip()
+
+    kind = text("accept-gate", ONE_CLICK_DEFAULT_GATE).lower()
+    if kind not in ONE_CLICK_GATE_LABELS:
+        raise GeometryEvidenceError("--accept-gate must be acquisition or palette.")
+    semantic = text("accept-edge-relationship", ONE_CLICK_DEFAULT_EDGE_RELATIONSHIP)
+    if semantic not in SEMANTIC_COMPATIBILITY_STATES:
+        raise GeometryEvidenceError(
+            f"Unsupported --accept-edge-relationship: {semantic!r}."
+        )
+    margin_raw = cli_args.get("gate-margin-mm")
+    margin = None
+    if margin_raw is not None and str(margin_raw).strip() != "":
+        try:
+            margin = normalize_margin_mm(float(str(margin_raw).strip()))
+        except ValueError as exc:
+            raise GeometryEvidenceError(f"--gate-margin-mm: {exc}") from exc
+        if kind != "acquisition":
+            raise GeometryEvidenceError(
+                "--gate-margin-mm applies only with --accept-gate acquisition."
+            )
+    registry_update = text("registry-update", "job")
+    if registry_update not in REGISTRY_UPDATE_CHOICES:
+        raise GeometryEvidenceError(
+            f"--registry-update must be one of {sorted(REGISTRY_UPDATE_CHOICES)}."
+        )
+    defaults = OneClickApprovalDefaults(
+        selected_candidate_kind=kind,
+        semantic_compatibility=semantic,
+        gate_margin_mm=margin,
+        decision_reason="",
+        registry_update=registry_update,
+    )
+    reason = text(
+        "accept-reason",
+        "Accepted in the geometry review app after viewing the fit evidence: "
+        f"{defaults.gate_description} as the centroid gate.",
+    )
+    return OneClickApprovalDefaults(
+        selected_candidate_kind=kind,
+        semantic_compatibility=semantic,
+        gate_margin_mm=margin,
+        decision_reason=reason,
+        registry_update=registry_update,
+    )
+
+
+def one_click_approval_values(
+    defaults: OneClickApprovalDefaults,
+    *,
+    candidates: Sequence[GeometryApprovalCandidateOption],
+    detections: Sequence[GeometryApprovalDetectionOption],
+    reviewer: str,
+    reviewed_at_utc: str,
+) -> dict[str, Any]:
+    """Return the full decision one press of Accept submits.
+
+    Accept never guesses between sources: with more than one acquisition
+    candidate or raw detection run the operator picks in the detailed form.
+    """
+
+    if len(candidates) != 1:
+        raise GeometryEvidenceError(
+            f"Accept needs exactly one acquisition candidate; found {len(candidates)}."
+        )
+    if len(detections) != 1:
+        raise GeometryEvidenceError(
+            f"Accept needs exactly one raw detection run; found {len(detections)}."
+        )
+    reviewer_text = str(reviewer or "").strip()
+    if not reviewer_text:
+        raise GeometryEvidenceError("Accept needs a reviewer identity.")
+    return {
+        "selected_candidate_kind": defaults.selected_candidate_kind,
+        "semantic_compatibility": defaults.semantic_compatibility,
+        "acquisition_candidate_run": candidates[0].run_id,
+        "source_detection_group_path": detections[0].group_path,
+        "reviewer": reviewer_text,
+        "reviewed_at_utc": reviewed_at_utc,
+        "decision_reason": defaults.decision_reason,
+    }
+
+
 def dropdown_label_for_value(
     options: Mapping[str, str],
     *,
@@ -813,6 +941,7 @@ __all__ = [
     "GeometryLifecycleEvidence",
     "GeometryReviewEvidence",
     "GeometryRunSelectionRequired",
+    "OneClickApprovalDefaults",
     "VerifiedEvidenceArtifact",
     "discover_fit_review_runs",
     "discover_geometry_approval_inputs",
@@ -820,6 +949,8 @@ __all__ = [
     "load_geometry_lifecycle",
     "load_geometry_review_evidence",
     "numerical_fit_rows",
+    "one_click_approval_defaults",
+    "one_click_approval_values",
     "open_published_geometry_workspace",
     "resolve_fit_review_run",
 ]

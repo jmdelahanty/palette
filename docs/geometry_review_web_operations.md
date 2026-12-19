@@ -128,10 +128,23 @@ mode also refuses a dirty Palette deployment or an absent explicit required-CI
 assertion. The Palette deployment, approval root, authoritative registry, and
 analysis Zarr must all be visible from the LSF environment.
 
-The form requires an exact acquisition candidate and raw detection run, one of
-the two operational choices (Palette or acquisition), a reviewed edge-identity
-classification, reviewer, reason, and typed `SELECT PALETTE` or
-`SELECT ACQUISITION` confirmation. The choice controls only the
+Approval is one **Accept** button. What it records is fixed when the server
+starts, so the operator decides once per session and not once per recording:
+
+| Launch argument | Default | Meaning |
+|---|---|---|
+| `--accept-gate` | `acquisition` | circle used as the gate: the rig's dish (`acquisition`) or Palette's fit (`palette`) |
+| `--accept-edge-relationship` | `projected_edges_unresolved` | recorded relationship between the two circles' edges |
+| `--gate-margin-mm` | none | millimetres added to the rig dish's inner rim; rig's dish only |
+| `--accept-reason` | generated sentence naming the gate | reason stored in the request |
+| `--registry-update` | `job` | `none` leaves out the registry job for a later workstation-side rescan |
+| `--reviewer` | the server's login name | reviewer stored in the request |
+
+Accept is offered only when the recording has exactly one acquisition
+candidate and one complete raw detection run. Otherwise, and for any
+recording that needs a different circle, record or reason, the collapsed
+**Other choices** form takes the same fields without a typed confirmation.
+The choice controls only the
 bounding-box-centroid gate. It does not change or reinterpret the physical
 inner-rim raster-mask authority.
 
