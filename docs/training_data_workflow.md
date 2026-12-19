@@ -97,6 +97,46 @@ Notes:
   current Palette import commands. Regenerate pixels through PyNvVC when a new
   canonical training artifact is required.
 
+#### Chosen frames instead of a fixed step
+
+When the frames were chosen some other way (picked for review, or ranked by a
+labeling-priority signal), the publisher takes them as a list. Everything else
+is the same as a fixed-step base: the decoder, the arrays, the recorded image
+transform, the frame clock, and the validation.
+
+```bash
+scripts/py -m fisheye.utils.publish_sampled_training_base \
+  --destination /path/to/<recording>_training.zarr \
+  --scratch-root /scratch/$USER/job \
+  --video-path /path/to/camera.mp4 \
+  --source-frame-count 140000 \
+  --frame-list /path/to/frames.json \
+  --recording-dir /path/to/recording
+```
+
+`--frame-list` and `--frame-step` are alternatives; give exactly one. The list
+is a JSON document:
+
+```json
+{
+  "schema_id": "palette.sampled_training_frame_list",
+  "schema_version": 1,
+  "source_frame_indices": [0, 25, 75, 1000]
+}
+```
+
+- The indices are frames of that video, counted from 0, strictly increasing
+  with no repeats, and no later than `source_frame_count - skip_tail_frames - 1`.
+  A bad list is refused before any decode starts.
+- The base stores the list as `raw_video/original_frame_indices`, as a
+  fixed-step base stores its sampled frames. It declares
+  `raw_video.attrs["frame_selection"] = "explicit_frame_list"` and has no
+  `frame_step`. A fixed-step base is written exactly as before and has no
+  `frame_selection` attribute.
+- The publication record names the list file and its SHA-256 under
+  `input_artifacts` (role `frame_list`), and records
+  `frame_selection` and `selected_frame_count` in place of `frame_step`.
+
 ### Batch import from `recordings/` layout (camera videos)
 If recordings are organized as:
 
