@@ -27,7 +27,7 @@ It does not identify a canonical schema ID/version, exact cross-language dtype, 
 - `378` writer sites still have a dynamic/unresolved array name.
 - `1050` writer sites retain neither an inferred exact dtype nor an explicit dtype expression; `178` retain no static shape evidence.
 - Only `509` writer sites can currently be assigned to a stage from a literal family path or stage-specific module.
-- Raw physical arguments are visible at `740` chunk sites, `17` shard sites, and `19` codec sites. These are call-site counts, not distinct arrays or effective runtime layouts.
+- Raw physical arguments are visible at `731` chunk sites, `25` shard sites, and `19` codec sites. These are call-site counts, not distinct arrays or effective runtime layouts.
 - The initial seven-contract catalog produces only `20` exact occurrence mappings; this is expected until contradictions are reviewed and more contracts are accepted.
 
 ## Writer Surface Counts
