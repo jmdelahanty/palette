@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
+import multiprocessing
 import os
 import sys
 import time
@@ -1774,6 +1775,22 @@ def _initialize_subject_mask_cpu_worker() -> None:
     """Keep each process worker from creating its own OpenCV thread pool."""
 
     cv2.setNumThreads(1)
+
+
+_SUBJECT_MASK_WORKER_START_METHOD = "spawn"
+
+
+def _subject_mask_worker_process_context() -> multiprocessing.context.BaseContext:
+    """Start shard workers as fresh interpreters, never by forking the driver.
+
+    The driver has already opened Zarr stores (an event-loop thread plus codec
+    and OpenCV thread pools) by the time it creates the pool. A forked child
+    inherits whatever locks those threads held at the instant of the fork and
+    no thread to release them, so it can block forever on its first Zarr read.
+    Observed 2026-12-19: 16 forked workers idle in a futex wait for an hour.
+    """
+
+    return multiprocessing.get_context(_SUBJECT_MASK_WORKER_START_METHOD)
 
 
 @contextmanager
@@ -4926,6 +4943,7 @@ def _run_sharded_refined_subject_postcompute(
     else:
         with ProcessPoolExecutor(
             max_workers=worker_count,
+            mp_context=_subject_mask_worker_process_context(),
             initializer=_initialize_subject_mask_cpu_worker,
         ) as pool:
             futures = [
@@ -6490,6 +6508,7 @@ def _compute_finalizer_process_shards(
     results: list[dict[str, object]] = []
     with ProcessPoolExecutor(
         max_workers=worker_count,
+        mp_context=_subject_mask_worker_process_context(),
         initializer=_initialize_subject_mask_cpu_worker,
     ) as executor:
         future_to_shard = {}
