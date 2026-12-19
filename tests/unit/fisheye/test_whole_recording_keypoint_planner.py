@@ -1209,7 +1209,7 @@ def test_subject_mask_publication_gets_its_own_default_resources_and_workers(
     jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
     default = analysis_planner.DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES
     assert default == LsfResources(
-        queue="short", ncores=8, mem_gb=2, walltime="2:00"
+        queue="short", ncores=8, mem_gb=3, walltime="2:00"
     )
     for key in ("mask_publish:target_0", "mask_publish:target_1"):
         job = jobs[key]
@@ -1284,7 +1284,7 @@ def _cli_publication_resources(monkeypatch, extra: list[str]) -> dict:
 def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
     defaults = _cli_publication_resources(monkeypatch, [])
     assert defaults["publication_resources"] == LsfResources(
-        queue="short", ncores=8, mem_gb=2, walltime="2:00"
+        queue="short", ncores=8, mem_gb=3, walltime="2:00"
     )
     # The CLI's one-core validation job keeps its own resources.
     assert defaults["validation_resources"] == LsfResources(
@@ -1312,14 +1312,15 @@ def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
 
 
 def test_subject_mask_publication_memory_formula() -> None:
-    # Workstation-measured footprint: max(core bands, process pools) x 1.25.
-    total_8, slot_8 = analysis_planner.subject_mask_publication_memory_gb(8)
-    total_16, slot_16 = analysis_planner.subject_mask_publication_memory_gb(16)
-    assert total_8 == round((1.5 + 10 * 1.08) * 1.25, 2)
-    assert total_16 == round((1.5 + 18 * 1.08) * 1.25, 2)
-    assert slot_8 * 8 >= total_8 and slot_16 * 16 >= total_16
-    # Measured max RSS at 8 workers was 9.4-10 GB; the request must cover it.
-    assert slot_8 * 8 >= 10
+    # Workstation-measured driver peak (3.2 / 9.4 / 9.9 GB at 1 / 8 / 16
+    # workers) plus 0.45 GB per spawned worker, x 1.25.
+    estimate = analysis_planner.subject_mask_publication_memory_gb
+    assert estimate(1) == (round((3.2 + 0.45) * 1.25, 2), 5)
+    assert estimate(8) == (round((9.4 + 8 * 0.45) * 1.25, 2), 3)
+    assert estimate(16) == (round((9.9 + 16 * 0.45) * 1.25, 2), 2)
+    for cores in (1, 2, 4, 8, 12, 16, 24, 32, 48):
+        total, per_slot = estimate(cores)
+        assert per_slot * cores >= total
 
 
 def test_mask_finalization_and_publication_pin_native_threads(

@@ -64,17 +64,16 @@ PLAN_SCHEMA = "palette.whole_recording_analysis_bsub_plan.v1"
 # worker pools to ``ncores``. ``mem_gb`` is per slot (LSF rusage semantics).
 #
 # Memory footprint, measured on the workstation (not on a cluster node) for a
-# 181,254-row, 4-channel, 384x384 recording; the larger of two phases:
-#   * core publication: parent ~1.5 GB plus (workers + 2) decoded row bands in
-#     flight (one per writer thread plus two awaiting the streaming digests),
-#     one band = 1824 rows x 4 channels x 384 x 384 uint8 ~= 1.08 GB
-#     (measured max RSS 9.4-10 GB at 8 workers);
-#   * quality/contour process pools: parent ~1.5 GB plus ~0.45 GB per worker
-#     at 56-113-row blocks.
-# The job total gets 25% headroom and is divided over the slots (LSF rusage
-# is per slot). Re-measure on a cluster node before tightening.
+# 181,254-row, 4-channel, 384x384 recording. The largest single process (the
+# driver; /usr/bin/time max RSS) peaked at 3.2 GB with 1 worker, 9.4 GB with
+# 8 and 9.9 GB with 16; the estimate interpolates those points, extending the
+# last slope. Spawned quality/contour workers add ~0.45 GB each (g_parallel
+# measurement); they are added on top, conservatively, although they run in a
+# later phase than the driver's core-publication peak. The job total gets 25%
+# headroom and is divided over the slots (LSF rusage is per slot). Re-measure
+# on a cluster node before tightening.
+SUBJECT_MASK_PUBLICATION_MEASURED_PEAK_GB = ((1, 3.2), (8, 9.4), (16, 9.9))
 SUBJECT_MASK_PUBLICATION_PARENT_GB = 1.5
-SUBJECT_MASK_PUBLICATION_BAND_GB = 1.08
 SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB = 0.45
 SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM = 1.25
 
@@ -83,15 +82,20 @@ def subject_mask_publication_memory_gb(ncores: int) -> tuple[float, int]:
     """Return (estimated job total GB, per-slot mem_gb) for ``ncores`` workers."""
 
     workers = max(1, int(ncores))
-    core = (
-        SUBJECT_MASK_PUBLICATION_PARENT_GB
-        + (workers + 2) * SUBJECT_MASK_PUBLICATION_BAND_GB
+    points = SUBJECT_MASK_PUBLICATION_MEASURED_PEAK_GB
+    measured = points[-1][1] + (workers - points[-1][0]) * (
+        (points[-1][1] - points[-2][1]) / (points[-1][0] - points[-2][0])
     )
-    pools = (
-        SUBJECT_MASK_PUBLICATION_PARENT_GB
-        + workers * SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB
-    )
-    total = max(core, pools) * SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM
+    for (low_workers, low_gb), (high_workers, high_gb) in zip(points, points[1:]):
+        if workers <= high_workers:
+            measured = low_gb + (workers - low_workers) * (
+                (high_gb - low_gb) / (high_workers - low_workers)
+            )
+            break
+    pool_workers = workers * SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB
+    total = (
+        max(measured, SUBJECT_MASK_PUBLICATION_PARENT_GB) + pool_workers
+    ) * SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM
     return round(total, 2), max(1, int(math.ceil(total / workers)))
 
 
