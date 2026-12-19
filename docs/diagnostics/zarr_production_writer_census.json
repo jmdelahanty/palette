@@ -71311,7 +71311,7 @@
     "parsed_writer_candidate_module_count": 417,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 640,
-    "scanned_python_module_count": 1852,
+    "scanned_python_module_count": 1853,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,

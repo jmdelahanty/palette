@@ -12,6 +12,10 @@ from fisheye.cluster.geometry_review_approval import (
     build_geometry_review_approval_workflow,
 )
 from fisheye.cluster.lsf import build_ssh_bsub_runner, submit_lsf_workflow
+from fisheye.cluster.registry_update_policy import (
+    REGISTRY_UPDATE_JOB,
+    add_registry_update_argument,
+)
 from fisheye.cluster.lsf.bundle import write_json_snapshot
 from fisheye.registry.geometry_review_approval import (
     build_geometry_review_approval_request,
@@ -92,6 +96,7 @@ def prepare_geometry_review_approval_submission(
     submit_host: str | None = None,
     required_ci_success: bool = False,
     gate_margin_mm: float | None = None,
+    registry_update: str = REGISTRY_UPDATE_JOB,
 ) -> dict[str, Any]:
     """Persist an immutable request and optionally submit its complete DAG."""
 
@@ -135,6 +140,7 @@ def prepare_geometry_review_approval_submission(
         request_path=request_path,
         palette_repo=repo,
         run_root=run_root,
+        registry_update=registry_update,
     )
     approval_plan_path = run_root / "approval_plan.json"
     lsf_plan_path = run_root / "lsf_plan.json"
@@ -157,6 +163,8 @@ def prepare_geometry_review_approval_submission(
         "jobs_submitted": False,
         "workflow": plan.workflow.to_json(),
     }
+    if plan.deferred_registry_update is not None:
+        result["deferred_registry_update"] = dict(plan.deferred_registry_update)
     if not submit:
         return result
     existing = _existing_submission(submission_path)
@@ -236,6 +244,7 @@ def _parser() -> argparse.ArgumentParser:
             "acquisition. Omit for the candidate's own valid_detection_region."
         ),
     )
+    add_registry_update_argument(parser)
     parser.add_argument("--result-json", type=Path)
     return parser
 
@@ -261,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         submit_host=args.submit_host,
         required_ci_success=bool(args.required_ci_success),
         gate_margin_mm=args.gate_margin_mm,
+        registry_update=args.registry_update,
     )
     if args.result_json is not None:
         write_json_snapshot(args.result_json.expanduser().resolve(), result)

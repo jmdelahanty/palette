@@ -689,3 +689,50 @@ def test_apply_passes_the_frozen_margin_to_the_gate_plan(
     assert seen["output_run"] == request.gate_run
     assert result["gate_margin_mm"] == 1.5
     assert result["gate_margin"] == {"margin_mm": 1.5}
+
+
+def test_approval_registry_update_none_drops_only_the_registry_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _build_request(tmp_path, monkeypatch)
+    common = dict(
+        request_path=tmp_path / "request.json",
+        palette_repo=tmp_path / "palette-deployment",
+        run_root=tmp_path / "operations" / request.request_id,
+    )
+    default = build_geometry_review_approval_workflow(request, **common)
+    explicit = build_geometry_review_approval_workflow(
+        request, registry_update="job", **common
+    )
+    deferred = build_geometry_review_approval_workflow(
+        request, registry_update="none", **common
+    )
+
+    # The request id hashes absolute fixture paths, so no stable golden exists;
+    # default bytes were compared with the pre-option planner at a fixed path.
+    assert explicit.to_json() == default.to_json()
+    default_json = default.to_json()
+    deferred_json = deferred.to_json()
+    record = deferred_json.pop("deferred_registry_update")
+    registry_key = f"geometry_review_registry_refresh:{request.request_id}"
+    assert record["omitted_registry_job_keys"] == [registry_key]
+    assert record["analysis_zarrs"] == [
+        str(request.payload["identity"]["dataset"]["analysis_zarr"])
+    ]
+    default_workflow = default_json.pop("workflow")
+    deferred_workflow = deferred_json.pop("workflow")
+    assert deferred_json == default_json
+    assert deferred_workflow["jobs"] == [
+        job for job in default_workflow["jobs"] if job["job_key"] != registry_key
+    ]
+    assert deferred_workflow.pop("submission_order") == [
+        key for key in default_workflow.pop("submission_order") if key != registry_key
+    ]
+    assert {k: v for k, v in deferred_workflow.items() if k != "jobs"} == {
+        k: v for k, v in default_workflow.items() if k != "jobs"
+    }
+    assert [job.metadata["stage"] for job in deferred.workflow.topological_jobs()] == [
+        "geometry_review_approval_publication",
+        "detect_quality",
+        "detect_refine",
+    ]

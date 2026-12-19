@@ -1117,3 +1117,72 @@ def test_candidate_validator_forbids_registry_or_selector_activation(tmp_path: P
             registry_path=tmp_path / "registry.sqlite",
             apply=True,
         )
+
+
+def _registry_update_plan(tmp_path: Path, monkeypatch, **kwargs):
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=2)
+    return analysis_planner.build_plan(
+        keypoint_plan=keypoint_plan,
+        run_root=tmp_path / "combined",
+        mask_run_label="registry_update_masks",
+        mask_inference_resources=LsfResources(
+            queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+        ),
+        mask_finalization_resources=LsfResources(
+            queue="short", ncores=16, mem_gb=32
+        ),
+        **kwargs,
+    )
+
+
+def test_analysis_default_plan_bytes_are_unchanged(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Planned manifests hash absolute fixture paths, so no stable golden
+    # exists; default bytes were compared with the pre-option planner at a
+    # fixed path.  Here the explicit default must equal the implicit one.
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    explicit = _registry_update_plan(tmp_path, monkeypatch, registry_update="job")
+    assert explicit.to_json() == plan.to_json()
+
+
+def test_analysis_registry_update_none_drops_only_the_registry_finalizer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    default = _registry_update_plan(tmp_path, monkeypatch).to_json()
+    deferred_plan = _registry_update_plan(
+        tmp_path, monkeypatch, registry_update="none"
+    )
+    deferred = deferred_plan.to_json()
+
+    record = deferred.pop("deferred_registry_update")
+    assert record["registry_update"] == "none"
+    assert record["status"] == "deferred_to_workstation_rescan"
+    assert record["omitted_registry_job_keys"] == ["registry_finalize"]
+    assert record["analysis_zarrs"] == [
+        target["analysis_zarr"] for target in default["targets"]
+    ]
+    assert record["rescan_argv"][2] == "fisheye.utils.registry_rescan"
+    assert "--reconcile-step-status" in record["rescan_argv"]
+    default_jobs = default.pop("lsf_workflow")
+    deferred_jobs = deferred.pop("lsf_workflow")
+    assert deferred == default
+    keys = [job["job_key"] for job in default_jobs["jobs"]]
+    assert "registry_finalize" in keys
+    assert "analysis_validate" in keys
+    assert [job["job_key"] for job in deferred_jobs["jobs"]] == [
+        key for key in keys if key != "registry_finalize"
+    ]
+    assert [job for job in deferred_jobs["jobs"]] == [
+        job for job in default_jobs["jobs"] if job["job_key"] != "registry_finalize"
+    ]
+    with pytest.raises(ValueError, match="registry_update"):
+        _registry_update_plan(tmp_path, monkeypatch, registry_update="later")
+    with pytest.raises(ValueError, match="ROI-cache cleanup"):
+        _registry_update_plan(
+            tmp_path,
+            monkeypatch,
+            registry_update="none",
+            cleanup_roi_caches=True,
+            roi_cache_cleanup_allowed_root=tmp_path / "caches",
+        )

@@ -461,6 +461,7 @@ def _legacy_plan_bundle_digest(
     *,
     variant: str,
     max_detections_per_frame: int | None = None,
+    registry_update: str | None = None,
 ) -> str:
     import hashlib
 
@@ -518,6 +519,7 @@ def _legacy_plan_bundle_digest(
             if max_detections_per_frame is not None
             else {}
         ),
+        **({"registry_update": registry_update} if registry_update is not None else {}),
     )
     materialize_plan_bundle(plan)
     digest = hashlib.sha256()
@@ -599,4 +601,55 @@ def test_max_detections_per_frame_changes_only_the_detect_work_units(
     with pytest.raises(ValueError, match="max_detections_per_frame"):
         _legacy_plan_bundle_digest(
             tmp_path / "bad", monkeypatch, variant="raw", max_detections_per_frame=0
+        )
+
+
+@pytest.mark.parametrize("variant", ["raw", "geometry_required"])
+def test_registry_update_none_drops_only_the_registry_reconcile_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    import json
+
+    roots = {name: tmp_path / name for name in ("default", "job", "none")}
+    for root in roots.values():
+        root.mkdir()
+    digests = {
+        "default": _legacy_plan_bundle_digest(
+            roots["default"], monkeypatch, variant=variant
+        ),
+        "job": _legacy_plan_bundle_digest(
+            roots["job"], monkeypatch, variant=variant, registry_update="job"
+        ),
+    }
+    assert digests["default"] == digests["job"] == LEGACY_PLAN_GOLDEN_SHA256[variant]
+    _legacy_plan_bundle_digest(
+        roots["none"], monkeypatch, variant=variant, registry_update="none"
+    )
+
+    def load(root: Path, name: str) -> dict:
+        text = (root / "run" / name).read_text(encoding="utf-8")
+        return json.loads(text.replace(str(root.resolve()), "<TMP>"))
+
+    default_plan = load(roots["default"], "plan.json")
+    deferred_plan = load(roots["none"], "plan.json")
+    record = deferred_plan.pop("deferred_registry_update")
+    registry_key = f"registry_reconcile:{default_plan['workflow_id']}"
+    assert record["omitted_registry_job_keys"] == [registry_key]
+    assert record["analysis_zarrs"] == [
+        target["analysis_zarr"] for target in default_plan["targets"]
+    ]
+    assert record["registry"] == "<TMP>/registry.sqlite"
+    default_lsf = default_plan.pop("lsf_workflow")
+    deferred_lsf = deferred_plan.pop("lsf_workflow")
+    assert deferred_plan == default_plan
+    assert [job["job_key"] for job in default_lsf["jobs"]][-1] == registry_key
+    assert deferred_lsf["jobs"] == [
+        job for job in default_lsf["jobs"] if job["job_key"] != registry_key
+    ]
+    assert load(roots["none"], "lsf_plan.json") == deferred_lsf
+    with pytest.raises(ValueError, match="registry_update"):
+        _legacy_plan_bundle_digest(
+            tmp_path / "bad", monkeypatch, variant=variant, registry_update="skip"
         )
