@@ -442,8 +442,11 @@ def test_registry_video_query_filters_current_authority(tmp_path: Path) -> None:
 # 82e692ab, before registry clip-collection targets existed. Legacy role plus
 # video_path streams must keep producing byte-identical plans.
 LEGACY_PLAN_GOLDEN_SHA256 = {
-    "raw": "007b885f5d219235419ee03d37a2109d366a63c16bac2dd996b2c0e0d2be975d",
-    "geometry_required": "8109f456ae16dd413501fe72f4da19028d0de4377d7f612c2811eb4fe45d7462",
+    # 2026-12-19: detect array resources changed from 8 cores / 120 GB to
+    # 2 cores / 30 GB (measured use). Only the resource request in the LSF
+    # plan differs from the previous golden bytes.
+    "raw": "3093b18f5a6004592b82c2b5c2ccc1a4ae1fbc6479c941c2d1a148d3882de537",
+    "geometry_required": "a7afc1bcb2b07d99576ff2d86faaaa7d788836a3bb5d63ddcb6d62ce893d8691",
 }
 
 

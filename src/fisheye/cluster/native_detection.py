@@ -224,10 +224,14 @@ def build_native_detection_fragment(
 
     target_safe = safe_component(inputs.target_id, default="target", max_length=56)
     config_path = inputs.repo / "configs" / "fisheye" / "yolo_detect_config.yaml"
+    # Sized from a measured run (2026-12-19, 181,262 frames at 4512x4512):
+    # under half a core on average and 2.0 GB peak. Two slots (15 GB each on
+    # gpu_l4) leave headroom; the cluster allows fewer slots than the queue's
+    # 8-per-GPU ratio for GPU-bound work.
     detect_resources = LsfResources(
         queue="gpu_l4",
-        ncores=8,
-        mem_gb=120,
+        ncores=2,
+        mem_gb=30,
         gpus=1,
         walltime="2:00",
     )

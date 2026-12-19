@@ -77,6 +77,8 @@ def _(Path, discover_geometry_review_queue, mo):
     approval_root_raw = str(cli_args.get("approval-root") or "").strip()
     submit_host = str(cli_args.get("submit-host") or "").strip() or None
     reviewer_default = str(cli_args.get("reviewer") or "").strip()
+    review_queue_raw = str(cli_args.get("review-queue-json") or "").strip()
+    queue_labels = {}
     if approval_mode != "disabled":
         if not registry_raw:
             raise ValueError("Approval modes require registry-backed queue mode.")
@@ -104,6 +106,29 @@ def _(Path, discover_geometry_review_queue, mo):
             "all geometry states" if include_inactive else "waiting for approval"
         )
         mode_label = f"Registry queue ({queue_scope}): `{registry_path}`"
+        if review_queue_raw:
+            # Optional triage list: show only these recordings, in this order,
+            # under these labels (for example the fits outside a tolerance).
+            import json as _json
+
+            review_queue_path = Path(review_queue_raw).expanduser().resolve()
+            listed = _json.loads(review_queue_path.read_text(encoding="utf-8"))[
+                "needs_review"
+            ]
+            by_dataset = {item.dataset_id: item for item in queue_items}
+            queue_labels = {
+                str(row["dataset_id"]): str(row.get("label") or row["dataset_id"])
+                for row in listed
+            }
+            queue_items = [
+                by_dataset[dataset_id]
+                for dataset_id in queue_labels
+                if dataset_id in by_dataset
+            ]
+            mode_label += (
+                f" · limited to {len(queue_items)} of {len(queue_labels)} recordings "
+                f"listed in `{review_queue_path}`"
+            )
         direct_path = None
     else:
         direct_path = Path(str(direct_raw)).expanduser().resolve()
@@ -120,6 +145,7 @@ def _(Path, discover_geometry_review_queue, mo):
         mode_label,
         palette_repo,
         queue_items,
+        queue_labels,
         registry_path,
         requested_dataset_id,
         requested_run_id,
@@ -136,12 +162,16 @@ def _(
     is_registry_mode,
     mo,
     queue_items,
+    queue_labels,
     requested_dataset_id,
 ):
     if is_registry_mode and queue_items:
         recording_options = {
             (
-                f"{item.recording_id} · {item.geometry_state} · " f"{item.dataset_id}"
+                f"{queue_labels[item.dataset_id]} · {item.geometry_state}"
+                if item.dataset_id in queue_labels
+                else f"{item.recording_id} · {item.geometry_state} · "
+                f"{item.dataset_id}"
             ): item.dataset_id
             for item in queue_items
         }
