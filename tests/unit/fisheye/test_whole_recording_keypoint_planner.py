@@ -1186,3 +1186,118 @@ def test_analysis_registry_update_none_drops_only_the_registry_finalizer(
             cleanup_roi_caches=True,
             roi_cache_cleanup_allowed_root=tmp_path / "caches",
         )
+
+
+def _publication_worker_flags(command) -> dict[str, str]:
+    flags = (
+        "--core-physical-unit-workers",
+        "--quality-compute-workers",
+        "--cache-compute-workers",
+    )
+    return {
+        flag: command[command.index(flag) + 1] for flag in flags if flag in command
+    }
+
+
+def test_subject_mask_publication_gets_its_own_default_resources_and_workers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    validation = LsfResources(queue="short", ncores=1, mem_gb=16, walltime="1:00")
+    plan = _registry_update_plan(
+        tmp_path, monkeypatch, validation_resources=validation
+    )
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    default = analysis_planner.DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES
+    assert default == LsfResources(
+        queue="short", ncores=8, mem_gb=15, walltime="2:00"
+    )
+    for key in ("mask_publish:target_0", "mask_publish:target_1"):
+        job = jobs[key]
+        # Publication no longer inherits the one-core validation resources.
+        assert job.resources == default
+        assert job.metadata["publication_workers"] == 8
+        assert _publication_worker_flags(job.command) == {
+            "--core-physical-unit-workers": "8",
+            "--quality-compute-workers": "8",
+            "--cache-compute-workers": "8",
+        }
+    assert jobs["analysis_validate"].resources == validation
+
+
+def test_subject_mask_publication_resources_change_only_publication_jobs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    custom = LsfResources(queue="local", ncores=3, mem_gb=20, walltime="3:30")
+    default_plan = _registry_update_plan(tmp_path, monkeypatch).to_json()
+    custom_plan = _registry_update_plan(
+        tmp_path, monkeypatch, publication_resources=custom
+    )
+    custom_jobs = {job.job_key: job for job in custom_plan.lsf_workflow.jobs}
+    for key in ("mask_publish:target_0", "mask_publish:target_1"):
+        assert custom_jobs[key].resources == custom
+        assert _publication_worker_flags(custom_jobs[key].command) == {
+            "--core-physical-unit-workers": "3",
+            "--quality-compute-workers": "3",
+            "--cache-compute-workers": "3",
+        }
+    custom_json = custom_plan.to_json()
+    default_jobs = default_plan.pop("lsf_workflow")["jobs"]
+    changed_jobs = custom_json.pop("lsf_workflow")["jobs"]
+    assert custom_json == default_plan
+    assert [job["job_key"] for job in changed_jobs] == [
+        job["job_key"] for job in default_jobs
+    ]
+    for before, after in zip(default_jobs, changed_jobs, strict=True):
+        if before["job_key"].startswith("mask_publish:"):
+            continue
+        assert after == before
+
+
+class _StopAfterBuildPlan(Exception):
+    pass
+
+
+def _cli_publication_resources(monkeypatch, extra: list[str]) -> dict:
+    captured: dict = {}
+    monkeypatch.setattr(
+        analysis_planner.keypoints, "build_plan", lambda **kwargs: object()
+    )
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        raise _StopAfterBuildPlan
+
+    monkeypatch.setattr(analysis_planner, "build_plan", capture)
+    argv = [
+        "--manifest", "m.json", "--run-label", "r", "--run-root", "root",
+        "--model-set-id", "s", "--model-run-id", "m",
+        "--model-input-contract", "c.json", "--palette-commit", "a" * 40,
+        "--dry-run",
+        *extra,
+    ]
+    with pytest.raises(_StopAfterBuildPlan):
+        analysis_planner.main(argv)
+    return captured
+
+
+def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
+    defaults = _cli_publication_resources(monkeypatch, [])
+    assert defaults["publication_resources"] == LsfResources(
+        queue="short", ncores=8, mem_gb=15, walltime="2:00"
+    )
+    # The CLI's one-core validation job keeps its own resources.
+    assert defaults["validation_resources"] == LsfResources(
+        queue="short", ncores=1, mem_gb=16, walltime="1:00"
+    )
+    custom = _cli_publication_resources(
+        monkeypatch,
+        [
+            "--publication-queue", "local",
+            "--publication-ncores", "4",
+            "--publication-mem-gb", "12",
+            "--publication-walltime", "1:30",
+        ],
+    )
+    assert custom["publication_resources"] == LsfResources(
+        queue="local", ncores=4, mem_gb=12, walltime="1:30"
+    )

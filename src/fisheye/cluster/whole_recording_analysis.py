@@ -55,6 +55,14 @@ from fisheye.shared.crop_defaults import DEFAULT_ZEBRAFISH_CROP_SIZE_PX
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 PLAN_SCHEMA = "palette.whole_recording_analysis_bsub_plan.v1"
+# Recording-level subject-mask publication is its own job class: it decodes,
+# hashes and re-encodes every raw and refined mask row, then computes QC and
+# sampled contours. It gets its own slots instead of inheriting the one-core
+# validation job's resources, and the planner sizes the publisher's bounded
+# worker pools to ``ncores``. ``mem_gb`` is per slot (LSF rusage semantics).
+DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES = LsfResources(
+    queue="short", ncores=8, mem_gb=15, walltime="2:00"
+)
 
 
 @dataclass(frozen=True)
@@ -545,7 +553,13 @@ def _build_subject_mask_publication_job(
     expected_work_units_manifest: Path,
     geometry_crop_run: str,
 ) -> LsfJob:
-    """Build the one recording-level, selector-ineligible bundle publication."""
+    """Build the one recording-level, selector-ineligible bundle publication.
+
+    The publisher's three bounded worker pools (core row-band writers, quality
+    compute, sampled-contour compute) are sized to the job's own slot count so
+    the cores requested from LSF are used. These are execution resources only;
+    they do not alter published bytes or logical identities.
+    """
 
     target_id = target.target.target_id
     safe_target = safe_component(target_id, default="target", max_length=56)
@@ -555,6 +569,7 @@ def _build_subject_mask_publication_job(
         default="subject_mask_publication",
         max_length=120,
     )
+    workers = int(resources.ncores)
     local_output = (
         f"/scratch/{RUNTIME_USER_TOKEN}/{RUNTIME_JOB_ID_TOKEN}/"
         "palette_subject_mask_bundle_outputs"
@@ -595,6 +610,12 @@ def _build_subject_mask_publication_job(
         quality_scratch,
         "--expected-work-units-manifest",
         str(expected_work_units_manifest),
+        "--core-physical-unit-workers",
+        str(workers),
+        "--quality-compute-workers",
+        str(workers),
+        "--cache-compute-workers",
+        str(workers),
         "--json",
     )
     command = build_runtime_command(
@@ -638,6 +659,7 @@ def _build_subject_mask_publication_job(
             "bundle_id": run_names.subject_mask_bundle_id,
             "selector_activation": False,
             "publication_contract": "atomic_inactive_subject_mask_bundle_v1",
+            "publication_workers": workers,
         },
     )
 
@@ -705,6 +727,7 @@ def build_plan(
     max_active_targets: int | None = None,
     validate_outputs: bool = True,
     validation_resources: LsfResources | None = None,
+    publication_resources: LsfResources | None = None,
     validation_sample_rows: int = 32,
     cleanup_roi_caches: bool = False,
     roi_cache_cleanup_allowed_root: Path = DEFAULT_ROI_CACHE_CLEANUP_ROOT,
@@ -805,8 +828,8 @@ def build_plan(
             run_names=mask_names,
             repo=keypoint_plan.repo,
             run_root=run_root,
-            resources=validation_resources
-            or LsfResources(queue="short", ncores=4, mem_gb=32, walltime="2:00"),
+            resources=publication_resources
+            or DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES,
             finalization_job=finalization_job,
             expected_work_units_manifest=expected_work_units_manifest,
             geometry_crop_run=geometry_crop_run,
@@ -1279,6 +1302,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--validation-sample-rows", type=int, default=32)
     parser.add_argument(
+        "--publication-queue",
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.queue,
+        help="LSF queue for each recording's subject-mask bundle publication.",
+    )
+    parser.add_argument(
+        "--publication-ncores",
+        type=int,
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.ncores,
+        help=(
+            "Slots for subject-mask publication. The publisher's core-writer, "
+            "quality and contour worker pools are sized to this value."
+        ),
+    )
+    parser.add_argument(
+        "--publication-mem-gb",
+        type=int,
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.mem_gb,
+        help="Per-slot memory (GB) for subject-mask publication.",
+    )
+    parser.add_argument(
+        "--publication-walltime",
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.walltime,
+        help="Wall-time limit (H:MM) for subject-mask publication.",
+    )
+    parser.add_argument(
         "--no-analysis-validation",
         action="store_true",
         help="Skip the independent exact-run mask-content validation gate.",
@@ -1500,6 +1548,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         validation_resources=LsfResources(
             queue="short", ncores=1, mem_gb=16, walltime="1:00"
         ),
+        publication_resources=LsfResources(
+            queue=args.publication_queue,
+            ncores=int(args.publication_ncores),
+            mem_gb=int(args.publication_mem_gb),
+            walltime=args.publication_walltime,
+        ),
         validation_sample_rows=int(args.validation_sample_rows),
         cleanup_roi_caches=bool(args.cleanup_roi_caches_after_success),
         roi_cache_cleanup_allowed_root=args.roi_cache_cleanup_allowed_root,
@@ -1538,6 +1592,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES",
     "PLAN_SCHEMA",
     "PlannedAnalysisTarget",
     "SubjectMaskRunNames",
