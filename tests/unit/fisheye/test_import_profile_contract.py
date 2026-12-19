@@ -306,3 +306,38 @@ def test_check_import_profile_fail_on_incomplete(
     assert rc == 1
     rows = json.loads(capsys.readouterr().out)
     assert rows[0]["profile"] == PROFILE_MISSING_RAW_VIDEO
+
+
+def test_sampled_training_profile_accepts_a_base_built_from_a_frame_list() -> None:
+    attrs = {
+        "import_method": "pynvvc_luma_sampled_training",
+        "decode_backend": "pynvvc_luma",
+        "frame_selection": "explicit_frame_list",
+        "source_frame_count": 140_000,
+        "pixel_contract_name": "orange_mono_pynvvc_luma_uint8_v1",
+        "source_video_path": "/data/source.mp4",
+        "source_video_fingerprint": "stat_v1:def",
+        "color_matrix": "source_encoded_nv12_y_plane",
+    }
+    arrays = {
+        "images_full": FakeArray((700, 1792, 4512)),
+        "images_ds": FakeArray((700, 640, 640)),
+        "original_frame_indices": FakeArray((700,)),
+    }
+
+    listed = classify_import_profile(
+        _root_with_raw(attrs, root_attrs={"zarr_purpose": "training"}, arrays=arrays)
+    )
+    assert listed.profile == PROFILE_SAMPLED_TRAINING_PYNVVC_LUMA
+    assert listed.status == "ok"
+
+    # Neither a step nor a declared list: the frame plan is still required.
+    undeclared = classify_import_profile(
+        _root_with_raw(
+            {key: value for key, value in attrs.items() if key != "frame_selection"},
+            root_attrs={"zarr_purpose": "training"},
+            arrays=arrays,
+        )
+    )
+    assert undeclared.status == "incomplete"
+    assert "raw_video.attrs.frame_step" in undeclared.required_missing

@@ -97,6 +97,46 @@ Notes:
   current Palette import commands. Regenerate pixels through PyNvVC when a new
   canonical training artifact is required.
 
+#### Chosen frames instead of a fixed step
+
+When the frames were chosen some other way (picked for review, or ranked by a
+labeling-priority signal), the publisher takes them as a list. Everything else
+is the same as a fixed-step base: the decoder, the arrays, the recorded image
+transform, the frame clock, and the validation.
+
+```bash
+scripts/py -m fisheye.utils.publish_sampled_training_base \
+  --destination /path/to/<recording>_training.zarr \
+  --scratch-root /scratch/$USER/job \
+  --video-path /path/to/camera.mp4 \
+  --source-frame-count 140000 \
+  --frame-list /path/to/frames.json \
+  --recording-dir /path/to/recording
+```
+
+`--frame-list` and `--frame-step` are alternatives; give exactly one. The list
+is a JSON document:
+
+```json
+{
+  "schema_id": "palette.sampled_training_frame_list",
+  "schema_version": 1,
+  "source_frame_indices": [0, 25, 75, 1000]
+}
+```
+
+- The indices are frames of that video, counted from 0, strictly increasing
+  with no repeats, and no later than `source_frame_count - skip_tail_frames - 1`.
+  A bad list is refused before any decode starts.
+- The base stores the list as `raw_video/original_frame_indices`, as a
+  fixed-step base stores its sampled frames. It declares
+  `raw_video.attrs["frame_selection"] = "explicit_frame_list"` and has no
+  `frame_step`. A fixed-step base is written exactly as before and has no
+  `frame_selection` attribute.
+- The publication record names the list file and its SHA-256 under
+  `input_artifacts` (role `frame_list`), and records
+  `frame_selection` and `selected_frame_count` in place of `frame_step`.
+
 ### Batch import from `recordings/` layout (camera videos)
 If recordings are organized as:
 
@@ -328,6 +368,61 @@ Training zarr review surfaces intentionally use dense `uint8` mask arrays. The
 compact `mask_bitpacked` and `mask_rle` storage modes are analysis-zarr
 production options; web/manual training review should consume dense
 `masks_roi` surfaces.
+
+### Boxes that exist only as a table
+
+A box normally reaches a training base from a registered detector run, from
+`seed_refined_detect_from_blob_artifact` (blob-detector boxes already in the
+archive), or from a person drawing it in the labeling web app. Boxes that
+exist only outside the archive come in through one declared tool:
+
+```bash
+scripts/py -m fisheye.utils.import_refined_detect_boxes \
+  "$TRAINING_ZARR" boxes.json --run-name refined_box_import_YYYYMMDD
+```
+
+It is a dry run unless `--apply` is given. The table is a JSON document:
+
+```json
+{
+  "schema_id": "palette.refined_detect_box_table",
+  "schema_version": 1,
+  "recording_id": "<the base's recording id>",
+  "source_frame_shape_hw": [1792, 4512],
+  "bbox_format": "cxcywh_normalized_to_source_frame",
+  "origin": {
+    "method": "background_subtraction_head_proposal",
+    "description": "what made the boxes, in a sentence",
+    "produced_at_utc": "2026-12-06T23:10:00+00:00",
+    "produced_by": "the script or person",
+    "inputs": [{"path": "/path/to/positions.csv", "sha256": "..."}]
+  },
+  "prior_review": {
+    "reviewer": "...", "reviewed_at_utc": "...", "evidence": "where it is recorded"
+  },
+  "boxes": [
+    {"source_frame_index": 25, "bbox_norm": [0.41, 0.52, 0.03125, 0.0787], "class_id": 0}
+  ]
+}
+```
+
+- Boxes are `[cx, cy, w, h]` normalised to the camera's **full frame**, never
+  to a downsampled or padded training image. They are written unchanged.
+- `source_frame_index` is the frame of the source video; every one must be a
+  frame the base holds (`raw_video/original_frame_indices`).
+- `origin` is required. `prior_review` is optional.
+- The archive must be a published sampled training base that has not been
+  accepted yet, for the same recording and camera frame size.
+
+The result is a new `refined_detect_runs/<run>` written by the curation
+writer, one row per box with a minted `instance_key`, reason
+`box_table_import_unreviewed`, and a `source_box_table` record (the table's
+path, SHA-256 and origin). **The boxes are unreviewed candidates.** The run is
+selector-ineligible and carries no review status, no frame-review contract and
+no frame decisions. A `prior_review` note is copied into the record for the
+reviewer to cite; it is not a review. Training export still needs the run
+reviewed in the labeling web app and accepted with
+`accept_detect_review --selector-ineligible-candidate`.
 
 ### Detection boxes vs acquisition crop-video review
 
