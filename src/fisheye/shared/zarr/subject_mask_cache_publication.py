@@ -32,6 +32,10 @@ from fisheye.shared.refined_subject_component_contours import (
     SAMPLED_COMPONENT_CONTOUR_PUBLICATION_PROFILE_VERSION,
     sample_largest_external_contours_block,
 )
+from fisheye.shared.subject_mask_worker_pool import (
+    initialize_subject_mask_worker,
+    subject_mask_worker_process_context,
+)
 from fisheye.shared.zarr.array_factory import (
     create_array_from_plan,
     validate_array_metadata_declaration_from_plan,
@@ -240,7 +244,14 @@ def _generate_sampled_contours(
 
     range_iterator = iter(ranges)
     max_pending = effective_workers * 2
-    with ProcessPoolExecutor(max_workers=effective_workers) as pool:
+    # Fresh interpreters with capped native threads (see
+    # fisheye.shared.subject_mask_worker_pool). Workers re-open the source and
+    # return small payloads; the parent writes.
+    with ProcessPoolExecutor(
+        max_workers=effective_workers,
+        mp_context=subject_mask_worker_process_context(),
+        initializer=initialize_subject_mask_worker,
+    ) as pool:
         pending = set()
         for _ in range(min(max_pending, len(ranges))):
             start, stop = next(range_iterator)

@@ -24,6 +24,11 @@ import cv2
 import numpy as np
 import zarr
 
+from ..shared.subject_mask_worker_pool import (
+    SUBJECT_MASK_WORKER_START_METHOD,
+    initialize_subject_mask_worker,
+    subject_mask_worker_process_context,
+)
 from ..shared.crop_row_rebase import (
     DIRECT_SAME_CROP_MAPPING_MODE,
     CropRowSelection,
@@ -1772,12 +1777,12 @@ class _TimingRecorder:
 
 
 def _initialize_subject_mask_cpu_worker() -> None:
-    """Keep each process worker from creating its own OpenCV thread pool."""
+    """Keep each process worker to one OpenCV and one Zarr thread."""
 
-    cv2.setNumThreads(1)
+    initialize_subject_mask_worker()
 
 
-_SUBJECT_MASK_WORKER_START_METHOD = "spawn"
+_SUBJECT_MASK_WORKER_START_METHOD = SUBJECT_MASK_WORKER_START_METHOD
 
 
 def _subject_mask_worker_process_context() -> multiprocessing.context.BaseContext:
@@ -1790,7 +1795,7 @@ def _subject_mask_worker_process_context() -> multiprocessing.context.BaseContex
     Observed 2026-12-19: 16 forked workers idle in a futex wait for an hour.
     """
 
-    return multiprocessing.get_context(_SUBJECT_MASK_WORKER_START_METHOD)
+    return subject_mask_worker_process_context()
 
 
 @contextmanager

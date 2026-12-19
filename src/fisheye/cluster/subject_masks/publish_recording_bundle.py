@@ -19,6 +19,9 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from fisheye.shared.subject_mask_worker_pool import (
+    cap_subject_mask_driver_opencv_threads,
+)
 from fisheye.shared.subject_mask_crop_placement import (
     normalize_subject_mask_crop_placement,
 )
@@ -1455,6 +1458,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    cap_subject_mask_driver_opencv_threads()
     expected_work_units = None
     if args.expected_work_units_manifest is not None:
         document = json.loads(
