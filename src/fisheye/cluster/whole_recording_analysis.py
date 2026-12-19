@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 from dataclasses import dataclass, replace
@@ -52,6 +53,7 @@ from fisheye.cluster.whole_recording_analysis_cache_cleanup import (
     DEFAULT_ALLOWED_ROOT as DEFAULT_ROI_CACHE_CLEANUP_ROOT,
 )
 from fisheye.shared.crop_defaults import DEFAULT_ZEBRAFISH_CROP_SIZE_PX
+from fisheye.shared.subject_mask_worker_pool import SUBJECT_MASK_JOB_THREAD_ENV
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 PLAN_SCHEMA = "palette.whole_recording_analysis_bsub_plan.v1"
@@ -60,8 +62,44 @@ PLAN_SCHEMA = "palette.whole_recording_analysis_bsub_plan.v1"
 # sampled contours. It gets its own slots instead of inheriting the one-core
 # validation job's resources, and the planner sizes the publisher's bounded
 # worker pools to ``ncores``. ``mem_gb`` is per slot (LSF rusage semantics).
+#
+# Memory footprint, measured on the workstation (not on a cluster node) for a
+# 181,254-row, 4-channel, 384x384 recording; the larger of two phases:
+#   * core publication: parent ~1.5 GB plus (workers + 2) decoded row bands in
+#     flight (one per writer thread plus two awaiting the streaming digests),
+#     one band = 1824 rows x 4 channels x 384 x 384 uint8 ~= 1.08 GB
+#     (measured max RSS 9.4-10 GB at 8 workers);
+#   * quality/contour process pools: parent ~1.5 GB plus ~0.45 GB per worker
+#     at 56-113-row blocks.
+# The job total gets 25% headroom and is divided over the slots. The site may
+# reserve more per slot than requested (~15 GB/slot floor observed).
+SUBJECT_MASK_PUBLICATION_PARENT_GB = 1.5
+SUBJECT_MASK_PUBLICATION_BAND_GB = 1.08
+SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB = 0.45
+SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM = 1.25
+
+
+def subject_mask_publication_memory_gb(ncores: int) -> tuple[float, int]:
+    """Return (estimated job total GB, per-slot mem_gb) for ``ncores`` workers."""
+
+    workers = max(1, int(ncores))
+    core = (
+        SUBJECT_MASK_PUBLICATION_PARENT_GB
+        + (workers + 2) * SUBJECT_MASK_PUBLICATION_BAND_GB
+    )
+    pools = (
+        SUBJECT_MASK_PUBLICATION_PARENT_GB
+        + workers * SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB
+    )
+    total = max(core, pools) * SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM
+    return round(total, 2), max(1, int(math.ceil(total / workers)))
+
+
 DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES = LsfResources(
-    queue="short", ncores=8, mem_gb=15, walltime="2:00"
+    queue="short",
+    ncores=8,
+    mem_gb=subject_mask_publication_memory_gb(8)[1],
+    walltime="2:00",
 )
 
 
@@ -510,6 +548,7 @@ def _build_subject_mask_finalization_job(
         job_key=job_key,
         stage="subject_mask_finalization",
         cwd=repo,
+        environment_overrides=dict(SUBJECT_MASK_JOB_THREAD_ENV),
         cleanup_path_templates=(output_staging,),
         expected_output_templates=(
             str(
@@ -537,6 +576,7 @@ def _build_subject_mask_finalization_job(
             "assignment_keypoint_run": target.run_names.refined_keypoint_run,
             "component_contours_requested": False,
             "sampled_component_contours_requested": True,
+            "native_thread_environment": dict(SUBJECT_MASK_JOB_THREAD_ENV),
         },
     )
 
@@ -630,6 +670,7 @@ def _build_subject_mask_publication_job(
         job_key=job_key,
         stage="subject_mask_publication",
         cwd=repo,
+        environment_overrides=dict(SUBJECT_MASK_JOB_THREAD_ENV),
         cleanup_path_templates=(local_output, quality_scratch),
         expected_output_templates=(
             str(
@@ -660,6 +701,11 @@ def _build_subject_mask_publication_job(
             "selector_activation": False,
             "publication_contract": "atomic_inactive_subject_mask_bundle_v1",
             "publication_workers": workers,
+            "native_thread_environment": dict(SUBJECT_MASK_JOB_THREAD_ENV),
+            "requested_resources": resources.to_json(),
+            "estimated_memory_total_gb": subject_mask_publication_memory_gb(
+                int(resources.ncores)
+            )[0],
         },
     )
 
@@ -1318,8 +1364,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--publication-mem-gb",
         type=int,
-        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.mem_gb,
-        help="Per-slot memory (GB) for subject-mask publication.",
+        default=None,
+        help=(
+            "Per-slot memory (GB) for subject-mask publication. Default: derived "
+            "from --publication-ncores by subject_mask_publication_memory_gb."
+        ),
     )
     parser.add_argument(
         "--publication-walltime",
@@ -1551,7 +1600,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         publication_resources=LsfResources(
             queue=args.publication_queue,
             ncores=int(args.publication_ncores),
-            mem_gb=int(args.publication_mem_gb),
+            mem_gb=(
+                int(args.publication_mem_gb)
+                if args.publication_mem_gb is not None
+                else subject_mask_publication_memory_gb(
+                    int(args.publication_ncores)
+                )[1]
+            ),
             walltime=args.publication_walltime,
         ),
         validation_sample_rows=int(args.validation_sample_rows),
@@ -1593,6 +1648,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES",
+    "subject_mask_publication_memory_gb",
     "PLAN_SCHEMA",
     "PlannedAnalysisTarget",
     "SubjectMaskRunNames",

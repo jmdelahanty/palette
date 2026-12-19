@@ -1209,7 +1209,7 @@ def test_subject_mask_publication_gets_its_own_default_resources_and_workers(
     jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
     default = analysis_planner.DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES
     assert default == LsfResources(
-        queue="short", ncores=8, mem_gb=15, walltime="2:00"
+        queue="short", ncores=8, mem_gb=2, walltime="2:00"
     )
     for key in ("mask_publish:target_0", "mask_publish:target_1"):
         job = jobs[key]
@@ -1283,7 +1283,7 @@ def _cli_publication_resources(monkeypatch, extra: list[str]) -> dict:
 def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
     defaults = _cli_publication_resources(monkeypatch, [])
     assert defaults["publication_resources"] == LsfResources(
-        queue="short", ncores=8, mem_gb=15, walltime="2:00"
+        queue="short", ncores=8, mem_gb=2, walltime="2:00"
     )
     # The CLI's one-core validation job keeps its own resources.
     assert defaults["validation_resources"] == LsfResources(
@@ -1301,3 +1301,52 @@ def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
     assert custom["publication_resources"] == LsfResources(
         queue="local", ncores=4, mem_gb=12, walltime="1:30"
     )
+    # Without --publication-mem-gb the per-slot memory follows the cores.
+    derived = _cli_publication_resources(
+        monkeypatch, ["--publication-ncores", "16"]
+    )
+    assert derived["publication_resources"].mem_gb == (
+        analysis_planner.subject_mask_publication_memory_gb(16)[1]
+    )
+
+
+def test_subject_mask_publication_memory_formula() -> None:
+    # Workstation-measured footprint: max(core bands, process pools) x 1.25.
+    total_8, slot_8 = analysis_planner.subject_mask_publication_memory_gb(8)
+    total_16, slot_16 = analysis_planner.subject_mask_publication_memory_gb(16)
+    assert total_8 == round((1.5 + 10 * 1.08) * 1.25, 2)
+    assert total_16 == round((1.5 + 18 * 1.08) * 1.25, 2)
+    assert slot_8 * 8 >= total_8 and slot_16 * 16 >= total_16
+    # Measured max RSS at 8 workers was 9.4-10 GB; the request must cover it.
+    assert slot_8 * 8 >= 10
+
+
+def test_mask_finalization_and_publication_pin_native_threads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    expected = ["OMP_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1", "MKL_NUM_THREADS=1"]
+    checked = 0
+    for key, job in jobs.items():
+        if not key.startswith(("mask_publish:", "mask_finalize:")):
+            continue
+        command = list(job.command)
+        separator = command.index("--")
+        runtime_env = [
+            command[index + 1]
+            for index in range(separator)
+            if command[index] == "--env"
+        ]
+        assert runtime_env == expected, key
+        assert job.metadata["native_thread_environment"] == {
+            item.split("=")[0]: "1" for item in expected
+        }
+        checked += 1
+    assert checked >= 2
+    publish = jobs["mask_publish:target_0"]
+    assert publish.metadata["requested_resources"] == publish.resources.to_json()
+    assert publish.metadata["estimated_memory_total_gb"] == (
+        analysis_planner.subject_mask_publication_memory_gb(8)[0]
+    )
+
