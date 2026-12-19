@@ -528,17 +528,27 @@ def _decode_video_frames_gray_native_batch(
     video_path: Path,
     frame_indices: Sequence[int],
 ) -> tuple[dict[int, np.ndarray], str]:
-    """Decode requested gray frames, preferring one sequential PyNvVC pass."""
+    """Decode requested gray frames in one sequential PyNvVC luma pass.
+
+    There is no second decoder. Another decoder can return different pixels
+    for the same frame (OpenCV expands limited-range-tagged video), and those
+    pixels would enter a training store as if the rig had seen them. When the
+    canonical decoder fails, promotion fails.
+    """
     requested = sorted({int(frame) for frame in frame_indices})
     if not requested:
         return {}, "none"
     try:
-        return _decode_video_frames_gray_pynvvc(video_path, requested), "pynvvc_luma_sequential"
-    except Exception:
-        return {
-            int(frame_idx): _decode_video_frame_gray_native(video_path, int(frame_idx))
-            for frame_idx in requested
-        }, "opencv_videocapture_gray_random_access"
+        decoded = _decode_video_frames_gray_pynvvc(video_path, requested)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Detect training promotion could not decode {video_path} with "
+            f"the canonical decoder (PyNvVideoCodec luma): {exc}. Promotion "
+            "does not fall back to another decoder, because its pixels can "
+            "differ from the rig's. Fix the GPU decoder on this machine and "
+            "promote again."
+        ) from exc
+    return decoded, "pynvvc_luma_sequential"
 
 
 def _decode_video_frame_gray(video_path: Path, frame_idx: int, shape_hw: tuple[int, int]) -> np.ndarray:
@@ -1925,7 +1935,16 @@ def promote_clipped_detection_frames(
         for source_video_path, plans in plans_by_video.items():
             local_frames = [int(plan["frame"].clip_local_frame_index) for plan in plans]
             t_decode_group = time.perf_counter()
-            decoded_frames, decode_method = _decode_video_frames_gray_native_batch(source_video_path, local_frames)
+            try:
+                decoded_frames, decode_method = _decode_video_frames_gray_native_batch(source_video_path, local_frames)
+            except Exception:
+                # The image arrays were lengthened for this batch and the row
+                # tables are written only at the end. Take the new image rows
+                # away again so a failed decode leaves the store as it was.
+                _resize_axis0(images_ds, initial_count)
+                if images_full is not None:
+                    _resize_axis0(images_full, initial_count)
+                raise
             decode_seconds = time.perf_counter() - t_decode_group
             timing_breakdown["decode_seconds"] += decode_seconds
             decode_groups.append(
