@@ -55,6 +55,9 @@ DEPENDENT_DATASET_TABLES: tuple[DependentTable, ...] = (
     DependentTable("subject_mask_data_profile", ("dataset_id",)),
     DependentTable("subject_mask_performance", ("dataset_id",)),
     DependentTable("training_image_profile", ("dataset_id",)),
+    DependentTable("zarr_runs", ("dataset_id",)),
+    DependentTable("zarr_run_families", ("dataset_id",)),
+    DependentTable("zarr_run_scans", ("dataset_id",)),
 )
 
 # These rows are authority pointers, not ordinary dependents.  Generic stale

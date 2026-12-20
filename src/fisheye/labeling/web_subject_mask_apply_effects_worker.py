@@ -196,10 +196,8 @@ class ApplyEffectsWorker:
                 run_key = ("task", str(receipt["task_id"]))
             if run_key in blocked_runs:
                 continue
-            if self.assignee_user is not None:
-                assignment = self.store.get_assignment(str(receipt.get("recording_id") or ""))
-                if (assignment or {}).get("assignee_user") != self.assignee_user:
-                    continue
+            if self.assignee_user is not None and self._receipt_owner(receipt) != self.assignee_user:
+                continue
             last = latest_effects_attempt(self.store, task_id=str(receipt["task_id"]), apply_id=str(receipt["apply_id"]))
             if last.get("status") == "refused":
                 blocked_runs.add(run_key)
@@ -219,6 +217,23 @@ class ApplyEffectsWorker:
             with self._progress:
                 self._progress.notify_all()
         return next_due
+
+    def _receipt_owner(self, receipt) -> str | None:
+        """The labeler whose server finishes this Apply.
+
+        That is the labeler the task belongs to: the task's own assignee when
+        several labelers share the recording, else the recording's assignee.
+        A shared recording has no recording assignment at all, so asking the
+        recording alone would leave its receipts pending on every server.
+        """
+
+        task = self.store.get_task(str(receipt["task_id"]))
+        if task is not None:
+            owner = task.get("assignee_user")
+        else:
+            assignment = self.store.get_assignment(str(receipt.get("recording_id") or ""))
+            owner = (assignment or {}).get("assignee_user")
+        return str(owner) if owner else None
 
     def _record_attempt(self, receipt, **after) -> None:
         self.store.record_event(

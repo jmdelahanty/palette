@@ -46,6 +46,16 @@ Read from c99296de (`orange-v2026.12.08.1`, installed and running on omnifin0), 
 
 This matches the reproduction made on 2026-12-06 for the palm-3 review images, except the "weight before clamp" detail, which the Orange fixture (section 7) will test.
 
+**What Orange's fixture showed (orange agent, 2026-12-19)**
+
+Orange built `letterbox_fixture_v1` from the production kernel (unchanged since ee50d373): six 4512x1792 frames (five decoded from the 2026-12-06 lane recording, one synthetic edge frame) and the float32 plane the rig produces for each, mask off. It is on the rig machine and not yet in agent-contracts.
+
+- The rig's output is float32 (`value / 255`, three identical planes), not uint8. The stored uint8 image is compared as `rint(float32(tensor * 255))`.
+- Each bilinear step is `a * (1 - w) + b * w`, which the kernel's compiler contracts to `fma(a, 1 - w, b * w)`: `b * w` is rounded to float32 first, then the fused multiply-add is rounded once. The first implementation here used `a + (b - a) * w`. The two differ by a few float32 ulp, and a value within that distance of a .5 tie rounds to the other uint8 level.
+- Hash comparison of the five real frames (same decode on both sides, inputs identical): four outputs matched, one differed in one pixel by one level (Cam2010095 frame 1000, stored pixel x=18, y=329: rig 255, old form 254).
+- `apply_training_image_transform` now uses the rig's form, with a correctly rounded float32 fused multiply-add. It reproduces the uint8 hash of all six fixture outputs. The palm-3 review images of 2026-12-06 were made with the old form, so a store built by the recipe can differ from them by one level in about one content pixel per million.
+- The recipe stayed unproven until the fixture was published in agent-contracts and pinned from there. That happened on 2026-12-20: contract and fixture merged at agent-contracts 0f2a70ac (`orange-palette/rig_detector_letterbox_v1/`), the 22 image planes copied to `/groups/johnson/johnsonlab/jeremy/agent_review_evidence/orange-letterbox-fixture-v1/`, and Palette reproduced every pixel of all six frames against both launches of the kernel. The recipe is registered as proven and cites the contract.
+
 **The pad value is not one number.** It depends on Orange's spatial mask for the session:
 
 | Session setting | Letterbox padding | Pixels outside the dish circle |
@@ -128,7 +138,7 @@ A recording's training zarr keeps `bbox_norm_coords` normalised to the source im
 `export_detect_training_zarr` changes (contract version 5):
 
 - It reads each source's transform. A source with no recorded transform is accepted only if stretching it changes nothing, that is, its source frame has the same aspect ratio as the stored image. Otherwise the source is refused.
-- It writes boxes normalised to the stored image, using `source_to_stored_boxes`, and declares that space on the merged zarr. For every existing merged set the two spaces are identical numbers, so no existing set changes and none is rewritten.
+- It writes boxes normalised to the stored image, using `source_to_stored_boxes`, and declares that space on the merged zarr. For a square source resized to a square image the two spaces are identical numbers, so such a set does not change and none is rewritten. This is checked for shape only: every merged detect set is 640x640 and every per-recording training store that holds images has a 4512x4512 source (census of 136 stores, 2026-12-09). It cannot be re-checked per source for v004, because 59 of the 60 source paths recorded in that merged set are no longer on disk. Separately, older per-recording stores hold the square frame letterboxed into 768x1280 with no recorded transform (52 of the 136 stores in the 2026-12-09 census; 57 of 151 in a wider census for PR 4 on 2026-12-11); none is in a merged detect set, and the new rule refuses them until a transform is declared.
 - It records each source's transform in `source_index`.
 - All sources of one set must produce the same stored size. Mixed recipes are allowed (square cameras and lane cameras in one set) because each is recorded.
 
@@ -137,7 +147,8 @@ The trainer is unchanged: it keeps reading the stored image and the stored boxes
 ### 5. Writers
 
 - `import_sampled_training_pynvvc` gains the v2 recipe as an option and writes it through `apply_training_image_transform`.
-- The two stretch writers start recording a v1 `direct_resize` transform, and refuse a source whose aspect ratio differs from the stored image unless a recipe is named. This is a new refusal, but only for inputs that today produce a distorted image.
+- The two stretch writers start recording a v1 `direct_resize` transform, and refuse a source whose aspect ratio differs from the stored image unless a recipe is named. This is a new refusal, but only for inputs that today produce a distorted image. As built in PR 2: both refuse, with an exact integer aspect test (`direct_resize_preserves_aspect`); `create_clipped_training_zarr` records the v1 transform; `detect_training_promotion_backend` does not record one yet and also refuses to copy an analysis `images_ds` that was already stretched; neither applies a recipe, so a non-square camera reaches a training store only through the importer.
+- A recipe is named in the import config as `import.downsampled.recipe`. The importer refuses an unproven recipe unless its caller passes `allow_unproven_recipe`, and the publisher never does, so no published base could carry `rig_detector_letterbox_v1` until the Orange fixture existed (it does since 2026-12-20; the refusal remains for any recipe registered without a fixture).
 - The validator in `sampled_training_detection_publication.py` accepts registered v2 recipes and uses the inverse box mapping. Its v1 behaviour is unchanged.
 
 ### 6. What the model declares (later, with Orange)
@@ -176,7 +187,7 @@ Each is one change class, as `AGENTS.md` asks.
 | PR | Contents | Change class |
 |---|---|---|
 | 1 (#537) | v2 grammar, recipe registry, `apply_training_image_transform`, the two box mappings, tests (v1 documents byte-identical; round-trip of boxes; the Orange fixture when it exists). No callers. | New interface |
-| 2 | Importer writes v2; the two stretch writers record v1 and refuse aspect-changing stretches | New option; enforcement correction |
+| 2 | Importer writes v2 and its publisher validates it; the two stretch writers refuse aspect-changing stretches and the clipped writer records v1 | New option; enforcement correction |
 | 3 | Validator accepts registered v2 recipes | Enforcement correction |
 | 4 | Merged export: read transforms, map boxes, record them, refuse undeclared non-matching sources; contract v5; a test that every existing kind of source exports identical boxes | Schema version change |
 | 5 | Review display reads the stored transform | Bug fix |
@@ -199,3 +210,6 @@ Each is one change class, as `AGENTS.md` asks.
 - 2026-12-09: the user's answers. (1) Labels stay in source-image coordinates; the merged export converts. (2) Registered recipes only. (3) The recipe is unproven until Palette reproduces an Orange fixture. (4) The two stretch writers refuse non-square frames without a named recipe. (5) Orange's preprocessing goes into the shared contracts repository, owned by Orange. (7) The user will handle Orange's box conversion with the orange agent. (6) Open: the user asked which mask is meant.
 - 2026-12-09: PR 1 opened as #537. Two things settled while writing it: the box mapping carries a half-pixel term, and v2 starts with the rig recipe only.
 - 2026-12-09: the orange agent confirmed the arithmetic from the deployed build and reported that the pad value depends on the spatial mask. The design was revised: pad 114 is the mask-off recipe only.
+- 2026-12-11: PR 2 written. The sentence claiming every existing merged set keeps identical numbers was corrected to what was actually checked. PR 4 (merged export) is being written by cluster-training-workload against the functions from PR 1.
+- 2026-12-19: Orange built its fixture and compared hashes with Palette's output. One pixel in five frames differed by one level, traced to the kernel's fused multiply-add. The recipe's arithmetic was changed to the kernel's form and now reproduces all six fixture outputs. Still unproven until the fixture is in agent-contracts.
+- 2026-12-20: Orange's contract and fixture merged in agent-contracts (0f2a70ac, PR #156). The planes were copied to `/groups` and verified against `SHA256SUMS` (sha256 96c3cbe5…). Palette reproduced all 12 mask-off planes of the six frames with zero differing pixels; the 4 mask-on planes are informational, because the recipe is mask off. `rig_detector_letterbox_v1` is registered as proven and its reference names the contract, the commit, the fixture's `SHA256SUMS` hash and the kernel's git blob. `SHA256SUMS`, `params.json` and `check_result.json` are vendored in `tests/fixtures/orange_letterbox_fixture_v1/`. Continuous integration reproduces the synthetic frame; the five recording frames are reproduced by a test that needs the planes and is skipped where they are not mounted.

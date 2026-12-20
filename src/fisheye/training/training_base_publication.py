@@ -8,7 +8,7 @@ import hashlib
 import os
 import shutil
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 import uuid
 
 import numpy as np
@@ -18,14 +18,23 @@ from fisheye.shared.atomic_run_publisher import (
 )
 from fisheye.shared.run_provenance import build_writer_run_provenance
 from fisheye.shared.recording_preflight import preflight_gate_reason
+from fisheye.shared.sampled_training_frame_list import (
+    FRAME_SELECTION_EXPLICIT_FRAME_LIST,
+    FRAME_SELECTION_FIXED_STEP,
+    read_sampled_training_frame_list_document,
+    validate_sampled_training_frame_list,
+)
 from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     open_zarr_group_direct,
 )
 from fisheye.shared.zarr.training_image_storage import (
     SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
+    TRAINING_IMAGE_RECIPES,
+    require_proven_training_image_recipe,
     sampled_training_downsample_transform,
     sampled_training_image_chunk_shape,
+    training_image_transform_v2,
 )
 from fisheye.utils.import_sampled_training_pynvvc import (
     SampledTrainingImportResult,
@@ -58,8 +67,22 @@ def _require_node_local_scratch(path: Path) -> Path:
 
 
 def _expected_frame_indices(
-    *, source_frame_count: int, frame_step: int, skip_tail_frames: int
+    *,
+    source_frame_count: int,
+    frame_step: int | None,
+    skip_tail_frames: int,
+    frame_list: Sequence[int] | None = None,
 ) -> np.ndarray:
+    if (frame_step is None) == (frame_list is None):
+        raise ValueError(
+            "Give exactly one of frame_step or frame_list to choose the frames."
+        )
+    if frame_list is not None:
+        return validate_sampled_training_frame_list(
+            frame_list,
+            source_frame_count=int(source_frame_count),
+            skip_tail_frames=int(skip_tail_frames),
+        )
     if source_frame_count <= 0:
         raise ValueError("source_frame_count must be positive.")
     if frame_step <= 0:
@@ -80,10 +103,20 @@ def validate_sampled_training_base(
     path: str | Path,
     *,
     source_frame_count: int,
-    frame_step: int,
+    frame_step: int | None,
     skip_tail_frames: int,
+    allow_unproven_recipe: bool = False,
+    frame_list: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Validate the exact mutable base surface and its physical access units."""
+    """Validate the exact mutable base surface and its physical access units.
+
+    The caller states the frame plan the base must hold: either ``frame_step``
+    (pass ``frame_list=None``) or an explicit ``frame_list`` (pass
+    ``frame_step=None``). The stored ``original_frame_indices`` must equal it.
+
+    ``allow_unproven_recipe`` exists for scratch checks of a recipe that has
+    not yet reproduced its producer's fixture. Publication never sets it.
+    """
 
     archive = Path(path).expanduser().resolve()
     root = open_zarr_group_direct(archive, mode="r")
@@ -95,10 +128,32 @@ def validate_sampled_training_base(
     indices = raw["original_frame_indices"]
     expected = _expected_frame_indices(
         source_frame_count=int(source_frame_count),
-        frame_step=int(frame_step),
+        frame_step=int(frame_step) if frame_step is not None else None,
         skip_tail_frames=int(skip_tail_frames),
+        frame_list=frame_list,
     )
     row_count = int(expected.shape[0])
+    frame_selection = (
+        FRAME_SELECTION_EXPLICIT_FRAME_LIST
+        if frame_list is not None
+        else FRAME_SELECTION_FIXED_STEP
+    )
+    declared_selection = raw.attrs.get("frame_selection")
+    if frame_list is not None:
+        # A list-built base says so and records no step.
+        if (
+            declared_selection != FRAME_SELECTION_EXPLICIT_FRAME_LIST
+            or raw.attrs.get("frame_step") is not None
+        ):
+            raise ValueError(
+                "A base built from an explicit frame list must declare "
+                "raw_video frame_selection='explicit_frame_list' and no frame_step."
+            )
+    elif declared_selection is not None:
+        raise ValueError(
+            "A fixed-step base must not declare raw_video frame_selection; "
+            f"found {declared_selection!r}."
+        )
     if full.ndim != 3 or downsampled.ndim != 3:
         raise ValueError("Training images_full and images_ds must be rank three.")
     if full.dtype != np.dtype("uint8") or downsampled.dtype != np.dtype("uint8"):
@@ -134,12 +189,36 @@ def validate_sampled_training_base(
         raise ValueError("raw_video/downsample_method must be declared.")
     if "downsample_preserve_aspect" not in raw.attrs:
         raise ValueError("raw_video/downsample_preserve_aspect must be declared.")
-    expected_transform = sampled_training_downsample_transform(
-        source_hw=full.shape[1:],
-        target_hw=downsampled.shape[1:],
-        method=downsample_method,
-        preserve_aspect=bool(raw.attrs.get("downsample_preserve_aspect")),
-    )
+    recipe_id = raw.attrs.get("downsample_recipe_id")
+    if recipe_id is not None:
+        # A registered recipe: the transform is the recipe's own v2 document
+        # for these shapes, and a published base needs a proven recipe.
+        if str(recipe_id) not in TRAINING_IMAGE_RECIPES:
+            raise ValueError(f"Unknown training image recipe {recipe_id!r}.")
+        if not allow_unproven_recipe:
+            require_proven_training_image_recipe(
+                str(recipe_id), writer="Sampled training base publication"
+            )
+        recipe = TRAINING_IMAGE_RECIPES[str(recipe_id)]
+        if downsample_method != recipe.interpolation or not bool(
+            raw.attrs.get("downsample_preserve_aspect")
+        ):
+            raise ValueError(
+                "raw_video downsample_method/downsample_preserve_aspect do not "
+                f"match training image recipe {recipe_id!r}."
+            )
+        expected_transform = training_image_transform_v2(
+            source_hw=full.shape[1:],
+            target_hw=downsampled.shape[1:],
+            recipe_id=str(recipe_id),
+        )
+    else:
+        expected_transform = sampled_training_downsample_transform(
+            source_hw=full.shape[1:],
+            target_hw=downsampled.shape[1:],
+            method=downsample_method,
+            preserve_aspect=bool(raw.attrs.get("downsample_preserve_aspect")),
+        )
     if raw.attrs.get("downsample_transform") != expected_transform:
         raise ValueError(
             "raw_video/downsample_transform does not match the persisted image shapes."
@@ -165,6 +244,7 @@ def validate_sampled_training_base(
         "index_chunks": [int(value) for value in indices.chunks],
         "image_storage_contract_schema_id": SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
         "downsample_transform": expected_transform,
+        "frame_selection": frame_selection,
         "first_source_frame": int(actual[0]),
         "last_source_frame": int(actual[-1]),
     }
@@ -176,7 +256,10 @@ def _result_payload(result: SampledTrainingImportResult) -> dict[str, Any]:
         "source_video_path": str(result.source_video_path),
         "imported_frame_count": int(result.imported_frame_count),
         "source_frame_count": int(result.source_frame_count),
-        "frame_step": int(result.frame_step),
+        "frame_step": (
+            int(result.frame_step) if result.frame_step is not None else None
+        ),
+        "frame_selection": str(result.frame_selection),
         "skip_tail_frames": int(result.skip_tail_frames),
         "original_resolution": [int(value) for value in result.original_resolution],
         "downsampled_resolution": (
@@ -195,7 +278,7 @@ def publish_sampled_training_base(
     scratch_root: str | Path,
     video_path: str | Path,
     source_frame_count: int,
-    frame_step: int,
+    frame_step: int | None,
     skip_tail_frames: int,
     config_path: str | Path | None,
     camera_id: str | None,
@@ -203,13 +286,25 @@ def publish_sampled_training_base(
     h5_path: str | Path | None,
     gpu_id: int = 0,
     require_cuda: bool = True,
+    frame_list_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build one mutable review base locally and publish it atomically.
 
     The published base is intentionally not consolidated because detection and
     review stages will add groups to it.  It is also selector-ineligible and is
     not registered by this function.
+
+    The frames are chosen by exactly one of ``frame_step`` or
+    ``frame_list_path`` (a ``palette.sampled_training_frame_list`` document).
+    The list file is named and hashed in the publication record. A version 2
+    list also says how its frames were chosen; that ``selection`` block is
+    copied into the record's parameters as ``frame_list_selection``.
     """
+
+    if (frame_step is None) == (frame_list_path is None):
+        raise ValueError(
+            "Give exactly one of frame_step or frame_list_path to choose the frames."
+        )
 
     target = Path(destination).expanduser().resolve()
     scratch = _require_node_local_scratch(Path(scratch_root))
@@ -222,6 +317,11 @@ def publish_sampled_training_base(
     config = (
         Path(config_path).expanduser().resolve() if config_path is not None else None
     )
+    frame_list_file = (
+        Path(frame_list_path).expanduser().resolve()
+        if frame_list_path is not None
+        else None
+    )
     for label, source in (
         ("video", source_video),
         ("recording", recording),
@@ -230,13 +330,53 @@ def publish_sampled_training_base(
             raise FileNotFoundError(
                 f"Sampled training {label} input not found: {source}"
             )
-    for label, source in (("H5", source_h5), ("config", config)):
+    for label, source in (
+        ("H5", source_h5),
+        ("config", config),
+        ("frame list", frame_list_file),
+    ):
         if source is not None and not source.exists():
             raise FileNotFoundError(
                 f"Sampled training {label} input not found: {source}"
             )
     if target.exists():
         raise FileExistsError(f"Sampled training destination exists: {target}")
+    frame_list: list[int] | None = None
+    frame_list_sha256: str | None = None
+    frame_list_selection: dict[str, Any] | None = None
+    if frame_list_file is not None:
+        # Read once and refuse a bad list before any decode starts. The same
+        # bytes are hashed for the publication record.
+        frame_list_sha256 = hashlib.sha256(frame_list_file.read_bytes()).hexdigest()
+        frame_list_document = read_sampled_training_frame_list_document(
+            frame_list_file
+        )
+        frame_list = list(frame_list_document.source_frame_indices)
+        frame_list_selection = frame_list_document.selection
+        validate_sampled_training_frame_list(
+            frame_list,
+            source_frame_count=int(source_frame_count),
+            skip_tail_frames=int(skip_tail_frames),
+        )
+    plan: dict[str, Any] = {
+        "source_frame_count": int(source_frame_count),
+        "frame_step": int(frame_step) if frame_step is not None else None,
+        "skip_tail_frames": int(skip_tail_frames),
+        "frame_list": frame_list,
+    }
+    # Fixed-step records keep their exact earlier parameters. A list-built
+    # base records that it has no step and how many frames were asked for.
+    plan_params: dict[str, Any] = (
+        {"frame_step": int(frame_step)}
+        if frame_step is not None
+        else {
+            "frame_selection": FRAME_SELECTION_EXPLICIT_FRAME_LIST,
+            "selected_frame_count": len(frame_list or []),
+        }
+    )
+    if frame_list_selection is not None:
+        # A version 2 list says how its frames were chosen; the base keeps it.
+        plan_params["frame_list_selection"] = frame_list_selection
 
     with tempfile.TemporaryDirectory(
         prefix="palette-sampled-training-base-", dir=str(scratch)
@@ -246,7 +386,8 @@ def publish_sampled_training_base(
             video_path=source_video,
             zarr_path=local_archive,
             source_frame_count=int(source_frame_count),
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
+            frame_list=frame_list,
             skip_tail_frames=int(skip_tail_frames),
             config_path=config,
             overwrite=False,
@@ -257,10 +398,7 @@ def publish_sampled_training_base(
             require_cuda=bool(require_cuda),
         )
         construction_validation = validate_sampled_training_base(
-            local_archive,
-            source_frame_count=int(source_frame_count),
-            frame_step=int(frame_step),
-            skip_tail_frames=int(skip_tail_frames),
+            local_archive, **plan
         )
         local_root = open_zarr_group_direct(local_archive, mode="a")
         publication = {
@@ -277,7 +415,7 @@ def publish_sampled_training_base(
                 command="fisheye.training.training_base_publication",
                 params={
                     "source_frame_count": int(source_frame_count),
-                    "frame_step": int(frame_step),
+                    **plan_params,
                     "skip_tail_frames": int(skip_tail_frames),
                     "config_path": str(config) if config is not None else None,
                     "gpu_id": int(gpu_id),
@@ -310,6 +448,17 @@ def publish_sampled_training_base(
                         if config is not None
                         else []
                     )
+                    + (
+                        [
+                            {
+                                "role": "frame_list",
+                                "path": str(frame_list_file),
+                                "sha256": frame_list_sha256,
+                            }
+                        ]
+                        if frame_list_file is not None
+                        else []
+                    )
                 ),
             ),
         }
@@ -323,12 +472,7 @@ def publish_sampled_training_base(
         )
         # Revalidate after lifecycle attrs are committed. Do not consolidate:
         # this artifact is explicitly mutable until review is accepted.
-        validate_sampled_training_base(
-            local_archive,
-            source_frame_count=int(source_frame_count),
-            frame_step=int(frame_step),
-            skip_tail_frames=int(skip_tail_frames),
-        )
+        validate_sampled_training_base(local_archive, **plan)
         local_inventory = tree_inventory(local_archive, hash_content=True)
 
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -347,24 +491,14 @@ def publish_sampled_training_base(
                     raise RuntimeError(
                         "Sampled training physical copy differs from node-local source."
                     )
-                validate_sampled_training_base(
-                    hidden,
-                    source_frame_count=int(source_frame_count),
-                    frame_step=int(frame_step),
-                    skip_tail_frames=int(skip_tail_frames),
-                )
+                validate_sampled_training_base(hidden, **plan)
                 os.replace(hidden, target)
             except Exception:
                 if hidden.exists():
                     shutil.rmtree(hidden)
                 raise
 
-    final_validation = validate_sampled_training_base(
-        target,
-        source_frame_count=int(source_frame_count),
-        frame_step=int(frame_step),
-        skip_tail_frames=int(skip_tail_frames),
-    )
+    final_validation = validate_sampled_training_base(target, **plan)
     return {
         "schema_id": SAMPLED_TRAINING_BASE_PUBLICATION_SCHEMA_ID,
         "schema_version": SAMPLED_TRAINING_BASE_PUBLICATION_SCHEMA_VERSION,

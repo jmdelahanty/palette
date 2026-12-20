@@ -67,7 +67,11 @@ def _dataset_manifest(detection_source_path: str | None) -> DatasetManifest:
 
 def _write_detect_source_zarr(path: Path) -> None:
     root = zarr.open_group(str(path), mode="w")
+    # Contract v5 refuses a source that records neither a transform nor its
+    # source frame size; per-recording writers record original_resolution.
+    root.attrs.update({"width": 8, "height": 8})
     raw = root.create_group("raw_video")
+    raw.attrs["original_resolution"] = [8, 8]
     raw.attrs["pixel_contract_name"] = "legacy_gray_uint8_v1"
     raw.attrs["decode_backend"] = "legacy_import_gray"
     raw.create_array(
@@ -122,7 +126,11 @@ def _write_multi_instance_negative_source_zarr(path: Path) -> None:
     root.attrs.update({"width": 8, "height": 8, "n_frames": 4})
     raw = root.create_group("raw_video")
     raw.attrs.update(
-        {"pixel_contract_name": "legacy_gray_uint8_v1", "decode_backend": "test"}
+        {
+            "pixel_contract_name": "legacy_gray_uint8_v1",
+            "decode_backend": "test",
+            "original_resolution": [8, 8],
+        }
     )
     raw.create_array(
         "images_ds",

@@ -47,6 +47,7 @@ from .recording_fish_resolutions import (
     RegistryRecordingFishResolutionsMixin,
     extract_recording_fish_resolution_rows,
 )
+from .recording_discovery import RegistryProtocolAssayAssignmentsMixin
 from .extractors.acquisition_video_streams import (
     _extract_acquisition_video_stream_rows,
     collection_video_facts,
@@ -91,7 +92,7 @@ from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
-from . import identity as registry_identity, training_set_counts
+from . import identity as registry_identity, run_inventory, training_set_counts
 from .stimulus_protocol_storage import (
     RECORDING_STIMULUS_RUN_INSERT_SQL,
     RECORDING_STIMULUS_RUN_SEMANTIC_COLUMNS,
@@ -1226,7 +1227,7 @@ class Registry(
     RegistryRealtimeProductsMixin,
     RegistryOrientationStatusMixin,
     RegistryAcquisitionVideoStreamEncodersMixin,
-    RegistryRecordingFishResolutionsMixin,
+    RegistryRecordingFishResolutionsMixin, RegistryProtocolAssayAssignmentsMixin, run_inventory.RegistryRunInventoryMixin,
     RegistryRecordingIdentityMixin,
     RegistryMigrationMixin,
 ):

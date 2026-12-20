@@ -24,6 +24,15 @@ def test_track_kinematics_reviewed_defaults_are_canonical() -> None:
     assert mod.DEFAULT_SMOOTHING_ALIGNMENT == "causal"
     assert signature.parameters["hysteresis_band_policy"].default == mod.DEFAULT_HYSTERESIS_BAND_POLICY
     assert signature.parameters["smoothing_alignment"].default == mod.DEFAULT_SMOOTHING_ALIGNMENT
+    # track_kinematics.v2 corrected speed-kernel policies.
+    assert mod.DEFAULT_HYSTERESIS_GAP_POLICY == "reset"
+    assert mod.DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY == "require_linear_sample_valid"
+    assert signature.parameters["hysteresis_gap_policy"].default == mod.DEFAULT_HYSTERESIS_GAP_POLICY
+    assert (
+        signature.parameters["transition_sample_validity_policy"].default
+        == mod.DEFAULT_TRANSITION_SAMPLE_VALIDITY_POLICY
+    )
+    assert mod.TRACK_KINEMATICS_METHOD_VERSION == "track_kinematics.v2"
 
 
 @pytest.mark.parametrize(

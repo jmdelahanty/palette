@@ -4,11 +4,20 @@ The model graph alone cannot say which source-pixel window produced its
 training examples.  This module binds that missing evidence to one exact model
 artifact and derives a fail-closed runtime plan for a native ROI cache.
 
-For historical models, the contract is reconstructed from immutable package
-artifacts.  It deliberately distinguishes matching the trained object scale
-from reproducing the real source context: padding a smaller ROI to the training
-source extent is a diagnostic profile, not an assertion that the missing
-camera pixels were present.
+Contracts are built by one tool, ``fisheye.utils.build_pose_model_input_contract``,
+from one of two kinds of evidence:
+
+* v3: the loader-observed training runtime receipt that newer training runs
+  emit; the network extent is what the loader actually fed the network.
+* v4: a ``palette.pose_network_geometry_measurement`` receipt for models
+  trained before that receipt existed.  The network extent is measured on the
+  model's own labelled validation crops, and a recorded ``imgsz`` that
+  disagrees with it is carried as an explicitly declared mislabel.
+
+Schema versions 1 and 2 (``imgsz`` copied from ``args.yaml``) can no longer be
+built; existing documents still load so already-planned work keeps its
+evidence.  Zero-padding a smaller native ROI is accepted only through an exact
+measured runtime profile, never inferred.
 """
 
 from __future__ import annotations
@@ -27,6 +36,12 @@ from fisheye.shared.model_input_transform import (
     ModelInputTransform,
     resolve_model_input_transform,
 )
+from fisheye.shared.pose_network_geometry_measurement import (
+    MEASUREMENT_EVIDENCE_ID,
+    MeasuredGeometry,
+    PoseNetworkGeometryError,
+    validate_measurement_receipt,
+)
 from fisheye.shared.zarr.manifest_digest import (
     CANONICAL_JSON_DIGEST_ALGORITHM,
     canonical_json_sha256,
@@ -37,6 +52,7 @@ POSE_MODEL_INPUT_CONTRACT_SCHEMA_ID = "palette.pose_model_input_contract"
 POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_V1 = 1
 POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION = 2
 POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT = 3
+POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_MEASURED = 4
 POSE_MODEL_INPUT_CONTRACT_FILENAME = "pose_model_input_contract.json"
 SCALE_MATCHED_RUNTIME_PROFILE_ID = "scale_matched_center_pad_ultralytics_v1"
 SCALE_MATCHED_RUNTIME_CLASSIFICATION = "scale_matched_diagnostic_not_training_context"
@@ -49,6 +65,7 @@ POSE_TENSOR_PREPROCESSING_PROBE_SCHEMA_ID = "palette.pose_tensor_preprocessing_p
 POSE_TENSOR_PREPROCESSING_PROBE_SCHEMA_VERSION = 1
 EMPIRICAL_RUNTIME_PROFILE_STATUSES = ("accepted", "rejected")
 RUNTIME_RECEIPT_TRAINING_SEMANTICS = "verified_pose_training_runtime_receipt_v2"
+MEASURED_TRAINING_SEMANTICS = "measured_network_geometry_on_validation_labels_v1"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -58,6 +75,7 @@ def _uses_exact_runtime_profiles(schema_version: int) -> bool:
     return schema_version in {
         POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION,
         POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT,
+        POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_MEASURED,
     }
 
 
@@ -1007,6 +1025,117 @@ def _validate_empirical_runtime_profiles(value: Any) -> tuple[dict[str, Any], ..
     return profiles
 
 
+def _validate_measurement_binding(
+    document: Mapping[str, Any],
+    *,
+    set_id: str,
+    run_id: str,
+    weights_sha256: str,
+    evidence_hashes: Mapping[str, str],
+    source_shape_hw: tuple[int, int],
+    network_shape_hw: tuple[int, int],
+    model_stride: int,
+) -> MeasuredGeometry:
+    try:
+        measurement = validate_measurement_receipt(document)
+    except PoseNetworkGeometryError as exc:
+        _fail(f"Network geometry measurement is invalid: {exc}")
+    if (
+        measurement.set_id != set_id
+        or measurement.run_id != run_id
+        or measurement.weights_sha256 != weights_sha256
+    ):
+        _fail("Network geometry measurement was made on a different model.")
+    for role in ("training_manifest", "training_report", "training_args"):
+        if measurement.training_evidence_sha256[role] != evidence_hashes[role]:
+            _fail(f"Network geometry measurement binds a different {role}.")
+    if measurement.training_source_shape_hw != tuple(source_shape_hw):
+        _fail("Network geometry measurement training source shape differs.")
+    if measurement.network_shape_hw != tuple(network_shape_hw):
+        _fail("Contract network shape differs from the measured network shape.")
+    if measurement.model_stride != int(model_stride):
+        _fail("Network geometry measurement model stride differs.")
+    return measurement
+
+
+def _measured_profile_id(profile: Mapping[str, Any]) -> str:
+    native = profile["native_shape_hw"]
+    submitted = profile["submitted_shape_hw"]
+    network = profile["network_shape_hw"]
+    mode = str(profile["input_mode"]).replace("-", "_")
+    return (
+        f"measured_n{native[0]}x{native[1]}_s{submitted[0]}x{submitted[1]}"
+        f"_net{network[0]}x{network[1]}_{mode}_v1"
+    )
+
+
+def _measured_profile_classification(profile: Mapping[str, Any]) -> str:
+    if profile["status"] != "accepted":
+        return "measured_rejected_on_validation_labels"
+    if profile["native_shape_hw"] == profile["submitted_shape_hw"]:
+        return "measured_accepted_native_identity"
+    return "measured_accepted_zero_pad_to_network"
+
+
+def _measured_runtime_profiles(
+    measurement: MeasuredGeometry,
+    *,
+    measurement_sha256: str,
+    measurement_relative_path: str,
+    runtime_ultralytics_versions: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    versions = tuple(
+        sorted({measurement.ultralytics_version, *runtime_ultralytics_versions})
+    )
+    profiles = [
+        build_empirical_pose_runtime_profile(
+            profile_id=_measured_profile_id(item),
+            status=str(item["status"]),
+            classification=_measured_profile_classification(item),
+            native_shape_hw=tuple(item["native_shape_hw"]),
+            submitted_shape_hw=tuple(item["submitted_shape_hw"]),
+            network_shape_hw=tuple(item["network_shape_hw"]),
+            model_stride=measurement.model_stride,
+            input_mode=str(item["input_mode"]),
+            runtime_ultralytics_versions=versions,
+            evidence_id=MEASUREMENT_EVIDENCE_ID,
+            evidence_artifact_path=measurement_relative_path,
+            evidence_receipt_sha256=measurement_sha256,
+            evidence_total_rows=int(item["stats"]["total_rows"]),
+            evidence_successful_rows=int(item["stats"]["detected_rows"]),
+        )
+        for item in measurement.native_profiles
+    ]
+    return sorted(profiles, key=lambda profile: str(profile["profile_id"]))
+
+
+def _validate_measured_profiles(
+    runtime_profiles: tuple[Mapping[str, Any], ...],
+    *,
+    measurement: MeasuredGeometry,
+    measurement_sha256: str,
+    measurement_relative_path: str,
+) -> None:
+    approved = {
+        version
+        for profile in runtime_profiles
+        for version in profile["submitted_to_network"]["runtime_ultralytics_versions"]
+    }
+    if measurement.ultralytics_version not in approved:
+        _fail("Measured runtime profiles omit the Ultralytics version measured.")
+    expected = _measured_runtime_profiles(
+        measurement,
+        measurement_sha256=measurement_sha256,
+        measurement_relative_path=measurement_relative_path,
+        runtime_ultralytics_versions=tuple(sorted(approved)),
+    )
+    if [dict(profile) for profile in runtime_profiles] != expected:
+        _fail(
+            "Runtime profiles differ from the profiles derived from the network "
+            "geometry measurement."
+        )
+
+
 def load_pose_model_input_contract(
     contract_path: Path,
     *,
@@ -1038,10 +1167,12 @@ def load_pose_model_input_contract(
             POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_V1,
             POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION,
             POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT,
+            POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_MEASURED,
         }
         or top["digest_algorithm"] != CANONICAL_JSON_DIGEST_ALGORITHM
     ):
         _fail("Pose model-input contract schema identity is unsupported.")
+    measured = schema_version == POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_MEASURED
     payload_fields = (
         {"status", "model", "evidence", "training_input", "runtime_profile"}
         if schema_version == POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_V1
@@ -1078,11 +1209,22 @@ def load_pose_model_input_contract(
     resolved_model = model_path.expanduser().resolve()
     package_root = _model_package_root(resolved_model, weights_relative)
 
-    evidence_roles = (
-        ("training_manifest", "training_report", "training_args", "training_runtime_receipt")
-        if schema_version == POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT
-        else ("training_manifest", "training_report", "training_args")
-    )
+    if schema_version == POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT:
+        evidence_roles: tuple[str, ...] = (
+            "training_manifest",
+            "training_report",
+            "training_args",
+            "training_runtime_receipt",
+        )
+    elif measured:
+        evidence_roles = (
+            "training_manifest",
+            "training_report",
+            "training_args",
+            "network_geometry_measurement",
+        )
+    else:
+        evidence_roles = ("training_manifest", "training_report", "training_args")
     evidence = _exact_fields(
         payload["evidence"],
         fields=set(evidence_roles),
@@ -1102,19 +1244,22 @@ def load_pose_model_input_contract(
         if _sha256_file(artifact_path) != expected_hashes[role]:
             _fail(f"Model-input evidence digest changed for {role}.")
 
+    training_fields = {
+        "source_roi_shape_hw",
+        "network_shape_hw",
+        "input_format",
+        "roi_pixel_contract_name",
+        "ultralytics_version",
+        "model_stride",
+        "training_rect",
+        "training_multi_scale",
+        "training_semantics",
+    }
+    if measured:
+        training_fields.add("recorded_args_imgsz")
     training = _exact_fields(
         payload["training_input"],
-        fields={
-            "source_roi_shape_hw",
-            "network_shape_hw",
-            "input_format",
-            "roi_pixel_contract_name",
-            "ultralytics_version",
-            "model_stride",
-            "training_rect",
-            "training_multi_scale",
-            "training_semantics",
-        },
+        fields=training_fields,
         field="payload.training_input",
     )
     source_shape = _shape(
@@ -1146,20 +1291,50 @@ def load_pose_model_input_contract(
             "Historical pose deployment currently requires rect=false and "
             "multi_scale=false."
         )
-    expected_training_semantics = (
-        RUNTIME_RECEIPT_TRAINING_SEMANTICS
-        if schema_version == POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT
-        else "augmented_training_pipeline_with_deterministic_validation_imgsz_reference"
-    )
+    if schema_version == POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT:
+        expected_training_semantics = RUNTIME_RECEIPT_TRAINING_SEMANTICS
+    elif measured:
+        expected_training_semantics = MEASURED_TRAINING_SEMANTICS
+    else:
+        expected_training_semantics = (
+            "augmented_training_pipeline_with_deterministic_validation_imgsz_reference"
+        )
     if training["training_semantics"] != expected_training_semantics:
         _fail("Training preprocessing semantics are unsupported.")
+    measurement: MeasuredGeometry | None = None
+    recorded_imgsz = network_shape[0]
+    recorded_report_imgsz = network_shape[0]
+    if measured:
+        measurement = _validate_measurement_binding(
+            _read_json(
+                artifacts["network_geometry_measurement"],
+                field="network geometry measurement",
+            ),
+            set_id=set_id,
+            run_id=run_id,
+            weights_sha256=weights_sha256,
+            evidence_hashes=expected_hashes,
+            source_shape_hw=source_shape,
+            network_shape_hw=network_shape,
+            model_stride=int(stride),
+        )
+        if training["recorded_args_imgsz"] != measurement.recorded_args_imgsz:
+            _fail("Contract recorded_args_imgsz differs from the measurement receipt.")
+        recorded_imgsz = measurement.recorded_args_imgsz
+        recorded_report_imgsz = measurement.recorded_report_imgsz
 
     manifest = _read_json(artifacts["training_manifest"], field="training manifest")
     if manifest.get("task") != "pose":
         _fail("Training manifest task differs from the pose model contract.")
     if manifest.get("set_id") != set_id:
         _fail("Training manifest set_id differs from the model contract.")
-    if schema_version != POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT:
+    if measured:
+        if manifest.get("imgsz") is not None and tuple(manifest["imgsz"]) != (
+            recorded_imgsz,
+            recorded_imgsz,
+        ):
+            _fail("Training manifest imgsz differs from the declared recorded imgsz.")
+    elif schema_version != POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT:
         if tuple(manifest.get("imgsz") or ()) != network_shape:
             _fail("Training manifest imgsz differs from the model contract.")
     if manifest.get("input_format") != input_format:
@@ -1171,7 +1346,7 @@ def load_pose_model_input_contract(
     if (
         args.get("task") != "pose"
         or _evidence_int(args.get("imgsz"), field="training args imgsz")
-        != network_shape[0]
+        != recorded_imgsz
     ):
         _fail("Training args task/imgsz differs from the model contract.")
     if (
@@ -1190,7 +1365,7 @@ def load_pose_model_input_contract(
     if (
         not isinstance(report_params, Mapping)
         or _evidence_int(report_params.get("imgsz"), field="training report imgsz")
-        != network_shape[0]
+        != recorded_report_imgsz
     ):
         _fail("Training report imgsz differs from the model contract.")
     if (
@@ -1233,6 +1408,18 @@ def load_pose_model_input_contract(
             int(profile["model_stride"]) != int(stride) for profile in runtime_profiles
         ):
             _fail("Runtime profile stride differs from the model training contract.")
+        if measurement is not None:
+            _validate_measured_profiles(
+                runtime_profiles,
+                measurement=measurement,
+                measurement_sha256=expected_hashes["network_geometry_measurement"],
+                measurement_relative_path=str(
+                    _relative_artifact(
+                        evidence["network_geometry_measurement"],
+                        field="evidence.network_geometry_measurement",
+                    )[0]
+                ),
+            )
         runtime_profile = next(
             profile for profile in runtime_profiles if profile["status"] == "accepted"
         )
@@ -1270,158 +1457,6 @@ def load_pose_model_input_contract(
         runtime_profiles=runtime_profiles,
         document=document,
     )
-
-
-def build_historical_pose_model_input_contract(
-    *,
-    set_id: str,
-    run_id: str,
-    model_package_root: Path,
-    weights_relative_path: Path,
-    training_manifest_relative_path: Path,
-    training_report_relative_path: Path,
-    training_args_relative_path: Path,
-    model_stride: int,
-    runtime_ultralytics_versions: tuple[str, ...] = (),
-) -> dict[str, Any]:
-    """Build a contract from audited immutable historical model artifacts."""
-
-    root = model_package_root.expanduser().resolve()
-    relative_paths = {
-        "weights": weights_relative_path,
-        "training_manifest": training_manifest_relative_path,
-        "training_report": training_report_relative_path,
-        "training_args": training_args_relative_path,
-    }
-    resolved: dict[str, Path] = {}
-    for role, raw_path in relative_paths.items():
-        relative, _ = _relative_artifact(
-            {"relative_path": str(raw_path), "sha256": "0" * 64},
-            field=role,
-        )
-        resolved[role] = (root / relative).resolve()
-        if root not in resolved[role].parents or not resolved[role].is_file():
-            _fail(
-                f"Historical model artifact is missing or outside package: {resolved[role]}."
-            )
-
-    manifest = _read_json(resolved["training_manifest"], field="training manifest")
-    report = _read_yaml_evidence(resolved["training_report"], field="training report")
-    args = _read_yaml_evidence(resolved["training_args"], field="training args")
-    source_shapes = _report_source_shapes(report)
-    if len(source_shapes) != 1:
-        _fail("Historical training report does not have one source ROI shape.")
-    source_shape = next(iter(source_shapes))
-    manifest_imgsz = _shape(manifest.get("imgsz"), field="training manifest imgsz")
-    args_imgsz = _evidence_int(args.get("imgsz"), field="training args imgsz")
-    if manifest_imgsz != (args_imgsz, args_imgsz):
-        _fail("Training manifest and args disagree on imgsz.")
-    training_rect = _evidence_bool(args.get("rect"), field="training args rect")
-    training_multi_scale = _evidence_bool(
-        args.get("multi_scale"), field="training args multi_scale"
-    )
-    if training_rect or training_multi_scale:
-        _fail("Historical pose backfill requires rect=false and multi_scale=false.")
-    report_params = report.get("training_params")
-    if (
-        not isinstance(report_params, Mapping)
-        or _evidence_bool(report_params.get("rect"), field="training report rect")
-        != training_rect
-    ):
-        _fail("Training report and args disagree on rect mode.")
-    history = report.get("training_history")
-    version = (
-        history.get("ultralytics_version") if isinstance(history, Mapping) else None
-    )
-    version = _required_text(version, field="training report ultralytics_version")
-    builder_version = importlib.metadata.version("ultralytics")
-    if builder_version != version:
-        _fail(
-            "Historical preprocessing reference must be built under the training "
-            f"Ultralytics version: builder={builder_version!r}, training={version!r}."
-        )
-    approved_runtime_versions = tuple(
-        sorted(
-            {
-                version,
-                *(
-                    _required_text(item, field="runtime Ultralytics version")
-                    for item in runtime_ultralytics_versions
-                ),
-            }
-        )
-    )
-    preprocessing_probe = build_pose_preprocessing_equivalence_probe(
-        source_shape_hw=source_shape,
-        network_shape_hw=manifest_imgsz,
-        model_stride=model_stride,
-    )
-    if type(model_stride) is not int or model_stride <= 0:
-        _fail("model_stride must be a positive exact integer assertion.")
-
-    def artifact(role: str) -> dict[str, str]:
-        return {
-            "relative_path": str(relative_paths[role]),
-            "sha256": _sha256_file(resolved[role]),
-        }
-
-    payload = {
-        "status": "complete",
-        "model": {
-            "set_id": _required_text(set_id, field="set_id"),
-            "run_id": _required_text(run_id, field="run_id"),
-            "weights": artifact("weights"),
-        },
-        "evidence": {
-            "training_manifest": artifact("training_manifest"),
-            "training_report": artifact("training_report"),
-            "training_args": artifact("training_args"),
-        },
-        "training_input": {
-            "source_roi_shape_hw": list(source_shape),
-            "network_shape_hw": list(manifest_imgsz),
-            "input_format": manifest.get("input_format"),
-            "roi_pixel_contract_name": manifest.get("roi_pixel_contract_name"),
-            "ultralytics_version": version,
-            "model_stride": int(model_stride),
-            "training_rect": training_rect,
-            "training_multi_scale": training_multi_scale,
-            "training_semantics": (
-                "augmented_training_pipeline_with_deterministic_validation_imgsz_reference"
-            ),
-        },
-        "runtime_profile": {
-            "profile_id": SCALE_MATCHED_RUNTIME_PROFILE_ID,
-            "classification": SCALE_MATCHED_RUNTIME_CLASSIFICATION,
-            "input_mode": "numpy-list",
-            "native_to_submitted": {
-                "policy": "center_pad_to_training_source_shape",
-                "padding_mode": "constant",
-                "padding_value_uint8": 0,
-            },
-            "submitted_to_network": {
-                "adapter": ULTRALYTICS_NUMPY_LIST_ADAPTER,
-                "runtime_ultralytics_versions": list(approved_runtime_versions),
-                "preprocessing_probe": preprocessing_probe,
-                "imgsz_hw": list(manifest_imgsz),
-                "rect": False,
-                "letterbox_interpolation": "opencv_inter_linear",
-                "letterbox_padding_value_uint8": 114,
-                "luma_channel_policy": ("uint8_luma_repeated_bgr_then_equivalent_rgb"),
-                "normalization": "uint8_divide_255_to_float",
-            },
-            "result_coordinates": (
-                "ultralytics_results_original_submitted_pixel_coordinates"
-            ),
-        },
-    }
-    return {
-        "schema_id": POSE_MODEL_INPUT_CONTRACT_SCHEMA_ID,
-        "schema_version": POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_V1,
-        "digest_algorithm": CANONICAL_JSON_DIGEST_ALGORITHM,
-        "payload_digest": canonical_json_sha256(payload),
-        "payload": payload,
-    }
 
 
 def build_runtime_receipt_pose_model_input_contract(
@@ -1688,56 +1723,131 @@ def build_empirical_pose_runtime_profile(
     return _validate_empirical_runtime_profile(profile)
 
 
-def build_pose_model_input_contract_v2(
+def build_measured_pose_model_input_contract(
     *,
-    historical_contract: Mapping[str, Any],
-    runtime_profiles: tuple[Mapping[str, Any], ...],
+    set_id: str,
+    run_id: str,
+    model_package_root: Path,
+    weights_relative_path: Path,
+    training_manifest_relative_path: Path,
+    training_report_relative_path: Path,
+    training_args_relative_path: Path,
+    network_geometry_measurement_relative_path: Path,
+    runtime_ultralytics_versions: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Upgrade immutable v1 training evidence with reviewed runtime profiles."""
+    """Build a v4 contract whose network extent is measured, not recorded.
 
-    # Round-trip through canonical JSON to detach the new document from caller
-    # mutations and to reject non-JSON values.
+    The measurement receipt must bind this exact model and its training
+    evidence.  The recorded ``args.yaml`` ``imgsz`` is kept verbatim as
+    ``recorded_args_imgsz``; when it differs from the measured network extent
+    the contract states that mismatch rather than hiding it.
+    """
+
+    root = model_package_root.expanduser().resolve()
+    relative_paths = {
+        "weights": weights_relative_path,
+        "training_manifest": training_manifest_relative_path,
+        "training_report": training_report_relative_path,
+        "training_args": training_args_relative_path,
+        "network_geometry_measurement": network_geometry_measurement_relative_path,
+    }
+    resolved: dict[str, Path] = {}
+    for role, raw_path in relative_paths.items():
+        relative, _ = _relative_artifact(
+            {"relative_path": str(raw_path), "sha256": "0" * 64},
+            field=role,
+        )
+        resolved[role] = (root / relative).resolve()
+        if root not in resolved[role].parents or not resolved[role].is_file():
+            _fail(f"Model artifact is missing or outside package: {resolved[role]}.")
+
+    def artifact(role: str) -> dict[str, str]:
+        return {
+            "relative_path": str(relative_paths[role]),
+            "sha256": _sha256_file(resolved[role]),
+        }
+
+    hashes = {role: artifact(role)["sha256"] for role in relative_paths}
+    manifest = _read_json(resolved["training_manifest"], field="training manifest")
+    report = _read_yaml_evidence(resolved["training_report"], field="training report")
+    args = _read_yaml_evidence(resolved["training_args"], field="training args")
+    source_shapes = _report_source_shapes(report)
+    if len(source_shapes) != 1:
+        _fail("Training report does not have one source ROI shape.")
+    source_shape = next(iter(source_shapes))
+    if manifest.get("task") != "pose" or manifest.get("set_id") != set_id:
+        _fail("Training manifest task or set differs from the requested model.")
+    training_rect = _evidence_bool(args.get("rect"), field="training args rect")
+    training_multi_scale = _evidence_bool(
+        args.get("multi_scale"), field="training args multi_scale"
+    )
+    if training_rect or training_multi_scale:
+        _fail("Measured pose deployment requires rect=false and multi_scale=false.")
+    history = report.get("training_history")
+    training_version = _required_text(
+        history.get("ultralytics_version") if isinstance(history, Mapping) else None,
+        field="training report ultralytics_version",
+    )
+    measurement_document = _read_json(
+        resolved["network_geometry_measurement"], field="network geometry measurement"
+    )
     try:
-        source = json.loads(json.dumps(historical_contract))
-    except (TypeError, ValueError) as exc:
-        _fail(f"Historical pose contract is not strict JSON: {exc}.")
-    top = _exact_fields(
-        source,
-        fields={
-            "schema_id",
-            "schema_version",
-            "digest_algorithm",
-            "payload_digest",
-            "payload",
-        },
-        field="historical pose model-input contract",
+        measured = validate_measurement_receipt(measurement_document)
+    except PoseNetworkGeometryError as exc:
+        _fail(f"Network geometry measurement is invalid: {exc}")
+    _validate_measurement_binding(
+        measurement_document,
+        set_id=set_id,
+        run_id=run_id,
+        weights_sha256=hashes["weights"],
+        evidence_hashes=hashes,
+        source_shape_hw=source_shape,
+        network_shape_hw=measured.network_shape_hw,
+        model_stride=measured.model_stride,
     )
-    if (
-        top["schema_id"] != POSE_MODEL_INPUT_CONTRACT_SCHEMA_ID
-        or top["schema_version"] != POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_V1
-        or top["digest_algorithm"] != CANONICAL_JSON_DIGEST_ALGORITHM
-    ):
-        _fail("Only a complete v1 pose model-input contract may be upgraded.")
-    old_payload = _exact_fields(
-        top["payload"],
-        fields={"status", "model", "evidence", "training_input", "runtime_profile"},
-        field="historical pose model-input payload",
+    args_imgsz = _evidence_int(args.get("imgsz"), field="training args imgsz")
+    if args_imgsz != measured.recorded_args_imgsz:
+        _fail("Measurement recorded args imgsz differs from args.yaml.")
+    profiles = _measured_runtime_profiles(
+        measured,
+        measurement_sha256=hashes["network_geometry_measurement"],
+        measurement_relative_path=str(network_geometry_measurement_relative_path),
+        runtime_ultralytics_versions=tuple(runtime_ultralytics_versions),
     )
-    if old_payload["status"] != "complete" or top[
-        "payload_digest"
-    ] != canonical_json_sha256(old_payload):
-        _fail("Historical pose contract is incomplete or has a stale digest.")
-    profiles = _validate_empirical_runtime_profiles(list(runtime_profiles))
+    _validate_empirical_runtime_profiles(profiles)
     payload = {
         "status": "complete",
-        "model": old_payload["model"],
-        "evidence": old_payload["evidence"],
-        "training_input": old_payload["training_input"],
-        "runtime_profiles": [dict(profile) for profile in profiles],
+        "model": {
+            "set_id": _required_text(set_id, field="set_id"),
+            "run_id": _required_text(run_id, field="run_id"),
+            "weights": artifact("weights"),
+        },
+        "evidence": {
+            role: artifact(role)
+            for role in (
+                "training_manifest",
+                "training_report",
+                "training_args",
+                "network_geometry_measurement",
+            )
+        },
+        "training_input": {
+            "source_roi_shape_hw": list(source_shape),
+            "network_shape_hw": list(measured.network_shape_hw),
+            "recorded_args_imgsz": measured.recorded_args_imgsz,
+            "input_format": manifest.get("input_format"),
+            "roi_pixel_contract_name": manifest.get("roi_pixel_contract_name"),
+            "ultralytics_version": training_version,
+            "model_stride": measured.model_stride,
+            "training_rect": training_rect,
+            "training_multi_scale": training_multi_scale,
+            "training_semantics": MEASURED_TRAINING_SEMANTICS,
+        },
+        "runtime_profiles": profiles,
     }
     return {
         "schema_id": POSE_MODEL_INPUT_CONTRACT_SCHEMA_ID,
-        "schema_version": POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION,
+        "schema_version": POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_MEASURED,
         "digest_algorithm": CANONICAL_JSON_DIGEST_ALGORITHM,
         "payload_digest": canonical_json_sha256(payload),
         "payload": payload,
@@ -1748,6 +1858,7 @@ __all__ = [
     "POSE_MODEL_INPUT_CONTRACT_FILENAME",
     "POSE_MODEL_INPUT_CONTRACT_SCHEMA_ID",
     "POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION",
+    "POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_MEASURED",
     "POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_RUNTIME_RECEIPT",
     "POSE_MODEL_INPUT_CONTRACT_SCHEMA_VERSION_V1",
     "POSE_PREPROCESSING_PROBE_SCHEMA_ID",
@@ -1757,10 +1868,9 @@ __all__ = [
     "PoseModelInputRuntimePlan",
     "SCALE_MATCHED_RUNTIME_CLASSIFICATION",
     "SCALE_MATCHED_RUNTIME_PROFILE_ID",
-    "build_historical_pose_model_input_contract",
     "build_runtime_receipt_pose_model_input_contract",
     "build_empirical_pose_runtime_profile",
-    "build_pose_model_input_contract_v2",
+    "build_measured_pose_model_input_contract",
     "build_pose_preprocessing_equivalence_probe",
     "build_pose_tensor_preprocessing_equivalence_probe",
     "load_pose_model_input_contract",

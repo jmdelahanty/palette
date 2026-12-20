@@ -413,8 +413,10 @@ def test_promote_clipped_positive_frame_appends_with_clip_identity(tmp_path: Pat
 
     monkeypatch.setattr(
         promotion_backend,
-        "_decode_video_frame_gray_native",
-        lambda _path, frame_idx: np.full((8, 8), int(frame_idx), dtype=np.uint8),
+        "_decode_video_frames_gray_pynvvc",
+        lambda _path, frame_indices: {
+            int(frame_idx): np.full((8, 8), int(frame_idx), dtype=np.uint8) for frame_idx in frame_indices
+        },
     )
 
     frame = ClippedPromotionFrame(
@@ -536,6 +538,51 @@ def test_promote_clipped_appends_decode_same_clip_in_one_batch(tmp_path: Path, m
     assert instances["frame_counts"][:].tolist() == [1, 1]
 
 
+def test_promote_clipped_fails_when_the_canonical_decoder_fails(tmp_path: Path, monkeypatch) -> None:
+    """A broken GPU decoder stops promotion; no other decoder supplies the pixels."""
+    analysis = tmp_path / "analysis.zarr"
+    training = tmp_path / "training.zarr"
+    refined_group_path = _write_clipped_analysis_zarr(analysis)
+    _write_empty_clipped_training_zarr(training)
+    source_video = tmp_path / "clip.mp4"
+    source_video.write_bytes(b"fake")
+    other_decoder_calls: list[int] = []
+
+    def broken_canonical_decoder(_path: Path, _frame_indices: list[int]) -> dict[int, np.ndarray]:
+        raise RuntimeError("cuvidGetDecoderCaps failed with error code 100")
+
+    def other_decoder(_path: Path, frame_idx: int) -> np.ndarray:
+        other_decoder_calls.append(int(frame_idx))
+        return np.full((8, 8), 200, dtype=np.uint8)
+
+    monkeypatch.setattr(promotion_backend, "_decode_video_frames_gray_pynvvc", broken_canonical_decoder)
+    monkeypatch.setattr(promotion_backend, "_decode_video_frame_gray_native", other_decoder)
+
+    frame = ClippedPromotionFrame(
+        parent_frame_index=105,
+        clip_local_frame_index=5,
+        refined_group_path=refined_group_path,
+        refined_run="refined_clip",
+        collection_id="collection_a",
+        clip_id="clip_000000",
+        clip_index=0,
+        camera_serial="2010093",
+        recording_frame_id=106,
+        source_video_path=source_video,
+    )
+
+    with pytest.raises(RuntimeError, match="does not fall back to another decoder"):
+        promote_clipped_detection_frames(analysis, training, [frame], apply=True)
+
+    assert other_decoder_calls == []
+    root = zarr.open_group(str(training), mode="r")
+    assert root["raw_video/images_ds"].shape == (0, 4, 4)
+    assert root["raw_video/images_full"].shape == (0, 8, 8)
+    assert "crop_runs" not in root
+    assert "source_index" not in root
+    assert "last_analysis_detect_promotion" not in root.attrs
+
+
 def test_promote_clipped_creates_images_full_when_missing(tmp_path: Path, monkeypatch) -> None:
     analysis = tmp_path / "analysis.zarr"
     training = tmp_path / "training.zarr"
@@ -585,8 +632,10 @@ def test_promote_clipped_manual_clear_as_negative(tmp_path: Path, monkeypatch) -
 
     monkeypatch.setattr(
         promotion_backend,
-        "_decode_video_frame_gray_native",
-        lambda _path, frame_idx: np.full((8, 8), int(frame_idx), dtype=np.uint8),
+        "_decode_video_frames_gray_pynvvc",
+        lambda _path, frame_indices: {
+            int(frame_idx): np.full((8, 8), int(frame_idx), dtype=np.uint8) for frame_idx in frame_indices
+        },
     )
 
     frame = ClippedPromotionFrame(
@@ -696,3 +745,73 @@ def test_cli_uses_registry_training_target_for_clipped_backfill(tmp_path: Path, 
     assert payload["training_zarr_inferred"] is False
     assert payload["registry_target"]["analysis_dataset_id"] == "analysis_ds"
     assert payload["registry_target"]["training_dataset_id"] == "training_ds"
+
+
+# --- promoted images are never stretched ---------------------------------------
+
+
+def test_resize_gray_keeps_proportions_or_refuses() -> None:
+    square = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    assert promotion_backend._resize_gray(square, (8, 8)) is not None  # noqa: SLF001
+    assert promotion_backend._resize_gray(square, (4, 4)).shape == (4, 4)  # noqa: SLF001
+    wide = np.zeros((4, 10), dtype=np.uint8)
+    assert promotion_backend._resize_gray(wide, (2, 5)).shape == (2, 5)  # noqa: SLF001
+    with pytest.raises(ValueError, match="would stretch a 4x10"):
+        promotion_backend._resize_gray(wide, (8, 8))  # noqa: SLF001
+
+
+def _analysis_raw(tmp_path: Path, *, stored_hw, original_resolution=None, transform=None):
+    root = zarr.open_group(str(tmp_path / "analysis.zarr"), mode="w", zarr_format=3)
+    raw = root.create_group("raw_video")
+    raw.create_array(
+        "images_ds", data=np.zeros((2, *stored_hw), dtype=np.uint8), chunks=(1, *stored_hw)
+    )
+    if original_resolution is not None:
+        raw.attrs["original_resolution"] = list(original_resolution)
+    if transform is not None:
+        raw.attrs["downsample_transform"] = transform
+    return raw
+
+
+def test_a_pre_stretched_analysis_image_is_not_copied_into_training(tmp_path: Path) -> None:
+    from fisheye.shared.zarr.training_image_storage import (
+        sampled_training_downsample_transform,
+        training_image_transform_v2,
+    )
+
+    check = promotion_backend._require_undistorted_analysis_images_ds  # noqa: SLF001
+    # Square camera, square image: the existing case, unchanged.
+    check(_analysis_raw(tmp_path, stored_hw=(8, 8), original_resolution=(64, 64)))
+    # No declared camera resolution: nothing to compare, unchanged.
+    check(_analysis_raw(tmp_path, stored_hw=(8, 8)))
+    # A lane camera stretched into a square image is refused ...
+    with pytest.raises(ValueError, match="no registered training image recipe"):
+        check(_analysis_raw(tmp_path, stored_hw=(20, 20), original_resolution=(56, 141)))
+    # ... also when it only records the old zero-padded letterbox ...
+    v1 = sampled_training_downsample_transform(
+        source_hw=(56, 141), target_hw=(20, 20), method="area", preserve_aspect=True
+    )
+    with pytest.raises(ValueError, match="no registered training image recipe"):
+        check(
+            _analysis_raw(
+                tmp_path, stored_hw=(20, 20), original_resolution=(56, 141), transform=v1
+            )
+        )
+    # ... and accepted when a registered recipe made it for exactly these shapes.
+    v2 = training_image_transform_v2(
+        source_hw=(56, 141), target_hw=(20, 20), recipe_id="rig_detector_letterbox_v1"
+    )
+    check(
+        _analysis_raw(
+            tmp_path, stored_hw=(20, 20), original_resolution=(56, 141), transform=v2
+        )
+    )
+    other = training_image_transform_v2(
+        source_hw=(56, 141), target_hw=(40, 40), recipe_id="rig_detector_letterbox_v1"
+    )
+    with pytest.raises(ValueError, match="no registered training image recipe"):
+        check(
+            _analysis_raw(
+                tmp_path, stored_hw=(20, 20), original_resolution=(56, 141), transform=other
+            )
+        )

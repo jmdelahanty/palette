@@ -125,8 +125,98 @@ databases:
             ON b.session_uuid = :run_b AND b.camera_id IS c.camera_id
           ORDER BY c.camera_id, run_a_recording_id, run_b_recording_id;
 
+      find_recordings:
+        title: Find recordings by species, dpf and assay (with file paths)
+        description: >-
+          Reads recording_discovery. Leave a field blank to ignore it. assay_family
+          comes from protocol_assay_assignments ('unclassified' = protocol not yet
+          assigned). Unified recordings have no single video file: use
+          full_clip_index_path, which lists the clip videos.
+        sql: |-
+          SELECT recording_name, recording_date, species, dpf_at_acquisition,
+                 line_strain, protocol_name, assay_family, assay_role, rig_id,
+                 subject_id, recording_path, full_video_path, full_clip_index_path,
+                 crop_video_path, analysis_zarr_path, training_zarr_path
+          FROM recording_discovery
+          WHERE source_available = 1
+            AND (:species = '' OR species = :species)
+            AND (:dpf = '' OR dpf_at_acquisition = CAST(:dpf AS INTEGER))
+            AND (:assay_family = '' OR assay_family = :assay_family)
+            AND (:assay_role = '' OR assay_role = :assay_role)
+          ORDER BY started_utc_iso, recording_name;
+
+      find_recordings_with_processing:
+        title: Find recordings and how each has been processed
+        description: >-
+          Joins recording_discovery to recording_processing. Leave a field blank
+          to ignore it; line matches by prefix (e.g. AB). Each stage column shows
+          the selected run, "<run> (complete, not selected)" when the stage's only
+          complete run is not named by a selector, "<n> complete runs, none
+          selected", or "no complete run"; blank = no runs. inventory_scanned_utc
+          says when the recording's zarr was last scanned.
+        sql: |-
+          SELECT d.recording_name, d.recording_date, d.species, d.dpf_at_acquisition,
+                 d.line_strain, d.protocol_name, d.assay_family, d.assay_role,
+                 p.stages_with_complete_run, p.detect, p.refined_detect, p.keypoints,
+                 p.refined_keypoints, p.subject_masks, p.refined_subject_masks,
+                 p.subject_shape, p.body_frame, p.tracks, p.track_kinematics,
+                 p.swim_bouts, p.stimulus, p.stimulus_epochs,
+                 p.arena_geometry_selection, p.inventory_scanned_utc,
+                 d.recording_path, d.analysis_zarr_path
+          FROM recording_discovery d
+          JOIN recording_processing p ON p.recording_id = d.recording_id
+          WHERE d.source_available = 1
+            AND (:species = '' OR d.species = :species)
+            AND (:line = '' OR d.line_strain LIKE :line || '%')
+            AND (:dpf = '' OR d.dpf_at_acquisition = CAST(:dpf AS INTEGER))
+            AND (:assay_family = '' OR d.assay_family = :assay_family)
+            AND (:assay_role = '' OR d.assay_role = :assay_role)
+          ORDER BY d.started_utc_iso, d.recording_name;
+
+      recordings_of_a_fish:
+        title: Every recording of one fish
+        sql: |-
+          SELECT recording_name, recording_date, dpf_at_acquisition, protocol_name,
+                 assay_family, recording_path
+          FROM recording_discovery
+          WHERE subject_id = :subject_id
+             OR EXISTS (SELECT 1 FROM json_each(effective_subject_ids_json)
+                        WHERE json_each.value = :subject_id)
+          ORDER BY started_utc_iso;
+
     # ----- Curated tables/views: titles, sort, facets -----
     tables:
+
+      recording_discovery:
+        title: Recording discovery (one row per recording; subject, assay and file paths)
+        description: >-
+          Species, dpf, line and fish ids of the recording's acquisition dataset
+          (dataset_context_current), assay family from protocol_assay_assignments,
+          stimulus/chaser evidence from the latest stimulus run, and zarr, video
+          or clip-index paths. genotype and line_strain hold the same line name
+          today. Rows with source_available = 0 have no live source dataset.
+        sort_desc: started_utc_iso
+        facets: [species, dpf_at_acquisition, assay_family, assay_role, protocol_name, rig_id, line_strain, source_available]
+        label_column: recording_name
+
+      recording_processing:
+        title: Recording processing (one row per recording; one column per stage)
+        description: >-
+          From the run inventory (zarr_run_families / zarr_runs), refreshed per
+          recording when a stage completes, or with
+          python -m fisheye.registry.run_inventory scan --recording NAME --apply.
+          "Selected" is the family selector, not a scientific acceptance claim.
+        facets:
+          - inventory_scan_status
+          - stages_with_complete_run
+
+      recording_stage_runs:
+        title: Recording stage runs (one row per recording and run family)
+
+      protocol_assay_assignments:
+        title: Protocol assay families (applied from the reviewed assignment file)
+        facets: [assay_family, assay_role]
+        label_column: protocol_name
 
       datasets:
         title: Datasets (one row per registered zarr artifact)

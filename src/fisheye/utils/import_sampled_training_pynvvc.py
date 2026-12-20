@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -42,11 +42,20 @@ from fisheye.shared.roi_pixel_contract import (
     SOURCE_PIXELS_RAW_CAMERA_VIDEO,
     orange_mono_pynvvc_luma_pixel_contract,
 )
+from fisheye.shared.sampled_training_frame_list import (
+    FRAME_SELECTION_EXPLICIT_FRAME_LIST,
+    FRAME_SELECTION_FIXED_STEP,
+    validate_sampled_training_frame_list,
+)
 from fisheye.shared.zarr.training_image_storage import (
     SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
+    TRAINING_IMAGE_RECIPES,
+    apply_training_image_transform,
     compute_letterbox_dimensions,
+    require_proven_training_image_recipe,
     sampled_training_downsample_transform,
     sampled_training_image_chunk_shape,
+    training_image_transform_v2,
 )
 
 
@@ -60,12 +69,14 @@ class SampledTrainingImportResult:
     source_video_path: Path
     imported_frame_count: int
     source_frame_count: int
-    frame_step: int
+    # None when the frames came from an explicit list.
+    frame_step: int | None
     skip_tail_frames: int
     original_resolution: tuple[int, int]
     downsampled_resolution: tuple[int, int] | None
     decode_backend: str
     duration_s: float
+    frame_selection: str = FRAME_SELECTION_FIXED_STEP
 
 
 def _compute_frame_indices(
@@ -111,6 +122,65 @@ def _downsample_config(
     method = str(down_cfg.get("method", "area"))
     preserve_aspect = bool(down_cfg.get("preserve_aspect", False))
     return create_downsampled, target_hw, method, preserve_aspect
+
+
+def _downsample_recipe(config: dict[str, Any]) -> str | None:
+    """Return the registered recipe ``import.downsampled.recipe`` names, if any.
+
+    A recipe fixes the interpolation and the letterbox, so a config that also
+    sets a different ``method`` or turns ``preserve_aspect`` off contradicts
+    itself and is refused before any decode.
+    """
+
+    import_cfg = config.get("import") if isinstance(config.get("import"), dict) else {}
+    down_cfg = (
+        import_cfg.get("downsampled")
+        if isinstance(import_cfg.get("downsampled"), dict)
+        else {}
+    )
+    raw_recipe = down_cfg.get("recipe")
+    if raw_recipe is None:
+        return None
+    recipe_id = str(raw_recipe).strip()
+    recipe = TRAINING_IMAGE_RECIPES.get(recipe_id)
+    if recipe is None:
+        raise ValueError(
+            f"import.downsampled.recipe names unknown training image recipe "
+            f"{recipe_id!r}; registered: {', '.join(sorted(TRAINING_IMAGE_RECIPES))}."
+        )
+    if "method" in down_cfg and str(down_cfg["method"]) != recipe.interpolation:
+        raise ValueError(
+            f"import.downsampled.method={down_cfg['method']!r} contradicts recipe "
+            f"{recipe_id!r}, which uses {recipe.interpolation!r}. Remove method."
+        )
+    if "preserve_aspect" in down_cfg and not bool(down_cfg["preserve_aspect"]):
+        raise ValueError(
+            f"import.downsampled.preserve_aspect=false contradicts recipe "
+            f"{recipe_id!r}, which is a letterbox. Remove preserve_aspect."
+        )
+    return recipe_id
+
+
+def _downsample_transform(
+    *,
+    source_hw: tuple[int, int],
+    target_hw: tuple[int, int],
+    method: str,
+    preserve_aspect: bool,
+    recipe_id: str | None,
+) -> dict[str, Any]:
+    """The persisted source-to-``images_ds`` transform: v2 for a recipe, else v1."""
+
+    if recipe_id is not None:
+        return training_image_transform_v2(
+            source_hw=source_hw, target_hw=target_hw, recipe_id=recipe_id
+        )
+    return sampled_training_downsample_transform(
+        source_hw=source_hw,
+        target_hw=target_hw,
+        method=method,
+        preserve_aspect=preserve_aspect,
+    )
 
 
 def _write_batch_size(config: dict[str, Any]) -> int:
@@ -281,12 +351,13 @@ def _write_attrs(
     source_video_path: Path,
     source_frame_count: int,
     frame_indices: list[int],
-    frame_step: int,
+    frame_step: int | None,
     skip_tail_frames: int,
     original_hw: tuple[int, int],
     downsampled_hw: tuple[int, int] | None,
     downsample_method: str,
     downsample_preserve_aspect: bool,
+    downsample_recipe_id: str | None,
     camera_id: str | None,
     recording_dir: Path | None,
     h5_path: Path | None,
@@ -300,6 +371,17 @@ def _write_attrs(
     observed_container_color_range = _observed_container_color_range(
         source_video_colorimetry_attrs
     )
+    # A fixed-step base records its step, exactly as before. A base built from
+    # an explicit frame list has no step; it says so instead. The chosen
+    # frames themselves are raw_video/original_frame_indices in both cases.
+    frame_plan_attrs: dict[str, Any] = (
+        {"frame_step": int(frame_step)}
+        if frame_step is not None
+        else {
+            "frame_selection": FRAME_SELECTION_EXPLICIT_FRAME_LIST,
+            "selected_frame_count": len(frame_indices),
+        }
+    )
     source_video_fingerprint_attrs = optional_source_stat_fingerprint_attrs(
         source_video_path,
         attr_prefix="source_video",
@@ -307,7 +389,7 @@ def _write_attrs(
             "width": int(original_hw[1]),
             "height": int(original_hw[0]),
             "frame_count": int(source_frame_count),
-            "frame_step": int(frame_step),
+            **frame_plan_attrs,
             "skip_tail_frames": int(skip_tail_frames),
             "decode_backend": PYNVVC_LUMA_DECODE_BACKEND,
         },
@@ -380,7 +462,11 @@ def _write_attrs(
         "original_video_length": int(source_frame_count),
         "effective_video_length": int(source_frame_count) - int(skip_tail_frames),
         "skip_tail_frames": int(skip_tail_frames),
-        "frame_step": int(frame_step),
+        **(
+            {"frame_step": int(frame_step)}
+            if frame_step is not None
+            else {"frame_selection": FRAME_SELECTION_EXPLICIT_FRAME_LIST}
+        ),
         "total_frames": len(frame_indices),
         "imported_frame_count": len(frame_indices),
         "original_resolution": [int(original_hw[0]), int(original_hw[1])],
@@ -392,11 +478,12 @@ def _write_attrs(
     if source_video_colorimetry_attrs:
         raw_attrs.update(source_video_colorimetry_attrs)
     if downsampled_hw is not None:
-        downsample_transform = sampled_training_downsample_transform(
+        downsample_transform = _downsample_transform(
             source_hw=original_hw,
             target_hw=downsampled_hw,
             method=downsample_method,
             preserve_aspect=downsample_preserve_aspect,
+            recipe_id=downsample_recipe_id,
         )
         raw_attrs.update(
             {
@@ -413,6 +500,8 @@ def _write_attrs(
                 "downsample_transform": downsample_transform,
             }
         )
+        if downsample_recipe_id is not None:
+            raw_attrs["downsample_recipe_id"] = str(downsample_recipe_id)
     if camera_id:
         raw_attrs["camera_id"] = str(camera_id)
     if recording_dir is not None:
@@ -431,7 +520,7 @@ def import_sampled_training_pynvvc(
     video_path: Path,
     zarr_path: Path,
     source_frame_count: int,
-    frame_step: int,
+    frame_step: int | None = None,
     skip_tail_frames: int = 0,
     config_path: Path | None = None,
     overwrite: bool = False,
@@ -441,6 +530,8 @@ def import_sampled_training_pynvvc(
     gpu_id: int = 0,
     require_cuda: bool = True,
     reader_factory: Callable[..., Any] = PynvvcLumaRgbReader,
+    allow_unproven_recipe: bool = False,
+    frame_list: Sequence[int] | None = None,
 ) -> SampledTrainingImportResult:
     """Construct a sampled training Zarr using sequential PyNvVC luma decode.
 
@@ -448,7 +539,15 @@ def import_sampled_training_pynvvc(
     public publisher performs checked copy and atomic destination visibility.
     The local path is created by renaming a sibling temp Zarr only after decode
     and writes complete, avoiding partial scratch artifacts on GPU failures.
+
+    The frames are chosen by exactly one of ``frame_step`` (every Nth frame)
+    or ``frame_list`` (the given source frame indices, strictly increasing).
     """
+
+    if (frame_step is None) == (frame_list is None):
+        raise ValueError(
+            "Give exactly one of frame_step or frame_list to choose the frames."
+        )
 
     video_path = video_path.expanduser().resolve()
     zarr_path = zarr_path.expanduser().resolve()
@@ -467,12 +566,29 @@ def import_sampled_training_pynvvc(
     source_video_colorimetry_attrs = probe_video_colorimetry_attrs(video_path)
     config = _load_import_config(config_path)
     _validate_legacy_chunk_assertions(config)
+    down_recipe = _downsample_recipe(config)
+    if down_recipe is not None and not allow_unproven_recipe:
+        require_proven_training_image_recipe(
+            down_recipe, writer="The sampled training importer"
+        )
 
-    frame_indices = _compute_frame_indices(
-        int(source_frame_count),
-        int(frame_step),
-        skip_tail_frames=int(skip_tail_frames),
-    )
+    if frame_list is not None:
+        frame_indices = [
+            int(value)
+            for value in validate_sampled_training_frame_list(
+                frame_list,
+                source_frame_count=int(source_frame_count),
+                skip_tail_frames=int(skip_tail_frames),
+            )
+        ]
+        frame_selection = FRAME_SELECTION_EXPLICIT_FRAME_LIST
+    else:
+        frame_indices = _compute_frame_indices(
+            int(source_frame_count),
+            int(frame_step),
+            skip_tail_frames=int(skip_tail_frames),
+        )
+        frame_selection = FRAME_SELECTION_FIXED_STEP
     if not frame_indices:
         raise ValueError("No sampled frames selected")
 
@@ -484,6 +600,15 @@ def import_sampled_training_pynvvc(
     write_batch_size = _write_batch_size(config)
     create_downsampled, down_hw, down_method, down_preserve = _downsample_config(config)
     downsampled_hw = down_hw if create_downsampled else None
+    recipe_transform: dict[str, Any] | None = None
+    if down_recipe is not None:
+        # The recipe decides the interpolation and that the frame is letterboxed.
+        down_method = TRAINING_IMAGE_RECIPES[down_recipe].interpolation
+        down_preserve = True
+        if downsampled_hw is not None:
+            recipe_transform = training_image_transform_v2(
+                source_hw=original_hw, target_hw=downsampled_hw, recipe_id=down_recipe
+            )
 
     temp_path = zarr_path.with_name(f"{zarr_path.name}.__pynvvc_tmp_{os.getpid()}")
     if temp_path.exists():
@@ -543,11 +668,12 @@ def import_sampled_training_pynvvc(
                     "resolution": [ds_h, ds_w],
                     "storage_contract_schema_id": SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
                     "access_unit": "complete_sampled_frame",
-                    "source_to_stored_transform": sampled_training_downsample_transform(
+                    "source_to_stored_transform": _downsample_transform(
                         source_hw=original_hw,
                         target_hw=downsampled_hw,
                         method=down_method,
                         preserve_aspect=down_preserve,
+                        recipe_id=down_recipe,
                     ),
                 }
             )
@@ -563,12 +689,13 @@ def import_sampled_training_pynvvc(
             source_video_path=video_path,
             source_frame_count=int(source_frame_count),
             frame_indices=frame_indices,
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
             skip_tail_frames=int(skip_tail_frames),
             original_hw=original_hw,
             downsampled_hw=downsampled_hw,
             downsample_method=down_method,
             downsample_preserve_aspect=down_preserve,
+            downsample_recipe_id=down_recipe,
             camera_id=camera_id,
             recording_dir=recording_dir,
             h5_path=h5_path,
@@ -635,7 +762,12 @@ def import_sampled_training_pynvvc(
                     continue
                 luma = frame[:source_h, :source_w].contiguous()
                 full_batch.append(luma.to("cpu").numpy().copy())
-                if images_ds is not None:
+                if images_ds is not None and recipe_transform is not None:
+                    # A registered recipe has exactly one implementation.
+                    ds_batch.append(
+                        apply_training_image_transform(full_batch[-1], recipe_transform)
+                    )
+                elif images_ds is not None:
                     ds = _resize_luma(
                         luma,
                         target_hw=downsampled_hw or (source_h, source_w),
@@ -659,12 +791,13 @@ def import_sampled_training_pynvvc(
             source_video_path=video_path,
             source_frame_count=int(source_frame_count),
             frame_indices=frame_indices,
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
             skip_tail_frames=int(skip_tail_frames),
             original_hw=original_hw,
             downsampled_hw=downsampled_hw,
             downsample_method=down_method,
             downsample_preserve_aspect=down_preserve,
+            downsample_recipe_id=down_recipe,
             camera_id=camera_id,
             recording_dir=recording_dir,
             h5_path=h5_path,
@@ -680,12 +813,13 @@ def import_sampled_training_pynvvc(
             source_video_path=video_path,
             imported_frame_count=len(frame_indices),
             source_frame_count=int(source_frame_count),
-            frame_step=int(frame_step),
+            frame_step=int(frame_step) if frame_step is not None else None,
             skip_tail_frames=int(skip_tail_frames),
             original_resolution=original_hw,
             downsampled_resolution=downsampled_hw,
             decode_backend=PYNVVC_LUMA_DECODE_BACKEND,
             duration_s=duration,
+            frame_selection=frame_selection,
         )
     except Exception:
         try:

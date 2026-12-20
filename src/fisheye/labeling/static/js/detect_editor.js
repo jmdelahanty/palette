@@ -18,6 +18,7 @@
     }
 
     const viewport = createImageCanvasViewport(canvas, draw);
+    if (typeof attachImageDisplayControls === "function") attachImageDisplayControls(viewport);
 
     function decodeRawImage(image) {
       const raw = atob(image.pixels);

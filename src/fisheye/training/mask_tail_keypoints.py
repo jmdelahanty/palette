@@ -31,6 +31,13 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     derive_canonical_subject_shape_body_frame,
 )
 from fisheye.shared.detect_reason_codec import encode_reason_bytes
+from fisheye.shared.keypoint_origin import (
+    MANUAL,
+    MASK_DERIVED,
+    MISSING,
+    RECOVERED_HEAD,
+    keypoint_origin_codebook,
+)
 
 LEGACY_SCHEMA_NAME = "head_tail11_fins_v1"
 SCHEMA_NAME = "head_tail11_fins_v2"
@@ -54,7 +61,7 @@ RECIPE = {
     "snout_tip_estimator": SNOUT_TIP_METHOD,
     "snout_projection_tolerance_px": 1.0,
 }
-ORIGIN_CODES = {"missing": 0, "recovered_head": 1, "mask_derived": 2, "manual": 3}
+ORIGIN_CODES = keypoint_origin_codebook(MISSING, RECOVERED_HEAD, MASK_DERIVED, MANUAL)
 VISIBLE_ENDPOINT_RECIPE_ID = "recovered_head_oriented_subject_shape_visible_endpoint_tail11_v3"
 HEAD_ANCHORED_RECIPE_ID = "recovered_head_anchored_subject_shape_tail11_v4"
 HEAD_ANCHORED_RECIPE = {

@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Build and validate one digest-bound pose-model input contract."""
+"""Build and validate one digest-bound pose-model input contract.
+
+This is the only builder.  It needs evidence of what the network was actually
+fed, from exactly one source:
+
+* ``--training-runtime-receipt-relative-path``: the loader-observed receipt
+  that current training runs emit (schema v3).
+* ``--network-geometry-measurement-relative-path``: a receipt from
+  ``fisheye.utils.measure_pose_network_geometry`` for older models, whose
+  recorded ``imgsz`` is not trusted (schema v4).
+
+Copying ``imgsz`` from ``args.yaml`` is no longer supported.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +23,7 @@ import tempfile
 from typing import Sequence
 
 from fisheye.shared.pose_model_input_contract import (
-    build_historical_pose_model_input_contract,
+    build_measured_pose_model_input_contract,
     build_runtime_receipt_pose_model_input_contract,
     load_pose_model_input_contract,
 )
@@ -52,16 +64,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--training-args-relative-path", type=Path, default=Path("args.yaml")
     )
-    parser.add_argument(
+    evidence = parser.add_mutually_exclusive_group(required=True)
+    evidence.add_argument(
         "--training-runtime-receipt-relative-path",
         type=Path,
+        help="Loader-observed palette.pose_training_runtime_receipt.v2 artifact (v3).",
+    )
+    evidence.add_argument(
+        "--network-geometry-measurement-relative-path",
+        type=Path,
         help=(
-            "Loader-observed palette.pose_training_runtime_receipt.v2 artifact. "
-            "When supplied, build the v3 receipt-backed contract; otherwise build "
-            "the historical v1 contract."
+            "palette.pose_network_geometry_measurement receipt inside the model "
+            "package (v4); the network extent and runtime profiles come from it."
         ),
     )
-    parser.add_argument("--model-stride", type=int, required=True)
+    parser.add_argument(
+        "--model-stride",
+        type=int,
+        help="Required with a training runtime receipt; a measurement records its own.",
+    )
     parser.add_argument(
         "--runtime-ultralytics-version",
         action="append",
@@ -89,14 +110,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         "training_manifest_relative_path": args.training_manifest_relative_path,
         "training_report_relative_path": args.training_report_relative_path,
         "training_args_relative_path": args.training_args_relative_path,
-        "model_stride": int(args.model_stride),
         "runtime_ultralytics_versions": tuple(args.runtime_ultralytics_version),
     }
-    if args.training_runtime_receipt_relative_path is None:
-        document = build_historical_pose_model_input_contract(**common)
+    if args.network_geometry_measurement_relative_path is not None:
+        if args.model_stride is not None:
+            raise SystemExit(
+                "--model-stride is taken from the measurement receipt; do not pass it."
+            )
+        document = build_measured_pose_model_input_contract(
+            **common,
+            network_geometry_measurement_relative_path=(
+                args.network_geometry_measurement_relative_path
+            ),
+        )
     else:
+        if args.model_stride is None:
+            raise SystemExit("--model-stride is required with a training runtime receipt.")
         document = build_runtime_receipt_pose_model_input_contract(
             **common,
+            model_stride=int(args.model_stride),
             training_runtime_receipt_relative_path=(
                 args.training_runtime_receipt_relative_path
             ),

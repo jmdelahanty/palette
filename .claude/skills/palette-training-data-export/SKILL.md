@@ -114,7 +114,10 @@ campus needs auth and Jeremy's decision.
   are runs in per-recording `*_training.zarr`s. Read with `LabelRun`. Merged
   sets hold only reviewed rows, but per-recording zarrs also hold seeds and
   Jeremy's unfinished labelling: offer only `review_state = approved` runs
-  (`runs.csv`), or for 19-point runs only `training_eligible` rows.
+  (`runs.csv`), and within them only `usable_keypoints` rows. 19-point runs
+  can now carry a run review state too; an older one without it is not yet
+  reviewed. A training zarr may hold one approved run per skeleton: choose by
+  skeleton, never by the parent's `latest` or `authoritative_run`.
 - "Boxes for recording R": `recording_reads.csv`, then `read_detections`.
 - "Splines / midlines / body shape": `runs.csv` family
   `analysis/subject_shape_runs`, read with `read_shapes`. None is selected; the

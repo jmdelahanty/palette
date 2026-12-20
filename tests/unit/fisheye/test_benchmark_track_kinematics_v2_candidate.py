@@ -48,6 +48,9 @@ def _canonical_parameters() -> dict[str, object]:
         "hysteresis_low_px": None,
         "hysteresis_min_frames": None,
         "hysteresis_band_policy": "reset",
+        # track_kinematics.v2: the builder defaults used by the fixture below.
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
     }
 
 

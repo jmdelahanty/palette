@@ -70,7 +70,11 @@ def test_track_kinematics_contract_attrs_are_machine_readable() -> None:
     attrs = mod._track_kinematics_contract_attrs(
         run_type="online",
         method="track_kinematics_online_refined",
-        parameters={"fps": 30.0},
+        parameters={
+            "fps": 30.0,
+            "hysteresis_gap_policy": "reset",
+            "transition_sample_validity_policy": "require_linear_sample_valid",
+        },
         inputs={
             "refined_online_run": "refined_a",
             "stimulus_run": "stim_a",
@@ -80,9 +84,13 @@ def test_track_kinematics_contract_attrs_are_machine_readable() -> None:
 
     assert attrs["schema_id"] == "analysis.track_kinematics_runs"
     assert attrs["schema_version"] == 1
-    assert attrs["method_version"] == "track_kinematics.v1"
+    assert attrs["method_version"] == "track_kinematics.v2"
     assert attrs["row_axis"] == "track_samples"
-    assert attrs["parameters"] == {"fps": 30.0}
+    assert attrs["parameters"] == {
+        "fps": 30.0,
+        "hysteresis_gap_policy": "reset",
+        "transition_sample_validity_policy": "require_linear_sample_valid",
+    }
     assert attrs["source_refs"] == {
         "source_refined_online_path": "refined_online_runs/refined_a",
         "source_stimulus_path": "analysis/stimulus_runs/stim_a",
@@ -458,8 +466,17 @@ def test_save_track_kinematics_tracks_persists_turning_arrays() -> None:
     ]
     assert (
         subgroup.attrs["transition_validity_schema_id"]
-        == "palette.track_transition_validity.v1"
+        == "palette.track_transition_validity.v2"
     )
+    assert subgroup.attrs["transition_reason_codes"] == {
+        "0": "ok",
+        "1": "first_sample",
+        "2": "frame_gap",
+        "3": "nonpositive_dt",
+        "4": "position_nan",
+        "5": "teleport",
+        "6": "sample_invalid",
+    }
     assert (
         subgroup.attrs["sample_validity_schema_id"]
         == "palette.track_sample_validity.v1"

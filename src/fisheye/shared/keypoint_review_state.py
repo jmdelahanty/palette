@@ -22,14 +22,38 @@ use the same four words, with ``pending`` written when a run is created.
 
 ``scripts/check_keypoint_review_vocabulary.py`` keeps writes of the status
 attribute inside this module and stops new copies of the state list.
+
+Review records; selection is separate
+-------------------------------------
+
+Setting a review state records how a person judged one run. Selecting the run
+a recording uses (``authoritative_run``, the ``keypoint_review_status_latest``
+slot) is a second job. A training zarr may hold several approved runs, one per
+skeleton, so a review in a training zarr records the review and sets no
+selector (``review_selects_recording_run``). Analysis zarrs keep their single
+selected run.
+
+Crop anchoring
+--------------
+
+What the keypoint editor allows depends on one property of the data: whether
+the run's crops are *anchored*, meaning each crop row has a full-frame
+position and the archive declares its full-frame size. ``crop_anchoring``
+decides this in one place; no behaviour may branch on a schema id, a skeleton
+or a point count instead.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
+from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 KEYPOINT_REVIEW_STATUS_ATTR = "keypoint_review_status"
+# Single slot on ``refined_keypoints_runs`` naming the run reviewed last.
+KEYPOINT_REVIEW_STATUS_LATEST_ATTR = "keypoint_review_status_latest"
 
 PENDING = "pending"
 NEEDS_REVIEW = "needs_review"
@@ -71,3 +95,174 @@ def write_keypoint_review_status(
     stored = dict(payload)
     attrs[KEYPOINT_REVIEW_STATUS_ATTR] = stored
     return stored
+
+
+ANCHORED = "anchored"
+UNANCHORED = "unanchored"
+CROP_ANCHORINGS: tuple[str, ...] = (ANCHORED, UNANCHORED)
+
+# Crop ``frame_index_domain`` values whose frame indices are not acquisition
+# frames. Rows in such a crop cannot be placed in a camera frame.
+NON_ACQUISITION_FRAME_INDEX_DOMAINS = frozenset({"legacy_training_sample_row"})
+
+_ROOT_WIDTH_ATTRS = (
+    "width",
+    "video_width",
+    "palette_video_width",
+    "source_full_width",
+    "source_video_width",
+)
+_ROOT_HEIGHT_ATTRS = (
+    "height",
+    "video_height",
+    "palette_video_height",
+    "source_full_height",
+    "source_video_height",
+)
+
+
+def _positive_int(value: object) -> int | None:
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _first_positive_attr(attrs: Mapping[str, Any], names: tuple[str, ...]) -> int | None:
+    for name in names:
+        number = _positive_int(attrs.get(name))
+        if number is not None:
+            return number
+    return None
+
+
+def declared_full_frame_size_parts(root: Any) -> tuple[int | None, int | None]:
+    """Return the archive's declared full-frame ``(height, width)``; None where undeclared.
+
+    The sources, in order: ``raw_video/images_full``; the root size attributes;
+    ``raw_video`` ``original_resolution``; ``raw_video/images_ds``.
+    """
+
+    raw = root.get("raw_video")
+    if raw is not None and "images_full" in raw:
+        full = raw["images_full"]
+        return int(full.shape[1]), int(full.shape[2])
+
+    width = _first_positive_attr(root.attrs, _ROOT_WIDTH_ATTRS)
+    height = _first_positive_attr(root.attrs, _ROOT_HEIGHT_ATTRS)
+    if raw is not None:
+        resolution = raw.attrs.get("original_resolution")
+        if isinstance(resolution, (list, tuple, np.ndarray)) and len(resolution) == 2:
+            if height is None:
+                height = _positive_int(resolution[0])
+            if width is None:
+                width = _positive_int(resolution[1])
+        if "images_ds" in raw and (height is None or width is None):
+            images_ds = raw["images_ds"]
+            if height is None:
+                height = _positive_int(images_ds.shape[1])
+            if width is None:
+                width = _positive_int(images_ds.shape[2])
+    return height, width
+
+
+def declared_full_frame_dimensions(root: Any) -> tuple[int, int] | None:
+    """Return the declared full-frame ``(height, width)``, or None unless both are declared."""
+
+    height, width = declared_full_frame_size_parts(root)
+    if height is None or width is None:
+        return None
+    return int(height), int(width)
+
+
+def crop_anchoring_gaps(root: Any, crop: Any) -> tuple[str, ...]:
+    """Return why ``crop`` is not anchored; empty when it is anchored."""
+
+    gaps: list[str] = []
+    if "roi_coordinates_full" not in crop:
+        gaps.append("missing roi_coordinates_full")
+    elif "frame_indices" not in crop:
+        gaps.append("missing frame_indices")
+    else:
+        rows = int(crop["frame_indices"].shape[0])
+        shape = tuple(crop["roi_coordinates_full"].shape)
+        # One xy origin per row: (n, 2) in every stored run; (n, K, 2) per-point
+        # origins are accepted because the editor broadcasts either form.
+        if len(shape) not in (2, 3) or shape[0] != rows or shape[-1] != 2:
+            gaps.append(
+                f"roi_coordinates_full shape {shape} does not give one xy origin"
+                f" for each of {rows} rows"
+            )
+    domain = crop.attrs.get("frame_index_domain")
+    if domain in NON_ACQUISITION_FRAME_INDEX_DOMAINS:
+        gaps.append(f"frame_index_domain {domain!r} is not acquisition frames")
+    if declared_full_frame_dimensions(root) is None:
+        gaps.append("archive declares no full-frame size")
+    return tuple(gaps)
+
+
+def crop_anchoring(root: Any, crop: Any) -> str:
+    """Return ``"anchored"`` or ``"unanchored"`` for a crop run.
+
+    A crop is anchored when it has ``roi_coordinates_full`` with an xy origin
+    for each of its n rows (shape (n, 2)),
+    its frame indices are acquisition frames, and the archive declares its
+    full-frame size. Everything else is unanchored.
+    """
+
+    return UNANCHORED if crop_anchoring_gaps(root, crop) else ANCHORED
+
+
+ZARR_USES = ("analysis", "training")
+
+
+def infer_zarr_use(root: Any, zarr_path: object = None) -> str | None:
+    """Return ``"analysis"``, ``"training"`` or None for an archive.
+
+    The root's ``zarr_use`` or ``zarr_purpose`` attribute decides; otherwise
+    the file name (``*_analysis.zarr``, ``*_training.zarr``).
+    """
+
+    attrs = getattr(root, "attrs", None) or {}
+    for key in ("zarr_use", "zarr_purpose"):
+        value = attrs.get(key)
+        text = str(value).strip().lower() if value is not None else ""
+        if text in ZARR_USES:
+            return text
+    if zarr_path is not None:
+        name = Path(str(zarr_path)).name.lower()
+        if name.endswith("_analysis.zarr"):
+            return "analysis"
+        if name.endswith("_training.zarr"):
+            return "training"
+    return None
+
+
+def review_selects_recording_run(root: Any, zarr_path: object = None) -> bool:
+    """Whether a review of a run in this archive may set a single-run selector.
+
+    False for training zarrs: they may hold several approved runs (one per
+    skeleton), and consumers choose by skeleton and review state, not by slot.
+    """
+
+    return infer_zarr_use(root, zarr_path) != "training"
+
+
+def record_keypoint_review_status_latest(
+    parent_attrs: MutableMapping[str, Any],
+    run_name: str,
+    *,
+    root: Any,
+    zarr_path: object = None,
+) -> bool:
+    """Point ``keypoint_review_status_latest`` at ``run_name`` unless the archive is a training zarr.
+
+    Returns True when the slot was written. ``parent_attrs`` may be the zarr
+    attributes or a dict the caller writes back.
+    """
+
+    if not review_selects_recording_run(root, zarr_path):
+        return False
+    parent_attrs[KEYPOINT_REVIEW_STATUS_LATEST_ATTR] = str(run_name)
+    return True

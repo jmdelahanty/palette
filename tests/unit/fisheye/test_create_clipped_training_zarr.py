@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 import zarr
 
+from fisheye.shared.zarr.training_image_storage import validate_training_image_transform
 from fisheye.utils.build_recording_frame_index import build_recording_frame_index
 from fisheye.utils.create_clipped_training_zarr import (
     ClippedTrainingOptions,
@@ -152,6 +153,8 @@ def test_create_clipped_training_zarr_writes_source_map_and_copies_compatible_de
             copy_existing_detections_from=source_zarr,
             require_dish_mask=True,
             write_manifest=True,
+            # The toy frames are 4x6; a stored image keeps those proportions.
+            downsample_size=(2, 3),
         ),
     )
 
@@ -161,6 +164,17 @@ def test_create_clipped_training_zarr_writes_source_map_and_copies_compatible_de
     root = zarr.open_group(str(output_zarr), mode="r")
     assert root.attrs["zarr_purpose"] == "training"
     assert root["raw_video"]["images_full"].shape == (3, 4, 6)
+    assert root["raw_video"]["images_ds"].shape == (3, 2, 3)
+    # The resize is recorded as a v1 direct resize on the group and the array.
+    transform = dict(root["raw_video"].attrs["downsample_transform"])
+    assert transform == dict(
+        root["raw_video"]["images_ds"].attrs["source_to_stored_transform"]
+    )
+    assert validate_training_image_transform(transform) == "v1"
+    assert transform["mode"] == "direct_resize"
+    assert transform["source_shape_hw"] == [4, 6]
+    assert transform["stored_shape_hw"] == [2, 3]
+    assert transform["interpolation"] == "opencv_INTER_AREA"
     assert root["raw_video"]["original_frame_indices"][:].tolist() == [0, 2, 4]
     assert root["analysis_metadata"].attrs["dish_mask"]["type"] == "circle"
     assert root["analysis_metadata"].attrs["dish_mask_scope"] == "recording_camera"
@@ -214,6 +228,7 @@ def test_create_clipped_training_zarr_can_copy_metadata_without_detection_groups
             max_frames=2,
             copy_analysis_metadata_from=source_zarr,
             require_dish_mask=True,
+            downsample_size=(2, 3),
         ),
     )
 
@@ -239,6 +254,39 @@ def test_create_clipped_training_zarr_require_dish_mask_fails_before_write_witho
         )
 
     assert not output_zarr.exists()
+
+
+def test_create_clipped_training_zarr_refuses_to_stretch_a_non_square_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recording_dir = tmp_path / "rec_a"
+    _write_clipped_recording(recording_dir)
+    output_zarr = tmp_path / "rec_a_clipped_training.zarr"
+    output_zarr.mkdir()
+    (output_zarr / "keep.txt").write_text("existing output")
+    monkeypatch.setattr("fisheye.utils.create_clipped_training_zarr._decode_clip_frames", _fake_decode)
+
+    # 4x6 frames into the default 640x640 would change their proportions.
+    with pytest.raises(ValueError, match="would stretch a 4x6"):
+        create_clipped_training_zarr(
+            recording_dir,
+            output_zarr=output_zarr,
+            options=ClippedTrainingOptions(frame_step=2, overwrite=True),
+        )
+    # Refused before the existing output was removed.
+    assert (output_zarr / "keep.txt").read_text() == "existing output"
+
+    # Without a downsampled image there is nothing to stretch.
+    result = create_clipped_training_zarr(
+        recording_dir,
+        output_zarr=output_zarr,
+        options=ClippedTrainingOptions(frame_step=2, overwrite=True, write_images_ds=False),
+    )
+    assert result["status"] == "ok"
+    root = zarr.open_group(str(output_zarr), mode="r")
+    assert "images_ds" not in root["raw_video"]
+    assert "downsample_transform" not in root["raw_video"].attrs
 
 
 def test_create_clipped_training_zarr_dry_run_does_not_write(tmp_path: Path) -> None:

@@ -379,10 +379,13 @@ Implemented in `fisheye.utils.promote_analysis_detect_to_training`:
     `raw_video/images_full`. If the target training Zarr does not already have
     `images_full`, clipped promotion creates it from the decoded source-frame
     luma shape.
-  - Clipped appends are grouped by source clip. The backend prefers one
-    sequential PyNvVideoCodec luma decode pass per clip, falls back to OpenCV
-    random access if PyNvVideoCodec is unavailable, resizes output image arrays
-    once for the append batch, and keeps `raw_video/images_full` populated.
+  - Clipped appends are grouped by source clip. The backend makes one
+    sequential PyNvVideoCodec luma decode pass per clip, resizes output image
+    arrays once for the append batch, and keeps `raw_video/images_full`
+    populated. There is no second decoder: if PyNvVideoCodec cannot decode the
+    clip, promotion fails, the image arrays return to their earlier length and
+    no rows are written. (Until 2026-12-19 it fell back to OpenCV random
+    access, whose pixels can differ from the rig's.)
     This is intentional because later crop, keypoint, and segmentation
     workflows need a high-resolution source image without re-decoding the
     original video.
