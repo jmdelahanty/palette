@@ -18,6 +18,7 @@ from ..shared.mask_geometry import mask_pixel_centroid as _mask_pixel_centroid
 from ..shared.mask_geometry import (
     select_component_near_point as _select_component_near_point,
 )
+from .subject_mask_finalization import default_eyes_union_policy
 
 EYES_UNION_ASSIGNMENT_METHOD = "subject_eyes_union_keypoint_assignment_v1"
 # Component-based assignment: connected components of the cleaned union are
@@ -27,13 +28,26 @@ EYES_UNION_ASSIGNMENT_METHODS = (
     EYES_UNION_ASSIGNMENT_METHOD,
     EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
 )
-# Two components count as two eyes only when the smaller has at least this
-# fraction of the larger one's area; otherwise the smaller one is debris and
-# the larger one is a merged eye pair.  Measured eye pairs are near 1:1
-# (about 150-160 px each on the 2026-08-06 sleepyfish crops) while the second
-# component kept by the eyes_union policy on debris rows is a few pixels, so
-# 0.30 sits far from both populations.
+# Two components whose smaller one has less than this fraction of the larger
+# one's area are still kept whole as the two eyes (the small one is usually the
+# visible part of an eye whose partner is truly absent or occluded); the row is
+# tagged ``eye_pair_small_component_kept_whole`` and the small eye is left to
+# the downstream minimum-supported-area rule.  Measured eye pairs are near 1:1
+# (about 150-160 px each on the 2026-08-06 sleepyfish crops).
 DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO = 0.30
+# Components smaller than this are debris and never become an eye.  It equals
+# the connectivity floor the finalizer's eyes_union policy already applies
+# upstream (``default_eyes_union_policy().min_component_area_px``), so in
+# production it only matters for direct callers.
+DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX = int(
+    default_eyes_union_policy().min_component_area_px
+)
+# Left/right naming refuses a row when the absolute cosine between the
+# component-centroid axis and the eye-keypoint axis is below this value: the
+# keypoints then sit nearly along the line through both components' centroids'
+# perpendicular, and which component is "left" is decided by noise.  0.2 is the
+# cut-off of the colleague's whole-component rule (PR #570), about 78 degrees.
+DEFAULT_LABEL_MINIMUM_ABS_COSINE = 0.2
 MIDLINE_AXIS_SOURCE_ORDER = (
     "swim_bladder_mask_centroid_to_union_centroid",
     "swim_bladder_keypoint_to_eye_keypoint_midpoint",
@@ -838,6 +852,7 @@ def eye_assignment_method_parameters(
     method: str,
     *,
     minimum_pair_area_ratio: float = DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO,
+    label_minimum_abs_cosine: float = DEFAULT_LABEL_MINIMUM_ABS_COSINE,
 ) -> dict[str, object]:
     """Return the effective scientific parameters recorded for ``method``.
 
@@ -855,14 +870,21 @@ def eye_assignment_method_parameters(
     ratio = float(minimum_pair_area_ratio)
     if not np.isfinite(ratio) or not 0.0 < ratio <= 1.0:
         raise ValueError("minimum_pair_area_ratio must be in (0, 1].")
+    cosine = float(label_minimum_abs_cosine)
+    if not np.isfinite(cosine) or not 0.0 <= cosine < 1.0:
+        raise ValueError("label_minimum_abs_cosine must be in [0, 1).")
     return {
         "component_connectivity": 8,
+        "minimum_component_area_px": DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX,
         "minimum_pair_area_ratio": ratio,
+        "pair_below_minimum_area_ratio": "keep_both_components_whole_and_tag",
         "single_component_split": "body_midline_through_component_pixel_centroid",
         "midline_axis_source_order": list(MIDLINE_AXIS_SOURCE_ORDER),
         "left_right_label_source": (
-            "eye_keypoint_labels_min_total_keypoint_to_component_centroid_distance"
+            "sign_of_cosine_between_component_centroid_axis_and_eye_keypoint_axis"
         ),
+        "left_right_label_minimum_abs_cosine": cosine,
+        "label_below_minimum_abs_cosine": "fail_row_ambiguous_component_naming",
         "label_geometry_check": (
             "left_axis(swim_bladder_mask_forward)_side_of_eye_left_component"
         ),
@@ -885,6 +907,7 @@ def assign_eyes_union_components_to_lr(
     swim_bladder_masks: np.ndarray | None = None,
     swim_bladder_keypoint_index: int | None = None,
     minimum_pair_area_ratio: float = DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO,
+    label_minimum_abs_cosine: float = DEFAULT_LABEL_MINIMUM_ABS_COSINE,
     measure_ellipses: bool = True,
     minimum_component_area_px_by_name: Mapping[str, int] | None = None,
 ) -> EyesUnionAssignmentResult:
@@ -892,10 +915,14 @@ def assign_eyes_union_components_to_lr(
 
     Method ``subject_eyes_union_component_assignment_v1``:
 
-    * Two components whose smaller area is at least ``minimum_pair_area_ratio``
-      of the larger are the two eyes, used unchanged.
-    * Otherwise the largest component is a merged eye pair (any smaller
-      component is discarded as debris and tagged) and is split along the body
+    * Components below ``DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX`` are debris
+      (tagged ``eyes_union_debris_discarded``).  Of the rest, the two largest
+      are the two eyes, kept whole; extra components are dropped and tagged.
+      When the smaller of the two has less than ``minimum_pair_area_ratio`` of
+      the larger's area it is still kept whole (tag
+      ``eye_pair_small_component_kept_whole``) and left to the
+      ``minimum_component_area_px_by_name`` support rule.
+    * A single component is a merged eye pair and is split along the body
       midline through its pixel centroid.  The midline direction comes from the
       swim-bladder mask centroid to the union centroid when a swim-bladder mask
       is supplied and non-empty for the row; otherwise from the swim-bladder
@@ -903,8 +930,10 @@ def assign_eyes_union_components_to_lr(
       otherwise perpendicular to the eye-keypoint pair.  The row is tagged with
       the axis source used.
     * Eye keypoint positions are used only for the discrete left/right choice:
-      the pairing of the two components with the ``eye_left``/``eye_right``
-      keypoints that has the smaller total keypoint-to-centroid distance.
+      the sign of the cosine between the component-centroid axis (first minus
+      second) and the eye-keypoint axis (left minus right).  When its absolute
+      value is below ``label_minimum_abs_cosine`` (or either axis is
+      degenerate) the row fails with ``failed_ambiguous_component_naming``.
 
     Rows without usable eye keypoints keep the keypoint-distance method's
     failure statuses and tags.  ``assignment_metrics`` carries per-row
@@ -915,8 +944,11 @@ def assign_eyes_union_components_to_lr(
     parameters = eye_assignment_method_parameters(
         EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
         minimum_pair_area_ratio=minimum_pair_area_ratio,
+        label_minimum_abs_cosine=label_minimum_abs_cosine,
     )
     ratio = float(parameters["minimum_pair_area_ratio"])
+    minimum_abs_cosine = float(parameters["left_right_label_minimum_abs_cosine"])
+    minimum_component_area = int(parameters["minimum_component_area_px"])
     union = np.asarray(union_masks, dtype=np.uint8)
     if union.ndim != 3:
         raise ValueError(
@@ -1007,6 +1039,9 @@ def assign_eyes_union_components_to_lr(
         "split_mode": np.zeros((total_rows,), dtype=np.int8),
         "midline_axis_source": np.zeros((total_rows,), dtype=np.int8),
         "label_geometry_disagree": np.zeros((total_rows,), dtype=bool),
+        "label_axis_abs_cosine": np.full((total_rows,), np.nan, dtype=np.float32),
+        "small_component_kept_whole": np.zeros((total_rows,), dtype=bool),
+        "label_ambiguous": np.zeros((total_rows,), dtype=bool),
     }
 
     union_bool = union > 0
@@ -1038,25 +1073,29 @@ def assign_eyes_union_components_to_lr(
             eye_right_kp = right_points[row_idx]
             labels, component_count = _connected_component_labels(union_bool[row_idx])
             areas = np.bincount(labels.reshape(-1), minlength=component_count + 1)[1:]
+            kept_labels = np.flatnonzero(areas >= minimum_component_area) + 1
+            if int(kept_labels.size) < component_count:
+                tags.append("eyes_union_debris_discarded")
+            if int(kept_labels.size) == 0:
+                # Only sub-floor debris: split the largest fragment as before.
+                kept_labels = np.asarray([int(np.argmax(areas)) + 1])
             # Largest first; ties keep the lower label (stable sort).
-            order = np.argsort(-areas, kind="stable") + 1
-            if component_count > 2:
+            order = kept_labels[np.argsort(-areas[kept_labels - 1], kind="stable")]
+            if int(order.size) > 2:
                 tags.append("eyes_union_extra_components_ignored")
-            two_eyes = bool(
-                component_count >= 2
-                and float(areas[order[1] - 1]) >= ratio * float(areas[order[0] - 1])
-            )
+            two_eyes = bool(order.size >= 2)
             if two_eyes:
                 first = labels == int(order[0])
                 second = labels == int(order[1])
+                if float(areas[order[1] - 1]) < ratio * float(areas[order[0] - 1]):
+                    metrics["small_component_kept_whole"][row_idx] = True
+                    tags.append("eye_pair_small_component_kept_whole")
                 reference_xy = 0.5 * (
                     _mask_pixel_centroid(first).astype(np.float64)
                     + _mask_pixel_centroid(second).astype(np.float64)
                 )
             else:
                 merged = labels == int(order[0])
-                if component_count >= 2:
-                    tags.append("eyes_union_debris_discarded")
                 reference_xy = _mask_pixel_centroid(merged).astype(np.float64)
 
             mask_forward: np.ndarray | None = None
@@ -1120,15 +1159,27 @@ def assign_eyes_union_components_to_lr(
                 phase_start = time.perf_counter()
                 c_first = _mask_pixel_centroid(first).astype(np.float64)
                 c_second = _mask_pixel_centroid(second).astype(np.float64)
-                d_same = float(
-                    np.linalg.norm(c_first - eye_left_kp)
-                    + np.linalg.norm(c_second - eye_right_kp)
+                component_axis = c_first - c_second
+                keypoint_axis = eye_left_kp - eye_right_kp
+                norms = float(np.linalg.norm(component_axis)) * float(
+                    np.linalg.norm(keypoint_axis)
                 )
-                d_swap = float(
-                    np.linalg.norm(c_second - eye_left_kp)
-                    + np.linalg.norm(c_first - eye_right_kp)
+                cosine = (
+                    float(np.dot(component_axis, keypoint_axis)) / norms
+                    if np.isfinite(norms) and norms > _AXIS_EPS
+                    else float("nan")
                 )
-                if d_same <= d_swap:
+                metrics["label_axis_abs_cosine"][row_idx] = np.float32(abs(cosine))
+                if not np.isfinite(cosine) or abs(cosine) < minimum_abs_cosine:
+                    metrics["label_ambiguous"][row_idx] = True
+                    tags.append("ambiguous_component_naming")
+                    status = "failed_ambiguous_component_naming"
+                    split_ok = False
+                _add_phase(phase_seconds, "label_components", phase_start)
+
+            if split_ok:
+                phase_start = time.perf_counter()
+                if cosine > 0.0:
                     selected_left, selected_right = first, second
                     c_left, c_right = c_first, c_second
                 else:
@@ -1275,6 +1326,12 @@ def assign_eyes_union_components_to_lr(
         "label_geometry_disagree_rows": int(
             np.count_nonzero(metrics["label_geometry_disagree"])
         ),
+        "small_component_kept_whole_rows": int(
+            np.count_nonzero(metrics["small_component_kept_whole"])
+        ),
+        "ambiguous_component_naming_rows": int(
+            np.count_nonzero(metrics["label_ambiguous"])
+        ),
         "swim_bladder_masks_supplied": bladder_masks is not None,
         "swim_bladder_keypoint_index": bladder_kp_idx,
         "ellipse_measurement_requested": bool(measure_ellipses),
@@ -1301,7 +1358,9 @@ def assign_eyes_union_components_to_lr(
 
 
 __all__ = [
+    "DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX",
     "DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO",
+    "DEFAULT_LABEL_MINIMUM_ABS_COSINE",
     "EYE_COMPONENTS",
     "EYES_UNION_ASSIGNMENT_METHOD",
     "EYES_UNION_ASSIGNMENT_METHODS",

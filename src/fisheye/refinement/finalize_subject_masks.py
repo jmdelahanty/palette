@@ -33,8 +33,9 @@ from ..shared.zarr.refined_keypoint_manifest import (
     refined_keypoint_source_bindings_from_manifest,
 )
 from ..pose.schema import (
+    canonicalize_keypoint_label,
+    resolve_keypoint_labels_from_attrs,
     resolve_required_keypoint_indices,
-    resolve_required_keypoint_indices_from_attrs,
 )
 from ..shared.json_safety import json_attr_safe
 from ..shared.keypoint_success_authority import (
@@ -879,6 +880,7 @@ class _EyeAssignmentContext:
     canonical_coordinate_surfaces: BoundKeypointCoordinateSurfaces | None = None
     assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
     swim_bladder_keypoint_index: int | None = None
+    swim_bladder_keypoint_unavailable_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2570,37 +2572,45 @@ def _normalize_eye_assignment_method(value: object) -> str:
 
 def _resolve_optional_swim_bladder_keypoint_index(
     kp_group: Any, keypoint_run_name: str
-) -> int | None:
-    """Resolve the swim-bladder keypoint label, or ``None`` when absent.
+) -> tuple[int | None, str | None]:
+    """Resolve the swim-bladder keypoint label for the midline axis fallback.
 
     Used only by the component eye-assignment method, as the second midline
     axis source for rows whose union is one merged blob and whose finalized
-    swim-bladder mask is empty.
+    swim-bladder mask is empty.  Returns ``(index, None)`` or, when the
+    keypoint run has no usable swim-bladder label, ``(None, reason)``; the
+    reason is recorded in the assignment summary and the affected rows carry
+    the ``midline_axis_eye_keypoint_pair`` tag.  Only an absent run, an absent
+    ``keypoints_roi``, absent labels or an absent ``swim_bladder`` label falls
+    back; parsing errors propagate.
     """
 
     if kp_group is None:
-        return None
-    try:
-        keypoints_roi = kp_group.get("keypoints_roi")
-        keypoint_count = int(keypoints_roi.shape[1])
-        source_bindings = kp_group.attrs.get("source_bindings")
-        if isinstance(source_bindings, Mapping):
-            resolved = resolve_required_keypoint_indices(
-                refined_keypoint_source_bindings_from_manifest(
-                    source_bindings
-                ).skeleton_semantics["keypoint_labels"],
-                ("swim_bladder",),
-                keypoint_count=keypoint_count,
-            )
-        else:
-            resolved = resolve_required_keypoint_indices_from_attrs(
-                kp_group.attrs,
-                ("swim_bladder",),
-                keypoint_count=keypoint_count,
-            )
-    except Exception:
-        return None
-    return int(resolved["swim_bladder"])
+        return None, "assignment_keypoint_run_unavailable"
+    keypoints_roi = kp_group.get("keypoints_roi")
+    if keypoints_roi is None or len(getattr(keypoints_roi, "shape", ())) < 2:
+        return None, "keypoints_roi_unavailable"
+    keypoint_count = int(keypoints_roi.shape[1])
+    source_bindings = kp_group.attrs.get("source_bindings")
+    # Parsing errors (a malformed digest-bound manifest, a label/count
+    # mismatch) propagate; only an absent swim_bladder label falls back.
+    labels = (
+        refined_keypoint_source_bindings_from_manifest(source_bindings).skeleton_semantics[
+            "keypoint_labels"
+        ]
+        if isinstance(source_bindings, Mapping)
+        else resolve_keypoint_labels_from_attrs(
+            kp_group.attrs, keypoint_count=keypoint_count
+        )
+    )
+    if not labels:
+        return None, "keypoint_labels_unavailable"
+    if "swim_bladder" not in {canonicalize_keypoint_label(label) for label in labels}:
+        return None, "swim_bladder_keypoint_label_absent"
+    resolved = resolve_required_keypoint_indices(
+        labels, ("swim_bladder",), keypoint_count=keypoint_count
+    )
+    return int(resolved["swim_bladder"]), None
 
 
 def _resolve_eye_assignment_context(
@@ -2626,14 +2636,16 @@ def _resolve_eye_assignment_context(
             if context.canonical_coordinate_surfaces is not None
             else root[context.keypoint_group_name][context.keypoint_run_name]
         )
-    except Exception:
+    except KeyError:
         kp_group = None
+    bladder_index, unavailable_reason = _resolve_optional_swim_bladder_keypoint_index(
+        kp_group, context.keypoint_run_name
+    )
     return replace(
         context,
         assignment_method=method,
-        swim_bladder_keypoint_index=_resolve_optional_swim_bladder_keypoint_index(
-            kp_group, context.keypoint_run_name
-        ),
+        swim_bladder_keypoint_index=bladder_index,
+        swim_bladder_keypoint_unavailable_reason=unavailable_reason,
     )
 
 
@@ -2810,6 +2822,10 @@ def _assign_finalized_eyes_union_rows(
         context.row_identity_summary.get("row_identity_check", "unknown")
     )
     summary["assignment_keypoint_contract"] = ASSIGNMENT_KEYPOINT_CONTRACT_VALUE
+    if context.assignment_method == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD:
+        summary["swim_bladder_keypoint_unavailable_reason"] = (
+            context.swim_bladder_keypoint_unavailable_reason
+        )
 
     reason_labels_by_component: dict[str, np.ndarray] = {}
     masks: dict[str, np.ndarray] = {}
@@ -2915,7 +2931,11 @@ def _merge_assignment_summary(
         existing = target.setdefault("assignment_parameters", parameters)
         if existing != parameters:
             raise RuntimeError("Eye-assignment chunks disagree on assignment_parameters.")
-        for key in ("swim_bladder_masks_supplied", "swim_bladder_keypoint_index"):
+        for key in (
+            "swim_bladder_masks_supplied",
+            "swim_bladder_keypoint_index",
+            "swim_bladder_keypoint_unavailable_reason",
+        ):
             value = chunk_summary.get(key)
             if key in target and target[key] != value:
                 raise RuntimeError(f"Eye-assignment chunks disagree on {key}.")
@@ -2927,10 +2947,13 @@ def _merge_assignment_summary(
         for item_key, item_value in dict(chunk_summary.get(key) or {}).items():
             merged[str(item_key)] = int(merged.get(str(item_key), 0)) + int(item_value)
         target[key] = merged
-    if "label_geometry_disagree_rows" in chunk_summary:
-        target["label_geometry_disagree_rows"] = int(
-            target.get("label_geometry_disagree_rows") or 0
-        ) + int(chunk_summary.get("label_geometry_disagree_rows") or 0)
+    for key in (
+        "label_geometry_disagree_rows",
+        "small_component_kept_whole_rows",
+        "ambiguous_component_naming_rows",
+    ):
+        if key in chunk_summary:
+            target[key] = int(target.get(key) or 0) + int(chunk_summary.get(key) or 0)
     return target
 
 

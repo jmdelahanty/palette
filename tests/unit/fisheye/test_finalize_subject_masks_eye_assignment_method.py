@@ -173,6 +173,48 @@ def test_component_eye_assignment_without_swim_bladder_uses_keypoint_axis(monkey
     assert summary["midline_axis_source_rows"]["midline_axis_keypoint_heading"] == 2
     no_tags = str(read_reason_labels(no_bladder["components"]["eye_left"])[0]).split("|")
     assert "midline_axis_keypoint_heading" in no_tags
+    # The swim-bladder keypoint label resolved, so no fallback is recorded.
+    assert summary["swim_bladder_keypoint_index"] is not None
+    assert summary["swim_bladder_keypoint_unavailable_reason"] is None
+    assert summary["small_component_kept_whole_rows"] == 0
+    assert summary["ambiguous_component_naming_rows"] == 0
+
+
+class _FakeKeypointGroup:
+    def __init__(self, labels, *, source_bindings=None, keypoints=True):
+        self._labels = labels
+        self.attrs = {"keypoint_labels": list(labels)}
+        if source_bindings is not None:
+            self.attrs["source_bindings"] = source_bindings
+        self._keypoints = (
+            np.zeros((2, len(labels), 2), dtype=np.float32) if keypoints else None
+        )
+
+    def get(self, name):
+        return self._keypoints if name == "keypoints_roi" else None
+
+
+def test_swim_bladder_keypoint_fallback_is_narrow_and_recorded() -> None:
+    resolve = mod._resolve_optional_swim_bladder_keypoint_index
+    labels = ["swim_bladder", "eye_left", "eye_right"]
+    assert resolve(_FakeKeypointGroup(labels), "kp") == (0, None)
+    assert resolve(None, "kp") == (None, "assignment_keypoint_run_unavailable")
+    assert resolve(_FakeKeypointGroup(labels, keypoints=False), "kp") == (
+        None,
+        "keypoints_roi_unavailable",
+    )
+    assert resolve(_FakeKeypointGroup(["eye_left", "eye_right"]), "kp") == (
+        None,
+        "swim_bladder_keypoint_label_absent",
+    )
+    # A malformed digest-bound source binding or a label/count mismatch is an
+    # error, not a silent fallback (previously ``except Exception``).
+    with pytest.raises((TypeError, KeyError, ValueError)):
+        resolve(_FakeKeypointGroup(labels, source_bindings={"not": "a manifest"}), "kp")
+    mismatched = _FakeKeypointGroup(labels)
+    mismatched._keypoints = np.zeros((2, 5, 2), dtype=np.float32)
+    with pytest.raises(ValueError, match="does not match"):
+        resolve(mismatched, "kp")
 
 
 def test_component_eye_assignment_process_shards_match_serial(monkeypatch, tmp_path: Path) -> None:

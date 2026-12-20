@@ -222,17 +222,49 @@ def test_component_assignment_splits_merged_blob_along_bladder_midline() -> None
     assert result.summary["midline_axis_source_rows"]["midline_axis_swim_bladder_mask"] == 2
 
 
-def test_component_assignment_discards_small_debris_and_splits_main_blob() -> None:
+def test_component_assignment_keeps_small_second_component_whole() -> None:
+    """Changed 2026-12-20 (#570 rule): a small second component is an eye.
+
+    It used to be discarded as debris with the large blob split along the
+    midline, which halves a real eye whenever the other eye is truly absent.
+    Now both components stay whole, the row is tagged and counted, and the
+    small eye is left to the minimum-supported-area rule.
+    """
+
     merged = fx.merged_eye_union()
-    with_debris = merged.copy()
-    with_debris[10:12, 90:93] = True  # 6 px, well below 30% of the eye blob.
-    two_with_debris = fx.two_eye_union()
-    two_with_debris[10:12, 90:93] = True
+    fragment = np.zeros_like(merged)
+    fragment[10:12, 90:93] = True  # 6 px: above the 4 px floor, under 30%.
+    two_with_fragment = fx.two_eye_union() | fragment
     result = _assign(
-        fx.stack(with_debris, two_with_debris),
+        fx.stack(merged | fragment, two_with_fragment),
         np.stack([fx.KEYPOINTS_NEAR, fx.KEYPOINTS_NEAR]),
     )
 
+    left = result.masks["eye_left"][0].astype(bool)
+    right = result.masks["eye_right"][0].astype(bool)
+    assert {int(left.sum()), int(right.sum())} == {int(merged.sum()), 6}
+    np.testing.assert_array_equal(left | right, merged | fragment)
+    tags = _tags(result, 0)
+    assert "eye_pair_small_component_kept_whole" in tags
+    assert "split_by_eye_components" in tags
+    assert "split_by_body_midline" not in tags
+    assert "eyes_union_debris_discarded" not in tags
+    assert result.assignment_metrics["small_component_kept_whole"].tolist() == [True, False]
+    assert result.summary["small_component_kept_whole_rows"] == 1
+    # Three components: the two eyes stay whole, the third is ignored.
+    np.testing.assert_array_equal(result.masks["eye_left"][1].astype(bool), _TRUE_LEFT)
+    np.testing.assert_array_equal(result.masks["eye_right"][1].astype(bool), _TRUE_RIGHT)
+    assert "eyes_union_extra_components_ignored" in _tags(result, 1)
+    assert "split_by_eye_components" in _tags(result, 1)
+
+
+def test_component_below_connectivity_floor_is_debris_and_blob_is_split() -> None:
+    """A fragment under the finalizer's 4 px eyes_union floor never becomes an eye."""
+
+    merged = fx.merged_eye_union()
+    speck = np.zeros_like(merged)
+    speck[10, 90:93] = True  # 3 px
+    result = _assign(fx.stack(merged | speck), np.stack([fx.KEYPOINTS_NEAR]))
     left = result.masks["eye_left"][0].astype(bool)
     right = result.masks["eye_right"][0].astype(bool)
     np.testing.assert_array_equal(left | right, merged)
@@ -240,26 +272,62 @@ def test_component_assignment_discards_small_debris_and_splits_main_blob() -> No
     assert "eyes_union_debris_discarded" in tags
     assert "split_by_body_midline" in tags
     fraction = result.assignment_metrics["eye_pair_area_fraction_of_union"][0]
-    assert fraction == pytest.approx(merged.sum() / with_debris.sum())
-    assert fraction < 1.0
-    # Three components: the two eyes stay whole, debris is ignored.
-    np.testing.assert_array_equal(result.masks["eye_left"][1].astype(bool), _TRUE_LEFT)
-    np.testing.assert_array_equal(result.masks["eye_right"][1].astype(bool), _TRUE_RIGHT)
-    assert "eyes_union_extra_components_ignored" in _tags(result, 1)
-    assert "split_by_eye_components" in _tags(result, 1)
+    assert fraction == pytest.approx(merged.sum() / (merged | speck).sum())
+    assert result.summary["assignment_parameters"]["minimum_component_area_px"] == 4
 
 
-def test_pair_area_ratio_is_the_two_eyes_threshold() -> None:
+def test_pair_area_ratio_only_tags_the_small_pair() -> None:
+    """Changed 2026-12-20: the ratio no longer selects the midline split."""
+
     small = fx.ellipse_mask((60.0, 38.0), (3.0, 4.0))  # about 37 px vs 155 px.
     union = small | _TRUE_RIGHT
     keypoints = np.stack([fx.KEYPOINTS_NEAR])
     default = _assign(fx.stack(union), keypoints)
     lenient = _assign(fx.stack(union), keypoints, minimum_pair_area_ratio=0.2)
-    assert default.assignment_metrics["split_mode"].tolist() == [SPLIT_MODE_BODY_MIDLINE]
-    assert lenient.assignment_metrics["split_mode"].tolist() == [SPLIT_MODE_EYE_COMPONENTS]
+    for result in (default, lenient):
+        assert result.assignment_metrics["split_mode"].tolist() == [SPLIT_MODE_EYE_COMPONENTS]
+        np.testing.assert_array_equal(result.masks["eye_left"][0].astype(bool), small)
+        np.testing.assert_array_equal(result.masks["eye_right"][0].astype(bool), _TRUE_RIGHT)
+    assert "eye_pair_small_component_kept_whole" in _tags(default, 0)
+    assert "eye_pair_small_component_kept_whole" not in _tags(lenient, 0)
     assert lenient.summary["assignment_parameters"]["minimum_pair_area_ratio"] == 0.2
     with pytest.raises(ValueError, match="minimum_pair_area_ratio"):
         _assign(fx.stack(union), keypoints, minimum_pair_area_ratio=0.0)
+
+
+def test_ambiguous_label_axis_fails_the_row_with_its_own_status() -> None:
+    two = fx.two_eye_union()
+    # Eye keypoints placed along the body axis, perpendicular to the eye pair.
+    along = fx.KEYPOINTS_NEAR.copy()
+    midpoint = 0.5 * (along[fx.KP_EYE_LEFT] + along[fx.KP_EYE_RIGHT])
+    along[fx.KP_EYE_LEFT] = midpoint + np.asarray([5.0, 0.0], dtype=np.float32)
+    along[fx.KP_EYE_RIGHT] = midpoint - np.asarray([5.0, 0.0], dtype=np.float32)
+    result = _assign(fx.stack(two, two), np.stack([along, fx.KEYPOINTS_NEAR]))
+    assert result.assignment_status.tolist() == [
+        "failed_ambiguous_component_naming",
+        "assigned",
+    ]
+    assert "ambiguous_component_naming" in _tags(result, 0)
+    for component in ("eye_left", "eye_right"):
+        assert int(result.masks[component][0].sum()) == 0
+    assert not result.eye_geometry["ellipse_success"][0].any()
+    assert result.assignment_metrics["label_ambiguous"].tolist() == [True, False]
+    assert result.assignment_metrics["label_axis_abs_cosine"][0] < 0.2
+    assert result.assignment_metrics["label_axis_abs_cosine"][1] > 0.9
+    assert result.summary["ambiguous_component_naming_rows"] == 1
+    assert result.summary["status_counts"]["failed_ambiguous_component_naming"] == 1
+    assert result.summary["failed_rows"] == 1
+    assert result.summary["assignment_parameters"][
+        "left_right_label_minimum_abs_cosine"
+    ] == 0.2
+    # The threshold is a recorded parameter.
+    permissive = _assign(
+        fx.stack(two), np.stack([along]), label_minimum_abs_cosine=0.0
+    )
+    assert permissive.assignment_status.tolist() == ["assigned"]
+    assert permissive.summary["assignment_parameters"][
+        "left_right_label_minimum_abs_cosine"
+    ] == 0.0
 
 
 def test_component_assignment_keeps_keypoint_failure_statuses() -> None:
