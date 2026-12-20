@@ -60,8 +60,11 @@ owner for one new origin code. No existing writer, reader, store or selector cha
   - Rows: 9,485 in total.
 - 35 more crop runs of the same schema are 512 px Danionella crops cut from full-frame video. They are out of scope:
   the model is zebrafish-only.
-- Only RedScare 2026-06-23 arena_1 has 19-point labels today. The other 47 recordings have none, so this is where
-  candidates help.
+- The 2026-07-01 and 2026-07-02 DefaultScreen recordings are Danionella too (Jeremy, 2026-12-19: no recording mixes
+  species), so their 384 px crop runs are out of scope as well. The 4 GoodCopBadCop recordings of 2026-07-02 are
+  pc-tagged and wait on Q2.
+- **First batch: the 28 RedScare 2026-06-23 recordings, 5,550 rows.** Only arena_1 of 2026-06-23T16-01-09Z has
+  19-point labels today; the other 27 have none, so this is where candidates help.
 
 **Pixels.** I compared a RedScare arena_2 crop video against its training crop rows 0, 699 and 1398.
 - TailCycleNet decodes with PyAV `to_ndarray('rgb24')` (`tailcyclenet/data/video.py:427`). The crop video is HEVC
@@ -73,9 +76,16 @@ owner for one new origin code. No existing writer, reader, store or selector cha
   would not.
 - Expanding `roi_images` from tv to full range (`round((y-16)*255/219)`, clipped) reproduces PyAV's gray decode
   **exactly** on all three rows (max difference 0). The neighbouring sampled row differs by a mean of 14.2. So a
-  byte-exact frame check is possible (section 4.3).
-- The 12 recordings of 2026-07-02 have crop videos **tagged pc range** (the tag cutover). PyAV will not stretch them,
-  so TailCycleNet would see pixels unlike its training. They are left out of the first batch (open question Q2).
+  byte-exact frame check is possible (section 3.2).
+- The stored crops reach 255 (rows 0/699/1398: 33-255), above the 235 ceiling of real tv-range luma. So the pixel data
+  in these videos is full range and the **tv tag is the error**. PyAV believes the tag and stretches full-range data
+  again, over-brightening and clipping the highlights. The 2026-07-02 crop videos are **tagged pc range** after the
+  tag cutover: correctly tagged, so PyAV decodes them as recorded.
+- So nothing is wrong with the pc-tagged videos. The mismatch is that Lili's model was trained on the over-stretched
+  decode of tv-tagged videos, and it would see correctly decoded pc-tagged videos about 13 levels darker than
+  anything in its training. They are left out of the first batch (Q2). The lasting fix is on the training side: decode
+  the pre-cutover videos as full range (ignore the tv tag) when building TailCycleNet training sets, so the model
+  learns the true pixels.
 
 **TailCycleNet behaviour** (v0.6.3 `6f39088`, Lili's run `delahanty-zebrafish-ff-pose-60k-1xl4-20261215_033500`).
 - It predicts in 12-frame windows, 8-frame stride, each window seeded by the previous window's prediction (`--anchor
@@ -221,8 +231,10 @@ to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On 
   visibility, so the threshold can change without re-running the model.
 - **Row `confidence`:** median visibility over the 19 points (the confidence head is untrained).
 - **Row `usable_keypoints`:** false on every row at import. A candidate is a starting point for review, not a
-  training row. (See Q3: whether a person's approval should cover untouched model points the way it covers untouched
-  mask-derived tails.)
+  training row; a row becomes usable when a person saves it.
+- **Approval (Jeremy, 2026-12-19):** an untouched model point on a row a person reviewed counts as approved, the same
+  rule as untouched mask-derived tails. Its origin stays `model_prediction`, so the merged-set format can still say
+  where the coordinate came from while marking it reviewed.
 
 ## 6. Validation before the first real import
 
@@ -255,8 +267,8 @@ to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On 
 3. PR A: the job request/receipt grammar, the plan tool, the decode-check script and the launcher. Tested by one
    arena_2 job on the cluster, through whichever runtime Jeremy picks (needs his go-ahead to submit).
 4. PR B: the import tool, its tests and validation items 1-3 on a scratch copy.
-5. First real import on RedScare arena_2, a task for Jeremy, one corrected run. Then the other tv-tagged recordings
-   (36 recordings, about 7,100 rows) one job each.
+5. First real import on RedScare arena_2, a task for Jeremy, one corrected run. Then the other 27 RedScare 2026-06-23
+   recordings (5,550 rows across all 28), one job each.
 
 Production analysis runs (a TailCycleNet producer feeding the v2 finalizer, a model-family registry field, 19-point
 anatomy-profile bindings, upm-bm39's candidate design) are a later design.
@@ -265,14 +277,11 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 
 - **Q1, runtime (Jeremy, in progress):** pixi env on /groups under csub, podman under csub, or Apptainer under bsub.
   The design does not depend on the answer.
-- **Q2, pc-tagged videos (Jeremy, Lili):** for the 12 recordings of 2026-07-02, either ask Lili for a TailCycleNet
-  decode option that applies the tv stretch, or run unstretched and measure the effect against a labelled set, or
-  leave them out.
-- **Q3, approval of untouched model points (Jeremy):** for mask-derived tails, an untouched point on a reviewed row
-  counts as approved. Should the same hold for model predictions, or must a model point be touched or explicitly
-  confirmed?
-- **Q4, species (Jeremy):** confirm that the 2026-07-01 and 2026-07-02 DefaultScreen recordings with 384 px crop runs are
-  zebrafish. The same recordings carry 512 px Danionella crop runs.
+- **Q2, pc-tagged videos:** left out for now (Jeremy, 2026-12-19). Of the 2026-07-02 recordings only the 4
+  GoodCopBadCop are zebrafish. Later options: train TailCycleNet on full-range decodes (section 2), or measure the
+  model on correctly decoded pixels against a labelled set.
+- **Q3, approval of untouched model points:** resolved, yes (section 5).
+- **Q4, species:** resolved; 2026-07-01 and 2026-07-02 DefaultScreen are Danionella, out of scope.
 - **Q5, owners:** palette-training-data-exporter, for the origin code. palette-training-data, for whether a raw
   `keypoints_runs` candidate in a training zarr conflicts with its builders. palette-labeling, for the editor path on
   anchored candidates.
@@ -280,3 +289,5 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 ## Decision log
 
 - 2026-12-19: draft opened after Jeremy chose to write the design before any code.
+- 2026-12-19: Jeremy: leave pc-tagged recordings out for now (Q2); untouched model points on reviewed rows count as
+  approved (Q3); 07-01/07-02 DefaultScreen are Danionella (Q4). First batch narrowed to 28 RedScare recordings.
