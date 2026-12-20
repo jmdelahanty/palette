@@ -54,10 +54,10 @@ the composed path requires sampled full/downsampled frames plus complete
 canonical and refined detection-review runs, with refined review approved for
 training, before it accepts crop enrichment.
 Every crop row must match refined detection review by `instance_key`, original
-frame, and normalized box. New artifacts are copied from a sampled
-detection-review base, built on node-local scratch, and published as a checked
-atomic directory; existing sampled training Zarrs retain the direct-video path
-and may receive an atomic materialized crop run. See
+frame, and normalized box. Crops are added to the training store itself: the
+crop run is built on node-local scratch and imported atomically into the
+reviewed `<recording>_training.zarr`. A recording has one training store; the
+separate-copy mode (`--create-artifact`) is not used for it. See
 `docs/training_crop_materialization_providers_20260805.md` for the shared
 output contract and current activation gates.
 
