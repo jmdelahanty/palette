@@ -29,6 +29,10 @@ from .extractors.masks import (
 )
 from .extractors.quality import _extract_detect_quality_rows, _extract_keypoint_quality_rows
 from .recording_identity_authority import recording_directory_for_source_target
+from .refined_step_selection import (
+    describe_refined_keypoint_snapshot_selection as _describe_refined_keypoint_snapshot_selection,
+    refined_keypoint_snapshot_source_run as _refined_keypoint_snapshot_source_run,
+)
 from .registered_geometry_readiness import project_registered_geometry_stages
 from .training_set_counts import record as _record_training_set_counts
 from .zarr_open import import_zarr as _import_zarr
@@ -4576,10 +4580,13 @@ def _resolve_refined_keypoints_group(
     *,
     source_keypoints_run: Optional[str],
 ) -> tuple[Optional[str], Optional[object], str, Optional[str], Optional[str]]:
+    # A current immutable snapshot records its raw run in ``source_bindings``
+    # instead of the historical flat attribute, which still takes precedence.
     return _resolve_group_for_source_run(
         parent,
         source_run=source_keypoints_run,
-        source_run_extractor=_extract_source_keypoints_run,
+        source_run_extractor=lambda group: _extract_source_keypoints_run(group)
+        or _refined_keypoint_snapshot_source_run(parent, group),
     )
 
 
@@ -5842,7 +5849,17 @@ def _build_recording_step_rows_from_root(
             refined_keypoints_parent,
             source_keypoints_run=keypoints_run,
         )
+        (
+            refined_keypoints_selection,
+            refined_keypoints_snapshot_details,
+        ) = _describe_refined_keypoint_snapshot_selection(
+            refined_keypoints_parent,
+            refined_keypoints_group,
+            refined_keypoints_selection,
+            flat_source_run=_extract_source_keypoints_run(refined_keypoints_group),
+        )
     else:
+        refined_keypoints_snapshot_details = {}
         active_refined_keypoints = active_keypoint_bundle["refined_keypoints"]
         assert isinstance(active_refined_keypoints, Mapping)
         refined_keypoints_run = str(active_refined_keypoints["run_id"])
@@ -6375,6 +6392,7 @@ def _build_recording_step_rows_from_root(
         "reason": refined_keypoints_reason,
         "latest_selector": refined_keypoints_selection,
         "upstream": {"keypoints": keypoints_status},
+        **refined_keypoints_snapshot_details,
     }
     if keypoints_run:
         refined_keypoints_details["expected_source_keypoints_run"] = keypoints_run
