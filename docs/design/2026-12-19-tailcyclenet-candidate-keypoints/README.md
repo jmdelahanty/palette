@@ -260,12 +260,16 @@ only happens in crop-only sessions: `keypoint_review_backend.py` calls `record_p
 anchored (their crop runs have `roi_coordinates_full`), so the editor would leave a corrected point saying
 `model_prediction`. Crop-only mode is not an option: it is decided by missing anchoring, and these crops are anchored.
 
-The fix is an editor change, made before any candidate task is imported: an anchored session whose refined run carries
-`keypoint_origin`/`keypoint_manual_edit` (aligned `(n, k)`) and declares `manual` in `keypoint_origin_codes` records
-point edits the same way, in the backend save/delete paths and in the web checkpoint snapshot and apply. Anchored runs
-without those arrays behave exactly as today. It does not touch `training_eligible` (retired) or crop-only behaviour.
-Owner: palette-labeling for the server path, with tests through the real web apply. The raw `keypoints_runs/<name>`
-stays immutable, so a per-point diff against it remains available as a check, not as the source of origin.
+The fix is not specified here. It is step 2 of the approved one-keypoint-labelling design
+(`docs/design/2026-12-09-one-keypoint-labelling-workflow/README.md`, section 2 table and section 8): per-point provenance
+on anchored runs "for any skeleton whose run has those arrays", gated by `crop_anchoring`. Its owner is
+palette-training-data-exporter (which built steps 1 and 3, #564 and #565), in `keypoint_review_backend` and
+`web_keypoint_checkpoints`; palette-labeling deploys it. This design needs from it only that a candidate (aligned
+`(n, k)` `keypoint_origin` and `keypoint_manual_edit`, `manual` declared in `keypoint_origin_codes`) gets edits recorded
+through the existing `record_point_edits` on save, delete, checkpoint and apply, with `training_eligible` untouched and
+anchored runs without the arrays unchanged. It must land before the first candidate review task. The raw
+`keypoints_runs/<name>` stays immutable, so a per-point diff against it remains available as a check, not as the source
+of origin.
 
 ## 4. Invariants
 
@@ -351,8 +355,8 @@ pixels (section 2). The design keeps that difference outside the training zarr a
 ## 7. Staging
 
 1. This design accepted.
-2. Origin code `model_prediction` from palette-training-data-exporter (#573), and the anchored-editor origin fix
-   (section 3.3) before the first review task.
+2. Origin code `model_prediction` from palette-training-data-exporter (#573), and step 2 of the 2026-12-09
+   one-keypoint-labelling design (per-point provenance on anchored runs, section 3.3) before the first review task.
 3. PR A: the job request/receipt grammar, the plan tool, the decode-check script and the launcher. Tested by one
    arena_2 job on the cluster, through whichever runtime Jeremy picks (needs his go-ahead to submit).
 4. PR B: the import tool, its tests and validation items 1-3 on a scratch copy.
@@ -400,7 +404,8 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 - **Q4, species:** resolved; 2026-07-01 and 2026-07-02 DefaultScreen are Danionella, out of scope.
 - **Q5, owners:** palette-training-data-exporter, for the origin code. palette-training-data, for whether a raw
   `keypoints_runs` candidate in a training zarr conflicts with its builders. palette-labeling, for the editor path on
-  anchored candidates, including per-point origin recording (section 3.3).
+  anchored candidates. Per-point origin recording is step 2 of the 2026-12-09 design, owned by
+  palette-training-data-exporter (section 3.3).
 
 ## Decision log
 
@@ -416,6 +421,6 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
   oversample frames where the fish moves, because that is where his models struggle (step 6).
 - 2026-12-20: Origin code `model_prediction = 5` confirmed by Jeremy in palette-training-data-exporter's session (#573).
   Candidates declare `{missing, manual, model_prediction}`. Found that anchored editor sessions do not record per-point
-  origin; added the editor fix to section 3.3 as a prerequisite for review.
+  origin; that is step 2 of the approved 2026-12-09 design, now a prerequisite for review (section 3.3).
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
