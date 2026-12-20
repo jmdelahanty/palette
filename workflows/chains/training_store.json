@@ -1,0 +1,117 @@
+{
+  "schema": "palette.flow.chain_definition.v1",
+  "chain_id": "training_store",
+  "task_keys": [
+    "recording_dir",
+    "camera_id",
+    "training_zarr",
+    "video_path",
+    "source_frame_count",
+    "import_config",
+    "refine_config",
+    "frame_list",
+    "frame_list_sha256",
+    "detector_model_spec",
+    "detect_artifact_run",
+    "detect_run",
+    "detect_run_path",
+    "refined_run",
+    "refined_run_path",
+    "crop_run",
+    "crop_run_path",
+    "crop_video_path",
+    "crop_metadata_path",
+    "crop_summary_path"
+  ],
+  "steps": [
+    {
+      "name": "publish_base",
+      "needs": [],
+      "where": "lsf",
+      "destination": "training_zarr",
+      "argv": [
+        "-m", "fisheye.utils.publish_sampled_training_base",
+        "--destination", "{task.training_zarr}",
+        "--scratch-root", "{node_scratch}",
+        "--video-path", "{task.video_path}",
+        "--source-frame-count", "{task.source_frame_count}",
+        "--frame-list", "{task.frame_list}",
+        "--config", "{task.import_config}",
+        "--camera-id", "{task.camera_id}",
+        "--recording-dir", "{task.recording_dir}",
+        "--gpu-id", "0"
+      ],
+      "validator": {
+        "name": "sampled_training_base",
+        "task_keys": ["training_zarr", "frame_list", "frame_list_sha256", "source_frame_count"]
+      }
+    },
+    {
+      "name": "detect",
+      "needs": ["publish_base"],
+      "where": "lsf",
+      "destination": "detect_run_path",
+      "argv": [
+        "-m", "fisheye.utils.run_sampled_training_detection_canary",
+        "{task.training_zarr}",
+        "--scratch-root", "{node_scratch}",
+        "--model-spec", "{task.detector_model_spec}",
+        "--artifact-run-id", "{task.detect_artifact_run}",
+        "--detect-run-id", "{task.detect_run}",
+        "--reuse-artifact-if-present",
+        "--apply", "--json"
+      ],
+      "validator": {
+        "name": "sampled_training_detection_run",
+        "task_keys": ["training_zarr", "detect_run", "detector_model_spec"]
+      }
+    },
+    {
+      "name": "review_seed",
+      "needs": ["detect"],
+      "where": "lsf",
+      "destination": "refined_run_path",
+      "argv": [
+        "-m", "fisheye.refinement.refine_detect",
+        "{task.training_zarr}",
+        "--detect-run", "{task.detect_run}",
+        "--per-frame-top-k", "1",
+        "--run-name", "{task.refined_run}",
+        "--config", "{task.refine_config}",
+        "--selector-ineligible",
+        "--skip-completion-status"
+      ],
+      "validator": {
+        "name": "refined_detect_review_run",
+        "task_keys": ["training_zarr", "refined_run", "detect_run"]
+      }
+    },
+    {
+      "name": "publish_crops",
+      "needs": ["review_seed"],
+      "where": "lsf",
+      "destination": "crop_run_path",
+      "argv": [
+        "-m", "fisheye.utils.publish_training_crop_materialization",
+        "{task.training_zarr}",
+        "--acquisition-crop-video",
+        "--recording-dir", "{task.recording_dir}",
+        "--crop-video-path", "{task.crop_video_path}",
+        "--crop-metadata-path", "{task.crop_metadata_path}",
+        "--crop-summary-path", "{task.crop_summary_path}",
+        "--refined-detect-run", "{task.refined_run}",
+        "--run-id", "{task.crop_run}",
+        "--scratch-root", "{node_scratch}",
+        "--gpu-id", "0"
+      ],
+      "validator": {
+        "name": "training_store_crop_run",
+        "task_keys": ["training_zarr", "crop_run", "detect_run", "refined_run"]
+      },
+      "gate": {
+        "name": "detection_review_approved",
+        "task_keys": ["training_zarr", "detect_run", "refined_run"]
+      }
+    }
+  ]
+}

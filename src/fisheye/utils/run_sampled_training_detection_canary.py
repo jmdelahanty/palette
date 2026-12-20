@@ -109,11 +109,16 @@ def run_sampled_training_detection_canary(
     reuse_existing_artifact: bool = False,
     argv: Optional[Sequence[str]] = None,
     model_spec: Optional[ModelInputSpec] = None,
+    reuse_artifact_if_present: bool = False,
 ) -> dict[str, Any]:
     """Execute the complete node-local inference and strict publication chain.
 
     With ``model_spec`` the model was resolved beforehand and no registry is
     opened here; ``registry_path`` must then be ``None``.
+
+    ``reuse_artifact_if_present`` is for a retried job: an artifact run that an
+    earlier attempt published is bound after the same checks as
+    ``reuse_existing_artifact``; without one, inference runs as usual.
     """
 
     target = Path(archive).expanduser().resolve()
@@ -133,6 +138,8 @@ def run_sampled_training_detection_canary(
         raise ValueError("batch_size and max_det must be positive.")
     artifact_path = target / "detection_artifact_runs" / artifact_name
     artifact_exists = artifact_path.exists()
+    if reuse_artifact_if_present and artifact_exists:
+        reuse_existing_artifact = True
     if artifact_exists and not reuse_existing_artifact:
         raise FileExistsError(
             f"Target artifact run already exists: detection_artifact_runs/{artifact_name}"
@@ -252,6 +259,7 @@ def run_sampled_training_detection_canary(
             "cpu": bool(cpu),
             "copy_backend": str(copy_backend),
             "reuse_existing_artifact": bool(reuse_existing_artifact),
+            "reuse_artifact_if_present": bool(reuse_artifact_if_present),
         },
         "source_copy": copy_receipt,
         "inference": inference,
@@ -301,6 +309,15 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Validate and bind the named existing immutable artifact without "
             "repeating source copy, inference, or artifact publication."
+        ),
+    )
+    parser.add_argument(
+        "--reuse-artifact-if-present",
+        action="store_true",
+        help=(
+            "For a retried job: bind the named artifact if an earlier attempt "
+            "published it (same checks as --reuse-existing-artifact); "
+            "otherwise run inference."
         ),
     )
     parser.add_argument("--apply", action="store_true")
@@ -372,6 +389,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "cpu": bool(args.cpu),
             "copy_backend": str(args.copy_backend),
             "reuse_existing_artifact": bool(args.reuse_existing_artifact),
+            "reuse_artifact_if_present": bool(args.reuse_artifact_if_present),
         },
         "invariants": {
             "node_local_inference": True,
@@ -403,6 +421,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cpu=bool(args.cpu),
         copy_backend=str(args.copy_backend),
         reuse_existing_artifact=bool(args.reuse_existing_artifact),
+        reuse_artifact_if_present=bool(args.reuse_artifact_if_present),
         argv=list(argv) if argv is not None else sys.argv,
     )
     if args.json:

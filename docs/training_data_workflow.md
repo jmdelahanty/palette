@@ -74,6 +74,60 @@ frames by default. Use `generate-detect-training-tasks --include-all` when the
 assignment must inspect every sampled frame, including accepted frames where a
 second observation may need to be added.
 
+### Building a recording's training store on the cluster
+
+For a unified recording (one video per camera), the whole store is built by
+one chain on the Snakemake runner, `training_store`
+(`workflows/chains/training_store.json`). There is one store per recording,
+`<recording>/zarr/<recording>_training.zarr`, and every step writes into it:
+
+| Step | What runs | Done when |
+|---|---|---|
+| `publish_base` | `publish_sampled_training_base` with the sealed frame list | the store is a valid published base holding exactly those frames |
+| `detect` | `run_sampled_training_detection_canary --model-spec` (no registry) | the detector run binds to the store and was made by the sealed model |
+| `review_seed` | `refine_detect --per-frame-top-k 1 --selector-ineligible --config configs/fisheye/training_review_seed_refine.yaml` | the review run is valid and names that detector run |
+| (a person) | box review in the labeling app, then `accept_detect_review --selector-ineligible-candidate` | |
+| `publish_crops` | `publish_training_crop_materialization --acquisition-crop-video` into the store | the crops bind to the accepted review |
+
+`publish_crops` is gated on the accepted review. The runner never waits on a
+person: a recording whose review is not accepted is listed as awaiting review
+and picked up by a later run.
+
+Operator steps, all on the workstation:
+
+```bash
+# 1. Resolve the registered detector once (reads the registry read-only).
+scripts/py -m fisheye.utils.resolve_detection_model_spec \
+  --registry "$PALETTE_REGISTRY_PATH" --model-run-id <registered detect run> \
+  --output "$CAMPAIGN/detector.model_spec.json"
+
+# 2. Seal one task per camera stream (reads each recording's analysis Zarr).
+scripts/py -m fisheye.utils.seal_training_store_tasks \
+  --campaign-dir "$CAMPAIGN" \
+  --analysis-zarr /path/to/<recording>/zarr/<recording>_analysis.zarr \
+  --detector-model-spec "$CAMPAIGN/detector.model_spec.json" \
+  --import-config configs/fisheye/import_batman_training_canary.yaml \
+  --run-tag <tag>
+
+# 3. Look, then run. The campaign config gives each step its cluster resources.
+scripts/palette_flow.sh dry-run chain --config "$CAMPAIGN/campaign.json"
+scripts/palette_flow.sh run chain --config "$CAMPAIGN/campaign.json"
+scripts/palette_flow.sh status chain --config "$CAMPAIGN/campaign.json"
+```
+
+Sealing decides everything scientific and freezes it: the frames (the
+motion-weighted selector), the model, every run name and every path. A sealed
+task or frame list is never rewritten; a changed decision needs a new campaign
+folder or run tag. A recording that already has a training store is refused at
+sealing: the chain builds a store from nothing and does not add a base to one.
+
+Every step that writes the store's own metadata holds the store's writer lock
+(`archive_metadata_publication_lock`, the lock the labeling server's Apply
+takes), and each run is imported whole by the atomic run publisher. A retried
+`detect` job binds the artifact an earlier attempt published, after the same
+seal, completion and frame checks; it never binds an unfinished one. The stored image must be a plain resize with no padding for
+the detector step, so square cameras use a 640x640 import config.
+
 ### 1) Sampled import for training frames (full + downsampled)
 Use the batch wrapper for new sampled training Zarrs. PyNvVC luma is the only
 supported import backend; it decodes with PyNvVideoCodec, stores raw
