@@ -31,7 +31,8 @@ Eyes and swim bladder on other fish have so far been compared only with unreview
 4. **Left and right from masks is accepted**, with the keypoint cross-check where keypoints exist.
 5. **A new registry task type is acceptable only if it records the relevant provenance.** The fields under "Model identity" are therefore required, not advisory: registration refuses a model that lacks any of them.
 6. **The seed step uses the image it needs;** a per-step image in the chain module is required.
-7. **What to seed first:** re-seed masks that have not been reviewed yet; later, seed the training stores being built from Li and Xiao's recordings.
+7. **What to seed first:** the training stores being built from Li and Xiao's recordings. Re-seeding the existing unreviewed masks waits until then ("wait until we can do it with Li and Xiao's data"). The re-seeding rules below stay in the design so the stage is built for both.
+8. **Training inputs for a promotable model come from registered per-recording stores.** The January left/right eyes are recovered into the 52 registered `<rec>_recovered_training.zarr` stores and the Batman store is registered (after PR #583); the export then reads registered stores only. No promotable export reads the legacy eye-mask export or a store by path. `palette-training-data` owns that work.
 
 ## Design
 
@@ -95,7 +96,7 @@ No validator exists for a raw `subject_mask_runs` run, so this design adds `vali
 
 ### Re-seeding masks that have not been reviewed
 
-The first use is stores that already hold mask runs whose components are still `pending`. Counted on 2026-12-20 from the recordings tree: about 5,350 RedScare rows with all four components pending, 789 GoodCopBadCop, 2,025 Danionella, 600 Batman, 200 sleepyfish rows (cams 94 and 95, eyes and swim bladder), and the January stores, where 3,153 rows have an approved body and pending `eyes_union` and swim bladder.
+This is the second use, after the stores built from Li and Xiao's recordings. It applies to stores that already hold mask runs whose components are still `pending`. Counted on 2026-12-20 from the recordings tree: about 5,350 RedScare rows with all four components pending, 789 GoodCopBadCop, 2,025 Danionella, 600 Batman, 200 sleepyfish rows (cams 94 and 95, eyes and swim bladder), and the January stores, where 3,153 rows have an approved body and pending `eyes_union` and swim bladder.
 
 Rules:
 
@@ -110,7 +111,7 @@ Rules:
 - **Stores are never moved or replaced.** Unapplied keypoint saves bind a store's path, device and inode. The chain only adds runs.
 - **The sealing command chooses nothing.** It lists, per store, which components are approved, which are pending and untouched, and which are pending with edits; the operator seals from that list.
 
-The training stores being built from Li and Xiao's recordings come later. As understood by `palette-training-data` on 2026-12-20, these are 16 stores (four recordings of 2026-11-05 and 2026-11-06, four cameras each; Tg(gfap:PMCA2-mCherry-zf) crosses, 7 to 8 dpf, 384 px crops from the acquisition crop video). Nothing is built yet: the order is base, detector, box review, crops, candidate keypoints, and a seed chain can run only once a crop run exists. No reviewed mask set holds these fish; the nearest by pigmentation are the January fish, which are older and at 512 px. Seeds there should be checked by eye on one camera before a campaign.
+The training stores being built from Li and Xiao's recordings are the first use. As understood by `palette-training-data` on 2026-12-20, these are 16 stores (four recordings of 2026-11-05 and 2026-11-06, four cameras each; Tg(gfap:PMCA2-mCherry-zf) crosses, 7 to 8 dpf, 384 px crops from the acquisition crop video). Nothing is built yet: the order is base, detector, box review, crops, candidate keypoints, and a seed chain can run only once a crop run exists. No reviewed mask set holds these fish; the nearest by pigmentation are the January fish, which are older and at 512 px. Seeds there should be checked by eye on one camera before a campaign.
 
 ## What must not change
 
@@ -130,14 +131,12 @@ The training stores being built from Li and Xiao's recordings come later. As und
 
 ## Open questions for the user
 
-1. **Training inputs for the first promotable model.** The January left/right eyes survive only in the legacy eye-mask export, and one reviewed Batman store is unregistered. Two routes:
-   - **Bring them into registered per-recording stores first** (recommended by `palette-training-data`, in line with "one store per recording, no diverged copies"): recover the January left/right eyes into the 52 registered `<rec>_recovered_training.zarr` stores with a recovery like `fisheye.training.recover_merged_subject_masks`, and register the Batman store once PR #583 allows it without a duplicate recording row. The export then reads registered stores only.
-   - **Let the export read the legacy export and the store by path.** Faster, and it makes a promoted model depend on a compatibility source and an unregistered store.
-2. **Re-seeding order.** Which unreviewed family first: RedScare (largest, pigmented), the January eyes and swim bladder (clear fish, body already approved), or another?
+None on 2026-12-20. Two things are unverified and are named where they arise: that assembly accepts a union-schema body in a `subject_v1_lr` run, and how the model behaves on Li and Xiao's fish.
 
 ## Decision log
 
 - 2026-12-20: drafted. The user chose a new registered-model stage on the generic chain over extending `run_sam_subject_masks`, and asked whether the mask rule means keypoints are no longer used; the section "Left and right eye" answers that it does not.
 - 2026-12-20: the user accepted the mask rule with the keypoint cross-check; accepted a new task type on condition that it records the relevant provenance; required a per-step image; and set the first use as re-seeding masks not yet reviewed, then the stores built from Li and Xiao's recordings.
+- 2026-12-20: the user chose registered per-recording stores as the only training inputs for a promotable model, and moved the first use to the stores built from Li and Xiao's recordings; re-seeding existing unreviewed masks waits.
 - 2026-12-20: re-seeding rules corrected after `palette-training-data` read the assembly code: approval is carried only through `promote_source_review`, with a byte-identity check.
 - 2026-12-20: revised after review by `palette-training-data`: seeding is its own two-step chain; the model is resolved at sealing on ws1 because no node step may open the registry; empty seeds are carried as per-row validity into the export; the per-step image is named as a dependency on the chain module; question 5 is put as two routes.
