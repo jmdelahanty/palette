@@ -36,11 +36,8 @@ from .web_subject_mask_apply_effects import (
     run_apply_effects_locked,
 )
 from .web_subject_mask_apply_effects_worker import ApplyEffectsWorker, start_worker_for_state, wait_for_prior_apply_effects
-from .web_subject_mask_deferred_review import (
-    DEFERRABLE_REVIEW_STATES,
-    apply_review_status_locked,
-    record_deferred_review,
-)
+from .partial_task_review import apply_keypoint_review_status
+from .web_subject_mask_deferred_review import DEFERRABLE_REVIEW_STATES, apply_review_status_locked, record_deferred_review
 from .web_subject_mask_apply_state import (
     component_row_sha256,
     classify_apply_checkpoints,
@@ -1872,8 +1869,8 @@ def _make_handler(state: ServerState):
                     return True
                 try:
                     before_status = runtime.review_session.refined.attrs.get("keypoint_review_status")
-                    result = backend_module.apply_review_status(
-                        runtime.review_session,
+                    result = apply_keypoint_review_status(
+                        state.store, runtime, backend_module,
                         state=requested_state,
                         method=str(body.get("method") or runtime.review_method or "manual"),
                         intended_use=str(body.get("intended_use") or runtime.review_intended_use or "").strip() or None,
