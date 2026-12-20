@@ -129,28 +129,39 @@ selected through the registry. Runtime versions are separately allowlisted and
 must reproduce a digest-bound deterministic preprocessing tensor before pixels
 are staged; matching a version string alone is not sufficient.
 
-Historical model backfill uses
-`fisheye.utils.build_pose_model_input_contract`. It reconstructs only claims
-supported by immutable package evidence and refuses disagreement between the
-training manifest, report, and arguments. Future training workflows should
-emit the same document directly rather than require reconstruction.
+Contracts are built by one tool, `fisheye.utils.build_pose_model_input_contract`,
+from exactly one kind of evidence of what the network was actually fed:
 
-For the first Batman diagnostic, the contract derives two distinct stages:
+- **v3, training runtime receipt.** Current training runs emit a
+  loader-observed `palette.pose_training_runtime_receipt.v2`; the network
+  extent is the extent the loader produced.
+- **v4, measured network geometry.** For models trained before that receipt
+  existed, `fisheye.utils.measure_pose_network_geometry` runs the model on
+  held-out labelled validation crops from its own training export and writes a
+  digest-bound `palette.pose_network_geometry_measurement` receipt inside the
+  model package. The receipt measures every candidate network extent
+  (always including the recorded `args.yaml` `imgsz`) and selects the one with
+  the lowest median keypoint error among candidates that detect the fish on at
+  least 98% of rows. For each native ROI extent a deployment submits, it
+  measures zero-pad-only profiles (identity, the smallest stride-aligned pad,
+  and pad to the selected network extent) and accepts the best one whose median
+  error is within 1.25x of the selected training-geometry error. The policy is
+  fixed by the receipt schema version, and every decision is recomputed when
+  the receipt or contract is loaded. The contract keeps the recorded `imgsz` as
+  `recorded_args_imgsz`; `args.yaml` must still match it, so a mislabel is
+  declared, not hidden.
 
-1. center-pad the native 348x348 cache row with constant zero to the 512x512
-   training source extent;
-2. submit that 512x512 luma-repeated image through the reviewed Ultralytics
-   runtime adapter at
-   `imgsz=256`, `rect=false`, OpenCV linear letterbox preprocessing, and
-   uint8-to-float `/255` normalization.
+Schema v1/v2 contracts copied `imgsz` from `args.yaml` and can no longer be
+built. Existing v1/v2 documents still load, so already-planned work keeps its
+evidence.
 
-Ultralytics reports detections in the original submitted 512-pixel extent, so
-the canonical coordinate transform remains the existing exact 512-to-348
-padding inverse. The internal 512-to-256 resize is library preprocessing, not
-a new public coordinate space. A smaller native crop padded to 512 is labeled
-`scale_matched_diagnostic_not_training_context`: it matches the trained scale
-but does not pretend that synthetic padding contains the real surrounding
-camera pixels.
+Why v4 exists: the 2026-05-20 pose model
+(`pose_all_registry_reviewed_v2_kpt5_warm_v2_20260520_retry2`) records
+`imgsz: 256` but was trained on 512x512 native crops. At 256 it finds no fish:
+this is the zero-detection failure the 2026-08 Batman canary attributed to
+model/domain suitability. Measured 2026-12-20: on the same 384x384 native
+pixels, median eye error is 3.97 px submitted as-is at 384 and 2.42 px when
+zero-padded to 512.
 
 The raw-keypoint-v2 array schema is unchanged. The terminal receipt binds the
 input-contract file digest, payload digest, derived runtime plan, and observed
