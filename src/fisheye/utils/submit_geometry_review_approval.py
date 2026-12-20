@@ -83,10 +83,10 @@ def prepare_geometry_review_approval_submission(
     recording_id: str,
     analysis_zarr: str | Path,
     fit_review_run: str,
-    acquisition_candidate_run: str,
+    acquisition_candidate_run: str | None,
     source_detection_group_path: str,
     selected_candidate_kind: str,
-    semantic_compatibility: str,
+    semantic_compatibility: str | None,
     reviewer: str,
     reviewed_at_utc: str,
     decision_reason: str,
@@ -207,6 +207,15 @@ def prepare_geometry_review_approval_submission(
     return result
 
 
+# --select value -> builder selected_candidate_kind.
+SELECT_CHOICES = {
+    "palette": "palette",
+    "acquisition": "acquisition",
+    "palette-fit-only": "palette_fit_only",
+}
+COMPARED_SELECT_CHOICES = frozenset({"palette", "acquisition"})
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", type=Path, required=True)
@@ -214,9 +223,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--recording-id", required=True)
     parser.add_argument("--analysis-zarr", type=Path, required=True)
     parser.add_argument("--fit-review-run", required=True)
-    parser.add_argument("--acquisition-candidate-run", required=True)
+    parser.add_argument(
+        "--acquisition-candidate-run",
+        help="Required with --select palette or acquisition; refused with "
+        "--select palette-fit-only.",
+    )
     parser.add_argument("--source-detection-group", required=True)
-    parser.add_argument("--select", choices=("palette", "acquisition"), required=True)
+    parser.add_argument(
+        "--select",
+        choices=tuple(SELECT_CHOICES),
+        required=True,
+        help=(
+            "palette-fit-only approves the Palette fit alone for a recording "
+            "whose geometry contract selects no rig-registered dish and that "
+            "has no acquisition candidate; it is refused otherwise."
+        ),
+    )
     parser.add_argument(
         "--semantic-compatibility",
         choices=(
@@ -224,7 +246,8 @@ def _parser() -> argparse.ArgumentParser:
             "different_feature_confirmed",
             "projected_edges_unresolved",
         ),
-        required=True,
+        help="Required with --select palette or acquisition; refused with "
+        "--select palette-fit-only.",
     )
     parser.add_argument("--reviewer", required=True)
     parser.add_argument("--reviewed-at-utc", required=True)
@@ -249,8 +272,31 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.select in COMPARED_SELECT_CHOICES:
+        for flag, value in (
+            ("--acquisition-candidate-run", args.acquisition_candidate_run),
+            ("--semantic-compatibility", args.semantic_compatibility),
+        ):
+            if value is None:
+                parser.error(f"the following arguments are required: {flag}")
+    else:
+        for flag, value in (
+            ("--acquisition-candidate-run", args.acquisition_candidate_run),
+            ("--semantic-compatibility", args.semantic_compatibility),
+        ):
+            if value is not None:
+                parser.error(
+                    f"{flag} is not allowed with --select palette-fit-only: there "
+                    "is no acquisition candidate to compare."
+                )
+    return args
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parse_args(argv)
     result = prepare_geometry_review_approval_submission(
         registry_path=args.registry,
         dataset_id=args.dataset_id,
@@ -259,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fit_review_run=args.fit_review_run,
         acquisition_candidate_run=args.acquisition_candidate_run,
         source_detection_group_path=args.source_detection_group,
-        selected_candidate_kind=args.select,
+        selected_candidate_kind=SELECT_CHOICES[args.select],
         semantic_compatibility=args.semantic_compatibility,
         reviewer=args.reviewer,
         reviewed_at_utc=args.reviewed_at_utc,

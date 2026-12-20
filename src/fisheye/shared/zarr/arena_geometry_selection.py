@@ -26,6 +26,12 @@ SELECTION_RUNS_PARENT = "arena_geometry_selection"
 SELECTION_POLICY = "reviewed_candidate_exact_binding_v1"
 COMPARISON_BOUND_SELECTION_POLICY = "comparison_bound_reviewed_candidate_v2"
 MANUAL_PALETTE_SELECTION_POLICY = "manual_reviewed_palette_candidate_exact_binding_v3"
+# Optional version-3 ``decision.acquisition_candidate_absence``: written only by
+# the fit-only approval route, for a recording whose own geometry contract
+# selects no registered dish for the camera and whose archive holds no complete
+# acquisition candidate for it. Absent from every other selection record.
+ACQUISITION_CANDIDATE_ABSENCE_FIELD = "acquisition_candidate_absence"
+ACQUISITION_CANDIDATE_ABSENCE_STATUS = "no_rig_registered_dish"
 
 _ACQUISITION_CANDIDATE_KIND = "acquisition_registered_dish"
 _PALETTE_CANDIDATE_KIND = "palette_recording_image_fit"
@@ -63,6 +69,32 @@ def _required_finite(value: Any, *, label: str) -> float:
     if not math.isfinite(result):
         raise ValueError(f"{label} must be finite.")
     return result
+
+
+def validate_acquisition_candidate_absence(value: Any) -> dict[str, str]:
+    """Validate the exact selection-v3 absence block and return a copy."""
+
+    if not isinstance(value, Mapping) or set(value) != {
+        "status",
+        "recording_geometry_contract_sha256",
+    }:
+        raise ValueError(
+            "Selection acquisition_candidate_absence must hold exactly status and "
+            "recording_geometry_contract_sha256."
+        )
+    if value.get("status") != ACQUISITION_CANDIDATE_ABSENCE_STATUS:
+        raise ValueError("Selection acquisition_candidate_absence status is unsupported.")
+    digest = value.get("recording_geometry_contract_sha256")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise ValueError(
+            "Selection acquisition_candidate_absence needs one lowercase SHA-256 "
+            "contract digest."
+        )
+    return {"status": value["status"], "recording_geometry_contract_sha256": digest}
 
 
 def validate_arena_geometry_selection_record(record: Mapping[str, Any]) -> None:
@@ -147,6 +179,14 @@ def validate_arena_geometry_selection_record(record: Mapping[str, Any]) -> None:
             raise ValueError("Version-3 selection requires explicit manual review.")
         if comparison is not None:
             raise ValueError("Version-3 selection cannot claim comparison evidence.")
+    if ACQUISITION_CANDIDATE_ABSENCE_FIELD in decision:
+        if schema_version != MANUAL_PALETTE_SELECTION_RECORD_SCHEMA_VERSION:
+            raise ValueError(
+                "Only a version-3 selection may record acquisition-candidate absence."
+            )
+        validate_acquisition_candidate_absence(
+            decision[ACQUISITION_CANDIDATE_ABSENCE_FIELD]
+        )
     if record.get("candidate_mutated") is not False:
         raise ValueError("Selection must not claim candidate mutation.")
     if record.get("legacy_dish_mask_projection_written") is not False:
@@ -246,6 +286,8 @@ def resolve_active_arena_geometry_circle(
 
 
 __all__ = [
+    "ACQUISITION_CANDIDATE_ABSENCE_FIELD",
+    "ACQUISITION_CANDIDATE_ABSENCE_STATUS",
     "ActiveArenaGeometryCircle",
     "COMPARISON_BOUND_SELECTION_POLICY",
     "LEGACY_SELECTION_RECORD_SCHEMA_VERSION",
@@ -258,5 +300,6 @@ __all__ = [
     "SELECTION_RUN_SCHEMA_VERSION",
     "SELECTION_RUNS_PARENT",
     "resolve_active_arena_geometry_circle",
+    "validate_acquisition_candidate_absence",
     "validate_arena_geometry_selection_record",
 ]

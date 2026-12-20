@@ -1335,3 +1335,83 @@ def test_single_video_candidate_bound_from_root_attributes_is_frozen(
     assert plan.candidate_record["arena_binding"] == _palette_binding()[1]
     assert plan.candidate_record["coordinate_binding"] == _palette_binding()[0]
     assert plan.candidate_id == "arena-geometry-palette-88f55233b19a47d0b874de01"
+
+
+_NO_ROOT_ARENA = {"rig_id": None, "canvas_name": None, "arena_id": None}
+
+
+def test_single_video_binding_falls_back_to_the_supplied_arena(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_embedded_fit_review(monkeypatch, tmp_path)
+    archive = _single_video_archive(tmp_path, monkeypatch, root_arena=_NO_ROOT_ARENA)
+    arena = _palette_binding()[1]
+
+    with pytest.raises(RecordingGeometryError, match="root.rig_id"):
+        mod.plan_reviewed_palette_geometry_candidate(
+            source_zarr=archive,
+            fit_review_run=_GOLDEN_FIT_REVIEW_RUN,
+            **_GOLDEN_REVIEW,
+        )
+    plan = mod.plan_reviewed_palette_geometry_candidate(
+        source_zarr=archive,
+        fit_review_run=_GOLDEN_FIT_REVIEW_RUN,
+        arena_binding=arena,
+        **_GOLDEN_REVIEW,
+    )
+
+    # The same arena from the contract yields the same candidate as root attrs.
+    assert plan.candidate_record["arena_binding"] == arena
+    assert plan.candidate_id == "arena-geometry-palette-88f55233b19a47d0b874de01"
+
+
+def test_single_video_binding_root_attributes_win_and_conflicts_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_embedded_fit_review(monkeypatch, tmp_path)
+    archive = _single_video_archive(tmp_path, monkeypatch)
+    arena = _palette_binding()[1]
+
+    agreeing = mod.plan_reviewed_palette_geometry_candidate(
+        source_zarr=archive,
+        fit_review_run=_GOLDEN_FIT_REVIEW_RUN,
+        arena_binding=arena,
+        **_GOLDEN_REVIEW,
+    )
+    assert agreeing.candidate_id == "arena-geometry-palette-88f55233b19a47d0b874de01"
+    with pytest.raises(RecordingGeometryError, match="Explicit arena_id conflicts"):
+        mod.plan_reviewed_palette_geometry_candidate(
+            source_zarr=archive,
+            fit_review_run=_GOLDEN_FIT_REVIEW_RUN,
+            arena_binding={**arena, "arena_id": "arena_2"},
+            **_GOLDEN_REVIEW,
+        )
+
+
+def test_complete_acquisition_candidate_runs_counts_only_this_cameras_runs(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "recording.zarr"
+    root = zarr.open_group(str(archive), mode="w", zarr_format=3)
+    parent = root.require_group(f"analysis/{mod.CANDIDATE_RUNS_PARENT}")
+    assert mod.complete_acquisition_candidate_runs(root, camera_serial="2010093") == ()
+
+    def _run(name: str, *, kind: str, camera: str | None, status: str) -> None:
+        record = {"candidate_kind": kind}
+        if camera is not None:
+            record["arena_binding"] = {"camera_serial": camera}
+        parent.create_group(name).attrs.update(
+            {"candidate_record": record, "palette_run_completion_status": status}
+        )
+
+    _run("palette", kind=mod.PALETTE_CANDIDATE_KIND, camera="2010093", status="complete")
+    _run("other-camera", kind=mod.ACQUISITION_CANDIDATE_KIND, camera="2010094", status="complete")
+    _run("incomplete", kind=mod.ACQUISITION_CANDIDATE_KIND, camera="2010093", status="running")
+    assert mod.complete_acquisition_candidate_runs(root, camera_serial="2010093") == ()
+
+    _run("unbound", kind=mod.ACQUISITION_CANDIDATE_KIND, camera=None, status="complete")
+    _run("mine", kind=mod.ACQUISITION_CANDIDATE_KIND, camera="2010093", status="complete")
+    assert mod.complete_acquisition_candidate_runs(root, camera_serial="2010093") == (
+        "mine",
+        "unbound",
+    )

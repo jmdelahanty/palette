@@ -11,12 +11,14 @@ import pytest
 from fisheye.shared.unified_h5.geometry import NAMESPACE, NAMESPACE_RECORD
 
 from fisheye.shared.recording_geometry import (
+    REGISTERED_DISH_ABSENT,
     CitrusRegistrationStatus,
     GeometryLoadPolicy,
     MaskGeometryStatus,
     MaterializedAssetStatus,
     RecordingGeometryError,
     bind_registered_dish_mask_to_source_camera_frame,
+    load_recording_arena_identity,
     load_registered_dish_masks_from_citrus_h5,
     load_registered_dish_masks_from_recording_folder,
     verify_recording_geometry_bundle,
@@ -1315,3 +1317,133 @@ def test_h5_loader_checks_the_rim_an_active_spatial_mask_names(
         assert result.mask_geometry_status is not MaskGeometryStatus.VALID
         assert result.masks == {}
         assert any("must embed dish rim observation version 3" in issue.message for issue in result.issues)
+
+
+def write_dishless_recording_bundle(
+    recording_root: Path,
+    *,
+    camera_serial: str = "2010093",
+    arena_id: str = "arena_1",
+    daily_selected: bool = False,
+    physical_status: str | None = "not_performed",
+    camera_status: str = "resolved",
+) -> str:
+    """A recording folder whose own contract selects no registered dish.
+
+    Mirrors the shape of a real Orange contract recorded on base geometry
+    (daily registration base_only, physical registration not_performed).
+    Returns the bare-hex contract SHA-256.
+    """
+
+    bundle = recording_root / "raw" / "recording_geometry_bundle"
+    bundle.mkdir(parents=True, exist_ok=True)
+    contract: dict[str, object] = {
+        "schema_id": "orange.recording.geometry_contract",
+        "schema_version": 1,
+        "status": "resolved",
+        "selection": {"rig_id": "omnifin0", "selected_canvas_name": "shadow"},
+        "cameras": {
+            camera_serial: {
+                "arena_id": arena_id,
+                "camera_serial": camera_serial,
+                "status": camera_status,
+            }
+        },
+        "daily_registration_geometry": (
+            {"mode": "selected_daily_registration", "status": "selected_resolved"}
+            if daily_selected
+            else {"mode": "base_only", "status": "base_only"}
+        ),
+    }
+    if physical_status is not None:
+        contract["physical_registration_geometry"] = {
+            "schema_id": "orange.recording.physical_registration_geometry",
+            "schema_version": 1,
+            "status": physical_status,
+            "cameras": {camera_serial: {"status": physical_status}},
+        }
+    contract_bytes = _json_bytes(contract, newline=True)
+    (bundle / "recording_geometry_contract.json").write_bytes(contract_bytes)
+    snapshot = {
+        "schema_version": 2,
+        "recording_geometry_contract": {
+            "relative_path": "recording_geometry_contract.json",
+            "sha256": _sha(contract_bytes),
+        },
+    }
+    (bundle / "recording_snapshot.json").write_bytes(_json_bytes(snapshot))
+    return hashlib.sha256(contract_bytes).hexdigest()
+
+
+def test_arena_identity_reports_absent_registered_dish(tmp_path: Path) -> None:
+    digest = write_dishless_recording_bundle(tmp_path)
+
+    identity = load_recording_arena_identity(tmp_path, camera_serial="2010093")
+
+    assert identity.registered_dish_status == REGISTERED_DISH_ABSENT
+    assert (identity.rig_id, identity.canvas_name, identity.arena_id) == (
+        "omnifin0",
+        "shadow",
+        "arena_1",
+    )
+    assert identity.contract_sha256 == f"sha256:{digest}"
+    assert identity.daily_registration_mode == "base_only"
+    assert identity.physical_registration_status == "not_performed"
+    # The folder mask loader agrees: there is no registered dish mask.
+    masks = load_registered_dish_masks_from_recording_folder(
+        tmp_path / "raw" / "recording_geometry_bundle"
+    )
+    assert masks.masks == {}
+
+
+@pytest.mark.parametrize(
+    ("daily_selected", "physical_status", "expected"),
+    [
+        (True, "not_performed", "daily_registration_selected"),
+        (False, "selected_resolved", "physical_registration_selected"),
+        (False, None, REGISTERED_DISH_ABSENT),
+    ],
+)
+def test_arena_identity_reports_selected_registration(
+    tmp_path: Path,
+    daily_selected: bool,
+    physical_status: str | None,
+    expected: str,
+) -> None:
+    write_dishless_recording_bundle(
+        tmp_path, daily_selected=daily_selected, physical_status=physical_status
+    )
+
+    identity = load_recording_arena_identity(tmp_path, camera_serial="2010093")
+
+    assert identity.registered_dish_status == expected
+
+
+def test_arena_identity_refuses_unverifiable_or_ambiguous_contracts(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(RecordingGeometryError, match="lacks raw/recording_geometry"):
+        load_recording_arena_identity(tmp_path, camera_serial="2010093")
+
+    write_dishless_recording_bundle(tmp_path)
+    with pytest.raises(RecordingGeometryError, match=r"cameras\[2010094\]"):
+        load_recording_arena_identity(tmp_path, camera_serial="2010094")
+
+    contract = tmp_path / "raw" / "recording_geometry_bundle" / (
+        "recording_geometry_contract.json"
+    )
+    contract.write_bytes(contract.read_bytes().replace(b"arena_1", b"arena_2"))
+    with pytest.raises(RecordingGeometryError, match="checksum mismatch"):
+        load_recording_arena_identity(tmp_path, camera_serial="2010093")
+
+    write_dishless_recording_bundle(tmp_path)
+    (tmp_path / "recording_snapshot.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RecordingGeometryError, match="legacy or ambiguous"):
+        load_recording_arena_identity(tmp_path, camera_serial="2010093")
+
+
+def test_arena_identity_refuses_unresolved_camera(tmp_path: Path) -> None:
+    write_dishless_recording_bundle(tmp_path, camera_status="error")
+
+    with pytest.raises(RecordingGeometryError, match="not resolved"):
+        load_recording_arena_identity(tmp_path, camera_serial="2010093")

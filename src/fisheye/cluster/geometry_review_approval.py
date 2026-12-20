@@ -20,7 +20,11 @@ from fisheye.cluster.registry_update_policy import (
     deferred_registry_update_record,
     normalize_registry_update,
 )
-from fisheye.registry.geometry_review_approval import GeometryReviewApprovalRequest
+from fisheye.registry.geometry_review_approval import (
+    ACQUISITION_BASIS_PALETTE_FIT_ONLY,
+    GeometryReviewApprovalRequest,
+    request_acquisition_basis,
+)
 
 FAMILY = "geometry_review_approval"
 
@@ -79,6 +83,10 @@ def build_geometry_review_approval_workflow(
     detection = identity["detection_source"]
     pipeline = request.payload["pipeline"]
     registry_mode = normalize_registry_update(registry_update)
+    # Fit-only uses the same job list: the publication job publishes the
+    # candidate, selection and gate (no comparison) and the postprocess
+    # fragment consumes the gate exactly as for a compared approval.
+    fit_only = request_acquisition_basis(request) == ACQUISITION_BASIS_PALETTE_FIT_ONLY
     repo = Path(palette_repo).expanduser().resolve()
     root = Path(run_root).expanduser().resolve()
     frozen_request = Path(request_path).expanduser().resolve()
@@ -205,6 +213,11 @@ def build_geometry_review_approval_workflow(
             "recording_id": dataset["recording_id"],
             "analysis_zarr": dataset["analysis_zarr"],
             "selected_candidate_kind": identity["decision"]["selected_candidate_kind"],
+            **(
+                {"approval_basis": ACQUISITION_BASIS_PALETTE_FIT_ONLY}
+                if fit_only
+                else {}
+            ),
             "source_detection_group_path": detection["group_path"],
             "registered_gate_run": pipeline["gate_run"],
             **(

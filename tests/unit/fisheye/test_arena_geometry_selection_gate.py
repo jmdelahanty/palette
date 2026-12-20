@@ -597,3 +597,103 @@ def test_selection_v2_identity_is_frozen(
     assert compared.comparison_id == "arena_geometry_comparison_8649c24098e2aa66fe34"
     assert plan.selection_record["schema_version"] == 2
     assert plan.selection_id == "arena_geometry_selection_1b13b59208007da5d516"
+
+
+_ABSENCE = {
+    "status": "no_rig_registered_dish",
+    "recording_geometry_contract_sha256": "c" * 64,
+}
+
+
+def test_selection_v3_records_acquisition_candidate_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.shared.zarr.arena_geometry_selection import (
+        validate_arena_geometry_selection_record,
+    )
+
+    archive = tmp_path / "recording.zarr"
+    zarr.open_group(str(archive), mode="w", zarr_format=3).require_group("analysis")
+    palette_run = _write_complete_candidate(
+        archive, _path_free_palette_record(tmp_path, monkeypatch)
+    )
+    plan = selection.build_arena_geometry_selection_plan(
+        archive,
+        candidate_run=palette_run,
+        selected_by="reviewer@example.org",
+        decision_reason="reviewed image fit supports this exact gate",
+        acquisition_candidate_absence=_ABSENCE,
+    )
+
+    assert plan.selection_record["schema_version"] == 3
+    assert plan.selection_record["decision"]["acquisition_candidate_absence"] == (
+        _ABSENCE
+    )
+    # The absence is part of the selection identity.
+    assert plan.selection_id != "arena_geometry_selection_f7338e434223e336f2e5"
+    result = selection.publish_arena_geometry_selection(
+        plan, scratch_root=tmp_path / "selection_scratch"
+    )
+    assert result["source_revision_audit"]["acquisition_candidate_absence"] == {
+        "complete_acquisition_candidate_runs": []
+    }
+
+    for malformed in (
+        {**_ABSENCE, "status": "absent"},
+        {**_ABSENCE, "recording_geometry_contract_sha256": "sha256:" + "c" * 64},
+        {**_ABSENCE, "extra": True},
+    ):
+        with pytest.raises(ValueError, match="acquisition_candidate_absence"):
+            selection.build_arena_geometry_selection_plan(
+                archive,
+                candidate_run=palette_run,
+                selected_by="reviewer@example.org",
+                decision_reason="reviewed",
+                acquisition_candidate_absence=malformed,
+            )
+
+    validate_arena_geometry_selection_record(plan.selection_record)
+
+
+def test_selection_refuses_absence_when_an_acquisition_candidate_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive, acquisition_run = _archive_with_candidate(tmp_path)
+    palette_run = _write_complete_candidate(
+        archive, _path_free_palette_record(tmp_path, monkeypatch)
+    )
+
+    with pytest.raises(ValueError, match="manually reviewed Palette candidate"):
+        selection.build_arena_geometry_selection_plan(
+            archive,
+            candidate_run=acquisition_run,
+            selected_by="reviewer@example.org",
+            decision_reason="reviewed",
+            acquisition_candidate_absence=_ABSENCE,
+        )
+    with pytest.raises(ValueError, match="A complete acquisition candidate exists"):
+        selection.build_arena_geometry_selection_plan(
+            archive,
+            candidate_run=palette_run,
+            selected_by="reviewer@example.org",
+            decision_reason="reviewed",
+            acquisition_candidate_absence=_ABSENCE,
+        )
+
+    from fisheye.shared.zarr.arena_geometry_selection import (
+        validate_arena_geometry_selection_record,
+    )
+
+    version_1 = selection.build_arena_geometry_selection_plan(
+        archive,
+        candidate_run=acquisition_run,
+        selected_by="reviewer@example.org",
+        decision_reason="reviewed",
+    ).selection_record
+    assert version_1["schema_version"] == 1
+    tampered = {
+        **version_1,
+        "decision": {**version_1["decision"], "acquisition_candidate_absence": _ABSENCE},
+    }
+    with pytest.raises(ValueError, match="Only a version-3 selection"):
+        validate_arena_geometry_selection_record(tampered)
