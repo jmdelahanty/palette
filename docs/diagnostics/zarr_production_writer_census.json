@@ -68010,7 +68010,7 @@
       "enclosing_symbol": "fisheye.utils.materialize_clipped_keypoint_direct_hybrid_terminal:_create_terminal_arrays",
       "file": "src/fisheye/utils/materialize_clipped_keypoint_direct_hybrid_terminal.py",
       "filters_expression": null,
-      "line": 147,
+      "line": 149,
       "parent_path_pattern": "<group>",
       "path_pattern": "<group>/<name>",
       "receiver_expression": "group",
@@ -68018,7 +68018,7 @@
       "shape_expression": "(row_count, *trailing)",
       "shape_template": null,
       "shards_expression": null,
-      "site_id": "writer-90e22940ee97ca62",
+      "site_id": "writer-2417b6fe1194dc41",
       "status": "current",
       "status_basis": "packaged Palette module without a maintenance marker",
       "surface_class": "production",
@@ -71519,7 +71519,7 @@
     "writer_wrapper_call_site_count": 1003
   },
   "wrapper_analysis": {
-    "function_definition_count": 10788,
+    "function_definition_count": 10792,
     "writer_function_count": 255,
     "writer_functions": [
       "chaser_analysis.calculate_speed:save_speed_to_zarr",

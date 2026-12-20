@@ -287,9 +287,14 @@ class ClippedInferencePlan:
     selection_policy_id: str
     lsf_workflow: LsfWorkflow
     subject_mask_bundle_activation: bool = False
+    canonical_keypoints_from_hybrid_provider: Mapping[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         payload = self._to_json()
+        if self.canonical_keypoints_from_hybrid_provider is not None:
+            payload["canonical_keypoints_from_hybrid_provider"] = dict(
+                self.canonical_keypoints_from_hybrid_provider
+            )
         if self.subject_mask_bundle_activation:
             payload["subject_mask_bundle_activation"] = {
                 "enabled": True,
@@ -364,6 +369,9 @@ class ClippedInferencePlan:
 
 SUBJECT_MASK_BUNDLE_ACTIVATION_MODULE = (
     "fisheye.cluster.subject_masks.activate_recording_bundle"
+)
+DIRECT_HYBRID_TERMINAL_MODULE = (
+    "fisheye.utils.materialize_clipped_keypoint_direct_hybrid_terminal"
 )
 
 
@@ -949,6 +957,8 @@ def _build_downstream_target_pipeline(
     upstream_job_keys: tuple[str, ...],
     required_artifacts: tuple[str, ...],
     activate_subject_mask_bundle: bool = False,
+    keypoint_model_input_runtime: PoseModelInputRuntimePlan | None = None,
+    direct_hybrid_terminal_native_shape_hw: tuple[int, int] | None = None,
 ) -> _DownstreamTargetPipeline:
     """Compose downstream analysis from one exact recording-level refined run."""
 
@@ -1164,6 +1174,23 @@ def _build_downstream_target_pipeline(
             "--progress-jsonl",
             str(run_root / "progress" / f"keypoints_{target_safe}_{clip_id}.jsonl"),
         ]
+        if keypoint_model_input_runtime is not None:
+            # Planned from the pose model-input contract at the hybrid crop's
+            # native shape, as the canonical keypoints scope renders it.
+            keypoint_command.extend(
+                [
+                    "--imgsz",
+                    str(keypoint_model_input_runtime.network_imgsz),
+                    "--model-input-size",
+                    str(keypoint_model_input_runtime.transform.model_height),
+                    "--expected-model-stride",
+                    str(keypoint_model_input_runtime.model_stride),
+                    "--input-mode",
+                    keypoint_model_input_runtime.input_mode,
+                    "--model-input-transform",
+                    keypoint_model_input_runtime.transform.name,
+                ]
+            )
         keypoint_tasks.append(
             _execution_task(
                 run_root=run_root,
@@ -1300,6 +1327,58 @@ def _build_downstream_target_pipeline(
         upstream=(crop_snapshot.outputs.terminal_job_key,),
     )
     jobs.extend((keypoint_array_job, mask_array_job))
+    direct_hybrid_terminal_job: LsfJob | None = None
+    if direct_hybrid_terminal_native_shape_hw is not None:
+        terminal_key = f"keypoint_direct_hybrid_terminal:{target_safe}"
+        terminal_output = run_root / "keypoint_terminals" / f"{target_safe}.zarr"
+        terminal_result = (
+            run_root / "receipts" / f"keypoint_direct_hybrid_terminal_{target_safe}.json"
+        )
+        admission_json = (
+            run_root / "receipts" / f"keypoint_direct_hybrid_admission_{target_safe}.json"
+        )
+        terminal_command: list[str] = [
+            "scripts/py",
+            "-m",
+            DIRECT_HYBRID_TERMINAL_MODULE,
+            "--target-id",
+            target_safe,
+            "--terminal-run-id",
+            f"direct_hybrid_terminal_{target_safe}",
+            "--terminal-output",
+            str(terminal_output),
+            "--result-json",
+            str(terminal_result),
+            "--analysis-zarr",
+            str(target.analysis_zarr),
+            "--geometry-crop-run",
+            geometry_crop_run,
+            "--pose-binding",
+            str(run_root / "contracts" / "keypoint_pose_schema_binding.json"),
+            "--admission-json",
+            str(admission_json),
+            "--plan-id",
+            workflow_id,
+            "--expected-native-roi-shape",
+            str(int(direct_hybrid_terminal_native_shape_hw[0])),
+            str(int(direct_hybrid_terminal_native_shape_hw[1])),
+        ]
+        for clip in clips:
+            terminal_command.extend(
+                ["--source-shard-run", str(clip["keypoint_shard_run"])]
+            )
+        direct_hybrid_terminal_job = _job(
+            workflow_id=workflow_id,
+            repo=repo,
+            run_root=run_root,
+            job_key=terminal_key,
+            stage="keypoint_direct_hybrid_terminal",
+            command=terminal_command,
+            resources=final_cpu,
+            upstream=(keypoint_array_key,),
+            expected_outputs=(terminal_output / "terminal_receipt.json", terminal_result),
+        )
+        jobs.append(direct_hybrid_terminal_job)
 
     keypoint_finalize_key = f"keypoint_finalize:{target_safe}"
     finalize_keypoints = [
@@ -1355,6 +1434,30 @@ def _build_downstream_target_pipeline(
                     "assignment_keypoints_run": keypoint_run,
                     "keypoint_refinement_mode": "canonical_passthrough_v1",
                 },
+            ),
+            *(
+                (
+                    LsfWorkflowFragment(
+                        fragment_id=f"keypoint_direct_hybrid_terminal:{target_safe}",
+                        jobs=(direct_hybrid_terminal_job,),
+                        requires=(hybrid_artifact, geometry_crop_artifact),
+                        provides=(f"keypoint_direct_hybrid_terminal:{target_safe}",),
+                        metadata={
+                            "module": "keypoint_direct_hybrid_terminal",
+                            "target_id": target.target_id,
+                            "evidence_profile": (
+                                "signed_hybrid_pixels_with_strict_crop_v2_geometry_v1"
+                            ),
+                            "admission": "planned_no_registry_no_recovery_manifest",
+                            "geometry_crop_run": geometry_crop_run,
+                            "pixel_crop_run": hybrid_crop_run,
+                            "selector_activation": False,
+                            "writes_analysis_store": False,
+                        },
+                    ),
+                )
+                if direct_hybrid_terminal_job is not None
+                else ()
             ),
             LsfWorkflowFragment(
                 fragment_id=f"subject_mask_inference:{target_safe}",
@@ -2019,6 +2122,8 @@ def build_plan(
     registered_gate_run: str | None = None,
     selection_policy_id: str = "manual_review_only_v1",
     activate_subject_mask_bundle: bool = False,
+    canonical_keypoints_from_hybrid_provider: bool = False,
+    hybrid_crop_native_shape_hw: tuple[int, int] | None = None,
 ) -> ClippedInferencePlan:
     if not targets:
         raise ValueError("At least one target is required.")
@@ -2028,6 +2133,34 @@ def build_plan(
     if activate_subject_mask_bundle and scope != WORKFLOW_SCOPE_DOWNSTREAM:
         raise ValueError(
             "Subject-mask bundle activation is wired only for the downstream scope."
+        )
+    hybrid_native_shape: tuple[int, int] | None = None
+    if canonical_keypoints_from_hybrid_provider:
+        if scope != WORKFLOW_SCOPE_DOWNSTREAM:
+            raise ValueError(
+                "Canonical keypoints from the hybrid provider are wired only for "
+                "the downstream scope."
+            )
+        if pose_model_input_contract_path is None:
+            raise ValueError(
+                "Canonical keypoints from the hybrid provider require "
+                "--pose-model-input-contract."
+            )
+        if hybrid_crop_native_shape_hw is None or len(
+            tuple(hybrid_crop_native_shape_hw)
+        ) != 2 or any(int(value) <= 0 for value in hybrid_crop_native_shape_hw):
+            raise ValueError(
+                "Canonical keypoints from the hybrid provider require the hybrid "
+                "crop's native ROI shape (H, W)."
+            )
+        hybrid_native_shape = (
+            int(hybrid_crop_native_shape_hw[0]),
+            int(hybrid_crop_native_shape_hw[1]),
+        )
+    elif hybrid_crop_native_shape_hw is not None:
+        raise ValueError(
+            "hybrid_crop_native_shape_hw applies only to canonical keypoints from "
+            "the hybrid provider."
         )
     downstream_model_ids = {}
     if scope in {
@@ -2226,7 +2359,7 @@ def build_plan(
     )
     model_input_contract: PoseModelInputContractBinding | None = None
     model_input_runtime: PoseModelInputRuntimePlan | None = None
-    if scope == WORKFLOW_SCOPE_KEYPOINTS:
+    if scope == WORKFLOW_SCOPE_KEYPOINTS or hybrid_native_shape is not None:
         assert pose_binding is not None
         assert pose_model_input_contract_path is not None
         model_input_contract = load_pose_model_input_contract(
@@ -2238,6 +2371,8 @@ def build_plan(
         )
         model_input_runtime = model_input_contract.plan_for_native_shape(
             model_input_contract.training_source_shape_hw
+            if hybrid_native_shape is None
+            else hybrid_native_shape
         )
         model_input_runtime = replace(
             model_input_runtime,
@@ -2712,6 +2847,10 @@ def build_plan(
                 upstream_job_keys=gate,
                 required_artifacts=gate_artifacts,
                 activate_subject_mask_bundle=activate_subject_mask_bundle,
+                keypoint_model_input_runtime=(
+                    model_input_runtime if hybrid_native_shape is not None else None
+                ),
+                direct_hybrid_terminal_native_shape_hw=hybrid_native_shape,
             )
             if activate_subject_mask_bundle:
                 target_payload["subject_mask_bundle_activation"] = {
@@ -4223,9 +4362,26 @@ def build_plan(
             keypoint_publication_profile=resolved_keypoint_profile,
             keypoint_pose_schema_binding=pose_schema_binding,
             keypoint_preprocessing_manifest=None,
-            keypoint_model_input_contract=None,
-            keypoint_model_input_runtime=None,
-            keypoint_model_input_contract_document=None,
+            keypoint_model_input_contract=(
+                {
+                    **model_input_contract.to_json(),
+                    "snapshot_path": str(
+                        run_root / "contracts" / "pose_model_input_contract.json"
+                    ),
+                }
+                if hybrid_native_shape is not None and model_input_contract is not None
+                else None
+            ),
+            keypoint_model_input_runtime=(
+                model_input_runtime.to_json()
+                if hybrid_native_shape is not None and model_input_runtime is not None
+                else None
+            ),
+            keypoint_model_input_contract_document=(
+                model_input_contract.document
+                if hybrid_native_shape is not None and model_input_contract is not None
+                else None
+            ),
             detect_array_concurrency=int(detect_array_concurrency),
             gpu_array_concurrency=int(gpu_array_concurrency),
             cache_array_concurrency=int(cache_array_concurrency),
@@ -4236,6 +4392,30 @@ def build_plan(
             selection_policy_id=policy_id,
             lsf_workflow=workflow,
             subject_mask_bundle_activation=activate_subject_mask_bundle,
+            canonical_keypoints_from_hybrid_provider=(
+                {
+                    "enabled": True,
+                    "evidence_profile": (
+                        "signed_hybrid_pixels_with_strict_crop_v2_geometry_v1"
+                    ),
+                    "admission": "planned_no_registry_no_recovery_manifest",
+                    "terminal_module": DIRECT_HYBRID_TERMINAL_MODULE,
+                    "hybrid_crop_native_shape_hw": list(hybrid_native_shape),
+                    "pose_model_input_contract_sha256": (
+                        model_input_runtime.contract_sha256
+                        if model_input_runtime is not None
+                        else None
+                    ),
+                    "pose_model_input_contract_payload_digest": (
+                        model_input_runtime.contract_payload_digest
+                        if model_input_runtime is not None
+                        else None
+                    ),
+                    "four_surface_publication": "deferred_to_b2",
+                }
+                if hybrid_native_shape is not None
+                else None
+            ),
         )
 
     if scope == WORKFLOW_SCOPE_DETECTION:
@@ -4813,6 +4993,22 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-cleanup-nrs-after-success", action="store_true")
     parser.add_argument(
+        "--canonical-keypoints-from-hybrid-provider",
+        action="store_true",
+        help=(
+            "Downstream scope only: admit the per-clip pose shards against the "
+            "hybrid crop provider and publish direct-hybrid terminal evidence. "
+            "Requires --pose-model-input-contract and --hybrid-crop-native-shape."
+        ),
+    )
+    parser.add_argument(
+        "--hybrid-crop-native-shape",
+        type=int,
+        nargs=2,
+        metavar=("H", "W"),
+        default=None,
+    )
+    parser.add_argument(
         "--activate-subject-mask-bundle",
         action="store_true",
         help=(
@@ -4899,6 +5095,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         registered_gate_run=args.registered_gate_run,
         selection_policy_id=args.selection_policy_id,
         activate_subject_mask_bundle=args.activate_subject_mask_bundle,
+        canonical_keypoints_from_hybrid_provider=(
+            args.canonical_keypoints_from_hybrid_provider
+        ),
+        hybrid_crop_native_shape_hw=(
+            tuple(args.hybrid_crop_native_shape)
+            if args.hybrid_crop_native_shape is not None
+            else None
+        ),
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))
