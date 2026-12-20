@@ -1,6 +1,6 @@
 # Detector runs in a training store from producers other than the registered model
 
-- **Status:** draft for the user's approval. No code is written. It proposes a change to a stored format, so nothing is built until the user answers the questions at the end.
+- **Status:** draft. The user answered questions 2 to 5 on 2026-12-20; question 1 (the format change itself) awaits an explicit yes. No code is written.
 - **Owner:** the user. Drafted by the `palette-training-data` session.
 - **Last reviewed:** 2026-12-20, against `main` at `56ed2027e`.
 - **Requested by:** the user, 2026-12-20. On hearing that the palm-3 lane stores cannot reach the crop publisher: "Oh no, this needs to be supported". Earlier the same day he agreed that live detections landing as a detector run should be "its own design".
@@ -115,6 +115,20 @@ Both tools are dry runs by default, refuse a store that is not a published selec
 4. **Palm-3 review.** Review the 1,400 boxes again in the labeling app on the new stores (proposed), or design a declared carry-over of the 2026-12-09 acceptance?
 5. **Letterboxed model inference.** Leave it out of this design (proposed), or include it now so a lane-trained detector can seed future lane stores through the same step?
 
+## Answers (the user, 2026-12-20)
+
+| Question | Answer |
+|---|---|
+| 1. Artifact v2 with a declared producer | Not answered in words. Answers 2 to 4 are given in its terms; confirmation requested before PR 1. |
+| 2. Scores for table boxes | "I agree": `NaN` with `score_semantics: "not_provided"`, never an invented value. |
+| 3. One route; the table only for boxes that predate the store | "Yes". The direct write in `import_refined_detect_boxes` and PR #575's direct tool are removed once the producers exist. The `external_box_table` producer stays, refusing a table whose `origin` does not say its boxes predate the store. |
+| 4. Palm-3 review | "I'll just review them again from the main store": the 1,400 boxes are reviewed in the labeling app on each camera's `<recording>_training.zarr`. No carry-over is built. |
+| 5. Letterboxed model inference | "Lets defer this". Out of this design. |
+
+A related answer the same day settles where the store lives: "The training base *is* the training.zarr". The base is published as `<recording>_training.zarr` beside the recording, reviewed there, and receives its crops there. There is no separate base elsewhere. That changes the crop publisher (which today writes a new artifact copied from the base) and is tracked with the training-store chain, not here.
+
 ## Decision log
+
+- 2026-12-20: the user answered questions 2 to 5 (table above).
 
 - 2026-12-20: drafted. Found while planning the 16 November stores: the crop publisher refused the review run of held PR #575 and would refuse the palm-3 box-table import for the same reason, and the model step refuses the lane cameras' padded images.
