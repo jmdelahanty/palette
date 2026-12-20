@@ -10,7 +10,7 @@ import os
 import re
 import subprocess
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -92,8 +92,10 @@ from fisheye.cluster.native_detection import (
     build_native_detection_fragment,
 )
 from fisheye.cluster.native_detection_authority import (
+    ClippedRecordingIndexes,
     load_native_archive_authority,
     recording_frame_work_unit_intervals,
+    resolve_clipped_recording_indexes,
     validate_recording_frame_index,
 )
 from fisheye.registry.db import Registry
@@ -217,6 +219,11 @@ class CampaignTarget:
     analysis_zarr: Path
     expected_subject_count: int = 1
     finalized_refined_detect_run: str | None = None
+    # Live-verified index resolution made once per planning process (by
+    # load_target_manifest); never serialized and never part of identity.
+    indexes: ClippedRecordingIndexes | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -368,23 +375,28 @@ def load_target_manifest(path: Path) -> tuple[CampaignTarget, ...]:
             raise ValueError(
                 f"Target {target_id!r} expected_subject_count must be positive."
             )
-        if not (recording_dir / "recording_clip_index.json").is_file():
-            raise FileNotFoundError(
-                f"Target {target_id!r} has no recording_clip_index.json: {recording_dir}"
-            )
         if not (analysis_zarr / "zarr.json").is_file():
             raise FileNotFoundError(
                 f"Target {target_id!r} is not a Zarr v3 root: {analysis_zarr}"
             )
+        target = CampaignTarget(
+            target_id=target_id,
+            recording_id=recording_id,
+            recording_dir=recording_dir,
+            analysis_zarr=analysis_zarr,
+            expected_subject_count=expected_subject_count,
+            finalized_refined_detect_run=(
+                str(row.get("finalized_refined_detect_run") or "").strip() or None
+            ),
+        )
+        # Layout-neutral: legacy root indexes and current derived indexes both
+        # resolve through the acquisition record; refuses missing/conflicts.
+        # The verified result travels with the target for this process.
         targets.append(
-            CampaignTarget(
-                target_id=target_id,
-                recording_id=recording_id,
-                recording_dir=recording_dir,
-                analysis_zarr=analysis_zarr,
-                expected_subject_count=expected_subject_count,
-                finalized_refined_detect_run=(
-                    str(row.get("finalized_refined_detect_run") or "").strip() or None
+            replace(
+                target,
+                indexes=resolve_clipped_recording_indexes(
+                    target, recording_dir=recording_dir
                 ),
             )
         )
@@ -733,6 +745,23 @@ def _planned_crop_row_count(clips: Sequence[Mapping[str, Any]]) -> int:
     return expected_start
 
 
+def target_recording_indexes(target: CampaignTarget) -> ClippedRecordingIndexes:
+    """Return the target's index resolution, resolving once if not carried."""
+
+    indexes = target.indexes
+    if indexes is None:
+        return resolve_clipped_recording_indexes(
+            target, recording_dir=target.recording_dir
+        )
+    recording = target.recording_dir.expanduser().resolve()
+    for path in (indexes.recording_clip_index, indexes.recording_frame_index):
+        if not path.is_relative_to(recording):
+            raise ValueError(
+                f"Carried index resolution {path} is not inside {recording}."
+            )
+    return indexes
+
+
 def _read_strict_json(path: Path) -> Any:
     def reject_constant(value: str) -> None:
         raise ValueError(f"non-finite JSON constant {value!r}")
@@ -744,8 +773,9 @@ def _clipped_layout_work_units(
     target: CampaignTarget,
     *,
     camera_serial: str,
+    clip_index_path: Path,
 ) -> list[dict[str, Any]]:
-    payload = _read_strict_json(target.recording_dir / "recording_clip_index.json")
+    payload = _read_strict_json(clip_index_path)
     raw_rows = payload.get("rows") if isinstance(payload, Mapping) else None
     if not isinstance(raw_rows, list):
         raise ValueError("recording_clip_index.json has no rows array.")
@@ -2163,6 +2193,14 @@ def build_plan(
     target_terminal_keys: list[str] = []
     target_terminal_artifacts: list[str] = []
 
+    # Resolve each target's indexes once for this planning process; the plan
+    # (and materialize_plan_bundle) reuse the carried, live-verified result.
+    targets = tuple(
+        target
+        if target.indexes is not None
+        else replace(target, indexes=target_recording_indexes(target))
+        for target in targets
+    )
     for target_index, target in enumerate(targets):
         target_safe = safe_component(
             target.target_id, default=f"target_{target_index}", max_length=56
@@ -2171,12 +2209,14 @@ def build_plan(
             f"{label}_{target_safe}", default=target_safe, max_length=90
         )
         authority = load_native_archive_authority(target)
+        indexes = target_recording_indexes(target)
+        recording_frame_index = indexes.recording_frame_index
         validate_recording_frame_index(
-            target.recording_dir / "recording_frame_index.parquet",
+            recording_frame_index,
             n_frames=authority.n_frames,
         )
         frame_intervals = recording_frame_work_unit_intervals(
-            target.recording_dir / "recording_frame_index.parquet",
+            recording_frame_index,
             n_frames=authority.n_frames,
         )
         collection_id = f"refined_detect_collection_{target_label}"
@@ -2188,7 +2228,9 @@ def build_plan(
         detection_plan_path = run_root / "targets" / target_safe / "detection_plan.json"
         if scope == WORKFLOW_SCOPE_DOWNSTREAM:
             work_units = _clipped_layout_work_units(
-                target, camera_serial=authority.camera_serial
+                target,
+                camera_serial=authority.camera_serial,
+                clip_index_path=indexes.recording_clip_index,
             )
             detection_plan = {
                 "schema": "palette.clipped_downstream_layout_plan.v1",
@@ -2211,6 +2253,7 @@ def build_plan(
                     / "targets"
                     / target_safe
                     / "detection_artifacts",
+                    clip_index_path=indexes.recording_clip_index,
                 )
             )
             work_units = list(detection_plan["work_units"])
@@ -2382,6 +2425,7 @@ def build_plan(
             analysis_zarr=target.analysis_zarr,
             work_units=work_units,
             expected_subject_count=target.expected_subject_count,
+            recording_frame_index=recording_frame_index,
         )
         layout_work_units = {
             unit.work_unit_id: unit for unit in recording_target.work_units
@@ -2623,6 +2667,7 @@ def build_plan(
                 resume_existing_artifacts=resume_existing_detections,
                 upstream_job_keys=gate,
                 required_artifacts=gate_artifacts,
+                recording_frame_index=recording_frame_index,
             )
         )
         raw_module = RawDetectionWorkflowModule(
@@ -2758,7 +2803,7 @@ def build_plan(
                 "--refined-run",
                 canonical_refined_run,
                 "--recording-frame-index",
-                str(target.recording_dir / "recording_frame_index.parquet"),
+                str(recording_frame_index),
                 "--registered-gate-requirement",
                 gate_requirement,
                 "--result-json",
@@ -3020,7 +3065,7 @@ def build_plan(
                 "--collection-id",
                 detection_outputs.collection_id,
                 "--recording-frame-index",
-                str(target.recording_dir / "recording_frame_index.parquet"),
+                str(recording_frame_index),
                 "--public-cache-dir",
                 str(cache_dir),
                 "--run-id",
@@ -4463,6 +4508,7 @@ def materialize_plan_bundle(plan: ClippedInferencePlan) -> dict[str, Any]:
             for item in plan.targets
             if item.target_id == target_payload["target_id"]
         )
+        indexes = target_recording_indexes(target)
         if plan.workflow_scope == WORKFLOW_SCOPE_DOWNSTREAM:
             authority = target_payload["native_detection_authority"]
             detection_plan = {
@@ -4474,6 +4520,7 @@ def materialize_plan_bundle(plan: ClippedInferencePlan) -> dict[str, Any]:
                 "work_units": _clipped_layout_work_units(
                     target,
                     camera_serial=str(authority["camera_serial"]),
+                    clip_index_path=indexes.recording_clip_index,
                 ),
             }
         else:
@@ -4488,6 +4535,7 @@ def materialize_plan_bundle(plan: ClippedInferencePlan) -> dict[str, Any]:
                     ),
                     workflow_id=str(target_payload["target_label"]),
                     output_dir=target_dir / "detection_artifacts",
+                    clip_index_path=indexes.recording_clip_index,
                 )
             )
         write_json_snapshot(target_dir / "detection_plan.json", detection_plan)
