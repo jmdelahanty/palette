@@ -2578,8 +2578,8 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-required-86aec5b5651d52c6",
-            "schema-required-d4a07cbfb5050f4c"
+            "schema-required-147bbbaa1063239d",
+            "schema-required-86aec5b5651d52c6"
           ],
           "shape": "<unresolved>"
         },
@@ -3403,7 +3403,7 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-30dfe2116b993734"
+            "schema-writer-176352e6f6c6a3ba"
           ],
           "shape": "shape(_stack_scalar_channels(frame_group, angle_names, row_count=num_frames, dtype=np.float32, fill_value=np.nan))"
         }
@@ -4428,7 +4428,7 @@
           "occurrence_ids": [
             "schema-required-02bb72ead60b3d8e",
             "schema-required-059ea305e570cc3f",
-            "schema-required-5382690cc3c60692",
+            "schema-required-4b1934bb22c3daa6",
             "schema-required-841774c70dd48ebb",
             "schema-required-e016a5aa27658a7a"
           ],
@@ -4797,7 +4797,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-required-8b2e3f1bdd7b11d0",
+            "schema-required-147e9c682c61c8ea",
             "schema-required-aa8b1189eebd4e09"
           ],
           "shape": "<unresolved>"
@@ -5732,9 +5732,9 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-74b922f81ab9a005",
-            "schema-writer-7d3442e5c00f7f4c",
-            "schema-writer-ad2e5175de75f6c2"
+            "schema-writer-324a00b58d770a3c",
+            "schema-writer-4cdff7e8d7fb7dc0",
+            "schema-writer-adc9ea0f773e2437"
           ],
           "shape": "shape(metadata['name'])"
         },
@@ -7322,9 +7322,9 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
+            "schema-required-17157a65722b0575",
             "schema-required-21659ed0fa41a9e5",
-            "schema-required-b18eb8afb2c3568e",
-            "schema-required-f9948bd1d2c0a25a"
+            "schema-required-b18eb8afb2c3568e"
           ],
           "shape": "<unresolved>"
         },
@@ -26123,8 +26123,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2626,
-      "occurrence_id": "schema-writer-7d3442e5c00f7f4c",
+      "line": 2627,
+      "occurrence_id": "schema-writer-324a00b58d770a3c",
       "path_pattern": "<run_group>/angle_channel_index/name",
       "required": null,
       "shape_expression": "shape(metadata['name'])",
@@ -26136,7 +26136,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-52e1eb7af2491a54"
+      "writer_site_id": "writer-7c5f8920b06cc220"
     },
     {
       "access_pattern": "unclassified",
@@ -26157,8 +26157,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2627,
-      "occurrence_id": "schema-writer-0257899bda2e00eb",
+      "line": 2628,
+      "occurrence_id": "schema-writer-aaed7a9f343f4632",
       "path_pattern": "<run_group>/angle_channel_index/roi_available",
       "required": null,
       "shape_expression": "shape(roi_available)",
@@ -26170,7 +26170,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-54d9e8dec524ec94"
+      "writer_site_id": "writer-8886c3ccddd53c3b"
     },
     {
       "access_pattern": "windowed",
@@ -26191,8 +26191,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2628,
-      "occurrence_id": "schema-writer-3b77bfa6676c0885",
+      "line": 2629,
+      "occurrence_id": "schema-writer-84856ea8c49a38cf",
       "path_pattern": "<run_group>/angle_channel_index/frame_available",
       "required": null,
       "shape_expression": "shape(frame_available)",
@@ -26204,7 +26204,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-6c3ea62791240d03"
+      "writer_site_id": "writer-3e48dcc812b8df9d"
     },
     {
       "access_pattern": "unclassified",
@@ -26225,8 +26225,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2629,
-      "occurrence_id": "schema-writer-1962f174a39120ee",
+      "line": 2630,
+      "occurrence_id": "schema-writer-43bc49f2930ced34",
       "path_pattern": "<run_group>/angle_channel_index/representation",
       "required": null,
       "shape_expression": "shape(metadata['representation'])",
@@ -26238,7 +26238,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-ab570d1ce7f2a09e"
+      "writer_site_id": "writer-18bd79c5ab506082"
     },
     {
       "access_pattern": "unclassified",
@@ -26259,8 +26259,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2630,
-      "occurrence_id": "schema-writer-6d6af1368d9d9c2d",
+      "line": 2631,
+      "occurrence_id": "schema-writer-43b2a6597e5f4266",
       "path_pattern": "<run_group>/angle_channel_index/eye",
       "required": null,
       "shape_expression": "shape(metadata['eye'])",
@@ -26272,7 +26272,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-34ed570b56821ae7"
+      "writer_site_id": "writer-bab67d2fc3c99e0e"
     },
     {
       "access_pattern": "unclassified",
@@ -26293,8 +26293,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2631,
-      "occurrence_id": "schema-writer-44bdabc598d20b17",
+      "line": 2632,
+      "occurrence_id": "schema-writer-efcb0f48f0a26a99",
       "path_pattern": "<run_group>/angle_channel_index/value_kind",
       "required": null,
       "shape_expression": "shape(metadata['value_kind'])",
@@ -26306,7 +26306,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-a087544528187add"
+      "writer_site_id": "writer-f77bafdd4b8ae24e"
     },
     {
       "access_pattern": "unclassified",
@@ -26327,8 +26327,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2632,
-      "occurrence_id": "schema-writer-c12095ad40b828b6",
+      "line": 2633,
+      "occurrence_id": "schema-writer-a5c15094e7314502",
       "path_pattern": "<run_group>/angle_channel_index/units",
       "required": null,
       "shape_expression": "shape(metadata['units'])",
@@ -26340,7 +26340,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-d65b49c62a063246"
+      "writer_site_id": "writer-566f16588e27beaf"
     },
     {
       "access_pattern": "unclassified",
@@ -26361,8 +26361,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2633,
-      "occurrence_id": "schema-writer-e4f371a1544b75eb",
+      "line": 2634,
+      "occurrence_id": "schema-writer-68501af098f34dd5",
       "path_pattern": "<run_group>/angle_channel_index/source_channel",
       "required": null,
       "shape_expression": "shape(metadata['source_channel'])",
@@ -26374,7 +26374,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c6c61e415d802db4"
+      "writer_site_id": "writer-b2fd476f112a3941"
     },
     {
       "access_pattern": "unclassified",
@@ -26395,8 +26395,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2634,
-      "occurrence_id": "schema-writer-73d2c48666b75a76",
+      "line": 2635,
+      "occurrence_id": "schema-writer-ac945869de354459",
       "path_pattern": "<run_group>/angle_channel_index/formula",
       "required": null,
       "shape_expression": "shape(metadata['formula'])",
@@ -26408,7 +26408,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-2c344b76a84575e7"
+      "writer_site_id": "writer-3b7a0e6e879d3c34"
     },
     {
       "access_pattern": "unclassified",
@@ -26429,8 +26429,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2635,
-      "occurrence_id": "schema-writer-fcefbb8d90333de6",
+      "line": 2636,
+      "occurrence_id": "schema-writer-0b0fa94c211cec11",
       "path_pattern": "<run_group>/angle_channel_index/compatibility_alias_of",
       "required": null,
       "shape_expression": "shape(metadata['compatibility_alias_of'])",
@@ -26442,7 +26442,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-3a9bbdee92078295"
+      "writer_site_id": "writer-73ded76c27ad834a"
     },
     {
       "access_pattern": "unclassified",
@@ -26463,8 +26463,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2663,
-      "occurrence_id": "schema-writer-ad2e5175de75f6c2",
+      "line": 2664,
+      "occurrence_id": "schema-writer-4cdff7e8d7fb7dc0",
       "path_pattern": "<run_group>/vector_channel_index/name",
       "required": null,
       "shape_expression": "shape(metadata['name'])",
@@ -26476,7 +26476,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-3386b671e8168cbf"
+      "writer_site_id": "writer-075b340d8ef98003"
     },
     {
       "access_pattern": "unclassified",
@@ -26497,8 +26497,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2664,
-      "occurrence_id": "schema-writer-26d09d5ce4c111ad",
+      "line": 2665,
+      "occurrence_id": "schema-writer-90eaf92390cdfa7f",
       "path_pattern": "<run_group>/vector_channel_index/roi_available",
       "required": null,
       "shape_expression": "shape(roi_available)",
@@ -26510,7 +26510,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-fda602a4168f4d14"
+      "writer_site_id": "writer-b6a8cf6ac9bfdb77"
     },
     {
       "access_pattern": "windowed",
@@ -26531,8 +26531,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2665,
-      "occurrence_id": "schema-writer-c5bccba4eab4fdc6",
+      "line": 2666,
+      "occurrence_id": "schema-writer-b83b86e69e09cfbd",
       "path_pattern": "<run_group>/vector_channel_index/frame_available",
       "required": null,
       "shape_expression": "shape(frame_available)",
@@ -26544,7 +26544,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-edde49ae1713e4b6"
+      "writer_site_id": "writer-84334d6a1e374655"
     },
     {
       "access_pattern": "unclassified",
@@ -26565,8 +26565,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2666,
-      "occurrence_id": "schema-writer-4f439e7a8d676424",
+      "line": 2667,
+      "occurrence_id": "schema-writer-47420b83262cec3f",
       "path_pattern": "<run_group>/vector_channel_index/representation",
       "required": null,
       "shape_expression": "shape(metadata['representation'])",
@@ -26578,7 +26578,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-75048ef981b17b1b"
+      "writer_site_id": "writer-a7a3d43c2dba849d"
     },
     {
       "access_pattern": "unclassified",
@@ -26599,8 +26599,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2667,
-      "occurrence_id": "schema-writer-fa8d278ca6ebd231",
+      "line": 2668,
+      "occurrence_id": "schema-writer-5e646610b77bfcd2",
       "path_pattern": "<run_group>/vector_channel_index/eye",
       "required": null,
       "shape_expression": "shape(metadata['eye'])",
@@ -26612,7 +26612,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-ca7a17aaed463d4e"
+      "writer_site_id": "writer-770abdc9d0ee45f4"
     },
     {
       "access_pattern": "unclassified",
@@ -26633,8 +26633,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2668,
-      "occurrence_id": "schema-writer-ed811f0cfca90e45",
+      "line": 2669,
+      "occurrence_id": "schema-writer-69a138ad67373ea4",
       "path_pattern": "<run_group>/vector_channel_index/value_kind",
       "required": null,
       "shape_expression": "shape(metadata['value_kind'])",
@@ -26646,7 +26646,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-0ccc5bdb756d6fb4"
+      "writer_site_id": "writer-b6ace668f91be869"
     },
     {
       "access_pattern": "unclassified",
@@ -26667,8 +26667,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2669,
-      "occurrence_id": "schema-writer-816654442e308fc4",
+      "line": 2670,
+      "occurrence_id": "schema-writer-e44be33b068e9995",
       "path_pattern": "<run_group>/vector_channel_index/units",
       "required": null,
       "shape_expression": "shape(metadata['units'])",
@@ -26680,7 +26680,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c066450c63d882e8"
+      "writer_site_id": "writer-eaf6d03bc11b65c5"
     },
     {
       "access_pattern": "unclassified",
@@ -26701,8 +26701,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2695,
-      "occurrence_id": "schema-writer-74b922f81ab9a005",
+      "line": 2696,
+      "occurrence_id": "schema-writer-adc9ea0f773e2437",
       "path_pattern": "<run_group>/qa_channel_index/name",
       "required": null,
       "shape_expression": "shape(metadata['name'])",
@@ -26714,7 +26714,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-2600aea8e1e4a60c"
+      "writer_site_id": "writer-bb2c4635825ae150"
     },
     {
       "access_pattern": "unclassified",
@@ -26735,8 +26735,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2696,
-      "occurrence_id": "schema-writer-1a902e808ef6fcfa",
+      "line": 2697,
+      "occurrence_id": "schema-writer-25aad450ac3e126b",
       "path_pattern": "<run_group>/qa_channel_index/roi_available",
       "required": null,
       "shape_expression": "shape(roi_available)",
@@ -26748,7 +26748,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1473ac8f8aafce97"
+      "writer_site_id": "writer-d0c1722f92d0ddda"
     },
     {
       "access_pattern": "windowed",
@@ -26769,8 +26769,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2697,
-      "occurrence_id": "schema-writer-b8e80e98a16217d8",
+      "line": 2698,
+      "occurrence_id": "schema-writer-f9cb54914d2e1752",
       "path_pattern": "<run_group>/qa_channel_index/frame_available",
       "required": null,
       "shape_expression": "shape(frame_available)",
@@ -26782,7 +26782,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-ad5ab7173c28c8e8"
+      "writer_site_id": "writer-9022f5d2e1988af6"
     },
     {
       "access_pattern": "unclassified",
@@ -26803,8 +26803,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2698,
-      "occurrence_id": "schema-writer-1b95871b03ec7b53",
+      "line": 2699,
+      "occurrence_id": "schema-writer-27b0d74f0a0819ca",
       "path_pattern": "<run_group>/qa_channel_index/value_kind",
       "required": null,
       "shape_expression": "shape(metadata['value_kind'])",
@@ -26816,7 +26816,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-ca83897ac1309b3c"
+      "writer_site_id": "writer-e4a00f188110c583"
     },
     {
       "access_pattern": "unclassified",
@@ -26837,8 +26837,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2699,
-      "occurrence_id": "schema-writer-5986d0aae2f31413",
+      "line": 2700,
+      "occurrence_id": "schema-writer-e421951828c39063",
       "path_pattern": "<run_group>/qa_channel_index/dtype",
       "required": null,
       "shape_expression": "shape(metadata['dtype'])",
@@ -26850,7 +26850,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1ea769315764859d"
+      "writer_site_id": "writer-924be28fd1c8f243"
     },
     {
       "access_pattern": "unclassified",
@@ -26871,8 +26871,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2762,
-      "occurrence_id": "schema-writer-601cc611065c940b",
+      "line": 2763,
+      "occurrence_id": "schema-writer-02c91e6a39f20986",
       "path_pattern": "<run_group>/roi_angles",
       "required": null,
       "shape_expression": "shape(_stack_scalar_channels(roi_group, angle_names, row_count=total_detections, dtype=np.float32, fill_value=np.nan))",
@@ -26884,7 +26884,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1765df9d8a585bbc"
+      "writer_site_id": "writer-cab54bc75c4c5033"
     },
     {
       "access_pattern": "windowed",
@@ -26905,8 +26905,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2779,
-      "occurrence_id": "schema-writer-30dfe2116b993734",
+      "line": 2780,
+      "occurrence_id": "schema-writer-176352e6f6c6a3ba",
       "path_pattern": "<run_group>/frame_angles",
       "required": null,
       "shape_expression": "shape(_stack_scalar_channels(frame_group, angle_names, row_count=num_frames, dtype=np.float32, fill_value=np.nan))",
@@ -26918,7 +26918,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-fa95b07dac138bbb"
+      "writer_site_id": "writer-18a10f8367520082"
     },
     {
       "access_pattern": "unclassified",
@@ -26939,8 +26939,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2814,
-      "occurrence_id": "schema-writer-fd11247f3b8669fa",
+      "line": 2815,
+      "occurrence_id": "schema-writer-f13cb45f56877b02",
       "path_pattern": "<run_group>/roi_vectors",
       "required": null,
       "shape_expression": "shape(_stack_vector_channels(roi_group, vector_names, row_count=total_detections))",
@@ -26952,7 +26952,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-90df4c070bb6418e"
+      "writer_site_id": "writer-8d256d6a7d5b4f2e"
     },
     {
       "access_pattern": "windowed",
@@ -26973,8 +26973,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2823,
-      "occurrence_id": "schema-writer-d812349881ab1b30",
+      "line": 2824,
+      "occurrence_id": "schema-writer-953ab0a110eca5ac",
       "path_pattern": "<run_group>/frame_vectors",
       "required": null,
       "shape_expression": "shape(_stack_vector_channels(frame_group, vector_names, row_count=num_frames))",
@@ -26986,7 +26986,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-1fe3e38f35f14e0e"
+      "writer_site_id": "writer-158c80bc9ab5cdd6"
     },
     {
       "access_pattern": "unclassified",
@@ -27007,8 +27007,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2856,
-      "occurrence_id": "schema-writer-1867510f04137d30",
+      "line": 2857,
+      "occurrence_id": "schema-writer-743d71ad4e3faefd",
       "path_pattern": "<run_group>/roi_qa",
       "required": null,
       "shape_expression": "shape(_stack_scalar_channels(qa_roi, qa_names, row_count=total_detections, dtype=np.uint16, fill_value=0))",
@@ -27020,7 +27020,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-f933b7f3af36aeba"
+      "writer_site_id": "writer-de982e100ce5c7b9"
     },
     {
       "access_pattern": "windowed",
@@ -27041,8 +27041,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 2870,
-      "occurrence_id": "schema-writer-c04cba1bbf4ee00a",
+      "line": 2871,
+      "occurrence_id": "schema-writer-089cac651c78a92d",
       "path_pattern": "<run_group>/frame_qa",
       "required": null,
       "shape_expression": "shape(_stack_scalar_channels(qa_frame, qa_names, row_count=num_frames, dtype=np.uint16, fill_value=0))",
@@ -27054,7 +27054,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-003334a78e010ec8"
+      "writer_site_id": "writer-bc4596412186e348"
     },
     {
       "access_pattern": "unclassified",
@@ -27075,8 +27075,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 3409,
-      "occurrence_id": "schema-required-d4a07cbfb5050f4c",
+      "line": 3410,
+      "occurrence_id": "schema-required-147bbbaa1063239d",
       "path_pattern": "<required-array-set:required_arrays>/detection_success",
       "required": true,
       "shape_expression": null,
@@ -27108,8 +27108,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 3409,
-      "occurrence_id": "schema-required-5382690cc3c60692",
+      "line": 3410,
+      "occurrence_id": "schema-required-4b1934bb22c3daa6",
       "path_pattern": "<required-array-set:required_arrays>/instance_key",
       "required": true,
       "shape_expression": null,
@@ -27141,8 +27141,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 3409,
-      "occurrence_id": "schema-required-8b2e3f1bdd7b11d0",
+      "line": 3410,
+      "occurrence_id": "schema-required-147e9c682c61c8ea",
       "path_pattern": "<required-array-set:required_arrays>/keypoints_roi",
       "required": true,
       "shape_expression": null,
@@ -27174,8 +27174,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 3409,
-      "occurrence_id": "schema-required-f9948bd1d2c0a25a",
+      "line": 3410,
+      "occurrence_id": "schema-required-17157a65722b0575",
       "path_pattern": "<required-array-set:required_arrays>/source_acquisition_frame_index",
       "required": true,
       "shape_expression": null,
@@ -27207,8 +27207,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 7697,
-      "occurrence_id": "schema-writer-591180fd57d92913",
+      "line": 7709,
+      "occurrence_id": "schema-writer-745b2b4c814b5007",
       "path_pattern": "<require_runs_parent(analysis_group, 'eye_angle_runs')>/<resolved_run_name>/support/frame_time_seconds",
       "required": null,
       "shape_expression": "shape(np.arange(num_frames, dtype=np.float32) / float(fps))",
@@ -27220,7 +27220,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-605ddd6034e6d0dd"
+      "writer_site_id": "writer-b998b7df704cc42a"
     },
     {
       "access_pattern": "windowed",
@@ -27241,8 +27241,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/analysis/eye_angle_analysis.py",
-      "line": 7704,
-      "occurrence_id": "schema-writer-74838bd59708edee",
+      "line": 7716,
+      "occurrence_id": "schema-writer-bf12d56c34b0c28c",
       "path_pattern": "<require_runs_parent(analysis_group, 'eye_angle_runs')>/<resolved_run_name>/support/frame_time_seconds",
       "required": null,
       "shape_expression": "shape(np.arange(num_frames, dtype=np.float32) / float(fps))",
@@ -27254,7 +27254,7 @@
       "subgroup": null,
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-56ac758dd749613b"
+      "writer_site_id": "writer-76e529f9cdec85b3"
     },
     {
       "access_pattern": "unclassified",
