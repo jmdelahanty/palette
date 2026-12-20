@@ -90,7 +90,10 @@ from fisheye.shared.zarr.storage_profiles import StorageProfile, get_storage_pro
 SCHEMA_ID = BOUT_CLASSIFICATION_SCHEMA_ID
 SCHEMA_VERSION = BOUT_CLASSIFICATION_SCHEMA_VERSION
 ADAPTER_METHOD = "palette_megabouts_direct_classifier"
-ADAPTER_METHOD_VERSION = 1
+# 2: the trajectory yaw is the Palette heading converted to the y-down frame
+# of the positions (MEGABOUTS_TRAJECTORY_YAW). Version 1 passed the y-up
+# heading unconverted, so its trajectory channels were mis-rotated.
+ADAPTER_METHOD_VERSION = 2
 CLASSIFIER_FAMILY = "megabouts"
 CLASSIFIER_NAME = "megabouts_transformer"
 SOURCE_MODE = "palette_bouts"
@@ -724,7 +727,8 @@ def _populate_megabouts_classification_run(
         "source_positions_array": source_refs.get("positions_mm"),
         "source_heading_array": source_refs.get("heading"),
         "source_valid_array": source_refs.get("sample_valid"),
-        "channels": ["x_mm", "y_mm", "heading_radians"],
+        "channels": ["x_mm", "y_mm", "yaw_radians"],
+        "yaw_convention": pack.parameters.get("traj_yaw_convention"),
         "alignment": pack.parameters.get("traj_alignment"),
         "reference_index": pack.parameters.get("traj_reference_index"),
         "heading_reference": "classifier_window_reference_sample",

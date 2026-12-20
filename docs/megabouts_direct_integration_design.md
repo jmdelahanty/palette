@@ -618,7 +618,13 @@ Inputs:
 - `head_x/head_y`: preferably calibrated mm positions from
   `track_kinematics_runs/.../positions_mm`, or a documented subject-shape
   head point only if it is converted into the same global coordinate system
-- `head_yaw`: Palette heading converted to Megabouts yaw convention
+- `head_yaw`: Palette heading converted to the frame of the positions. Track
+  positions are source-camera millimetres with y down and the Palette heading
+  is a y-up angle, so the yaw passed is the heading negated
+  (`MEGABOUTS_TRAJECTORY_YAW` in `fisheye.shared.heading_convention`). Adapter
+  method version 1 passed the heading unconverted, which mis-rotates the
+  trajectory: forward motion `d` at heading `h` aligned to
+  `(d cos 2h, -d sin 2h)`. Version 2 converts it.
 - optional Megabouts preprocessing outputs only when explicitly selected
 
 Procedure:
@@ -962,7 +968,8 @@ Adapter policy:
   `NaN`.
 - Valid trajectory windows are represented in an onset-local coordinate frame:
   `x/y` are relative to the first classifier sample and rotated by negative
-  onset heading, and `head_yaw` is relative to onset heading.
+  onset yaw, and `head_yaw` is relative to onset yaw. The yaw is the Palette
+  heading negated, so that it is an angle in the y-down frame of `x/y`.
 - Reject or mark invalid any bout whose trajectory reference sample is missing
   or non-finite, because onset-frame alignment cannot be computed safely.
 - Do not replace invalid Palette frames with zeros before calling Megabouts.
