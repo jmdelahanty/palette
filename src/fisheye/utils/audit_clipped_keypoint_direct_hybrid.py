@@ -35,6 +35,7 @@ from fisheye.shared.pose_inference_failure import (
 )
 from fisheye.shared.pose_model_schema_binding import (
     resolve_registered_pose_model_schema_binding,
+    validate_pose_model_schema_binding,
 )
 from fisheye.shared.provenance_attrs import build_source_crop_snapshot_attrs
 from fisheye.shared.zarr.benchmark_runtime import sha256_array
@@ -185,6 +186,28 @@ def _resolve_pose_binding(
         expected_model_path=model_path,
         expected_model_sha256=str(artifact["sha256"]),
     )
+    return _bind_pose_binding_to_shard(binding, attrs)
+
+
+def _bind_pose_binding_to_shard(
+    binding: Mapping[str, Any],
+    attrs: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bind one resolved model-schema binding to a shard's recorded model.
+
+    Shared by the registry-backed recovery audit and the planned admission,
+    which receives the binding the planner already resolved and sealed.
+    """
+
+    binding = dict(binding)
+    artifact = _model_artifact(attrs)
+    model_path = str(attrs.get("model_resolution_selected_model_path") or attrs.get("model_path") or "")
+    run_id = str(attrs.get("model_resolution_selected_run_id") or "")
+    set_id = str(attrs.get("model_resolution_selected_set_id") or "")
+    if not model_path or not run_id or not set_id:
+        raise ValueError("Shard lacks exact registry model selection identity.")
+    if Path(model_path).expanduser().resolve() != Path(str(artifact.get("path"))).expanduser().resolve():
+        raise ValueError("Shard model path differs from its content receipt.")
     stored_schema = attrs.get("pose_schema")
     bound_schema = binding.get("pose_schema")
     if not isinstance(stored_schema, Mapping) or not isinstance(bound_schema, Mapping):
@@ -297,8 +320,19 @@ def _validate_derived_coordinates(
 def _audit_target(
     target: Mapping[str, Any],
     *,
-    registry: Registry,
+    registry: Registry | None = None,
+    pose_binding: Mapping[str, Any] | None = None,
+    expected_native_roi_shape_hw: Sequence[int] | None = None,
 ) -> dict[str, Any]:
+    """Admit one target's shards into the direct-hybrid evidence profile.
+
+    The recovery audit resolves the pose-model binding from the registry.  A
+    planned admission instead passes the exact binding the planner sealed;
+    exactly one source must be given, and no registry is opened then.
+    """
+
+    if (registry is None) == (pose_binding is None):
+        raise ValueError("Direct-hybrid admission needs exactly one pose-binding source.")
     target_id = str(target.get("target_id") or "")
     archive = Path(str(target.get("analysis_zarr") or "")).expanduser().resolve()
     crop_run = str(target.get("target_geometry_crop_run") or "")
@@ -328,9 +362,25 @@ def _audit_target(
         crop,
         expected_provider_record_sha256=provider_record_sha256,
     )
-    pose_binding, model = _resolve_pose_binding(registry, first.attrs)
+    if registry is not None:
+        pose_binding, model = _resolve_pose_binding(registry, first.attrs)
+    else:
+        assert pose_binding is not None
+        validated = validate_pose_model_schema_binding(
+            dict(pose_binding),
+            expected_model_sha256=str(_model_artifact(first.attrs).get("sha256") or ""),
+        )
+        pose_binding, model = _bind_pose_binding_to_shard(validated, first.attrs)
     model = {**model, "pose_model_schema_binding": pose_binding}
     runtime = _observed_runtime(first.attrs)
+    if expected_native_roi_shape_hw is not None and list(
+        runtime.get("native_roi_shape_hw") or []
+    ) != [int(value) for value in expected_native_roi_shape_hw]:
+        raise ValueError(
+            "Shard native ROI shape differs from the planned model-input contract: "
+            f"{runtime.get('native_roi_shape_hw')!r} != "
+            f"{list(expected_native_roi_shape_hw)!r}."
+        )
     crop_snapshot = build_source_crop_snapshot_attrs(
         provider.attrs,
         source_crop_storage_mode=provider.attrs.get("crop_storage_mode"),
@@ -542,6 +592,33 @@ def _audit_target(
         "shards": reports,
         "coverage_failures": [item for item in failures if "shard_run" not in item],
     }
+
+
+def admit_planned_direct_hybrid_target(
+    *,
+    target_id: str,
+    analysis_zarr: Path,
+    geometry_crop_run: str,
+    source_shard_runs: Sequence[str],
+    pose_binding: Mapping[str, Any],
+    expected_native_roi_shape_hw: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Admit freshly planned shards with no registry and no recovery manifest.
+
+    Runs the same admission as the recovery audit against the shard roster,
+    geometry crop and pose binding named by the plan.  Read-only.
+    """
+
+    return _audit_target(
+        {
+            "target_id": str(target_id),
+            "analysis_zarr": str(Path(analysis_zarr).expanduser().resolve()),
+            "target_geometry_crop_run": str(geometry_crop_run),
+            "source_keypoint_shards": [str(value) for value in source_shard_runs],
+        },
+        pose_binding=pose_binding,
+        expected_native_roi_shape_hw=expected_native_roi_shape_hw,
+    )
 
 
 def audit_recovery_manifest(

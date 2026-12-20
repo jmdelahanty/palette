@@ -16,6 +16,7 @@ from fisheye.cluster.clipped_inference import (
     ModelBinding,
     load_target_manifest,
     resolve_detection_model_binding,
+    target_recording_indexes,
 )
 from fisheye.cluster.keypoints.common import (
     safe_component,
@@ -169,7 +170,9 @@ def build_plan(
             run_id=detection_run_id,
         )
         authority = load_native_archive_authority(target)
-        frame_index = target.recording_dir / "recording_frame_index.parquet"
+        # Layout-neutral: legacy root or current derived/recording_frame_index.
+        indexes = target_recording_indexes(target)
+        frame_index = indexes.recording_frame_index
         validate_recording_frame_index(frame_index, n_frames=authority.n_frames)
         target_safe = safe_component(
             target.target_id,
@@ -190,6 +193,7 @@ def build_plan(
             config=resolved_repo / "configs" / "fisheye" / "yolo_detect_config.yaml",
             workflow_id=target_label,
             output_dir=target_dir / "detection_artifacts",
+            clip_index_path=indexes.recording_clip_index,
         )
         clips = tuple(
             NativeDetectionClipSpec.from_plan_work_unit(
@@ -239,6 +243,7 @@ def build_plan(
                     sha256=binding.sha256,
                 ),
                 detect_array_concurrency=int(detect_array_concurrency),
+                recording_frame_index=frame_index,
             )
         )
         modules.append(module)
