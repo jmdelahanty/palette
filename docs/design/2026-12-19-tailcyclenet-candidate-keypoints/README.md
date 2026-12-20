@@ -422,5 +422,7 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 - 2026-12-20: Origin code `model_prediction = 5` confirmed by Jeremy in palette-training-data-exporter's session (#573).
   Candidates declare `{missing, manual, model_prediction}`. Found that anchored editor sessions do not record per-point
   origin; that is step 2 of the approved 2026-12-09 design, now a prerequisite for review (section 3.3).
+- 2026-12-20: Jeremy (in palette-labeling's session): palette-labeling builds that step 2, after #573 merges;
+  palette-training-data-exporter reviews it.
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
