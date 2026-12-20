@@ -379,6 +379,30 @@ abs(dot(resolved_major_axis_xy, forward_axis_xy)) < 0.1
 This should be rare in normal data. Consumers should show it as a QA flag and
 avoid silently dropping those rows unless the analysis explicitly requires it.
 
+## Temporal Filters: `_smoothed` And The 5-Frame Median
+
+Two filters apply to angle columns along the frame axis.
+
+| Property | `_smoothed` (moving average, default 7 frames) | 5-frame median |
+| --- | --- | --- |
+| Implementation | `_smooth_signal` in `eye_angle_analysis.py` | `median_filter_signal` in `fisheye/analysis/angle_temporal_filters.py` |
+| Statistic | Mean of the finite samples in a centered window (default 7 samples; `ANGLE_SMOOTHING_WINDOW`, overridden by `--smoothing-window`) | Median of the finite samples in a centered 5-sample window |
+| One-frame spike | Spreads the spike over 7 frames at 1/7 of its height | Removes the spike |
+| Two-frame spike | Spreads it over 8 frames: 1/7 of its height on the two edge frames and 2/7 on the six frames between | Removes it |
+| Lasting step | Replaces the step with a ramp about 7 frames wide | Keeps the step sharp (the output steps at the same frame as the input) |
+| Sustained alternation between two levels, frame by frame | Averages toward the mid-level | Keeps the alternation in the interior of the series |
+| Invalid frame (NaN input) | Finite whenever one finite sample lies in the window | NaN when `keep_invalid_nan` is true (the default) |
+| Too few finite samples | NaN only when the window holds no finite sample | NaN when fewer than `min_finite` samples (default 3) are finite |
+| Series ends | Window truncated; same mean over the remaining samples | Window truncated; same `min_finite` rule on the remaining samples |
+| Gaps in the frame index | `_smooth_signal` treats rows as consecutive. The exported `_smoothed` columns are computed on the per-frame grid (one row per source frame), where a frame without exactly one detection is a NaN row, so the export has no index gaps | Optional `frame_index` argument: a sample joins a window only when its frame number is within `window // 2` frames of the window center |
+| Angle wrapping | None | None (linear median) |
+| Persisted columns | `_smoothed` | None. The function is not wired into a run, export or schema. |
+
+`median_filter_signal(values, window=5, min_finite=3, keep_invalid_nan=True,
+frame_index=None)` raises `ValueError` for an even window, a window under 3, or
+`min_finite` outside `[1, window]`. When the number of finite samples in a
+window is even, the output is the mean of the two middle values.
+
 ## Practical Selection Guide
 
 | If you are doing this | Use |
