@@ -654,9 +654,11 @@ def _add_reviewed_crops_to_training_store(
         refined_run_id=base.refined_run_id,
         require_consolidated_crop=False,
     )
-    root = open_zarr_group_direct(archive, mode="a")
-    root.attrs[TRAINING_DATASET_COMPOSITION_ATTRIBUTE] = composition
+    # The store may be open in a labeling server. Its root metadata is read,
+    # changed and written only while holding the store's one writer lock.
     with archive_metadata_publication_lock(archive):
+        root = open_zarr_group_direct(archive, mode="a")
+        root.attrs[TRAINING_DATASET_COMPOSITION_ATTRIBUTE] = composition
         consolidate_metadata_capture_expected_warnings(archive)
     bound = bind_training_dataset_composition(
         archive,

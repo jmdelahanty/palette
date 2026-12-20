@@ -8,6 +8,7 @@
     "video_path",
     "source_frame_count",
     "import_config",
+    "refine_config",
     "frame_list",
     "frame_list_sha256",
     "detector_model_spec",
@@ -76,6 +77,7 @@
         "--detect-run", "{task.detect_run}",
         "--per-frame-top-k", "1",
         "--run-name", "{task.refined_run}",
+        "--config", "{task.refine_config}",
         "--selector-ineligible",
         "--skip-completion-status"
       ],

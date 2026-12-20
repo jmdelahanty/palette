@@ -16,7 +16,9 @@ beside the recording.
 
 It writes only inside ``--campaign-dir``. An existing frame list or task is
 kept if it is byte for byte what this command would write, and refused
-otherwise: a changed decision needs a new campaign folder or run tag.
+otherwise: a changed decision needs a new campaign folder or run tag. A
+recording that already has a training store, and no task of this campaign
+that made it, is refused here and not after a wait in the cluster queue.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ from fisheye.utils.select_motion_weighted_training_frames import (
 )
 
 CHAIN_ID = "training_store"
+DEFAULT_REFINE_CONFIG = "configs/fisheye/training_review_seed_refine.yaml"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 CROP_STREAM_PATH = "analysis/acquisition_video_streams/streams/crop"
 _RUN_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]{0,47}")
 
@@ -125,12 +129,20 @@ def seal_stream(
     detector_model_spec: Path,
     import_config: str,
     run_tag: str,
+    refine_config: str = DEFAULT_REFINE_CONFIG,
     parameters: MotionWeightedSelectionParameters | None = None,
 ) -> dict[str, Any]:
     facts = stream_facts(Path(analysis_zarr).expanduser().resolve())
     name = facts["recording_name"]
     store = facts["recording_dir"] / "zarr" / f"{name}_training.zarr"
     frame_list = campaign_dir / "frame_lists" / f"{name}.frames.json"
+    task_path = campaign_dir / "tasks" / f"{name}.json"
+    if store.exists() and not task_path.exists():
+        raise FileExistsError(
+            f"{name} already has a training store that no task of this campaign "
+            f"made: {store}. This chain builds a recording's store from nothing; "
+            "it does not add a base to an existing one."
+        )
     document = build_motion_weighted_frame_list(
         facts["crop_metadata_path"],
         source_frame_count=facts["source_frame_count"],
@@ -149,6 +161,7 @@ def seal_stream(
         "video_path": str(facts["video_path"]),
         "source_frame_count": str(facts["source_frame_count"]),
         "import_config": import_config,
+        "refine_config": refine_config,
         "frame_list": str(frame_list),
         "frame_list_sha256": frame_list_sha256,
         "detector_model_spec": str(detector_model_spec),
@@ -163,7 +176,6 @@ def seal_stream(
         "crop_metadata_path": str(facts["crop_metadata_path"]),
         "crop_summary_path": str(facts["crop_summary_path"]),
     })
-    task_path = campaign_dir / "tasks" / f"{name}.json"
     _write_once(task_path, json.dumps(task, indent=2, sort_keys=True) + "\n", what="Task")
     counts = document["selection"]["counts"]
     return {
@@ -188,6 +200,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Document from fisheye.utils.resolve_detection_model_spec.")
     parser.add_argument("--import-config", required=True,
                         help="Import config path as the job will see it (relative to the deployment).")
+    parser.add_argument("--refine-config", default=DEFAULT_REFINE_CONFIG,
+                        help=f"Review-seed config, relative to the deployment (default: {DEFAULT_REFINE_CONFIG}).")
     parser.add_argument("--run-tag", required=True, help="Suffix for every run name of this campaign.")
     for field in fields(MotionWeightedSelectionParameters):
         default = getattr(defaults, field.name)
@@ -196,6 +210,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if not _RUN_TAG.fullmatch(args.run_tag):
         parser.error(f"--run-tag must match {_RUN_TAG.pattern}")
+    # The jobs run from a deployment at this same commit, so a config missing
+    # here is missing there.
+    for option, value in (("--import-config", args.import_config), ("--refine-config", args.refine_config)):
+        if not (_REPO_ROOT / value).is_file():
+            parser.error(f"{option} {value} is not a file in this deployment ({_REPO_ROOT})")
     campaign_dir = args.campaign_dir.expanduser().resolve()
     spec_path = args.detector_model_spec.expanduser().resolve()
     # Refuses a spec whose model artifact is missing or changed.
@@ -205,7 +224,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     sealed = [
         seal_stream(path, campaign_dir=campaign_dir, detector_model_spec=spec_path,
-                    import_config=args.import_config, run_tag=args.run_tag, parameters=parameters)
+                    import_config=args.import_config, refine_config=args.refine_config,
+                    run_tag=args.run_tag, parameters=parameters)
         for path in args.analysis_zarr
     ]
     json.dump({"chain_id": CHAIN_ID, "campaign_dir": str(campaign_dir), "sealed": sealed},
