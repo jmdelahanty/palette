@@ -21,6 +21,17 @@
 - **Proposal:** let the detector run in a training store declare its **producer**. Add two producers beside the existing one. Both give boxes in full-frame coordinates, so padding is irrelevant to them. Everything after the detector run stays as it is: the review run is made from it by the existing passthrough, a person reviews and accepts, and the crop publisher runs unchanged.
 - The direct box-table import and held PR #575 write a review run with no detector run behind it. Under this proposal both become producers of a detector run, and the direct route is retired (question 3).
 
+## Is the box table a bespoke route?
+
+Yes, and it should stay a narrow one.
+
+- A box table exists for one reason: boxes that were made and reviewed **before** a standard store existed. Palm-3 is the only case today.
+- The 1,400 palm-3 boxes are not stored canonically now. They sit in two hand-built review stores under `training/datasets/detect_omnifin0_palm3_lanes_v001/review/`: only the 640x640 letterboxed image (no full frames), no publication record, no image-transform document, boxes normalised to the padded 640x640 canvas, and no review status in the store (the acceptance is recorded only as completed tasks in the labeling store). Neither the merged detect export nor the crop publisher can read them as they are.
+- The table is the one-time bridge that carries them into a standard store: each camera's `<recording>_training.zarr`, with a published base under the proven letterbox recipe and the boxes mapped back to full-frame coordinates. From that point they are ordinary rows in an ordinary store, and they are reviewed and accepted there like any others.
+- It is not a way to make new training data. Under the user's rule of 2026-12-15 ("generating any training data can't be done outside of the typical workflow"), new boxes come from a producer inside the pipeline: the registered model, the rig's live detector, or a person drawing in the labeling app. The `external_box_table` producer below records that it is a bridge, and question 3 asks whether to keep it at all once palm-3 is in.
+
+**Detector training does not wait for this design.** A merged detect export needs an accepted review run and no detector run. With the letterbox recipe proven (2026-12-20), the tools on `main` already take the palm-3 boxes that far: publish the two bases, import the table, review and accept, then a new merged detect export. This design adds only what keypoint crops need on top: a detector run that the review run names.
+
 ## What exists
 
 A sampled training store reaches crops through these steps, all on `main`:
@@ -100,7 +111,7 @@ Both tools are dry runs by default, refuse a store that is not a published selec
 
 1. **The format change.** Accept artifact v2 with a declared producer and these three kinds, v1 untouched?
 2. **Scores for table boxes.** Store `NaN` with `score_semantics: "not_provided"` (proposed), or refuse a table without confidences?
-3. **Retire the direct routes.** Once the producers exist, remove `import_refined_detect_boxes`' direct write of a review run and close PR #575's direct tool, so there is one way boxes reach review (proposed)? No production store has used either. The alternative keeps a second route that the crop publisher will always refuse.
+3. **Retire the direct routes, and how long to keep the table.** Once the producers exist, remove `import_refined_detect_boxes`' direct write of a review run and close PR #575's direct tool, so there is one way boxes reach review (proposed)? No production store has used either. And should the `external_box_table` producer be removed again after the two palm-3 stores are in, so that no bespoke entry remains (proposed: keep it, refusing a table whose `origin` does not say the boxes predate the store)?
 4. **Palm-3 review.** Review the 1,400 boxes again in the labeling app on the new stores (proposed), or design a declared carry-over of the 2026-12-09 acceptance?
 5. **Letterboxed model inference.** Leave it out of this design (proposed), or include it now so a lane-trained detector can seed future lane stores through the same step?
 
