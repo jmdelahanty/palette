@@ -492,6 +492,43 @@ reviewer to cite; it is not a review. Training export still needs the run
 reviewed in the labeling web app and accepted with
 `accept_detect_review --selector-ineligible-candidate`.
 
+### Boxes the realtime detector made during the recording
+
+While a recording is made, Orange's detector picks one box per frame. Intake
+mirrors the crop recorder's log into the recording's analysis Zarr as the
+canonical crop ledger, and records which detector ran. One tool turns those
+boxes into a reviewable run on a published training base. It reads only the
+two Zarrs; no table, CSV or other file is involved:
+
+```bash
+scripts/py -m fisheye.utils.seed_refined_detect_from_realtime_ledger \
+  "$TRAINING_ZARR" --run-name refined_realtime_seed_YYYYMMDD
+```
+
+It is a dry run unless `--apply` is given. The recording's Zarr is the single
+`*_analysis.zarr` beside the base; name it with `--analysis-zarr` otherwise. It
+is opened read-only.
+
+- Each frame the base holds gets the ledger's box for that frame, stored as
+  `[cx, cy, w, h]` normalised to the camera's **full frame**, with the
+  detector's own confidence.
+- A frame gets no box when the ledger has no row for it, when the detector
+  found nothing, or when the box leaves the camera frame. The counts are in
+  the run's record; the reviewer draws those boxes.
+- The tool refuses a recording Zarr that is for another recording, has no
+  complete crop ledger, does not declare its boxes as `xywh_top_left` in
+  `full_frame_pixels`, or does not identify the detector (model id and engine
+  SHA-256 in the realtime-products record).
+
+The result is a new `refined_detect_runs/<run>` with reason
+`realtime_ledger_seed_unreviewed` and a `source_realtime_detection_ledger`
+record: the ledger run and its digest, what the recorder declared about the
+boxes, the detector, and the frames left without a box. **The boxes are
+unreviewed candidates**, exactly as for a box table: the run is
+selector-ineligible and carries no review, and training export still needs it
+reviewed in the labeling web app and accepted with
+`accept_detect_review --selector-ineligible-candidate`.
+
 ### Detection boxes vs acquisition crop-video review
 
 Do not treat acquisition crop-video review readiness as detection-box review

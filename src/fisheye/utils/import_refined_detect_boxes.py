@@ -207,8 +207,12 @@ def read_box_table(path: str | Path) -> dict[str, Any]:
     }
 
 
-def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
-    """Check the table against a published base. Writes nothing."""
+def read_candidate_base(root: Any) -> dict[str, Any]:
+    """Check that ``root`` is a published base still awaiting review.
+
+    Returns its recording id, camera frame size and the source frame each
+    stored frame came from. Writes nothing.
+    """
 
     publication = root.attrs.get("sampled_training_base_publication")
     if (
@@ -233,12 +237,6 @@ def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
             "The archive is missing raw_video/images_full, images_ds or "
             "original_frame_indices."
         )
-    recording_identity = resolve_recording_identity(root.attrs)
-    if table["recording_id"] != recording_identity:
-        raise ValueError(
-            f"The box table is for recording {table['recording_id']!r} but the "
-            f"archive is {recording_identity!r}."
-        )
     frame_count = int(raw["images_full"].shape[0])
     frame_hw = [int(value) for value in raw["images_full"].shape[1:3]]
     declared = raw.attrs.get("original_resolution")
@@ -247,18 +245,39 @@ def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
             "raw_video/images_full and raw_video original_resolution disagree on "
             "the camera frame size."
         )
-    if table["source_frame_shape_hw"] != frame_hw:
-        raise ValueError(
-            f"The box table is normalised to a {table['source_frame_shape_hw'][0]}x"
-            f"{table['source_frame_shape_hw'][1]} frame (height x width) but the "
-            f"archive's camera frame is {frame_hw[0]}x{frame_hw[1]}."
-        )
     source_frames = np.asarray(raw["original_frame_indices"][:], dtype=np.int64)
     if source_frames.shape[0] != frame_count or np.any(np.diff(source_frames) <= 0):
         raise ValueError(
             "raw_video/original_frame_indices is not one increasing source frame "
             "per stored frame."
         )
+    return {
+        "recording_id": resolve_recording_identity(root.attrs),
+        "frame_count": frame_count,
+        "source_frame_shape_hw": frame_hw,
+        "source_frame_indices": source_frames,
+    }
+
+
+def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
+    """Check the table against a published base. Writes nothing."""
+
+    base = read_candidate_base(root)
+    recording_identity = base["recording_id"]
+    if table["recording_id"] != recording_identity:
+        raise ValueError(
+            f"The box table is for recording {table['recording_id']!r} but the "
+            f"archive is {recording_identity!r}."
+        )
+    frame_count = base["frame_count"]
+    frame_hw = base["source_frame_shape_hw"]
+    if table["source_frame_shape_hw"] != frame_hw:
+        raise ValueError(
+            f"The box table is normalised to a {table['source_frame_shape_hw'][0]}x"
+            f"{table['source_frame_shape_hw'][1]} frame (height x width) but the "
+            f"archive's camera frame is {frame_hw[0]}x{frame_hw[1]}."
+        )
+    source_frames = base["source_frame_indices"]
     wanted = table["source_frame_indices"]
     rows = np.searchsorted(source_frames, wanted)
     found = (rows < frame_count) & (
@@ -304,6 +323,101 @@ def _source_box_table_record(table: dict[str, Any], *, boxes: int) -> dict[str, 
     return record
 
 
+def write_unreviewed_candidate_run(
+    root: Any,
+    *,
+    zarr_path: Path,
+    run_name: str,
+    frame_count: int,
+    source_frame_shape_hw: Sequence[int],
+    frame_indices: np.ndarray,
+    boxes: np.ndarray,
+    class_ids: np.ndarray,
+    confidence_scores: np.ndarray,
+    reason: str,
+    operation: str,
+    parameters: dict[str, Any],
+    source_attr: str,
+    source_record: dict[str, Any],
+    source_context: dict[str, Any],
+    tool_name: str,
+    input_artifacts: Sequence[dict[str, Any]],
+) -> None:
+    """Write boxes on a published base as one unreviewed candidate run.
+
+    ``frame_indices`` are stored-frame rows of the base and ``boxes`` are
+    ``[cx, cy, w, h]`` normalised to the camera's full frame. The run is
+    selector-ineligible and carries no review. A failed write leaves no
+    partial run behind.
+    """
+
+    rows = int(boxes.shape[0])
+    frame_height, frame_width = source_frame_shape_hw
+    family_is_new = REFINED_FAMILY not in root
+    parent = require_runs_parent(root, REFINED_FAMILY)
+    group = parent.create_group(run_name)
+    try:
+        mark_run_started(group, run_name=run_name, stage="refined_detect")
+        group.attrs.update(
+            {
+                # A candidate on a selector-ineligible base: never `latest`.
+                "stage_selector_eligible": False,
+                source_attr: source_record,
+                "refined_family_path": REFINED_FAMILY,
+                "refinement_timestamp": datetime.now(timezone.utc).isoformat(),
+                "operations": [operation],
+                "parameters": parameters,
+                "coverage_frames_total": int(frame_count),
+            }
+        )
+        write_curated_refined_detect_surfaces(
+            root,
+            zarr_path=zarr_path,
+            refined_run_name=run_name,
+            instance_frame_indices=frame_indices,
+            instance_bbox_norm_coords=boxes,
+            instance_source_kind_labels=["raw_detect"] * rows,
+            instance_reason_labels=[reason] * rows,
+            # No bound detect run: -1 makes the writer mint a stable key per box.
+            instance_source_detect_row_index=np.full(rows, -1, dtype=np.int32),
+            instance_manual_edit_flags=np.zeros(rows, dtype=bool),
+            instance_confidence_scores=confidence_scores,
+            instance_class_ids=class_ids,
+            command=" ".join(sys.argv),
+            source_context=source_context,
+        )
+        instances = group["instances"]
+        if "instance_key" not in instances or int(instances["frame_indices"].shape[0]) != rows:
+            raise ValueError("the refined run was not written with one keyed row per box")
+        # The boxes are normalised to the camera frame. Refuse a run whose
+        # recorded reference is anything else.
+        if (
+            instances.attrs.get("bbox_norm_reference_space") != "source_image"
+            or int(instances.attrs.get("bbox_norm_reference_width", -1)) != int(frame_width)
+            or int(instances.attrs.get("bbox_norm_reference_height", -1)) != int(frame_height)
+        ):
+            raise ValueError(
+                "the refined run did not record the camera frame as its box "
+                "reference; the archive's size attributes disagree with its frames"
+            )
+        mark_run_complete(
+            group,
+            parent_group=parent,
+            run_name=run_name,
+            run_provenance=build_writer_run_provenance(
+                command=tool_name,
+                params=parameters,
+                input_artifacts=list(input_artifacts),
+            ),
+        )
+    except Exception:
+        # A failed write leaves no partial run behind.
+        del parent[run_name]
+        if family_is_new:
+            del root[REFINED_FAMILY]
+        raise
+
+
 def import_refined_detect_boxes(
     zarr_path: Path,
     box_table_path: Path,
@@ -334,81 +448,37 @@ def import_refined_detect_boxes(
     if not apply:
         return {**report, "status": "would_write"}
 
-    rows = int(boxes.shape[0])
-    frame_height, frame_width = plan["source_frame_shape_hw"]
     parameters = {
         "method": IMPORT_OPERATION,
         "source_box_table_sha256": table["sha256"],
         "boxes_changed": False,
     }
-    family_is_new = REFINED_FAMILY not in root
-    parent = require_runs_parent(root, REFINED_FAMILY)
-    group = parent.create_group(run_name)
-    try:
-        mark_run_started(group, run_name=run_name, stage="refined_detect")
-        group.attrs.update(
-            {
-                # A candidate on a selector-ineligible base: never `latest`.
-                "stage_selector_eligible": False,
-                SOURCE_BOX_TABLE_ATTR: _source_box_table_record(table, boxes=rows),
-                "refined_family_path": REFINED_FAMILY,
-                "refinement_timestamp": datetime.now(timezone.utc).isoformat(),
-                "operations": [IMPORT_OPERATION],
-                "parameters": parameters,
-                "coverage_frames_total": plan["frames"],
-            }
-        )
-        write_curated_refined_detect_surfaces(
-            root,
-            zarr_path=zarr_path,
-            refined_run_name=run_name,
-            instance_frame_indices=frame_indices,
-            instance_bbox_norm_coords=boxes,
-            instance_source_kind_labels=["raw_detect"] * rows,
-            instance_reason_labels=[IMPORT_REASON] * rows,
-            # No bound detect run: -1 makes the writer mint a stable key per box.
-            instance_source_detect_row_index=np.full(rows, -1, dtype=np.int32),
-            instance_manual_edit_flags=np.zeros(rows, dtype=bool),
-            instance_confidence_scores=np.ones(rows, dtype=np.float32),
-            instance_class_ids=class_ids,
-            command=" ".join(sys.argv),
-            source_context={
-                "selection_policy": "box_table_import_all_boxes",
-                "source_box_table_sha256": table["sha256"],
-            },
-        )
-        instances = group["instances"]
-        if "instance_key" not in instances or int(instances["frame_indices"].shape[0]) != rows:
-            raise ValueError("the refined run was not written with one keyed row per box")
-        # The table's boxes are normalised to the camera frame. Refuse a run
-        # whose recorded reference is anything else.
-        if (
-            instances.attrs.get("bbox_norm_reference_space") != "source_image"
-            or int(instances.attrs.get("bbox_norm_reference_width", -1)) != int(frame_width)
-            or int(instances.attrs.get("bbox_norm_reference_height", -1)) != int(frame_height)
-        ):
-            raise ValueError(
-                "the refined run did not record the camera frame as its box "
-                "reference; the archive's size attributes disagree with its frames"
-            )
-        mark_run_complete(
-            group,
-            parent_group=parent,
-            run_name=run_name,
-            run_provenance=build_writer_run_provenance(
-                command=TOOL_NAME,
-                params=parameters,
-                input_artifacts=[
-                    {"role": "box_table", "path": table["path"], "sha256": table["sha256"]}
-                ],
-            ),
-        )
-    except Exception:
-        # A failed import leaves no partial run behind.
-        del parent[run_name]
-        if family_is_new:
-            del root[REFINED_FAMILY]
-        raise
+    rows = int(boxes.shape[0])
+    write_unreviewed_candidate_run(
+        root,
+        zarr_path=zarr_path,
+        run_name=run_name,
+        frame_count=plan["frames"],
+        source_frame_shape_hw=plan["source_frame_shape_hw"],
+        frame_indices=frame_indices,
+        boxes=boxes,
+        class_ids=class_ids,
+        # A table carries no confidence.
+        confidence_scores=np.ones(rows, dtype=np.float32),
+        reason=IMPORT_REASON,
+        operation=IMPORT_OPERATION,
+        parameters=parameters,
+        source_attr=SOURCE_BOX_TABLE_ATTR,
+        source_record=_source_box_table_record(table, boxes=rows),
+        source_context={
+            "selection_policy": "box_table_import_all_boxes",
+            "source_box_table_sha256": table["sha256"],
+        },
+        tool_name=TOOL_NAME,
+        input_artifacts=[
+            {"role": "box_table", "path": table["path"], "sha256": table["sha256"]}
+        ],
+    )
     return {**report, "status": "written"}
 
 
