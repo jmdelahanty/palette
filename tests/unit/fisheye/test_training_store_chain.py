@@ -65,6 +65,8 @@ def test_the_definition_loads_and_every_step_has_a_registered_check() -> None:
     # The detector takes its model from the sealed spec, never from a registry.
     detect = definition.step("detect").argv
     assert "--model-spec" in detect and "--registry" not in detect
+    # A retried detect job binds the artifact an earlier attempt left behind.
+    assert "--reuse-artifact-if-present" in detect
     # Crops go into the store itself.
     assert "--create-artifact" not in definition.step("publish_crops").argv
 

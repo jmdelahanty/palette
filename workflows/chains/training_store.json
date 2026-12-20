@@ -57,6 +57,7 @@
         "--model-spec", "{task.detector_model_spec}",
         "--artifact-run-id", "{task.detect_artifact_run}",
         "--detect-run-id", "{task.detect_run}",
+        "--reuse-artifact-if-present",
         "--apply", "--json"
       ],
       "validator": {
