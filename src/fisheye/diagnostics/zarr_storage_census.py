@@ -13,6 +13,10 @@ Run from the repository root with::
 
 No archive is opened and no production data is modified.  ``--write`` only
 replaces the checked-in diagnostic artifacts owned by this module.
+
+The checked-in artifacts carry no source line numbers, so unrelated edits leave
+them byte-identical.  ``--with-lines PATH`` writes the current id-to-line map to
+an explicit path for human navigation.
 """
 
 from __future__ import annotations
@@ -75,6 +79,16 @@ MULTI_ARRAY_WRAPPER_NAMES = frozenset(
 
 _LEGACY_STAGE_NAMES = frozenset({"eye_masks", "refined_eye_masks"})
 
+# Version 2 removed source line numbers and whole-repository counts from the
+# persisted documents (merge-stable record locators).
+SCHEMA_VERSION = 2
+RECORD_LOCATOR_POLICY = (
+    "records are located by file, enclosing qualified symbol (writer sites: "
+    "enclosing_symbol), and ordinal among otherwise-identical records in that "
+    "symbol (source order); ids hash these, never source lines. Use "
+    "--with-lines PATH for current line numbers."
+)
+
 
 @dataclass(frozen=True)
 class ModuleInfo:
@@ -127,6 +141,118 @@ def _stable_id(prefix: str, *parts: object) -> str:
     payload = "\x1f".join(str(part) for part in parts)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
     return f"{prefix}-{digest}"
+
+
+# Position-independent record locators (schema_version 2).
+#
+# A persisted record never carries a source line.  It is located by its file,
+# its enclosing qualified ``symbol`` and an ``ordinal`` that numbers, in source
+# order, records which are otherwise identical (same id prefix, file, symbol and
+# identity fields).  Record ids hash exactly those parts, so blank lines,
+# comments, or edits elsewhere in the file leave every persisted byte unchanged.
+# Builders attach the private fields below; ``_assign_locators`` consumes them.
+_ID_FIELD = "_id_field"
+_SYMBOL_FIELD = "_symbol_field"
+_ID_PREFIX = "_id_prefix"
+_ID_KEY = "_id_key"
+_POSITION = "_position"
+
+
+def _locatable(
+    record: dict[str, object],
+    *,
+    id_field: str,
+    prefix: str,
+    symbol: str,
+    key: Sequence[object],
+    node: ast.AST,
+    symbol_field: str = "symbol",
+) -> dict[str, object]:
+    record[symbol_field] = symbol
+    record[_SYMBOL_FIELD] = symbol_field
+    record[_ID_FIELD] = id_field
+    record[_ID_PREFIX] = prefix
+    record[_ID_KEY] = tuple(key)
+    record[_POSITION] = (
+        int(getattr(node, "lineno", 0)),
+        int(getattr(node, "col_offset", 0)),
+    )
+    return record
+
+
+def _assign_locators(
+    records: Sequence[dict[str, object]],
+    line_index: dict[str, dict[str, object]],
+) -> None:
+    """Give each record its ordinal and id; move source lines to ``line_index``."""
+
+    groups: dict[tuple[object, ...], list[dict[str, object]]] = {}
+    for record in records:
+        group = (
+            record[_ID_PREFIX],
+            record["file"],
+            record[str(record[_SYMBOL_FIELD])],
+            record[_ID_KEY],
+        )
+        groups.setdefault(group, []).append(record)
+    for (prefix, file, symbol, key), members in groups.items():
+        members.sort(key=lambda item: item[_POSITION])  # type: ignore[arg-type,return-value]
+        for ordinal, record in enumerate(members):
+            identifier = _stable_id(str(prefix), file, symbol, *key, ordinal)
+            if identifier in line_index:
+                raise RuntimeError(f"Census record id collision: {identifier}")
+            record[str(record[_ID_FIELD])] = identifier
+            record["ordinal"] = ordinal
+            line, _ = record[_POSITION]  # type: ignore[misc]
+            line_index[identifier] = {
+                "file": file,
+                "symbol": symbol,
+                "ordinal": ordinal,
+                "line": line,
+            }
+            for private in (_ID_FIELD, _SYMBOL_FIELD, _ID_PREFIX, _ID_KEY, _POSITION):
+                del record[private]
+
+
+def _definition_symbols(module: ModuleInfo) -> dict[int, str]:
+    """Map ``id(node)`` to the qualified symbol that encloses it.
+
+    Inside a function or class the symbol is its qualified name.  At module
+    level it is the first assigned name of the top-level statement, or
+    ``<module>`` for any other top-level statement.
+    """
+
+    symbols: dict[int, str] = {}
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+    def visit(node: ast.AST, qualname: str, fallback: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, definitions):
+                inner = f"{qualname}.{child.name}" if qualname else child.name
+                symbols[id(child)] = inner
+                visit(child, inner, inner)
+            else:
+                symbols[id(child)] = qualname or fallback
+                visit(child, qualname, fallback)
+
+    for statement in module.tree.body:
+        if isinstance(statement, definitions):
+            symbols[id(statement)] = statement.name
+            visit(statement, statement.name, statement.name)
+            continue
+        fallback = "<module>"
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            targets = (
+                statement.targets
+                if isinstance(statement, ast.Assign)
+                else [statement.target]
+            )
+            names = [target.id for target in targets if isinstance(target, ast.Name)]
+            if names:
+                fallback = names[0]
+        symbols[id(statement)] = fallback
+        visit(statement, "", fallback)
+    return {key: f"{module.module_name}:{value}" for key, value in symbols.items()}
 
 
 def _module_name(relative_path: Path) -> str:
@@ -264,19 +390,17 @@ def _parse_module(repo_root: Path, path: Path, source: str) -> ModuleInfo:
     )
 
 
-def _load_modules(repo_root: Path) -> tuple[list[ModuleInfo], int]:
+def _load_modules(repo_root: Path) -> list[ModuleInfo]:
     all_paths = sorted(
         [*repo_root.glob("src/**/*.py"), *repo_root.glob("scripts/**/*.py")],
         key=lambda item: item.relative_to(repo_root).as_posix(),
     )
     source_by_path: dict[Path, str] = {}
     candidate_paths: set[Path] = set()
-    scanned_count = 0
     for path in all_paths:
         relative = path.relative_to(repo_root)
         if "tests" in relative.parts or "__pycache__" in relative.parts:
             continue
-        scanned_count += 1
         source = path.read_text(encoding="utf-8")
         source_by_path[path] = source
         if _source_has_direct_census_surface(source):
@@ -316,10 +440,7 @@ def _load_modules(repo_root: Path) -> tuple[list[ModuleInfo], int]:
         for path in sorted(new_paths):
             parsed[path] = _parse_module(repo_root, path, source_by_path[path])
 
-    return (
-        sorted(parsed.values(), key=lambda module: module.relative_path),
-        scanned_count,
-    )
+    return sorted(parsed.values(), key=lambda module: module.relative_path)
 
 
 def _collect_scope_assignments(node: ast.AST) -> dict[str, ast.AST]:
@@ -1072,6 +1193,7 @@ def _stage_spec_bindings(
 ) -> tuple[list[dict[str, object]], set[int]]:
     records: list[dict[str, object]] = []
     bound_call_ids: set[int] = set()
+    symbols = _definition_symbols(module)
     for assignment_name, expression in module.module_assignments.items():
         if (
             not isinstance(expression, ast.Call)
@@ -1135,16 +1257,8 @@ def _stage_spec_bindings(
                 name if isinstance(name, str) else None, "production"
             )
             record = {
-                "occurrence_id": _stable_id(
-                    "schema",
-                    module.relative_path,
-                    call.lineno,
-                    assignment_name,
-                    subgroup,
-                ),
                 "source_kind": "array_spec_stage_binding",
                 "file": module.relative_path,
-                "line": int(call.lineno),
                 "declaration_symbol": assignment_name,
                 "declaring_stage": stage_name,
                 "declaring_stage_basis": "bound by StageSpec",
@@ -1177,7 +1291,21 @@ def _stage_spec_bindings(
                     stage=stage_name,
                 )
             )
-            records.append(record)
+            records.append(
+                _locatable(
+                    record,
+                    id_field="occurrence_id",
+                    prefix="schema",
+                    symbol=symbols[id(call)],
+                    key=(
+                        "stage_binding",
+                        assignment_name,
+                        subgroup,
+                        parsed["array_name_expression"],
+                    ),
+                    node=call,
+                )
+            )
     return records, bound_call_ids
 
 
@@ -1199,6 +1327,7 @@ def _schema_declarations(modules: Sequence[ModuleInfo]) -> list[dict[str, object
         stage_records, bound = _stage_spec_bindings(module)
         records.extend(stage_records)
         owners = _declaration_owners(module)
+        symbols = _definition_symbols(module)
         for node in ast.walk(module.tree):
             if not isinstance(node, ast.Call) or _call_leaf(node) != "ArraySpec":
                 continue
@@ -1230,12 +1359,8 @@ def _schema_declarations(modules: Sequence[ModuleInfo]) -> list[dict[str, object
             consumer, consumer_basis = _consumer(name, "production")
             path = f"<declaration:{owner}>/{name or '<dynamic-array-name>'}"
             record = {
-                "occurrence_id": _stable_id(
-                    "schema", module.relative_path, node.lineno, owner, "standalone"
-                ),
                 "source_kind": "array_spec_unbound_declaration",
                 "file": module.relative_path,
-                "line": int(node.lineno),
                 "declaration_symbol": owner,
                 "declaring_stage": None,
                 "declaring_stage_basis": "standalone ArraySpec tuple has no StageSpec path binding",
@@ -1264,11 +1389,17 @@ def _schema_declarations(modules: Sequence[ModuleInfo]) -> list[dict[str, object
                     stage=None,
                 )
             )
-            records.append(record)
-    return sorted(
-        records,
-        key=lambda row: (str(row["file"]), int(row["line"]), str(row["path_pattern"])),
-    )
+            records.append(
+                _locatable(
+                    record,
+                    id_field="occurrence_id",
+                    prefix="schema",
+                    symbol=symbols[id(node)],
+                    key=("standalone", owner, parsed["array_name_expression"]),
+                    node=node,
+                )
+            )
+    return records
 
 
 def _required_array_path_and_stage(
@@ -1299,6 +1430,7 @@ def _required_array_declarations(
 
     records: list[dict[str, object]] = []
     for module in modules:
+        symbols: dict[int, str] | None = None
         for node in ast.walk(module.tree):
             if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
                 continue
@@ -1314,6 +1446,8 @@ def _required_array_declarations(
                 if not all(isinstance(value, str) for value in values):
                     continue
                 surface, status, status_basis = _surface_class(module.relative_path)
+                if symbols is None:
+                    symbols = _definition_symbols(module)
                 for array_name in values:
                     assert isinstance(array_name, str)
                     path, stage = _required_array_path_and_stage(
@@ -1338,16 +1472,8 @@ def _required_array_declarations(
                     )
                     consumer, consumer_basis = _consumer(array_name, surface)
                     record: dict[str, object] = {
-                        "occurrence_id": _stable_id(
-                            "schema-required",
-                            module.relative_path,
-                            node.lineno,
-                            declaration_name,
-                            array_name,
-                        ),
                         "source_kind": "reader_required_array_declaration",
                         "file": module.relative_path,
-                        "line": int(node.lineno),
                         "declaration_symbol": declaration_name,
                         "declaring_stage": stage,
                         "declaring_stage_basis": stage_basis,
@@ -1380,15 +1506,17 @@ def _required_array_declarations(
                             stage=stage,
                         )
                     )
-                    records.append(record)
-    return sorted(
-        records,
-        key=lambda row: (
-            str(row["file"]),
-            int(row["line"]),
-            str(row["path_pattern"]),
-        ),
-    )
+                    records.append(
+                        _locatable(
+                            record,
+                            id_field="occurrence_id",
+                            prefix="schema-required",
+                            symbol=symbols[id(node)],
+                            key=(declaration_name, array_name),
+                            node=node,
+                        )
+                    )
+    return records
 
 
 def _wrapper_name_data_shape(
@@ -1473,16 +1601,7 @@ def _writer_record(
     consumer, consumer_basis = _consumer(name, surface)
     method = _call_leaf(call.node)
     record: dict[str, object] = {
-        "site_id": _stable_id(
-            "writer",
-            call.module.relative_path,
-            call.node.lineno,
-            call_kind,
-            writer_symbol,
-            name_expression,
-        ),
         "file": call.module.relative_path,
-        "line": int(call.node.lineno),
         "enclosing_symbol": call.enclosing_symbol,
         "call_kind": call_kind,
         "api_method": method,
@@ -1518,7 +1637,15 @@ def _writer_record(
         "consumer_basis": consumer_basis,
     }
     record.update(_contract_mapping(name, dtype, shape_template, stage=stage))
-    return record
+    return _locatable(
+        record,
+        id_field="site_id",
+        prefix="writer",
+        symbol=call.enclosing_symbol,
+        key=(call_kind, writer_symbol, name_expression, parent_path),
+        node=call.node,
+        symbol_field="enclosing_symbol",
+    )
 
 
 def _manual_metadata_records(calls: Sequence[CallInfo]) -> list[dict[str, object]]:
@@ -1549,14 +1676,7 @@ def _manual_metadata_records(calls: Sequence[CallInfo]) -> list[dict[str, object
             )
         consumer, consumer_basis = _consumer(name, surface)
         record: dict[str, object] = {
-            "site_id": _stable_id(
-                "writer",
-                call.module.relative_path,
-                call.node.lineno,
-                "manual_zarr_metadata",
-            ),
             "file": call.module.relative_path,
-            "line": int(call.node.lineno),
             "enclosing_symbol": call.enclosing_symbol,
             "call_kind": "manual_zarr_metadata",
             "api_method": leaf,
@@ -1610,12 +1730,23 @@ def _manual_metadata_records(calls: Sequence[CallInfo]) -> list[dict[str, object
                 stage="refined_subject_masks",
             )
         )
-        records.append(record)
+        records.append(
+            _locatable(
+                record,
+                id_field="site_id",
+                prefix="writer",
+                symbol=call.enclosing_symbol,
+                key=("manual_zarr_metadata",),
+                node=call.node,
+                symbol_field="enclosing_symbol",
+            )
+        )
     return records
 
 
 def _writer_records(
     modules: Sequence[ModuleInfo],
+    line_index: dict[str, dict[str, object]],
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     functions, calls = _collect_functions_and_calls(modules)
     by_symbol = {function.symbol: function for function in functions}
@@ -1650,40 +1781,45 @@ def _writer_records(
                 )
             )
     records.extend(_manual_metadata_records(calls))
-
-    unique: dict[str, dict[str, object]] = {}
-    for record in records:
-        unique[str(record["site_id"])] = record
-    ordered = sorted(
-        unique.values(),
-        key=lambda row: (
-            str(row["file"]),
-            int(row["line"]),
-            str(row["call_kind"]),
-            str(row["path_pattern"]),
-        ),
-    )
+    _assign_locators(records, line_index)
+    ordered = sorted(records, key=_record_sort_key)
     metadata = {
-        "function_definition_count": len(functions),
         "writer_function_count": len(writer_symbols),
         "writer_functions": sorted(writer_symbols),
     }
     return ordered, metadata
 
 
+def _record_sort_key(row: Mapping[str, object]) -> tuple[str, ...]:
+    """Order records by locator and content, never by source position."""
+
+    return (
+        str(row["file"]),
+        str(row.get("symbol") or row.get("enclosing_symbol")),
+        str(row.get("source_kind") or row.get("call_kind")),
+        str(row["path_pattern"]),
+        f"{int(row['ordinal']):06d}",  # type: ignore[call-overload]
+        str(row.get("occurrence_id") or row.get("site_id")),
+    )
+
+
 def _writer_schema_occurrences(
     writers: Sequence[Mapping[str, object]],
+    line_index: dict[str, dict[str, object]],
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     for writer in writers:
         name = writer.get("array_name")
         if not isinstance(name, str):
             continue
+        occurrence_id = _stable_id("schema-writer", writer["site_id"])
+        line_index[occurrence_id] = dict(line_index[str(writer["site_id"])])
         record = {
-            "occurrence_id": _stable_id("schema-writer", writer["site_id"]),
+            "occurrence_id": occurrence_id,
             "source_kind": "writer_observed_schema",
             "file": writer["file"],
-            "line": writer["line"],
+            "symbol": writer["enclosing_symbol"],
+            "ordinal": writer["ordinal"],
             "declaration_symbol": writer["enclosing_symbol"],
             "declaring_stage": writer["declaring_stage"],
             "declaring_stage_basis": writer["declaring_stage_basis"],
@@ -1781,19 +1917,16 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
     """Build the deterministic in-memory census without modifying the repo."""
 
     root = Path(repo_root).expanduser().resolve()
-    modules, scanned_module_count = _load_modules(root)
+    modules = _load_modules(root)
+    line_index: dict[str, dict[str, object]] = {}
     declared = _schema_declarations(modules)
     required_array_declarations = _required_array_declarations(modules)
-    writers, writer_metadata = _writer_records(modules)
-    writer_schemas = _writer_schema_occurrences(writers)
+    _assign_locators([*declared, *required_array_declarations], line_index)
+    writers, writer_metadata = _writer_records(modules, line_index)
+    writer_schemas = _writer_schema_occurrences(writers, line_index)
     schemas = sorted(
         [*declared, *required_array_declarations, *writer_schemas],
-        key=lambda row: (
-            str(row["file"]),
-            int(row["line"]),
-            str(row["source_kind"]),
-            str(row["path_pattern"]),
-        ),
+        key=_record_sort_key,
     )
 
     declared_names = {
@@ -1824,8 +1957,6 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
         "note": "Leaf-name coverage is orientation evidence only; dynamic paths and semantic reuse require manual review.",
     }
     summary = {
-        "scanned_python_module_count": scanned_module_count,
-        "parsed_writer_candidate_module_count": len(modules),
         "array_spec_declaration_count": len(declared),
         "array_spec_unique_leaf_name_count": len(declared_names),
         "array_spec_unique_signature_count": len({_signature(row) for row in declared}),
@@ -1883,7 +2014,8 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
     }
     schema_document = {
         "schema_id": "palette.zarr_array_schema_census",
-        "schema_version": 1,
+        "schema_version": SCHEMA_VERSION,
+        "record_locator": RECORD_LOCATOR_POLICY,
         "generation_policy": "deterministic static AST census; no source execution",
         "scope": ["src/**/*.py", "scripts/**/*.py", "excluding tests"],
         "summary": summary,
@@ -1894,7 +2026,8 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
     }
     writer_document = {
         "schema_id": "palette.zarr_production_writer_census",
-        "schema_version": 1,
+        "schema_version": SCHEMA_VERSION,
+        "record_locator": RECORD_LOCATOR_POLICY,
         "generation_policy": "deterministic static AST census; no source execution",
         "scope": [
             "direct Zarr array creation",
@@ -1914,6 +2047,8 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
             schema_document,
             writer_document,
         ),
+        # Not persisted: ``--with-lines`` writes it to an explicit path.
+        "line_index": dict(sorted(line_index.items())),
     }
 
 
@@ -2072,31 +2207,35 @@ def render_summary(census: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
-def write_census(repo_root: str | Path) -> dict[str, object]:
+def render_artifacts(census: Mapping[str, object]) -> dict[Path, str]:
+    """Return the exact text of every checked-in artifact, keyed by repo path."""
+
+    def as_json(payload: object) -> str:
+        return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+    return {
+        SCHEMA_OUTPUT: as_json(census["schema_document"]),
+        WRITER_OUTPUT: as_json(census["writer_document"]),
+        SUMMARY_OUTPUT: render_summary(census),
+        DETECTION_OUTPUT: as_json(census["detection_document"]),
+        DETECTION_SUMMARY_OUTPUT: render_detection_inventory(
+            census["detection_document"]  # type: ignore[arg-type]
+        ),
+    }
+
+
+def write_census(
+    repo_root: str | Path, census: Mapping[str, object] | None = None
+) -> Mapping[str, object]:
     """Regenerate the checked-in census artifacts and return the census."""
 
     root = Path(repo_root).expanduser().resolve()
-    census = build_census(root)
-    outputs = (
-        (SCHEMA_OUTPUT, census["schema_document"]),
-        (WRITER_OUTPUT, census["writer_document"]),
-        (DETECTION_OUTPUT, census["detection_document"]),
-    )
-    for relative, payload in outputs:
+    if census is None:
+        census = build_census(root)
+    for relative, text in render_artifacts(census).items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-    summary_path = root / SUMMARY_OUTPUT
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(render_summary(census), encoding="utf-8")
-    detection_summary_path = root / DETECTION_SUMMARY_OUTPUT
-    detection_summary_path.parent.mkdir(parents=True, exist_ok=True)
-    detection_summary_path.write_text(
-        render_detection_inventory(census["detection_document"]),
-        encoding="utf-8",
-    )
+        path.write_text(text, encoding="utf-8")
     return census
 
 
@@ -2117,41 +2256,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="fail if checked-in artifacts differ from freshly generated content",
     )
+    parser.add_argument(
+        "--with-lines",
+        metavar="PATH",
+        help=(
+            "also write a JSON map from every record id to its file, symbol, "
+            "ordinal, and current source line ('-' prints it); never written "
+            "into the checked-in artifacts"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.write and args.check:
         parser.error("--write and --check are mutually exclusive")
 
     census = build_census(args.repo_root)
+    if args.with_lines:
+        line_text = json.dumps(census["line_index"], indent=2, sort_keys=True) + "\n"
+        if args.with_lines == "-":
+            print(line_text, end="")
+        else:
+            Path(args.with_lines).write_text(line_text, encoding="utf-8")
     if args.write:
-        write_census(args.repo_root)
+        write_census(args.repo_root, census)
     elif args.check:
-        expected = {
-            SCHEMA_OUTPUT: json.dumps(
-                census["schema_document"], indent=2, sort_keys=True
-            )
-            + "\n",
-            WRITER_OUTPUT: json.dumps(
-                census["writer_document"], indent=2, sort_keys=True
-            )
-            + "\n",
-            SUMMARY_OUTPUT: render_summary(census),
-            DETECTION_OUTPUT: json.dumps(
-                census["detection_document"], indent=2, sort_keys=True
-            )
-            + "\n",
-            DETECTION_SUMMARY_OUTPUT: render_detection_inventory(
-                census["detection_document"]
-            ),
-        }
         stale = [
             relative.as_posix()
-            for relative, content in expected.items()
+            for relative, content in render_artifacts(census).items()
             if not (args.repo_root / relative).is_file()
             or (args.repo_root / relative).read_text(encoding="utf-8") != content
         ]
         if stale:
             raise SystemExit("stale Zarr census artifacts: " + ", ".join(stale))
-    else:
+    elif not args.with_lines:
         print(
             json.dumps(census["schema_document"]["summary"], indent=2, sort_keys=True)
         )

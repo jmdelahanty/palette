@@ -81,7 +81,7 @@ def test_detection_inventory_exposes_known_declaration_conflicts() -> None:
 def test_detection_inventory_records_accepted_float32_geometry_target() -> None:
     document = _build()["detection_document"]
 
-    assert document["schema_version"] == 3
+    assert document["schema_version"] == 4
     assert document["accepted_target_decisions"] == [
         {
             "decision_id": "canonical_detection_continuous_geometry_dtype.v1",
@@ -158,3 +158,52 @@ def test_checked_in_detection_inventory_matches_generator() -> None:
     assert (REPO_ROOT / DETECTION_SUMMARY_OUTPUT).read_text(
         encoding="utf-8"
     ) == expected_markdown
+
+
+def test_detection_evidence_uses_symbols_not_source_lines() -> None:
+    document = _build()["detection_document"]
+    variants = [*document["declared_variants"], *document["current_runtime_variants"]]
+    evidence = [
+        array["evidence"] for variant in variants for array in variant["arrays"]
+    ]
+    assert evidence
+    assert all(set(item) == {"file", "symbol"} for item in evidence)
+    canonical = next(
+        variant
+        for variant in document["current_runtime_variants"]
+        if variant["variant_id"] == "current.detect_yolo_canonical"
+    )
+    assert {array["evidence"]["symbol"] for array in canonical["arrays"]} == {
+        canonical["producer"]
+    }
+    rows = [*document["schema_evidence"], *document["writer_evidence"]]
+    assert rows
+    assert all("line" not in row and isinstance(row["ordinal"], int) for row in rows)
+    ids = [row["evidence_id"] for row in rows]
+    assert len(ids) == len(set(ids))
+
+
+def test_runtime_evidence_symbols_name_existing_definitions() -> None:
+    import ast
+
+    document = _build()["detection_document"]
+    for variant in document["current_runtime_variants"]:
+        for array in variant["arrays"]:
+            evidence = array["evidence"]
+            module, _, qualname = evidence["symbol"].partition(":")
+            assert evidence["file"] == "src/" + module.replace(".", "/") + ".py"
+            tree = ast.parse((REPO_ROOT / evidence["file"]).read_text())
+            names = {
+                node.name
+                for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            } | {
+                target.id
+                for node in tree.body
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                for target in (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if isinstance(target, ast.Name)
+            }
+            assert qualname in names, evidence

@@ -19,6 +19,17 @@ physical writer sites independently. Its generated review artifacts are:
 - `docs/diagnostics/zarr_production_writer_census.json`;
 - `docs/diagnostics/zarr_storage_census_summary.md`.
 
+The artifacts are checked in for their version history, so they change only
+when a schema declaration or writer site changes. Since schema version 2 (the
+detection inventory since version 4) no record carries a source line number.
+A record is located by its file, its enclosing qualified `symbol` (writer sites
+use `enclosing_symbol`), and an `ordinal` that numbers otherwise-identical
+records within that symbol in source order. Record ids hash those parts. The
+documents also omit counts of unrelated code, such as how many Python modules
+were scanned. To see current line numbers, run the census with
+`--with-lines PATH`; it writes an id-to-line map to that path and never into
+`docs/`.
+
 The 2026-07-23 baseline found:
 
 - 450 `ArraySpec` declarations;

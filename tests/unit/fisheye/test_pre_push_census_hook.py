@@ -180,3 +180,98 @@ def test_escape_hatch_skips_everything(repo: Path) -> None:
     result = _run_hook(repo, sha, skip=True)
     assert result.returncode == 0
     assert _census_calls(repo) == []
+
+
+# --- the real census through the hook -----------------------------------------
+#
+# A small synthetic tree carries the real census modules, so the hook's
+# ``--check`` exercises the real merge-stable artifacts in about a second.
+
+_REAL_STAGE_ARRAYS = """\
+DETECT_SPEC = StageSpec(
+    "detect",
+    "detect_runs/<run>/",
+    (ArraySpec("frame_indices", "int32", ("n_detections",), True, "rows"),),
+)
+DETECT_QUALITY_SPEC = StageSpec(
+    "detect_quality",
+    "detect_runs/<run>/quality_reports/<qrun>/",
+    (ArraySpec("quality_flags", "int8", ("n_frames",), True, "flags"),),
+)
+REFINED_DETECT_SPEC = StageSpec(
+    "refined_detect",
+    "refined_detect_runs/<run>/",
+    (),
+    {
+        "instances": (ArraySpec("instance_key", "uint64", ("n",), True, "k"),),
+        "source_detections": (ArraySpec("frame_indices", "int32", ("n",), True, "r"),),
+    },
+)
+"""
+
+_REAL_WRITER = """\
+import zarr
+
+
+def write_outputs(group, values):
+    group.create_array("alpha", data=values, chunks=(16,))
+"""
+
+
+@pytest.fixture
+def real_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    diagnostics = repo / "src" / "fisheye" / "diagnostics"
+    diagnostics.mkdir(parents=True)
+    for init in (repo / "src" / "fisheye", diagnostics):
+        (init / "__init__.py").write_text("")
+    for name in ("zarr_storage_census.py", "zarr_detection_schema_inventory.py"):
+        shutil.copy(REPO_ROOT / "src" / "fisheye" / "diagnostics" / name, diagnostics)
+    zarr_pkg = repo / "src" / "fisheye" / "shared" / "zarr"
+    zarr_pkg.mkdir(parents=True)
+    (zarr_pkg / "stage_arrays.py").write_text(_REAL_STAGE_ARRAYS)
+    (zarr_pkg / "analysis_stage_arrays.py").write_text(
+        'X = (ArraySpec("speed", "float32", ("n",), True, "s"),)\n'
+    )
+    (repo / "src" / "fisheye" / "writer.py").write_text(_REAL_WRITER)
+    (repo / "scripts").mkdir()
+    py = repo / "scripts" / "py"
+    py.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    py.chmod(0o755)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "core.hooksPath", "/dev/null")
+    subprocess.run(
+        [str(py), "-m", "fisheye.diagnostics.zarr_storage_census", "--repo-root",
+         str(repo), "--write"],
+        env=dict(os.environ, PYTHONPATH=str(repo / "src")), check=True,
+    )
+    base = _commit(repo, "base with fresh census")
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    _git(repo, "checkout", "-q", "-b", "feature")
+    return repo
+
+
+def test_real_census_accepts_unrelated_source_edits_without_regeneration(
+    real_repo: Path,
+) -> None:
+    writer = real_repo / "src" / "fisheye" / "writer.py"
+    writer.write_text("# moved down\n\n\n" + _REAL_WRITER + "\n\ndef helper():\n    pass\n")
+    (real_repo / "src" / "fisheye" / "unrelated.py").write_text("x = 1\n")
+    sha = _commit(real_repo, "unrelated edits, census untouched")
+    result = _run_hook(real_repo, sha)
+    assert result.returncode == 0, result.stderr
+    assert _git(real_repo, "status", "--porcelain") == ""
+
+
+def test_real_census_refuses_a_new_writer_site(real_repo: Path) -> None:
+    writer = real_repo / "src" / "fisheye" / "writer.py"
+    writer.write_text(
+        _REAL_WRITER + '    group.create_array("beta", shape=(2,), dtype="int8")\n'
+    )
+    sha = _commit(real_repo, "new writer without census")
+    result = _run_hook(real_repo, sha)
+    assert result.returncode == 1
+    assert "docs/diagnostics/zarr_production_writer_census.json" in result.stderr
+    assert "docs/diagnostics/zarr_array_schema_census.json" in result.stderr
