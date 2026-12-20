@@ -139,18 +139,31 @@ PyAV gray decode of every target frame, using TailCycleNet's own seek path.
 - host, GPU and scheduler id, from the `palette.container_invocation.v1` record when the Apptainer launcher is used;
 - sha256 of every output file.
 
-**Runtime.** The launcher is swappable, and only it changes.
-- Apptainer under plain bsub: `container_job.render_container_job_script` plus `cluster/lsf`.
-- A pixi env at a fixed /groups path under csub: Apptainer cannot start inside csub's bwrap sandbox.
-- Podman under csub, if Scientific Computing enables it.
-
-Jeremy is choosing between these. The receipt grammar is the same for all three; only how the image identity is
-observed differs (sif sha256, OCI digest, or pixi lock hash).
+**Runtime (Jeremy's choice, 2026-12-19): a pixi env at a fixed path, run directly under csub.**
+- Env `/groups/johnson/johnsonlab/jeremy/envs/tailcyclenet/v0.6.3-6f390887d27f/`, entry point `tcn` (activates the env,
+  runs `tailcyclenet "$@"`). Its `IDENTITY.json` records commit, lock sha256 and path. The request names that
+  identity and the receipt records the one read on the node; the import refuses a mismatch. Nodes need no pixi. The
+  env is never moved.
+- Submitted from ws1 with the csub client (`~/gitrepos/csub`): `csub submit --gpus 1 -q gpu_l4 --cpus 8 --mem 64G
+  --walltime <min> --scratch -- sh -c "<job script>"`.
+  - `CSUB_MOUNTS`: the job dir rw; the env, the recording's `derived/external_crop_recorder/` and Lili's run dir ro.
+  - Mounts must be real directories under csub's allowed roots: `/groups/johnson/johnsonlab/jeremy` rw, Lili's
+    `tailcyclenet` results ro.
+  - Logs land in `<cwd>/.csub/jobs/<id>/`.
+  - No job arrays, and at most 100 pending jobs per session, so 28 recordings are 28 submits.
+- Apptainer cannot start inside csub's bwrap sandbox, so `container_job.py` is not used. The job boundary stays one
+  command, one recording, one output dir, so bsub with an image could replace csub without changing the request or
+  receipt.
 
 **Cost.** RedScare rows are about 700 frames apart, so ranges rarely merge: about 32 frames × 198 rows ≈ 6,300
 frames per recording. That is about 1.5 min of prediction at 68 frames/s, plus the start-up cost of each `infer`
 call, which is unmeasured. A whole-recording run (about 34 min on the A6000) is the fallback if start-up dominates.
-L4 speed is unmeasured.
+On an L4 under csub (tailcycle-net, csub job 156905771) the upm-y6ba minute ran at 64.8 frames/s, 2 min 35 s with
+start-up, 6.4 GB RSS.
+
+**Not bit-reproducible across GPUs.** The same minute on the L4 and on ws1's A6000 matched on all 114,000 row keys,
+but x/y differed (median 0.037 px, p99 0.19, max 1.5 px), probably bf16 on different hardware. Any comparison of
+model outputs uses a tolerance. The decoded-frame check stays byte-exact: it tests decoding, not the model.
 
 ### 3.2 The import (ws1, Palette)
 
@@ -275,8 +288,7 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 
 ## 8. Open questions
 
-- **Q1, runtime (Jeremy, in progress):** pixi env on /groups under csub, podman under csub, or Apptainer under bsub.
-  The design does not depend on the answer.
+- **Q1, runtime:** resolved; a pixi env at a fixed /groups path under csub (section 3.1).
 - **Q2, pc-tagged videos:** left out for now (Jeremy, 2026-12-19). Of the 2026-07-02 recordings only the 4
   GoodCopBadCop are zebrafish. Later options: train TailCycleNet on full-range decodes (section 2), or measure the
   model on correctly decoded pixels against a labelled set.
@@ -291,3 +303,5 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 - 2026-12-19: draft opened after Jeremy chose to write the design before any code.
 - 2026-12-19: Jeremy: leave pc-tagged recordings out for now (Q2); untouched model points on reviewed rows count as
   approved (Q3); 07-01/07-02 DefaultScreen are Danionella (Q4). First batch narrowed to 28 RedScare recordings.
+- 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
+  tolerance.
