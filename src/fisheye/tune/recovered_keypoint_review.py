@@ -6,6 +6,7 @@ The immutable seed retains the original per-landmark origin after manual edits.
 
 import numpy as np
 
+from fisheye.shared.keypoint_origin import MANUAL_CODE
 from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
@@ -97,7 +98,7 @@ def record_point_edits(refined, row, old_points, new_points):
     )
     origins = np.asarray(refined["keypoint_origin"][row]).copy()
     edited = np.asarray(refined["keypoint_manual_edit"][row]).copy()
-    origins[changed] = 3
+    origins[changed] = MANUAL_CODE
     edited[changed] = True
     refined["keypoint_origin"][row] = origins
     refined["keypoint_manual_edit"][row] = edited

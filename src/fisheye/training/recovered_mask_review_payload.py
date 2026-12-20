@@ -16,6 +16,11 @@ from fisheye.shared.recovered_training_review_contract import (
     NATIVE_COORDINATE_SYSTEM,
     initial_contract_digest,
 )
+from fisheye.shared.keypoint_origin import (
+    EXISTING_KEYPOINT,
+    EXISTING_KEYPOINT_CODE,
+    keypoint_origin_codebook,
+)
 from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
     mark_run_started,
@@ -311,7 +316,7 @@ def build_review_payload(
         # Native source labels are mapped by name. Tail stations, including the
         # tip, are one new mask-derived arc-length sequence. Historical points
         # remain available in source_keypoints_roi and its bound label list.
-        origins = {**ORIGIN_CODES, "existing_keypoint": 4}
+        origins = keypoint_origin_codebook(*ORIGIN_CODES, EXISTING_KEYPOINT)
         source_labels = binding["source_keypoint_labels"]
         source_points = arrays["source_keypoints_roi"]
         preserve = set(schema["keypoint_labels"][:3] + schema["keypoint_labels"][14:])
@@ -320,7 +325,7 @@ def build_review_payload(
                 values = source_points[:, source_labels.index(label)]
                 finite = np.isfinite(values).all(axis=1)
                 derived["keypoints_roi"][finite, target_index] = values[finite]
-                derived["keypoint_origin"][finite, target_index] = 4
+                derived["keypoint_origin"][finite, target_index] = EXISTING_KEYPOINT_CODE
 
     attrs = {
         "pose_schema": schema,
@@ -480,7 +485,7 @@ def build_review_payload(
         or (
             snout_reasons is not None
             and not derived["snout_valid"][i]
-            and not (native and derived["keypoint_origin"][i, 18] == 4)
+            and not (native and derived["keypoint_origin"][i, 18] == EXISTING_KEYPOINT_CODE)
         )
     ]
     return {

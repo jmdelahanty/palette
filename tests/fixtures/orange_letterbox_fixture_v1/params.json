@@ -1,0 +1,268 @@
+{
+ "schema": "orange.detector_letterbox_fixture.v1",
+ "recipe": "rig_detector_letterbox_v1 (Palette name)",
+ "orange_kernel": {
+  "file": "src/optimized_yolo_preprocess.cu",
+  "git_blob": "b946543b9e4ba19648135f47fad13d557253b0f4",
+  "sha256": "sha256:0c53bd80f8a0710535073f9a66346a08d92fda05da697193024c59852a8f4669",
+  "functions": [
+   "mono_to_yolo_pixel (device)",
+   "launch_optimized_yolo_preprocess (direct)",
+   "launch_optimized_yolo_preprocess_indirect (fused graph, production since 2026-09-23)"
+  ],
+  "unchanged_since": "ee50d373 (2026-09-17)",
+  "orange_commit_harness_built_from": "e1b4bcf7 (release orange-v2026.12.09)",
+  "recording_built_from": "1732c3b0 (orange-v2026.12.05.4-2); kernel identical",
+  "nvcc": "CUDA 12.2 V12.2.140, -O3 -DNDEBUG -arch=sm_86, no --use_fast_math, default -fmad=true (as the production CMake build)",
+  "gpu": "NVIDIA A16 (CUDA_VISIBLE_DEVICES=5)"
+ },
+ "geometry_float32_host": {
+  "src_width": 4512,
+  "src_height": 1792,
+  "dst": 640,
+  "scale": 0.1418439745903015,
+  "scale_repr": "np.float32(0.14184397)",
+  "scaled_width": 640,
+  "scaled_height": 254,
+  "pad_left": 0,
+  "pad_top": 193,
+  "scale_x": 7.050000190734863,
+  "scale_y": 7.055118083953857,
+  "image_region": "dst_x in [pad_left, dst-pad_left), dst_y in [pad_top, dst-pad_top) (symmetric test)",
+  "scaled_by": "scaled = (int)(src*scale) truncation; pads by integer division"
+ },
+ "sampling": {
+  "src_coord": "src_f = (dst - pad) * scale_{x,y} in float32, no half-pixel offset",
+  "x0": "floor(src_x_f); weights wx = src_x_f - x0 taken BEFORE clamping",
+  "x1": "min(x0+1, W-1); then x0 = clamp(x0, 0, W-1); same for y",
+  "interpolation": "lerp in x then in y; nvcc contracts each lerp to fma(a, 1-w, b*w) with b*w rounded first and one rounding of the fma (bit-exact reference: harness/check_reference.py)",
+  "normalize": "v / 255.0f (IEEE division, float32)",
+  "pad_value": "114 (mask off) -> 114/255",
+  "channels": "3 planes B,G,R identical; the fixture outputs hold one 640x640 plane"
+ },
+ "mask": {
+  "lane_session_2026_12_06_17_24_56": "off on both cameras: effective_configuration ORANGE_YOLO_SPATIAL_MASK_MODE=off, app analytics.spatial_mask.mode=off; Cam*_yolo_events.jsonl session_header spatial_mask.input_mask.enabled=false (2010095 and 2010096)",
+  "mask_on_set": "extra, labelled mask_on_c2256_896_r1500_out0: circle centre (2256,896) radius 1500 source px, outside_tensor_value 0.0 (also replaces the 114 pad); a test circle, not a rig geometry"
+ },
+ "results": {
+  "2026_12_06_17_24_56_Cam2010095_frame000100_luma_4512x1792_u8": {
+   "bit_exact_pixels": 409600,
+   "max_ulp": 0,
+   "pixels_gt0ulp": 0,
+   "uint8_mismatch_rint_k_times_255_f64": 698,
+   "uint8_mismatch_rint_k_times_255_f32": 0,
+   "near_half_within_1e4": 1599,
+   "right_edge_std": 31.2,
+   "bottom_edge_std": 15.3
+  },
+  "2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8": {
+   "bit_exact_pixels": 409600,
+   "max_ulp": 0,
+   "pixels_gt0ulp": 0,
+   "uint8_mismatch_rint_k_times_255_f64": 775,
+   "uint8_mismatch_rint_k_times_255_f32": 0,
+   "near_half_within_1e4": 1608,
+   "right_edge_std": 31.1,
+   "bottom_edge_std": 15.2
+  },
+  "2026_12_06_17_24_56_Cam2010095_frame003000_luma_4512x1792_u8": {
+   "bit_exact_pixels": 409600,
+   "max_ulp": 0,
+   "pixels_gt0ulp": 0,
+   "uint8_mismatch_rint_k_times_255_f64": 828,
+   "uint8_mismatch_rint_k_times_255_f32": 0,
+   "near_half_within_1e4": 1689,
+   "right_edge_std": 31.1,
+   "bottom_edge_std": 15.2
+  },
+  "2026_12_06_17_24_56_Cam2010096_frame000500_luma_4512x1792_u8": {
+   "bit_exact_pixels": 409600,
+   "max_ulp": 0,
+   "pixels_gt0ulp": 0,
+   "uint8_mismatch_rint_k_times_255_f64": 562,
+   "uint8_mismatch_rint_k_times_255_f32": 0,
+   "near_half_within_1e4": 1227,
+   "right_edge_std": 61.0,
+   "bottom_edge_std": 22.5
+  },
+  "2026_12_06_17_24_56_Cam2010096_frame002000_luma_4512x1792_u8": {
+   "bit_exact_pixels": 409600,
+   "max_ulp": 0,
+   "pixels_gt0ulp": 0,
+   "uint8_mismatch_rint_k_times_255_f64": 575,
+   "uint8_mismatch_rint_k_times_255_f32": 0,
+   "near_half_within_1e4": 1240,
+   "right_edge_std": 61.0,
+   "bottom_edge_std": 22.4
+  },
+  "synthetic_edges_4512x1792_u8": {
+   "bit_exact_pixels": 409600,
+   "max_ulp": 0,
+   "pixels_gt0ulp": 0,
+   "uint8_mismatch_rint_k_times_255_f64": 51,
+   "uint8_mismatch_rint_k_times_255_f32": 0,
+   "near_half_within_1e4": 120,
+   "right_edge_std": 127.5,
+   "bottom_edge_std": 127.5
+  }
+ },
+ "uint8_rule": "rint(clip(v,0,255)) with v the FMA-exact value equals rint(fixture*255) when the product is computed in float32 on every pixel of every frame; computed in float64 it differs on 51-828 pixels per frame (values on a .5 tie). near_half_within_1e4 counts pixels with |frac(v)-0.5|<1e-4 (most are exact .5 ties from the 7.05 scale).",
+ "inputs": [
+  {
+   "file": "inputs/2026_12_06_17_24_56_Cam2010095_frame000100_luma_4512x1792_u8.raw",
+   "sha256": "sha256:2d39bea753a09f2bb184d0a66a61b51a73a30906ca3863213bac7481f4d8da72",
+   "width": 4512,
+   "height": 1792,
+   "dtype": "uint8",
+   "layout": "row-major, no row padding",
+   "kind": "decoded_recording_luma",
+   "recording": "2026_12_06_17_24_56",
+   "camera_serial": "2010095",
+   "video": "cams/acquisition/external_recorder/Cam2010095_external.mp4 (on pancake0: /mnt/Data2/orange_data/exp/unsorted/2026_12_06_17_24_56/external_recorder/)",
+   "video_sha256": "not computed (11 GB; the transform check needs only the input bytes)",
+   "decoded_frame_index_0_based": 100,
+   "recording_frame_id": 101,
+   "decoder": "ffmpeg n4.4.5-7-g283dc2e8eb, libavcodec software hevc decoder; -vf select=eq(n,N) -vsync 0 -f rawvideo -pix_fmt yuvj420p; Y plane taken (first W*H bytes), no range conversion (stream color_range pc, pix_fmt yuvj420p)"
+  },
+  {
+   "file": "inputs/2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8.raw",
+   "sha256": "sha256:1277e81165dd9405573e839048e388da9de7503b3b0b074de63571d64eed3708",
+   "width": 4512,
+   "height": 1792,
+   "dtype": "uint8",
+   "layout": "row-major, no row padding",
+   "kind": "decoded_recording_luma",
+   "recording": "2026_12_06_17_24_56",
+   "camera_serial": "2010095",
+   "video": "cams/acquisition/external_recorder/Cam2010095_external.mp4 (on pancake0: /mnt/Data2/orange_data/exp/unsorted/2026_12_06_17_24_56/external_recorder/)",
+   "video_sha256": "not computed (11 GB; the transform check needs only the input bytes)",
+   "decoded_frame_index_0_based": 1000,
+   "recording_frame_id": 1001,
+   "decoder": "ffmpeg n4.4.5-7-g283dc2e8eb, libavcodec software hevc decoder; -vf select=eq(n,N) -vsync 0 -f rawvideo -pix_fmt yuvj420p; Y plane taken (first W*H bytes), no range conversion (stream color_range pc, pix_fmt yuvj420p)"
+  },
+  {
+   "file": "inputs/2026_12_06_17_24_56_Cam2010095_frame003000_luma_4512x1792_u8.raw",
+   "sha256": "sha256:26318ead0d6703d139274523dd6aa40ef2485903045f155708fe10f8ab57a65c",
+   "width": 4512,
+   "height": 1792,
+   "dtype": "uint8",
+   "layout": "row-major, no row padding",
+   "kind": "decoded_recording_luma",
+   "recording": "2026_12_06_17_24_56",
+   "camera_serial": "2010095",
+   "video": "cams/acquisition/external_recorder/Cam2010095_external.mp4 (on pancake0: /mnt/Data2/orange_data/exp/unsorted/2026_12_06_17_24_56/external_recorder/)",
+   "video_sha256": "not computed (11 GB; the transform check needs only the input bytes)",
+   "decoded_frame_index_0_based": 3000,
+   "recording_frame_id": 3001,
+   "decoder": "ffmpeg n4.4.5-7-g283dc2e8eb, libavcodec software hevc decoder; -vf select=eq(n,N) -vsync 0 -f rawvideo -pix_fmt yuvj420p; Y plane taken (first W*H bytes), no range conversion (stream color_range pc, pix_fmt yuvj420p)"
+  },
+  {
+   "file": "inputs/2026_12_06_17_24_56_Cam2010096_frame000500_luma_4512x1792_u8.raw",
+   "sha256": "sha256:181bd5db5d58785d3bc44977dd42980e2cb1cd2b798a5fe70c1754b6dc4b4635",
+   "width": 4512,
+   "height": 1792,
+   "dtype": "uint8",
+   "layout": "row-major, no row padding",
+   "kind": "decoded_recording_luma",
+   "recording": "2026_12_06_17_24_56",
+   "camera_serial": "2010096",
+   "video": "cams/acquisition/external_recorder/Cam2010096_external.mp4 (on pancake0: /mnt/Data2/orange_data/exp/unsorted/2026_12_06_17_24_56/external_recorder/)",
+   "video_sha256": "not computed (11 GB; the transform check needs only the input bytes)",
+   "decoded_frame_index_0_based": 500,
+   "recording_frame_id": 501,
+   "decoder": "ffmpeg n4.4.5-7-g283dc2e8eb, libavcodec software hevc decoder; -vf select=eq(n,N) -vsync 0 -f rawvideo -pix_fmt yuvj420p; Y plane taken (first W*H bytes), no range conversion (stream color_range pc, pix_fmt yuvj420p)"
+  },
+  {
+   "file": "inputs/2026_12_06_17_24_56_Cam2010096_frame002000_luma_4512x1792_u8.raw",
+   "sha256": "sha256:d30d9936fa94d49e64d97b7e68f6ceeca264d952b93c7e5e7c929744a8aff5a3",
+   "width": 4512,
+   "height": 1792,
+   "dtype": "uint8",
+   "layout": "row-major, no row padding",
+   "kind": "decoded_recording_luma",
+   "recording": "2026_12_06_17_24_56",
+   "camera_serial": "2010096",
+   "video": "cams/acquisition/external_recorder/Cam2010096_external.mp4 (on pancake0: /mnt/Data2/orange_data/exp/unsorted/2026_12_06_17_24_56/external_recorder/)",
+   "video_sha256": "not computed (11 GB; the transform check needs only the input bytes)",
+   "decoded_frame_index_0_based": 2000,
+   "recording_frame_id": 2001,
+   "decoder": "ffmpeg n4.4.5-7-g283dc2e8eb, libavcodec software hevc decoder; -vf select=eq(n,N) -vsync 0 -f rawvideo -pix_fmt yuvj420p; Y plane taken (first W*H bytes), no range conversion (stream color_range pc, pix_fmt yuvj420p)"
+  },
+  {
+   "file": "inputs/synthetic_edges_4512x1792_u8.raw",
+   "sha256": "sha256:56c3a3a9cfe7632adcd8854d0e4c3844bd0dadb80d5b1db4089bad65035a81b4",
+   "width": 4512,
+   "height": 1792,
+   "dtype": "uint8",
+   "layout": "row-major, no row padding",
+   "kind": "synthetic_edge_test",
+   "note": "ramp (x*37+y*11)%256, 64-px high-contrast stripes at the right and bottom edges, last column 255, last row 0; made to exercise x1=min(x0+1,W-1) and the bottom rows"
+  }
+ ],
+ "outputs": [
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame000100_luma_4512x1792_u8__mask_off_direct_640x640_f32.raw",
+   "sha256": "sha256:3a52723811a6200d8e25adbf700b22146b039ad0dcca432de9ac7e0cd5eb7431"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame000100_luma_4512x1792_u8__mask_off_indirect_640x640_f32.raw",
+   "sha256": "sha256:3a52723811a6200d8e25adbf700b22146b039ad0dcca432de9ac7e0cd5eb7431"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8__mask_off_direct_640x640_f32.raw",
+   "sha256": "sha256:b0d875116979bbd7ecd9163b850c118754002b6ce82a69df5f769271d992e94b"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8__mask_off_indirect_640x640_f32.raw",
+   "sha256": "sha256:b0d875116979bbd7ecd9163b850c118754002b6ce82a69df5f769271d992e94b"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8__mask_on_c2256_896_r1500_out0_direct_640x640_f32.raw",
+   "sha256": "sha256:18e46d2ea1896f19e96760c9ec540bb7390bbff5cd77a6aec8005d5ddab5e743"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8__mask_on_c2256_896_r1500_out0_indirect_640x640_f32.raw",
+   "sha256": "sha256:18e46d2ea1896f19e96760c9ec540bb7390bbff5cd77a6aec8005d5ddab5e743"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame003000_luma_4512x1792_u8__mask_off_direct_640x640_f32.raw",
+   "sha256": "sha256:02dee8a37da3e091bc33e3f7287a8192eff9cb81009ead139bdbfb490717efab"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010095_frame003000_luma_4512x1792_u8__mask_off_indirect_640x640_f32.raw",
+   "sha256": "sha256:02dee8a37da3e091bc33e3f7287a8192eff9cb81009ead139bdbfb490717efab"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010096_frame000500_luma_4512x1792_u8__mask_off_direct_640x640_f32.raw",
+   "sha256": "sha256:a7aa151ea2df88f7c99f42b752b1c7b693c4ce6ae2293193fc3da0facb8928c9"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010096_frame000500_luma_4512x1792_u8__mask_off_indirect_640x640_f32.raw",
+   "sha256": "sha256:a7aa151ea2df88f7c99f42b752b1c7b693c4ce6ae2293193fc3da0facb8928c9"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010096_frame002000_luma_4512x1792_u8__mask_off_direct_640x640_f32.raw",
+   "sha256": "sha256:301391a4b8b6b76c58c0853a45f9c47622bd25ab0099f8e876269efb35833c4d"
+  },
+  {
+   "file": "outputs/2026_12_06_17_24_56_Cam2010096_frame002000_luma_4512x1792_u8__mask_off_indirect_640x640_f32.raw",
+   "sha256": "sha256:301391a4b8b6b76c58c0853a45f9c47622bd25ab0099f8e876269efb35833c4d"
+  },
+  {
+   "file": "outputs/synthetic_edges_4512x1792_u8__mask_off_direct_640x640_f32.raw",
+   "sha256": "sha256:c33b67fdbaa5add8b557469de4757cb14884a27b39bd67b00ffd20fcb31a2663"
+  },
+  {
+   "file": "outputs/synthetic_edges_4512x1792_u8__mask_off_indirect_640x640_f32.raw",
+   "sha256": "sha256:c33b67fdbaa5add8b557469de4757cb14884a27b39bd67b00ffd20fcb31a2663"
+  },
+  {
+   "file": "outputs/synthetic_edges_4512x1792_u8__mask_on_c2256_896_r1500_out0_direct_640x640_f32.raw",
+   "sha256": "sha256:e33694f8a924b5c145ad1035e66603557c0f3e87e81ec4e1446a2baf83deb0a2"
+  },
+  {
+   "file": "outputs/synthetic_edges_4512x1792_u8__mask_on_c2256_896_r1500_out0_indirect_640x640_f32.raw",
+   "sha256": "sha256:e33694f8a924b5c145ad1035e66603557c0f3e87e81ec4e1446a2baf83deb0a2"
+  }
+ ]
+}

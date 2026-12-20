@@ -170,7 +170,9 @@ the source frame. Version 5 makes the export do that mapping:
 - A v2 recipe must be proven (`require_proven_training_image_recipe`): it has
   reproduced a fixture made by its producer. Until then the export refuses
   the source before the destination exists, and the validator refuses a merged
-  set that records it.
+  set that records it. `rig_detector_letterbox_v1` is proven since 2026-12-20
+  against Orange's fixture (agent-contracts 0f2a70ac,
+  `orange-palette/rig_detector_letterbox_v1/`).
 - A source that records no transform is accepted only when its recorded source
   frame has the stored image's aspect ratio (`undeclared_same_aspect`,
   `direct_resize_preserves_aspect`, exact in integers). A source with no

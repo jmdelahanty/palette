@@ -63373,8 +63373,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/recovered_mask_review_payload.py",
-      "line": 241,
-      "occurrence_id": "schema-writer-bb0d827097c1ace1",
+      "line": 246,
+      "occurrence_id": "schema-writer-bf2c1429323a9aae",
       "path_pattern": "<crop>/source_roi_coordinates_full",
       "required": null,
       "shape_expression": "shape(arrays['source_roi_coordinates_full'])",
@@ -63386,7 +63386,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-9bb6675bd35f70c9"
+      "writer_site_id": "writer-34b74060873309e3"
     },
     {
       "access_pattern": "windowed",

@@ -367,9 +367,27 @@ def test_recipe_images_are_the_registered_transform_of_the_full_frames(
     assert np.all(stored[:, 20 - pad_top :, :] == 114)
 
 
+def _mark_rig_recipe_unproven(monkeypatch) -> None:
+    """Register the rig recipe as it was before Orange's fixture proved it."""
+    import dataclasses
+
+    from fisheye.shared.zarr import training_image_storage
+
+    monkeypatch.setattr(
+        training_image_storage,
+        "TRAINING_IMAGE_RECIPES",
+        {
+            recipe_id: dataclasses.replace(recipe, proven_by_fixture=False)
+            for recipe_id, recipe in training_image_storage.TRAINING_IMAGE_RECIPES.items()
+        },
+    )
+
+
 def test_an_unproven_recipe_is_refused_before_any_decode(
     tmp_path: Path, monkeypatch
 ) -> None:
+    _mark_rig_recipe_unproven(monkeypatch)
+
     def no_reader(*args, **kwargs):
         raise AssertionError("an unproven recipe reached the decoder")
 
@@ -429,6 +447,9 @@ def test_publication_validates_a_recipe_base_and_refuses_an_unproven_one(
     path = tmp_path / "lane_training.zarr"
     plan = {"source_frame_count": 6, "frame_step": 2, "skip_tail_frames": 0}
 
+    # The proven recipe validates without the scratch override.
+    assert validate_sampled_training_base(path, **plan)["valid"] is True
+    _mark_rig_recipe_unproven(monkeypatch)
     with pytest.raises(ValueError, match="has not yet reproduced"):
         validate_sampled_training_base(path, **plan)
     report = validate_sampled_training_base(path, allow_unproven_recipe=True, **plan)
