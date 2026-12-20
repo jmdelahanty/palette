@@ -286,8 +286,24 @@ class ClippedInferencePlan:
     registered_gate_run: str | None
     selection_policy_id: str
     lsf_workflow: LsfWorkflow
+    subject_mask_bundle_activation: bool = False
 
     def to_json(self) -> dict[str, Any]:
+        payload = self._to_json()
+        if self.subject_mask_bundle_activation:
+            payload["subject_mask_bundle_activation"] = {
+                "enabled": True,
+                "command": SUBJECT_MASK_BUNDLE_ACTIVATION_MODULE,
+                "after": "analysis_validation",
+                "activation_kind": (
+                    "technical_bundle_selection_not_reviewed_acceptance"
+                ),
+                "actor_kind": "planner_job",
+                "plan_id": self.workflow_id,
+            }
+        return payload
+
+    def _to_json(self) -> dict[str, Any]:
         return {
             "schema": PLAN_SCHEMA,
             "run_label": self.run_label,
@@ -344,6 +360,11 @@ class ClippedInferencePlan:
             },
             "lsf_workflow": self.lsf_workflow.to_json(),
         }
+
+
+SUBJECT_MASK_BUNDLE_ACTIVATION_MODULE = (
+    "fisheye.cluster.subject_masks.activate_recording_bundle"
+)
 
 
 def load_target_manifest(path: Path) -> tuple[CampaignTarget, ...]:
@@ -927,6 +948,7 @@ def _build_downstream_target_pipeline(
     cache_gpu: LsfResources,
     upstream_job_keys: tuple[str, ...],
     required_artifacts: tuple[str, ...],
+    activate_subject_mask_bundle: bool = False,
 ) -> _DownstreamTargetPipeline:
     """Compose downstream analysis from one exact recording-level refined run."""
 
@@ -1684,11 +1706,74 @@ def _build_downstream_target_pipeline(
             },
         )
     )
+    if not activate_subject_mask_bundle:
+        return _DownstreamTargetPipeline(
+            jobs=tuple(jobs),
+            fragments=tuple(fragments),
+            terminal_job_key=validation_key,
+            terminal_artifact_key=validated_artifact,
+        )
+    # Approved: the clipped planner technically activates the bundle it just
+    # published, only after independent validation passed.  The command reuses
+    # activate_subject_mask_bundle unchanged and refuses to replace a
+    # different active bundle.
+    activation_key = f"subject_mask_bundle_activation:{target_safe}"
+    activation_receipt = (
+        run_root / "receipts" / f"subject_mask_bundle_activation_{target_safe}.json"
+    )
+    activation_job = _job(
+        workflow_id=workflow_id,
+        repo=repo,
+        run_root=run_root,
+        job_key=activation_key,
+        stage="subject_mask_bundle_activation",
+        command=(
+            "scripts/py",
+            "-m",
+            SUBJECT_MASK_BUNDLE_ACTIVATION_MODULE,
+            "--analysis-zarr",
+            str(target.analysis_zarr),
+            "--bundle-id",
+            subject_mask_bundle_id,
+            "--result-json",
+            str(activation_receipt),
+            "--apply",
+            "--actor-kind",
+            "planner_job",
+            "--plan-id",
+            workflow_id,
+            "--job-key",
+            activation_key,
+        ),
+        resources=cpu,
+        upstream=(validation_key,),
+        expected_outputs=(activation_receipt,),
+    )
+    jobs.append(activation_job)
+    active_bundle_artifact = f"active_subject_mask_bundle:{target_safe}"
+    fragments.append(
+        LsfWorkflowFragment(
+            fragment_id=f"subject_mask_bundle_activation:{target_safe}",
+            jobs=(activation_job,),
+            requires=(validated_artifact,),
+            provides=(active_bundle_artifact,),
+            metadata={
+                "module": "subject_mask_bundle_activation",
+                "target_id": target.target_id,
+                "bundle_id": subject_mask_bundle_id,
+                "selector_activation": True,
+                "activation_kind": (
+                    "technical_bundle_selection_not_reviewed_acceptance"
+                ),
+                "replaces_active_bundle": False,
+            },
+        )
+    )
     return _DownstreamTargetPipeline(
         jobs=tuple(jobs),
         fragments=tuple(fragments),
-        terminal_job_key=validation_key,
-        terminal_artifact_key=validated_artifact,
+        terminal_job_key=activation_key,
+        terminal_artifact_key=active_bundle_artifact,
     )
 
 
@@ -1933,12 +2018,17 @@ def build_plan(
     registered_gate_requirement: str = "off",
     registered_gate_run: str | None = None,
     selection_policy_id: str = "manual_review_only_v1",
+    activate_subject_mask_bundle: bool = False,
 ) -> ClippedInferencePlan:
     if not targets:
         raise ValueError("At least one target is required.")
     scope = str(workflow_scope).strip()
     if scope not in WORKFLOW_SCOPES:
         raise ValueError(f"workflow_scope must be one of {WORKFLOW_SCOPES!r}.")
+    if activate_subject_mask_bundle and scope != WORKFLOW_SCOPE_DOWNSTREAM:
+        raise ValueError(
+            "Subject-mask bundle activation is wired only for the downstream scope."
+        )
     downstream_model_ids = {}
     if scope in {
         WORKFLOW_SCOPE_FULL,
@@ -2621,7 +2711,18 @@ def build_plan(
                 cache_gpu=cache_gpu,
                 upstream_job_keys=gate,
                 required_artifacts=gate_artifacts,
+                activate_subject_mask_bundle=activate_subject_mask_bundle,
             )
+            if activate_subject_mask_bundle:
+                target_payload["subject_mask_bundle_activation"] = {
+                    "bundle_id": target_payload["subject_mask_bundle_id"],
+                    "job_key": downstream.terminal_job_key,
+                    "receipt": str(
+                        run_root
+                        / "receipts"
+                        / f"subject_mask_bundle_activation_{target_safe}.json"
+                    ),
+                }
             jobs.extend(downstream.jobs)
             fragments.extend(downstream.fragments)
             target_terminal_keys.append(downstream.terminal_job_key)
@@ -4075,7 +4176,11 @@ def build_plan(
                 "clip_count": sum(len(target["clips"]) for target in target_payloads),
                 "publication_authority": ("recording_level_hybrid_crop_provider"),
                 "clip_partitions_are_scheduler_work_only": True,
-                "selector_activation": False,
+                "selector_activation": (
+                    "subject_mask_bundle_after_validation"
+                    if activate_subject_mask_bundle
+                    else False
+                ),
                 "model_bindings_are_exact": True,
                 "gpu_queues": {
                     "keypoints": keypoint_gpu_queue,
@@ -4130,6 +4235,7 @@ def build_plan(
             registered_gate_run=gate_run,
             selection_policy_id=policy_id,
             lsf_workflow=workflow,
+            subject_mask_bundle_activation=activate_subject_mask_bundle,
         )
 
     if scope == WORKFLOW_SCOPE_DETECTION:
@@ -4707,6 +4813,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-cleanup-nrs-after-success", action="store_true")
     parser.add_argument(
+        "--activate-subject-mask-bundle",
+        action="store_true",
+        help=(
+            "Downstream scope only: technically activate each target's "
+            "published subject-mask bundle after validation passes."
+        ),
+    )
+    parser.add_argument(
         "--resume-existing-detections",
         action="store_true",
         help=(
@@ -4784,6 +4898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         registered_gate_requirement=args.registered_gate_requirement,
         registered_gate_run=args.registered_gate_run,
         selection_policy_id=args.selection_policy_id,
+        activate_subject_mask_bundle=args.activate_subject_mask_bundle,
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))
