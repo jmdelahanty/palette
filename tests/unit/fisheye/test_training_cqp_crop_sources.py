@@ -49,6 +49,87 @@ def test_lossless_source_contract_is_unchanged(tmp_path):
     assert source.encoder_contract["encoder"]["profile_name"] == "external_crop_hevc_lossless_gop1"
 
 
+def _lossless_source_with(tmp_path: Path, **encoder_fields) -> Path:
+    recording = _make_lossless_acquisition_crop_source(tmp_path)
+    path = _summary_path(recording)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    encoder = document["video_metadata"]["encoder"]
+    for key, value in encoder_fields.items():
+        if value is _ABSENT:
+            encoder.pop(key)
+        else:
+            encoder[key] = value
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return recording
+
+
+_ABSENT = object()
+
+
+def test_a_lossless_source_that_declares_gop_1_keeps_its_exact_binding(tmp_path):
+    """Recordings before split-GOP encoding (Batman, August 2026): bytes unchanged."""
+
+    source = resolve_acquisition_crop_source(_make_lossless_acquisition_crop_source(tmp_path))
+
+    assert json.dumps(source.encoder_contract["encoder"]) == json.dumps(
+        {
+            "codec": "hevc",
+            "tuning": "lossless",
+            "rate_control_strategy": "lossless",
+            "profile_name": "external_crop_hevc_lossless_gop1",
+            "qp": 0,
+            "resize_enabled": False,
+            "requested_gop_length": 1,
+            "resolved_gop_length": 1,
+            "source_format": "mono8",
+            "output_width": 384,
+            "output_height": 384,
+        }
+    )
+    assert "crop_compression" not in source.encoder_contract
+
+
+def test_a_lossless_source_that_declares_the_routing_period_is_admitted(tmp_path):
+    """Split-GOP recordings (from November 2026): requested 25, every frame a keyframe."""
+
+    source = resolve_acquisition_crop_source(
+        _lossless_source_with(tmp_path, requested_gop_length=25)
+    )
+
+    encoder = source.encoder_contract["encoder"]
+    # The binding records what the recorder declared, so the two kinds stay distinguishable.
+    assert encoder["requested_gop_length"] == 25
+    assert encoder["resolved_gop_length"] == 1
+    assert encoder["tuning"] == "lossless" and encoder["qp"] == 0
+    assert "crop_compression" not in source.encoder_contract
+
+
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        pytest.param({"requested_gop_length": 12}, "requested_gop_length", id="other-period"),
+        pytest.param({"requested_gop_length": 0}, "requested_gop_length", id="zero"),
+        pytest.param({"requested_gop_length": True}, "requested_gop_length", id="bool"),
+        pytest.param({"requested_gop_length": "25"}, "requested_gop_length", id="string"),
+        pytest.param({"requested_gop_length": _ABSENT}, "requested_gop_length", id="absent"),
+        # The routing period never excuses a stream that is not all keyframes.
+        pytest.param(
+            {"requested_gop_length": 25, "resolved_gop_length": 25},
+            "resolved_gop_length",
+            id="not-all-intra",
+        ),
+    ],
+)
+def test_a_lossless_source_with_any_other_gop_declaration_is_refused(tmp_path, fields, named):
+    recording = _lossless_source_with(tmp_path, **fields)
+
+    with pytest.raises(ValueError, match="not the frozen lossless contract") as refusal:
+        resolve_acquisition_crop_source(recording)
+    assert named in str(refusal.value)
+    if named == "requested_gop_length":
+        assert "'expected': [1, 25]" in str(refusal.value)
+
+
 def test_qp29_source_is_admitted_with_its_qp(tmp_path):
     source = resolve_acquisition_crop_source(_make_cqp_source(tmp_path))
 
