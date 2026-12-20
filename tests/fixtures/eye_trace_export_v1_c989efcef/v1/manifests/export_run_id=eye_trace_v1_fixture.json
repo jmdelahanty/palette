@@ -1,0 +1,688 @@
+{
+  "arrow_schema_contracts": {
+    "exact_tables": {
+      "eye_trace_samples": {
+        "fields": [
+          {
+            "arrow_type": "int32",
+            "name": "export_schema_version",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "table_name",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "recording_id",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "zarr_path",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_lineage_hash",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_eye_angle_run",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_eye_angle_path",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_eye_angle_schema_id",
+            "nullable": false
+          },
+          {
+            "arrow_type": "int64",
+            "name": "source_eye_angle_schema_version",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_eye_angle_layout",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_eye_angle_method",
+            "nullable": true
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_eye_angle_method_version",
+            "nullable": true
+          },
+          {
+            "arrow_type": "string",
+            "name": "source_binding_sha256",
+            "nullable": false
+          },
+          {
+            "arrow_type": "string",
+            "name": "projection_contract_sha256",
+            "nullable": false
+          },
+          {
+            "arrow_type": "int64",
+            "name": "source_acquisition_frame_index",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "time_seconds",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "left_eye_angle_deg",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "right_eye_angle_deg",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "vergence_eye_angle_deg",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "left_eye_angle_deg_smoothed",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "right_eye_angle_deg_smoothed",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "vergence_eye_angle_deg_smoothed",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "left_gaze_signed_deg",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "right_gaze_signed_deg",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "left_gaze_signed_deg_smoothed",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "right_gaze_signed_deg_smoothed",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "mean_eye_vergence_gaze_deg",
+            "nullable": false
+          },
+          {
+            "arrow_type": "float32",
+            "name": "mean_eye_vergence_gaze_deg_smoothed",
+            "nullable": false
+          },
+          {
+            "arrow_type": "bool",
+            "name": "valid_frame",
+            "nullable": false
+          },
+          {
+            "arrow_type": "bool",
+            "name": "major_axis_marginal",
+            "nullable": false
+          },
+          {
+            "arrow_type": "uint16",
+            "name": "reason_codes",
+            "nullable": false
+          }
+        ],
+        "payload_sha256": "d3cbdadeba233727a1b6a52251ba3c6e79b470962908d1a4fbf0989f451d9863",
+        "schema_id": "palette.analytics_export.arrow_table.eye_trace_samples",
+        "schema_version": 2,
+        "table_name": "eye_trace_samples"
+      }
+    },
+    "inferred_v2_compatibility_tables": [],
+    "payload_sha256": "89cd3602d0bae464c1b1234d1391a841b7bb6412742ce5b9a067848a4fcf86b4",
+    "schema_id": "palette.analytics_export.arrow_contracts",
+    "schema_version": 2
+  },
+  "capabilities": [
+    "core.eye.trace_samples"
+  ],
+  "capability_statuses": [
+    {
+      "available": false,
+      "capability_id": "core.baseline.behavior_summary",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "baseline_behavior_summary"
+      ],
+      "required_tables": [
+        "baseline_behavior_summary"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "core.baseline.behavior_time_bins",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "baseline_behavior_time_bins"
+      ],
+      "required_tables": [
+        "baseline_behavior_time_bins"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "core.baseline.kinematic_samples",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "baseline_kinematic_samples"
+      ],
+      "required_tables": [
+        "baseline_kinematic_samples"
+      ]
+    },
+    {
+      "available": true,
+      "capability_id": "core.eye.trace_samples",
+      "missing_columns_by_table": {},
+      "missing_tables": [],
+      "required_tables": [
+        "eye_trace_samples"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "core.tail.trace_samples",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "tail_trace_samples"
+      ],
+      "required_tables": [
+        "tail_trace_samples"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "core.kinematics.samples",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "kinematics_samples"
+      ],
+      "required_tables": [
+        "kinematics_samples"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "core.activity_spatial.time_bins",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "activity_spatial_time_bins"
+      ],
+      "required_tables": [
+        "activity_spatial_time_bins"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "position.epoch.occupancy_histogram_2d",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "position_occupancy_histogram_2d"
+      ],
+      "required_tables": [
+        "position_occupancy_histogram_2d"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.epoch.behavior_summary",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_behavior_summary"
+      ],
+      "required_tables": [
+        "chaser_epoch_behavior_summary"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.epoch.bout_events",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_bout_events"
+      ],
+      "required_tables": [
+        "chaser_epoch_bout_events"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.epoch.bout_histogram",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_bout_histogram"
+      ],
+      "required_tables": [
+        "chaser_epoch_bout_histogram"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.epoch.inter_bout_interval_histogram",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_inter_bout_interval_histogram"
+      ],
+      "required_tables": [
+        "chaser_epoch_inter_bout_interval_histogram"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.epoch.spatial_occupancy",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_spatial_occupancy_zones"
+      ],
+      "required_tables": [
+        "chaser_epoch_spatial_occupancy_zones"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.epoch.center_distance_histogram",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_center_distance_histogram"
+      ],
+      "required_tables": [
+        "chaser_epoch_center_distance_histogram"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.distance.summary",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_distance_summary"
+      ],
+      "required_tables": [
+        "chaser_epoch_distance_summary"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.distance.histogram",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_epoch_distance_histogram"
+      ],
+      "required_tables": [
+        "chaser_epoch_distance_histogram"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.distance.speed_relationship",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_speed_distance_bins"
+      ],
+      "required_tables": [
+        "chaser_speed_distance_bins"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.quadrant_occupancy",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_quadrant_occupancy_summary",
+        "chaser_quadrant_occupancy_chaser_phase",
+        "chaser_quadrant_occupancy_density"
+      ],
+      "required_tables": [
+        "chaser_quadrant_occupancy_summary",
+        "chaser_quadrant_occupancy_chaser_phase",
+        "chaser_quadrant_occupancy_density"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.near_field_occupancy",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_near_field_occupancy_summary",
+        "chaser_near_field_occupancy_chaser_phase",
+        "chaser_near_field_occupancy_radial_density",
+        "chaser_near_field_occupancy_distance_cdf"
+      ],
+      "required_tables": [
+        "chaser_near_field_occupancy_summary",
+        "chaser_near_field_occupancy_chaser_phase",
+        "chaser_near_field_occupancy_radial_density",
+        "chaser_near_field_occupancy_distance_cdf"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "chaser.egocentric",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "chaser_egocentric_epoch_summary",
+        "chaser_egocentric_distance_bearing_histogram"
+      ],
+      "required_tables": [
+        "chaser_egocentric_epoch_summary",
+        "chaser_egocentric_distance_bearing_histogram"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "group.statistics",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "group_statistical_summary"
+      ],
+      "required_tables": [
+        "group_statistical_summary"
+      ]
+    },
+    {
+      "available": false,
+      "capability_id": "group.descriptive_statistics",
+      "missing_columns_by_table": {},
+      "missing_tables": [
+        "group_descriptive_summary"
+      ],
+      "required_tables": [
+        "group_descriptive_summary"
+      ]
+    }
+  ],
+  "collection_manifest": null,
+  "created_at_utc": "2026-12-20T20:45:39.869153+00:00",
+  "diagnostics": [],
+  "export_parameters": {
+    "overwrite": false,
+    "registry_indexing": false,
+    "scratch_root": "/tmp/pytest-of-delahantyj/pytest-864/test_make0/s",
+    "selector_activation": false,
+    "source_mutation": false
+  },
+  "export_run_id": "eye_trace_v1_fixture",
+  "eye_trace_export": {
+    "parquet_policy": {
+      "compression": "zstd",
+      "compression_level": 3,
+      "dictionary_columns": [
+        "table_name",
+        "recording_id",
+        "zarr_path",
+        "source_lineage_hash",
+        "source_eye_angle_run",
+        "source_eye_angle_path",
+        "source_eye_angle_schema_id",
+        "source_eye_angle_layout",
+        "source_eye_angle_method",
+        "source_eye_angle_method_version",
+        "source_binding_sha256",
+        "projection_contract_sha256"
+      ],
+      "part_policy": "one_part_per_recording",
+      "payload_sha256": "6893ad9993ac38101387ef9d99f0e5acdfc5e0802c54da1dffa5100dbc9d1d57",
+      "row_group_rows": 3,
+      "schema_id": "palette.eye_trace.parquet_policy",
+      "schema_version": 1
+    },
+    "payload_sha256": "cdbc067a8112e188fe450207a22cd32270145f5152efe65c4c72bc99fc8a0b55",
+    "projected_payload": {
+      "column_sha256": {
+        "left_eye_angle_deg": "ab0c3e400e45629c40155dd70bebbad69b45ef1d48c1595d4b688f5d41464bee",
+        "left_eye_angle_deg_smoothed": "ddf5160dfd87908ea234af5dea1e2a110cbd0927ac3a8fb0b13f53522076a673",
+        "left_gaze_signed_deg": "d0a7cb195ef7a6ec04621a5be6330c6d23b86202e37c7ba0055c3788b2509fe3",
+        "left_gaze_signed_deg_smoothed": "76b01c68f51c5d996986d17cf6bb9d61c7d0a9e9cac42b62582ff0e9301ad20f",
+        "major_axis_marginal": "ecbddeeab2e0b6f4e4b9005377629d164dc6fd2416662299eb87a63d7206b81a",
+        "mean_eye_vergence_gaze_deg": "81d04e55f282ee72ac60f77fc4a6773e346affab2f403935c3a785efdf990f47",
+        "mean_eye_vergence_gaze_deg_smoothed": "ff0481e2968efccbe0521929dcffcf1c7660f0cdb8762bd070b79c2c383ed2dc",
+        "reason_codes": "b05195dc5a1c5f9ca0026c9dc8fa652f7c61e3685625756077429a691f5aedd8",
+        "right_eye_angle_deg": "61aaa4bbb3fa12bbbac524f643764702fbebf30159d92d712ef4ad712b1e6e02",
+        "right_eye_angle_deg_smoothed": "9d2c45f86312c4338947711c5243ebcadc7bee947a5dbf967549500eac267b9e",
+        "right_gaze_signed_deg": "4cb0af9c5bfe1c63358c90ff6ac978c60c8c732b4e4cf77233a9d9bea83bb6ef",
+        "right_gaze_signed_deg_smoothed": "5eb3b26f2405f5d91c5a7e1b213808a2f850dffedfcc056e7c999dcb1cfe04e5",
+        "source_acquisition_frame_index": "81845a01dafa45c9b26e10a7af52a92e8604d5d8ef690f1e3ccdcfe3b5c6ae98",
+        "time_seconds": "b6e5906fce84849a12ebc22f3b10b9e38364f97ae331d556cc90cbb7b7afbc2d",
+        "valid_frame": "fe99d21c2f169d57ee3c8fb450aee258fb6ee0bc3b64c94735c15c0cdffce050",
+        "vergence_eye_angle_deg": "5ce7e8743fdfc813c457c3b7b59a6d4b99466c501f78de7dec238cb294a4b2cf",
+        "vergence_eye_angle_deg_smoothed": "404f37c2477058f7d88910c9bf1f469e2fb0872f917a6cb3d9b9ad4dda2967ac"
+      },
+      "payload_sha256": "095386cb205624a538999958f123112d84e7ea45b507af095bb9fb7221edec38",
+      "row_count": 7,
+      "schema_id": "palette.eye_trace.projected_payload",
+      "schema_version": 1
+    },
+    "projection_contract": {
+      "angle_channels": [
+        "left_eye_angle_deg",
+        "right_eye_angle_deg",
+        "vergence_eye_angle_deg",
+        "left_eye_angle_deg_smoothed",
+        "right_eye_angle_deg_smoothed",
+        "vergence_eye_angle_deg_smoothed",
+        "left_gaze_signed_deg",
+        "right_gaze_signed_deg",
+        "left_gaze_signed_deg_smoothed",
+        "right_gaze_signed_deg_smoothed",
+        "mean_eye_vergence_gaze_deg",
+        "mean_eye_vergence_gaze_deg_smoothed"
+      ],
+      "arrow_schema_sha256": "d3cbdadeba233727a1b6a52251ba3c6e79b470962908d1a4fbf0989f451d9863",
+      "invalid_float_semantics": "source_ieee_nan_not_arrow_null",
+      "payload_sha256": "29eee972c9c35b21462a7453cb05752cff962ab9edfa900f378734f610cadd34",
+      "qa_channels": [
+        "valid_frame",
+        "major_axis_marginal",
+        "reason_codes"
+      ],
+      "row_axis": "camera_frame",
+      "schema_id": "palette.eye_trace.projection",
+      "schema_version": 1,
+      "scientific_dtypes": {
+        "left_eye_angle_deg": "float32",
+        "left_eye_angle_deg_smoothed": "float32",
+        "left_gaze_signed_deg": "float32",
+        "left_gaze_signed_deg_smoothed": "float32",
+        "major_axis_marginal": "bool",
+        "mean_eye_vergence_gaze_deg": "float32",
+        "mean_eye_vergence_gaze_deg_smoothed": "float32",
+        "reason_codes": "uint16",
+        "right_eye_angle_deg": "float32",
+        "right_eye_angle_deg_smoothed": "float32",
+        "right_gaze_signed_deg": "float32",
+        "right_gaze_signed_deg_smoothed": "float32",
+        "source_acquisition_frame_index": "int64",
+        "time_seconds": "float32",
+        "valid_frame": "bool",
+        "vergence_eye_angle_deg": "float32",
+        "vergence_eye_angle_deg_smoothed": "float32"
+      },
+      "source_logical_paths": {
+        "left_eye_angle_deg": "frame_angles/left_eye_angle_deg",
+        "left_eye_angle_deg_smoothed": "frame_angles/left_eye_angle_deg_smoothed",
+        "left_gaze_signed_deg": "frame_angles/left_gaze_signed_deg",
+        "left_gaze_signed_deg_smoothed": "frame_angles/left_gaze_signed_deg_smoothed",
+        "major_axis_marginal": "frame_qa/major_axis_marginal",
+        "mean_eye_vergence_gaze_deg": "frame_angles/mean_eye_vergence_gaze_deg",
+        "mean_eye_vergence_gaze_deg_smoothed": "frame_angles/mean_eye_vergence_gaze_deg_smoothed",
+        "reason_codes": "frame_qa/reason_codes",
+        "right_eye_angle_deg": "frame_angles/right_eye_angle_deg",
+        "right_eye_angle_deg_smoothed": "frame_angles/right_eye_angle_deg_smoothed",
+        "right_gaze_signed_deg": "frame_angles/right_gaze_signed_deg",
+        "right_gaze_signed_deg_smoothed": "frame_angles/right_gaze_signed_deg_smoothed",
+        "source_acquisition_frame_index": "implicit_camera_frame_axis",
+        "time_seconds": "support/frame_time_seconds",
+        "valid_frame": "frame_qa/valid_frame",
+        "vergence_eye_angle_deg": "frame_angles/vergence_eye_angle_deg",
+        "vergence_eye_angle_deg_smoothed": "frame_angles/vergence_eye_angle_deg_smoothed"
+      },
+      "table_name": "eye_trace_samples"
+    },
+    "schema_id": "palette.analytics_export.eye_trace_samples",
+    "schema_version": 1,
+    "source_binding": {
+      "completion_snapshot": {
+        "completed_at_utc": "2026-08-04T12:00:00+00:00",
+        "selector_eligible": true,
+        "status": "complete"
+      },
+      "frame_count": 7,
+      "manifest_digests": {
+        "eye_angle_algorithm_contract_sha256": "be8a459abcc23aeec7d2a7fb0084f5751ef96394e74277297a0750c46cf96d9a",
+        "eye_angle_array_schema_sha256": "17cd6dddeb6389fba60fb6f4eb1f662d3c506519f0feb927f8747c9b3fa5e876",
+        "eye_angle_output_schema_sha256": "575bac82dfd9a023a45b36c60e7460ea371c708f2544cd9917dc8d0937a3f9bd",
+        "eye_angle_source_contracts_sha256": "489324b46a9839aa380201006d37527ec83dd2ac66bebd87935214c0e1af70ab",
+        "eye_angle_storage_plan_sha256": null,
+        "eye_angle_variant_schema_sha256": "5f1bdc2d287cdbabc60c113829146cc85522d3c2ebfe09ea1be19ce98cc0f1bc"
+      },
+      "payload_sha256": "a79bc333f3b07130eb0b168c6f33787d91789e2e42ce8240b899c2aea107f50d",
+      "recording_id": "recording",
+      "run_name": "eye_1",
+      "run_path": "analysis/eye_angle_runs/eye_1",
+      "schema_id": "palette.eye_trace.source_binding",
+      "schema_version": 1,
+      "selection_snapshot": {
+        "mode": "explicit_run",
+        "parent_completion_epoch": 2,
+        "parent_latest": "eye_1",
+        "parent_latest_complete": "eye_1"
+      },
+      "source_layout": "compact_dense_v2",
+      "source_method": "ellipse_geometry",
+      "source_method_version": "eye_angle.v7",
+      "source_schema_id": "analysis.eye_angle_runs",
+      "source_schema_version": 7,
+      "stage_id": "eye_angles",
+      "zarr_path": "/nonexistent/recording_analysis.zarr"
+    }
+  },
+  "hostname": "delahantyj-ws1.hhmi.org",
+  "palette_git_commit": "N/A",
+  "palette_git_dirty": false,
+  "part_files_by_table": {
+    "eye_trace_samples": [
+      "v1/.generations/export_run_id=eye_trace_v1_fixture/generation=b76c9b48f3e04e3891764c2ecce8fc52/tables/eye_trace_samples/part-00000-7a36bb2114.parquet"
+    ]
+  },
+  "publication": {
+    "generation_id": "b76c9b48f3e04e3891764c2ecce8fc52",
+    "generation_path": "v1/.generations/export_run_id=eye_trace_v1_fixture/generation=b76c9b48f3e04e3891764c2ecce8fc52",
+    "parts_by_table": {
+      "eye_trace_samples": [
+        {
+          "path": "v1/.generations/export_run_id=eye_trace_v1_fixture/generation=b76c9b48f3e04e3891764c2ecce8fc52/tables/eye_trace_samples/part-00000-7a36bb2114.parquet",
+          "row_count": 7,
+          "sha256": "8a0c6c5c3a4554f521dc7963f60337af4fe9a272dceef5eda6f5f6f92ddde51e",
+          "size_bytes": 27678
+        }
+      ]
+    },
+    "schema_id": "palette.analytics_export.publication",
+    "schema_version": 1,
+    "state": "complete"
+  },
+  "row_counts_by_table": {
+    "eye_trace_samples": 7
+  },
+  "schema_id": "palette.analytics_export",
+  "schema_version": 3,
+  "source_recording_count": 1,
+  "source_zarrs": [
+    "/nonexistent/recording_analysis.zarr"
+  ],
+  "table_contracts": {
+    "eye_trace_samples": {
+      "contract_id": "palette.analytics.table.eye_trace_samples",
+      "contract_version": 1,
+      "grain": "recording_x_eye_angle_run_x_camera_frame",
+      "primary_key": [
+        "recording_id",
+        "source_eye_angle_run",
+        "source_acquisition_frame_index"
+      ],
+      "required_columns": [
+        "export_schema_version",
+        "table_name",
+        "recording_id",
+        "source_eye_angle_run",
+        "source_acquisition_frame_index",
+        "source_eye_angle_path",
+        "time_seconds",
+        "left_eye_angle_deg",
+        "right_eye_angle_deg",
+        "vergence_eye_angle_deg",
+        "left_eye_angle_deg_smoothed",
+        "right_eye_angle_deg_smoothed",
+        "vergence_eye_angle_deg_smoothed",
+        "left_gaze_signed_deg",
+        "right_gaze_signed_deg",
+        "left_gaze_signed_deg_smoothed",
+        "right_gaze_signed_deg_smoothed",
+        "mean_eye_vergence_gaze_deg",
+        "mean_eye_vergence_gaze_deg_smoothed",
+        "valid_frame",
+        "major_axis_marginal",
+        "reason_codes",
+        "source_binding_sha256",
+        "projection_contract_sha256"
+      ],
+      "table_name": "eye_trace_samples",
+      "units": {
+        "left_eye_angle_deg": "deg",
+        "left_eye_angle_deg_smoothed": "deg",
+        "left_gaze_signed_deg": "deg",
+        "left_gaze_signed_deg_smoothed": "deg",
+        "mean_eye_vergence_gaze_deg": "deg",
+        "mean_eye_vergence_gaze_deg_smoothed": "deg",
+        "right_eye_angle_deg": "deg",
+        "right_eye_angle_deg_smoothed": "deg",
+        "right_gaze_signed_deg": "deg",
+        "right_gaze_signed_deg_smoothed": "deg",
+        "source_acquisition_frame_index": "camera_frame",
+        "time_seconds": "s",
+        "vergence_eye_angle_deg": "deg",
+        "vergence_eye_angle_deg_smoothed": "deg"
+      }
+    }
+  },
+  "tables_requested": [
+    "eye_trace_samples"
+  ],
+  "tool": "fisheye.analytics_exports.eye_trace_samples"
+}

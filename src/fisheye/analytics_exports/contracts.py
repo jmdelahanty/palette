@@ -518,6 +518,15 @@ TABLE_CONTRACTS: dict[str, TableContract] = {
             "reason_codes",
             "source_binding_sha256",
             "projection_contract_sha256",
+            "left_eye_angle_deg_median",
+            "right_eye_angle_deg_median",
+            "vergence_eye_angle_deg_median",
+            "left_gaze_signed_deg_median",
+            "right_gaze_signed_deg_median",
+            "mean_eye_vergence_gaze_deg_median",
+            "source_eye_angle_median_filter_sha256",
+            "source_eye_angle_median_window_ms",
+            "source_eye_angle_median_window_frames",
         ),
         {
             "source_acquisition_frame_index": "camera_frame",
@@ -534,7 +543,16 @@ TABLE_CONTRACTS: dict[str, TableContract] = {
             "right_gaze_signed_deg_smoothed": "deg",
             "mean_eye_vergence_gaze_deg": "deg",
             "mean_eye_vergence_gaze_deg_smoothed": "deg",
+            "left_eye_angle_deg_median": "deg",
+            "right_eye_angle_deg_median": "deg",
+            "vergence_eye_angle_deg_median": "deg",
+            "left_gaze_signed_deg_median": "deg",
+            "right_gaze_signed_deg_median": "deg",
+            "mean_eye_vergence_gaze_deg_median": "deg",
+            "source_eye_angle_median_window_ms": "ms",
+            "source_eye_angle_median_window_frames": "camera_frame",
         },
+        contract_version=2,
     ),
     TAIL_TRACE_SAMPLES_TABLE: _contract(
         TAIL_TRACE_SAMPLES_TABLE,
@@ -872,6 +890,62 @@ DEFAULT_TABLES = (
 # part of ``DEFAULT_TABLES`` because a full-duration export is much larger than
 # the compact summary tables and must bind one exact recording-local authority.
 TRACE_TABLES = (EYE_TRACE_SAMPLES_TABLE, TAIL_TRACE_SAMPLES_TABLE)
+
+
+# Frozen eye-trace table contract of eye-trace export version 1 (literal copy
+# of the pre-median declaration).  Historical exports may still declare it;
+# new exports always use ``TABLE_CONTRACTS``.
+EYE_TRACE_SAMPLES_TABLE_CONTRACT_V1 = _contract(
+        EYE_TRACE_SAMPLES_TABLE,
+        "recording_x_eye_angle_run_x_camera_frame",
+        (
+            "recording_id",
+            "source_eye_angle_run",
+            "source_acquisition_frame_index",
+        ),
+        (
+            "source_eye_angle_run",
+            "source_eye_angle_path",
+            "source_acquisition_frame_index",
+            "time_seconds",
+            "left_eye_angle_deg",
+            "right_eye_angle_deg",
+            "vergence_eye_angle_deg",
+            "left_eye_angle_deg_smoothed",
+            "right_eye_angle_deg_smoothed",
+            "vergence_eye_angle_deg_smoothed",
+            "left_gaze_signed_deg",
+            "right_gaze_signed_deg",
+            "left_gaze_signed_deg_smoothed",
+            "right_gaze_signed_deg_smoothed",
+            "mean_eye_vergence_gaze_deg",
+            "mean_eye_vergence_gaze_deg_smoothed",
+            "valid_frame",
+            "major_axis_marginal",
+            "reason_codes",
+            "source_binding_sha256",
+            "projection_contract_sha256",
+        ),
+        {
+            "source_acquisition_frame_index": "camera_frame",
+            "time_seconds": "s",
+            "left_eye_angle_deg": "deg",
+            "right_eye_angle_deg": "deg",
+            "vergence_eye_angle_deg": "deg",
+            "left_eye_angle_deg_smoothed": "deg",
+            "right_eye_angle_deg_smoothed": "deg",
+            "vergence_eye_angle_deg_smoothed": "deg",
+            "left_gaze_signed_deg": "deg",
+            "right_gaze_signed_deg": "deg",
+            "left_gaze_signed_deg_smoothed": "deg",
+            "right_gaze_signed_deg_smoothed": "deg",
+            "mean_eye_vergence_gaze_deg": "deg",
+            "mean_eye_vergence_gaze_deg_smoothed": "deg",
+        },
+)
+HISTORICAL_TABLE_CONTRACTS: dict[str, tuple[TableContract, ...]] = {
+    EYE_TRACE_SAMPLES_TABLE: (EYE_TRACE_SAMPLES_TABLE_CONTRACT_V1,),
+}
 
 # Portable sample exports use dedicated bounded readers and must never be
 # routed through the generic compact-table exporter.

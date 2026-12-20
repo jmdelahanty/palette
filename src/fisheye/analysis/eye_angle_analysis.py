@@ -173,9 +173,9 @@ from fisheye.shared.eye_angle_schema import (
 )
 from fisheye.analysis.eye_angle_schema import validate_eye_angle_compact_run
 from fisheye.analysis.eye_angle_median_filter import (
-    EYE_ANGLE_MEDIAN_MIN_FINITE,
-    EYE_ANGLE_MEDIAN_WINDOW,
-    EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
+    EYE_ANGLE_MEDIAN_WINDOW_MS,
+    EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_CLI,
+    EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
     median_filter_contract,
     median_filter_detection_rows,
     median_filter_frame_rows,
@@ -1149,9 +1149,8 @@ def _build_eye_angle_algorithm_contract(
     detection_smoothing_window: int,
     frame_smoothing_window: int,
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
-    median_window: int = EYE_ANGLE_MEDIAN_WINDOW,
-    median_window_source: str = EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
-    median_min_finite: int = EYE_ANGLE_MEDIAN_MIN_FINITE,
+    median_window_ms: float = EYE_ANGLE_MEDIAN_WINDOW_MS,
+    median_window_ms_source: str = EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
 ) -> Dict[str, object]:
     """Describe the exact scientific transformations used for eye-angle outputs.
 
@@ -1230,10 +1229,16 @@ def _build_eye_angle_algorithm_contract(
             "rows that share a frame"
         ),
     }
+    if fps is None:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V6} needs the run's fps to convert the median "
+            "window from milliseconds to frames; no fps authority is available."
+        )
     contract["median_filter"] = median_filter_contract(
-        window=median_window,
-        window_source=median_window_source,
-        min_finite=median_min_finite,
+        window_ms=median_window_ms,
+        window_ms_source=median_window_ms_source,
+        fps=float(fps),
+        fps_source=fps_source,
     )
     return contract
 
@@ -1407,6 +1412,8 @@ def _eye_angle_algorithm_contract(
     smoothing_window_source: str,
     detection_smoothing_window: int,
     frame_smoothing_window: int,
+    median_window_ms: float = EYE_ANGLE_MEDIAN_WINDOW_MS,
+    median_window_ms_source: str = EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
 ) -> Dict[str, object]:
     """Describe the exact scientific transformations used for eye-angle outputs."""
 
@@ -1420,6 +1427,8 @@ def _eye_angle_algorithm_contract(
         detection_smoothing_window=detection_smoothing_window,
         frame_smoothing_window=frame_smoothing_window,
         method_version=context.method_version,
+        median_window_ms=median_window_ms,
+        median_window_ms_source=median_window_ms_source,
     )
 
 
@@ -1506,20 +1515,13 @@ def _median_contract_arguments_from_attrs(
 ) -> Dict[str, Any]:
     if not is_median_filtered_method_version(method_version):
         return {}
-    window = attrs.get("angle_median_window")
-    min_finite = attrs.get("angle_median_min_finite")
-    source = attrs.get("angle_median_window_source")
-    if type(window) is not int or window < 3 or window % 2 == 0:
-        raise ValueError("angle_median_window must be one exact odd integer >= 3.")
-    if type(min_finite) is not int or not 1 <= min_finite <= window:
-        raise ValueError("angle_median_min_finite must be one exact integer in [1, window].")
+    window_ms = attrs.get("angle_median_window_ms")
+    source = attrs.get("angle_median_window_ms_source")
+    if type(window_ms) is not float or not np.isfinite(window_ms) or window_ms <= 0.0:
+        raise ValueError("angle_median_window_ms must be one exact positive finite float.")
     if type(source) is not str or not source:
-        raise ValueError("angle_median_window_source must be one exact nonempty string.")
-    return {
-        "median_window": window,
-        "median_window_source": source,
-        "median_min_finite": min_finite,
-    }
+        raise ValueError("angle_median_window_ms_source must be one exact nonempty string.")
+    return {"median_window_ms": window_ms, "median_window_ms_source": source}
 
 
 def validate_eye_angle_persisted_contract_manifests(
@@ -1592,6 +1594,18 @@ def validate_eye_angle_persisted_contract_manifests(
             errors.append(
                 "eye_angle_median_filter must exactly equal the algorithm contract's "
                 "median_filter block"
+            )
+        elif any(
+            type(attrs.get(attr_name)) is not int
+            or attrs.get(attr_name) != expected_median[key]
+            for attr_name, key in (
+                ("angle_median_window_frames", "window_frames"),
+                ("angle_median_min_finite", "min_finite"),
+            )
+        ):
+            errors.append(
+                "angle_median_window_frames/angle_median_min_finite must equal the "
+                "values derived from the recorded window_ms and fps"
             )
         expected_map = json.loads(json.dumps(REASON_CODE_MAP_V6))
         observed_map = attrs.get("reason_code_map")
@@ -2130,6 +2144,8 @@ def _write_median_filtered_arrays(
     num_frames: int,
     dense_chunk_rows: int,
     storage_entries: Mapping[str, AnalysisArrayStoragePlanReceipt],
+    window: int,
+    min_finite: int,
 ) -> None:
     """Store the median-filtered variant of the unsmoothed angle channels."""
 
@@ -2146,8 +2162,12 @@ def _write_median_filtered_arrays(
         for name in MEDIAN_SOURCE_ANGLE_CHANNELS
         if name in MEDIAN_FRAME_SOURCE_CHANNELS
     }
-    roi_filtered = median_filter_detection_rows(roi_sources, frame_indices)
-    frame_filtered = median_filter_frame_rows(frame_sources)
+    roi_filtered = median_filter_detection_rows(
+        roi_sources, frame_indices, window=window, min_finite=min_finite
+    )
+    frame_filtered = median_filter_frame_rows(
+        frame_sources, window=window, min_finite=min_finite
+    )
     channel_count = len(MEDIAN_SOURCE_ANGLE_CHANNELS)
     roi_data = np.full((int(total_detections), channel_count), np.nan, dtype=np.float32)
     frame_data = np.full((int(num_frames), channel_count), np.nan, dtype=np.float32)
@@ -2214,6 +2234,8 @@ def _write_compact_dense_layout(
     enforce_current_schema: bool = False,
     storage_plan: AnalysisStoragePlanReceipt | None = None,
     median_filtered: bool = False,
+    median_window_frames: int = 0,
+    median_min_finite: int = 0,
 ) -> None:
     """Pack completed hierarchical eye-angle outputs into compact dense arrays.
 
@@ -2395,6 +2417,8 @@ def _write_compact_dense_layout(
             num_frames=num_frames,
             dense_chunk_rows=dense_chunk_rows,
             storage_entries=storage_entries,
+            window=median_window_frames,
+            min_finite=median_min_finite,
         )
 
     _delete_child(run_group, "angles")
@@ -2560,6 +2584,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=f"Override the moving-average window for angle smoothing (default: {ANGLE_SMOOTHING_WINDOW}).",
+    )
+    parser.add_argument(
+        "--median-window-ms",
+        type=float,
+        default=None,
+        help=(
+            "eye_angle_analysis.v6 only: median-filter window as a duration in "
+            f"milliseconds (default: {EYE_ANGLE_MEDIAN_WINDOW_MS:g}); frames are the "
+            "nearest odd integer to window_ms * fps / 1000 (ties up, at least 3)."
+        ),
     )
     parser.add_argument(
         "--layout",
@@ -5981,6 +6015,45 @@ def run(
         fps = args.fps or get_fps(root)
         if fps is None or fps <= 0:
             fps = None
+    fps_source = (
+        str(staged_input_integrity_receipt["scientific_parameters"]["fps_source"])
+        if staged_input_integrity_receipt is not None
+        else "cli_override"
+        if args.fps is not None and float(args.fps) > 0.0
+        else "recording_metadata"
+        if fps
+        else "unavailable"
+    )
+    # eye_angle_analysis.v6: the median window is a duration converted to frames
+    # with this same fps (the rate behind time_seconds and the deg/s channels).
+    median_window_ms_param = getattr(args, "median_window_ms", None)
+    median_contract: Optional[Dict[str, object]] = None
+    if is_median_filtered_method_version(method_version):
+        if fps is None:
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V6} needs the run's fps to convert the "
+                "median window from milliseconds to frames; no fps authority is "
+                "available (pass --fps or record the recording's nominal frame rate)."
+            )
+        median_contract = median_filter_contract(
+            window_ms=(
+                float(median_window_ms_param)
+                if median_window_ms_param is not None
+                else EYE_ANGLE_MEDIAN_WINDOW_MS
+            ),
+            window_ms_source=(
+                EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_CLI
+                if median_window_ms_param is not None
+                else EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT
+            ),
+            fps=float(fps),
+            fps_source=fps_source,
+        )
+    elif median_window_ms_param is not None:
+        raise ValueError(
+            "--median-window-ms applies only to "
+            f"{EYE_ANGLE_METHOD_VERSION_V6} (v5 stores no median variant)."
+        )
     smoothing_window_param = args.smoothing_window
     valid_frame_index_mask = frame_indices >= 0
     if context.source_total_frames is not None:
@@ -7209,7 +7282,13 @@ def run(
             dense_chunk_columns=int(args.dense_chunk_columns),
             enforce_current_schema=True,
             storage_plan=storage_plan,
-            median_filtered=is_median_filtered_method_version(method_version),
+            median_filtered=median_contract is not None,
+            median_window_frames=(
+                int(median_contract["window_frames"]) if median_contract else 0
+            ),
+            median_min_finite=(
+                int(median_contract["min_finite"]) if median_contract else 0
+            ),
         )
         phase_seconds["compact_dense_packing"] = float(
             time.perf_counter() - compact_packing_started
@@ -7236,15 +7315,6 @@ def run(
         "phase_seconds": phase_seconds,
         "worker_chunk_summed_seconds": worker_chunk_summed_seconds,
     }
-    fps_source = (
-        str(staged_input_integrity_receipt["scientific_parameters"]["fps_source"])
-        if staged_input_integrity_receipt is not None
-        else "cli_override"
-        if args.fps is not None and float(args.fps) > 0.0
-        else "recording_metadata"
-        if fps
-        else "unavailable"
-    )
     smoothing_window_source = (
         "cli_override" if smoothing_window_param is not None else "module_default"
     )
@@ -7334,6 +7404,16 @@ def run(
                 smoothing_window_source=smoothing_window_source,
                 detection_smoothing_window=int(detection_smooth_window),
                 frame_smoothing_window=int(frame_smooth_window),
+                **(
+                    {
+                        "median_window_ms": float(median_contract["window_ms"]),
+                        "median_window_ms_source": str(
+                            median_contract["window_ms_source"]
+                        ),
+                    }
+                    if median_contract is not None
+                    else {}
+                ),
             ),
             default=_to_serializable,
         )
@@ -7466,16 +7546,14 @@ def run(
     if is_median_filtered_method_version(context.method_version):
         # v6 only: the stored median-filtered variant and its exact procedure
         # (the same block is in eye_angle_algorithm_contract.median_filter).
+        assert median_contract is not None
         run_group.attrs.update(
             {
-                "angle_median_window": int(EYE_ANGLE_MEDIAN_WINDOW),
-                "angle_median_window_source": EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
-                "angle_median_min_finite": int(EYE_ANGLE_MEDIAN_MIN_FINITE),
-                "eye_angle_median_filter": median_filter_contract(
-                    window=EYE_ANGLE_MEDIAN_WINDOW,
-                    window_source=EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
-                    min_finite=EYE_ANGLE_MEDIAN_MIN_FINITE,
-                ),
+                "angle_median_window_ms": float(median_contract["window_ms"]),
+                "angle_median_window_ms_source": median_contract["window_ms_source"],
+                "angle_median_window_frames": int(median_contract["window_frames"]),
+                "angle_median_min_finite": int(median_contract["min_finite"]),
+                "eye_angle_median_filter": median_contract,
             }
         )
     if args.include_chunk_timings:

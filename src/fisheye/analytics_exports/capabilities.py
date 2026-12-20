@@ -130,8 +130,15 @@ CAPABILITY_DEFINITIONS = (
 
 def resolve_capabilities(
     columns_by_table: Mapping[str, Sequence[str]],
+    *,
+    required_columns_by_table: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[CapabilityStatus, ...]:
-    """Resolve every known capability without accepting legacy table aliases."""
+    """Resolve every known capability without accepting legacy table aliases.
+
+    ``required_columns_by_table`` overrides the installed required columns for
+    tables a historical export declares with a superseded (validated) table
+    contract, such as eye-trace export version 1.
+    """
 
     statuses: list[CapabilityStatus] = []
     for definition in CAPABILITY_DEFINITIONS:
@@ -142,7 +149,15 @@ def resolve_capabilities(
         for table in definition.required_tables:
             if table not in columns_by_table or table not in TABLE_CONTRACTS:
                 continue
-            missing = validate_table_columns(table, columns_by_table[table])
+            if required_columns_by_table and table in required_columns_by_table:
+                missing = tuple(
+                    sorted(
+                        set(required_columns_by_table[table])
+                        - set(columns_by_table[table])
+                    )
+                )
+            else:
+                missing = validate_table_columns(table, columns_by_table[table])
             if missing:
                 missing_columns[table] = missing
         statuses.append(

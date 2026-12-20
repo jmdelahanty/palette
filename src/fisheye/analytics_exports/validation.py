@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .arrow_contracts import (
-    validate_arrow_contract_envelope,
+    validate_arrow_contract_envelope_with_history,
     validate_arrow_schema,
+    validate_arrow_schema_against,
     validate_declared_v2_arrow_contract_envelope,
     validate_declared_v2_arrow_schema,
 )
@@ -18,6 +19,7 @@ from .contracts import (
     EXPORT_SCHEMA_ID,
     EXPORT_SCHEMA_VERSION,
     EXPORT_SCHEMA_VERSION_V2,
+    HISTORICAL_TABLE_CONTRACTS,
     REGISTRY_IDENTITY_TABLES,
     TABLE_CONTRACTS,
     validate_table_columns,
@@ -201,6 +203,9 @@ def validate_export_payload(
                 errors.append(str(exc))
 
     arrow_contracts_valid = False
+    # Exact Arrow contract each table validated against (installed or a
+    # superseded historical one such as eye-trace export version 1).
+    matched_arrow_contracts: Mapping[str, Any] = {}
     arrow_contracts = payload.get("arrow_schema_contracts")
     if arrow_contracts is None:
         if not allow_legacy_layout:
@@ -211,7 +216,9 @@ def validate_export_payload(
     else:
         try:
             if current_schema:
-                validate_arrow_contract_envelope(arrow_contracts, tables)
+                matched_arrow_contracts = validate_arrow_contract_envelope_with_history(
+                    arrow_contracts, tables
+                )
             else:
                 validate_declared_v2_arrow_contract_envelope(
                     arrow_contracts,
@@ -226,14 +233,26 @@ def validate_export_payload(
     if not isinstance(declared_contracts, Mapping):
         errors.append("manifest table_contracts is missing or is not an object")
         declared_contracts = {}
+    # Table contract each table validated against (installed or historical).
+    matched_table_contracts: dict[str, Mapping[str, Any]] = {}
     for table in tables:
         if table not in TABLE_CONTRACTS:
             continue
         if current_schema:
-            if declared_contracts.get(table) != TABLE_CONTRACTS[table].to_dict():
+            accepted = [
+                contract.to_dict()
+                for contract in (
+                    TABLE_CONTRACTS[table],
+                    *HISTORICAL_TABLE_CONTRACTS.get(table, ()),
+                )
+            ]
+            declared_table = declared_contracts.get(table)
+            if declared_table not in accepted:
                 errors.append(
                     f"{table}: manifest table contract does not match installed V3"
                 )
+            else:
+                matched_table_contracts[table] = declared_table
         else:
             try:
                 _validate_declared_v2_table_contract(
@@ -395,7 +414,7 @@ def validate_export_payload(
             ) != str(export_schema_version):
                 errors.append(f"{table}/{part_name}: invalid footer schema version")
             expected_table_contract = (
-                TABLE_CONTRACTS[table].to_dict()
+                matched_table_contracts.get(table, TABLE_CONTRACTS[table].to_dict())
                 if current_schema
                 else declared_contracts.get(table)
             )
@@ -403,7 +422,11 @@ def validate_export_payload(
                 errors.append(f"{table}/{part_name}: invalid footer table contract")
             if arrow_contracts_valid:
                 try:
-                    if current_schema:
+                    if current_schema and table in matched_arrow_contracts:
+                        validate_arrow_schema_against(
+                            matched_arrow_contracts[table], schema
+                        )
+                    elif current_schema:
                         validate_arrow_schema(table, schema)
                     else:
                         assert isinstance(arrow_contracts, Mapping)
@@ -415,7 +438,14 @@ def validate_export_payload(
                 except ValueError as exc:
                     errors.append(f"{table}/{part_name}: {exc}")
             columns = tuple(field.name for field in schema)
-            if current_schema:
+            if current_schema and table in matched_table_contracts:
+                missing = tuple(
+                    sorted(
+                        set(matched_table_contracts[table].get("required_columns", []))
+                        - set(columns)
+                    )
+                )
+            elif current_schema:
                 missing = validate_table_columns(table, columns)
             else:
                 declared = declared_contracts.get(table)
@@ -500,7 +530,13 @@ def validate_export_payload(
                 )
 
     if current_schema:
-        resolved = resolve_capabilities(columns_by_table)
+        resolved = resolve_capabilities(
+            columns_by_table,
+            required_columns_by_table={
+                table: list(contract.get("required_columns", []))
+                for table, contract in matched_table_contracts.items()
+            },
+        )
         resolved_capabilities = [
             status.capability_id for status in resolved if status.available
         ]

@@ -41,6 +41,7 @@ from .validated_behavior_core_behavior_contracts import (
     CORE_BEHAVIOR_EXPORT_PROFILE_ID_V1,
     CORE_MOTION_KINEMATICS_PROJECTION_FIELDS,
     EYE_TRACE_CAPABILITY,
+    EYE_TRACE_MEDIAN_FIELDS,
     KINEMATICS_SAMPLES_CAPABILITY,
     KINEMATICS_SAMPLES,
     SUBJECT_BODY_FRAME_CAPABILITY,
@@ -311,9 +312,21 @@ def _eye_trace_samples(context: _CoreBehaviorContext) -> ValidatedBehaviorBatchS
         projection=capability["projection_contract"],
         row_group_rows=context.row_group_rows,
     )
+    # Installed validated-behaviour profiles keep the pre-median eye-trace
+    # roster; the median columns exist only in the standalone eye-trace export.
+    source_fields = {
+        field.name for field in ARROW_TABLE_CONTRACTS[EYE_TRACE_SAMPLES_TABLE].fields
+    } - EYE_TRACE_MEDIAN_FIELDS
+    batches = (
+        {name: value for name, value in batch.items() if name in source_fields}
+        for batch in batches
+    )
     return _batch_source(
         _cohortize_standalone_batches(
-            context, table_name=EYE_TRACE_SAMPLES_TABLE, batches=batches
+            context,
+            table_name=EYE_TRACE_SAMPLES_TABLE,
+            batches=batches,
+            source_fields=source_fields,
         )
     )
 

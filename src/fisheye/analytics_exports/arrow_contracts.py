@@ -1897,6 +1897,55 @@ _EYE_TRACE_SAMPLES_FIELDS = (
     _field("source_eye_angle_method_version", "string", nullable=True),
     _field("source_binding_sha256", "string"),
     _field("projection_contract_sha256", "string"),
+    # Version 2: the source run's median-filter procedure (null when it has none).
+    _field("source_eye_angle_median_filter_sha256", "string", nullable=True),
+    _field("source_eye_angle_median_window_ms", "float64", nullable=True),
+    _field("source_eye_angle_median_window_frames", "int32", nullable=True),
+    _field("source_acquisition_frame_index", "int64"),
+    _field("time_seconds", "float32"),
+    _field("left_eye_angle_deg", "float32"),
+    _field("right_eye_angle_deg", "float32"),
+    _field("vergence_eye_angle_deg", "float32"),
+    _field("left_eye_angle_deg_smoothed", "float32"),
+    _field("right_eye_angle_deg_smoothed", "float32"),
+    _field("vergence_eye_angle_deg_smoothed", "float32"),
+    _field("left_gaze_signed_deg", "float32"),
+    _field("right_gaze_signed_deg", "float32"),
+    _field("left_gaze_signed_deg_smoothed", "float32"),
+    _field("right_gaze_signed_deg_smoothed", "float32"),
+    _field("mean_eye_vergence_gaze_deg", "float32"),
+    _field("mean_eye_vergence_gaze_deg_smoothed", "float32"),
+    _field("valid_frame", "bool"),
+    _field("major_axis_marginal", "bool"),
+    _field("reason_codes", "uint16"),
+    # Version 2: median-filtered counterparts (null when the source has none).
+    _field("left_eye_angle_deg_median", "float32", nullable=True),
+    _field("right_eye_angle_deg_median", "float32", nullable=True),
+    _field("vergence_eye_angle_deg_median", "float32", nullable=True),
+    _field("left_gaze_signed_deg_median", "float32", nullable=True),
+    _field("right_gaze_signed_deg_median", "float32", nullable=True),
+    _field("mean_eye_vergence_gaze_deg_median", "float32", nullable=True),
+)
+
+
+# Frozen eye-trace table contract of eye-trace export version 1 (written before
+# the median columns existed).  Literal copy, never derived from the current
+# contract, so historical exports keep validating byte for byte.
+_EYE_TRACE_SAMPLES_FIELDS_V1 = (
+    _field("export_schema_version", "int32"),
+    _field("table_name", "string"),
+    _field("recording_id", "string"),
+    _field("zarr_path", "string"),
+    _field("source_lineage_hash", "string"),
+    _field("source_eye_angle_run", "string"),
+    _field("source_eye_angle_path", "string"),
+    _field("source_eye_angle_schema_id", "string"),
+    _field("source_eye_angle_schema_version", "int64"),
+    _field("source_eye_angle_layout", "string"),
+    _field("source_eye_angle_method", "string", nullable=True),
+    _field("source_eye_angle_method_version", "string", nullable=True),
+    _field("source_binding_sha256", "string"),
+    _field("projection_contract_sha256", "string"),
     _field("source_acquisition_frame_index", "int64"),
     _field("time_seconds", "float32"),
     _field("left_eye_angle_deg", "float32"),
@@ -2240,6 +2289,18 @@ ARROW_TABLE_CONTRACTS = {
 }
 
 
+EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1 = ArrowTableContract(
+    table_name=EYE_TRACE_SAMPLES_TABLE,
+    fields=_EYE_TRACE_SAMPLES_FIELDS_V1,
+    schema_version=ARROW_TABLE_SCHEMA_VERSION,
+)
+# Superseded exact contracts that historical exports may still declare.  New
+# exports are always written with ``ARROW_TABLE_CONTRACTS``.
+HISTORICAL_ARROW_TABLE_CONTRACTS: Mapping[str, tuple[ArrowTableContract, ...]] = {
+    EYE_TRACE_SAMPLES_TABLE: (EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1,),
+}
+
+
 def arrow_contract_envelope(table_names: Sequence[str]) -> dict[str, object]:
     """Build the closed exact/inferred partition for one export manifest."""
 
@@ -2266,6 +2327,47 @@ def validate_arrow_contract_envelope(
         schema_id=ARROW_CONTRACT_ENVELOPE_SCHEMA_ID,
         schema_version=ARROW_CONTRACT_ENVELOPE_SCHEMA_VERSION,
     )
+
+
+def validate_arrow_contract_envelope_with_history(
+    value: object,
+    table_names: Sequence[str],
+) -> dict[str, ArrowTableContract]:
+    """Validate an envelope that may declare superseded exact table contracts.
+
+    Returns the exact contract each declared table was validated against: the
+    installed one, or one of ``HISTORICAL_ARROW_TABLE_CONTRACTS``.
+    """
+
+    names = tuple(table_names)
+    candidates: list[dict[str, ArrowTableContract]] = [dict(ARROW_TABLE_CONTRACTS)]
+    for name in names:
+        for historical in HISTORICAL_ARROW_TABLE_CONTRACTS.get(name, ()):
+            candidates.extend(
+                {**candidate, name: historical} for candidate in list(candidates)
+            )
+    errors: list[str] = []
+    for contracts in candidates:
+        try:
+            validate_contract_envelope(
+                value,
+                names,
+                known_table_names=tuple(TABLE_CONTRACTS),
+                contracts=contracts,
+                schema_id=ARROW_CONTRACT_ENVELOPE_SCHEMA_ID,
+                schema_version=ARROW_CONTRACT_ENVELOPE_SCHEMA_VERSION,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        return {name: contracts[name] for name in names if name in contracts}
+    raise ValueError(errors[0])
+
+
+def validate_arrow_schema_against(contract: ArrowTableContract, schema: Any) -> None:
+    """Validate one physical schema against one exact (possibly historical) contract."""
+
+    validate_exact_schema(contract, schema)
 
 
 def exact_arrow_schema(table_name: str, *, metadata: Mapping[bytes, bytes]) -> Any:
@@ -2416,6 +2518,10 @@ def validate_declared_v2_arrow_schema(
 
 
 __all__ = [
+    "EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1",
+    "HISTORICAL_ARROW_TABLE_CONTRACTS",
+    "validate_arrow_contract_envelope_with_history",
+    "validate_arrow_schema_against",
     "ARROW_CONTRACT_ENVELOPE_SCHEMA_ID",
     "ARROW_CONTRACT_ENVELOPE_SCHEMA_VERSION",
     "ARROW_CONTRACT_ENVELOPE_SCHEMA_VERSION_V1",

@@ -18,6 +18,8 @@ unchanged).  This module adds what storing it needs:
 
 from __future__ import annotations
 
+from fractions import Fraction
+import math
 from typing import Mapping, Optional
 
 import numpy as np
@@ -29,13 +31,54 @@ from fisheye.shared.eye_angle_schema import (
 )
 
 EYE_ANGLE_MEDIAN_FILTER_METHOD = "nan_aware_centered_median_frame_index_windowed"
-EYE_ANGLE_MEDIAN_FILTER_ALGORITHM_ID = "palette.eye_angle_median_filter.v1"
+# v2: the window is a duration in milliseconds; frames derive from the fps.
+EYE_ANGLE_MEDIAN_FILTER_ALGORITHM_ID = "palette.eye_angle_median_filter.v2"
 EYE_ANGLE_MEDIAN_FILTER_IMPLEMENTATION = (
     "fisheye.analysis.angle_temporal_filters.median_filter_signal"
 )
-EYE_ANGLE_MEDIAN_WINDOW = 5
-EYE_ANGLE_MEDIAN_MIN_FINITE = 3
-EYE_ANGLE_MEDIAN_WINDOW_SOURCE = "module_default"
+# Window as a duration: frames = the odd integer nearest window_ms * fps / 1000
+# (an exact tie goes to the larger odd integer), at least 3; min_finite is a
+# majority of the window.  150 ms is 5 frames at 30 fps and 15 at 100 fps.
+EYE_ANGLE_MEDIAN_WINDOW_MS = 150.0
+EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT = "module_default"
+EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_CLI = "cli_override"
+EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCES = (
+    EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
+    EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_CLI,
+)
+EYE_ANGLE_MEDIAN_MINIMUM_WINDOW_FRAMES = 3
+EYE_ANGLE_MEDIAN_FRAME_ROUNDING_RULE = (
+    "nearest_odd_integer_to_window_ms_x_fps_over_1000_ties_to_larger_minimum_3_v1"
+)
+EYE_ANGLE_MEDIAN_MIN_FINITE_RULE = "majority_window_frames_floor_half_plus_one_v1"
+
+
+def median_window_frames(window_ms: float, fps: float) -> int:
+    """Odd frame count nearest ``window_ms * fps / 1000`` (ties up), at least 3.
+
+    Computed exactly on the binary values of ``window_ms`` and ``fps`` so the
+    tie rule does not depend on floating-point rounding.
+    """
+
+    ms = float(window_ms)
+    rate = float(fps)
+    if not math.isfinite(ms) or ms <= 0.0:
+        raise ValueError("The median window must be a positive finite duration in ms.")
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError(
+            "The median window needs the run's positive finite fps to convert "
+            "milliseconds to frames."
+        )
+    exact = Fraction(ms) * Fraction(rate) / 1000
+    # Odd n = 2k + 1 nearest to exact: k = floor((exact - 1) / 2 + 1/2).
+    k = math.floor((exact - 1) / 2 + Fraction(1, 2))
+    return max(EYE_ANGLE_MEDIAN_MINIMUM_WINDOW_FRAMES, 2 * int(k) + 1)
+
+
+def median_min_finite(window_frames: int) -> int:
+    """A majority of the window: ``window_frames // 2 + 1``."""
+
+    return int(window_frames) // 2 + 1
 
 # (period_deg, range_low_deg, range_high_deg); None = no seam (filtered as
 # plain numbers).  Periods follow from the formulas in the algorithm contract:
@@ -85,6 +128,57 @@ if set(EYE_ANGLE_MEDIAN_SEAMS) != set(MEDIAN_SOURCE_ANGLE_CHANNELS):
     )
 
 
+def _median_filter_signal(
+    values: np.ndarray,
+    *,
+    window: int,
+    min_finite: int,
+    frame_index: Optional[np.ndarray],
+) -> np.ndarray:
+    """``median_filter_signal`` (unchanged), padded for short series.
+
+    ``median_filter_signal`` raises a broadcast error for a series of 2 to
+    ``window // 2 - 1`` samples (its window-stack slices disagree in length
+    when an offset exceeds the series length).  Padding with NaN samples, which
+    never count as finite, avoids that without changing any output; the
+    padding's frame indices continue the series' own strictly increasing
+    sequence.
+    """
+
+    series = np.asarray(values, dtype=np.float64)
+    length = int(series.shape[0])
+    if length >= int(window) or length < 2:
+        return median_filter_signal(
+            series,
+            window=window,
+            min_finite=min_finite,
+            keep_invalid_nan=True,
+            frame_index=frame_index,
+        )
+    pad = int(window)
+    padded = np.concatenate(
+        (np.full(pad, np.nan), series, np.full(pad, np.nan))
+    )
+    padded_frames = None
+    if frame_index is not None:
+        frames = np.asarray(frame_index, dtype=np.int64)
+        padded_frames = np.concatenate(
+            (
+                np.arange(frames[0] - pad, frames[0], dtype=np.int64),
+                frames,
+                np.arange(frames[-1] + 1, frames[-1] + 1 + pad, dtype=np.int64),
+            )
+        )
+    filtered = median_filter_signal(
+        padded,
+        window=window,
+        min_finite=min_finite,
+        keep_invalid_nan=True,
+        frame_index=padded_frames,
+    )
+    return filtered[pad : pad + length]
+
+
 def median_channel_name(source_channel: str) -> str:
     return f"{source_channel}{EYE_ANGLE_MEDIAN_SUFFIX}"
 
@@ -95,8 +189,8 @@ def periodic_median_filter_signal(
     period: float,
     low: float,
     high: float,
-    window: int = EYE_ANGLE_MEDIAN_WINDOW,
-    min_finite: int = EYE_ANGLE_MEDIAN_MIN_FINITE,
+    window: int,
+    min_finite: int,
     frame_index: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """``median_filter_signal`` for a channel defined modulo ``period``.
@@ -122,11 +216,10 @@ def periodic_median_filter_signal(
         target = sequence[0] + np.concatenate(([0.0], np.cumsum(steps)))
         turns[positions] = np.round((target - sequence) / period)
         unwrapped[positions] = sequence + turns[positions] * period
-    filtered = median_filter_signal(
+    filtered = _median_filter_signal(
         unwrapped,
         window=window,
         min_finite=min_finite,
-        keep_invalid_nan=True,
         frame_index=frame_index,
     )
     result = filtered - turns * period
@@ -143,18 +236,17 @@ def median_filter_channel(
     values: np.ndarray,
     *,
     frame_index: Optional[np.ndarray] = None,
-    window: int = EYE_ANGLE_MEDIAN_WINDOW,
-    min_finite: int = EYE_ANGLE_MEDIAN_MIN_FINITE,
+    window: int,
+    min_finite: int,
 ) -> np.ndarray:
     """Median-filter one stored channel by its declared seam rule (float32)."""
 
     seam = EYE_ANGLE_MEDIAN_SEAMS[source_channel]
     if seam is None:
-        filtered = median_filter_signal(
+        filtered = _median_filter_signal(
             np.asarray(values, dtype=np.float64),
             window=window,
             min_finite=min_finite,
-            keep_invalid_nan=True,
             frame_index=frame_index,
         )
     else:
@@ -200,6 +292,9 @@ def detection_row_filter_plan(
 def median_filter_detection_rows(
     channels: Mapping[str, np.ndarray],
     frame_indices: np.ndarray,
+    *,
+    window: int,
+    min_finite: int,
 ) -> dict[str, np.ndarray]:
     """Median-filter detection-row channels with frame-index windows."""
 
@@ -210,32 +305,73 @@ def median_filter_detection_rows(
         column = np.full(total, np.nan, dtype=np.float32)
         if rows.size:
             column[rows] = median_filter_channel(
-                name, np.asarray(values)[rows], frame_index=row_frames
+                name,
+                np.asarray(values)[rows],
+                frame_index=row_frames,
+                window=window,
+                min_finite=min_finite,
             )
         result[name] = column
     return result
 
 
-def median_filter_frame_rows(channels: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+def median_filter_frame_rows(
+    channels: Mapping[str, np.ndarray], *, window: int, min_finite: int
+) -> dict[str, np.ndarray]:
     """Median-filter video-frame channels; frame rows are consecutive frames."""
 
     return {
-        name: median_filter_channel(name, np.asarray(values))
+        name: median_filter_channel(
+            name, np.asarray(values), window=window, min_finite=min_finite
+        )
         for name, values in channels.items()
     }
 
 
-def median_filter_contract(*, window: int, window_source: str, min_finite: int) -> dict:
-    """The recorded procedure (algorithm contract block and run attribute)."""
+def median_filter_contract(
+    *,
+    window_ms: float,
+    window_ms_source: str,
+    fps: float,
+    fps_source: str,
+) -> dict:
+    """The recorded procedure (algorithm contract block and run attribute).
 
+    Every derived value (frames, min_finite) is recomputed here from the
+    recorded duration and fps, so a validator rebuilding the block from the
+    run attributes reproduces it exactly.
+    """
+
+    if window_ms_source not in EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCES:
+        raise ValueError(f"Unsupported median window source {window_ms_source!r}.")
+    window_frames = median_window_frames(window_ms, fps)
+    min_finite = median_min_finite(window_frames)
     return {
         "method": EYE_ANGLE_MEDIAN_FILTER_METHOD,
         "algorithm_id": EYE_ANGLE_MEDIAN_FILTER_ALGORITHM_ID,
         "implementation": EYE_ANGLE_MEDIAN_FILTER_IMPLEMENTATION,
-        "window": int(window),
-        "window_source": str(window_source),
-        "window_units": "frames (acquisition-frame index distance <= window // 2)",
+        "window_ms": float(window_ms),
+        "window_ms_source": str(window_ms_source),
+        "fps": float(fps),
+        "fps_source": str(fps_source),
+        "fps_definition": (
+            "the run's fps attribute: the same nominal rate that defines "
+            "time_seconds = source_acquisition_frame_index / fps for the deg/s and "
+            "deg/s2 channels"
+        ),
+        "window_frames": int(window_frames),
+        "window_frames_rule": EYE_ANGLE_MEDIAN_FRAME_ROUNDING_RULE,
+        "window_frames_formula": (
+            "odd n nearest window_ms * fps / 1000 computed exactly; a value exactly "
+            "midway between two odd integers takes the larger; n >= 3"
+        ),
+        "window_units": (
+            "frames (a sample is in the window when its acquisition-frame index is "
+            "within window_frames // 2 of the centre)"
+        ),
         "min_finite": int(min_finite),
+        "min_finite_rule": EYE_ANGLE_MEDIAN_MIN_FINITE_RULE,
+        "min_finite_formula": "window_frames // 2 + 1",
         "even_count_rule": "mean of the two middle finite values",
         "edge_policy": "window truncated at the series ends",
         "nan_rule": (
@@ -244,7 +380,7 @@ def median_filter_contract(*, window: int, window_source: str, min_finite: int) 
         ),
         "frame_gap_rule": (
             "samples are neighbours only when their frame indices differ by at most "
-            "window // 2; detection rows use support/source_acquisition_frame_index, "
+            "window_frames // 2; detection rows use support/source_acquisition_frame_index, "
             "frame rows are consecutive video frames"
         ),
         "multiple_detection_rule": (
@@ -283,10 +419,13 @@ def median_filter_contract(*, window: int, window_source: str, min_finite: int) 
 __all__ = [
     "EYE_ANGLE_MEDIAN_FILTER_ALGORITHM_ID",
     "EYE_ANGLE_MEDIAN_FILTER_METHOD",
-    "EYE_ANGLE_MEDIAN_MIN_FINITE",
+    "EYE_ANGLE_MEDIAN_FRAME_ROUNDING_RULE",
+    "EYE_ANGLE_MEDIAN_MIN_FINITE_RULE",
     "EYE_ANGLE_MEDIAN_SEAMS",
-    "EYE_ANGLE_MEDIAN_WINDOW",
-    "EYE_ANGLE_MEDIAN_WINDOW_SOURCE",
+    "EYE_ANGLE_MEDIAN_WINDOW_MS",
+    "EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCES",
+    "median_min_finite",
+    "median_window_frames",
     "detection_row_filter_plan",
     "median_channel_name",
     "median_filter_channel",
