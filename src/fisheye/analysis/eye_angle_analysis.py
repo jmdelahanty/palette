@@ -65,6 +65,9 @@ from fisheye.refinement.subject_eye_assignment import (
     EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
 )
 from fisheye.shared.eye_geometry_source import (
+    EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+    EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+    build_refined_eye_assignment_evidence,
     EYE_GEOMETRY_STAGE_REFINED_SUBJECT,
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
     EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_MODE,
@@ -4046,96 +4049,44 @@ def _resolve_refined_keypoint_diagnostic(
     return group, f"refined_keypoints_runs/{run_name}", tuple(labels), source_group, source_path
 
 
-_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR = "subject_mask_scientific_identity"
 _V6_SUPPLIED_AXIS_COORDINATE_SPACES = frozenset({"roi_pixels", "source_camera_image_px"})
 
 
-def _verified_refined_eye_assignment_method(
-    root: zarr.Group,
-    refined_run: Optional[str],
-) -> dict[str, Any]:
+def _require_v6_eye_assignment_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
     """Fail closed unless the refined eye masks used the component method.
 
     The subject-shape body frame is built from refined eye-mask centroids, so a
     keypoint-distance eye split would put keypoint jitter back into the v6
-    heading.  The method is read from the refined run's
-    ``eyes_union_assignment_summary`` and, when present, cross-checked against
-    both eye components in its scientific identity.
+    heading.  ``evidence`` is the digest-bound record from
+    ``build_refined_eye_assignment_evidence``: built from the live refined run,
+    or sealed in a version-3/4 staged subject-shape authority (which is
+    recomputed from the live run at plan and apply time).
     """
 
-    if not refined_run:
-        raise ValueError(
-            "eye_angle_analysis.v6 requires the subject-shape run to name its source "
-            "refined_subject_masks_runs/<run>; none is recorded."
-        )
-    run_path = f"refined_subject_masks_runs/{refined_run}"
-    try:
-        refined = root[run_path]
-    except KeyError:
-        refined = None
-    if not isinstance(refined, zarr.Group):
-        raise ValueError(
-            f"eye_angle_analysis.v6 cannot verify the eye assignment method: {run_path} "
-            "is not present in this archive."
-        )
-    summary = refined.attrs.get("eyes_union_assignment_summary")
-    summary_method = summary.get("assignment_method") if isinstance(summary, Mapping) else None
-    if summary_method is None:
+    run_path = str(evidence.get("refined_subject_masks_run_ref") or "").lstrip("/")
+    method = evidence.get("eyes_union_assignment_method")
+    if method is None:
         raise ValueError(
             f"eye_angle_analysis.v6 refuses {run_path}: it records no eyes_union "
             "assignment method (eyes_union_assignment_summary.assignment_method)."
         )
-    if summary_method != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD:
+    if method != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD:
         raise ValueError(
             f"eye_angle_analysis.v6 refuses {run_path}: its eye masks were assigned with "
-            f"{summary_method!r}, not {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD!r}; "
+            f"{method!r}, not {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD!r}; "
             "the subject-shape body frame would inherit keypoint-placed eye cuts."
         )
-    identity = refined.attrs.get(_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
-    identity_methods: Optional[dict[str, Any]] = None
-    identity_digest: Optional[str] = None
-    if identity is not None:
-        try:
-            sources = identity["payload"]["inference_contract"][
-                "component_sources_and_policies"
-            ]
-            identity_methods = {
-                component: sources[component].get("assignment_method")
-                for component in ("eye_left", "eye_right")
-            }
-        except (KeyError, TypeError, AttributeError) as exc:
-            raise ValueError(
-                f"eye_angle_analysis.v6 refuses {run_path}: its scientific identity "
-                "does not record the eye assignment method of both eyes."
-            ) from exc
-        if any(
-            value != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD
-            for value in identity_methods.values()
+    if evidence.get("scientific_identity_present") is True:
+        identity_methods = evidence.get("scientific_identity_eye_assignment_methods")
+        if not isinstance(identity_methods, Mapping) or any(
+            identity_methods.get(component) != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD
+            for component in ("eye_left", "eye_right")
         ):
             raise ValueError(
                 f"eye_angle_analysis.v6 refuses {run_path}: its scientific identity "
                 f"names eye assignment methods {identity_methods!r}."
             )
-        identity_digest = identity.get("digest") if isinstance(identity, Mapping) else None
-    parameters = summary.get("assignment_parameters")
-    return {
-        "refined_subject_masks_run_path": run_path,
-        "eye_assignment_method": str(summary_method),
-        "eye_assignment_parameters": (
-            _canonical_json_copy(dict(parameters)) if isinstance(parameters, Mapping) else None
-        ),
-        "verified_from": [
-            "eyes_union_assignment_summary.assignment_method",
-            *(
-                ["subject_mask_scientific_identity.component_sources_and_policies"]
-                if identity_methods is not None
-                else []
-            ),
-        ],
-        "scientific_identity_digest": (
-            str(identity_digest) if identity_digest is not None else None
-        ),
-    }
+    return _canonical_json_copy(dict(evidence))
 
 
 def _resolve_v6_body_frame_supplier(
@@ -4172,7 +4123,26 @@ def _resolve_v6_body_frame_supplier(
             f"{group_path} declares unsupported coordinate space {coordinate_space!r}; "
             "v6 needs y-down ROI or translation-only source-camera pixels."
         )
-    validity_name = "axis_valid" if "axis_valid" in body_frame else "valid"
+    authority = getattr(eye_geometry, "source_authority", None)
+    if isinstance(authority, Mapping):
+        # Canonical, candidate or staged sources carry a detached authority;
+        # v6 requires the body-frame version and takes the validity array and
+        # the eye-assignment evidence from it.
+        if authority.get("schema_version") not in (
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+        ):
+            raise ValueError(
+                "eye_angle_analysis.v6 requires a body-frame staged subject-shape "
+                f"authority; got version {authority.get('schema_version')!r}."
+            )
+        validity_name = str(authority["body_frame_validity_array"]).rsplit("/", 1)[-1]
+        evidence = authority["refined_eye_assignment_evidence"]
+    else:
+        validity_name = "axis_valid" if "axis_valid" in body_frame else "valid"
+        evidence = build_refined_eye_assignment_evidence(
+            root, eye_geometry.source_refined_subject_run
+        )
     expected = {
         "forward_axis_xy": ((row_count, 2), "f"),
         "left_axis_xy": ((row_count, 2), "f"),
@@ -4190,9 +4160,7 @@ def _resolve_v6_body_frame_supplier(
                 f"eye_angle_analysis.v6 requires {group_path}/{name} with shape "
                 f"{shape} and dtype kind {kind!r} aligned to the eye rows."
             )
-    assignment = _verified_refined_eye_assignment_method(
-        root, eye_geometry.source_refined_subject_run
-    )
+    assignment = _require_v6_eye_assignment_evidence(evidence)
     return {
         "recipe": EYE_ANGLE_V6_BODY_FRAME_RECIPE,
         "estimator": EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR,
@@ -4270,6 +4238,7 @@ def _resolve_eye_angle_inputs(
             _completed_ineligible_subject_shape_candidate
         ),
         _verify_staged_payload=_verify_staged_payload,
+        _include_body_frame_authority=(method_version == EYE_ANGLE_METHOD_VERSION_V6),
     )
     if diagnostic_run is None:
         (
@@ -4448,6 +4417,44 @@ def _context_receipt_schema_version(context: EyeAngleInputContext) -> int:
         if context.method_version == EYE_ANGLE_METHOD_VERSION_V5
         else EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
     )
+
+
+def _v6_body_frame_authority_entries(
+    context: EyeAngleInputContext,
+) -> dict[str, Mapping[str, Any]]:
+    """Map each v6 body-frame logical input to its staged-authority entry."""
+
+    authority = getattr(context.eye_geometry, "source_authority", None)
+    allowed = authority.get("allowed_arrays") if isinstance(authority, Mapping) else None
+    if (
+        not isinstance(allowed, Mapping)
+        or authority.get("schema_version")
+        not in (
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+        )
+    ):
+        raise ValueError(
+            "eye_angle_analysis.v6 staged integrity requires a body-frame "
+            "subject-shape authority binding the body-frame arrays."
+        )
+    prefix = f"{context.eye_geometry.group_path}/"
+    entries: dict[str, Mapping[str, Any]] = {}
+    for name, (node, path, dtype, _assembly) in _v6_body_frame_sources(context).items():
+        relative = path[len(prefix):]
+        declared = allowed.get(relative)
+        if not isinstance(declared, Mapping):
+            raise ValueError(
+                f"Body-frame authority does not bind {relative!r} for {name!r}."
+            )
+        if np.dtype(node.dtype) != np.dtype(dtype):
+            raise ValueError(
+                f"Body-frame source {relative!r} has dtype {np.dtype(node.dtype)!s}; "
+                f"v6 staged integrity requires {np.dtype(dtype)!s} so its receipt "
+                "digest equals the authority digest."
+            )
+        entries[name] = declared
+    return entries
 
 
 def _v6_body_frame_sources(
@@ -5071,6 +5078,21 @@ def _verify_receipt_geometry_payloads(
             )
 
 
+def _verify_receipt_body_frame_payloads(
+    context: EyeAngleInputContext,
+    parts: Mapping[str, Sequence[np.ndarray]],
+) -> None:
+    """v6: full body-frame snapshots must equal the staged authority digests."""
+
+    for name, declared in _v6_body_frame_authority_entries(context).items():
+        values = np.concatenate(tuple(parts[name]), axis=0) if parts[name] else None
+        if values is None or array_values_sha256(values) != declared.get("content_sha256"):
+            raise ValueError(
+                f"Staged eye-angle snapshot for {name!r} differs from its verified "
+                "body-frame subject-shape authority."
+            )
+
+
 def _build_staged_eye_angle_input_integrity_receipt(
     context: EyeAngleInputContext,
     *,
@@ -5303,6 +5325,13 @@ def _build_staged_eye_angle_input_integrity_receipt(
                 f"Eye-angle receipt snapshot for {relative_path!r} differs from "
                 "its canonical subject-shape authority."
             )
+    if receipt_schema_version != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION:
+        for name, declared in _v6_body_frame_authority_entries(context).items():
+            if accumulators[name].full_digest() != declared.get("content_sha256"):
+                raise ValueError(
+                    f"Eye-angle receipt snapshot for {name!r} differs from its "
+                    "body-frame subject-shape authority."
+                )
 
     body = {
         "schema_id": EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_ID,
@@ -5900,6 +5929,11 @@ def _validate_staged_eye_angle_input_integrity_receipt(
             "left_success": [],
             "right_success": [],
         }
+        body_frame_parts: dict[str, list[np.ndarray]] = (
+            {name: [] for name in _EYE_ANGLE_V6_BODY_FRAME_LOGICAL_INPUTS}
+            if context.method_version != EYE_ANGLE_METHOD_VERSION_V5
+            else {}
+        )
         for chunk in canonical["chunks"]:
             snapshot = _load_eye_angle_chunk_input_snapshot(
                 context,
@@ -5911,7 +5945,11 @@ def _validate_staged_eye_angle_input_integrity_receipt(
             geometry_parts["right_params"].append(snapshot.ellipse_params[:, 1, ...])
             geometry_parts["left_success"].append(snapshot.ellipse_success[:, 0, ...])
             geometry_parts["right_success"].append(snapshot.ellipse_success[:, 1, ...])
+            for name in body_frame_parts:
+                body_frame_parts[name].append(getattr(snapshot, name))
         _verify_receipt_geometry_payloads(context, geometry_parts)
+        if body_frame_parts:
+            _verify_receipt_body_frame_payloads(context, body_frame_parts)
     return canonical
 
 

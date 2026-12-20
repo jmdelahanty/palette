@@ -69,6 +69,29 @@ EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION = 2
 EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCOPE = (
     "eye_geometry_exact_digest_bound_completed_ineligible_candidate_subset_only"
 )
+# Versions 3 and 4 are versions 1 and 2 plus the subject-shape body-frame
+# axes/validity and digest-bound evidence of the refined run's eye-assignment
+# method.  They are minted only for eye_angle_analysis.v6; versions 1 and 2
+# are unchanged and remain the only versions a v5 consumer accepts.
+EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION = 3
+EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION = 4
+_CANDIDATE_AUTHORITY_SCHEMA_VERSIONS = frozenset(
+    {
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+    }
+)
+_BODY_FRAME_AUTHORITY_SCHEMA_VERSIONS = frozenset(
+    {
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+    }
+)
+REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID = (
+    "palette.eye_geometry_refined_eye_assignment_evidence"
+)
+REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION = 1
+_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR = "subject_mask_scientific_identity"
 EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_ADMISSION_SCHEMA_ID = (
     "palette.eye_geometry_completed_ineligible_subject_shape_admission"
 )
@@ -93,6 +116,15 @@ _SUBJECT_SHAPE_ELLIPSE_PATHS = (
     "components/eye_right/ellipse_params",
 )
 _SUBJECT_SHAPE_EYE_SEPARATION_PATH = "relations/eye_pair/separation_px"
+_SUBJECT_SHAPE_BODY_FRAME_AXIS_PATHS = (
+    "body_frame/forward_axis_xy",
+    "body_frame/left_axis_xy",
+)
+# Canonical runs seal ``axis_valid``; ``valid`` is the historical alias.
+_SUBJECT_SHAPE_BODY_FRAME_VALIDITY_PATHS = (
+    "body_frame/axis_valid",
+    "body_frame/valid",
+)
 _SUBJECT_SHAPE_SOURCE_CONTRACT_ATTR_NAMES = (
     "schema_id",
     "schema_version",
@@ -678,14 +710,138 @@ def resolve_subject_shape_assignment_keypoint_authority_pointer(
     )
 
 
+def build_refined_eye_assignment_evidence(
+    root: Any,
+    refined_run: Optional[str],
+) -> dict[str, Any]:
+    """Return digest-bound evidence of a refined run's eye-assignment method.
+
+    The evidence records what the refined run itself declares (its
+    ``eyes_union_assignment_summary`` and, when present, the per-eye
+    assignment methods inside its scientific identity) with a digest of the
+    exact summary JSON.  It applies no policy; consumers decide which methods
+    they accept.  It is sealed into the version-3/4 staged subject-shape
+    authority and recomputed from the live archive wherever the refined run is
+    available, so a staged copy cannot substitute an unverified claim.
+    """
+
+    name = _normalize_text(refined_run)
+    if name is None:
+        raise ValueError(
+            "The subject-shape run names no source refined_subject_masks_runs/<run>; "
+            "its eye-assignment method cannot be verified."
+        )
+    path = f"{EYE_GEOMETRY_STAGE_REFINED_SUBJECT}/{name}"
+    group = _group_get(root, path)
+    if group is None or not hasattr(group, "attrs"):
+        raise ValueError(
+            f"Cannot verify the eye assignment method: {path} is not present in "
+            "this archive."
+        )
+    summary = group.attrs.get("eyes_union_assignment_summary")
+    summary_json = _canonical_json_copy(dict(summary)) if isinstance(summary, Mapping) else None
+    method = summary_json.get("assignment_method") if summary_json is not None else None
+    parameters = summary_json.get("assignment_parameters") if summary_json is not None else None
+    identity = group.attrs.get(_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
+    identity_methods: Optional[dict[str, Any]] = None
+    identity_digest: Optional[str] = None
+    if isinstance(identity, Mapping):
+        identity_digest = _normalize_text(identity.get("digest"))
+        try:
+            sources = identity["payload"]["inference_contract"][
+                "component_sources_and_policies"
+            ]
+            identity_methods = {
+                component: _normalize_text(sources[component].get("assignment_method"))
+                for component in EYE_COMPONENTS
+            }
+        except (KeyError, TypeError, AttributeError):
+            identity_methods = {component: None for component in EYE_COMPONENTS}
+    record = {
+        "schema_id": REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID,
+        "schema_version": REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION,
+        "refined_subject_masks_run_ref": f"/{path}",
+        "eyes_union_assignment_summary_sha256": (
+            _canonical_sha256(summary_json) if summary_json is not None else None
+        ),
+        "eyes_union_assignment_method": (
+            str(method) if isinstance(method, str) else None
+        ),
+        "eyes_union_assignment_parameters": (
+            _canonical_json_copy(parameters) if isinstance(parameters, Mapping) else None
+        ),
+        "scientific_identity_present": isinstance(identity, Mapping),
+        "scientific_identity_digest": identity_digest,
+        "scientific_identity_eye_assignment_methods": identity_methods,
+    }
+    return {**record, "record_sha256": _canonical_sha256(record)}
+
+
+def _validated_refined_eye_assignment_evidence(
+    value: Any,
+    *,
+    expected_refined_run: Optional[str],
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("Staged refined eye-assignment evidence is absent.")
+    canonical = _canonical_json_copy(dict(value))
+    digest = canonical.pop("record_sha256", None)
+    fields = {
+        "schema_id",
+        "schema_version",
+        "refined_subject_masks_run_ref",
+        "eyes_union_assignment_summary_sha256",
+        "eyes_union_assignment_method",
+        "eyes_union_assignment_parameters",
+        "scientific_identity_present",
+        "scientific_identity_digest",
+        "scientific_identity_eye_assignment_methods",
+    }
+    expected_ref = (
+        f"/{EYE_GEOMETRY_STAGE_REFINED_SUBJECT}/{expected_refined_run}"
+        if _normalize_text(expected_refined_run)
+        else None
+    )
+    if (
+        set(canonical) != fields
+        or canonical.get("schema_id") != REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID
+        or canonical.get("schema_version")
+        != REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION
+        or not _is_sha256(digest)
+        or digest != _canonical_sha256(canonical)
+        or expected_ref is None
+        or canonical.get("refined_subject_masks_run_ref") != expected_ref
+        or type(canonical.get("scientific_identity_present")) is not bool
+    ):
+        raise ValueError(
+            "Staged refined eye-assignment evidence is malformed, stale, or names "
+            "another refined run."
+        )
+    return {**canonical, "record_sha256": str(digest)}
+
+
+def _body_frame_validity_path(group: Any) -> str:
+    for relative_ref in _SUBJECT_SHAPE_BODY_FRAME_VALIDITY_PATHS:
+        if _group_get(group, relative_ref) is not None:
+            return relative_ref
+    raise ValueError("Subject-shape body_frame has no axis validity array.")
+
+
 def _build_staged_subject_shape_authority(
     group: Any,
     *,
     run_name: str,
     publication: BoundSubjectShapeCoordinatePublication,
     candidate_admission: Optional[Mapping[str, Any]] = None,
+    refined_eye_assignment_evidence: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Build a detached receipt from one already verified canonical publication."""
+    """Build a detached receipt from one already verified canonical publication.
+
+    With ``refined_eye_assignment_evidence`` the receipt is version 3 (or 4
+    for an admitted candidate): it also admits the body-frame axes and
+    validity and seals the evidence.  Without it, versions 1/2 are built
+    exactly as before.
+    """
 
     run_path = f"{EYE_GEOMETRY_STAGE_SUBJECT_SHAPE}/{run_name}"
     if publication.run_path != run_path:
@@ -712,8 +868,15 @@ def _build_staged_subject_shape_authority(
             "Canonical subject-shape publication lacks a closed array manifest."
         )
 
+    body_frame = refined_eye_assignment_evidence is not None
+    body_frame_paths: tuple[str, ...] = ()
+    if body_frame:
+        body_frame_paths = (
+            *_SUBJECT_SHAPE_BODY_FRAME_AXIS_PATHS,
+            _body_frame_validity_path(group),
+        )
     allowed_arrays: dict[str, Any] = {}
-    for relative_ref in _SUBJECT_SHAPE_EYE_ARRAY_PATHS:
+    for relative_ref in (*_SUBJECT_SHAPE_EYE_ARRAY_PATHS, *body_frame_paths):
         node = _group_get(group, relative_ref)
         manifest_entry = manifest_arrays.get(relative_ref)
         if node is None or not isinstance(manifest_entry, Mapping):
@@ -751,6 +914,23 @@ def _build_staged_subject_shape_authority(
             "record_ref": f"/{expected_path}@{COORDINATE_DESCRIPTOR_ATTR}",
             "descriptor_sha256": binding.descriptor.digest(),
         }
+    body_frame_descriptors: dict[str, Any] = {}
+    for relative_ref in _SUBJECT_SHAPE_BODY_FRAME_AXIS_PATHS if body_frame else ():
+        binding = publication.descriptors.get(relative_ref)
+        if binding is None:
+            raise ValueError(
+                "Canonical subject-shape publication lacks body-frame coordinate "
+                f"descriptor {relative_ref!r}."
+            )
+        expected_path = f"{run_path}/{relative_ref}"
+        if canonical_node_path(binding.coordinate_node) != expected_path:
+            raise ValueError(
+                f"Body-frame coordinate descriptor {relative_ref!r} binds another array."
+            )
+        body_frame_descriptors[relative_ref] = {
+            "record_ref": f"/{expected_path}@{COORDINATE_DESCRIPTOR_ATTR}",
+            "descriptor_sha256": binding.descriptor.digest(),
+        }
 
     separation = publication.require_scalar_surface(
         _SUBJECT_SHAPE_EYE_SEPARATION_PATH,
@@ -768,13 +948,21 @@ def _build_staged_subject_shape_authority(
         publication
     )
 
-    record = {
-        "schema_id": EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_ID,
-        "schema_version": (
+    if body_frame:
+        schema_version = (
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION
+            if canonical_candidate_admission is None
+            else EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION
+        )
+    else:
+        schema_version = (
             EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_VERSION
             if canonical_candidate_admission is None
             else EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION
-        ),
+        )
+    record = {
+        "schema_id": EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_ID,
+        "schema_version": schema_version,
         "authority_scope": (
             EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCOPE
             if canonical_candidate_admission is None
@@ -802,6 +990,17 @@ def _build_staged_subject_shape_authority(
     }
     if canonical_candidate_admission is not None:
         record["candidate_admission"] = canonical_candidate_admission
+    if body_frame:
+        record["canonical_publication"]["body_frame_axis_descriptors"] = (
+            body_frame_descriptors
+        )
+        record["body_frame_validity_array"] = body_frame_paths[-1]
+        record["refined_eye_assignment_evidence"] = _validated_refined_eye_assignment_evidence(
+            refined_eye_assignment_evidence,
+            expected_refined_run=_normalize_text(
+                group.attrs.get("source_refined_subject_masks_run")
+            ),
+        )
     return {
         **record,
         "record_sha256": _canonical_sha256(record),
@@ -902,13 +1101,16 @@ def _validated_staged_subject_shape_authority(
         "normal_reader_authority",
     }
     schema_version = canonical.get("schema_version")
-    candidate_authority = (
-        schema_version
-        == EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION
-    )
+    candidate_authority = schema_version in _CANDIDATE_AUTHORITY_SCHEMA_VERSIONS
+    body_frame_authority = schema_version in _BODY_FRAME_AUTHORITY_SCHEMA_VERSIONS
     expected_fields = (
         base_fields | {"candidate_admission"} if candidate_authority else base_fields
     )
+    if body_frame_authority:
+        expected_fields = expected_fields | {
+            "body_frame_validity_array",
+            "refined_eye_assignment_evidence",
+        }
     if set(canonical) != expected_fields:
         raise ValueError("Staged subject-shape authority fields are not exact.")
     if not _is_sha256(digest) or digest != _canonical_sha256(canonical):
@@ -921,6 +1123,8 @@ def _validated_staged_subject_shape_authority(
     if type(schema_version) is not int or schema_version not in {
         EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_VERSION,
         EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
     }:
         raise ValueError("Unsupported staged subject-shape authority schema version.")
     expected_scope = (
@@ -966,6 +1170,8 @@ def _validated_staged_subject_shape_authority(
         "separation_scalar_surface",
         "assignment_keypoint_authority",
     }
+    if body_frame_authority:
+        publication_fields = publication_fields | {"body_frame_axis_descriptors"}
     if not isinstance(publication, Mapping) or set(publication) != publication_fields:
         raise ValueError(
             "Staged authority lacks exact canonical-publication proof fields."
@@ -1051,24 +1257,55 @@ def _validated_staged_subject_shape_authority(
             "Staged subject-shape assignment-keypoint authority pointer is invalid."
         )
 
+    body_frame_proofs: Mapping[str, Any] = {}
+    allowed_paths: tuple[str, ...] = _SUBJECT_SHAPE_EYE_ARRAY_PATHS
+    if body_frame_authority:
+        validity_ref = canonical.get("body_frame_validity_array")
+        if validity_ref not in _SUBJECT_SHAPE_BODY_FRAME_VALIDITY_PATHS:
+            raise ValueError("Staged body-frame validity array is unsupported.")
+        allowed_paths = (
+            *_SUBJECT_SHAPE_EYE_ARRAY_PATHS,
+            *_SUBJECT_SHAPE_BODY_FRAME_AXIS_PATHS,
+            str(validity_ref),
+        )
+        body_frame_proofs = publication.get("body_frame_axis_descriptors")
+        if not isinstance(body_frame_proofs, Mapping) or set(body_frame_proofs) != set(
+            _SUBJECT_SHAPE_BODY_FRAME_AXIS_PATHS
+        ):
+            raise ValueError("Staged authority lacks exact body-frame descriptor proofs.")
+        for relative_ref in _SUBJECT_SHAPE_BODY_FRAME_AXIS_PATHS:
+            proof = body_frame_proofs.get(relative_ref)
+            if (
+                not isinstance(proof, Mapping)
+                or set(proof) != {"record_ref", "descriptor_sha256"}
+                or proof.get("record_ref")
+                != f"/{run_path}/{relative_ref}@{COORDINATE_DESCRIPTOR_ATTR}"
+                or not _is_sha256(proof.get("descriptor_sha256"))
+            ):
+                raise ValueError(
+                    f"Staged body-frame descriptor proof for {relative_ref!r} is invalid."
+                )
+        _validated_refined_eye_assignment_evidence(
+            canonical.get("refined_eye_assignment_evidence"),
+            expected_refined_run=attrs.get("source_refined_subject_masks_run"),
+        )
+
     allowed = canonical.get("allowed_arrays")
-    if not isinstance(allowed, Mapping) or set(allowed) != set(
-        _SUBJECT_SHAPE_EYE_ARRAY_PATHS
-    ):
+    if not isinstance(allowed, Mapping) or set(allowed) != set(allowed_paths):
         raise ValueError(
             "Staged subject-shape authority has missing or unsupported arrays."
         )
     if require_closed_inventory:
         observed_inventory = set(_iter_descendant_array_paths(group))
-        if observed_inventory != set(_SUBJECT_SHAPE_EYE_ARRAY_PATHS):
-            missing = sorted(set(_SUBJECT_SHAPE_EYE_ARRAY_PATHS) - observed_inventory)
-            extra = sorted(observed_inventory - set(_SUBJECT_SHAPE_EYE_ARRAY_PATHS))
+        if observed_inventory != set(allowed_paths):
+            missing = sorted(set(allowed_paths) - observed_inventory)
+            extra = sorted(observed_inventory - set(allowed_paths))
             raise ValueError(
                 "Staged subject-shape subset has a noncanonical array inventory: "
                 f"missing={missing!r}, extra={extra!r}."
             )
 
-    for relative_ref in _SUBJECT_SHAPE_EYE_ARRAY_PATHS:
+    for relative_ref in allowed_paths:
         declared = allowed.get(relative_ref)
         node = _group_get(group, relative_ref)
         if not isinstance(declared, Mapping) or node is None:
@@ -1097,6 +1334,14 @@ def _validated_staged_subject_shape_authority(
                 node,
                 relative_ref=relative_ref,
                 proof=ellipse_proofs[relative_ref],
+                row_identity_ref=str(publication["row_identity_ref"]),
+                row_identity_sha256=str(publication["row_identity_sha256"]),
+            )
+        elif relative_ref in body_frame_proofs:
+            _validate_descriptor_metadata(
+                node,
+                relative_ref=relative_ref,
+                proof=body_frame_proofs[relative_ref],
                 row_identity_ref=str(publication["row_identity_ref"]),
                 row_identity_sha256=str(publication["row_identity_sha256"]),
             )
@@ -1651,6 +1896,7 @@ def _build_subject_shape_source(
     source_authority: Optional[Mapping[str, Any]] = None,
     source_authority_mode: str = "canonical_publication",
     candidate_admission: Optional[Mapping[str, Any]] = None,
+    refined_eye_assignment_evidence: Optional[Mapping[str, Any]] = None,
 ) -> EyeGeometrySource:
     if not _has_subject_shape_eye_geometry(group):
         raise ValueError(
@@ -1674,6 +1920,7 @@ def _build_subject_shape_source(
             run_name=run_name,
             publication=publication,
             candidate_admission=candidate_admission,
+            refined_eye_assignment_evidence=refined_eye_assignment_evidence,
         )
     return EyeGeometrySource(
         stage_group=EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
@@ -1751,6 +1998,15 @@ def validate_staged_subject_shape_eye_geometry_authority(
         raise ValueError(
             "Subject-shape publication metadata proof is not process-sealed."
         )
+    if authority_record["schema_version"] in _BODY_FRAME_AUTHORITY_SCHEMA_VERSIONS:
+        live_evidence = build_refined_eye_assignment_evidence(
+            root, group.attrs.get("source_refined_subject_masks_run")
+        )
+        if live_evidence != authority_record["refined_eye_assignment_evidence"]:
+            raise ValueError(
+                "Staged refined eye-assignment evidence differs from the live "
+                "refined run it names."
+            )
     canonical_publication = authority_record["canonical_publication"]
     if (
         metadata_proof.run_path != path
@@ -1777,8 +2033,15 @@ def resolve_eye_geometry_source(
     _staged_subject_shape_authority: Optional[Mapping[str, Any]] = None,
     _completed_ineligible_subject_shape_candidate: Optional[Mapping[str, Any]] = None,
     _verify_staged_payload: bool = True,
+    _include_body_frame_authority: bool = False,
 ) -> EyeGeometrySource:
     """Resolve the active eye geometry source.
+
+    ``_include_body_frame_authority`` (eye_angle_analysis.v6 only) makes the
+    detached subject-shape authority version 3/4: it additionally binds the
+    body-frame axes/validity and the refined run's eye-assignment evidence.
+    In staged mode it requires a version 3/4 authority; without it a 3/4
+    authority is refused, so v5 and v6 never read each other's subsets.
 
     Subject-shape and refined-subject normal reads both require strict
     canonical publication reloads. Historical refined-subject geometry is
@@ -1817,6 +2080,20 @@ def resolve_eye_geometry_source(
             authority=_staged_subject_shape_authority,
             verify_payload=_verify_staged_payload,
         )
+        body_frame_version = (
+            authority["schema_version"] in _BODY_FRAME_AUTHORITY_SCHEMA_VERSIONS
+        )
+        if body_frame_version != bool(_include_body_frame_authority):
+            raise ValueError(
+                f"Staged subject-shape authority version {authority['schema_version']} "
+                + (
+                    "lacks the body-frame and eye-assignment evidence required by "
+                    "eye_angle_analysis.v6."
+                    if _include_body_frame_authority
+                    else "is a body-frame (eye_angle_analysis.v6) authority and "
+                    "cannot drive a request without body-frame inputs."
+                )
+            )
         if not _has_subject_shape_eye_geometry(group):
             raise ValueError(f"{path} is missing staged subject-shape eye geometry.")
         return _build_subject_shape_source(
@@ -1854,6 +2131,13 @@ def resolve_eye_geometry_source(
             publication=publication,
             source_authority_mode=(EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_MODE),
             candidate_admission=candidate_admission,
+            refined_eye_assignment_evidence=(
+                build_refined_eye_assignment_evidence(
+                    root, group.attrs.get("source_refined_subject_masks_run")
+                )
+                if _include_body_frame_authority
+                else None
+            ),
         )
 
     if subject_shape_run:
@@ -1865,6 +2149,14 @@ def resolve_eye_geometry_source(
             run_name,
             group,
             publication=publication,
+            refined_eye_assignment_evidence=(
+                build_refined_eye_assignment_evidence(
+                    root, group.attrs.get("source_refined_subject_masks_run")
+                )
+                if _include_body_frame_authority
+                and _publication_supports_eye_authority(publication)
+                else None
+            ),
         )
 
     if refined_subject_run:
@@ -1954,7 +2246,12 @@ __all__ = [
     "EyeGeometrySource",
     "MaskStoreChannelSelectionArray",
     "StackedComponentArray",
+    "EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION",
+    "EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION",
+    "REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID",
+    "REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION",
     "build_completed_ineligible_subject_shape_candidate_admission",
+    "build_refined_eye_assignment_evidence",
     "resolve_eye_geometry_source",
     "resolve_source_keypoints_run_for_eye_geometry",
     "resolve_subject_shape_assignment_keypoint_authority_pointer",

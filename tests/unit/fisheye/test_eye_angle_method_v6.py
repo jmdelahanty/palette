@@ -389,7 +389,10 @@ def test_v6_run_uses_supplied_frame_and_flags_fallback(
     assert body_frame_attrs["body_frame_coordinate_space"] == "roi_pixels"
     source = attrs["eye_angle_source_contracts"]["body_frame"]
     assert source["recipe"] == "subject_shape_body_frame_with_keypoint_fallback_v1"
-    assert source["source_eye_assignment"]["eye_assignment_method"] == COMPONENT_METHOD
+    assert source["source_eye_assignment"]["eyes_union_assignment_method"] == COMPONENT_METHOD
+    assert source["source_eye_assignment"]["refined_subject_masks_run_ref"] == (
+        "/refined_subject_masks_runs/refined_001"
+    )
     assert source["axis_validity_path"].endswith("body_frame/valid")
     algorithm = attrs["eye_angle_algorithm_contract"]
     assert algorithm["method_version"] == V6
@@ -487,18 +490,10 @@ def test_v5_default_ignores_body_frame_and_refined_assignment(tmp_path, monkeypa
 
 
 def _receipt_contexts(tmp_path: Path, monkeypatch, *, rows: int = 11):
-    from tests.unit.fisheye import test_eye_angle_materializer as tm
+    from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 
     source = tmp_path / "source.zarr"
-    tm._build_source(source, rows=rows)
-    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
-    valid = np.ones(rows, dtype=bool)
-    valid[[2, 7]] = False
-    _add_subject_shape_body_frame(
-        root["analysis/subject_shape_runs/shape_1"], rows=rows, valid=valid
-    )
-    _add_refined_run(root, "refined_masks_1", method=COMPONENT_METHOD)
-    tm._accept_synthetic_subject_shape_publication(monkeypatch, source)
+    tmv6.build_v6_source(monkeypatch, source, rows=rows)
     root = zarr.open_group(str(source), mode="r", use_consolidated=False)
 
     def resolve(method_version: str):
@@ -530,7 +525,7 @@ def test_v2_receipt_admits_v6_and_v1_receipt_is_refused(tmp_path, monkeypatch) -
         eye_angle_analysis._EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6
     )
     assert v2["logical_inputs"]["body_frame_axis_valid"]["source_array_refs"] == [
-        "analysis/subject_shape_runs/shape_1/body_frame/valid"
+        "analysis/subject_shape_runs/shape_1/body_frame/axis_valid"
     ]
     assert all(chunk["schema_version"] == 2 for chunk in v2["chunks"])
     # Each receipt validates for its own method and only for it.
