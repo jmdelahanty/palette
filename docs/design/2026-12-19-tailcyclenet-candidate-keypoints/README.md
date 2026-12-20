@@ -263,6 +263,11 @@ pixels (section 2). The design keeps that difference outside the training zarr a
   palette-training-data builds for new recordings included, are decoded from the original crop video by the
   contract's own path, with the observed container range recorded as it is. Nothing in this design writes, rewrites
   or re-stamps `roi_images`, `roi_pixel_contract` or `roi_pixel_contract_name`.
+- **PyAV belongs only to the TailCycleNet environment.** It is TailCycleNet's decoder, and the job's frame-check
+  script uses it there so that the check sees exactly what the model saw. Palette never decodes video with PyAV: no
+  Palette module imports it and `pyproject.toml` does not list it. Contract pixels come only from PyNvVideoCodec's Y
+  plane (`pynvvc_luma`). The Palette import decodes no video at all; it stretches the stored `roi_images`
+  arithmetically, in memory, for the comparison.
 - **The retagged copy never leaves job scratch.** It is a model-input artifact. It is not a recording video, so it is
   never a `source_video_path`, a crop source, a registry path or an input to any Palette materializer, and it is
   deleted with the scratch directory. The receipt records it only by its sha256 and the command that made it. Every
@@ -335,6 +340,14 @@ pixels (section 2). The design keeps that difference outside the training zarr a
      and the registry's `video_path` is NULL for them. The plan step takes the video path from the crop run's own
      attributes, never from a folder convention.
    - Crops from 2026-11-20 on are lossy (QP29). Running the model on them is a separate question, not in this batch.
+   - **Frames where the fish moves (Jeremy, 2026-12-19: "that is where my models struggle").** Sampling oversamples
+     movement and keeps some still frames for coverage. Unified recordings have no analytics runs, so motion comes
+     from Orange's per-frame realtime detection in `cams/acquisition/Cam<serial>_crop_meta.csv` (`detection_x/y/w/h`,
+     `has_detection`, `crop_video_frame_index`): the displacement of the detection centre over a few frames. Raw
+     centre speed has a noise floor (about 1.6 mm/s for the offline centroid), and a fish can bend its tail without
+     moving its centre, so the score and the still/moving split are palette-training-data's to set and record in the
+     base's sampling provenance.
+     - The ±16-frame prediction context means moving frames are seen through their whole bout, not one frame alone.
 
 Production analysis runs (a TailCycleNet producer feeding the v2 finalizer, a model-family registry field, 19-point
 anatomy-profile bindings, upm-bm39's candidate design) are a later design.
@@ -360,5 +373,7 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
   copy, and the frame check allows 1 grey level on those copies.
 - 2026-12-19: Jeremy: training zarrs must never carry incorrect pixel information. Added section 4.1: contract pixels
   only in zarrs, the retagged copy confined to scratch, and the model's off-contract input declared on the candidate run.
+- 2026-12-19: Jeremy: PyAV stays in the TailCycleNet environment (line added to 4.1). New training zarrs should
+  oversample frames where the fish moves, because that is where his models struggle (step 6).
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
