@@ -10,7 +10,6 @@ that bundle through a single root authority envelope.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 from pathlib import Path
 import time
@@ -38,6 +37,7 @@ from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_COMPOSABLE_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_CORE_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    read_persisted_subject_mask_core_source_receipt,
     validate_persisted_subject_mask_core_publication,
     validate_receipt_bound_persisted_subject_mask_core_publication,
     validate_subject_mask_core_run_manifest,
@@ -961,49 +961,8 @@ def _persisted_core_producer_evidence(
     archive: Path,
     manifest: Mapping[str, Any],
 ) -> dict[str, Any]:
-    payload = manifest.get("payload")
-    source = payload.get("source") if isinstance(payload, Mapping) else None
-    binding = source.get("validation_receipt") if isinstance(source, Mapping) else None
-    if not isinstance(binding, Mapping) or set(binding) != {
-        "schema_id",
-        "schema_version",
-        "payload_digest",
-        "relative_path",
-        "document_sha256",
-        "storage",
-        "semantic_unit_count",
-        "array_count",
-    }:
-        raise ValueError("Coordinate core source-receipt binding is invalid.")
-    relative = str(binding.get("relative_path") or "")
-    relative_path = Path(relative)
-    if (
-        binding.get("storage") != "strict_json_sidecar_v1"
-        or relative_path.is_absolute()
-        or ".." in relative_path.parts
-    ):
-        raise ValueError("Coordinate core source-receipt path is unsafe.")
-    receipt_bytes = (archive / relative_path).read_bytes()
-    if hashlib.sha256(receipt_bytes).hexdigest() != binding.get("document_sha256"):
-        raise ValueError("Coordinate core source-receipt document changed.")
-    receipt = json.loads(receipt_bytes)
-    receipt_payload = receipt.get("payload") if isinstance(receipt, Mapping) else None
-    if (
-        not isinstance(receipt_payload, Mapping)
-        or receipt.get("payload_digest") != binding.get("payload_digest")
-        or receipt.get("payload_digest") != canonical_json_sha256(receipt_payload)
-    ):
-        raise ValueError("Coordinate core source-receipt payload changed.")
-    semantic_coverage = receipt_payload.get("semantic_coverage")
-    arrays = receipt_payload.get("arrays")
-    if (
-        not isinstance(semantic_coverage, Mapping)
-        or binding.get("semantic_unit_count") != semantic_coverage.get("unit_count")
-        or not isinstance(arrays, Mapping)
-        or binding.get("array_count") != len(arrays)
-    ):
-        raise ValueError("Coordinate core source-receipt summary changed.")
-    evidence = receipt_payload.get("producer_evidence")
+    receipt = read_persisted_subject_mask_core_source_receipt(archive, manifest)
+    evidence = receipt["payload"].get("producer_evidence")
     if not isinstance(evidence, dict):
         raise ValueError("Coordinate core producer evidence is absent.")
     return evidence

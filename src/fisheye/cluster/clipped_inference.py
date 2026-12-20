@@ -98,6 +98,10 @@ from fisheye.cluster.native_detection_authority import (
     resolve_clipped_recording_indexes,
     validate_recording_frame_index,
 )
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.registry.db import Registry
 from fisheye.registry.model_resolution import (
     load_candidates,
@@ -185,6 +189,14 @@ def _extend_receipt_composed_subject_mask_publish_command(
     )
     for clip in clips:
         command.extend(["--refined-package", str(clip["package_path"])])
+
+
+def _eye_assignment_package_args(eye_assignment_method: str) -> list[str]:
+    """Clip-package finalizer arguments for a non-default eye assignment."""
+
+    if eye_assignment_method == EYES_UNION_ASSIGNMENT_METHOD:
+        return []
+    return ["--eye-assignment-method", str(eye_assignment_method)]
 
 
 def assignment_keypoint_binding(target: Mapping[str, Any]) -> tuple[str, str]:
@@ -288,6 +300,9 @@ class ClippedInferencePlan:
     lsf_workflow: LsfWorkflow
     subject_mask_bundle_activation: bool = False
     canonical_keypoints_from_hybrid_provider: Mapping[str, Any] | None = None
+    # Recorded in plan.json only when non-default, so default plans are
+    # byte-identical to plans made before the option existed.
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
 
     def to_json(self) -> dict[str, Any]:
         payload = self._to_json()
@@ -306,6 +321,8 @@ class ClippedInferencePlan:
                 "actor_kind": "planner_job",
                 "plan_id": self.workflow_id,
             }
+        if self.eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD:
+            payload["eye_assignment_method"] = self.eye_assignment_method
         return payload
 
     def _to_json(self) -> dict[str, Any]:
@@ -1336,6 +1353,7 @@ def _build_downstream_target_pipeline(
     required_artifacts: tuple[str, ...],
     activate_subject_mask_bundle: bool = False,
     keypoint_model_input_runtime: PoseModelInputRuntimePlan | None = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> _DownstreamTargetPipeline:
     """Compose downstream analysis from one exact recording-level refined run."""
 
@@ -1901,6 +1919,7 @@ def _build_downstream_target_pipeline(
             "--no-write-component-contours",
             "--require-production-proof",
             "--json",
+            *_eye_assignment_package_args(eye_assignment_method),
         ]
         if (
             subject_mask_publication_profile
@@ -2462,6 +2481,7 @@ def build_plan(
     canonical_keypoints_from_hybrid_provider: bool = False,
     hybrid_crop_native_shape_hw: tuple[int, int] | None = None,
     replace_active_keypoint_bundle: bool = False,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> ClippedInferencePlan:
     if not targets:
         raise ValueError("At least one target is required.")
@@ -2519,6 +2539,20 @@ def build_plan(
         raise ValueError(
             "replace_active_keypoint_bundle applies only to canonical keypoints "
             "from the hybrid provider."
+        )
+    eye_assignment_method = str(eye_assignment_method)
+    if eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            f"eye_assignment_method must be one of {EYES_UNION_ASSIGNMENT_METHODS!r}; "
+            f"got {eye_assignment_method!r}."
+        )
+    if eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD and scope not in {
+        WORKFLOW_SCOPE_FULL,
+        WORKFLOW_SCOPE_DOWNSTREAM,
+    }:
+        raise ValueError(
+            "eye_assignment_method applies only to workflow scopes that finalize "
+            "subject masks (full, downstream)."
         )
     downstream_model_ids = {}
     if scope in {
@@ -3225,6 +3259,7 @@ def build_plan(
                 keypoint_model_input_runtime=(
                     model_input_runtime if hybrid_native_shape is not None else None
                 ),
+                eye_assignment_method=eye_assignment_method,
             )
             if activate_subject_mask_bundle:
                 target_payload["subject_mask_bundle_activation"] = {
@@ -4369,6 +4404,7 @@ def build_plan(
                 "--no-write-component-contours",
                 "--require-production-proof",
                 "--json",
+                *_eye_assignment_package_args(eye_assignment_method),
             ]
             if encoded_mask_packages:
                 package_command.extend(
@@ -4797,6 +4833,7 @@ def build_plan(
                 if hybrid_native_shape is not None
                 else None
             ),
+            eye_assignment_method=eye_assignment_method,
         )
 
     if scope == WORKFLOW_SCOPE_DETECTION:
@@ -5091,6 +5128,7 @@ def build_plan(
         registered_gate_run=gate_run,
         selection_policy_id=policy_id,
         lsf_workflow=workflow,
+        eye_assignment_method=eye_assignment_method,
     )
 
 
@@ -5330,6 +5368,16 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--max-active-targets", type=int, default=3)
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union assignment method rendered into every clip-package "
+            "finalizer job and recorded in plan.json when non-default "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
     parser.add_argument("--detect-array-concurrency", type=int, default=8)
     parser.add_argument(
         "--gpu-array-concurrency",
@@ -5493,6 +5541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         ),
         replace_active_keypoint_bundle=args.replace_active_keypoint_bundle,
+        eye_assignment_method=args.eye_assignment_method,
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))

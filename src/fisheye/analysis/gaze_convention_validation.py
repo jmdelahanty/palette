@@ -44,6 +44,8 @@ from fisheye.shared.eye_geometry_source import (  # noqa: E402
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
     EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_ID,
     EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_VERSION,
+    EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+    EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
     EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
     EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCOPE,
     MaskStoreChannelSelectionArray,
@@ -638,7 +640,11 @@ def _candidate_subject_shape_review_admission(
             "Selector-ineligible eye-angle review lacks source geometry authority."
         )
     schema_version = authority.get("schema_version")
-    if schema_version == EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_VERSION:
+    if schema_version in {
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_VERSION,
+        # eye_angle_analysis.v6 from a normal canonical subject shape.
+        EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
+    }:
         # A selector-ineligible eye-angle storage candidate can still derive
         # from a normal canonical subject-shape publication.  The canonical
         # resolver below remains the correct authority for that case.
@@ -646,12 +652,25 @@ def _candidate_subject_shape_review_admission(
     body = dict(authority)
     persisted_digest = body.pop("record_sha256", None)
     admission = authority.get("candidate_admission")
+    body_frame_candidate = (
+        schema_version
+        == EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION
+    )
+    expected_fields = (
+        _STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_FIELDS
+        | {"body_frame_validity_array", "refined_eye_assignment_evidence"}
+        if body_frame_candidate
+        else _STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_FIELDS
+    )
     if (
-        set(authority) != _STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_FIELDS
+        set(authority) != expected_fields
         or authority.get("schema_id")
         != EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCHEMA_ID
         or schema_version
-        != EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION
+        not in {
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+            EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+        }
         or authority.get("authority_scope")
         != EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_SCOPE
         or authority.get("source_subject_shape_run") != subject_shape_run

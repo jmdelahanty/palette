@@ -922,6 +922,65 @@ def build_subject_mask_coordinate_successor_manifest(
     return successor
 
 
+def read_persisted_subject_mask_core_source_receipt(
+    archive: Path,
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read one core run's source-validation sidecar through its manifest binding.
+
+    The sidecar is read once.  Its bytes must match the bound
+    ``document_sha256``, its payload must match the bound ``payload_digest``,
+    and its summary counts must match the binding.  Returns the verified
+    receipt document.  The caller remains responsible for validating the
+    manifest itself and for any producer-identity join it relies on.
+    """
+
+    payload = manifest.get("payload")
+    source = payload.get("source") if isinstance(payload, Mapping) else None
+    binding = source.get("validation_receipt") if isinstance(source, Mapping) else None
+    if not isinstance(binding, Mapping) or set(binding) != {
+        "schema_id",
+        "schema_version",
+        "payload_digest",
+        "relative_path",
+        "document_sha256",
+        "storage",
+        "semantic_unit_count",
+        "array_count",
+    }:
+        raise ValueError("Coordinate core source-receipt binding is invalid.")
+    relative = str(binding.get("relative_path") or "")
+    relative_path = Path(relative)
+    if (
+        binding.get("storage") != "strict_json_sidecar_v1"
+        or relative_path.is_absolute()
+        or ".." in relative_path.parts
+    ):
+        raise ValueError("Coordinate core source-receipt path is unsafe.")
+    receipt_bytes = (Path(archive) / relative_path).read_bytes()
+    if hashlib.sha256(receipt_bytes).hexdigest() != binding.get("document_sha256"):
+        raise ValueError("Coordinate core source-receipt document changed.")
+    receipt = json.loads(receipt_bytes)
+    del receipt_bytes
+    receipt_payload = receipt.get("payload") if isinstance(receipt, Mapping) else None
+    if (
+        not isinstance(receipt_payload, Mapping)
+        or receipt.get("payload_digest") != binding.get("payload_digest")
+        or receipt.get("payload_digest") != canonical_json_sha256(receipt_payload)
+    ):
+        raise ValueError("Coordinate core source-receipt payload changed.")
+    semantic_coverage = receipt_payload.get("semantic_coverage")
+    arrays = receipt_payload.get("arrays")
+    if (
+        not isinstance(semantic_coverage, Mapping)
+        or binding.get("semantic_unit_count") != semantic_coverage.get("unit_count")
+        or not isinstance(arrays, Mapping)
+        or binding.get("array_count") != len(arrays)
+    ):
+        raise ValueError("Coordinate core source-receipt summary changed.")
+    return receipt
+
+
 def _validate_persisted_subject_mask_core_publication(
     output_path: Path,
     *,
@@ -2966,6 +3025,7 @@ __all__ = [
     "build_subject_mask_core_coordinate_dependencies",
     "build_subject_mask_coordinate_successor_manifest",
     "publish_selector_ineligible_subject_mask_core_snapshot",
+    "read_persisted_subject_mask_core_source_receipt",
     "subject_mask_core_metadata_declaration_maps",
     "validate_receipt_bound_persisted_subject_mask_core_publication",
     "validate_persisted_subject_mask_core_publication",

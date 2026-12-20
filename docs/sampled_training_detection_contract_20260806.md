@@ -107,6 +107,34 @@ scripts/py -m fisheye.utils.run_sampled_training_detection_canary \
   --apply
 ```
 
+### Running without a registry (2026-12-20)
+
+A cluster job must not open the Palette registry. The model is therefore
+resolved once on the workstation, read-only, and written down:
+
+```bash
+scripts/py -m fisheye.utils.resolve_detection_model_spec \
+  --registry /path/to/palette_registry.sqlite \
+  --model-run-id <registered_detect_run_id> \
+  --output /path/to/detector.model_spec.json
+```
+
+The document (`palette.training_detection_model_spec` version 1) holds the
+resolved model row and the SHA-256 and size of its artifact. The job then runs
+
+```bash
+scripts/py -m fisheye.utils.run_sampled_training_detection_canary \
+  /path/to/training.zarr \
+  --scratch-root /node/local/bounded-scratch \
+  --model-spec /path/to/detector.model_spec.json \
+  --artifact-run-id <artifact> --detect-run-id <detect_run> --apply
+```
+
+and opens no registry. It refuses a spec whose artifact is missing or no
+longer has the recorded size and digest, and refuses `--model-spec` together
+with `--registry`, `--model-run-id`, `--model-path` or `--model-set-id`. The
+artifact it writes records the same model identity as a registry-resolved run.
+
 The compatibility reader resolves modern columns from `instances/` and legacy
 columns from the run root. New writers do not create root aliases. Manual
 curation preserves copied keys and mints new keys using mapped acquisition
