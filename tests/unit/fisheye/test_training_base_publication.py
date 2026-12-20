@@ -334,6 +334,46 @@ def test_publish_from_a_frame_list_records_the_list_file_and_no_step(
         frame_list_file.read_bytes()
     ).hexdigest()
     assert not list(destination.parent.glob(".*.publish_tmp.*"))
+    # A version 1 list does not say how its frames were chosen.
+    assert "frame_list_selection" not in provenance["params"]
+
+
+def test_publish_keeps_how_a_version_2_frame_list_chose_its_frames(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        publication_mod, "import_sampled_training_pynvvc", _fake_listed_import
+    )
+    inputs = _listed_inputs(tmp_path, [1, 4, 8])
+    selection = {
+        "method_id": "palette.motion_weighted_crop_detection_frames",
+        "method_version": 1,
+        "parameters": {"moving_threshold_px": 12.0},
+        "frame_motion_class": ["moving", "still", "moving"],
+    }
+    Path(inputs["frame_list_path"]).write_text(
+        json.dumps(
+            {
+                "schema_id": "palette.sampled_training_frame_list",
+                "schema_version": 2,
+                "source_frame_indices": [1, 4, 8],
+                "selection": selection,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    publication_mod.publish_sampled_training_base(**inputs)
+
+    root = zarr.open_group(
+        str(Path(inputs["destination"])), mode="r", use_consolidated=False
+    )
+    assert root["raw_video/original_frame_indices"][:].tolist() == [1, 4, 8]
+    params = root.attrs["sampled_training_base_publication"]["run_provenance"][
+        "params"
+    ]
+    assert params["frame_selection"] == "explicit_frame_list"
+    assert params["frame_list_selection"] == selection
 
 
 def test_a_fixed_step_publication_record_keeps_its_earlier_parameters(

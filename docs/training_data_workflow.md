@@ -137,6 +137,74 @@ is a JSON document:
   `input_artifacts` (role `frame_list`), and records
   `frame_selection` and `selected_frame_count` in place of `frame_step`.
 
+A list written by a tool is version 2. It adds a `selection` block that says
+how the frames were chosen:
+
+```json
+{
+  "schema_id": "palette.sampled_training_frame_list",
+  "schema_version": 2,
+  "source_frame_indices": [1302, 2232, 2594],
+  "selection": {
+    "method_id": "palette.motion_weighted_crop_detection_frames",
+    "method_version": 1
+  }
+}
+```
+
+- `selection` must name a `method_id` and a `method_version`. The rest of the
+  block belongs to the method.
+- The publisher copies the block into the publication record as
+  `run_provenance.params["frame_list_selection"]`, so the base itself says how
+  its frames were chosen. A version 1 list has no such entry, and its record is
+  written exactly as before.
+
+#### Frames that favour a moving fish
+
+A fixed step mostly lands on a resting larva. For a recording with an
+acquisition crop video, this tool writes a version 2 list that takes a stated
+number of frames where the fish is moving and a stated number where it is
+still, both spread through the recording:
+
+```bash
+scripts/py -m fisheye.utils.select_motion_weighted_training_frames \
+  --crop-meta /path/to/recording/cams/acquisition/Cam<serial>_crop_meta.csv \
+  --source-frame-count 182099 \
+  --output /path/to/frames.json
+```
+
+It reads the realtime detection the crop recorder logged for every frame.
+Nothing is decoded.
+
+- **Motion score.** For frame `f`, the distance in full-frame pixels between
+  the detection centres at `f - 5` and `f + 5`. Above 12 px the frame is
+  `moving`; otherwise `still`. The defaults ask for 140 moving and 60 still.
+- **Jumps are never chosen.** The realtime detection sometimes leaves the fish
+  for something else in the dish: its centre moves hundreds of pixels in one
+  frame and later moves back. The recording is cut into segments at every
+  single-frame step above 100 px, every frame that is blank or has no
+  detection, and every gap in the frame numbering. A frame can be chosen only
+  from a segment of at least 2000 frames whose median detection confidence is
+  at least 0.6, and only if it is at least 16 frames from both ends of that
+  segment. So the 16 frames on each side of a chosen frame hold no jump, and
+  the short visits to another object are left out whole.
+- **Spread and spacing.** Each class is taken one frame per equal stretch of
+  the recording first, and stretches with none are made up from the rest.
+  Chosen frames are at least 33 frames apart. Which eligible frame is taken is
+  fixed by `--seed`.
+- **What the list records.** The parameters, the crop metadata path and its
+  SHA-256, the counts (jumps found, segments used, candidates and frames
+  chosen per class), and for every chosen frame its class and score. If the
+  fish moves too little to give the moving frames asked for, the list holds
+  fewer and the counts say so.
+- **Limit.** Only segment length and confidence separate the fish from
+  another object. A detection that stayed on something else for more than
+  2000 frames with confident detections would be taken as the fish. Look at
+  the crops of a new rig or detector before trusting the defaults.
+
+Every parameter has a flag of the same name (`--moving-count`,
+`--max-step-px`, ...). The tool does not replace an existing list.
+
 ### Batch import from `recordings/` layout (camera videos)
 If recordings are organized as:
 
