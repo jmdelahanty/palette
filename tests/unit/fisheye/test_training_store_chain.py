@@ -354,14 +354,40 @@ def test_crops_stop_being_valid_when_the_review_is_reopened(
     with pytest.raises(probes.ProbeNotSatisfied, match="changed after the gate accepted it"):
         probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: "0" * 64})
     # A reviewer reopens the review: neither the gate nor the crops hold.
+    # The labeling server writes without consolidating, so after this the
+    # store's consolidated metadata (written with the crops) still says
+    # "approved". Every check must read the live metadata, not that snapshot.
     root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
     status = dict(root["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"])
     status["state"] = "needs_review"
     root["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"] = status
+    snapshot = zarr.open_group(str(store), mode="r", use_consolidated=True)
+    assert snapshot["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"]["state"] == "approved"
+    live = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    assert live["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"]["state"] == "needs_review"
     with pytest.raises(probes.ProbeNotSatisfied, match="must be approved"):
         probes.detection_review_approved(values)
     with pytest.raises(probes.ProbeNotSatisfied, match="must be approved"):
         probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+    # The crop step's own re-read of the review refuses too: no second crop run.
+    scratch = tmp_path / "node-local" / "second"
+    scratch.mkdir(parents=True)
+    with pytest.raises(Exception, match="must be approved"):
+        add_sampled_images_full_crops_to_training_store(
+            training_zarr=store, run_id="crop_nov_v2", refined_run_id=REFINED_RUN,
+            scratch_root=scratch, roi_size_wh=(16, 16),
+        )
+    assert not (store / "crop_runs" / "crop_nov_v2").exists()
+
+    # Approved again with different boxes accepted: a new review, so new evidence.
+    # The crops cut for the earlier approval are not valid for it.
+    status["state"] = "approved"
+    status["notes"] = "second approval"
+    root["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"] = status
+    second_gate = probes.detection_review_approved(values)
+    assert second_gate != gate
+    with pytest.raises(probes.ProbeNotSatisfied):
+        probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: second_gate})
     capsys.readouterr()
 
 
