@@ -57,6 +57,11 @@ initial seed preserves head coordinates exactly and keeps per-landmark origins
 origin only to changed landmarks and retain a per-landmark edit flag. The
 immutable seed retains the prior values and derivation lineage.
 
+Origin codes come from the one codebook in `fisheye.shared.keypoint_origin`
+(missing 0, recovered_head 1, mask_derived 2, manual 3, existing_keypoint 4,
+model_prediction 5). Each run declares the codes it uses in
+`keypoint_origin_codes`. Codes are append-only and never renumbered.
+
 Surviving source paths, run attrs, source ROI/detection identifiers, supervision
 codes, array digests, producing-code/environment provenance, and row joins are
 retained. Historical manual edit events are not fabricated. `frame_indices`

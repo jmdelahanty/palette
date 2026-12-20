@@ -38,19 +38,14 @@ BBOX_PATH = "refined_detect_runs/reviewed/instances/bbox_norm_coords"
 REGISTERED_RECIPES = training_image_storage.TRAINING_IMAGE_RECIPES
 
 
-@pytest.fixture(autouse=True)
-def _rig_recipe_marked_proven(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Treat the rig recipe as proven, so these tests reach the geometry.
+def _mark_rig_recipe_unproven(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register the rig recipe as it was before Orange's fixture proved it."""
 
-    The registered recipe is unproven until it reproduces Orange's fixture, and
-    the export refuses it; the two ``unproven`` tests below restore it.
-    """
-
-    proven = {
-        recipe_id: dataclasses.replace(recipe, proven_by_fixture=True)
+    unproven = {
+        recipe_id: dataclasses.replace(recipe, proven_by_fixture=False)
         for recipe_id, recipe in REGISTERED_RECIPES.items()
     }
-    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", proven)
+    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", unproven)
 
 
 def _write_source(
@@ -621,7 +616,7 @@ def test_validator_refuses_a_cleared_aspect_changed_flag(tmp_path: Path) -> None
 def test_unproven_rig_recipe_is_refused_before_the_export_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", REGISTERED_RECIPES)
+    _mark_rig_recipe_unproven(monkeypatch)
     transform = _lane_transform()
     _refused(
         tmp_path,
@@ -651,6 +646,6 @@ def test_validator_refuses_a_merged_set_holding_an_unproven_recipe(
     )
     out = _export(tmp_path, [_dataset(source, "lane", STORED_HW)])
     validate_merged_training_zarr(out, expected_input_format="gray")
-    monkeypatch.setattr(training_image_storage, "TRAINING_IMAGE_RECIPES", REGISTERED_RECIPES)
+    _mark_rig_recipe_unproven(monkeypatch)
     with pytest.raises(ValueError, match="has not yet reproduced"):
         validate_merged_training_zarr(out, expected_input_format="gray")

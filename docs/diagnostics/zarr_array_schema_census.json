@@ -635,8 +635,8 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-2d5410a513b262b9",
-            "schema-writer-795cd84cf108c7f2"
+            "schema-writer-2a46255d1e9b1dc2",
+            "schema-writer-2d5410a513b262b9"
           ],
           "shape": "shape(selection.bbox_crop_norm_xywh)"
         },
@@ -712,7 +712,7 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-14c450ed5ba59b61",
+            "schema-writer-3eaf6cfd3273af51",
             "schema-writer-5256f729bdcb80d8"
           ],
           "shape": "shape(selection.bbox_img_xyxy)"
@@ -899,8 +899,8 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-be91eea463a524c6",
-            "schema-writer-d5d326e2b414464c"
+            "schema-writer-6c4b0c102d5af31e",
+            "schema-writer-be91eea463a524c6"
           ],
           "shape": "shape(selection.bbox_norm_xywh)"
         },
@@ -986,7 +986,7 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-665fbf737606fc35"
+            "schema-writer-2b39b2c4a8bd8942"
           ],
           "shape": "shape(selection.bbox_roi_xyxy)"
         },
@@ -1891,14 +1891,14 @@
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-4771aa357e81803e"
+            "schema-writer-009ca7dd6be1bb6f"
           ],
           "shape": "row_count"
         },
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-136d44d17053ebe8"
+            "schema-writer-d8c1199f42e4960f"
           ],
           "shape": "shape(keypoints.confidences[selection.source_keypoint_rows])"
         },
@@ -2314,9 +2314,9 @@
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-27b991a45b4fa926",
-            "schema-writer-c23a67a49f3dd750",
-            "schema-writer-d020b3ca6eaf16ec"
+            "schema-writer-4a9bda22f450f556",
+            "schema-writer-a02c71b2eb514f82",
+            "schema-writer-c23a67a49f3dd750"
           ],
           "shape": "shape(np.arange(row_count, dtype=np.int32))"
         },
@@ -2461,7 +2461,7 @@
         {
           "dtype": "int8",
           "occurrence_ids": [
-            "schema-writer-599481eebcd328b8",
+            "schema-writer-122d1499aa320044",
             "schema-writer-fffea29f19d36e39"
           ],
           "shape": "row_count"
@@ -2600,7 +2600,7 @@
         {
           "dtype": "bool",
           "occurrence_ids": [
-            "schema-writer-652d2f02aa691755"
+            "schema-writer-1e770842ec6c0dbe"
           ],
           "shape": "shape(selection.success)"
         },
@@ -3553,8 +3553,8 @@
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-69fbe983062ced09",
-            "schema-writer-8d15aac9bfc9c696"
+            "schema-writer-db394774eedf9666",
+            "schema-writer-e94bed6416a05cc6"
           ],
           "shape": "shape(np.bincount(selection.source_frames.astype(np.int64, copy=False), minlength=int(np.max(selection.source_frames)) + 1))"
         },
@@ -3819,9 +3819,9 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-1d75c7256e3928d8",
             "schema-writer-5311c0a2e04ac224",
-            "schema-writer-5b4411423974e503"
+            "schema-writer-72115df187b5ef72",
+            "schema-writer-c37267d56d876639"
           ],
           "shape": "shape(selection.source_frames)"
         },
@@ -4014,7 +4014,7 @@
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-f45bf55ae35302c6"
+            "schema-writer-b86e508ea9291ee3"
           ],
           "shape": "shape(keypoints.heading[selection.source_keypoint_rows])"
         },
@@ -4654,7 +4654,7 @@
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-f55aacdbc5de4363"
+            "schema-writer-7aef8bb90ecef2a7"
           ],
           "shape": "shape(keypoints.keypoint_confidences[selection.source_keypoint_rows])"
         },
@@ -4701,7 +4701,7 @@
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-eeb05f23f5aa00c3"
+            "schema-writer-f900962691ecd7a8"
           ],
           "shape": "shape(selection.keypoints_roi)"
         },
@@ -4749,7 +4749,7 @@
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-ac4f74034fda9233"
+            "schema-writer-72d3b42f3afdf712"
           ],
           "shape": "shape(selection.keypoints_norm)"
         },
@@ -4812,7 +4812,7 @@
         {
           "dtype": "float64",
           "occurrence_ids": [
-            "schema-writer-b383b89da38077ff"
+            "schema-writer-ebc7567c4ee33ed3"
           ],
           "shape": "shape(selection.keypoints_roi)"
         },
@@ -5669,7 +5669,7 @@
         {
           "dtype": "int32",
           "occurrence_ids": [
-            "schema-writer-49bb48bf3ab5a847"
+            "schema-writer-e4fb9ecd2e0021f5"
           ],
           "shape": "frame_counts.shape[0]"
         },
@@ -6589,8 +6589,8 @@
         {
           "dtype": "float32",
           "occurrence_ids": [
-            "schema-writer-6e0e150835e86614",
-            "schema-writer-9280031af68a55ac"
+            "schema-writer-6d0f657a0d2e254e",
+            "schema-writer-6e0e150835e86614"
           ],
           "shape": "shape(selection.realtime_detection_bbox_roi_xyxy)"
         }
@@ -6919,7 +6919,7 @@
           "dtype": "int32",
           "occurrence_ids": [
             "schema-writer-87478142ca632535",
-            "schema-writer-fe9a12e29f258329"
+            "schema-writer-d0f180f5f0fd5866"
           ],
           "shape": "shape(selection.source_crop_xywh[:, :2])"
         },
@@ -6976,7 +6976,7 @@
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
-            "schema-writer-9b0ba4c818497ec5"
+            "schema-writer-6b494b900e501c48"
           ],
           "shape": "shape(images)"
         },
@@ -7468,8 +7468,8 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-8cf58748ced7350c",
-            "schema-writer-b97d004992f87291"
+            "schema-writer-b97d004992f87291",
+            "schema-writer-e17a7acd281027fe"
           ],
           "shape": "shape(selection.crop_local_frame_ids)"
         }
@@ -7498,7 +7498,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-200eeb5eea749b97",
+            "schema-writer-1260de62c5a9b1d3",
             "schema-writer-4e0b07352693daa3"
           ],
           "shape": "shape(selection.crop_meta_rows)"
@@ -7629,7 +7629,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-82b871c6a79d2877",
+            "schema-writer-02aaa5b884d63aa5",
             "schema-writer-eb9f5c30d479a80f"
           ],
           "shape": "shape(selection.crop_video_frame_indices)"
@@ -7681,7 +7681,7 @@
           "dtype": "float32",
           "occurrence_ids": [
             "schema-writer-29b6b0ec6b41a3b8",
-            "schema-writer-ea918739ead6a0b4"
+            "schema-writer-8c5c422cda7201ca"
           ],
           "shape": "shape(selection.source_crop_xywh)"
         },
@@ -7920,8 +7920,8 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-7c4e091bc8963c63",
-            "schema-writer-9c6398caed3e06a9"
+            "schema-writer-07f094143087cdf3",
+            "schema-writer-7c4e091bc8963c63"
           ],
           "shape": "shape(selection.source_frames)"
         },
@@ -8071,7 +8071,7 @@
           "dtype": "int64",
           "occurrence_ids": [
             "schema-writer-22b6d20c1b69d4c7",
-            "schema-writer-6fa515d06fe33b82"
+            "schema-writer-7211fb9be4ccd555"
           ],
           "shape": "shape(selection.source_recording_frame_ids)"
         }
@@ -8137,7 +8137,7 @@
         {
           "dtype": "int64",
           "occurrence_ids": [
-            "schema-writer-633a509ba75ce180"
+            "schema-writer-2e3c263e63220c6f"
           ],
           "shape": "shape(keypoints.source_row_indices[selection.source_keypoint_rows])"
         },
@@ -63373,8 +63373,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/training/recovered_mask_review_payload.py",
-      "line": 241,
-      "occurrence_id": "schema-writer-bb0d827097c1ace1",
+      "line": 246,
+      "occurrence_id": "schema-writer-bf2c1429323a9aae",
       "path_pattern": "<crop>/source_roi_coordinates_full",
       "required": null,
       "shape_expression": "shape(arrays['source_roi_coordinates_full'])",
@@ -63386,7 +63386,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-9bb6675bd35f70c9"
+      "writer_site_id": "writer-34b74060873309e3"
     },
     {
       "access_pattern": "windowed",
@@ -68095,8 +68095,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 809,
-      "occurrence_id": "schema-writer-9b0ba4c818497ec5",
+      "line": 814,
+      "occurrence_id": "schema-writer-6b494b900e501c48",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/roi_images",
       "required": null,
       "shape_expression": "shape(images)",
@@ -68108,7 +68108,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-cf5795a0c0d1d7ff"
+      "writer_site_id": "writer-8e6ee2b51e6654d7"
     },
     {
       "access_pattern": "windowed",
@@ -68129,8 +68129,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 810,
-      "occurrence_id": "schema-writer-5b4411423974e503",
+      "line": 815,
+      "occurrence_id": "schema-writer-72115df187b5ef72",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/frame_indices",
       "required": null,
       "shape_expression": "shape(selection.source_frames)",
@@ -68142,7 +68142,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-7abd388402243e20"
+      "writer_site_id": "writer-4956a9e096407242"
     },
     {
       "access_pattern": "windowed",
@@ -68163,8 +68163,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 811,
-      "occurrence_id": "schema-writer-9c6398caed3e06a9",
+      "line": 816,
+      "occurrence_id": "schema-writer-07f094143087cdf3",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/source_frame_indices",
       "required": null,
       "shape_expression": "shape(selection.source_frames)",
@@ -68176,7 +68176,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-09610c08abcc0455"
+      "writer_site_id": "writer-6ddc6d9617c8046f"
     },
     {
       "access_pattern": "windowed",
@@ -68197,8 +68197,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 812,
-      "occurrence_id": "schema-writer-6fa515d06fe33b82",
+      "line": 817,
+      "occurrence_id": "schema-writer-7211fb9be4ccd555",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/source_recording_frame_ids",
       "required": null,
       "shape_expression": "shape(selection.source_recording_frame_ids)",
@@ -68210,7 +68210,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-a419defe78692f95"
+      "writer_site_id": "writer-7ac63f09b56e6160"
     },
     {
       "access_pattern": "windowed",
@@ -68231,8 +68231,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 813,
-      "occurrence_id": "schema-writer-200eeb5eea749b97",
+      "line": 818,
+      "occurrence_id": "schema-writer-1260de62c5a9b1d3",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/source_crop_meta_row_indices",
       "required": null,
       "shape_expression": "shape(selection.crop_meta_rows)",
@@ -68244,7 +68244,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-ff9403f0b863cc8e"
+      "writer_site_id": "writer-d8da7c16a15c1372"
     },
     {
       "access_pattern": "windowed",
@@ -68265,8 +68265,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 814,
-      "occurrence_id": "schema-writer-82b871c6a79d2877",
+      "line": 819,
+      "occurrence_id": "schema-writer-02aaa5b884d63aa5",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/source_crop_video_frame_indices",
       "required": null,
       "shape_expression": "shape(selection.crop_video_frame_indices)",
@@ -68278,7 +68278,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-877f514a683aae30"
+      "writer_site_id": "writer-7c956fa9ebe6fa03"
     },
     {
       "access_pattern": "windowed",
@@ -68299,8 +68299,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 815,
-      "occurrence_id": "schema-writer-8cf58748ced7350c",
+      "line": 820,
+      "occurrence_id": "schema-writer-e17a7acd281027fe",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/source_crop_local_frame_ids",
       "required": null,
       "shape_expression": "shape(selection.crop_local_frame_ids)",
@@ -68312,7 +68312,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-99e0745e069afae6"
+      "writer_site_id": "writer-da99692721e6de1e"
     },
     {
       "access_pattern": "unclassified",
@@ -68333,8 +68333,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 816,
-      "occurrence_id": "schema-writer-ea918739ead6a0b4",
+      "line": 821,
+      "occurrence_id": "schema-writer-8c5c422cda7201ca",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/source_crop_xywh",
       "required": null,
       "shape_expression": "shape(selection.source_crop_xywh)",
@@ -68346,7 +68346,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-33fdc8cc25f74c27"
+      "writer_site_id": "writer-fb68966256ede011"
     },
     {
       "access_pattern": "windowed",
@@ -68367,8 +68367,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 817,
-      "occurrence_id": "schema-writer-fe9a12e29f258329",
+      "line": 822,
+      "occurrence_id": "schema-writer-d0f180f5f0fd5866",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/roi_coordinates_full",
       "required": null,
       "shape_expression": "shape(selection.source_crop_xywh[:, :2])",
@@ -68380,7 +68380,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-5de528ef48a7c415"
+      "writer_site_id": "writer-fc2314ee8d9966ef"
     },
     {
       "access_pattern": "unclassified",
@@ -68401,8 +68401,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 818,
-      "occurrence_id": "schema-writer-665fbf737606fc35",
+      "line": 823,
+      "occurrence_id": "schema-writer-2b39b2c4a8bd8942",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/bbox_roi_xyxy",
       "required": null,
       "shape_expression": "shape(selection.bbox_roi_xyxy)",
@@ -68414,7 +68414,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-c76dbcd96cc30b22"
+      "writer_site_id": "writer-94fb33335ee61b9e"
     },
     {
       "access_pattern": "unclassified",
@@ -68435,8 +68435,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 819,
-      "occurrence_id": "schema-writer-14c450ed5ba59b61",
+      "line": 824,
+      "occurrence_id": "schema-writer-3eaf6cfd3273af51",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/bbox_img_xyxy",
       "required": null,
       "shape_expression": "shape(selection.bbox_img_xyxy)",
@@ -68448,7 +68448,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-29f8f8bdb0f7694b"
+      "writer_site_id": "writer-96a69ede08dbf1d3"
     },
     {
       "access_pattern": "unclassified",
@@ -68469,8 +68469,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 820,
-      "occurrence_id": "schema-writer-d5d326e2b414464c",
+      "line": 825,
+      "occurrence_id": "schema-writer-6c4b0c102d5af31e",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/bbox_norm_coords",
       "required": null,
       "shape_expression": "shape(selection.bbox_norm_xywh)",
@@ -68482,7 +68482,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-0da1564b79431277"
+      "writer_site_id": "writer-a2481c58f7d4c93b"
     },
     {
       "access_pattern": "unclassified",
@@ -68503,8 +68503,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 821,
-      "occurrence_id": "schema-writer-795cd84cf108c7f2",
+      "line": 826,
+      "occurrence_id": "schema-writer-2a46255d1e9b1dc2",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/bbox_crop_norm_coords",
       "required": null,
       "shape_expression": "shape(selection.bbox_crop_norm_xywh)",
@@ -68516,7 +68516,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-bc2d3177b322c867"
+      "writer_site_id": "writer-ea28a4a4b92819b9"
     },
     {
       "access_pattern": "unclassified",
@@ -68537,8 +68537,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 822,
-      "occurrence_id": "schema-writer-9280031af68a55ac",
+      "line": 827,
+      "occurrence_id": "schema-writer-6d0f657a0d2e254e",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/realtime_detection_bbox_roi_xyxy",
       "required": null,
       "shape_expression": "shape(selection.realtime_detection_bbox_roi_xyxy)",
@@ -68550,7 +68550,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-84f62489976c0ba9"
+      "writer_site_id": "writer-3571a9cdfa069ce5"
     },
     {
       "access_pattern": "windowed",
@@ -68571,8 +68571,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 823,
-      "occurrence_id": "schema-writer-27b991a45b4fa926",
+      "line": 828,
+      "occurrence_id": "schema-writer-4a9bda22f450f556",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/detection_indices",
       "required": null,
       "shape_expression": "shape(np.arange(row_count, dtype=np.int32))",
@@ -68584,7 +68584,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-d1b47cdf88b67358"
+      "writer_site_id": "writer-5d2d730d9d9fb6af"
     },
     {
       "access_pattern": "windowed",
@@ -68605,8 +68605,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 824,
-      "occurrence_id": "schema-writer-69fbe983062ced09",
+      "line": 829,
+      "occurrence_id": "schema-writer-e94bed6416a05cc6",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/frame_counts",
       "required": null,
       "shape_expression": "shape(np.bincount(selection.source_frames.astype(np.int64, copy=False), minlength=int(np.max(selection.source_frames)) + 1))",
@@ -68618,7 +68618,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-a522b012afca4538"
+      "writer_site_id": "writer-b486f30138d650cb"
     },
     {
       "access_pattern": "unclassified",
@@ -68639,8 +68639,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 825,
-      "occurrence_id": "schema-writer-599481eebcd328b8",
+      "line": 830,
+      "occurrence_id": "schema-writer-122d1499aa320044",
       "path_pattern": "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/detection_source",
       "required": null,
       "shape_expression": "row_count",
@@ -68652,7 +68652,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-1cb8c06ea60d38a7"
+      "writer_site_id": "writer-88cbd97396d326e2"
     },
     {
       "access_pattern": "windowed",
@@ -68673,8 +68673,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 827,
-      "occurrence_id": "schema-writer-1d75c7256e3928d8",
+      "line": 832,
+      "occurrence_id": "schema-writer-c37267d56d876639",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/frame_indices",
       "required": null,
       "shape_expression": "shape(selection.source_frames)",
@@ -68686,7 +68686,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-f40dddbc8b71d8fb"
+      "writer_site_id": "writer-1c45a646f2c5be42"
     },
     {
       "access_pattern": "windowed",
@@ -68707,8 +68707,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 828,
-      "occurrence_id": "schema-writer-8d15aac9bfc9c696",
+      "line": 833,
+      "occurrence_id": "schema-writer-db394774eedf9666",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/frame_counts",
       "required": null,
       "shape_expression": "shape(np.bincount(selection.source_frames.astype(np.int64, copy=False), minlength=int(np.max(selection.source_frames)) + 1))",
@@ -68720,7 +68720,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-91ce90eccf8bf105"
+      "writer_site_id": "writer-7f9c1746b8a86794"
     },
     {
       "access_pattern": "windowed",
@@ -68741,8 +68741,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 829,
-      "occurrence_id": "schema-writer-d020b3ca6eaf16ec",
+      "line": 834,
+      "occurrence_id": "schema-writer-a02c71b2eb514f82",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/detection_indices",
       "required": null,
       "shape_expression": "shape(np.arange(row_count, dtype=np.int32))",
@@ -68754,7 +68754,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-d5599aa4a4dee67a"
+      "writer_site_id": "writer-6e7c9b9f886655cd"
     },
     {
       "access_pattern": "windowed",
@@ -68775,8 +68775,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 830,
-      "occurrence_id": "schema-writer-633a509ba75ce180",
+      "line": 835,
+      "occurrence_id": "schema-writer-2e3c263e63220c6f",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/source_refined_row_ids",
       "required": null,
       "shape_expression": "shape(keypoints.source_row_indices[selection.source_keypoint_rows])",
@@ -68788,7 +68788,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-62e3a5dfc74979d6"
+      "writer_site_id": "writer-8dc25b75124d65b4"
     },
     {
       "access_pattern": "windowed",
@@ -68809,8 +68809,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 831,
-      "occurrence_id": "schema-writer-b383b89da38077ff",
+      "line": 836,
+      "occurrence_id": "schema-writer-ebc7567c4ee33ed3",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/keypoints_roi",
       "required": null,
       "shape_expression": "shape(selection.keypoints_roi)",
@@ -68822,7 +68822,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-28f0b9b243fcad5c"
+      "writer_site_id": "writer-f773badccc08a354"
     },
     {
       "access_pattern": "windowed",
@@ -68843,8 +68843,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 832,
-      "occurrence_id": "schema-writer-eeb05f23f5aa00c3",
+      "line": 837,
+      "occurrence_id": "schema-writer-f900962691ecd7a8",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/keypoints_img",
       "required": null,
       "shape_expression": "shape(selection.keypoints_roi)",
@@ -68856,7 +68856,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-4c3ed4abc100a9e9"
+      "writer_site_id": "writer-d77a12928eb72000"
     },
     {
       "access_pattern": "windowed",
@@ -68877,8 +68877,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 833,
-      "occurrence_id": "schema-writer-ac4f74034fda9233",
+      "line": 838,
+      "occurrence_id": "schema-writer-72d3b42f3afdf712",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/keypoints_norm",
       "required": null,
       "shape_expression": "shape(selection.keypoints_norm)",
@@ -68890,7 +68890,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-6f382e892ed31058"
+      "writer_site_id": "writer-7c2d310c9a260a3f"
     },
     {
       "access_pattern": "windowed",
@@ -68911,8 +68911,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 834,
-      "occurrence_id": "schema-writer-5c56742a9b497e6c",
+      "line": 839,
+      "occurrence_id": "schema-writer-c5634aa5dc4ffc9c",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/source_keypoints_img",
       "required": null,
       "shape_expression": "shape(selection.keypoints_img)",
@@ -68924,7 +68924,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-16433adc3aeff7f0"
+      "writer_site_id": "writer-6b1de4aea7ec3135"
     },
     {
       "access_pattern": "unclassified",
@@ -68945,8 +68945,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 835,
-      "occurrence_id": "schema-writer-652d2f02aa691755",
+      "line": 840,
+      "occurrence_id": "schema-writer-1e770842ec6c0dbe",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/detection_success",
       "required": null,
       "shape_expression": "shape(selection.success)",
@@ -68958,7 +68958,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-a2469b905832b7d9"
+      "writer_site_id": "writer-ecf8218cc74221ec"
     },
     {
       "access_pattern": "windowed",
@@ -68979,8 +68979,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 836,
-      "occurrence_id": "schema-writer-49bb48bf3ab5a847",
+      "line": 841,
+      "occurrence_id": "schema-writer-e4fb9ecd2e0021f5",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/n_keypoints",
       "required": null,
       "shape_expression": "frame_counts.shape[0]",
@@ -68992,7 +68992,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-98b96fef1017397a"
+      "writer_site_id": "writer-df0bf981052e7f58"
     },
     {
       "access_pattern": "unclassified",
@@ -69013,8 +69013,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 838,
-      "occurrence_id": "schema-writer-136d44d17053ebe8",
+      "line": 843,
+      "occurrence_id": "schema-writer-d8c1199f42e4960f",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/confidence",
       "required": null,
       "shape_expression": "shape(keypoints.confidences[selection.source_keypoint_rows])",
@@ -69026,7 +69026,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-31f82b2da8e2d9fc"
+      "writer_site_id": "writer-6ffad8f02c2f51b7"
     },
     {
       "access_pattern": "unclassified",
@@ -69047,8 +69047,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 840,
-      "occurrence_id": "schema-writer-4771aa357e81803e",
+      "line": 845,
+      "occurrence_id": "schema-writer-009ca7dd6be1bb6f",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/confidence",
       "required": null,
       "shape_expression": "row_count",
@@ -69060,7 +69060,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-8ea3b945f055041e"
+      "writer_site_id": "writer-85250ef02dc2c723"
     },
     {
       "access_pattern": "windowed",
@@ -69081,8 +69081,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 842,
-      "occurrence_id": "schema-writer-f55aacdbc5de4363",
+      "line": 847,
+      "occurrence_id": "schema-writer-7aef8bb90ecef2a7",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/keypoint_confidences",
       "required": null,
       "shape_expression": "shape(keypoints.keypoint_confidences[selection.source_keypoint_rows])",
@@ -69094,7 +69094,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-bde61a9d033808ef"
+      "writer_site_id": "writer-f9654a508f890246"
     },
     {
       "access_pattern": "unclassified",
@@ -69115,8 +69115,8 @@
       "dtype_expression": null,
       "dynamic_name": false,
       "file": "src/fisheye/utils/export_acquisition_crop_pose_training_zarr.py",
-      "line": 849,
-      "occurrence_id": "schema-writer-f45bf55ae35302c6",
+      "line": 854,
+      "occurrence_id": "schema-writer-b86e508ea9291ee3",
       "path_pattern": "<require_runs_parent(root, 'keypoints_runs')>/<keypoint_run_name>/heading",
       "required": null,
       "shape_expression": "shape(keypoints.heading[selection.source_keypoint_rows])",
@@ -69128,7 +69128,7 @@
       "subgroup": null,
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
-      "writer_site_id": "writer-f3a5867254469743"
+      "writer_site_id": "writer-60cb95e66304175d"
     },
     {
       "access_pattern": "unclassified",
@@ -76242,7 +76242,7 @@
     "parsed_writer_candidate_module_count": 418,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 644,
-    "scanned_python_module_count": 1860,
+    "scanned_python_module_count": 1867,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,

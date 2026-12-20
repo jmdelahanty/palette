@@ -21,7 +21,7 @@ from fisheye.shared.recording_preflight import preflight_gate_reason
 from fisheye.shared.sampled_training_frame_list import (
     FRAME_SELECTION_EXPLICIT_FRAME_LIST,
     FRAME_SELECTION_FIXED_STEP,
-    read_sampled_training_frame_list,
+    read_sampled_training_frame_list_document,
     validate_sampled_training_frame_list,
 )
 from fisheye.shared.zarr_helpers import (
@@ -296,7 +296,9 @@ def publish_sampled_training_base(
 
     The frames are chosen by exactly one of ``frame_step`` or
     ``frame_list_path`` (a ``palette.sampled_training_frame_list`` document).
-    The list file is named and hashed in the publication record.
+    The list file is named and hashed in the publication record. A version 2
+    list also says how its frames were chosen; that ``selection`` block is
+    copied into the record's parameters as ``frame_list_selection``.
     """
 
     if (frame_step is None) == (frame_list_path is None):
@@ -341,11 +343,16 @@ def publish_sampled_training_base(
         raise FileExistsError(f"Sampled training destination exists: {target}")
     frame_list: list[int] | None = None
     frame_list_sha256: str | None = None
+    frame_list_selection: dict[str, Any] | None = None
     if frame_list_file is not None:
         # Read once and refuse a bad list before any decode starts. The same
         # bytes are hashed for the publication record.
         frame_list_sha256 = hashlib.sha256(frame_list_file.read_bytes()).hexdigest()
-        frame_list = read_sampled_training_frame_list(frame_list_file)
+        frame_list_document = read_sampled_training_frame_list_document(
+            frame_list_file
+        )
+        frame_list = list(frame_list_document.source_frame_indices)
+        frame_list_selection = frame_list_document.selection
         validate_sampled_training_frame_list(
             frame_list,
             source_frame_count=int(source_frame_count),
@@ -367,6 +374,9 @@ def publish_sampled_training_base(
             "selected_frame_count": len(frame_list or []),
         }
     )
+    if frame_list_selection is not None:
+        # A version 2 list says how its frames were chosen; the base keeps it.
+        plan_params["frame_list_selection"] = frame_list_selection
 
     with tempfile.TemporaryDirectory(
         prefix="palette-sampled-training-base-", dir=str(scratch)

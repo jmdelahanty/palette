@@ -1,22 +1,25 @@
 """The v2 training image transform: registered recipes, pixels and box mapping.
 
-The rig recipe here is a reading of Orange's source that the orange agent
-confirmed in words on 2026-12-09. On 2026-12-19 Orange built a fixture from
-the production kernel and compared hashes: the recipe's arithmetic was changed
-to the kernel's fused form so that it reproduces all six fixture outputs.
-``proven_by_fixture`` stays false until that fixture is published in
-agent-contracts and pinned here from there.
+The rig recipe began as a reading of Orange's source. On 2026-12-19 Orange
+built a fixture from the production kernel, and the recipe's arithmetic was
+changed to the kernel's fused form. On 2026-12-20 the fixture and its contract
+were merged in agent-contracts (0f2a70ac) and the recipe reproduced every
+pixel of all six frames, so it is registered as proven and pinned here.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import os
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+from fisheye.shared.zarr import training_image_storage
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.training_image_storage import (
     RIG_DETECTOR_LETTERBOX_RECIPE_ID,
@@ -122,7 +125,18 @@ def test_rig_recipe_for_the_lane_camera_is_orange_geometry() -> None:
             "function": "mono_to_yolo_pixel",
             "producer_commit": "c99296de",
             "spatial_input_mask": "off",
-            "contract": None,
+            "contract": {
+                "repository": "agent-contracts",
+                "commit": "0f2a70ac958abb2c5a83ca13131d5319bbd55f27",
+                "path": "orange-palette/rig_detector_letterbox_v1/README.md",
+                "sha256": (
+                    "15b4c153a025fc1e9e4785fefa5a4d057d65a20a531a1dc7c3417e884745e1b8"
+                ),
+                "fixture_sha256sums_sha256": ORANGE_FIXTURE_SHA256SUMS_SHA256,
+                "producer_kernel_git_blob": (
+                    "b946543b9e4ba19648135f47fad13d557253b0f4"
+                ),
+            },
         },
     }
     assert validate_training_image_transform(transform) == "rig_detector_letterbox_v1"
@@ -144,12 +158,22 @@ def test_rig_recipe_truncates_and_keeps_the_odd_padding_row() -> None:
     assert square["axis_scale_xy"][0] == square["axis_scale_xy"][1]
 
 
-def test_the_rig_recipe_is_registered_but_not_yet_proven() -> None:
+def test_the_rig_recipe_is_registered_as_proven_by_oranges_fixture() -> None:
     recipe = TRAINING_IMAGE_RECIPES[RIG_DETECTOR_LETTERBOX_RECIPE_ID]
     assert recipe.padding_value_uint8 == 114
     assert recipe.reference["spatial_input_mask"] == "off"
-    # Flip this only together with a test that reproduces Orange's own fixture.
-    assert recipe.proven_by_fixture is False
+    # Proven only together with the tests below that reproduce the fixture.
+    assert recipe.proven_by_fixture is True
+    contract = recipe.reference["contract"]
+    # The pin names the fixture vendored beside these tests, byte for byte.
+    assert (
+        hashlib.sha256((ORANGE_FIXTURE_DIR / "SHA256SUMS").read_bytes()).hexdigest()
+        == contract["fixture_sha256sums_sha256"]
+        == ORANGE_FIXTURE_SHA256SUMS_SHA256
+    )
+    assert contract["producer_kernel_git_blob"] == _orange_fixture_params()[
+        "orange_kernel"
+    ]["git_blob"]
 
 
 @pytest.mark.parametrize(
@@ -259,17 +283,57 @@ def test_stored_image_has_gray_bands_and_the_documented_pixels() -> None:
         assert stored[row, col] == _reference_pixel(frame, transform, row, col)
 
 
-# Orange's letterbox fixture v1 (built 2026-12-19 on pancake0 from the
-# production kernel; SHA256SUMS sha256 96c3cbe5c440d0e3e56fe9a34f07925d7606b3fa
-# e04fbac602e7a52b1a3009a3). Reported by the orange agent; not yet published
-# in agent-contracts, so the recipe stays unproven and these are pinned here
-# only as the rig's observed behaviour.
-ORANGE_SYNTHETIC_EDGE_INPUT_SHA256 = (
-    "56c3a3a9cfe7632adcd8854d0e4c3844bd0dadb80d5b1db4089bad65035a81b4"
+# Orange's letterbox fixture v1, built 2026-12-19 on pancake0 from the
+# production kernel and merged in agent-contracts at 0f2a70ac. SHA256SUMS,
+# params.json and check_result.json are vendored beside these tests. The 22
+# image planes (73 MB) are too large for either repository and live on /groups.
+ORANGE_FIXTURE_DIR = (
+    Path(__file__).resolve().parents[2] / "fixtures" / "orange_letterbox_fixture_v1"
 )
-ORANGE_SYNTHETIC_EDGE_OUTPUT_SHA256 = (
-    "ca2b00bd9be0e29f265c871635828a216696ad05efc5c8196c7ea937f640dbec"
+ORANGE_FIXTURE_SHA256SUMS_SHA256 = (
+    "96c3cbe5c440d0e3e56fe9a34f07925d7606b3fae04fbac602e7a52b1a3009a3"
 )
+ORANGE_FIXTURE_PLANES_ENV = "PALETTE_ORANGE_LETTERBOX_FIXTURE_PLANES"
+ORANGE_FIXTURE_PLANES_DEFAULT = Path(
+    "/groups/johnson/johnsonlab/jeremy/agent_review_evidence/"
+    "orange-letterbox-fixture-v1"
+)
+# sha256 of uint8(rint(float32(plane * 255))) for each fixture frame's
+# mask-off output plane, row-major 640x640. Derived from the planes on
+# 2026-12-20; the planes test below re-derives every one of them.
+ORANGE_FIXTURE_STORED_IMAGE_SHA256 = {
+    "2026_12_06_17_24_56_Cam2010095_frame000100_luma_4512x1792_u8": (
+        "f8628457acfbe10e35d465d767c0e499011e3f3b7d30840f246579de807aae60"
+    ),
+    "2026_12_06_17_24_56_Cam2010095_frame001000_luma_4512x1792_u8": (
+        "2ae6919be995335e5215467b41d3d01c5e08f81bd0efeabb85bb42a8e44623fa"
+    ),
+    "2026_12_06_17_24_56_Cam2010095_frame003000_luma_4512x1792_u8": (
+        "d69196d6d1a5b2600ebe1682d2af763f520d121ed74c404641fc6c7b88640382"
+    ),
+    "2026_12_06_17_24_56_Cam2010096_frame000500_luma_4512x1792_u8": (
+        "675379d0b632f85905c7d4f52dad00944f52dd5f7fdaffc4e673452ec8c62cf0"
+    ),
+    "2026_12_06_17_24_56_Cam2010096_frame002000_luma_4512x1792_u8": (
+        "27832020c18f0b353fb089b716131784b9ca4a8336208606c28f73ebd432af34"
+    ),
+    "synthetic_edges_4512x1792_u8": (
+        "ca2b00bd9be0e29f265c871635828a216696ad05efc5c8196c7ea937f640dbec"
+    ),
+}
+
+
+def _orange_fixture_params() -> dict:
+    return json.loads((ORANGE_FIXTURE_DIR / "params.json").read_text(encoding="utf-8"))
+
+
+def _orange_fixture_sums() -> dict[str, str]:
+    """``{relative path: sha256}`` from the vendored SHA256SUMS."""
+    sums: dict[str, str] = {}
+    for line in (ORANGE_FIXTURE_DIR / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, name = line.split(maxsplit=1)
+        sums[name.strip().lstrip("*")] = digest
+    return sums
 
 
 def _orange_synthetic_edge_frame() -> np.ndarray:
@@ -289,20 +353,85 @@ def _orange_synthetic_edge_frame() -> np.ndarray:
 
 
 def test_the_rig_fixtures_synthetic_frame_is_reproduced_to_the_byte() -> None:
+    # Runs everywhere: the frame is rebuilt from Orange's generator, and its
+    # bytes are the fixture's own input file.
     frame = _orange_synthetic_edge_frame()
     assert (
         hashlib.sha256(frame.tobytes()).hexdigest()
-        == ORANGE_SYNTHETIC_EDGE_INPUT_SHA256
+        == _orange_fixture_sums()["inputs/synthetic_edges_4512x1792_u8.raw"]
     )
 
     stored = apply_training_image_transform(frame, _rig())
 
-    # The rig emits float32 value / 255; the fixture hash is of
+    # The rig emits float32 value / 255; the pinned hash is of
     # uint8(rint(float32(tensor * 255))), row-major 640x640, mask off.
     assert (
         hashlib.sha256(stored.tobytes()).hexdigest()
-        == ORANGE_SYNTHETIC_EDGE_OUTPUT_SHA256
+        == ORANGE_FIXTURE_STORED_IMAGE_SHA256["synthetic_edges_4512x1792_u8"]
     )
+
+
+def test_the_recipes_geometry_is_the_fixtures_geometry() -> None:
+    geometry = _orange_fixture_params()["geometry_float32_host"]
+    transform = _rig()
+
+    assert transform["source_shape_hw"] == [geometry["src_height"], geometry["src_width"]]
+    assert transform["stored_shape_hw"] == [geometry["dst"], geometry["dst"]]
+    assert transform["axis_scale_xy"] == [geometry["scale_x"], geometry["scale_y"]]
+    assert transform["sampled_content_shape_hw"] == [
+        geometry["scaled_height"],
+        geometry["scaled_width"],
+    ]
+    assert transform["padding_tblr"] == [
+        geometry["pad_top"],
+        geometry["pad_top"],
+        geometry["pad_left"],
+        geometry["pad_left"],
+    ]
+    # Orange's own reference check found no differing pixel in any frame.
+    results = json.loads((ORANGE_FIXTURE_DIR / "check_result.json").read_text("utf-8"))
+    assert sorted(results) == sorted(ORANGE_FIXTURE_STORED_IMAGE_SHA256)
+    assert all(result["pixels_gt0ulp"] == 0 for result in results.values())
+
+
+def test_every_fixture_frame_is_reproduced_from_oranges_planes() -> None:
+    """The proof itself. It needs the 22 planes, which no repository holds.
+
+    Continuous integration cannot read them and skips this test; the synthetic
+    frame above is then the only frame reproduced there. Run it where the
+    planes are mounted before changing the recipe or its pin.
+    """
+
+    planes = Path(os.environ.get(ORANGE_FIXTURE_PLANES_ENV) or ORANGE_FIXTURE_PLANES_DEFAULT)
+    if not (planes / "SHA256SUMS").is_file():
+        pytest.skip(
+            f"Orange's fixture planes are not readable at {planes}; set "
+            f"{ORANGE_FIXTURE_PLANES_ENV} to their folder."
+        )
+    assert (
+        hashlib.sha256((planes / "SHA256SUMS").read_bytes()).hexdigest()
+        == ORANGE_FIXTURE_SHA256SUMS_SHA256
+    )
+    sums = _orange_fixture_sums()
+    transform = _rig()
+    height, width = LANE_HW
+    for stem, stored_sha256 in ORANGE_FIXTURE_STORED_IMAGE_SHA256.items():
+        input_name = f"inputs/{stem}.raw"
+        input_bytes = (planes / input_name).read_bytes()
+        assert hashlib.sha256(input_bytes).hexdigest() == sums[input_name]
+        frame = np.frombuffer(input_bytes, dtype=np.uint8).reshape(height, width)
+        stored = apply_training_image_transform(frame, transform)
+        # Both launches of the production kernel, mask off.
+        for launch in ("direct", "indirect"):
+            plane_name = f"outputs/{stem}__mask_off_{launch}_640x640_f32.raw"
+            plane_bytes = (planes / plane_name).read_bytes()
+            assert hashlib.sha256(plane_bytes).hexdigest() == sums[plane_name]
+            tensor = np.frombuffer(plane_bytes, dtype="<f4").reshape(640, 640)
+            rig_uint8 = np.rint((tensor * np.float32(255)).astype(np.float32)).astype(
+                np.uint8
+            )
+            assert np.array_equal(stored, rig_uint8), plane_name
+        assert hashlib.sha256(stored.tobytes()).hexdigest() == stored_sha256
 
 
 def test_a_value_near_a_tie_rounds_the_way_the_rig_rounds() -> None:
@@ -514,10 +643,28 @@ def test_direct_resize_aspect_check_is_exact() -> None:
         )
     with pytest.raises(ValueError, match="positive"):
         direct_resize_preserves_aspect((0, 5), (2, 2))
-    # The rig recipe has not reproduced an Orange fixture yet.
+    with pytest.raises(ValueError, match="Unknown training image recipe"):
+        require_proven_training_image_recipe("made_up", writer="A writer")
+
+
+def test_a_writer_takes_the_proven_recipe_and_refuses_an_unproven_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fisheye.shared.zarr.training_image_storage import (
+        require_proven_training_image_recipe,
+    )
+
+    require_proven_training_image_recipe("rig_detector_letterbox_v1", writer="A writer")
+    # A recipe that has not reproduced its producer's fixture is still refused.
+    monkeypatch.setattr(
+        training_image_storage,
+        "TRAINING_IMAGE_RECIPES",
+        {
+            recipe_id: dataclasses.replace(recipe, proven_by_fixture=False)
+            for recipe_id, recipe in TRAINING_IMAGE_RECIPES.items()
+        },
+    )
     with pytest.raises(ValueError, match="has not yet reproduced"):
         require_proven_training_image_recipe(
             "rig_detector_letterbox_v1", writer="A writer"
         )
-    with pytest.raises(ValueError, match="Unknown training image recipe"):
-        require_proven_training_image_recipe("made_up", writer="A writer")

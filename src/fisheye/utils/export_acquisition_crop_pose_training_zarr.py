@@ -109,6 +109,8 @@ class _CropMetaTable:
     blank_frame: np.ndarray
     crop_xywh: np.ndarray
     detection_xywh: np.ndarray
+    # Orange's confidence for the realtime detection; NaN where not recorded.
+    detection_confidence: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +322,7 @@ def load_crop_meta_table(crop_meta_path: Path) -> _CropMetaTable:
     blank_frame: list[bool] = []
     crop_xywh: list[tuple[float, float, float, float]] = []
     detection_xywh: list[tuple[float, float, float, float]] = []
+    detection_confidence: list[float] = []
 
     with crop_meta_path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
@@ -349,6 +352,7 @@ def load_crop_meta_table(crop_meta_path: Path) -> _CropMetaTable:
             det_w = _safe_float(row.get("detection_w"))
             det_h = _safe_float(row.get("detection_h"))
             detection_xywh.append((det_x, det_y, det_w, det_h))
+            detection_confidence.append(_safe_float(row.get("detection_confidence")))
 
     return _CropMetaTable(
         frame_indices=np.asarray(frame_indices, dtype=np.int64),
@@ -359,6 +363,7 @@ def load_crop_meta_table(crop_meta_path: Path) -> _CropMetaTable:
         blank_frame=np.asarray(blank_frame, dtype=bool),
         crop_xywh=np.asarray(crop_xywh, dtype=np.float64).reshape(-1, 4),
         detection_xywh=np.asarray(detection_xywh, dtype=np.float64).reshape(-1, 4),
+        detection_confidence=np.asarray(detection_confidence, dtype=np.float64),
     )
 
 

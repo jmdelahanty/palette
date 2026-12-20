@@ -54,7 +54,9 @@ class TrainingImageRecipe:
 
     ``proven_by_fixture`` is false while the recipe is a reading of the
     producer's source code that has not yet reproduced the producer's own
-    output. Writers of production stores must refuse an unproven recipe.
+    output. Writers of production stores must refuse an unproven recipe. It is
+    true only for a recipe whose ``reference["contract"]`` names the
+    producer's published fixture and whose pixels reproduce that fixture.
     """
 
     recipe_id: str
@@ -82,9 +84,25 @@ TRAINING_IMAGE_RECIPES: Mapping[str, TrainingImageRecipe] = {
             "function": "mono_to_yolo_pixel",
             "producer_commit": "c99296de",
             "spatial_input_mask": "off",
-            "contract": None,
+            # Orange's contract and byte-exact fixture, pinned from the merged
+            # agent-contracts commit. The 12 mask-off planes are the proof.
+            "contract": {
+                "repository": "agent-contracts",
+                "commit": "0f2a70ac958abb2c5a83ca13131d5319bbd55f27",
+                "path": "orange-palette/rig_detector_letterbox_v1/README.md",
+                "sha256": (
+                    "15b4c153a025fc1e9e4785fefa5a4d057d65a20a531a1dc7c3417e884745e1b8"
+                ),
+                "fixture_sha256sums_sha256": (
+                    "96c3cbe5c440d0e3e56fe9a34f07925d7606b3fae04fbac602e7a52b1a3009a3"
+                ),
+                "producer_kernel_git_blob": (
+                    "b946543b9e4ba19648135f47fad13d557253b0f4"
+                ),
+            },
         },
-        proven_by_fixture=False,
+        # Reproduced on 2026-12-20: every pixel of all six fixture frames.
+        proven_by_fixture=True,
     )
 }
 
