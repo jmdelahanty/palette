@@ -56,7 +56,11 @@ from fisheye.registry.derived_analysis_status import (
 from fisheye.shared.run_lineage_fingerprint import write_best_effort_run_lineage_attrs
 from fisheye.shared.run_provenance import build_writer_run_provenance
 from fisheye.shared.zarr_run_completion import mark_run_complete, mark_run_started, require_runs_parent
-from fisheye.shared.detect_reason_codec import REASON_BYTES_ENCODING, REASON_BYTES_MIN_WIDTH
+from fisheye.shared.detect_reason_codec import (
+    REASON_BYTES_ENCODING,
+    REASON_BYTES_MIN_WIDTH,
+    encode_reason_bytes,
+)
 from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGE_REFINED_SUBJECT,
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
@@ -77,8 +81,10 @@ from fisheye.shared.zarr.assignment_keypoint_rebinding import (
 )
 from fisheye.pose.body_frame import (
     BODY_FRAME_COORDINATE_SPACE_ROI,
+    BODY_FRAME_REASON_OK,
     BODY_FRAME_SCHEMA_ID,
     BODY_FRAME_SCHEMA_VERSION,
+    BodyFrameResult,
     build_keypoint_body_frame_contract_attrs,
     compute_keypoint_body_frame,
 )
@@ -135,7 +141,7 @@ from fisheye.shared.zarr.analysis_storage_planning import (
     AnalysisArrayStoragePlanReceipt,
     AnalysisStoragePlanReceipt,
 )
-from fisheye.shared.heading_convention import wrap_delta_degrees
+from fisheye.shared.heading_convention import heading_degrees, wrap_delta_degrees
 
 # Preserve the long-standing module import surface while the implementation
 # and exact declarations live in ``eye_angle_schema``.
@@ -1441,6 +1447,156 @@ def _process_chunk(
     keypoint_indices: Dict[str, int],
 ) -> EyeAngleResults:
     """Process a chunk of detections into eye angles and QA flags."""
+    body_frame = compute_keypoint_body_frame(
+        keypoints_roi,
+        keypoint_indices=keypoint_indices,
+        detection_success=detection_success,
+    )
+    return _process_chunk_with_body_frame(
+        ellipse_params,
+        ellipse_success,
+        keypoints_roi,
+        detection_success,
+        keypoint_indices=keypoint_indices,
+        body_frame=body_frame,
+    )
+
+
+EYE_ANGLE_BODY_FRAME_SOURCE_NONE = 0
+EYE_ANGLE_BODY_FRAME_SOURCE_SUPPLIED = 1
+EYE_ANGLE_BODY_FRAME_SOURCE_KEYPOINT_FALLBACK = 2
+
+
+def _merge_supplied_body_frame(
+    keypoint_frame: BodyFrameResult,
+    *,
+    supplied_origin_xy: np.ndarray,
+    supplied_forward_axis_xy: np.ndarray,
+    supplied_left_axis_xy: np.ndarray,
+    supplied_valid: np.ndarray,
+    detection_success: np.ndarray,
+) -> tuple[BodyFrameResult, np.ndarray]:
+    """Prefer a supplied body frame per row, else the keypoint frame.
+
+    Returns the merged frame and an int8 per-row source indicator
+    (``EYE_ANGLE_BODY_FRAME_SOURCE_*``).  A supplied row is used only where it
+    is marked valid, its axes are finite, and the row's detection succeeded
+    (the keypoint frame applies the same detection gate).
+    """
+
+    rows = int(keypoint_frame.valid.shape[0])
+    origin = np.asarray(supplied_origin_xy, dtype=np.float32)
+    forward = np.asarray(supplied_forward_axis_xy, dtype=np.float32)
+    left = np.asarray(supplied_left_axis_xy, dtype=np.float32)
+    valid = np.asarray(supplied_valid, dtype=bool).reshape(-1)
+    for name, values in (("origin", origin), ("forward", forward), ("left", left)):
+        if values.shape != (rows, 2):
+            raise ValueError(
+                f"Supplied body-frame {name} axis must have shape ({rows}, 2); got {values.shape}."
+            )
+    if valid.shape != (rows,):
+        raise ValueError(f"Supplied body-frame validity must have shape ({rows},).")
+    use_supplied = (
+        valid
+        & np.asarray(detection_success, dtype=bool).reshape(rows)
+        & np.all(np.isfinite(forward), axis=1)
+        & np.all(np.isfinite(left), axis=1)
+    )
+    fallback = ~use_supplied & np.asarray(keypoint_frame.valid, dtype=bool)
+    source = np.full(rows, EYE_ANGLE_BODY_FRAME_SOURCE_NONE, dtype=np.int8)
+    source[use_supplied] = EYE_ANGLE_BODY_FRAME_SOURCE_SUPPLIED
+    source[fallback] = EYE_ANGLE_BODY_FRAME_SOURCE_KEYPOINT_FALLBACK
+
+    merged_origin = np.array(keypoint_frame.origin_xy, dtype=np.float32, copy=True)
+    merged_forward = np.array(keypoint_frame.forward_axis_xy, dtype=np.float32, copy=True)
+    merged_left = np.array(keypoint_frame.left_axis_xy, dtype=np.float32, copy=True)
+    merged_heading = np.array(keypoint_frame.heading_deg, dtype=np.float32, copy=True)
+    merged_origin[use_supplied] = origin[use_supplied]
+    merged_forward[use_supplied] = forward[use_supplied]
+    merged_left[use_supplied] = left[use_supplied]
+    if np.any(use_supplied):
+        # Same dtype path as ``compute_keypoint_body_frame`` (float32 axes).
+        merged_heading[use_supplied] = heading_degrees(
+            forward[use_supplied, 0],
+            forward[use_supplied, 1],
+            dtype=np.float32,
+        ).astype(np.float32, copy=False)
+    reason_bytes = np.array(keypoint_frame.failure_reason_bytes, dtype=np.uint8, copy=True)
+    if np.any(use_supplied):
+        ok_bytes = encode_reason_bytes(
+            np.asarray([BODY_FRAME_REASON_OK], dtype=object),
+            min_width=int(reason_bytes.shape[1]),
+        )[0]
+        reason_bytes[use_supplied] = ok_bytes
+    merged = BodyFrameResult(
+        origin_xy=merged_origin,
+        forward_axis_xy=merged_forward,
+        left_axis_xy=merged_left,
+        heading_deg=merged_heading,
+        valid=use_supplied | fallback,
+        failure_reason_bytes=reason_bytes,
+    )
+    return merged, source
+
+
+def _process_chunk_with_supplied_body_frame(
+    ellipse_params: np.ndarray,
+    ellipse_success: np.ndarray,
+    keypoints_roi: np.ndarray,
+    detection_success: np.ndarray,
+    *,
+    keypoint_indices: Dict[str, int],
+    supplied_origin_xy: np.ndarray,
+    supplied_forward_axis_xy: np.ndarray,
+    supplied_left_axis_xy: np.ndarray,
+    supplied_valid: np.ndarray,
+) -> tuple[EyeAngleResults, np.ndarray]:
+    """Eye angles against supplied body axes, falling back to keypoint axes.
+
+    Computation only; not used by ``run``.  The supplied axes must be unit
+    vectors in the same y-down pixel orientation as ``ellipse_params`` (a
+    translation-only ROI/camera placement preserves directions; the origin is
+    only reported, never used in an angle, but must be expressed in the
+    coordinate space the caller intends to publish).  Returns the standard
+    ``EyeAngleResults`` plus an int8 per-row body-frame source indicator.
+    Head-centroid angles (``*_centroid_deg``) still use keypoint positions,
+    projected on whichever axes the row uses.
+    """
+
+    keypoint_frame = compute_keypoint_body_frame(
+        keypoints_roi,
+        keypoint_indices=keypoint_indices,
+        detection_success=detection_success,
+    )
+    body_frame, source = _merge_supplied_body_frame(
+        keypoint_frame,
+        supplied_origin_xy=supplied_origin_xy,
+        supplied_forward_axis_xy=supplied_forward_axis_xy,
+        supplied_left_axis_xy=supplied_left_axis_xy,
+        supplied_valid=supplied_valid,
+        detection_success=detection_success,
+    )
+    result = _process_chunk_with_body_frame(
+        ellipse_params,
+        ellipse_success,
+        keypoints_roi,
+        detection_success,
+        keypoint_indices=keypoint_indices,
+        body_frame=body_frame,
+    )
+    return result, source
+
+
+def _process_chunk_with_body_frame(
+    ellipse_params: np.ndarray,
+    ellipse_success: np.ndarray,
+    keypoints_roi: np.ndarray,
+    detection_success: np.ndarray,
+    *,
+    keypoint_indices: Dict[str, int],
+    body_frame: BodyFrameResult,
+) -> EyeAngleResults:
+    """Eye angles and QA flags against an already computed body frame."""
     chunk_len = ellipse_params.shape[0]
 
     left_angles = np.full(chunk_len, np.nan, dtype=np.float32)
@@ -1476,11 +1632,6 @@ def _process_chunk(
     bladder = keypoints_roi[:, int(keypoint_indices["swim_bladder"]), :]
     eye_left_kp = keypoints_roi[:, int(keypoint_indices["eye_left"]), :]
     eye_right_kp = keypoints_roi[:, int(keypoint_indices["eye_right"]), :]
-    body_frame = compute_keypoint_body_frame(
-        keypoints_roi,
-        keypoint_indices=keypoint_indices,
-        detection_success=detection_success,
-    )
     heading_out = body_frame.heading_deg.astype(np.float64, copy=True)
     body_frame_valid = body_frame.valid
 
