@@ -1,0 +1,12 @@
+# Review-seed refinement for sampled training stores.
+#
+# Used by the training_store chain's review_seed step
+# (workflows/chains/training_store.json), which runs
+#   refine_detect <store> --detect-run .. --per-frame-top-k 1 --config <this file>
+# A sampled training store has no frame-to-frame continuity, so refine_detect
+# turns its filters off for it whatever is written here (the
+# "sampled_import_guard"). This file exists so that the step names its
+# parameters instead of falling back to a default path that may not exist.
+# It is the same empty section fisheye.utils.init_training_refined_detect_batch
+# passes.
+refine_detect: {}

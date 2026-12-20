@@ -68,7 +68,7 @@ def _array(
     *,
     required: bool = True,
     source: str,
-    line: int,
+    symbol: str,
     note: str = "",
 ) -> dict[str, object]:
     return {
@@ -77,7 +77,7 @@ def _array(
         "shape_template": list(shape),
         "required": required,
         "access_pattern": _access_pattern(name),
-        "evidence": {"file": source, "line": line},
+        "evidence": {"file": source, "symbol": symbol},
         "note": note,
     }
 
@@ -100,196 +100,292 @@ def _access_pattern(name: str) -> str:
 def _current_runtime_variants(
     declarations: Mapping[str, Mapping[str, object]],
 ) -> list[dict[str, object]]:
+    # Evidence names the writing function, never a source line (schema v4).
     yolo_source = "src/fisheye/detection/detect_yolo.py"
+    yolo_symbol = "fisheye.detection.detect_yolo:_write_detection_output_arrays"
     refined_source = "src/fisheye/shared/refined_detect_curation.py"
+    refined_symbol = (
+        "fisheye.shared.refined_detect_curation:_write_dense_curated_root_arrays"
+    )
     quality_source = "src/fisheye/refinement/detect_quality_collection.py"
+    quality_symbol = (
+        "fisheye.refinement.detect_quality_collection:run_collection_detect_quality"
+    )
 
     canonical_arrays = [
         _array(
-            "frame_indices", "int32", ("n_detections",), source=yolo_source, line=3183
+            "frame_indices",
+            "int32",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
         ),
         _array(
             "bbox_norm_coords",
             "float64",
             ("n_detections", 4),
             source=yolo_source,
-            line=3184,
+            symbol=yolo_symbol,
         ),
-        _array("scores", "float32", ("n_detections",), source=yolo_source, line=3185),
-        _array("class_ids", "int32", ("n_detections",), source=yolo_source, line=3186),
         _array(
-            "instance_key", "uint64", ("n_detections",), source=yolo_source, line=3237
+            "scores",
+            "float32",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
+        _array(
+            "class_ids",
+            "int32",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
+        _array(
+            "instance_key",
+            "uint64",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
         ),
         _array(
             "source_acquisition_frame_index",
             "int64",
             ("n_detections",),
             source=yolo_source,
-            line=3284,
+            symbol=yolo_symbol,
         ),
         _array(
             "bbox_img_xyxy",
             "float64",
             ("n_detections", 4),
             source=yolo_source,
-            line=3288,
+            symbol=yolo_symbol,
         ),
         _array(
             "centers_img_xy",
             "float64",
             ("n_detections", 2),
             source=yolo_source,
-            line=3288,
+            symbol=yolo_symbol,
         ),
-        _array("frame_counts", "int32", ("n_frames",), source=yolo_source, line=3191),
+        _array(
+            "frame_counts",
+            "int32",
+            ("n_frames",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
         _array(
             "n_detections",
             "int32",
             ("n_frames",),
             source=yolo_source,
-            line=1433,
+            symbol=yolo_symbol,
             note="Current compatibility alias written alongside frame_counts.",
         ),
     ]
     artifact_arrays = [
         _array(
-            "frame_indices", "int32", ("n_detections",), source=yolo_source, line=1584
+            "frame_indices",
+            "int32",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
         ),
         _array(
             "bbox_norm_coords",
             "float64",
             ("n_detections", 4),
             source=yolo_source,
-            line=1585,
+            symbol=yolo_symbol,
         ),
-        _array("scores", "float32", ("n_detections",), source=yolo_source, line=1586),
-        _array("class_ids", "int32", ("n_detections",), source=yolo_source, line=1587),
+        _array(
+            "scores",
+            "float32",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
+        _array(
+            "class_ids",
+            "int32",
+            ("n_detections",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
         _array(
             "artifact_row_id",
             "uint64",
             ("n_detections",),
             source=yolo_source,
-            line=1588,
+            symbol=yolo_symbol,
         ),
-        _array("frame_counts", "int32", ("n_frames",), source=yolo_source, line=1614),
-        _array("n_detections", "int32", ("n_frames",), source=yolo_source, line=1615),
+        _array(
+            "frame_counts",
+            "int32",
+            ("n_frames",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
+        _array(
+            "n_detections",
+            "int32",
+            ("n_frames",),
+            source=yolo_source,
+            symbol=yolo_symbol,
+        ),
     ]
     quality_collection_arrays = [
-        _array("quality_flags", "int8", ("n_frames",), source=quality_source, line=936),
+        _array(
+            "quality_flags",
+            "int8",
+            ("n_frames",),
+            source=quality_source,
+            symbol=quality_symbol,
+        ),
         _array(
             "detection_quality_labels",
             "int8",
             ("n_detections",),
             source=quality_source,
-            line=943,
+            symbol=quality_symbol,
         ),
         _array(
-            "instance_key", "uint64", ("n_detections",), source=quality_source, line=950
+            "instance_key",
+            "uint64",
+            ("n_detections",),
+            source=quality_source,
+            symbol=quality_symbol,
         ),
     ]
     dense_refined_arrays = [
         _array(
-            "refined_row_ids", "int64", ("n_curated",), source=refined_source, line=1937
+            "refined_row_ids",
+            "int64",
+            ("n_curated",),
+            source=refined_source,
+            symbol=refined_symbol,
         ),
         _array(
-            "frame_indices", "int32", ("n_curated",), source=refined_source, line=1938
+            "frame_indices",
+            "int32",
+            ("n_curated",),
+            source=refined_source,
+            symbol=refined_symbol,
         ),
-        _array("entity_ids", "int32", ("n_curated",), source=refined_source, line=1939),
+        _array(
+            "entity_ids",
+            "int32",
+            ("n_curated",),
+            source=refined_source,
+            symbol=refined_symbol,
+        ),
         _array(
             "bbox_img_xyxy",
             "float64",
             ("n_curated", 4),
             source=refined_source,
-            line=1997,
+            symbol=refined_symbol,
         ),
         _array(
             "bbox_norm_coords",
             "float64",
             ("n_curated", 4),
             source=refined_source,
-            line=1940,
+            symbol=refined_symbol,
         ),
         _array(
-            "status_codes", "int8", ("n_curated",), source=refined_source, line=1941
+            "status_codes",
+            "int8",
+            ("n_curated",),
+            source=refined_source,
+            symbol=refined_symbol,
         ),
         _array(
             "source_kind_codes",
             "int8",
             ("n_curated",),
             source=refined_source,
-            line=1942,
+            symbol=refined_symbol,
         ),
         _array(
             "manual_edit_flags",
             "bool",
             ("n_curated",),
             source=refined_source,
-            line=1968,
+            symbol=refined_symbol,
         ),
         _array(
             "source_detect_row_index",
             "int32",
             ("n_curated",),
             source=refined_source,
-            line=1948,
+            symbol=refined_symbol,
         ),
         _array(
             "review_state_codes",
             "int8",
             ("n_curated",),
             source=refined_source,
-            line=1943,
+            symbol=refined_symbol,
         ),
         _array(
             "keypoints_state_codes",
             "int8",
             ("n_curated",),
             source=refined_source,
-            line=1944,
+            symbol=refined_symbol,
         ),
         _array(
             "subject_mask_state_codes",
             "int8",
             ("n_curated",),
             source=refined_source,
-            line=1945,
+            symbol=refined_symbol,
         ),
         _array(
             "eye_mask_state_codes",
             "int8",
             ("n_curated",),
             source=refined_source,
-            line=1946,
+            symbol=refined_symbol,
         ),
         _array(
             "swim_bladder_state_codes",
             "int8",
             ("n_curated",),
             source=refined_source,
-            line=1947,
+            symbol=refined_symbol,
         ),
         _array(
             "confidence_scores",
             "float32",
             ("n_curated",),
             source=refined_source,
-            line=1982,
+            symbol=refined_symbol,
         ),
-        _array("class_ids", "int32", ("n_curated",), source=refined_source, line=1989),
+        _array(
+            "class_ids",
+            "int32",
+            ("n_curated",),
+            source=refined_source,
+            symbol=refined_symbol,
+        ),
         _array(
             "detection_source",
             "int8",
             ("n_curated",),
             required=False,
             source=refined_source,
-            line=1975,
+            symbol=refined_symbol,
         ),
         _array(
             "reason_bytes",
             "uint8",
             ("n_curated", "reason_width"),
             source="src/fisheye/shared/detect_reason_codec.py",
-            line=67,
+            symbol="fisheye.shared.detect_reason_codec:write_reason_columns",
         ),
         _array(
             "review_notes",
@@ -297,7 +393,7 @@ def _current_runtime_variants(
             ("n_curated",),
             required=False,
             source=refined_source,
-            line=2045,
+            symbol=refined_symbol,
         ),
     ]
 
@@ -312,7 +408,9 @@ def _current_runtime_variants(
             ("n_instances",),
             required=False,
             source=refined_source,
-            line=1756,
+            symbol=(
+                "fisheye.shared.refined_detect_curation:_write_sparse_instances_arrays"
+            ),
         )
     )
     source_detections = [
@@ -343,7 +441,10 @@ def _current_runtime_variants(
                 str(observed["dtype"]),
                 template,
                 source="src/fisheye/utils/publish_clipped_refined_detect_snapshot.py",
-                line=396,
+                symbol=(
+                    "fisheye.utils.publish_clipped_refined_detect_snapshot:"
+                    "_build_array_plans"
+                ),
                 note=(
                     "Current clipped-collection publication plan; exact dtype is also "
                     "confirmed by the dated Sleepyfish observation."
@@ -475,7 +576,7 @@ def _declared_variants(
                 "shape_template": row["shape_template"],
                 "required": row["required"],
                 "access_pattern": row["access_pattern"],
-                "evidence": {"file": row["file"], "line": row["line"]},
+                "evidence": {"file": row["file"], "symbol": row["symbol"]},
                 "note": row["description"],
             }
             for row in sorted(rows, key=lambda item: str(item["array_name"]))
@@ -532,7 +633,8 @@ def _project_evidence(
             "affiliation_role": role,
             "affiliation_basis": basis,
             "file": raw.get("file"),
-            "line": raw.get("line"),
+            "symbol": raw.get("enclosing_symbol") if writer else raw.get("symbol"),
+            "ordinal": raw.get("ordinal"),
             "path_pattern": raw.get("path_pattern"),
             "declaring_stage": raw.get("declaring_stage"),
             "array_name": raw.get("array_name"),
@@ -562,8 +664,9 @@ def _project_evidence(
         key=lambda item: (
             str(item["affiliation_role"]),
             str(item["file"]),
-            int(item["line"] or 0),
+            str(item["symbol"]),
             str(item["array_name"]),
+            str(item["evidence_id"]),
         ),
     )
 
@@ -906,9 +1009,6 @@ def build_detection_document(
     )
     downstream = _downstream_lineage_summary(schema_evidence)
     observations = _sleepyfish_observations()
-    evidence_roles: dict[str, int] = defaultdict(int)
-    for row in schema_evidence:
-        evidence_roles[str(row["affiliation_role"])] += 1
     accepted_target_decisions = [
         {
             "decision_id": "canonical_detection_continuous_geometry_dtype.v1",
@@ -940,7 +1040,7 @@ def build_detection_document(
     ]
     return {
         "schema_id": "palette.zarr_detection_schema_inventory",
-        "schema_version": 3,
+        "schema_version": 4,
         "status": "review_inventory_not_accepted_contract",
         "generation_policy": (
             "deterministic projection of the static repository census plus explicitly "
@@ -951,25 +1051,6 @@ def build_detection_document(
             "owned_stages": sorted(_OWNED_STAGES),
             "downstream_lineage_arrays": sorted(_DOWNSTREAM_LINEAGE_ARRAYS),
         },
-        "summary": {
-            "declared_variant_count": len(declared),
-            "declared_array_binding_count": sum(
-                len(item["arrays"]) for item in declared
-            ),
-            "current_runtime_variant_count": len(runtime),
-            "current_runtime_array_binding_count": sum(
-                len(item["arrays"]) for item in runtime
-            ),
-            "unresolved_conflict_count": len(conflicts),
-            "schema_evidence_count": len(schema_evidence),
-            "writer_evidence_count": len(writer_evidence),
-            "schema_evidence_by_role": dict(sorted(evidence_roles.items())),
-            "downstream_lineage_leaf_count": len(downstream),
-            "physical_observation_count": len(observations),
-            "physical_observed_array_binding_count": sum(
-                len(item["arrays"]) for item in observations
-            ),
-        },
         "declared_variants": declared,
         "current_runtime_variants": runtime,
         "accepted_target_decisions": accepted_target_decisions,
@@ -978,6 +1059,43 @@ def build_detection_document(
         "dated_physical_observations": observations,
         "schema_evidence": schema_evidence,
         "writer_evidence": writer_evidence,
+    }
+
+
+def summarize_detection_inventory(document: Mapping[str, object]) -> dict[str, object]:
+    """Derive the aggregate counts from the persisted document (not persisted).
+
+    Since schema_version 4 the document carries no ``summary`` block, so two
+    branches that both change detection writers do not conflict on count lines.
+    """
+
+    def items(key: str) -> list[Mapping[str, object]]:
+        value = document[key]
+        assert isinstance(value, Sequence)
+        return [item for item in value if isinstance(item, Mapping)]
+
+    def binding_count(key: str) -> int:
+        return sum(len(item["arrays"]) for item in items(key))  # type: ignore[arg-type]
+
+    roles: dict[str, int] = defaultdict(int)
+    for row in items("schema_evidence"):
+        roles[str(row["affiliation_role"])] += 1
+    return {
+        "declared_variant_count": len(items("declared_variants")),
+        "declared_array_binding_count": binding_count("declared_variants"),
+        "current_runtime_variant_count": len(items("current_runtime_variants")),
+        "current_runtime_array_binding_count": binding_count(
+            "current_runtime_variants"
+        ),
+        "unresolved_conflict_count": len(items("conflicts")),
+        "schema_evidence_count": len(items("schema_evidence")),
+        "writer_evidence_count": len(items("writer_evidence")),
+        "schema_evidence_by_role": dict(sorted(roles.items())),
+        "downstream_lineage_leaf_count": len(items("downstream_lineage")),
+        "physical_observation_count": len(items("dated_physical_observations")),
+        "physical_observed_array_binding_count": binding_count(
+            "dated_physical_observations"
+        ),
     }
 
 
@@ -1002,8 +1120,7 @@ def _markdown_table(
 def render_detection_inventory(document: Mapping[str, object]) -> str:
     """Render a concise review document while JSON retains every evidence row."""
 
-    summary = document["summary"]
-    assert isinstance(summary, Mapping)
+    summary = summarize_detection_inventory(document)
     variants = document["current_runtime_variants"]
     conflicts = document["conflicts"]
     observations = document["dated_physical_observations"]
