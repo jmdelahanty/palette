@@ -16,8 +16,19 @@ from ..shared.mask_geometry import (
 from ..shared.mask_geometry import (
     select_component_near_point as _select_component_near_point,
 )
+from .subject_mask_finalization import default_eyes_union_policy
 
 EYES_UNION_ASSIGNMENT_METHOD = "subject_eyes_union_keypoint_assignment_v1"
+WHOLE_COMPONENT_ASSIGNMENT_METHOD = (
+    "subject_eyes_union_whole_component_assignment_v1"
+)
+SPLIT_POLICY_BISECTOR = "bisector"
+SPLIT_POLICY_WHOLE_COMPONENTS = "whole_components"
+SPLIT_POLICIES = (SPLIT_POLICY_BISECTOR, SPLIT_POLICY_WHOLE_COMPONENTS)
+SPLIT_MODE_NONE = 0
+SPLIT_MODE_WHOLE_COMPONENTS = 1
+SPLIT_MODE_BISECTOR = 2
+COMPONENT_NAMING_MIN_ABS_COS = 0.2
 EYE_COMPONENTS = ("eye_left", "eye_right")
 _HALFPLANE_EXACT_BOUNDARY_EPS = np.float32(0.25)
 
@@ -30,6 +41,10 @@ class EyesUnionAssignmentResult:
     summary: dict[str, object]
     phase_seconds: Mapping[str, float]
     eye_geometry: Mapping[str, object]
+    # Per row: 0 = failed before any split; 1 = two components kept whole by
+    # ``whole_components``; 2 = went through the nearest-keypoint split
+    # (including the component fast path), whether or not the split succeeded.
+    split_mode: np.ndarray
 
 
 def _read_optional_source_crop_row_ids(value: object | None) -> np.ndarray | None:
@@ -451,6 +466,51 @@ def _split_union_by_keypoints_batch_into(
     )
 
 
+def _assign_whole_components_row(
+    union_row: np.ndarray,
+    eye_left: np.ndarray,
+    eye_right: np.ndarray,
+) -> tuple[int, np.ndarray | None, np.ndarray | None]:
+    """Return ``(component_count, left_mask, right_mask)`` for one union mask.
+
+    Components below the eyes-union minimum area are ignored. The two largest
+    of the rest are kept whole, so a third component larger than an eye
+    replaces that eye; ties in pixel count go to the lower label. Both masks
+    are None when fewer than two components remain or the naming is ambiguous.
+    """
+
+    labels, label_total = _connected_component_labels(union_row)
+    areas = np.bincount(labels.ravel(), minlength=label_total + 1)[1:]
+    minimum_area = default_eyes_union_policy().min_component_area_px
+    kept_labels = np.flatnonzero(areas >= minimum_area) + 1
+    component_count = int(kept_labels.size)
+    if component_count < 2:
+        return component_count, None, None
+    order = np.argsort(-areas[kept_labels - 1], kind="stable")
+    first, second = (int(kept_labels[i]) for i in order[:2])
+    mask_first = labels == first
+    mask_second = labels == second
+    ys_first, xs_first = np.nonzero(mask_first)
+    ys_second, xs_second = np.nonzero(mask_second)
+    component_axis = np.array(
+        [xs_first.mean() - xs_second.mean(), ys_first.mean() - ys_second.mean()]
+    )
+    eye_axis = np.asarray(eye_left, dtype=np.float64) - np.asarray(
+        eye_right, dtype=np.float64
+    )
+    component_norm = float(np.linalg.norm(component_axis))
+    if component_norm < 1e-9:
+        return component_count, None, None
+    cosine = float(
+        np.dot(component_axis, eye_axis) / (component_norm * np.linalg.norm(eye_axis))
+    )
+    if cosine >= COMPONENT_NAMING_MIN_ABS_COS:
+        return component_count, mask_first, mask_second
+    if cosine <= -COMPONENT_NAMING_MIN_ABS_COS:
+        return component_count, mask_second, mask_first
+    return component_count, None, None
+
+
 def _join_reason_tags(tags: list[str]) -> str:
     return "|".join(str(tag) for tag in tags if str(tag).strip())
 
@@ -471,6 +531,7 @@ def assign_eyes_union_to_lr(
     use_component_fast_path: bool = False,
     measure_ellipses: bool = True,
     minimum_component_area_px_by_name: Mapping[str, int] | None = None,
+    split_policy: str = SPLIT_POLICY_BISECTOR,
 ) -> EyesUnionAssignmentResult:
     """Convert raw ``eyes_union`` masks into canonical LR eye component masks.
 
@@ -482,8 +543,16 @@ def assign_eyes_union_to_lr(
     ``measure_ellipses=False`` is a diagnostic/benchmark mode for evaluating a
     possible future contract where left/right assignment is separated from
     ellipse-shape QC. Production callers should keep the default.
+
+    ``split_policy`` is ``"bisector"`` (default) or ``"whole_components"``; see
+    ``docs/refined_subject_masks_runs_contract.md``.
     """
 
+    if split_policy not in SPLIT_POLICIES:
+        raise ValueError(
+            f"split_policy must be one of {SPLIT_POLICIES!r}, got {split_policy!r}."
+        )
+    whole_policy = split_policy == SPLIT_POLICY_WHOLE_COMPONENTS
     union = np.asarray(union_masks, dtype=np.uint8)
     if union.ndim != 3:
         raise ValueError(
@@ -561,6 +630,29 @@ def assign_eyes_union_to_lr(
     candidate_rows = np.flatnonzero(
         union_nonempty & success & left_valid & right_valid & ~coincident
     )
+    whole_mask = np.zeros((total_rows,), dtype=bool)
+    ambiguous_mask = np.zeros((total_rows,), dtype=bool)
+    extra_component_mask = np.zeros((total_rows,), dtype=bool)
+    if whole_policy:
+        whole_phase_start = time.perf_counter()
+        for row_idx in candidate_rows:
+            component_count, whole_left, whole_right = _assign_whole_components_row(
+                union_bool[row_idx], left_points[row_idx], right_points[row_idx]
+            )
+            if component_count < 2:
+                continue
+            if whole_left is None:
+                ambiguous_mask[row_idx] = True
+                continue
+            whole_mask[row_idx] = True
+            extra_component_mask[row_idx] = component_count > 2
+            left_masks[row_idx] = whole_left
+            right_masks[row_idx] = whole_right
+        candidate_rows = candidate_rows[
+            ~(whole_mask[candidate_rows] | ambiguous_mask[candidate_rows])
+        ]
+        _add_phase(phase_seconds, "whole_components", whole_phase_start)
+        phase_start = time.perf_counter()
     fast_path_rows = np.zeros((0,), dtype=np.int64)
     fast_path_mask = np.zeros((total_rows,), dtype=bool)
     if bool(use_component_fast_path):
@@ -606,8 +698,11 @@ def assign_eyes_union_to_lr(
             elif bool(coincident[row_idx]):
                 tags.append("coincident_eye_keypoints")
                 status = "failed_coincident_eye_keypoints"
+            elif bool(ambiguous_mask[row_idx]):
+                tags.append("ambiguous_component_naming")
+                status = "failed_ambiguous_component_naming"
             else:
-                if bool(fast_path_mask[row_idx]):
+                if bool(fast_path_mask[row_idx]) or bool(whole_mask[row_idx]):
                     selected_left = np.asarray(left_masks[row_idx], dtype=bool).copy()
                     selected_right = np.asarray(right_masks[row_idx], dtype=bool).copy()
                     left_masks[row_idx] = 0
@@ -635,7 +730,12 @@ def assign_eyes_union_to_lr(
                 else:
                     left_masks[row_idx] = selected_left.astype(np.uint8, copy=False)
                     right_masks[row_idx] = selected_right.astype(np.uint8, copy=False)
-                    tags.append("split_by_keypoint")
+                    if bool(whole_mask[row_idx]):
+                        tags.append("split_whole_components")
+                        if bool(extra_component_mask[row_idx]):
+                            tags.append("extra_component_dropped")
+                    else:
+                        tags.append("split_by_keypoint")
                     left_minimum = minimum_area_by_name.get("eye_left")
                     right_minimum = minimum_area_by_name.get("eye_right")
                     support_rejected["eye_left"][row_idx] = bool(
@@ -710,6 +810,10 @@ def assign_eyes_union_to_lr(
         reason_labels["eye_right"][row_idx] = reason
         _add_phase(phase_seconds, "reason_labels", phase_start)
 
+    split_mode = np.full((total_rows,), SPLIT_MODE_NONE, dtype=np.int8)
+    split_mode[whole_mask] = SPLIT_MODE_WHOLE_COMPONENTS
+    split_mode[candidate_rows] = SPLIT_MODE_BISECTOR
+
     for eye_idx, component_name in enumerate(EYE_COMPONENTS):
         minimum_area = minimum_area_by_name.get(component_name)
         if minimum_area is None:
@@ -760,7 +864,11 @@ def assign_eyes_union_to_lr(
     needs_review_count = int(status_counts.get("assigned_needs_review", 0))
     failed_count = int(total_rows - assigned_count - needs_review_count)
     summary = {
-        "assignment_method": EYES_UNION_ASSIGNMENT_METHOD,
+        "assignment_method": (
+            WHOLE_COMPONENT_ASSIGNMENT_METHOD
+            if whole_policy
+            else EYES_UNION_ASSIGNMENT_METHOD
+        ),
         "total_rows": total_rows,
         "assigned_rows": assigned_count,
         "assigned_needs_review_rows": needs_review_count,
@@ -777,6 +885,16 @@ def assign_eyes_union_to_lr(
             for component_name in EYE_COMPONENTS
         },
     }
+    if whole_policy:
+        summary["split_policy"] = split_policy
+        summary["split_mode_counts"] = {
+            str(code): int(np.count_nonzero(split_mode == code))
+            for code in (
+                SPLIT_MODE_NONE,
+                SPLIT_MODE_WHOLE_COMPONENTS,
+                SPLIT_MODE_BISECTOR,
+            )
+        }
     return EyesUnionAssignmentResult(
         masks={"eye_left": left_masks, "eye_right": right_masks},
         reason_labels=reason_labels,
@@ -789,12 +907,15 @@ def assign_eyes_union_to_lr(
             "centroids": centroids,
             "contours": contours,
         },
+        split_mode=split_mode,
     )
 
 
 __all__ = [
     "EYE_COMPONENTS",
     "EYES_UNION_ASSIGNMENT_METHOD",
+    "SPLIT_POLICIES",
+    "WHOLE_COMPONENT_ASSIGNMENT_METHOD",
     "EyesUnionAssignmentResult",
     "assign_eyes_union_to_lr",
     "reconcile_keypoint_mask_row_identity",

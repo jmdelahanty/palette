@@ -212,6 +212,22 @@ subject-mask U-Net and smart-finalizer path:
 - refined-subject eye geometry and eye-pair relation metrics are written from
   the generated LR masks
 
+`assign_eyes_union_to_lr` has two split policies. The default, `bisector`
+(method `subject_eyes_union_keypoint_assignment_v1`), gives every union pixel to
+the nearer eye keypoint. `whole_components` (method
+`subject_eyes_union_whole_component_assignment_v1`) keeps the two largest
+components of a union with two or more components whole and uses the eye
+keypoints only to name them left and right. Components smaller than
+`min_component_area_px` of the default eyes-union policy are ignored when
+counting. The row fails with `failed_ambiguous_component_naming` when the
+absolute cosine between the component-centroid axis and the keypoint axis is
+below 0.2; a union with a single component is cut by the bisector.
+
+The per-row `split_mode` result array is 0 when the row failed before any
+split, 1 when `whole_components` kept two components whole, and 2 when the row
+went through the nearest-keypoint split (including the component fast path),
+whether or not that split succeeded.
+
 Manual review/editor workflows and compatibility materialization are still
 transition-state surfaces, but the storage contract no longer treats LR eye
 components as future-only.
