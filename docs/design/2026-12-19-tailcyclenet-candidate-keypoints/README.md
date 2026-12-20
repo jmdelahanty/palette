@@ -1,0 +1,282 @@
+# TailCycleNet candidate 19-point keypoints in training zarrs
+
+- **Status:** draft
+- **Owner:** palette-tailcycle session (for Jeremy Delahanty, maintainer); last reviewed 2026-12-19
+- **Builds on:** PR #561 (`fisheye.utils.import_refined_detect_boxes`, box tables onto a training base);
+  `2026-12-09-one-keypoint-labelling-workflow` (crop anchoring #564, review split #565);
+  `2026-11-17-cluster-training` (container jobs). Investigation behind it: phd-projects
+  `universal-pose-model/problems/upm-bm39.md`, `upm-y6ba.md`, `upm-9kph.md`.
+- **Supersedes / superseded by:** none.
+
+## 1. What this is for
+
+Jeremy, 2026-12-19: TailCycleNet should eventually be "a first class dataset generator in production and be invoked
+as a module for people to use. For now, I want to have it create candidate labels for bootstrapping."
+
+This design covers the first part only. Lili Karashchuk's TailCycleNet 19-point model predicts `head_tail11_fins_v2`
+points on the sampled rows of keypoint training zarrs. Those predictions go in as an **unreviewed, selector-ineligible
+candidate run** that a person corrects and approves in the labeling app. They must never pass as human labels.
+
+It must run on the cluster ("probably through csub"), not only on ws1.
+
+Not in scope: production analysis runs (whole-recording keypoint chains, the v2 finalizer, registry rows); retraining
+TailCycleNet; the merged-set label-origin format (owned by palette-training-data-exporter, decided 2026-12-19).
+
+**Change class:** new interface. It adds a job contract, a plan tool and an import tool. It also asks the origin-format
+owner for one new origin code. No existing writer, reader, store or selector changes.
+
+## 2. Facts this design rests on (measured 2026-12-19)
+
+**Code (Palette main `16ff4433e`).**
+- Palette pins `torch>=2.5,<2.6`; TailCycleNet needs `torch>=2.9`. TailCycleNet runs as a separate program in its own
+  image and is never imported.
+- No standalone writer of `refined_keypoints_runs/<run>` exists that an import could call, the way #561 calls
+  `write_curated_refined_detect_surfaces`.
+  - `training/recovered_mask_review_payload.build_review_payload` writes whole mask-tail payloads (crop + mask + seed
+    + edit) and derives the tail itself.
+  - `refinement/refine_keypoints.create_refined_keypoint_run` is disabled outside a diagnostic flag.
+- No `keypoint_origin` code for model predictions exists: `ORIGIN_CODES = {missing 0, recovered_head 1, mask_derived 2,
+  manual 3}` (`training/mask_tail_keypoints.py:57`), plus `existing_keypoint 4` in native payloads.
+- `training_eligible` is a retired row flag; rows are gated on `usable_keypoints`. A new string literal of it fails
+  `scripts/check_keypoint_review_vocabulary.py` in CI.
+- `is_recovered_roi_review` (`tune/recovered_keypoint_review.py:23`) refuses any run carrying a recovered/native
+  mask-tail schema id on a crop that has `roi_coordinates_full`. A candidate on an anchored crop must not reuse those
+  schema ids; it opens in the normal editor instead.
+- `mark_run_complete` moves `latest`/`latest_complete` unless `stage_selector_eligible is False` is set before
+  completion (`shared/zarr_run_completion.py:300-308`). A missing attribute counts as eligible.
+- The training-row exporters pick "the newest refined run whose `source_keypoints_run` equals the dataset's keypoint
+  run" (`utils/export_keypoint_training_zarr.py:1118-1152`, `prepare_keypoint_training_from_registry.py:936-962`). A
+  run that names an unregistered raw run, or none, is never matched.
+- `cluster/container_job.render_container_job_script` already renders an Apptainer LSF script with an image sha256
+  check, scratch home and a `palette.container_invocation.v1` record, but has no caller yet. `cluster/lsf` submits
+  and captures job ids. Nothing calls csub.
+
+**Targets.** I read the zarr.json metadata of every `<REC>_training.zarr` under the recordings store.
+- 48 recordings have a 384×384 `crop_runs/<run>` with `schema_id
+  palette.acquisition_crop_video_training_append.v1` (materialized `roi_images` decoded from the acquisition crop
+  video, anchored by `roi_coordinates_full`, row → video frame by `source_crop_video_frame_indices`).
+  - By recording date and protocol: 28 RedScare 2026-06-23, 8 DefaultScreen 2026-07-01, 12 2026-07-02 (4 GoodCopBadCop,
+    8 DefaultScreen).
+  - Rows: 9,485 in total.
+- 35 more crop runs of the same schema are 512 px Danionella crops cut from full-frame video. They are out of scope:
+  the model is zebrafish-only.
+- Only RedScare 2026-06-23 arena_1 has 19-point labels today. The other 47 recordings have none, so this is where
+  candidates help.
+
+**Pixels.** I compared a RedScare arena_2 crop video against its training crop rows 0, 699 and 1398.
+- TailCycleNet decodes with PyAV `to_ndarray('rgb24')` (`tailcyclenet/data/video.py:427`). The crop video is HEVC
+  yuv420p **tagged tv range**, so PyAV stretches it. Palette's stored `roi_images` are raw luma (pynvvc), so the two
+  differ by a mean of 14-15 grey levels (max 20), and bright pixels clip at 255.
+- Lili's 19-point training set was decoded the same stretched way. Her dataset README says "tv-range HEVC converted
+  to 8-bit gray, about 13 grey levels different from the full frames stored in the Palette training zarrs".
+  Running TailCycleNet on the crop video therefore matches what it was trained on. Feeding it `roi_images` as stored
+  would not.
+- Expanding `roi_images` from tv to full range (`round((y-16)*255/219)`, clipped) reproduces PyAV's gray decode
+  **exactly** on all three rows (max difference 0). The neighbouring sampled row differs by a mean of 14.2. So a
+  byte-exact frame check is possible (section 4.3).
+- The 12 recordings of 2026-07-02 have crop videos **tagged pc range** (the tag cutover). PyAV will not stretch them,
+  so TailCycleNet would see pixels unlike its training. They are left out of the first batch (open question Q2).
+
+**TailCycleNet behaviour** (v0.6.3 `6f39088`, Lili's run `delahanty-zebrafish-ff-pose-60k-1xl4-20261215_033500`).
+- It predicts in 12-frame windows, 8-frame stride, each window seeded by the previous window's prediction (`--anchor
+  carry`). It is a video model, and isolated frames are not what it was trained on. Lili's training groups are 32
+  consecutive frames centred on the labelled frame.
+- The working crop route is in upm-y6ba: `--videos <crop mp4> --boxes <whole-crop npz> --max-animals 1
+  --dataset-name zebrafish-19pt-head-tail11-fins`, with no detector. It ran at 68 frames/s on an A6000 without
+  `--refine`.
+- Its 19 names match `configs/fisheye/pose_schemas/head_tail11_fins_v2.json` in order.
+- The confidence head is untrained, so filtering uses `visibility_probability`.
+- `points2d.pq` `frame` is group-local; the source frame is `groups.pq source_frame_start + frame *
+  source_frame_step`.
+
+## 3. Shape
+
+```
+ws1  palette tailcyclenet-plan   training zarr + crop run  ──>  job dir: request.json, boxes.npz
+cluster  one job                 request.json              ──>  job dir: predictions/, frames_check.npz, job_receipt.json
+ws1  palette tailcyclenet-import job dir + training zarr   ──>  keypoints_runs/<raw> + refined_keypoints_runs/<candidate>
+ws1  labeling app                run-targeted task on <candidate>, correct, approve (training only, #565)
+```
+
+The cluster job opens no zarr, registry or Palette code. Only the ws1 steps touch Palette stores, as csub-palette-
+integration advised.
+
+### 3.1 The job boundary (runtime-agnostic)
+
+One job = one command, one recording's crop video, one output directory.
+
+**Input.** The plan step writes `request.json` (`palette.tailcyclenet_job_request.v1`). It names:
+- the crop video path, byte size and sha256 (the intake digest when the crop run's provenance has one, else hashed
+  at plan time);
+- the training zarr, crop run and recording id, kept only to echo back;
+- the model run path and the sha256 of the checkpoint file it resolves to;
+- the expected image identity (tag and digest);
+- the target video frames (`source_crop_video_frame_indices`);
+- the frame ranges to predict, each target with context: `[f-16, f+16)` clipped to the video, overlapping ranges
+  merged;
+- the exact TailCycleNet argv, fixed parameters included (`--no-refine`, `--max-animals 1`, the dataset name).
+
+**Work.** For each range, `tailcyclenet infer ... --start-frame a --end-frame b --out predictions/<a>_<b>`. Then a
+small decode check (Python with only numpy and av, run with `-I` inside the same image) writes `frames_check.npz`: the
+PyAV gray decode of every target frame, using TailCycleNet's own seek path.
+
+**Output.** `job_receipt.json` (`palette.tailcyclenet_job_receipt.v1`):
+- the request sha256;
+- image identity as observed on the node;
+- TailCycleNet version;
+- the model checkpoint sha256 as read on the node;
+- per range: argv, exit code, start and end time, `windows.pq` outcome counts;
+- host, GPU and scheduler id, from the `palette.container_invocation.v1` record when the Apptainer launcher is used;
+- sha256 of every output file.
+
+**Runtime.** The launcher is swappable, and only it changes.
+- Apptainer under plain bsub: `container_job.render_container_job_script` plus `cluster/lsf`.
+- A pixi env at a fixed /groups path under csub: Apptainer cannot start inside csub's bwrap sandbox.
+- Podman under csub, if Scientific Computing enables it.
+
+Jeremy is choosing between these. The receipt grammar is the same for all three; only how the image identity is
+observed differs (sif sha256, OCI digest, or pixi lock hash).
+
+**Cost.** RedScare rows are about 700 frames apart, so ranges rarely merge: about 32 frames × 198 rows ≈ 6,300
+frames per recording. That is about 1.5 min of prediction at 68 frames/s, plus the start-up cost of each `infer`
+call, which is unmeasured. A whole-recording run (about 34 min on the A6000) is the fallback if start-up dominates.
+L4 speed is unmeasured.
+
+### 3.2 The import (ws1, Palette)
+
+`scripts/py -m fisheye.utils.import_tailcyclenet_keypoints <training.zarr> <job dir> --crop-run <run> --run-name
+<name> [--apply]`. It is a dry run unless `--apply`, the same as #561.
+
+It writes two runs, so the model's own output stays untouched beside the editable copy:
+
+1. `keypoints_runs/<name>` holds the raw model output, immutable, `stage_selector_eligible: False`.
+   - `keypoints_roi` (n,19,2) float32 crop px;
+   - `keypoints_img` = roi + `roi_coordinates_full`;
+   - `keypoints_norm` over the source frame size;
+   - `visibility_probability` (n,19) float32;
+   - `confidence_probability` (n,19), recorded but not used;
+   - lineage `frame_indices`, `source_crop_row_ids`, `source_crop_video_frame_indices`.
+   - This lets later work measure how far people moved the model's points: retraining metrics, and the
+     model-vs-human question in upm-y6ba.
+2. `refined_keypoints_runs/<name>` is the editable candidate, `stage_selector_eligible: False`, written before
+   completion.
+   - It has the arrays the normal anchored editor reads on the existing 10-point runs of these crops (`keypoints_roi`,
+     `keypoints_img`, `keypoints_norm`, `keypoint_confidences`, `confidence`, `usable_keypoints`, `refined_success`,
+     `frame_indices`, `source_crop_row_ids`, ...).
+   - It also has per-point `keypoint_origin` (all "model prediction" or "missing") and `keypoint_manual_edit` (all
+     false).
+   - Points with visibility below the threshold (section 5) are NaN, and so are points outside the crop.
+   - Attributes:
+     - `source_crop_run`, written through the accessor `check_keypoint_motion_authority_access` expects;
+     - `source_keypoints_run` = the raw run above;
+     - the `head_tail11_fins_v2` `pose_schema`, `skeleton_id`, `keypoint_labels`, `kpt_shape [19,2]`;
+     - `keypoint_origin_codes`;
+     - `source_model_prediction`: job receipt sha256, request sha256, model path and sha256, image identity,
+       TailCycleNet version, threshold, `review_state: "unreviewed_candidate"`;
+     - `run_provenance` via `build_writer_run_provenance` with input artifacts for the receipt, `points2d.pq` and the
+       request.
+   - No `keypoint_review_status` is written: absent means pending (`shared/keypoint_review_state.py`).
+
+A failed write removes both partial runs, as #561 does.
+
+Before writing anything, the import checks:
+- the root has `zarr_purpose == "training"`;
+- the crop run has the acquisition-crop schema, 384×384 `roi_images`, and `roi_coordinates_full`;
+- the request's recording id, crop run and video path match the zarr;
+- the receipt names this request's sha256, every range exited 0, and every output file's sha256 matches;
+- the job saw the same model checkpoint sha256, video size and sha256 that the request named;
+- **frame identity and pixels:** for every crop row, the tv→full expansion of `roi_images[i]` equals
+  `frames_check.npz[i]` byte for byte. This refuses a wrong frame, an off-by-N seek, a garbled seek and a pc-tagged
+  video alike;
+- `points2d.pq` has exactly the 19 `head_tail11_fins_v2` names, one animal, every target frame present once, and finite
+  coordinates where visibility passes;
+- the run name is new in both families;
+- no review state, `authoritative_run` or `latest` attribute changes (checked after writing, as #561 does).
+
+**Origin code.** "Model prediction" needs a code in the vocabulary palette-training-data-exporter owns. This design
+asks it for one (proposed name `model_prediction`) and does not mint its own. Until it exists, the import is blocked
+at that point.
+
+### 3.3 Review
+
+palette-labeling already imports run-targeted tasks (`zarr_path`, `crop_run`, `refined_run`; `web_runtimes.py:184-215`)
+and the #565 review records approval for training only, with no selector moved. A task per imported candidate goes
+to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On save, edited points become `manual`
+(3) and untouched points keep their origin, so a corrected run shows per point what a person changed.
+
+## 4. Invariants
+
+- The cluster job writes no Palette store and no registry row; the import writes no registry row.
+- No existing selector moves: `latest`, `latest_complete`, `keypoint_review_status_latest`, `authoritative_run`. No
+  existing run is modified.
+- A candidate never reads as human-labelled: origin = model prediction, no review status. Only a person's review
+  changes that.
+- Model, image, TailCycleNet version, threshold and command are bound in the store by sha256, not by mutable path
+  alone. Lili's run directory is read in place (Jeremy's choice); its checkpoint sha256 is what binds.
+- Pixels and frame identity are proved per row (section 3.2), not assumed from the path.
+
+## 5. Thresholds (proposed, to be set from measurement)
+
+- **Point present:** `visibility_probability >= 0.5`, recorded as a parameter. The raw run keeps every point and its
+  visibility, so the threshold can change without re-running the model.
+- **Row `confidence`:** median visibility over the 19 points (the confidence head is untrained).
+- **Row `usable_keypoints`:** false on every row at import. A candidate is a starting point for review, not a
+  training row. (See Q3: whether a person's approval should cover untouched model points the way it covers untouched
+  mask-derived tails.)
+
+## 6. Validation before the first real import
+
+1. **Short context vs long run.** upm-y6ba predicted arena_2 frames 12000-18000 continuously. The eight arena_2
+   training rows in that span (12582, 13281, ..., 17475) get predicted with the 32-frame context ranges. Points should
+   agree within about 2 px median. If not, widen the context or run whole recordings.
+2. **Frame check.** The byte-exact check runs on all 198 arena_2 rows, plus one deliberately shifted frame list that
+   must be refused.
+3. **Editor.** A candidate in a scratch copy of a training zarr opens in the normal editor, saves an edited point as
+   `manual`, and leaves every selector unchanged.
+4. **Unit tests** in the style of `test_import_refined_detect_boxes.py`:
+   - happy path;
+   - every refusal in section 3.2, including a wrong-hash receipt, a missing range, a wrong bodypart order and a
+     pc-tagged video;
+   - selectors unchanged;
+   - a failed write leaves nothing behind;
+   - CLI dry run.
+   - Real-zarr tests run outside any sandbox, with `PALETTE_REGISTRY_PATH` and `PALETTE_LABELING_STORE_PATH` set to
+     scratch.
+5. **CI ratchets:**
+   - the review-vocabulary check (no `training_eligible` literal);
+   - the motion-authority accessor check;
+   - the `open_group` mode check;
+   - the zarr census regenerated (`fisheye.diagnostics.zarr_storage_census --write`).
+
+## 7. Staging
+
+1. This design accepted.
+2. Origin code `model_prediction` from palette-training-data-exporter.
+3. PR A: the job request/receipt grammar, the plan tool, the decode-check script and the launcher. Tested by one
+   arena_2 job on the cluster, through whichever runtime Jeremy picks (needs his go-ahead to submit).
+4. PR B: the import tool, its tests and validation items 1-3 on a scratch copy.
+5. First real import on RedScare arena_2, a task for Jeremy, one corrected run. Then the other tv-tagged recordings
+   (36 recordings, about 7,100 rows) one job each.
+
+Production analysis runs (a TailCycleNet producer feeding the v2 finalizer, a model-family registry field, 19-point
+anatomy-profile bindings, upm-bm39's candidate design) are a later design.
+
+## 8. Open questions
+
+- **Q1, runtime (Jeremy, in progress):** pixi env on /groups under csub, podman under csub, or Apptainer under bsub.
+  The design does not depend on the answer.
+- **Q2, pc-tagged videos (Jeremy, Lili):** for the 12 recordings of 2026-07-02, either ask Lili for a TailCycleNet
+  decode option that applies the tv stretch, or run unstretched and measure the effect against a labelled set, or
+  leave them out.
+- **Q3, approval of untouched model points (Jeremy):** for mask-derived tails, an untouched point on a reviewed row
+  counts as approved. Should the same hold for model predictions, or must a model point be touched or explicitly
+  confirmed?
+- **Q4, species (Jeremy):** confirm that the 2026-07-01 and 2026-07-02 DefaultScreen recordings with 384 px crop runs are
+  zebrafish. The same recordings carry 512 px Danionella crop runs.
+- **Q5, owners:** palette-training-data-exporter, for the origin code. palette-training-data, for whether a raw
+  `keypoints_runs` candidate in a training zarr conflicts with its builders. palette-labeling, for the editor path on
+  anchored candidates.
+
+## Decision log
+
+- 2026-12-19: draft opened after Jeremy chose to write the design before any code.
