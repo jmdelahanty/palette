@@ -252,6 +252,36 @@ to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On 
   alone. Lili's run directory is read in place (Jeremy's choice); its checkpoint sha256 is what binds.
 - Pixels and frame identity are proved per row (section 3.2), not assumed from the path.
 
+### 4.1 Pixel contracts (Jeremy, 2026-12-19: training zarrs must never carry incorrect pixel information)
+
+The pixel contract is `shared/roi_pixel_contract.py`, `orange_mono_pynvvc_luma_uint8_v1`. Orange mono pixels are
+full-range mono8. The decoder reads the Y plane with no range remapping. The container's `color_range` is recorded as
+an observation, never guessed. TailCycleNet's input does **not** satisfy that contract: its decoder stretches the
+pixels (section 2). The design keeps that difference outside the training zarr and records it truthfully:
+
+- **Training-zarr pixels are produced only under the existing contract.** `roi_images` in every crop run, those
+  palette-training-data builds for new recordings included, are decoded from the original crop video by the
+  contract's own path, with the observed container range recorded as it is. Nothing in this design writes, rewrites
+  or re-stamps `roi_images`, `roi_pixel_contract` or `roi_pixel_contract_name`.
+- **The retagged copy never leaves job scratch.** It is a model-input artifact. It is not a recording video, so it is
+  never a `source_video_path`, a crop source, a registry path or an input to any Palette materializer, and it is
+  deleted with the scratch directory. The receipt records it only by its sha256 and the command that made it. Every
+  store-side binding names the original video and its sha256.
+- **The stretched frames in `frames_check.npz` are compared in memory only.** The import stretches `roi_images` in
+  memory to compare with them, and stores neither.
+- **The candidate run states what pixels the model saw** and never claims the crop run's contract for them. Its
+  `source_model_prediction` attribute carries a `model_input_pixels` block:
+  - `source_video_sha256` and the crop run's `roi_pixel_contract_name`, saying where the pixels came from;
+  - `decoder: "pyav_rgb24"`;
+  - `range_handling`: `"limited_to_full_stretch_of_full_range_mono8"`, with `container_color_range_observed` (`tv`
+    or `pc`) and `retagged_to_tv` (bool);
+  - `matches_roi_pixel_contract: false`.
+  - The keypoints are crop-pixel coordinates, so the stretch does not change their geometry. The block exists so that
+    no reader takes the model's input to be contract pixels.
+- **Model training is out of scope here,** but the same rule applies there. A TailCycleNet training set built from
+  Palette should use contract pixels: decode with no range remapping, whatever the tag says. That would retire the
+  stretch and the retag. This is a note for tailcycle-net and Lili, not part of this design.
+
 ## 5. Thresholds (proposed, to be set from measurement)
 
 - **Point present:** `visibility_probability >= 0.5`, recorded as a parameter. The raw run keeps every point and its
@@ -328,5 +358,7 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 - 2026-12-19: Jeremy: include new recordings, starting with four lossless 11-05/11-06 recordings, once
   palette-training-data has built training bases and crop runs for them. pc-tagged videos run on a whole-file retagged
   copy, and the frame check allows 1 grey level on those copies.
+- 2026-12-19: Jeremy: training zarrs must never carry incorrect pixel information. Added section 4.1: contract pixels
+  only in zarrs, the retagged copy confined to scratch, and the model's off-contract input declared on the candidate run.
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
