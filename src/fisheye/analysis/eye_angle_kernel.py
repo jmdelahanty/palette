@@ -9,7 +9,7 @@ from typing import Dict
 
 import numpy as np
 
-from fisheye.pose.body_frame import compute_keypoint_body_frame
+from fisheye.pose.body_frame import BodyFrameResult, compute_keypoint_body_frame
 from fisheye.shared.heading_convention import wrap_delta_degrees
 
 # Reason-code bitmask values (shared across detection- and frame-level QA)
@@ -200,8 +200,13 @@ def _process_chunk(
     detection_success: np.ndarray,
     *,
     keypoint_indices: Dict[str, int],
+    body_frame: BodyFrameResult | None = None,
 ) -> EyeAngleResults:
-    """Process a chunk of detections into eye angles and QA flags."""
+    """Process a chunk of detections into eye angles and QA flags.
+
+    A supplied ``body_frame`` replaces the keypoint frame's axes and validity; the
+    centroid-angle family still uses keypoint positions.
+    """
     chunk_len = ellipse_params.shape[0]
 
     left_angles = np.full(chunk_len, np.nan, dtype=np.float32)
@@ -237,11 +242,16 @@ def _process_chunk(
     bladder = keypoints_roi[:, int(keypoint_indices["swim_bladder"]), :]
     eye_left_kp = keypoints_roi[:, int(keypoint_indices["eye_left"]), :]
     eye_right_kp = keypoints_roi[:, int(keypoint_indices["eye_right"]), :]
-    body_frame = compute_keypoint_body_frame(
-        keypoints_roi,
-        keypoint_indices=keypoint_indices,
-        detection_success=detection_success,
-    )
+    if body_frame is None:
+        body_frame = compute_keypoint_body_frame(
+            keypoints_roi,
+            keypoint_indices=keypoint_indices,
+            detection_success=detection_success,
+        )
+    elif body_frame.valid.shape[0] != chunk_len:
+        raise ValueError(
+            f"body_frame has {body_frame.valid.shape[0]} rows; the chunk has {chunk_len}."
+        )
     heading_out = body_frame.heading_deg.astype(np.float64, copy=True)
     body_frame_valid = body_frame.valid
 
