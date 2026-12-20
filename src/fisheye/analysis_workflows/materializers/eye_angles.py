@@ -39,6 +39,8 @@ from ...analysis.eye_angle_schema import (
     EyeAngleDimensions,
     validate_eye_angle_compact_run,
     validate_eye_angle_value_aliases,
+    build_eye_angle_array_declarations,
+    is_median_filtered_method_version,
 )
 from ...analysis.eye_angle_storage import (
     EYE_ANGLE_LEGACY_EXPLICIT_STORAGE,
@@ -727,6 +729,12 @@ class EyeAngleMaterializationPlan:
 class _DuplicateJSONKey(ValueError):
     pass
 
+
+
+def _eye_angle_array_count(*, median_filtered: bool) -> int:
+    """41 maintained arrays; 47 for eye_angle_analysis.v6 (median arrays)."""
+
+    return len(build_eye_angle_array_declarations(median_filtered=median_filtered))
 
 def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
@@ -2686,6 +2694,9 @@ def _validate_eye_angle_run(
                 n_roi_rows=int(row_count),
                 n_frames=int(frame_count),
                 angle_block_width=int(semantic_bundle_width),
+                median_filtered=is_median_filtered_method_version(
+                    attrs.get("method_version")
+                ),
             ),
         )
         errors.extend(
@@ -2729,7 +2740,7 @@ def _require_candidate_direct_consolidated_equivalence(
     dimensions: EyeAngleDimensions,
     label: str,
 ) -> int:
-    """Require final attrs and all 41 array declarations in both views."""
+    """Require final attrs and all declared arrays (41, or 47 for v6) in both views."""
 
     if dict(direct_run.attrs) != dict(consolidated_run.attrs):
         raise RuntimeError(
@@ -2747,7 +2758,7 @@ def _require_candidate_direct_consolidated_equivalence(
                 f"{issue.code}:{issue.path}:{issue.message}" for issue in issues
             )
         )
-    return 41
+    return _eye_angle_array_count(median_filtered=dimensions.median_filtered)
 
 
 def _ordered_runtime_telemetry(telemetry: PhaseTelemetry) -> dict[str, Any]:
@@ -2867,6 +2878,8 @@ def publish_eye_angle_run(
         plan.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5
     )
     ineligible_publication = storage_candidate or method_candidate
+    median_filtered = is_median_filtered_method_version(plan.eye_angle_method_version)
+    expected_array_count = _eye_angle_array_count(median_filtered=median_filtered)
     if (
         expected_source_logical_hashes is not None
         or publication_acceptance_validator is not None
@@ -2883,6 +2896,7 @@ def publish_eye_angle_run(
             n_roi_rows=int(plan.row_count),
             n_frames=int(plan.frame_count),
             angle_block_width=int(plan.angle_chunk_columns),
+            median_filtered=median_filtered,
         )
 
     def validate(path: Path) -> dict[str, Any]:
@@ -2973,10 +2987,10 @@ def publish_eye_angle_run(
                 plan.source_zarr,
                 subtree_path=f"analysis/eye_angle_runs/{plan.run_name}",
             )
-            if receipt.array_count != 41:
+            if receipt.array_count != expected_array_count:
                 raise RuntimeError(
                     "Published eye-angle direct/consolidated metadata does not "
-                    "contain the exact 41-array topology."
+                    f"contain the exact {expected_array_count}-array topology."
                 )
             if storage_candidate:
                 _require_candidate_direct_consolidated_equivalence(
@@ -3261,7 +3275,7 @@ def publish_eye_angle_run(
                         "after_final_publisher_metadata_write"
                     ),
                     "direct_consolidated_group_attrs_required": True,
-                    "direct_consolidated_array_declarations_required": 41,
+                    "direct_consolidated_array_declarations_required": expected_array_count,
                     "consolidated_parent_selectors_must_match_publication_snapshot": True,
                 }
                 if ineligible_publication
@@ -3270,7 +3284,7 @@ def publish_eye_angle_run(
                         "after_final_selector_activation"
                     ),
                     "direct_consolidated_group_attrs_required": True,
-                    "direct_consolidated_array_declarations_required": 41,
+                    "direct_consolidated_array_declarations_required": expected_array_count,
                     "consolidated_parent_selectors_must_select_published_run": True,
                 }
             ),
@@ -3282,7 +3296,7 @@ def publish_eye_angle_run(
             "materialization": json_attr_safe(materialization_payload),
         },
     )
-    if archive_consolidated_counts != [41]:
+    if archive_consolidated_counts != [expected_array_count]:
         raise RuntimeError(
             "Eye-angle archive metadata was not consolidated exactly once."
         )
@@ -3694,7 +3708,12 @@ def materialize_eye_angles(
                 },
                 "output_contract": {
                     "schema_id": eye_writer.EYE_ANGLE_OUTPUT_SCHEMA_ID,
-                    "schema_version": eye_writer.EYE_ANGLE_OUTPUT_SCHEMA_VERSION,
+                    # v5 = 9, v6 = 10; the validated persisted schema says which.
+                    "schema_version": int(
+                        dict(regular_run.attrs["eye_angle_output_schema"])[
+                            "schema_version"
+                        ]
+                    ),
                     "persisted_run_attr": "eye_angle_output_schema",
                     "sha256": regular_validation["output_schema_sha256"],
                 },
@@ -3751,7 +3770,11 @@ def materialize_eye_angles(
                 )
             materialization_payload.update(
                 {
-                    "local_direct_consolidated_array_count": 41,
+                    "local_direct_consolidated_array_count": _eye_angle_array_count(
+                        median_filtered=is_median_filtered_method_version(
+                            plan.eye_angle_method_version
+                        )
+                    ),
                     "final_physical_validation": candidate_validation,
                 }
             )
@@ -3774,6 +3797,9 @@ def materialize_eye_angles(
                         n_roi_rows=plan.row_count,
                         n_frames=plan.frame_count,
                         angle_block_width=plan.angle_chunk_columns,
+                        median_filtered=is_median_filtered_method_version(
+                            plan.eye_angle_method_version
+                        ),
                     ),
                     label="Node-local",
                 )

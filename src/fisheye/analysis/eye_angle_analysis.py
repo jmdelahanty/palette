@@ -153,6 +153,10 @@ from fisheye.shared.eye_angle_schema import (
     EYE_ANGLE_RUN_SCHEMA_ID,
     EYE_ANGLE_RUN_SCHEMA_VERSION,
     EyeAngleDimensions,
+    MEDIAN_ANGLE_CHANNELS,
+    MEDIAN_FRAME_SOURCE_CHANNELS,
+    MEDIAN_ROI_SOURCE_CHANNELS,
+    MEDIAN_SOURCE_ANGLE_CHANNELS,
     collect_eye_angle_arrays,
     collect_eye_angle_channel_index_attrs,
     eye_angle_array_schema_manifest,
@@ -160,6 +164,7 @@ from fisheye.shared.eye_angle_schema import (
     eye_angle_channel_metadata,
     eye_qa_channel_metadata,
     eye_vector_channel_metadata,
+    is_median_filtered_method_version,
     _formula_for_angle_channel as _schema_formula_for_angle_channel,
     semantic_angle_channel_order as _schema_semantic_angle_channel_order,
     validate_eye_angle_compact_arrays,
@@ -167,6 +172,14 @@ from fisheye.shared.eye_angle_schema import (
     canonical_exact_json_bytes,
 )
 from fisheye.analysis.eye_angle_schema import validate_eye_angle_compact_run
+from fisheye.analysis.eye_angle_median_filter import (
+    EYE_ANGLE_MEDIAN_MIN_FINITE,
+    EYE_ANGLE_MEDIAN_WINDOW,
+    EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
+    median_filter_contract,
+    median_filter_detection_rows,
+    median_filter_frame_rows,
+)
 from fisheye.analysis.eye_angle_storage import (
     EYE_ANGLE_ACCESS_AWARE_CANDIDATE_PROFILE_ID,
     EYE_ANGLE_LEGACY_EXPLICIT_STORAGE,
@@ -196,6 +209,8 @@ SERIAL_EXECUTION_BACKEND = "serial_driver"
 DASK_WORKER_EXECUTION_BACKEND = "dask_worker_chunks"
 EYE_ANGLE_OUTPUT_SCHEMA_ID = "analysis.eye_angle_output_schema"
 EYE_ANGLE_OUTPUT_SCHEMA_VERSION = 9
+# eye_angle_analysis.v6 outputs (adds the stored median-filtered arrays).
+EYE_ANGLE_OUTPUT_SCHEMA_VERSION_V6 = 10
 EYE_ANGLE_VARIANT_SCHEMA_ID = "analysis.eye_angle_variant_schema"
 EYE_ANGLE_VARIANT_SCHEMA_VERSION = 1
 EYE_ANGLE_ALGORITHM_CONTRACT_SCHEMA_ID = "analysis.eye_angle_algorithm_contract"
@@ -910,15 +925,40 @@ def _eye_angle_definition_attrs_for(method_version: str) -> Dict[str, object]:
 def _eye_angle_output_schema_for(method_version: str) -> Dict[str, object]:
     """Output schema for one method version.
 
-    The array layout (schema id/version 9) is identical for v5 and v6; only the
-    body-frame estimator named inside the schema differs, so v6 states what it
-    did without bumping the layout version.  v5 is byte-identical to before.
+    v5 is byte-identical to before (schema version 9).  v6 names its body-frame
+    estimator and declares the stored median-filtered arrays, a persisted-grammar
+    addition, so its output schema is version 10.
     """
 
     schema = _eye_angle_output_schema()
     if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
         return schema
-    return _replace_keypoint_body_frame_estimator(schema, EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR)
+    schema = _replace_keypoint_body_frame_estimator(schema, EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR)
+    schema["schema_version"] = EYE_ANGLE_OUTPUT_SCHEMA_VERSION_V6
+    groups = dict(schema["groups"])
+    for group_name, array_name, sources in (
+        ("angles/roi", "roi_angles_median", MEDIAN_ROI_SOURCE_CHANNELS),
+        ("angles/frame", "frame_angles_median", MEDIAN_FRAME_SOURCE_CHANNELS),
+    ):
+        groups[group_name] = {
+            **dict(groups[group_name]),
+            "median_suffix": "_median",
+            "median_outputs": [
+                name for name in MEDIAN_SOURCE_ANGLE_CHANNELS if name in sources
+            ],
+            "median_array": array_name,
+            "median_channel_index": "median_channel_index",
+        }
+    schema["groups"] = groups
+    schema["temporal_operators"] = {
+        **dict(schema["temporal_operators"]),
+        "median": "nan_aware_centered_median_frame_index_windowed",
+    }
+    schema["median_filter_contract"] = {
+        "algorithm_contract_key": "median_filter",
+        "run_attr": "eye_angle_median_filter",
+    }
+    return schema
 
 
 def eye_angle_reason_code_map(method_version: str) -> Dict[int, str]:
@@ -1109,8 +1149,15 @@ def _build_eye_angle_algorithm_contract(
     detection_smoothing_window: int,
     frame_smoothing_window: int,
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
+    median_window: int = EYE_ANGLE_MEDIAN_WINDOW,
+    median_window_source: str = EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
+    median_min_finite: int = EYE_ANGLE_MEDIAN_MIN_FINITE,
 ) -> Dict[str, object]:
-    """Describe the exact scientific transformations used for eye-angle outputs."""
+    """Describe the exact scientific transformations used for eye-angle outputs.
+
+    The median parameters apply only to eye_angle_analysis.v6; the v5 contract
+    is byte-identical to before.
+    """
 
     contract = _build_eye_angle_algorithm_contract_v5_body(
         component_sources=component_sources,
@@ -1172,6 +1219,22 @@ def _build_eye_angle_algorithm_contract(
         "signed_angle_formula": keypoint_frame["signed_angle_formula"],
         "signed_angle_convention": keypoint_frame["signed_angle_convention"],
     }
+    contract["smoothing"] = {
+        **dict(contract["smoothing"]),
+        "missing_value_and_adjacency_statement": (
+            "the boxcar fills a NaN sample with the mean of the finite samples in "
+            "its window wherever any sample in the window is finite (a NaN stays "
+            "NaN only when the whole window is NaN), and it treats consecutive "
+            "array rows as adjacent: detection rows are not windowed by "
+            "acquisition-frame index, so it averages across frame gaps and across "
+            "rows that share a frame"
+        ),
+    }
+    contract["median_filter"] = median_filter_contract(
+        window=median_window,
+        window_source=median_window_source,
+        min_finite=median_min_finite,
+    )
     return contract
 
 
@@ -1434,7 +1497,29 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
             required=False,
         ),
         method_version=method_version,
+        **_median_contract_arguments_from_attrs(attrs, method_version),
     )
+
+
+def _median_contract_arguments_from_attrs(
+    attrs: Mapping[str, Any], method_version: str
+) -> Dict[str, Any]:
+    if not is_median_filtered_method_version(method_version):
+        return {}
+    window = attrs.get("angle_median_window")
+    min_finite = attrs.get("angle_median_min_finite")
+    source = attrs.get("angle_median_window_source")
+    if type(window) is not int or window < 3 or window % 2 == 0:
+        raise ValueError("angle_median_window must be one exact odd integer >= 3.")
+    if type(min_finite) is not int or not 1 <= min_finite <= window:
+        raise ValueError("angle_median_min_finite must be one exact integer in [1, window].")
+    if type(source) is not str or not source:
+        raise ValueError("angle_median_window_source must be one exact nonempty string.")
+    return {
+        "median_window": window,
+        "median_window_source": source,
+        "median_min_finite": min_finite,
+    }
 
 
 def validate_eye_angle_persisted_contract_manifests(
@@ -1492,6 +1577,22 @@ def validate_eye_angle_persisted_contract_manifests(
         # Same message as before v6 existed (v5 is the default method).
         errors.append(f"method_version must be exact string {EYE_ANGLE_METHOD_VERSION!r}")
     elif observed_method_version == EYE_ANGLE_METHOD_VERSION_V6:
+        algorithm = attrs.get("eye_angle_algorithm_contract")
+        expected_median = (
+            algorithm.get("median_filter") if isinstance(algorithm, Mapping) else None
+        )
+        try:
+            median_matches = expected_median is not None and canonical_exact_json_bytes(
+                attrs.get("eye_angle_median_filter"),
+                path="$.eye_angle_median_filter",
+            ) == canonical_exact_json_bytes(expected_median)
+        except (TypeError, ValueError):
+            median_matches = False
+        if not median_matches:
+            errors.append(
+                "eye_angle_median_filter must exactly equal the algorithm contract's "
+                "median_filter block"
+            )
         expected_map = json.loads(json.dumps(REASON_CODE_MAP_V6))
         observed_map = attrs.get("reason_code_map")
         if not isinstance(observed_map, Mapping) or {
@@ -2020,6 +2121,87 @@ def _write_qa_channel_index(
     )
 
 
+def _write_median_filtered_arrays(
+    run_group: zarr.Group,
+    roi_group: zarr.Group,
+    frame_group: zarr.Group,
+    *,
+    total_detections: int,
+    num_frames: int,
+    dense_chunk_rows: int,
+    storage_entries: Mapping[str, AnalysisArrayStoragePlanReceipt],
+) -> None:
+    """Store the median-filtered variant of the unsmoothed angle channels."""
+
+    frame_indices = np.asarray(
+        run_group["support"]["source_acquisition_frame_index"][:], dtype=np.int64
+    )
+    roi_sources = {
+        name: np.asarray(roi_group[name][:])
+        for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+        if name in MEDIAN_ROI_SOURCE_CHANNELS
+    }
+    frame_sources = {
+        name: np.asarray(frame_group[name][:])
+        for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+        if name in MEDIAN_FRAME_SOURCE_CHANNELS
+    }
+    roi_filtered = median_filter_detection_rows(roi_sources, frame_indices)
+    frame_filtered = median_filter_frame_rows(frame_sources)
+    channel_count = len(MEDIAN_SOURCE_ANGLE_CHANNELS)
+    roi_data = np.full((int(total_detections), channel_count), np.nan, dtype=np.float32)
+    frame_data = np.full((int(num_frames), channel_count), np.nan, dtype=np.float32)
+    for column, name in enumerate(MEDIAN_SOURCE_ANGLE_CHANNELS):
+        if name in roi_filtered:
+            roi_data[:, column] = roi_filtered[name]
+        if name in frame_filtered:
+            frame_data[:, column] = frame_filtered[name]
+    index = run_group.require_group("median_channel_index")
+    prefix = "median_channel_index"
+    for name in _array_keys(index):
+        del index[name]
+    _write_text_index_array(index, "name", MEDIAN_ANGLE_CHANNELS, storage_entries=storage_entries, path_prefix=prefix)
+    _write_text_index_array(
+        index,
+        "source_channel",
+        MEDIAN_SOURCE_ANGLE_CHANNELS,
+        storage_entries=storage_entries,
+        path_prefix=prefix,
+    )
+    _write_bool_index_array(
+        index,
+        "roi_available",
+        [name in MEDIAN_ROI_SOURCE_CHANNELS for name in MEDIAN_SOURCE_ANGLE_CHANNELS],
+        storage_entries=storage_entries,
+        path_prefix=prefix,
+    )
+    _write_bool_index_array(
+        index,
+        "frame_available",
+        [name in MEDIAN_FRAME_SOURCE_CHANNELS for name in MEDIAN_SOURCE_ANGLE_CHANNELS],
+        storage_entries=storage_entries,
+        path_prefix=prefix,
+    )
+    index.attrs.update(
+        eye_angle_channel_index_attrs("median_channel_index", channel_count=channel_count)
+    )
+    for path, data, rows in (
+        ("roi_angles_median", roi_data, total_detections),
+        ("frame_angles_median", frame_data, num_frames),
+    ):
+        _replace_array(
+            run_group,
+            path,
+            data,
+            chunks=(
+                max(1, min(int(dense_chunk_rows), max(1, int(rows)))),
+                channel_count,
+            ),
+            storage_entries=storage_entries,
+            path=path,
+        )
+
+
 def _write_compact_dense_layout(
     run_group: zarr.Group,
     *,
@@ -2031,8 +2213,15 @@ def _write_compact_dense_layout(
     dense_chunk_columns: int = EYE_ANGLE_DENSE_CHUNK_COLUMNS,
     enforce_current_schema: bool = False,
     storage_plan: AnalysisStoragePlanReceipt | None = None,
+    median_filtered: bool = False,
 ) -> None:
-    """Pack completed hierarchical eye-angle outputs into compact dense arrays."""
+    """Pack completed hierarchical eye-angle outputs into compact dense arrays.
+
+    ``median_filtered`` (eye_angle_analysis.v6) also stores the median-filtered
+    variant of the unsmoothed channels as ``roi_angles_median`` /
+    ``frame_angles_median`` (array schema version 2); the packed angle block
+    is unchanged.
+    """
 
     if int(dense_chunk_rows) <= 0:
         raise ValueError("Compact eye-angle chunk rows must be positive.")
@@ -2197,6 +2386,17 @@ def _write_compact_dense_layout(
         path="frame_qa",
     )
 
+    if median_filtered:
+        _write_median_filtered_arrays(
+            run_group,
+            roi_group,
+            frame_group,
+            total_detections=total_detections,
+            num_frames=num_frames,
+            dense_chunk_rows=dense_chunk_rows,
+            storage_entries=storage_entries,
+        )
+
     _delete_child(run_group, "angles")
     _delete_child(run_group, "qa")
     run_group.attrs.update(
@@ -2239,6 +2439,7 @@ def _write_compact_dense_layout(
             n_roi_rows=int(total_detections),
             n_frames=int(num_frames),
             angle_block_width=int(dense_chunk_columns),
+            median_filtered=bool(median_filtered),
         )
         byte_planner_adopted = storage_plan is not None
         manifest = eye_angle_array_schema_manifest(
@@ -5808,6 +6009,14 @@ def run(
     )
     storage_candidate = is_eye_angle_storage_candidate(storage_profile_id)
     storage_plan: AnalysisStoragePlanReceipt | None = None
+    if (
+        is_median_filtered_method_version(method_version)
+        and output_layout != EYE_ANGLE_LAYOUT_COMPACT_DENSE_V2
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V6} requires the compact_dense_v2 layout: its "
+            "median-filtered arrays are declared only for that layout."
+        )
     if storage_candidate:
         if output_layout != EYE_ANGLE_LAYOUT_COMPACT_DENSE_V2:
             raise ValueError(
@@ -5823,6 +6032,7 @@ def run(
                 n_roi_rows=int(total_detections),
                 n_frames=int(num_frames),
                 angle_block_width=int(args.dense_chunk_columns),
+                median_filtered=is_median_filtered_method_version(method_version),
             )
         )
 
@@ -6999,6 +7209,7 @@ def run(
             dense_chunk_columns=int(args.dense_chunk_columns),
             enforce_current_schema=True,
             storage_plan=storage_plan,
+            median_filtered=is_median_filtered_method_version(method_version),
         )
         phase_seconds["compact_dense_packing"] = float(
             time.perf_counter() - compact_packing_started
@@ -7252,6 +7463,21 @@ def run(
             "centroid_vergence_definition": "abs(left_centroid_deg) + abs(right_centroid_deg)",
         }
     )
+    if is_median_filtered_method_version(context.method_version):
+        # v6 only: the stored median-filtered variant and its exact procedure
+        # (the same block is in eye_angle_algorithm_contract.median_filter).
+        run_group.attrs.update(
+            {
+                "angle_median_window": int(EYE_ANGLE_MEDIAN_WINDOW),
+                "angle_median_window_source": EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
+                "angle_median_min_finite": int(EYE_ANGLE_MEDIAN_MIN_FINITE),
+                "eye_angle_median_filter": median_filter_contract(
+                    window=EYE_ANGLE_MEDIAN_WINDOW,
+                    window_source=EYE_ANGLE_MEDIAN_WINDOW_SOURCE,
+                    min_finite=EYE_ANGLE_MEDIAN_MIN_FINITE,
+                ),
+            }
+        )
     if args.include_chunk_timings:
         run_group.attrs["eye_angle_chunk_timings"] = json.loads(json.dumps(chunk_timings, default=_to_serializable))
     provenance = {

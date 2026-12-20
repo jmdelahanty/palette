@@ -445,10 +445,10 @@ def test_v6_run_uses_supplied_frame_and_flags_fallback(
     algorithm = attrs["eye_angle_algorithm_contract"]
     assert algorithm["method_version"] == V6
     assert algorithm["body_frame"]["fallback"]["reason_bit"] == FALLBACK_BIT
-    assert (
-        attrs["eye_angle_output_schema"]["schema_version"]
-        == v5.attrs["eye_angle_output_schema"]["schema_version"]
-    )
+    # Changed with the stored median variant: v6 declares extra arrays, so its
+    # output schema is version 10; v5 stays 9.
+    assert attrs["eye_angle_output_schema"]["schema_version"] == 10
+    assert v5.attrs["eye_angle_output_schema"]["schema_version"] == 9
     assert attrs["schema_version"] == v5.attrs["schema_version"]
     assert attrs["eye_angle_output_schema"] != v5.attrs["eye_angle_output_schema"]
     assert eye_angle_analysis.validate_eye_angle_persisted_contract_manifests(attrs) == ()
