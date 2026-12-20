@@ -1,7 +1,7 @@
 # TailCycleNet candidate 19-point keypoints in training zarrs
 
 - **Status:** draft
-- **Owner:** palette-tailcycle session (for Jeremy Delahanty, maintainer); last reviewed 2026-12-19
+- **Owner:** palette-tailcycle session (for Jeremy Delahanty, maintainer); last reviewed 2026-12-20
 - **Builds on:** PR #561 (`fisheye.utils.import_refined_detect_boxes`, box tables onto a training base);
   `2026-12-09-one-keypoint-labelling-workflow` (crop anchoring #564, review split #565);
   `2026-11-17-cluster-training` (container jobs). Investigation behind it: phd-projects
@@ -22,8 +22,13 @@ It must run on the cluster ("probably through csub"), not only on ws1.
 Not in scope: production analysis runs (whole-recording keypoint chains, the v2 finalizer, registry rows); retraining
 TailCycleNet; the merged-set label-origin format (owned by palette-training-data-exporter, decided 2026-12-19).
 
-**Change class:** new interface. It adds a job contract, a plan tool and an import tool. It also asks the origin-format
-owner for one new origin code. No existing writer, reader, store or selector changes.
+**Change class:** new interface. It adds a job contract, a frame-staging tool, a launcher and an import tool. It
+uses one origin code from the origin-format owner. No existing writer, reader, store or selector changes.
+
+**Input route (Jeremy, 2026-12-20): Palette stages images.** Palette decodes the frames TailCycleNet needs with its own
+contract decoder, applies the one declared brightness mapping the model was trained on, and hands TailCycleNet a
+session folder of numbered PNGs. TailCycleNet never decodes a recording video, and its code is never imported into
+Palette.
 
 ## 2. Facts this design rests on (measured 2026-12-19)
 
@@ -90,7 +95,9 @@ owner for one new origin code. No existing writer, reader, store or selector cha
   hevc_metadata=video_full_range_flag=0 <copy>.mp4` copies the stream without re-encoding and flips only that flag.
   PyAV then stretches the copy the way Lili's training frames were stretched: within 1 grey level of
   `round((Y-16)*255/219)` on every pixel (300 frames of 2026-08-12T21-59-55Z arena_4, half exactly equal). Every
-  pc-tagged recording (2026-07-02 on, 362 streams) can therefore run without changing TailCycleNet (Q2).
+  pc-tagged recording (2026-07-02 on, 362 streams) can therefore run without changing TailCycleNet (Q2). This was
+  the plan until 2026-12-20; the staged-image route (section 3.1) replaces it, because Palette applies the mapping
+  itself on every video whatever its tag.
 
 **TailCycleNet behaviour** (v0.6.3 `6f39088`, Lili's run `delahanty-zebrafish-ff-pose-60k-1xl4-20261215_033500`).
 - It predicts in 12-frame windows, 8-frame stride, each window seeded by the previous window's prediction (`--anchor
@@ -103,79 +110,99 @@ owner for one new origin code. No existing writer, reader, store or selector cha
 - The confidence head is untrained, so filtering uses `visibility_probability`.
 - `points2d.pq` `frame` is group-local; the source frame is `groups.pq source_frame_start + frame *
   source_frame_step`.
+- `tcn infer --data <session dir>` reads a session folder (`docs/annotation_format.md`): `session.toml`,
+  `calibration.toml`, `groups.pq`, and per group and camera either a video or an image directory of exactly `n_frames`
+  files named `%06d.png`, contiguous from `000000` (spec section 11). Images are read with `cv2.imread` into 3-channel
+  uint8 and converted BGR→RGB (`tailcyclenet/data/pixels.py` `load_warps`); a grey PNG gives R = G = B. `--boxes`
+  works with `--data`. Not yet run on such a folder by us: the first PR A smoke test does that.
 
 ## 3. Shape
 
 ```
-ws1  palette tailcyclenet-plan   training zarr + crop run  ──>  job dir: request.json, boxes.npz
-cluster  one job                 request.json              ──>  job dir: predictions/, frames_check.npz, job_receipt.json
-ws1  palette tailcyclenet-import job dir + training zarr   ──>  keypoints_runs/<raw> + refined_keypoints_runs/<candidate>
-ws1  labeling app                run-targeted task on <candidate>, correct, approve (training only, #565)
+Palette  tailcyclenet stage   training zarr + crop run + crop video  ──>  job dir: session/ (PNGs), boxes.npz, request.json
+cluster  one csub job         job dir (ro inputs)                    ──>  job dir: predictions/, job_receipt.json
+Palette  tailcyclenet import  job dir + training zarr                ──>  keypoints_runs/<raw> + refined_keypoints_runs/<candidate>
+ws1      labeling app         run-targeted task on <candidate>, correct, approve (training only, #565)
 ```
 
-The cluster job opens no zarr, registry or Palette code. Only the ws1 steps touch Palette stores, as csub-palette-
-integration advised.
+The cluster job opens no zarr, registry, recording video or Palette code. It reads only the staged folder, the model
+run and its own env. Only the Palette steps touch Palette stores, as csub-palette-integration advised.
 
-### 3.1 The job boundary (runtime-agnostic)
+### 3.1 The job boundary
 
-One job = one command, one recording's crop video, one output directory.
+One job = one training store's crop run, one staged session folder, one `tcn infer` call, one output directory.
 
-**Input.** The plan step writes `request.json` (`palette.tailcyclenet_job_request.v1`). It names:
-- the crop video path, byte size and sha256 (the intake digest when the crop run's provenance has one, else hashed
-  at plan time);
-- the training zarr, crop run and recording id, kept only to echo back;
-- the model run path and the sha256 of the checkpoint file it resolves to;
-- the expected image identity (tag and digest);
-- the target video frames (`source_crop_video_frame_indices`);
-- the frame ranges to predict, each target with context: `[f-16, f+16)` clipped to the video, overlapping ranges
-  merged;
-- the exact TailCycleNet argv, fixed parameters included (`--no-refine`, `--max-animals 1`, the dataset name).
+**Job directory.** `/groups/johnson/johnsonlab/jeremy/tailcyclenet_jobs/<recording id>/<crop run>/<job id>/`, under
+csub's rw root. It is a model-input and model-output area, never a recording or training store.
 
-**Retag (pc-tagged videos only).** The job first copies the **whole** crop video into its scratch directory with the
-range flag set to tv (the command above), and predicts on that copy.
-- The whole file is copied, not segments. A stream copy can only start a segment at a keyframe, which would move
-  frame numbering, whereas a whole-file copy keeps every frame index. The original video is never modified.
-- Cost: one copy of the file (13 GB for a 23-minute lossless crop video), on scratch.
-- The receipt records the retag command, the ffmpeg version and the copy's sha256.
+**Staging (Palette, `scripts/py -m fisheye.utils.tailcyclenet_stage`).** For one training zarr and crop run it:
+1. reads the crop run's video path (`source_video_path` on path A, `acquisition_crop_video_path` on path B; both or
+   neither is refused) and per-row `source_crop_video_frame_indices`. Rows at -1 (path B full-frame fallback) are
+   not staged and are listed as skipped;
+2. builds one context range per target frame f, `[f-16, f+16)` clipped to the video, and merges overlapping ranges.
+   Each merged range becomes one TailCycleNet group, with `source_frame_start` = its first frame and
+   `source_frame_step` = 1;
+3. decodes every frame of every range from the original crop video with Palette's exact contract decoder
+   (`decode_acquisition_crop_frames_exact`, PyNvVideoCodec Y plane, no range remapping), the same path that wrote
+   path-B `roi_images`;
+4. **verifies the targets before writing anything:** for every staged row, the decoded target frame equals the stored
+   `roi_images[i]` byte for byte. This proves frame identity (a neighbouring frame differs by about 14 levels) with
+   no tolerance and no second decoder;
+5. applies the declared mapping `y' = clip(round((y - 16) * 255 / 219), 0, 255)` to every frame. This is the mapping
+   PyAV applied to the tv-tagged videos Lili's model was trained on (measured identical, max difference 0, section
+   2). It is applied the same way to tv- and pc-tagged videos, so no retagged copy exists;
+6. writes the session folder: `session.toml`, a one-camera `calibration.toml`, `groups.pq`, and
+   `frames/<group>/<cam>/%06d.png` (lossless 8-bit grey), plus `boxes.npz` with one whole-crop box (0, 0, 384, 384)
+   per frame;
+7. writes `request.json` (`palette.tailcyclenet_job_request.v1`) naming:
+   - the training zarr, crop run, crop path (A/B) and recording id, echoed back by the import;
+   - the crop video path, byte size and sha256 (the intake digest when the crop run's provenance has one, else
+     hashed at staging);
+   - the decoder backend and the mapping, by name and formula;
+   - per staged row: zarr row, target frame, group id and group-local index;
+   - the sha256 of every staged file (one digest list, plus its own sha256);
+   - the model run path and checkpoint sha256; the env identity from `IDENTITY.json`;
+   - the exact `tcn infer` argv (`--data`, `--boxes`, `--max-animals 1`, `--no-refine`, the dataset name).
 
-**Work.** For each range, `tailcyclenet infer ... --start-frame a --end-frame b --out predictions/<a>_<b>`. Then a
-small decode check (Python with only numpy and av, run with `-I` inside the same image) writes `frames_check.npz`: the
-PyAV gray decode of every target frame, using TailCycleNet's own seek path.
+Staging needs NVDEC: ws1 once its driver mismatch is fixed, or a cluster GPU through a commit-pinned Palette
+deployment (AGENTS.md). Size: about 200 targets × 32 frames × ~100 kB PNG ≈ 0.6 GB per stream.
+
+**Work (cluster).** One `tcn infer --data <job>/session --boxes <job>/boxes.npz ... --out <job>/predictions`. Before
+running, the job script checks the request's file digests and the env identity, and refuses on a mismatch.
 
 **Output.** `job_receipt.json` (`palette.tailcyclenet_job_receipt.v1`):
 - the request sha256;
-- image identity as observed on the node;
-- TailCycleNet version;
-- the model checkpoint sha256 as read on the node;
-- per range: argv, exit code, start and end time, `windows.pq` outcome counts;
-- host, GPU and scheduler id, from the `palette.container_invocation.v1` record when the Apptainer launcher is used;
+- env identity and TailCycleNet version as read on the node; the model checkpoint sha256 as read on the node;
+- argv, exit code, start and end time, `windows.pq` outcome counts;
+- host, GPU and csub job id;
 - sha256 of every output file.
 
-**Runtime (Jeremy's choice, 2026-12-19): a pixi env at a fixed path, run directly under csub.**
-- Env `/groups/johnson/johnsonlab/jeremy/envs/tailcyclenet/v0.6.3-6f390887d27f/`, entry point `tcn` (activates the env,
-  runs `tailcyclenet "$@"`). Its `IDENTITY.json` records commit, lock sha256 and path. The request names that
-  identity and the receipt records the one read on the node; the import refuses a mismatch. Nodes need no pixi. The
-  env is never moved.
-- Submitted from ws1 with the csub client (`~/gitrepos/csub`): `csub submit --gpus 1 -q gpu_l4 --cpus 8 --mem 64G
-  --walltime <min> --scratch -- sh -c "<job script>"`.
-  - `CSUB_MOUNTS`: the job dir rw; the env, the recording's `derived/external_crop_recorder/` and Lili's run dir ro.
-  - Mounts must be real directories under csub's allowed roots: `/groups/johnson/johnsonlab/jeremy` rw, Lili's
-    `tailcyclenet` results ro.
-  - Logs land in `<cwd>/.csub/jobs/<id>/`.
-  - No job arrays, and at most 100 pending jobs per session, so 28 recordings are 28 submits.
-- Apptainer cannot start inside csub's bwrap sandbox, so `container_job.py` is not used. The job boundary stays one
-  command, one recording, one output dir, so bsub with an image could replace csub without changing the request or
-  receipt.
+**Launcher (Palette, `scripts/py -m fisheye.utils.tailcyclenet_launch`).** It validates the request, then submits one
+csub job:
+- `csub submit --gpus 1 -q gpu_l4 --cpus 8 --mem 64G --walltime <min> --scratch -- sh -c "<job script>"`;
+- `CSUB_MOUNTS`: the job dir rw; the env and Lili's run dir ro. No recording directory is mounted;
+- logs land in `<cwd>/.csub/jobs/<id>/`; no job arrays, at most 100 pending jobs per session.
 
-**Cost.** RedScare rows are about 700 frames apart, so ranges rarely merge: about 32 frames × 198 rows ≈ 6,300
-frames per recording. That is about 1.5 min of prediction at 68 frames/s, plus the start-up cost of each `infer`
-call, which is unmeasured. A whole-recording run (about 34 min on the A6000) is the fallback if start-up dominates.
-On an L4 under csub (tailcycle-net, csub job 156905771) the upm-y6ba minute ran at 64.8 frames/s, 2 min 35 s with
-start-up, 6.4 GB RSS.
+It writes no Palette store. Submitting needs Jeremy's go-ahead.
+
+**Runtime (Jeremy's choice, 2026-12-19): a pixi env at a fixed path, run directly under csub.**
+- Env `/groups/johnson/johnsonlab/jeremy/envs/tailcyclenet/v0.6.3-6f390887d27f/`, entry point `tcn`. Its
+  `IDENTITY.json` records commit, lock sha256 and path. The request names that identity, the receipt records the one
+  read on the node, and the import refuses a mismatch. The env is never moved.
+- Apptainer cannot start inside csub's bwrap sandbox, so `container_job.py` is not used. The job boundary stays one
+  command and one output dir, so bsub with an image could replace csub without changing the request or receipt.
+
+**Cost.** RedScare rows are about 700 frames apart, so ranges rarely merge: about 32 × 198 ≈ 6,300 frames per
+recording, about 1.5 min at the L4's 64.8 frames/s (tailcycle-net, csub job 156905771) plus start-up, now one call
+per job instead of one per range.
 
 **Not bit-reproducible across GPUs.** The same minute on the L4 and on ws1's A6000 matched on all 114,000 row keys,
-but x/y differed (median 0.037 px, p99 0.19, max 1.5 px), probably bf16 on different hardware. Any comparison of
-model outputs uses a tolerance. The decoded-frame check stays byte-exact: it tests decoding, not the model.
+but x/y differed (median 0.037 px, p99 0.19, max 1.5 px). Any comparison of model outputs uses a tolerance. The
+pixel checks stay byte-exact: they test decoding and staging, not the model.
+
+**Cleanup.** The staged PNGs are deleted once the import has verified and written the runs; the request, receipt and
+predictions stay as the candidate's evidence. /groups/johnson is near full, so the import's dry run reports job dirs
+whose frames outlived their import.
 
 ### 3.2 The import (ws1, Palette)
 
@@ -226,14 +253,13 @@ Before writing anything, the import checks:
   The import refuses a run with both video-path keys or neither. On B, rows whose index is -1 (full-frame fallback
   pixels) are not predicted: they stay all-NaN with origin `missing`, are excluded from the frame check, and are
   counted;
-- the request's recording id, crop run and video path match the zarr;
-- the receipt names this request's sha256, every range exited 0, and every output file's sha256 matches;
-- the job saw the same model checkpoint sha256, video size and sha256 that the request named;
-- **frame identity and pixels:** for every crop row, the tv→full expansion of `roi_images[i]` matches
-  `frames_check.npz[i]`: byte for byte on tv-tagged videos (measured), within 1 grey level on retagged copies (as
-  tailcycle-net measured; to be confirmed on our targets). A neighbouring frame differs by about 14 levels on average,
-  so the check still refuses a wrong frame, an off-by-N seek, a garbled seek, and a pc-tagged video that was not
-  retagged;
+- the request's recording id, crop run, crop path and video path match the zarr;
+- the receipt names this request's sha256, the run exited 0, and every output file's sha256 matches;
+- the job saw the same env identity and model checkpoint sha256 that the request named;
+- **frame identity and pixels:** for every staged row, the staged PNG at its group-local index equals the declared
+  mapping of `roi_images[i]`, byte for byte, and its sha256 is the one in the request. Staging already proved the
+  decoded frame equals `roi_images[i]`; this re-proves it at import against the files the model was given, so a
+  wrong frame, an off-by-N index or a swapped group is refused;
 - `points2d.pq` has exactly the 19 `head_tail11_fins_v2` names, one animal, every target frame present once, and finite
   coordinates where visibility passes;
 - the run name is new in both families;
@@ -262,9 +288,9 @@ anchored (their crop runs have `roi_coordinates_full`), so the editor would leav
 
 The fix is not specified here. It is step 2 of the approved one-keypoint-labelling design
 (`docs/design/2026-12-09-one-keypoint-labelling-workflow/README.md`, section 2 table and section 8): per-point provenance
-on anchored runs "for any skeleton whose run has those arrays", gated by `crop_anchoring`. Its owner is
-palette-training-data-exporter (which built steps 1 and 3, #564 and #565), in `keypoint_review_backend` and
-`web_keypoint_checkpoints`; palette-labeling deploys it. This design needs from it only that a candidate (aligned
+on anchored runs "for any skeleton whose run has those arrays", gated by `crop_anchoring`. palette-labeling builds
+it in `keypoint_review_backend` and `web_keypoint_checkpoints` (Jeremy, 2026-12-20); palette-training-data-exporter
+reviews it. This design needs from it only that a candidate (aligned
 `(n, k)` `keypoint_origin` and `keypoint_manual_edit`, `manual` declared in `keypoint_origin_codes`) gets edits recorded
 through the existing `record_point_edits` on save, delete, checkpoint and apply, with `training_eligible` untouched and
 anchored runs without the arrays unchanged. It must land before the first candidate review task. The raw
@@ -293,29 +319,24 @@ pixels (section 2). The design keeps that difference outside the training zarr a
   palette-training-data builds for new recordings included, are decoded from the original crop video by the
   contract's own path, with the observed container range recorded as it is. Nothing in this design writes, rewrites
   or re-stamps `roi_images`, `roi_pixel_contract` or `roi_pixel_contract_name`.
-- **PyAV belongs only to the TailCycleNet environment.** It is TailCycleNet's decoder, and the job's frame-check
-  script uses it there so that the check sees exactly what the model saw. Palette never decodes video with PyAV: no
-  Palette module imports it and `pyproject.toml` does not list it. Contract pixels come only from PyNvVideoCodec's Y
-  plane (`pynvvc_luma`). The Palette import decodes no video at all; it stretches the stored `roi_images`
-  arithmetically, in memory, for the comparison.
-- **The retagged copy never leaves job scratch.** It is a model-input artifact. It is not a recording video, so it is
-  never a `source_video_path`, a crop source, a registry path or an input to any Palette materializer, and it is
-  deleted with the scratch directory. The receipt records it only by its sha256 and the command that made it. Every
-  store-side binding names the original video and its sha256.
-- **The stretched frames in `frames_check.npz` are compared in memory only.** The import stretches `roi_images` in
-  memory to compare with them, and stores neither.
+- **Palette decodes; nothing else decodes recording video.** Staged frames come from the contract decoder
+  (PyNvVideoCodec Y plane) and are proved equal to stored `roi_images` before the mapping. PyAV is not in the pixel
+  path: TailCycleNet reads PNGs with OpenCV. No Palette module imports PyAV and `pyproject.toml` does not list it.
+- **The mapping is a declared model-input transform, applied only to staged files.** It is applied to frames written
+  into the job dir, never to a zarr array. The staged PNGs are model input, not contract pixels: they are never a
+  `source_video_path`, a crop source, a registry path or an input to any Palette materializer, and they are deleted
+  after import. The import applies the same mapping to `roi_images` in memory to compare, and stores neither.
 - **The candidate run states what pixels the model saw** and never claims the crop run's contract for them. Its
   `source_model_prediction` attribute carries a `model_input_pixels` block:
   - `source_video_sha256` and the crop run's `roi_pixel_contract_name`, saying where the pixels came from;
-  - `decoder: "pyav_rgb24"`;
-  - `range_handling`: `"limited_to_full_stretch_of_full_range_mono8"`, with `container_color_range_observed` (`tv`
-    or `pc`) and `retagged_to_tv` (bool);
+  - `decoder` (the contract decoder backend) and `staged_equal_to_roi_images: true`;
+  - `mapping: "limited_to_full_stretch_v1"`, with its formula, and `container_color_range_observed` (`tv` or `pc`);
   - `matches_roi_pixel_contract: false`.
-  - The keypoints are crop-pixel coordinates, so the stretch does not change their geometry. The block exists so that
-    no reader takes the model's input to be contract pixels.
+  - The keypoints are crop-pixel coordinates, so the mapping does not change their geometry. The block exists so
+    that no reader takes the model's input to be contract pixels.
 - **Model training is out of scope here,** but the same rule applies there. A TailCycleNet training set built from
   Palette should use contract pixels: decode with no range remapping, whatever the tag says. That would retire the
-  stretch and the retag. This is a note for tailcycle-net and Lili, not part of this design.
+  mapping. This is a note for tailcycle-net and Lili, not part of this design.
 
 ## 5. Thresholds (proposed, to be set from measurement)
 
@@ -333,20 +354,23 @@ pixels (section 2). The design keeps that difference outside the training zarr a
 1. **Short context vs long run.** upm-y6ba predicted arena_2 frames 12000-18000 continuously. The eight arena_2
    training rows in that span (12582, 13281, ..., 17475) get predicted with the 32-frame context ranges. Points should
    agree within about 2 px median. If not, widen the context or run whole recordings.
-2. **Frame check.** The byte-exact check runs on all 198 arena_2 rows, plus one deliberately shifted frame list that
-   must be refused.
-3. **Editor.** A candidate in a scratch copy of a training zarr opens in the normal editor, saves an edited point as
+2. **Frame checks.** Staging's decoded-equals-`roi_images` check and the import's PNG check run on all 198 arena_2
+   rows, plus one deliberately shifted frame list that must be refused at both.
+3. **Image route equals video route.** On the upm-y6ba arena_2 minute, predictions from the staged PNG folder match
+   the earlier `--videos` predictions within the cross-GPU tolerance. This shows the mapping reproduces what the
+   model saw in training.
+4. **Editor.** A candidate in a scratch copy of a training zarr opens in the normal editor, saves an edited point as
    `manual`, and leaves every selector unchanged.
-4. **Unit tests** in the style of `test_import_refined_detect_boxes.py`:
+5. **Unit tests** in the style of `test_import_refined_detect_boxes.py`:
    - happy path;
-   - every refusal in section 3.2, including a wrong-hash receipt, a missing range, a wrong bodypart order and a
-     pc-tagged video that was not retagged;
+   - every refusal in sections 3.1 and 3.2, including a wrong-hash receipt, a tampered staged PNG, a swapped group,
+     a wrong bodypart order, and both or neither video-path keys;
    - selectors unchanged;
    - a failed write leaves nothing behind;
    - CLI dry run.
    - Real-zarr tests run outside any sandbox, with `PALETTE_REGISTRY_PATH` and `PALETTE_LABELING_STORE_PATH` set to
      scratch.
-5. **CI ratchets:**
+6. **CI ratchets:**
    - the review-vocabulary check (no `training_eligible` literal);
    - the motion-authority accessor check;
    - the `open_group` mode check;
@@ -357,9 +381,10 @@ pixels (section 2). The design keeps that difference outside the training zarr a
 1. This design accepted.
 2. Origin code `model_prediction` from palette-training-data-exporter (#573), and step 2 of the 2026-12-09
    one-keypoint-labelling design (per-point provenance on anchored runs, section 3.3) before the first review task.
-3. PR A: the job request/receipt grammar, the plan tool, the decode-check script and the launcher. Tested by one
-   arena_2 job on the cluster, through whichever runtime Jeremy picks (needs his go-ahead to submit).
-4. PR B: the import tool, its tests and validation items 1-3 on a scratch copy.
+3. PR A: the request/receipt grammar, the staging tool and the launcher, with unit tests. Smoke: a few staged
+   groups run through `tcn infer --data` on ws1's GPU (no Palette store written); then one arena_2 job under csub
+   (needs Jeremy's go-ahead to submit).
+4. PR B: the import tool, its tests and validation items 1-4 on a scratch copy.
 5. First real import on RedScare arena_2, a task for Jeremy, one corrected run. Then the other 27 RedScare 2026-06-23
    recordings (5,550 rows across all 28), one job each.
 6. **New recordings (Jeremy, 2026-12-19).** No post-July recording has a training zarr, so each needs a training base
@@ -369,7 +394,7 @@ pixels (section 2). The design keeps that difference outside the training zarr a
    2026_11_06_14_17_17 solid_gray016_1h, 2026_11_05_17_00_17 solid_black_30min, 2026_11_05_17_58_18
    solid_gray016_30min, 2026_11_05_21_17_22 phototaxis gray0118. Exclude 12-07 S2 arena_1 (two larvae).
    - Unified recordings keep the crop video at `<rec>/cams/acquisition/external_crop_recorder/Cam<serial>_crop_external.mp4`,
-     and the registry's `video_path` is NULL for them. The plan step takes the video path from the crop run's own
+     and the registry's `video_path` is NULL for them. The staging tool takes the video path from the crop run's own
      attributes, never from a folder convention.
    - Crops from 2026-11-20 on are lossy (QP29). Running the model on them is a separate question, not in this batch.
    - **Frames where the fish moves (Jeremy, 2026-12-19: "that is where my models struggle").** Sampling oversamples
@@ -398,14 +423,14 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 ## 8. Open questions
 
 - **Q1, runtime:** resolved; a pixi env at a fixed /groups path under csub (section 3.1).
-- **Q2, pc-tagged videos:** resolved by retagging a copy (sections 2 and 3.1). First left out (Jeremy, 2026-12-19),
-  then included once retagging was shown to work.
+- **Q2, pc-tagged videos:** resolved. First left out (Jeremy, 2026-12-19), then included by retagging a copy, now
+  handled by staged images, where Palette applies the same mapping whatever the tag (section 3.1).
 - **Q3, approval of untouched model points:** resolved, yes (section 5).
 - **Q4, species:** resolved; 2026-07-01 and 2026-07-02 DefaultScreen are Danionella, out of scope.
 - **Q5, owners:** palette-training-data-exporter, for the origin code. palette-training-data, for whether a raw
   `keypoints_runs` candidate in a training zarr conflicts with its builders. palette-labeling, for the editor path on
-  anchored candidates. Per-point origin recording is step 2 of the 2026-12-09 design, owned by
-  palette-training-data-exporter (section 3.3).
+  anchored candidates. Per-point origin recording is step 2 of the 2026-12-09 design, built by
+  palette-labeling (section 3.3).
 
 ## Decision log
 
@@ -429,3 +454,6 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
   7-8 dpf, as the registry says.
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
+- 2026-12-20: Jeremy chose staged images over TailCycleNet decoding video: Palette decodes with its contract decoder,
+  proves frames equal `roi_images`, applies the declared mapping and writes a PNG session folder. Replaces the retagged
+  copy, the in-job PyAV frame check and the ±1 tolerance (sections 3.1, 3.2, 4.1).
