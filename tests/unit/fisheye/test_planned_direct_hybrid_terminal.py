@@ -407,7 +407,7 @@ def _hybrid_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **options):
     )
 
 
-def test_hybrid_canonical_keypoint_option_renders_contract_flags_and_terminal_job(
+def test_hybrid_canonical_keypoint_option_renders_the_full_canonical_chain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     layout, plan = _hybrid_plan(
@@ -415,28 +415,51 @@ def test_hybrid_canonical_keypoint_option_renders_contract_flags_and_terminal_jo
         monkeypatch,
         canonical_keypoints_from_hybrid_provider=True,
         hybrid_crop_native_shape_hw=(384, 384),
+        activate_subject_mask_bundle=True,
     )
+    t = "sleepyfish_cam2010093"
+    order = [job.job_key for job in plan.lsf_workflow.topological_jobs()]
+    upstream = {
+        job.job_key: tuple(job.dependency.upstream_job_keys) if job.dependency else ()
+        for job in plan.lsf_workflow.jobs
+    }
+    chain = [
+        f"keypoints_array:{t}",
+        f"keypoint_direct_hybrid_terminal:{t}",
+        f"keypoint_v2_finalize:{t}",
+        f"keypoint_bundle_activation_plan:{t}",
+        f"keypoint_bundle_activation:{t}",
+        f"keypoint_coordinate_successor:{t}",
+    ]
+    for previous, current in zip(chain, chain[1:]):
+        assert upstream[current] == (previous,)
+    assert upstream[f"mask_package_array:{t}"] == (
+        f"subject_masks_array:{t}",
+        f"keypoint_coordinate_successor:{t}",
+    )
+    assert upstream[f"subject_mask_bundle_activation:{t}"] == (f"validate:{t}",)
+    assert order.index(f"keypoint_coordinate_successor:{t}") < order.index(
+        f"mask_package_array:{t}"
+    )
+    # No compatibility aggregate in the option-on plan.
+    assert f"keypoint_finalize:{t}" not in upstream
     jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
-    target_safe = "sleepyfish_cam2010093"
-    terminal = jobs[f"keypoint_direct_hybrid_terminal:{target_safe}"]
-    assert terminal.dependency.upstream_job_keys == (f"keypoints_array:{target_safe}",)
-    command = list(terminal.command)
-    assert "fisheye.utils.materialize_clipped_keypoint_direct_hybrid_terminal" in command
-    assert "--proof-report" not in command and "--registry" not in command
-    assert command[command.index("--expected-native-roi-shape") + 1 :][:2] == [
-        "384",
-        "384",
-    ]
+    for key in chain[1:]:
+        assert "--registry" not in list(jobs[key].command)
     (target,) = plan.target_plans
-    shard_runs = [
-        command[index + 1]
-        for index, value in enumerate(command)
-        if value == "--source-shard-run"
-    ]
-    assert shard_runs == [clip["keypoint_shard_run"] for clip in target["clips"]]
-    keypoint_array = jobs[f"keypoints_array:{target_safe}"]
-    for task in keypoint_array.execution_group.tasks:
-        task_command = list(task.command)
+    successor = target["canonical_keypoint_chain"]["runs"]["successor"]
+    assert target["keypoint_run"] == successor
+    assert target["assignment_keypoints_run"] == successor
+    for task in jobs[f"mask_package_array:{t}"].execution_group.tasks:
+        command = list(task.command)
+        assert command[command.index("--assignment-keypoints-run") + 1] == successor
+        assert "--require-production-proof" in command
+    apply_command = list(jobs[f"keypoint_bundle_activation:{t}"].command)
+    plan_receipt = target["canonical_keypoint_chain"]["receipts"]["activation_plan"]
+    assert apply_command[apply_command.index("--reviewed-plan") + 1] == plan_receipt
+    plan_command = list(jobs[f"keypoint_bundle_activation_plan:{t}"].command)
+    assert plan_command[plan_command.index("--result-json") + 1] == plan_receipt
+    for task in jobs[f"keypoints_array:{t}"].execution_group.tasks:
         for flag in (
             "--imgsz",
             "--model-input-size",
@@ -444,18 +467,78 @@ def test_hybrid_canonical_keypoint_option_renders_contract_flags_and_terminal_jo
             "--input-mode",
             "--model-input-transform",
         ):
-            assert flag in task_command
-    payload = plan.to_json()
-    record = payload["canonical_keypoints_from_hybrid_provider"]
+            assert flag in list(task.command)
+    record = plan.to_json()["canonical_keypoints_from_hybrid_provider"]
     assert record["hybrid_crop_native_shape_hw"] == [384, 384]
+    assert record["hybrid_crop_native_shape_source"] == "explicit_override"
     assert record["pose_model_input_contract_sha256"] == "a" * 64
     assert record["pose_model_input_contract_payload_digest"] == "b" * 64
-    assert payload["keypoint_contracts"]["model_input_contract"]["sha256"] == "a" * 64
 
     import gzip
 
     with gzip.open(HYBRID_OPTION_GOLDEN, "rt", encoding="utf-8") as handle:
         assert layout.normalized_plan_text(plan, tmp_path) == handle.read()
+
+
+def test_native_shape_comes_from_the_registered_crop_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.cluster import clipped_inference as workflow
+
+    monkeypatch.setattr(
+        workflow, "_registry_crop_stream_native_shape", lambda *_a, **_k: (384, 384)
+    )
+    _layout, plan = _hybrid_plan(
+        tmp_path, monkeypatch, canonical_keypoints_from_hybrid_provider=True
+    )
+    record = plan.to_json()["canonical_keypoints_from_hybrid_provider"]
+    assert record["hybrid_crop_native_shape_source"] == "registry_crop_stream"
+
+
+def test_explicit_native_shape_must_agree_with_the_registered_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.cluster import clipped_inference as workflow
+
+    monkeypatch.setattr(
+        workflow, "_registry_crop_stream_native_shape", lambda *_a, **_k: (384, 384)
+    )
+    with pytest.raises(ValueError, match="disagrees with the registered"):
+        _hybrid_plan(
+            tmp_path,
+            monkeypatch,
+            canonical_keypoints_from_hybrid_provider=True,
+            hybrid_crop_native_shape_hw=(512, 512),
+        )
+
+
+def test_active_keypoint_bundle_requires_explicit_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.cluster import clipped_inference as workflow
+
+    monkeypatch.setattr(
+        workflow,
+        "_active_keypoint_bundle_authority",
+        lambda _zarr: {"members": {"refined_keypoints": {"run_id": "old_refined"}}},
+    )
+    with pytest.raises(ValueError, match="already has an active keypoint bundle"):
+        _hybrid_plan(
+            tmp_path,
+            monkeypatch,
+            canonical_keypoints_from_hybrid_provider=True,
+            hybrid_crop_native_shape_hw=(384, 384),
+        )
+    _layout, plan = _hybrid_plan(
+        tmp_path / "replace",
+        monkeypatch,
+        canonical_keypoints_from_hybrid_provider=True,
+        hybrid_crop_native_shape_hw=(384, 384),
+        replace_active_keypoint_bundle=True,
+    )
+    chain = plan.target_plans[0]["canonical_keypoint_chain"]
+    assert chain["prior_keypoint_bundle_active"] is True
+    assert chain["replace_active_keypoint_bundle"] is True
 
 
 @pytest.mark.parametrize(
@@ -486,3 +569,141 @@ def test_hybrid_canonical_keypoint_option_is_downstream_only(
             canonical_keypoints_from_hybrid_provider=True,
             hybrid_crop_native_shape_hw=(384, 384),
         )
+
+
+# --- B2: finalize -> activation plan -> apply -> coordinate successor --------
+
+
+def _finalize(planned) -> Path:
+    output = planned["tmp"] / "terminal.zarr"
+    finalizer.finalize_whole_recording_keypoint_v2(
+        analysis_zarr=planned["archive"],
+        crop_run=planned["crop"].run_id,
+        terminal_crop_run=PROVIDER,
+        terminal_artifact=output,
+        raw_run_id="raw_v2",
+        quality_run_id="quality_v1",
+        refined_run_id="refined_v2",
+        body_frame_run_id="body_v1",
+        recording_identity="keypoint_v2_canary",
+        refined_lineage_id="33333333-3333-4333-8333-333333333333",
+        refined_snapshot_id="44444444-4444-4444-8444-444444444444",
+        scratch_root=planned["tmp"] / "scratch",
+        result_json=planned["tmp"] / "finalize.json",
+    )
+    return output
+
+
+def _activation_args(planned, result_json: Path) -> list[str]:
+    return [
+        str(planned["archive"]),
+        "--crop-run",
+        planned["crop"].run_id,
+        "--raw-run",
+        "raw_v2",
+        "--quality-run",
+        "quality_v1",
+        "--refined-run",
+        "refined_v2",
+        "--body-frame-run",
+        "body_v1",
+        "--result-json",
+        str(result_json),
+    ]
+
+
+def test_canonical_chain_commands_run_in_planned_order(planned) -> None:
+    from fisheye.shared.zarr.keypoint_bundle_activation import (
+        KEYPOINT_BUNDLE_AUTHORITY_ATTR,
+    )
+    from fisheye.utils import activate_keypoint_v2_bundle as activation
+
+    _run(planned)
+    _finalize(planned)
+    plan_json = planned["tmp"] / "activation_plan.json"
+    assert activation.main(_activation_args(planned, plan_json)) == 0
+    applied_json = planned["tmp"] / "activation.json"
+    assert (
+        activation.main(
+            _activation_args(planned, applied_json)
+            + ["--apply", "--reviewed-plan", str(plan_json)]
+        )
+        == 0
+    )
+    root = zarr.open_group(str(planned["archive"]), mode="r", use_consolidated=True)
+    authority = root.attrs[KEYPOINT_BUNDLE_AUTHORITY_ATTR]
+    assert authority["members"]["raw_keypoints"]["run_id"] == "raw_v2"
+
+
+def test_activation_refuses_a_tampered_plan(planned) -> None:
+    from fisheye.utils import activate_keypoint_v2_bundle as activation
+
+    _run(planned)
+    _finalize(planned)
+    plan_json = planned["tmp"] / "activation_plan.json"
+    assert activation.main(_activation_args(planned, plan_json)) == 0
+    plan = json.loads(plan_json.read_text())
+    plan["payload"]["next_generation"] = 7
+    plan_json.write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(Exception, match="invalid|stale"):
+        activation.main(
+            _activation_args(planned, planned["tmp"] / "activation.json")
+            + ["--apply", "--reviewed-plan", str(plan_json)]
+        )
+
+
+def test_successor_refuses_before_keypoint_activation(planned) -> None:
+    from fisheye.utils import publish_keypoint_coordinate_successor as successor
+
+    _run(planned)
+    _finalize(planned)
+    model = planned["tmp"] / "pose_fixture.pt"
+    model.write_bytes(b"weights")
+    code = successor.main(
+        [
+            "--analysis-zarr",
+            str(planned["archive"]),
+            "--source-run",
+            "raw_v2",
+            "--successor-run",
+            "keypoints_coordinate_successor_fixture",
+            "--keypoint-model-path",
+            str(model),
+            "--result-json",
+            str(planned["tmp"] / "successor.json"),
+            "--apply",
+        ]
+    )
+    receipt = json.loads((planned["tmp"] / "successor.json").read_text())
+    assert code != 0
+    assert receipt["status"] == "failed"
+    assert "committed keypoint bundle authority" in receipt["error"]
+    root = zarr.open_group(str(planned["archive"]), mode="r", use_consolidated=False)
+    assert "keypoints_coordinate_successor_fixture" not in root["keypoints_runs"]
+
+
+
+def test_validator_and_packages_bind_the_successor_not_the_aggregate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.cluster.clipped_inference import assignment_keypoint_binding
+
+    _layout, plan = _hybrid_plan(
+        tmp_path,
+        monkeypatch,
+        canonical_keypoints_from_hybrid_provider=True,
+        hybrid_crop_native_shape_hw=(384, 384),
+    )
+    (target,) = plan.to_json()["targets"]
+    successor = target["canonical_keypoint_chain"]["runs"]["successor"]
+    # clipped_inference_validate resolves the assignment run through this
+    # function and reads keypoints_runs/<keypoint_run>.
+    assert assignment_keypoint_binding(target) == ("keypoints_runs", successor)
+    aggregate = f"keypoints_registry_{target['target_label']}"
+    text = json.dumps(plan.lsf_workflow.to_json())
+    assert aggregate not in text
+    for job in plan.lsf_workflow.jobs:
+        command = list(job.command)
+        if "fisheye.utils.finalize_keypoint_shards" in command:
+            # Only the crop-row preflight remains; it publishes nothing.
+            assert "--preflight-target-only" in command

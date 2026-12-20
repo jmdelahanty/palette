@@ -625,6 +625,19 @@ def _refuse_output_collisions(
     zarr = Path(str(target_plan["analysis_zarr"]))
     outputs: list[Path] = []
     if workflow_scope == WORKFLOW_SCOPE_DOWNSTREAM:
+        chain = target_plan.get("canonical_keypoint_chain")
+        if isinstance(chain, Mapping):
+            runs = chain["runs"]
+            outputs.extend(
+                [
+                    zarr / "keypoints_runs" / str(runs["raw"]),
+                    zarr / "keypoint_quality_runs" / str(runs["quality"]),
+                    zarr / "refined_keypoints_runs" / str(runs["refined"]),
+                    zarr / "analysis" / "body_frame_runs" / str(runs["body_frame"]),
+                    zarr / "keypoints_runs" / str(runs["successor"]),
+                    Path(str(chain["terminal_output"])),
+                ]
+            )
         for clip in target_plan["clips"]:
             outputs.extend(
                 [
@@ -921,6 +934,371 @@ def _active_arena_geometry_selection(analysis_zarr: Path) -> str:
     return latest
 
 
+KEYPOINT_BUNDLE_AUTHORITY_ROOT_ATTR = "keypoint_bundle_authority"
+
+# Sized from measurements: planned admission of 55 shards / 2.94 M rows took
+# 127 s on a workstation; the 2026-08-26 four-surface finalize+import took
+# about 2.5 min for the same rows.  Budgets below allow about 8.64 M rows
+# (24 h at 100 FPS) with headroom; memory follows per-shard array residency.
+CANONICAL_KEYPOINT_CHAIN_RESOURCES: dict[str, dict[str, Any]] = {
+    "terminal": {"queue": "local", "ncores": 8, "mem_gb": 64, "walltime": "2:00"},
+    "finalize": {"queue": "local", "ncores": 8, "mem_gb": 64, "walltime": "3:00"},
+    "activation_plan": {"queue": "short", "ncores": 4, "mem_gb": 32, "walltime": "1:00"},
+    "activation": {"queue": "short", "ncores": 4, "mem_gb": 32, "walltime": "1:00"},
+    "successor": {"queue": "local", "ncores": 8, "mem_gb": 64, "walltime": "2:00"},
+}
+
+
+def _registry_crop_stream_native_shape(
+    registry_path: Path, *, recording_id: str
+) -> tuple[int, int] | None:
+    """Return the registered acquisition crop stream's (H, W), if declared."""
+
+    if not registry_path.is_file():
+        return None
+    registry = Registry(registry_path)
+    try:
+        rows = registry.query_acquisition_video_streams_current(
+            recording_id=recording_id,
+            output_kind="crop",
+            availability_status="ok",
+        )
+    finally:
+        registry.close()
+    shapes = {
+        (int(row["height"]), int(row["width"]))
+        for row in rows
+        if row["height"] is not None and row["width"] is not None
+    }
+    if not shapes:
+        return None
+    if len(shapes) != 1:
+        raise ValueError(
+            f"Recording {recording_id!r} registers acquisition crop streams with "
+            f"different shapes: {sorted(shapes)!r}."
+        )
+    shape = shapes.pop()
+    if min(shape) <= 0:
+        raise ValueError(f"Registered crop stream shape is invalid: {shape!r}.")
+    return shape
+
+
+def _resolve_hybrid_native_shape(
+    *,
+    explicit_shape: tuple[int, int] | None,
+    registered_shapes: Mapping[str, tuple[int, int] | None],
+) -> tuple[tuple[int, int], str]:
+    """One native ROI shape for the plan; the explicit flag must agree."""
+
+    registered = {shape for shape in registered_shapes.values() if shape is not None}
+    if len(registered) > 1:
+        raise ValueError(
+            "Targets register different acquisition crop shapes; plan them "
+            f"separately: {dict(registered_shapes)!r}."
+        )
+    missing = sorted(name for name, shape in registered_shapes.items() if shape is None)
+    if registered:
+        shape = registered.pop()
+        if explicit_shape is not None and explicit_shape != shape:
+            raise ValueError(
+                f"--hybrid-crop-native-shape {list(explicit_shape)!r} disagrees with "
+                f"the registered acquisition crop stream {list(shape)!r}."
+            )
+        if missing and explicit_shape is None:
+            raise ValueError(
+                "Some targets register no acquisition crop stream shape: "
+                + ", ".join(missing)
+            )
+        return shape, (
+            "registry_crop_stream"
+            if not missing
+            else "registry_crop_stream_and_explicit_override"
+        )
+    if explicit_shape is None:
+        raise ValueError(
+            "Canonical keypoints from the hybrid provider need the hybrid crop's "
+            "native ROI shape: none is registered for these recordings, so pass "
+            "--hybrid-crop-native-shape H W."
+        )
+    return explicit_shape, "explicit_override"
+
+
+def _active_keypoint_bundle_authority(analysis_zarr: Path) -> Mapping[str, Any] | None:
+    metadata = json.loads((analysis_zarr / "zarr.json").read_text(encoding="utf-8"))
+    attrs = metadata.get("attributes") if isinstance(metadata, Mapping) else None
+    value = attrs.get(KEYPOINT_BUNDLE_AUTHORITY_ROOT_ATTR) if isinstance(attrs, Mapping) else None
+    return value if isinstance(value, Mapping) else None
+
+
+def _canonical_keypoint_chain_plan(
+    *,
+    target: CampaignTarget,
+    target_safe: str,
+    target_label: str,
+    run_root: Path,
+    recording_identity: str,
+    keypoint_model_path: Path,
+    native_roi_shape_hw: tuple[int, int],
+    native_shape_source: str,
+    replace_active_keypoint_bundle: bool,
+) -> dict[str, Any]:
+    """Names, receipts and resources of one target's canonical keypoint chain.
+
+    ``activate_keypoint_v2_bundle`` replaces an active keypoint bundle by
+    design (its plan records the prior authority and the apply refuses a
+    stale plan).  The planner makes that replacement explicit instead of
+    letting a re-processing plan reach it implicitly.
+    """
+
+    prior = _active_keypoint_bundle_authority(target.analysis_zarr)
+    if prior is not None and not replace_active_keypoint_bundle:
+        members = prior.get("members") if isinstance(prior, Mapping) else None
+        refined = members.get("refined_keypoints") if isinstance(members, Mapping) else None
+        raise ValueError(
+            f"Target {target.target_id!r} already has an active keypoint bundle "
+            f"(refined member {refined.get('run_id') if isinstance(refined, Mapping) else None!r}); "
+            "pass --replace-active-keypoint-bundle to replace it."
+        )
+    receipts_dir = run_root / "receipts"
+    return {
+        "runs": {
+            "raw": f"keypoints_v2_{target_label}",
+            "quality": f"keypoint_quality_v1_{target_label}",
+            "refined": f"refined_keypoints_v2_{target_label}",
+            "body_frame": f"body_frame_v1_{target_label}",
+            "successor": f"keypoints_coordinate_successor_{target_label}",
+        },
+        "terminal_run_id": f"direct_hybrid_terminal_{target_safe}",
+        "terminal_output": str(run_root / "keypoint_terminals" / f"{target_safe}.zarr"),
+        "pose_binding_path": str(run_root / "contracts" / "keypoint_pose_schema_binding.json"),
+        "keypoint_model_path": str(keypoint_model_path),
+        "native_roi_shape_hw": [int(native_roi_shape_hw[0]), int(native_roi_shape_hw[1])],
+        "native_roi_shape_source": native_shape_source,
+        "recording_identity": recording_identity,
+        "refined_lineage_id": str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"palette:refined-lineage:{target.recording_id}")
+        ),
+        "refined_snapshot_id": str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"palette:refined-snapshot:{target.recording_id}:"
+                f"refined_keypoints_v2_{target_label}",
+            )
+        ),
+        "prior_keypoint_bundle_active": prior is not None,
+        "replace_active_keypoint_bundle": bool(replace_active_keypoint_bundle),
+        "receipts": {
+            "admission": str(receipts_dir / f"keypoint_direct_hybrid_admission_{target_safe}.json"),
+            "terminal": str(receipts_dir / f"keypoint_direct_hybrid_terminal_{target_safe}.json"),
+            "finalize": str(receipts_dir / f"keypoint_v2_finalize_{target_safe}.json"),
+            "activation_plan": str(
+                receipts_dir / f"keypoint_bundle_activation_plan_{target_safe}.json"
+            ),
+            "activation": str(receipts_dir / f"keypoint_bundle_activation_{target_safe}.json"),
+            "successor": str(receipts_dir / f"keypoint_coordinate_successor_{target_safe}.json"),
+        },
+        "job_keys": {
+            "terminal": f"keypoint_direct_hybrid_terminal:{target_safe}",
+            "finalize": f"keypoint_v2_finalize:{target_safe}",
+            "activation_plan": f"keypoint_bundle_activation_plan:{target_safe}",
+            "activation": f"keypoint_bundle_activation:{target_safe}",
+            "successor": f"keypoint_coordinate_successor:{target_safe}",
+        },
+        "resources": {
+            name: dict(value) for name, value in CANONICAL_KEYPOINT_CHAIN_RESOURCES.items()
+        },
+        "registry_access": "none",
+    }
+
+def _canonical_keypoint_chain_jobs(
+    *,
+    workflow_id: str,
+    repo: Path,
+    run_root: Path,
+    target: CampaignTarget,
+    target_safe: str,
+    chain: Mapping[str, Any],
+    geometry_crop_run: str,
+    hybrid_crop_run: str,
+    clips: Sequence[Mapping[str, Any]],
+    upstream_job_key: str,
+) -> list[LsfJob]:
+    """Render the canonical keypoint chain for hybrid-provider clipped plans.
+
+    Planned direct-hybrid terminal -> maintained strict finalizer (four
+    selector-ineligible surfaces imported into the analysis store) ->
+    keypoint-bundle activation plan -> apply of that exact plan -> coordinate
+    successor.  Every command is an existing CLI; no job opens the registry.
+    """
+
+    runs = chain["runs"]
+    receipts = chain["receipts"]
+    terminal_output = Path(str(chain["terminal_output"]))
+    keys = chain["job_keys"]
+    chain_resources = {
+        name: LsfResources(**value) for name, value in chain["resources"].items()
+    }
+    terminal_command: list[str] = [
+        "scripts/py",
+        "-m",
+        DIRECT_HYBRID_TERMINAL_MODULE,
+        "--target-id",
+        target_safe,
+        "--terminal-run-id",
+        str(chain["terminal_run_id"]),
+        "--terminal-output",
+        str(terminal_output),
+        "--result-json",
+        str(receipts["terminal"]),
+        "--analysis-zarr",
+        str(target.analysis_zarr),
+        "--geometry-crop-run",
+        geometry_crop_run,
+        "--pose-binding",
+        str(chain["pose_binding_path"]),
+        "--admission-json",
+        str(receipts["admission"]),
+        "--plan-id",
+        workflow_id,
+        "--expected-native-roi-shape",
+        str(int(chain["native_roi_shape_hw"][0])),
+        str(int(chain["native_roi_shape_hw"][1])),
+    ]
+    for clip in clips:
+        terminal_command.extend(["--source-shard-run", str(clip["keypoint_shard_run"])])
+    member_flags = (
+        "--crop-run",
+        geometry_crop_run,
+        "--raw-run",
+        str(runs["raw"]),
+        "--quality-run",
+        str(runs["quality"]),
+        "--refined-run",
+        str(runs["refined"]),
+        "--body-frame-run",
+        str(runs["body_frame"]),
+    )
+    finalize_command = (
+        "scripts/py",
+        "-m",
+        "fisheye.utils.finalize_whole_recording_keypoint_v2",
+        "--analysis-zarr",
+        str(target.analysis_zarr),
+        *member_flags,
+        "--terminal-crop-run",
+        hybrid_crop_run,
+        "--terminal-artifact",
+        str(terminal_output),
+        "--recording-identity",
+        str(chain["recording_identity"]),
+        "--refined-lineage-id",
+        str(chain["refined_lineage_id"]),
+        "--refined-snapshot-id",
+        str(chain["refined_snapshot_id"]),
+        "--scratch-root",
+        f"/scratch/{RUNTIME_USER_TOKEN}/{RUNTIME_JOB_ID_TOKEN}/"
+        f"palette_keypoint_v2_{target_safe}",
+        "--result-json",
+        str(receipts["finalize"]),
+        "--copy-backend",
+        "rsync",
+    )
+    activation_base = (
+        "scripts/py",
+        "-m",
+        "fisheye.utils.activate_keypoint_v2_bundle",
+        str(target.analysis_zarr),
+        *member_flags,
+    )
+    plan_command = (
+        *activation_base,
+        "--result-json",
+        str(receipts["activation_plan"]),
+    )
+    apply_command = (
+        *activation_base,
+        "--result-json",
+        str(receipts["activation"]),
+        "--apply",
+        "--reviewed-plan",
+        str(receipts["activation_plan"]),
+    )
+    successor_command = (
+        "scripts/py",
+        "-m",
+        "fisheye.utils.publish_keypoint_coordinate_successor",
+        "--analysis-zarr",
+        str(target.analysis_zarr),
+        "--source-run",
+        str(runs["raw"]),
+        "--successor-run",
+        str(runs["successor"]),
+        "--keypoint-model-path",
+        str(chain["keypoint_model_path"]),
+        "--result-json",
+        str(receipts["successor"]),
+        "--apply",
+    )
+    zarr_root = target.analysis_zarr
+    specs = (
+        (
+            "terminal",
+            "keypoint_direct_hybrid_terminal",
+            terminal_command,
+            (upstream_job_key,),
+            (terminal_output / "terminal_receipt.json", Path(str(receipts["terminal"]))),
+        ),
+        (
+            "finalize",
+            "keypoint_v2_finalize_import",
+            finalize_command,
+            (keys["terminal"],),
+            (
+                Path(str(receipts["finalize"])),
+                zarr_root / "keypoints_runs" / str(runs["raw"]) / "zarr.json",
+                zarr_root / "refined_keypoints_runs" / str(runs["refined"]) / "zarr.json",
+            ),
+        ),
+        (
+            "activation_plan",
+            "keypoint_bundle_activation_plan",
+            plan_command,
+            (keys["finalize"],),
+            (Path(str(receipts["activation_plan"])),),
+        ),
+        (
+            "activation",
+            "keypoint_bundle_activation",
+            apply_command,
+            (keys["activation_plan"],),
+            (Path(str(receipts["activation"])),),
+        ),
+        (
+            "successor",
+            "keypoint_coordinate_successor",
+            successor_command,
+            (keys["activation"],),
+            (
+                Path(str(receipts["successor"])),
+                zarr_root / "keypoints_runs" / str(runs["successor"]) / "zarr.json",
+            ),
+        ),
+    )
+    return [
+        _job(
+            workflow_id=workflow_id,
+            repo=repo,
+            run_root=run_root,
+            job_key=str(keys[name]),
+            stage=stage,
+            command=command,
+            resources=chain_resources[name],
+            upstream=upstream,
+            expected_outputs=outputs,
+        )
+        for name, stage, command, upstream, outputs in specs
+    ]
+
 @dataclass(frozen=True)
 class _DownstreamTargetPipeline:
     jobs: tuple[LsfJob, ...]
@@ -958,7 +1336,6 @@ def _build_downstream_target_pipeline(
     required_artifacts: tuple[str, ...],
     activate_subject_mask_bundle: bool = False,
     keypoint_model_input_runtime: PoseModelInputRuntimePlan | None = None,
-    direct_hybrid_terminal_native_shape_hw: tuple[int, int] | None = None,
 ) -> _DownstreamTargetPipeline:
     """Compose downstream analysis from one exact recording-level refined run."""
 
@@ -1327,58 +1704,22 @@ def _build_downstream_target_pipeline(
         upstream=(crop_snapshot.outputs.terminal_job_key,),
     )
     jobs.extend((keypoint_array_job, mask_array_job))
-    direct_hybrid_terminal_job: LsfJob | None = None
-    if direct_hybrid_terminal_native_shape_hw is not None:
-        terminal_key = f"keypoint_direct_hybrid_terminal:{target_safe}"
-        terminal_output = run_root / "keypoint_terminals" / f"{target_safe}.zarr"
-        terminal_result = (
-            run_root / "receipts" / f"keypoint_direct_hybrid_terminal_{target_safe}.json"
-        )
-        admission_json = (
-            run_root / "receipts" / f"keypoint_direct_hybrid_admission_{target_safe}.json"
-        )
-        terminal_command: list[str] = [
-            "scripts/py",
-            "-m",
-            DIRECT_HYBRID_TERMINAL_MODULE,
-            "--target-id",
-            target_safe,
-            "--terminal-run-id",
-            f"direct_hybrid_terminal_{target_safe}",
-            "--terminal-output",
-            str(terminal_output),
-            "--result-json",
-            str(terminal_result),
-            "--analysis-zarr",
-            str(target.analysis_zarr),
-            "--geometry-crop-run",
-            geometry_crop_run,
-            "--pose-binding",
-            str(run_root / "contracts" / "keypoint_pose_schema_binding.json"),
-            "--admission-json",
-            str(admission_json),
-            "--plan-id",
-            workflow_id,
-            "--expected-native-roi-shape",
-            str(int(direct_hybrid_terminal_native_shape_hw[0])),
-            str(int(direct_hybrid_terminal_native_shape_hw[1])),
-        ]
-        for clip in clips:
-            terminal_command.extend(
-                ["--source-shard-run", str(clip["keypoint_shard_run"])]
-            )
-        direct_hybrid_terminal_job = _job(
+    canonical_chain = target_payload.get("canonical_keypoint_chain")
+    canonical_chain_jobs: list[LsfJob] = []
+    if canonical_chain is not None:
+        canonical_chain_jobs = _canonical_keypoint_chain_jobs(
             workflow_id=workflow_id,
             repo=repo,
             run_root=run_root,
-            job_key=terminal_key,
-            stage="keypoint_direct_hybrid_terminal",
-            command=terminal_command,
-            resources=final_cpu,
-            upstream=(keypoint_array_key,),
-            expected_outputs=(terminal_output / "terminal_receipt.json", terminal_result),
+            target=target,
+            target_safe=target_safe,
+            chain=canonical_chain,
+            geometry_crop_run=geometry_crop_run,
+            hybrid_crop_run=hybrid_crop_run,
+            clips=clips,
+            upstream_job_key=keypoint_array_key,
         )
-        jobs.append(direct_hybrid_terminal_job)
+        jobs.extend(canonical_chain_jobs)
 
     keypoint_finalize_key = f"keypoint_finalize:{target_safe}"
     finalize_keypoints = [
@@ -1407,21 +1748,41 @@ def _build_downstream_target_pipeline(
             target.analysis_zarr / "keypoints_runs" / keypoint_run / "zarr.json",
         ),
     )
-    jobs.append(keypoint_finalize_job)
+    if canonical_chain is None:
+        jobs.append(keypoint_finalize_job)
+        keypoint_terminal_key = keypoint_finalize_key
+        keypoint_fragment_jobs = (
+            keypoint_preflight_job,
+            keypoint_array_job,
+            keypoint_finalize_job,
+        )
+    else:
+        # The canonical successor is the assignment keypoint authority; the
+        # compatibility aggregate has no reader in this plan.
+        keypoint_terminal_key = canonical_chain_jobs[-1].job_key
+        keypoint_fragment_jobs = (
+            keypoint_preflight_job,
+            keypoint_array_job,
+            *canonical_chain_jobs,
+        )
     canonical_keypoints_artifact = f"canonical_keypoints:{target_safe}"
     raw_masks_artifact = f"raw_subject_masks:{target_safe}"
     fragments.extend(
         (
             LsfWorkflowFragment(
                 fragment_id=f"keypoints:{target_safe}",
-                jobs=(
-                    keypoint_preflight_job,
-                    keypoint_array_job,
-                    keypoint_finalize_job,
-                ),
+                jobs=keypoint_fragment_jobs,
                 requires=(hybrid_artifact, geometry_crop_artifact),
                 provides=(canonical_keypoints_artifact,),
                 metadata={
+                    **(
+                        {
+                            "canonical_keypoint_chain": dict(canonical_chain),
+                            "compatibility_aggregate": False,
+                        }
+                        if canonical_chain is not None
+                        else {}
+                    ),
                     "module": "keypoints",
                     "target_id": target.target_id,
                     "work_partition": "clip_crop_row_intervals",
@@ -1434,30 +1795,6 @@ def _build_downstream_target_pipeline(
                     "assignment_keypoints_run": keypoint_run,
                     "keypoint_refinement_mode": "canonical_passthrough_v1",
                 },
-            ),
-            *(
-                (
-                    LsfWorkflowFragment(
-                        fragment_id=f"keypoint_direct_hybrid_terminal:{target_safe}",
-                        jobs=(direct_hybrid_terminal_job,),
-                        requires=(hybrid_artifact, geometry_crop_artifact),
-                        provides=(f"keypoint_direct_hybrid_terminal:{target_safe}",),
-                        metadata={
-                            "module": "keypoint_direct_hybrid_terminal",
-                            "target_id": target.target_id,
-                            "evidence_profile": (
-                                "signed_hybrid_pixels_with_strict_crop_v2_geometry_v1"
-                            ),
-                            "admission": "planned_no_registry_no_recovery_manifest",
-                            "geometry_crop_run": geometry_crop_run,
-                            "pixel_crop_run": hybrid_crop_run,
-                            "selector_activation": False,
-                            "writes_analysis_store": False,
-                        },
-                    ),
-                )
-                if direct_hybrid_terminal_job is not None
-                else ()
             ),
             LsfWorkflowFragment(
                 fragment_id=f"subject_mask_inference:{target_safe}",
@@ -1508,7 +1845,7 @@ def _build_downstream_target_pipeline(
                     "--json",
                 ),
                 resources=cpu,
-                upstream=(keypoint_finalize_key,),
+                upstream=(keypoint_terminal_key,),
                 expected_outputs=(global_mask_grid_manifest,),
             )
         )
@@ -1608,7 +1945,7 @@ def _build_downstream_target_pipeline(
                 array_indexed=True,
             )
         )
-    package_upstream = [subject_mask_array_key, keypoint_finalize_key]
+    package_upstream = [subject_mask_array_key, keypoint_terminal_key]
     if mask_grid_key is not None:
         package_upstream.append(mask_grid_key)
     package_array_job = _task_group_job(
@@ -2124,6 +2461,7 @@ def build_plan(
     activate_subject_mask_bundle: bool = False,
     canonical_keypoints_from_hybrid_provider: bool = False,
     hybrid_crop_native_shape_hw: tuple[int, int] | None = None,
+    replace_active_keypoint_bundle: bool = False,
 ) -> ClippedInferencePlan:
     if not targets:
         raise ValueError("At least one target is required.")
@@ -2135,6 +2473,7 @@ def build_plan(
             "Subject-mask bundle activation is wired only for the downstream scope."
         )
     hybrid_native_shape: tuple[int, int] | None = None
+    hybrid_native_shape_source: str | None = None
     if canonical_keypoints_from_hybrid_provider:
         if scope != WORKFLOW_SCOPE_DOWNSTREAM:
             raise ValueError(
@@ -2146,21 +2485,40 @@ def build_plan(
                 "Canonical keypoints from the hybrid provider require "
                 "--pose-model-input-contract."
             )
-        if hybrid_crop_native_shape_hw is None or len(
-            tuple(hybrid_crop_native_shape_hw)
-        ) != 2 or any(int(value) <= 0 for value in hybrid_crop_native_shape_hw):
-            raise ValueError(
-                "Canonical keypoints from the hybrid provider require the hybrid "
-                "crop's native ROI shape (H, W)."
+        explicit_shape: tuple[int, int] | None = None
+        if hybrid_crop_native_shape_hw is not None:
+            if len(tuple(hybrid_crop_native_shape_hw)) != 2 or any(
+                int(value) <= 0 for value in hybrid_crop_native_shape_hw
+            ):
+                raise ValueError(
+                    "hybrid_crop_native_shape_hw must be one positive (H, W)."
+                )
+            explicit_shape = (
+                int(hybrid_crop_native_shape_hw[0]),
+                int(hybrid_crop_native_shape_hw[1]),
             )
-        hybrid_native_shape = (
-            int(hybrid_crop_native_shape_hw[0]),
-            int(hybrid_crop_native_shape_hw[1]),
+        registered_shapes = {
+            target.target_id: _registry_crop_stream_native_shape(
+                registry_path.expanduser().resolve(),
+                recording_id=target.recording_id,
+            )
+            for target in targets
+        }
+        hybrid_native_shape, hybrid_native_shape_source = (
+            _resolve_hybrid_native_shape(
+                explicit_shape=explicit_shape,
+                registered_shapes=registered_shapes,
+            )
         )
     elif hybrid_crop_native_shape_hw is not None:
         raise ValueError(
             "hybrid_crop_native_shape_hw applies only to canonical keypoints from "
             "the hybrid provider."
+        )
+    if replace_active_keypoint_bundle and hybrid_native_shape is None:
+        raise ValueError(
+            "replace_active_keypoint_bundle applies only to canonical keypoints "
+            "from the hybrid provider."
         )
     downstream_model_ids = {}
     if scope in {
@@ -2504,7 +2862,11 @@ def build_plan(
             / label
             / target_safe
         )
-        keypoint_run = f"keypoints_registry_{target_label}"
+        keypoint_run = (
+            f"keypoints_registry_{target_label}"
+            if hybrid_native_shape is None
+            else f"keypoints_coordinate_successor_{target_label}"
+        )
         refined_keypoint_run = f"refined_keypoints_{target_label}"
         subject_mask_run = f"subject_masks_{target_label}"
         refined_subject_mask_run = f"refined_subject_masks_{target_label}"
@@ -2777,6 +3139,19 @@ def build_plan(
                 "selection_policy_id": policy_id,
             },
         }
+        if hybrid_native_shape is not None:
+            assert pose_binding is not None
+            target_payload["canonical_keypoint_chain"] = _canonical_keypoint_chain_plan(
+                target=target,
+                target_safe=target_safe,
+                target_label=target_label,
+                run_root=run_root,
+                recording_identity=authority.recording_identity,
+                keypoint_model_path=pose_binding.path,
+                native_roi_shape_hw=hybrid_native_shape,
+                native_shape_source=str(hybrid_native_shape_source),
+                replace_active_keypoint_bundle=replace_active_keypoint_bundle,
+            )
         _refuse_output_collisions(
             target_payload,
             workflow_scope=scope,
@@ -2850,7 +3225,6 @@ def build_plan(
                 keypoint_model_input_runtime=(
                     model_input_runtime if hybrid_native_shape is not None else None
                 ),
-                direct_hybrid_terminal_native_shape_hw=hybrid_native_shape,
             )
             if activate_subject_mask_bundle:
                 target_payload["subject_mask_bundle_activation"] = {
@@ -4401,6 +4775,10 @@ def build_plan(
                     "admission": "planned_no_registry_no_recovery_manifest",
                     "terminal_module": DIRECT_HYBRID_TERMINAL_MODULE,
                     "hybrid_crop_native_shape_hw": list(hybrid_native_shape),
+                    "hybrid_crop_native_shape_source": hybrid_native_shape_source,
+                    "replace_active_keypoint_bundle": bool(
+                        replace_active_keypoint_bundle
+                    ),
                     "pose_model_input_contract_sha256": (
                         model_input_runtime.contract_sha256
                         if model_input_runtime is not None
@@ -4411,7 +4789,10 @@ def build_plan(
                         if model_input_runtime is not None
                         else None
                     ),
-                    "four_surface_publication": "deferred_to_b2",
+                    "four_surface_publication": (
+                        "finalize_whole_recording_keypoint_v2_into_analysis_store"
+                    ),
+                    "assignment_keypoint_authority": "coordinate_successor",
                 }
                 if hybrid_native_shape is not None
                 else None
@@ -5002,6 +5383,14 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--replace-active-keypoint-bundle",
+        action="store_true",
+        help=(
+            "Allow the canonical chain to replace a keypoint bundle that is "
+            "already active (the activation plan records the prior authority)."
+        ),
+    )
+    parser.add_argument(
         "--hybrid-crop-native-shape",
         type=int,
         nargs=2,
@@ -5103,6 +5492,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.hybrid_crop_native_shape is not None
             else None
         ),
+        replace_active_keypoint_bundle=args.replace_active_keypoint_bundle,
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))
