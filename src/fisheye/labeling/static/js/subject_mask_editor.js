@@ -68,7 +68,9 @@
     }
 
     function currentReviewState() {
-      return String(payload?.state?.component_review_status?.state || "pending");
+      // A task covering only some rows shows its own state, not the run's.
+      const scoped = payload?.state?.task_review_scope;
+      return String((scoped ? scoped.state : payload?.state?.component_review_status?.state) || "pending");
     }
 
     // The control shows the saved state; it never preselects a value to apply.
@@ -1151,7 +1153,7 @@
         await loadCurrent();
         setStatus(result?.deferred
           ? "Review state " + reviewState + " recorded; it is written once the background update finishes. You can complete the task now."
-          : "Component review state set to " + reviewState + "." + mutationStatusSuffix(result));
+          : scopedReviewMessage(result) || ("Component review state set to " + reviewState + "." + mutationStatusSuffix(result)));
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
       } finally {
