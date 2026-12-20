@@ -22,12 +22,12 @@ These are the runner design's rules. The generic module keeps every one; the lis
 
 1. **Palette decides done (§4).** A step's sentinel is written only after a Palette validator passes on the step's evidence. Exit code 0 and a parseable result are never enough. A step with no validator cannot be configured: the loader refuses it. Validators are thin calls into validators Palette already has; none is written for the runner.
 2. **Sentinels are memos (§4).** Snakemake runs with `--rerun-triggers mtime`. A sentinel is written once and never deleted by the runner. Recomputing means a new target with a new run name, decided when the task is sealed. `reconcile` reports drift and heals nothing.
-3. **Retries and claims (§5.3).** A retry is a new numbered attempt. Exit codes keep their meaning: 0 published, 65 refused (no retry, operator incident), 75 held by a live holder (attach), 1 failed (retry up to the limit). A step whose command already takes its own exclusive lock gets no second claim.
+3. **Retries and claims (§5.3).** A retry is a new numbered attempt. The module's own exit codes keep their meaning: 0 published, 65 refused (no retry, operator incident), 75 held by a live holder (attach), 1 failed (retry up to the limit). A step whose command already takes its own exclusive lock gets no second claim. For a step that publishes a run group in place under a name the runner derives, the `_a<attempt>` suffix rule of §4 still applies; the first chain has no such step (see "Order of checks in `step`").
 4. **Login-node budget (§5.1).** All LSF traffic goes through `fisheye.flow.lsf`: one `bsub` per attempt, the NFS heartbeat with `result.json` and `exit_code`, and the shared `bjobs` cache refreshed at most every 5 minutes. A step never contacts LSF itself.
-5. **Pinning (§5.4).** The ws1 deployment and the node-side deployment are dedicated, commit-pinned, and recorded in every sentinel. A changed HEAD refuses to resume. The runner never creates or moves a deployment.
+5. **Pinning (§5.4).** The ws1 deployment and the node-side deployment are dedicated, commit-pinned, at the **same commit**, and recorded in every sentinel. The loader refuses a campaign whose two deployments differ, as intake's `pin-check` does. A changed HEAD refuses to resume. The runner never creates or moves a deployment.
 6. **The runner chooses nothing scientific.** Sources, run names, models and parameters are frozen in a sealed task file before Snakemake loads. The plan step checks the seal and refuses a task that changed.
 7. **Outputs.** Snakemake outputs are sentinels under `<flow_root>/<chain_id>/<campaign_id>/` only: never a Zarr, a recording or a task path, and never `directory()`. Every rule is local and Snakemake runs only on ws1. Each campaign has its own controller directory and lock.
-8. **Registry.** No step writes the registry from a compute node. A chain that needs a registry update declares a local ws1 step that goes through the shadow gateway under the writer lock.
+8. **Registry.** No step writes the registry from a compute node. A chain that needs a registry update declares a local ws1 step. That step runs under `flock /tmp/palette-registry-writer.lock` (the ws1 host lock) and writes through `publish_registry_shadow`, which takes the `/groups` `.palette_registry.sqlite.writer.lock`. It refuses unless the deployment's `LATEST_MIGRATION_VERSION` equals the live registry's schema version, checked read-only: a chain step must never be what applies a migration. That stays a re-pin decision.
 
 ## Design
 
@@ -41,6 +41,8 @@ These are the runner design's rules. The generic module keeps every one; the lis
 
 Splitting the chain definition from the campaign config keeps what is reviewed (the commands and validators) apart from what an operator tunes (queue, GPU request, cores, wall time, job cap). That is where the hard-coded resource literals go.
 
+The loader refuses unknown keys in all three files. A campaign config supplies only the per-step `lsf` blocks (parsed by the existing `parse_lsf_settings`), the job cap, the deployments and the paths. It cannot set or override a step's `argv`, `validator`, `gate`, `needs` or `where`.
+
 ### A step
 
 A step in a chain definition has exactly these fields:
@@ -48,9 +50,10 @@ A step in a chain definition has exactly these fields:
 | Field | Meaning |
 |---|---|
 | `name` | Unique in the chain. Used in the sentinel name. |
+| `destination` | The task key of the path or run this step publishes. Required: the order of checks below depends on it. |
 | `needs` | Names of steps whose sentinels must exist first. |
 | `where` | `lsf` (one job through `fisheye.flow.lsf`) or `local` (run on ws1). |
-| `argv` | The command as a list. Entries may contain `{task.<key>}`, `{attempt_dir}` and `{node_scratch}`. Nothing else is substituted. |
+| `argv` | The command as a list. Entries may contain `{task.<key>}`, `{attempt_dir}` and `{node_scratch}`. Nothing else is substituted. Each entry expands to exactly one argument: nothing is split, and a task value that is a list is refused. `{task.<key>}` may name only keys the chain definition declares for its tasks. |
 | `validator` | The registered name of a Palette validator, and the task keys it is given. Required. |
 | `gate` | Optional. The registered name of a predicate that must hold before the step is planned (see "Human gate"). |
 | `registry_writer` | Optional, `local` steps only. The step takes the ws1 registry writer lock. |
@@ -62,11 +65,12 @@ What the format deliberately cannot express: conditions, loops, expressions, env
 ### What the module does
 
 ```text
-python -m fisheye.flow.chain <plan|step|status|controller> --config CAMPAIGN.json
+python -m fisheye.flow.chain <plan|step|status|controller|node-run> --config CAMPAIGN.json
 ```
 
 - **`plan`** (ws1, at Snakefile load): reads the chain definition, the campaign config and every sealed task. It refuses a chain, config or task that does not validate, and a task whose seal does not match. For each recording it reports which steps are done (sentinel present), which can be driven now, and which are not driven and why.
-- **`step <recording> <name>`** (ws1, one Snakemake local rule): for an `lsf` step, submits one attempt through `fisheye.flow.lsf.run_attempt` with that step's LSF settings and waits on NFS evidence. For a `local` step, runs the command. Either way it then runs the step's validator on ws1 and writes the sentinel only if the validator passes.
+- **`step <recording> <name>`** (ws1, one Snakemake local rule): validates first, then for an `lsf` step submits at most one attempt through `fisheye.flow.lsf.run_attempt` with that step's LSF settings and waits on NFS evidence; for a `local` step it runs the command. It writes the sentinel only if the validator passes. The exact order is under "Order of checks in `step`".
+- **`node-run`** (compute node): the payload of every `lsf` step. It makes a job-local scratch folder, fills in `{node_scratch}`, runs the step's command, removes the scratch folder and passes the command's stdout through. This keeps `fisheye.flow.lsf`, which intake and training share, unchanged.
 - **`status`** (ws1): NFS evidence only.
 - **`controller`**: prints the controller directory, the lock and the job cap for `scripts/palette_flow.sh`, as `provider_behavior` does.
 
@@ -74,17 +78,34 @@ The Snakefile is generic: one rule, with the recording and the step as wildcards
 
 A step's command prints one JSON document to stdout; `flow.lsf` keeps it as `result.json`. The validator may read it, but the verdict comes from the evidence the validator opens itself.
 
+### Order of checks in `step`
+
+`flow.lsf.run_attempt` attaches only to an attempt that has no exit record. If the controller died after a job published but before its validator ran, a naive rerun would submit a second job into a destination that already exists. So `step` does this, in this order:
+
+1. Check the step's gate again, if it has one. A gate that no longer holds stops here; nothing is submitted.
+2. Run the validator on the destination. If it passes, write the sentinel and submit nothing.
+3. If the latest attempt is still live, attach to it and wait.
+4. If the destination is absent, submit one new attempt, wait, then run the validator.
+5. If the destination is present and does not validate, refuse (exit 65): an operator incident, with no new attempt and no retry. The operator's fix is to seal the task again with a new run name or path.
+
+Two conditions make this safe, and the loader and tests enforce them:
+
+- **Every step's command must refuse an existing destination.** A command that overwrites cannot be in a chain with frozen names.
+- **The commands' own exit codes are not interpreted.** Existing Palette commands do not follow the 0/65/75/1 convention. The module treats any nonzero exit as "failed" and then applies the five checks above.
+
 ### Human gate
 
 A person never appears in the graph, and no rule ever writes a gate.
 
 - A step may name a `gate`: a registered predicate over validated evidence in the store. For the first chain it is "the box review of this training base is approved for training", checked with the existing `validate_training_detection_review_base`.
 - `plan` evaluates the gate. A recording whose gate does not hold is listed as **awaiting review** and its gated step is simply not a target. The controller finishes; a later run picks the recording up once the review has been accepted.
+- `step` checks the gate again on ws1 just before it submits (check 1 above).
+- The gate returns the digest of the evidence it accepted (for the first chain, the review status digest and the frame-decision digest). `step` passes that digest to the gated step's validator, which requires the published artifact to record the same digests. An edit made after acceptance is therefore caught and not silently cropped.
 - The operator command that records the decision (`accept_detect_review`) is unchanged and is never run by the runner.
 
 ### Sentinel
 
-`<flow_root>/<chain_id>/<campaign_id>/<recording>/<step>.done.json`, schema `palette.flow_chain_step.v1`: chain id and definition digest, campaign id, recording, step, task seal digest, the validator's name and the evidence digest it returned, the run names produced, both deployment paths and full commits, the attempt, and for `lsf` steps the job id and host.
+`<flow_root>/<chain_id>/<campaign_id>/<recording>/<step>.done.json`, schema `palette.flow_chain_step.v1`: chain id and definition digest, campaign id, recording, step, task seal digest, the validator's name and the evidence digest it returned (computed by the validator from what it opens, never taken from `result.json`), the gate's name and evidence digest if the step has one, the run names produced, both deployment paths and full commits, the attempt, and for `lsf` steps the job id and host.
 
 ### What a chain author writes
 
@@ -121,11 +142,11 @@ Things the first chain has to settle, which are about the chain and not the runn
 
 | PR | Content | Kind |
 |---|---|---|
-| 1 | `fisheye.flow.chain` (loader, plan, step, status, controller), the generic Snakefile, `palette_flow.sh` entry, the validator and gate registry with the entries the first chain needs, the lint test that outputs stay under `flow_root`. Tests use a two-step toy chain with fake LSF, as the existing flow tests do. | New interface, no caller |
+| 1 | `fisheye.flow.chain` (loader, plan, step, status, controller, node-run), the generic Snakefile, one more `case` arm in `palette_flow.sh`, the validator and gate registry with the entries the first chain needs, the lint test that outputs stay under `flow_root`. Tests use a two-step toy chain with fake LSF, as the existing flow tests do, and cover each of the five checks in `step`. `fisheye.flow.lsf` is not changed. The `palette_flow.sh` change keeps the `intake`, `training` and `provider_behavior` arms byte-identical in behaviour, tested as #556 did; `intake-workflow` reviews that file specifically. | New interface, no caller |
 | 2 | `workflows/chains/training_store.json`, its sealing command, tests against a base and stores built by the real tools in a temp folder. | First chain |
 | 3 | One camera stream end to end from a pinned deployment, as the canary, including opening a keypoint task on the published crops. Then the other 15. | Run, needs the user's go at each stage |
 
-`provider_behavior` and `training` keep their own modules until someone moves them. Intake is not touched.
+`provider_behavior` and `training` keep their own modules until someone moves them. Intake's code is not touched; the one shared file that changes is `scripts/palette_flow.sh`, as described for PR 1.
 
 ## Questions for the user
 
@@ -133,8 +154,9 @@ Things the first chain has to settle, which are about the chain and not the runn
 2. **A stage description file.** Accept a chain definition file, limited as described under "A step", although §9 said "no YAML stage language"? The alternative is one Python step module per chain, which is what you asked to avoid.
 3. **Chain definitions in the repository, campaign configs outside it.** Is that the right split? It means a new chain is a reviewed pull request, and a queue or wall-time change is not.
 4. **Where the training base lives** before its crops exist: in the campaign folder (proposed), or beside the recording under another name?
-5. **Who builds PR 1.** `intake-workflow` owns the runner; `palette-training-data` has the first chain and the go to build the stores. Proposed: `palette-training-data` writes PR 1 and PR 2, `intake-workflow` reviews both.
+5. **Who builds PR 1.** `intake-workflow` owns the runner; `palette-training-data` has the first chain and the go to build the stores. Proposed, and agreed between the two sessions: `palette-training-data` writes PR 1 and PR 2, `intake-workflow` reviews both.
 
 ## Decision log
 
+- 2026-12-20: reviewed by `intake-workflow`. Added: the order of checks in `step` and the rule that every command refuses an existing destination; both deployments at one commit; the registry step's locks and its refusal to migrate; the gate rechecked in `step` and its evidence digest bound to the gated step; `node-run` so that `fisheye.flow.lsf` stays unchanged; the loader refusing unknown keys and campaign overrides.
 - 2026-12-20: drafted after the user asked for the training-store chain to go through Snakemake and to avoid another small planner. `intake-workflow` recommended a generic chain over a fourth step module and supplied the list under "What must not change". `palette-lite-supervisor` and `full-pipeline-runner` reported no runner work in flight.
