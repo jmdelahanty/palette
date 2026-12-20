@@ -52,6 +52,7 @@ from .extractors.acquisition_video_streams import (
     _extract_acquisition_video_stream_rows,
     collection_video_facts,
 )
+from .session_named_recording import named_by_session_only, resolve_dataset_recording_id
 from .extractors.realtime_products import extract_realtime_product_rows
 from .extractors.orientation_status import extract_recording_orientation_status
 from .extractors.snapshot_camera import camera_provenance_fields, snapshot_camera_metadata
@@ -2477,11 +2478,7 @@ class Registry(
         source_frame_index_schema: Optional[str] = None,
     ) -> None:
         now = _utc_now()
-        resolved_recording_id = recording_id
-        if resolved_recording_id is None and session_uuid:
-            path_text = str(zarr_path).replace("\\", "/").lower()
-            if "/recordings/" in path_text:
-                resolved_recording_id = session_uuid
+        resolved_recording_id = resolve_dataset_recording_id(self.conn, recording_id, session_uuid, zarr_path)
         resolved_artifact_kind = artifact_kind or _infer_dataset_artifact_kind(
             zarr_path=zarr_path,
             dataset_id=dataset_id,
@@ -6612,7 +6609,8 @@ class Registry(
             )
             is not None
         )
-        if recording_context and not derived_of_verified_source:
+        if recording_context and not derived_of_verified_source and not named_by_session_only(
+                metadata.recording_id, recording_id, authoritative_current_source):
             if authoritative_current_source:
                 if (
                     recording_id is None
