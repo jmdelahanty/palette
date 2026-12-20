@@ -71483,7 +71483,7 @@
     "parsed_writer_candidate_module_count": 418,
     "reader_required_array_declaration_count": 117,
     "resolved_writer_leaf_name_count": 644,
-    "scanned_python_module_count": 1865,
+    "scanned_python_module_count": 1867,
     "schema_occurrences_by_contract_mapping": {
       "candidate": 58,
       "exact": 20,
