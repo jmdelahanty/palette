@@ -333,7 +333,8 @@ pixels (section 2). The design keeps that difference outside the training zarr a
    recordings (5,550 rows across all 28), one job each.
 6. **New recordings (Jeremy, 2026-12-19).** No post-July recording has a training zarr, so each needs a training base
    and a crop-video crop run first. Those belong to palette-training-data (its #560 publisher takes an explicit frame
-   list). Start with four lossless, pc-tagged, single-AB-larva recordings suggested by palette-registry-api-service:
+   list). Start with four lossless, pc-tagged, single-larva recordings suggested by palette-registry-api-service (16
+   camera streams; the registry lists Tg(gfap:PMCA2-mCherry-zf) at 7-8 dpf, not AB, which is with Jeremy):
    2026_11_06_14_17_17 solid_gray016_1h, 2026_11_05_17_00_17 solid_black_30min, 2026_11_05_17_58_18
    solid_gray016_30min, 2026_11_05_21_17_22 phototaxis gray0118. Exclude 12-07 S2 arena_1 (two larvae).
    - Unified recordings keep the crop video at `<rec>/cams/acquisition/external_crop_recorder/Cam<serial>_crop_external.mp4`,
