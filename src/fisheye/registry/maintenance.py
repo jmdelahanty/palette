@@ -32,6 +32,7 @@ from .recording_identity_authority import recording_directory_for_source_target
 from .refined_step_selection import (
     describe_refined_keypoint_snapshot_selection as _describe_refined_keypoint_snapshot_selection,
     refined_keypoint_snapshot_source_run as _refined_keypoint_snapshot_source_run,
+    resolve_refined_subject_masks as _resolve_refined_subject_masks,
 )
 from .registered_geometry_readiness import project_registered_geometry_stages
 from .training_set_counts import record as _record_training_set_counts
@@ -5978,17 +5979,26 @@ def _build_recording_step_rows_from_root(
     subject_masks_component_details = _extract_subject_mask_component_details(subject_masks_group)
 
     refined_subject_masks_parent = root.get("refined_subject_masks_runs")  # type: ignore[attr-defined]
+    # Historical flat attribute first, then the member of a complete bundle;
+    # a finalizer worker draft is never a candidate on either route.
+    refined_subject_masks_resolution = _resolve_refined_subject_masks(
+        root,
+        refined_parent=refined_subject_masks_parent,
+        subject_masks_run=subject_masks_run,
+        subject_masks_group=subject_masks_group,
+        resolve_by_flat_source_attr=lambda parent: _resolve_group_for_source_run(
+            parent,
+            source_run=subject_masks_run,
+            source_run_extractor=_extract_source_subject_mask_run,
+        ),
+    )
     (
         refined_subject_masks_run,
         refined_subject_masks_group,
         refined_subject_masks_selection,
         refined_subject_masks_latest_run,
         refined_subject_masks_latest_source_run,
-    ) = _resolve_group_for_source_run(
-        refined_subject_masks_parent,
-        source_run=subject_masks_run,
-        source_run_extractor=_extract_source_subject_mask_run,
-    )
+    ) = refined_subject_masks_resolution.as_source_run_resolution()
     refined_subject_masks_status, refined_subject_masks_reason = _step_status_from_presence(
         present=refined_subject_masks_group is not None,
         is_production=is_production,
@@ -5999,6 +6009,8 @@ def _build_recording_step_rows_from_root(
             refined_subject_masks_reason = "stale_vs_latest_subject_masks"
         elif refined_subject_masks_selection == "source_mismatch_missing_attr":
             refined_subject_masks_reason = "missing_source_subject_mask_run"
+        elif refined_subject_masks_resolution.reason:
+            refined_subject_masks_reason = refined_subject_masks_resolution.reason
     refined_subject_masks_method = _decode_text(
         refined_subject_masks_group.attrs.get("method")  # type: ignore[union-attr]
     ) if refined_subject_masks_group is not None else None
@@ -6452,6 +6464,7 @@ def _build_recording_step_rows_from_root(
         "latest_selector": refined_subject_masks_selection,
         "upstream": {"subject_masks": subject_masks_status},
         **refined_subject_masks_component_details,
+        **refined_subject_masks_resolution.details,
     }
     if subject_masks_run:
         refined_subject_masks_details["expected_source_subject_mask_run"] = subject_masks_run
