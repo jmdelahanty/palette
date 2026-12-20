@@ -19,32 +19,73 @@ from fisheye.analysis_workflows.materializers import eye_angles as mod
 from tests.unit.fisheye import test_eye_angle_materializer as tm
 
 # Captured at HEAD ad32a5e15 from the shared materializer fixture
-# (``tm._admission_fixture``) with tmp paths replaced by "<TMP>".
-V5_PLAN_PAYLOAD_GOLDEN = "0d5a0492e628798a65931337bbd22177d11b4555f2a1913c043f98050b1ebe03"
+# (``tm._admission_fixture``) with tmp paths replaced by "<TMP>" and the
+# physical-store fields removed (see ``_normalized_plan_payload``).  The
+# normalized payload itself is stored beside the digest so that a failure
+# shows which field moved.
+V5_PLAN_PAYLOAD_GOLDEN = "3ec44e40f3578a6a198d45ae442e34bbdbc2c3498ecd201abdd8e6475ec44566"
+V5_PLAN_PAYLOAD_FIXTURE = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures"
+    / "eye_angle_numeric_goldens"
+    / "v5_materializer_plan_payload_ad32a5e15.json"
+)
 V5_AUTHORITY_GOLDEN = "c7b34bbb69d6d410cfddc0ddda495287692217107eb88e70c1bd7fa86a16b670"
 V5_RECEIPT_GOLDEN = "d63e77b5f489cfa8d21516b70379dd2cb579d509927ae39afb0f659f47e556d5"
 
+# Facts about the bytes the installed Zarr/numcodecs wrote for the fixture
+# source (compressed chunk and zarr.json sizes, metadata-file content, the
+# inventory digests over them, mtimes).  They are run- and library-specific:
+# zarr 3.1.3 on ws1 and 3.1.6 on the CI runner write different bytes for the
+# same logical source.  They stay bound by the plan, which the test checks by
+# recomputing them from the plan's own file list and the source store.
+_PHYSICAL_PLAN_FIELDS = (
+    "source_bytes",
+    "inventory_sha256",
+    "revision_inventory_sha256",
+    "source_metadata_sha256",
+)
 
-def _normalized_digest(payload: object, tmp_path: Path) -> str:
-    """Digest with tmp paths and file mtimes (run-dependent) neutralized."""
 
+def _normalized_plan_payload(payload: object, tmp_path: Path) -> dict:
     payload = json.loads(json.dumps(payload, default=str))
-    if isinstance(payload, dict):
-        payload.pop("revision_inventory_sha256", None)
-        for item in payload.get("physical_files") or ():
-            item["mtime_ns"] = 0
+    for name in _PHYSICAL_PLAN_FIELDS:
+        payload.pop(name, None)
+    payload["physical_files"] = [
+        item["relative_path"] for item in payload.get("physical_files") or ()
+    ]
     text = json.dumps(payload, sort_keys=True, default=str)
     text = text.replace(str(tmp_path.resolve()), "<TMP>").replace(str(tmp_path), "<TMP>")
-    return hashlib.sha256(text.encode()).hexdigest()
+    return json.loads(text)
 
 
-def _v5_fingerprint(tmp_path: Path, monkeypatch) -> dict[str, str]:
-    _source, _scratch, plan, _receipt, _receipt_path = tm._admission_fixture(
+def _payload_digest(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _assert_physical_fields_bind_the_source(plan, source: Path) -> None:
+    payload = plan.to_receipt_payload()
+    files = [mod.PhysicalFile(**item) for item in payload["physical_files"]]
+    assert files and payload["physical_file_count"] == len(files)
+    for item in files:
+        stat = (source / item.relative_path).stat()
+        assert (item.size_bytes, item.mtime_ns) == (stat.st_size, stat.st_mtime_ns)
+    assert payload["source_bytes"] == sum(item.size_bytes for item in files)
+    assert payload["inventory_sha256"] == mod._inventory_digest(files, include_mtime=False)
+    assert payload["revision_inventory_sha256"] == mod._inventory_digest(
+        files, include_mtime=True
+    )
+    assert payload["source_metadata_sha256"] == mod._metadata_content_digest(source, files)
+
+
+def _v5_fingerprint(tmp_path: Path, monkeypatch) -> dict[str, object]:
+    source, _scratch, plan, _receipt, _receipt_path = tm._admission_fixture(
         monkeypatch, tmp_path
     )
+    _assert_physical_fields_bind_the_source(plan, source)
     authority = plan.staged_input_integrity_receipt["subject_shape_authority"]
     return {
-        "plan": _normalized_digest(plan.to_receipt_payload(), tmp_path),
+        "plan": _normalized_plan_payload(plan.to_receipt_payload(), tmp_path),
         "authority": authority["record_sha256"],
         "receipt": plan.staged_input_integrity_receipt["record_sha256"],
         "authority_version": authority["schema_version"],
@@ -53,8 +94,10 @@ def _v5_fingerprint(tmp_path: Path, monkeypatch) -> dict[str, str]:
 
 def test_v5_plan_authority_and_receipt_are_preserved(tmp_path, monkeypatch) -> None:
     fingerprint = _v5_fingerprint(tmp_path, monkeypatch)
-    assert fingerprint == {
-        "plan": V5_PLAN_PAYLOAD_GOLDEN,
+    stored = json.loads(V5_PLAN_PAYLOAD_FIXTURE.read_text())
+    assert _payload_digest(stored) == V5_PLAN_PAYLOAD_GOLDEN
+    assert fingerprint["plan"] == stored
+    assert {key: value for key, value in fingerprint.items() if key != "plan"} == {
         "authority": V5_AUTHORITY_GOLDEN,
         "receipt": V5_RECEIPT_GOLDEN,
         "authority_version": 1,

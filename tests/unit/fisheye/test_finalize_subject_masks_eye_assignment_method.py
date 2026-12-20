@@ -17,6 +17,7 @@ from fisheye.refinement.subject_eye_assignment import (
     eye_assignment_method_parameters,
 )
 from fisheye.shared.detect_reason_codec import read_reason_labels
+from tests.unit.fisheye import numeric_golden
 from tests.unit.fisheye.test_finalize_subject_masks import (
     _build_probability_root,
     _patch_refined_subject_provenance,
@@ -31,25 +32,36 @@ DEFAULT_GOLDEN = {
 }
 
 
-def _arrays_digest(group: zarr.Group) -> str:
-    hasher = hashlib.sha256()
+def _arrays(group: zarr.Group) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
 
     def walk(node: zarr.Group, prefix: str) -> None:
         for name in sorted(node.array_keys()):
-            data = np.asarray(node[name][:])
-            hasher.update(f"{prefix}{name}|{data.dtype}|{data.shape}".encode())
-            hasher.update(np.ascontiguousarray(data).tobytes())
+            out[f"{prefix}{name}"] = np.asarray(node[name][:])
         for name in sorted(node.group_keys()):
             walk(node[name], f"{prefix}{name}/")
 
     walk(group, "")
+    return out
+
+
+def _arrays_digest(group: "zarr.Group | dict[str, np.ndarray]") -> str:
+    """Raw-bytes digest: exact on one machine, NOT comparable across machines."""
+
+    arrays = group if isinstance(group, dict) else _arrays(group)
+    hasher = hashlib.sha256()
+    for path, data in arrays.items():
+        hasher.update(f"{path}|{data.dtype}|{data.shape}".encode())
+        hasher.update(np.ascontiguousarray(data).tobytes())
     return hasher.hexdigest()
 
 
-def _fingerprint(run: zarr.Group) -> dict[str, str]:
+def _fingerprint(
+    run: zarr.Group, arrays: "dict[str, np.ndarray] | None" = None
+) -> dict[str, str]:
     return {
         "science": run.attrs[mod.REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR]["digest"],
-        "arrays": _arrays_digest(run),
+        "arrays": _arrays_digest(run if arrays is None else arrays),
         "summary": hashlib.sha256(
             json.dumps(dict(run.attrs["eyes_union_assignment_summary"]), sort_keys=True).encode()
         ).hexdigest(),
@@ -71,7 +83,12 @@ def test_default_eye_assignment_is_byte_identical_to_main(monkeypatch, explicit:
         root, subject_run="subject_probs_001", refined_run="r", chunk_size=1, **kwargs
     )
     run = root["refined_subject_masks_runs/r"]
-    assert _fingerprint(run) == DEFAULT_GOLDEN
+    arrays = _arrays(run)
+    golden = numeric_golden.load_or_write("finalize_default_assignment_main_16ff4433e", arrays)
+    # Provenance (exact): stored arrays + live identity/summary reproduce main.
+    assert _fingerprint(run, numeric_golden.substitute(arrays, golden)) == DEFAULT_GOLDEN
+    # Preservation: masks/ints/bools exact; float metrics within tolerance.
+    numeric_golden.assert_matches(arrays, golden)
     assert "eye_assignment_method" not in summary
     for payload in _eye_source_payloads(run).values():
         assert payload["assignment_method"] == EYES_UNION_ASSIGNMENT_METHOD

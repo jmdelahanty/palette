@@ -15,6 +15,7 @@ import pytest
 import zarr
 
 import fisheye.analysis.eye_angle_analysis as eye_angle_analysis
+from tests.unit.fisheye import numeric_golden
 from tests.unit.fisheye.test_eye_angle_lineage_attrs import (
     _add_eye_keypoint_sources,
     _add_subject_shape_eye_geometry,
@@ -57,7 +58,9 @@ _VOLATILE_ATTRS = {
 }
 
 # Captured from HEAD 3044e0262 (before eye_angle_analysis.v6 existed) by
-# ``_v5_fingerprint`` on ``_build_eye_angle_store`` with each backend.
+# ``_v5_fingerprint`` on ``_build_eye_angle_store`` with each backend.  Its
+# array part is a raw-bytes digest, so it is checked over the stored golden
+# arrays (provenance); live floats are compared with tolerance (numeric_golden).
 V5_GOLDEN = "05a81b41443d0c0e200d97daceb3c3499d0d4d7c3f602bdbe125c17e1a24a1c1"
 
 
@@ -135,9 +138,12 @@ def _arrays(group: zarr.Group) -> dict[str, np.ndarray]:
     return out
 
 
-def _arrays_digest(group: zarr.Group) -> str:
+def _arrays_digest(group: "zarr.Group | dict[str, np.ndarray]") -> str:
+    """Raw-bytes digest: exact on one machine, NOT comparable across machines."""
+
+    arrays = group if isinstance(group, dict) else _arrays(group)
     hasher = hashlib.sha256()
-    for path, data in _arrays(group).items():
+    for path, data in arrays.items():
         hasher.update(f"{path}|{data.dtype}|{data.shape}".encode())
         hasher.update(np.ascontiguousarray(data).tobytes())
     return hasher.hexdigest()
@@ -159,10 +165,12 @@ def _group_attrs_digest(group: zarr.Group) -> str:
     return hasher.hexdigest()
 
 
-def _v5_fingerprint(run: zarr.Group) -> dict[str, object]:
+def _v5_fingerprint(
+    run: zarr.Group, arrays: "dict[str, np.ndarray] | None" = None
+) -> dict[str, object]:
     attrs = dict(run.attrs)
     return {
-        "arrays": _arrays_digest(run),
+        "arrays": _arrays_digest(run if arrays is None else arrays),
         "subgroup_attrs": _group_attrs_digest(run),
         "contract_attrs": {
             name: hashlib.sha256(
@@ -178,15 +186,55 @@ def _fingerprint_digest(fingerprint: dict[str, object]) -> str:
     return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
 
 
+_RUN_FPS = 200.0  # ``_run`` passes --fps 200
+
+
+def _decode_rows(values: np.ndarray) -> list[str]:
+    return [bytes(row).rstrip(b"\0").decode() for row in np.asarray(values, dtype=np.uint8)]
+
+
+def _run_tolerance_policy(arrays: dict[str, np.ndarray]):
+    """Per-channel tolerance for packed angle blocks, by declared unit.
+
+    deg: ANGLE_OR_PIXEL_ATOL, compared modulo 360.  deg/s and deg/s2 are
+    finite differences at --fps 200, so a deg-level change scales by at most
+    2*fps and 4*fps**2 respectively (0.2 deg/s, 80 deg/s2).
+    """
+
+    units = _decode_rows(arrays["angle_channel_index/units"])
+    base = numeric_golden.ANGLE_OR_PIXEL_ATOL
+    scale = {"deg": 1.0, "deg/s": 2.0 * _RUN_FPS, "deg/s2": 4.0 * _RUN_FPS**2}
+    unknown = sorted(set(units) - set(scale))
+    assert not unknown, f"no tolerance declared for units {unknown}"
+    column_atol = np.asarray([base * scale[unit] for unit in units])
+    column_period = np.asarray([360.0 if unit == "deg" else np.inf for unit in units])
+
+    def policy(name: str, array: np.ndarray):
+        if name in {"frame_angles", "roi_angles"}:
+            return column_atol, column_period
+        return numeric_golden.default_policy(name, array)
+
+    return policy
+
+
+def _assert_v5_run_preserved(run: zarr.Group) -> None:
+    arrays = _arrays(run)
+    golden = numeric_golden.load_or_write("eye_angle_v5_run_3044e0262", arrays)
+    fingerprint = _v5_fingerprint(run, numeric_golden.substitute(arrays, golden))
+    fingerprint["attr_keys"] = [
+        key for key in fingerprint["attr_keys"] if key not in {"execution_backend"}
+    ]
+    # Provenance (exact): stored arrays + live attrs reproduce the 3044e0262 digest.
+    assert _fingerprint_digest(fingerprint) == V5_GOLDEN
+    # Preservation: exact for ints/bools/bytes and NaN pattern, tolerance for floats.
+    numeric_golden.assert_matches(arrays, golden, policy=_run_tolerance_policy(arrays))
+
+
 @pytest.mark.parametrize("backend", ["serial_driver", "dask_worker_chunks"])
 def test_v5_run_output_is_preserved(tmp_path, monkeypatch, backend: str) -> None:
     zarr_path, _root, _shape = _build_eye_angle_store(tmp_path, monkeypatch)
     run = _run(zarr_path, "eye_v5", "--execution-backend", backend)
-    fingerprint = _v5_fingerprint(run)
-    fingerprint["attr_keys"] = [
-        key for key in fingerprint["attr_keys"] if key not in {"execution_backend"}
-    ]
-    assert _fingerprint_digest(fingerprint) == V5_GOLDEN
+    _assert_v5_run_preserved(run)
     assert run.attrs["method_version"] == "eye_angle_analysis.v5"
     assert eye_angle_analysis.validate_eye_angle_persisted_contract_manifests(
         dict(run.attrs)
@@ -479,9 +527,7 @@ def test_v5_default_ignores_body_frame_and_refined_assignment(tmp_path, monkeypa
 
     zarr_path, _root, _shape = _build_v6_store(tmp_path, monkeypatch, method=KEYPOINT_METHOD)
     run = _run(zarr_path, "eye_v5")
-    fingerprint = _v5_fingerprint(run)
-    fingerprint["attr_keys"] = [k for k in fingerprint["attr_keys"] if k != "execution_backend"]
-    assert _fingerprint_digest(fingerprint) == V5_GOLDEN
+    _assert_v5_run_preserved(run)
 
 
 # ---------------------------------------------------------------------------

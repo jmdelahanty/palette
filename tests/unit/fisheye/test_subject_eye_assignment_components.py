@@ -21,6 +21,7 @@ from fisheye.refinement.subject_eye_assignment import (
     eye_assignment_method_parameters,
 )
 from tests.unit.fisheye import eye_assignment_synthetic_fixtures as fx
+from tests.unit.fisheye import numeric_golden
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +92,16 @@ def test_keypoint_distance_assignment_outputs_are_preserved(
         eye_keypoint_indices=fx.EYE_KEYPOINT_INDICES,
         **kwargs,
     )
-    assert fx.assignment_result_digest(result) == PRESERVATION_DIGESTS[case]
+    entries = fx.assignment_result_entries(result)
+    arrays = numeric_golden.numeric_entries(entries)
+    golden = numeric_golden.load_or_write(f"keypoint_assignment_{case}_16ff4433e", arrays)
+    # Provenance (exact): stored arrays + live labels/statuses/summary reproduce main.
+    assert (
+        fx.entries_digest(numeric_golden.with_numeric(entries, numeric_golden.substitute(arrays, golden)))
+        == PRESERVATION_DIGESTS[case]
+    )
+    # Preservation: masks, contours, flags exact; ellipse/centroid floats within tolerance.
+    numeric_golden.assert_matches(arrays, golden)
     assert result.summary["assignment_method"] == EYES_UNION_ASSIGNMENT_METHOD
 
 

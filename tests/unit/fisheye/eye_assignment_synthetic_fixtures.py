@@ -96,22 +96,48 @@ def _digest_value(hasher: "hashlib._Hash", value: object) -> None:
         hasher.update(json.dumps(value, sort_keys=True, default=str).encode())
 
 
+def assignment_result_entries(result: object) -> list[tuple[str, object]]:
+    """Every deterministic output of an EyesUnionAssignmentResult, in digest order.
+
+    Numeric arrays (masks, ellipses, centroids, contours) can be compared
+    against stored goldens; the rest (labels, statuses, summary) is exact JSON.
+    """
+
+    entries: list[tuple[str, object]] = []
+    for name in ("eye_left", "eye_right"):
+        entries.append((f"masks/{name}", np.asarray(result.masks[name])))
+        entries.append(
+            (f"reason_labels/{name}", np.asarray(result.reason_labels[name], dtype=object))
+        )
+    entries.append(("assignment_status", np.asarray(result.assignment_status, dtype=object)))
+    entries.append(("summary", dict(result.summary)))
+    geometry = result.eye_geometry
+    for key in ("ellipse_params", "ellipse_success", "centroids"):
+        entries.append((f"eye_geometry/{key}", np.asarray(geometry[key])))
+    for name in ("eye_left", "eye_right"):
+        for index, contour in enumerate(geometry["contours"][name]):
+            entries.append(
+                (
+                    f"contours/{name}/{index}",
+                    None if contour is None else np.asarray(contour),
+                )
+            )
+    return entries
+
+
+def entries_digest(entries: list[tuple[str, object]]) -> str:
+    """Raw-bytes digest: exact on one machine, NOT comparable across machines."""
+
+    hasher = hashlib.sha256()
+    for key, value in entries:
+        if key.startswith("contours/") and value is None:
+            hasher.update(b"none")
+        else:
+            _digest_value(hasher, value)
+    return hasher.hexdigest()
+
+
 def assignment_result_digest(result: object) -> str:
     """Digest every deterministic output of an EyesUnionAssignmentResult."""
 
-    hasher = hashlib.sha256()
-    for name in ("eye_left", "eye_right"):
-        _digest_value(hasher, np.asarray(result.masks[name]))
-        _digest_value(hasher, np.asarray(result.reason_labels[name], dtype=object))
-    _digest_value(hasher, np.asarray(result.assignment_status, dtype=object))
-    _digest_value(hasher, dict(result.summary))
-    geometry = result.eye_geometry
-    for key in ("ellipse_params", "ellipse_success", "centroids"):
-        _digest_value(hasher, np.asarray(geometry[key]))
-    for name in ("eye_left", "eye_right"):
-        for contour in geometry["contours"][name]:
-            if contour is None:
-                hasher.update(b"none")
-            else:
-                _digest_value(hasher, np.asarray(contour))
-    return hasher.hexdigest()
+    return entries_digest(assignment_result_entries(result))

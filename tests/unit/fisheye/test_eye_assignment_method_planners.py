@@ -16,6 +16,7 @@ import pytest
 import zarr
 
 from fisheye.utils import finalize_subject_mask_clip_package as clip_mod
+from tests.unit.fisheye import numeric_golden
 from tests.unit.fisheye.clip_package_eye_fixture import build_clip_package_source
 from tests.unit.fisheye.test_finalize_subject_masks import (
     _patch_refined_subject_provenance,
@@ -27,18 +28,27 @@ KEYPOINT_METHOD = "subject_eyes_union_keypoint_assignment_v1"
 CLIP_PACKAGE_DEFAULT_GOLDEN = "9b48569c0cf02542377ceaa3c0077376bac289b4f643aedea8cc19a07904965a"
 
 
-def _arrays_digest(group: zarr.Group) -> str:
-    hasher = hashlib.sha256()
+def _arrays(group: zarr.Group) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
 
     def walk(node: zarr.Group, prefix: str) -> None:
         for name in sorted(node.array_keys()):
-            data = np.asarray(node[name][:])
-            hasher.update(f"{prefix}{name}|{data.dtype}|{data.shape}".encode())
-            hasher.update(np.ascontiguousarray(data).tobytes())
+            out[f"{prefix}{name}"] = np.asarray(node[name][:])
         for name in sorted(node.group_keys()):
             walk(node[name], f"{prefix}{name}/")
 
     walk(group, "")
+    return out
+
+
+def _arrays_digest(group: "zarr.Group | dict[str, np.ndarray]") -> str:
+    """Raw-bytes digest: exact on one machine, NOT comparable across machines."""
+
+    arrays = group if isinstance(group, dict) else _arrays(group)
+    hasher = hashlib.sha256()
+    for path, data in arrays.items():
+        hasher.update(f"{path}|{data.dtype}|{data.shape}".encode())
+        hasher.update(np.ascontiguousarray(data).tobytes())
     return hasher.hexdigest()
 
 
@@ -83,7 +93,9 @@ def _run_clip_package(tmp_path: Path, monkeypatch, **kwargs) -> tuple[dict, zarr
     return package, run
 
 
-def _clip_fingerprint(package: dict, run: zarr.Group) -> str:
+def _clip_fingerprint(
+    package: dict, run: zarr.Group, arrays: "dict[str, np.ndarray] | None" = None
+) -> str:
     stable_package = {
         key: value for key, value in package.items() if key not in _VOLATILE_PACKAGE_KEYS
     }
@@ -98,7 +110,7 @@ def _clip_fingerprint(package: dict, run: zarr.Group) -> str:
         "summary_keys": sorted(summary),
         "summary_method": summary.get("eye_assignment_method"),
         "science_digest": run.attrs["subject_mask_scientific_identity"]["digest"],
-        "arrays": _arrays_digest(run),
+        "arrays": _arrays_digest(run if arrays is None else arrays),
         "assignment_summary": run.attrs["eyes_union_assignment_summary"],
         "run_attr_keys": sorted(
             key for key in run.attrs if not key.startswith("clip_package_")
@@ -109,7 +121,14 @@ def _clip_fingerprint(package: dict, run: zarr.Group) -> str:
 
 def test_default_clip_package_is_unchanged(tmp_path, monkeypatch) -> None:
     package, run = _run_clip_package(tmp_path, monkeypatch)
-    assert _clip_fingerprint(package, run) == CLIP_PACKAGE_DEFAULT_GOLDEN
+    arrays = _arrays(run)
+    golden = numeric_golden.load_or_write("clip_package_default_keypoint_assignment", arrays)
+    # Provenance (exact): stored arrays + live package/attrs reproduce the golden.
+    assert (
+        _clip_fingerprint(package, run, numeric_golden.substitute(arrays, golden))
+        == CLIP_PACKAGE_DEFAULT_GOLDEN
+    )
+    numeric_golden.assert_matches(arrays, golden)
     assert "eye_assignment_method" not in package
 
 

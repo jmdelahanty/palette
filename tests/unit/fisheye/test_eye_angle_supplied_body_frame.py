@@ -13,11 +13,14 @@ import numpy as np
 import pytest
 
 from fisheye.analysis import eye_angle_analysis as mod
+from tests.unit.fisheye import numeric_golden
 
 KEYPOINT_INDICES = {"swim_bladder": 0, "eye_left": 1, "eye_right": 2}
 
 # Captured from ``_process_chunk`` at origin/main 16ff4433e on
-# ``_synthetic_inputs()`` before the supplied-body-frame path existed.
+# ``_synthetic_inputs()`` before the supplied-body-frame path existed.  It is a
+# raw-bytes digest, so it is checked against the stored golden arrays
+# (provenance), never against live float output (see numeric_golden).
 PROCESS_CHUNK_GOLDEN = "626b7d27dff1d1d87fb5f8e0ed88438d329f2aefd88afc24adfce8699d82e682"
 
 
@@ -48,15 +51,36 @@ def _synthetic_inputs(rows: int = 96, seed: int = 20261219):
     return ellipse, ellipse_success, keypoints, success
 
 
-def results_digest(result: mod.EyeAngleResults) -> str:
+def _result_arrays(result: mod.EyeAngleResults) -> dict[str, np.ndarray]:
+    return {
+        field.name: np.ascontiguousarray(np.asarray(getattr(result, field.name)))
+        for field in dataclasses.fields(result)
+    }
+
+
+def _arrays_digest(arrays: dict[str, np.ndarray]) -> str:
     hasher = hashlib.sha256()
-    for field in dataclasses.fields(result):
-        value = np.ascontiguousarray(np.asarray(getattr(result, field.name)))
-        hasher.update(field.name.encode())
+    for name, value in arrays.items():
+        hasher.update(name.encode())
         hasher.update(str(value.dtype).encode())
         hasher.update(str(value.shape).encode())
-        hasher.update(value.tobytes())
+        hasher.update(np.ascontiguousarray(value).tobytes())
     return hasher.hexdigest()
+
+
+def results_digest(result: mod.EyeAngleResults) -> str:
+    """Raw-bytes digest: exact on one machine, NOT comparable across machines."""
+
+    return _arrays_digest(_result_arrays(result))
+
+
+def _assert_preserved(result: mod.EyeAngleResults) -> None:
+    arrays = _result_arrays(result)
+    golden = numeric_golden.load_or_write("process_chunk_v5_main_16ff4433e", arrays)
+    # Provenance: the stored arrays are byte-for-byte the outputs captured at main.
+    assert _arrays_digest(numeric_golden.substitute(arrays, golden)) == PROCESS_CHUNK_GOLDEN
+    # Preservation: exact for bool/int/bytes and NaN pattern, tolerance for floats.
+    numeric_golden.assert_matches(arrays, golden)
 
 
 def test_process_chunk_outputs_are_preserved() -> None:
@@ -64,7 +88,7 @@ def test_process_chunk_outputs_are_preserved() -> None:
     result = mod._process_chunk(
         ellipse, ellipse_success, keypoints, success, keypoint_indices=KEYPOINT_INDICES
     )
-    assert results_digest(result) == PROCESS_CHUNK_GOLDEN
+    _assert_preserved(result)
 
 
 def _keypoint_frame(keypoints, success):
@@ -87,7 +111,12 @@ def test_supplied_keypoint_axes_reproduce_process_chunk_exactly() -> None:
         supplied_left_axis_xy=frame.left_axis_xy,
         supplied_valid=frame.valid,
     )
-    assert results_digest(supplied) == PROCESS_CHUNK_GOLDEN
+    # Same process, same arithmetic: bit-identical on any one machine.
+    baseline = mod._process_chunk(
+        ellipse, ellipse_success, keypoints, success, keypoint_indices=KEYPOINT_INDICES
+    )
+    assert results_digest(supplied) == results_digest(baseline)
+    _assert_preserved(supplied)
     expected_source = np.where(
         frame.valid,
         mod.EYE_ANGLE_BODY_FRAME_SOURCE_SUPPLIED,
