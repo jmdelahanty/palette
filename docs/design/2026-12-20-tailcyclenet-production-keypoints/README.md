@@ -94,9 +94,11 @@ path, the model path and its expected SHA-256. It does five things on the node:
    digests, shape, dtype, pixel contract). Validate the crop provider record. Hash the model file and refuse if it
    differs from the expected SHA-256. Read the environment's `IDENTITY.json` (TailCycleNet commit and lock digest).
 2. **Stage pixels.** Copy the cache payload to node scratch with a streamed SHA-256, as the YOLO job does. Apply the
-   declared mapping and write TailCycleNet's input: one session folder with one group of numbered images, in crop-row
-   order, plus whole-crop boxes. Row `i` of the crop run is image `i`. (Image format: section 5, question 1.)
-3. **Run TailCycleNet** as a subprocess: `<env>/tcn infer --data <session> --boxes <boxes> --dataset-name
+   declared mapping in Palette and stream the mapped rows, in crop-row order, into one lossless full-range video on
+   node scratch (libx264 `-qp 0`, every frame a keyframe), plus whole-crop boxes. Row `i` of the crop run is video
+   frame `i`. No image files are written and no recording video is decoded. After encoding, the job decodes a fixed
+   sample of frames the way TailCycleNet does and requires them to equal the mapped cache rows exactly.
+3. **Run TailCycleNet** as a subprocess: `<env>/tcn infer --videos <video> --boxes <boxes> --dataset-name
    zebrafish-19pt-head-tail11-fins --max-animals 1 --out <scratch>/pred`. Palette records the exact command, exit
    code and the hashes of the prediction files.
 4. **Adapt.** Read `points2d.pq` and write the twelve arrays (section 3.2) into a scratch `keypoint_shard_runs/<id>`
@@ -132,10 +134,13 @@ table does not have exactly one animal and K points for each of the N images.
   TailCycleNet run and dataset name.
 - **Preprocessing profile:** `tailcyclenet_flat_cache_v1`, input mode `flat_bin_node_scratch`. Its document records the
   cache digests and pixel contract, the provider record, the mapping by name (`limited_to_full_stretch_v1`) and
-  formula, the staged image format, the TailCycleNet commit, lock digest and environment path, the command, and
+  formula, the staged video encoding and its frame check, the TailCycleNet commit, lock digest and environment path, the command, and
   `box_prompt: whole_crop`. It states `matches_roi_pixel_contract: false`: the model sees mapped pixels, and the
   stored pixels stay contract pixels.
-- **Model file:** question 4.
+- **Model file:** the packaged copy
+  `/groups/johnson/johnsonlab/jeremy/models/pose/tailcyclenet_delahanty_zebrafish_ff_pose_60k_20261215/pose_checkpoint_last_packaged.pth`
+  (SHA-256 `2fbaf40b…ea87c7`, 1.4 GB, read-only, `IDENTITY.json` beside it with the source run, the source
+  checkpoint's SHA-256 and the packaging command). Not registered; jobs bind it by digest and refuse on a mismatch.
 
 ### 3.4 Planner
 
@@ -153,19 +158,25 @@ change is made with full-pipeline-runner, which owns that module's use.
 - A TailCycleNet chain is published as production candidates, selector-ineligible, exactly as the finalizer publishes
   today. Activation is a separate, reviewed step.
 
-## 5. Open questions for Jeremy
+## 5. Decisions and the one open question
 
-1. **Staged image format.** Numbered PNGs (exact pixels, the same route as #567, about 540,000 files per recording on
-   node scratch) or one lossless video encoded on the node (one file; TailCycleNet's decoder then applies the stretch,
-   within 1 grey level). Recommendation: PNGs, if a 60,000-frame test shows the image route keeps roughly the video
-   route's speed; otherwise the lossless video with the frame check from the trial.
-2. **Row score.** TailCycleNet's confidence head is untrained. Recommendation: the smallest visibility among
-   `swim_bladder`, `eye_left` and `eye_right`, since those three drive heading and body frame.
-3. **Failure code.** The existing codes are YOLO-shaped. Recommendation: reuse `KEYPOINT_PAYLOAD_MISSING` for a window
-   that did not finish and `INSUFFICIENT_KEYPOINT_COUNT` for a missing head point, without adding codes now.
-4. **Model file.** Lili's checkpoint is read in place from her results folder, which can change or become unreadable.
-   Recommendation: one packaged copy under `/groups/johnson/johnsonlab/jeremy/models/` with its SHA-256, made with
-   `tailcyclenet package`, with Lili's agreement. Until then the job hashes her file at start and binds that digest.
+Decided by Jeremy on 2026-12-20:
+
+1. **Staged format: one lossless video of already-mapped pixels, not PNGs.** Jeremy on the PNG option: "the very
+   first step is to decode the entire video to pngs and only then start? That sounds terrible". Writing about 540,000
+   image files bought only exact control of the model's input pixels. A lossless full-range video of pixels Palette
+   has already mapped gives the same exactness in one file: on 6,000 frames it decoded in TailCycleNet's decoder
+   (`to_ndarray(format="rgb24")`) with a maximum difference of 0 from the mapped pixels, encoded at about 2,400
+   frames/s on 8 cores (under 4 minutes for a 543,571-row recording) and took about 98 KB per frame (about 53 GB on
+   node scratch, the size of the crop video itself).
+2. **Row score:** the smallest visibility among `swim_bladder`, `eye_left` and `eye_right` ("I agree").
+3. **Failure codes:** reuse `KEYPOINT_PAYLOAD_MISSING` for a window that did not finish and
+   `INSUFFICIENT_KEYPOINT_COUNT` for a missing head point; no new codes ("I agree").
+4. **Model file:** one packaged copy under Jeremy's models folder ("I agree, lili is okay with the copy"). Made the
+   same day (section 3.3). On a 64-frame segment its predictions equal those from Lili's run folder in every column.
+
+Still open:
+
 5. **C-bend frames.** Visibility does not flag the frames where the head points are wrong. Recommendation: publish as
    is for the first recording, and add a geometric check (eye separation, eye to swim-bladder distance) as a quality
    input afterwards, measured against the bend-frame lists in `upm-82ro`.
@@ -177,8 +188,8 @@ change is made with full-pipeline-runner, which owns that module's use.
    head point, wrong animal or point counts refused.
 3. Tampered inputs refused: changed model file, changed cache payload, a cache for another crop provider, a prediction
    table with a missing row.
-4. Image route against the video route on the 60,000 trial frames: points agree within the smoke test's bound
-   (median about 1 px), and the measured speed is recorded.
+4. Mapped-pixel video against the retagged crop video on the 60,000 trial frames: points agree within the smoke
+   test's bound (median about 1 px), and the measured encode and inference speeds are recorded.
 5. One recording end to end (2026_10_17_12_06_15 Cam2010093): cache build, terminal job, finalizer, four members
    published as candidates; then the eye comparison of section 2 on the whole recording, including the 28 rows the crop
    video cannot supply.
@@ -207,5 +218,7 @@ terminal artifact the unchanged finalizer accepts.
   whole-recording inference run that writes no Palette store ("Lets do it"; csub job 156913454).
 - 2026-12-20: Jeremy's condition, relayed by full-pipeline-runner: the padded 5-point trial through mask finalization
   first, then one TailCycleNet recording. full-pipeline-runner reports the condition met the same day.
+- 2026-12-20: Jeremy rejected staging PNGs for whole recordings and agreed the row score, the failure codes and the
+  packaged model copy (section 5).
 - 2026-12-20: palette-tailcycle owns this design and the terminal producer; full-pipeline-runner owns the planner's
   use and the finalization chain.
