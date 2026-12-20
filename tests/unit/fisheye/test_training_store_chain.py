@@ -51,7 +51,7 @@ _NODE_SCRATCH: Path | None = None
 
 
 @pytest.fixture(autouse=True)
-def _node_scratch_outside_tmp(tmp_path: Path, monkeypatch):
+def _node_scratch_outside_tmp(monkeypatch):
     """Give the steps a scratch folder that is not below /tmp, like a cluster node.
 
     pytest's temp folders are below /tmp, which hides any rule that accepts
@@ -63,14 +63,17 @@ def _node_scratch_outside_tmp(tmp_path: Path, monkeypatch):
         made = Path(tempfile.mkdtemp(prefix="palette-chain-test-", dir="/var/tmp"))
     except OSError:
         pass
-    monkeypatch.setattr(sys.modules[__name__], "_NODE_SCRATCH", made or tmp_path / "node-local")
+    monkeypatch.setattr(sys.modules[__name__], "_NODE_SCRATCH", made)
     yield
     if made is not None:
         shutil.rmtree(made, ignore_errors=True)
 
 
 def _scratch(name: str) -> Path:
-    assert _NODE_SCRATCH is not None
+    if _NODE_SCRATCH is None:
+        # Never fall back to a folder below /tmp: that is the blind spot.
+        pytest.skip("no writable local folder outside /tmp to stand in for node scratch")
+    assert not _NODE_SCRATCH.resolve().is_relative_to(Path("/tmp").resolve())
     path = _NODE_SCRATCH / name
     path.mkdir(parents=True, exist_ok=True)
     return path
