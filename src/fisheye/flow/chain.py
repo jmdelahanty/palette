@@ -76,7 +76,7 @@ from fisheye.flow.lsf import (
     run_attempt,
     write_json_atomic,
 )
-from fisheye.flow.probes import ProbeNotSatisfied
+from fisheye.flow.probes import GATE_EVIDENCE_KEY, ProbeNotSatisfied
 from fisheye.flow.provider_behavior import node_scratch_base
 from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
 
@@ -92,7 +92,6 @@ DEFAULT_MAX_ATTEMPTS = 2
 DESTINATION_VISIBILITY_TIMEOUT_S = 120
 DESTINATION_VISIBILITY_POLL_S = 5
 REGISTRY_GUARD_NAME = "registry_must_not_be_opened.sqlite"
-GATE_EVIDENCE_KEY = "gate_evidence_digest"
 NODE_SCRATCH_PLACEHOLDER = "{node_scratch}"
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
