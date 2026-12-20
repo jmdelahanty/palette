@@ -5,7 +5,7 @@
 - **Requested by:** the user, 2026-12-20: "seed training.zarr rows with the finetuned sam3 model directly so annotators can immediately use the data", with "left and right eye labels natively if possible".
 - **Builds on:**
   - `docs/subject_mask_runs_contract.md` and `docs/refined_subject_masks_runs_contract.md`.
-  - `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generic_recording_chain.md` (the generic chain; this design adds one step to it).
+  - `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generic_recording_chain.md` (the generic chain; this design adds one chain definition to it).
   - `docs/sam3_finetuning_from_palette_data.md` (the June note; its exporter was never written).
 - **Evidence:** problem-tree node `pal-xy9x` (`~/phd-projects/palette`) and pentimento `analyses/2026-12-19-sam3-finetune-scoping/`. Those results are exploratory and are not Palette authorities.
 
@@ -26,21 +26,22 @@ Eyes and swim bladder on other fish have so far been compared only with unreview
 ## Decisions already made by the user (2026-12-20)
 
 1. The seed is a **stage that writes into the existing `<recording>_training.zarr`**, against a crop run already in that store. Nothing is copied into a second store ("The training base *is* the training.zarr").
-2. It is **a new registered-model mask stage, run as one more step of the generic chain** on the runner, with its own validator. `run_sam_subject_masks` is left as it is.
+2. It is **a new registered-model mask stage, run on the generic chain** on the runner, with its own validator. `run_sam_subject_masks` is left as it is.
 3. Training data is produced only through the normal workflow; no side tool writes a training store.
 
 ## Design
 
 ### The stage
 
-One command, for example `python -m fisheye.segmentation.seed_subject_masks_promptable`, with everything scientific given by the sealed task: store path, crop run, output run name, registered model run id, prompt recipe id, score threshold.
+One command, for example `python -m fisheye.segmentation.seed_subject_masks_promptable`, with everything scientific given by the sealed task: store path, crop run, output run name, the model (registered run id, weights path, weights sha256), prompt recipe id, score threshold.
 
-- **Input:** `crop_runs/<run>/roi_images` of the training store. No keypoints, no detection box.
+- **Input:** `crop_runs/<run>/roi_images` of the training store. No keypoints, no detection box. The stage refuses a crop run whose pixel contract or crop size is not one the model's record lists as trained on.
 - **Model call:** three text prompts per crop ("fish", "eye", "swim bladder" in recipe v1), detections kept at the recipe's score threshold.
 - **Output:** `subject_mask_runs/<run>`, schema `subject_v1_lr` (`subject_body`, `eye_left`, `eye_right`, `swim_bladder`), dense `masks_roi` uint8 and `mask_probs_roi` float16 of shape (rows, 4, H, W), `available_channels` all true, row lineage copied from the crop run, per-component metrics including the model's score, per-component provenance, and the run completion marker. It reuses the existing helpers (`require_runs_parent`, `copy_row_lineage_arrays`, `write_direct_source_crop_row_ids`, `subject_mask_storage_chunks`, `write_subject_mask_component_provenance`, `mark_run_complete`).
 - **The command refuses an existing destination**, as the chain requires.
-- **Rows the model cannot fill are left empty and say why.** A component is written only when the count is right: exactly one fish, exactly two eyes, at most one swim bladder. Otherwise that component's mask is empty for the row, `mask_present` is false, and a per-row reason is stored (`no_detection`, `too_many_detections`, `one_eye_only`). An annotator sees an empty seed, never a guessed one.
-- **The editable run** is made by the existing `prepare_refined_subject_run`, which already accepts a seed with all four `subject_v1_lr` channels and starts every component as `pending`. Keypoint assignment does not run there, because the seed has no `eyes_union` channel.
+- **Rows the model cannot fill are left empty and say why.** A component is written only when the count is right: exactly one fish, exactly two eyes, at most one swim bladder. Otherwise that component's mask is empty for the row, `mask_present` is false, and a per-row reason is stored (`no_detection`, `too_many_detections`, `one_eye_only`, and for the eye rule `eyes_coincident`, `heading_undefined`). An annotator sees an empty seed, never a guessed one.
+- **An empty seed must never become a trained "absent".** Review state is per component per run, so approving `eye_left` approves every row, including rows whose seed was empty and that nobody drew. The seed therefore stores per-row, per-component validity (`seed_valid`, false for an empty seed). The editable run carries it, and the training export sets `target_valid_channels` false for a row and component whose seed was invalid and that has no edit (`edit_applied` false), so the row is unsupervised for that component. A test covers it: an approved component with empty unedited rows exports those rows as not valid.
+- **The editable run** is the chain's second step, made by the existing `prepare_refined_subject_run`, which already accepts a seed with all four `subject_v1_lr` channels and starts every component as `pending`. Keypoint assignment does not run there, because the seed has no `eyes_union` channel.
 - **Tasks** are the existing `subject_mask_component` tasks, one per component, built by `fisheye.labeling.selection.mask_tasks` and imported by the labeling owner.
 
 ### Left and right eye
@@ -64,18 +65,29 @@ A wrong side on a seed costs an annotator time. The review task should offer "sw
 
 ### Model identity
 
-The stage resolves a **registered** model and refuses a bare path.
+The stage runs only a **registered** model, and the registry is never opened on a compute node.
+
+- **Resolved at sealing, on ws1.** The chain's node payload points `PALETTE_REGISTRY_PATH` at a guard path and fails any step that opens a registry. So the sealing command resolves the model in the registry on ws1 and writes the registered run id, the weights path and the weights sha256 into the sealed task. On the node the stage verifies the digest of the file it loads against the task and refuses a mismatch.
 
 - **Registry:** a new task type `subject_masks_promptable` with its own resolver (option (a) from `cluster-training-workload`). A row under the existing `subject_masks` type could be selected by `resolve_best_subject_mask_model` and loaded as a U-Net, because that resolver has no architecture filter. A new type needs a code change in the task-type allow-list and no migration. The alternative, a model-family column that the view and both resolvers filter on, needs a migration.
 - **Model store:** `models/subject_masks_promptable/<set_id>/<run_id>/` holding the weights with a `content_v1.json` digest, the base checkpoint by path and digest (not copied), the resolved trainer config, the `sam3` commit, the environment identity, metrics, the training-input manifest, the prompt recipe and the eye-assignment method id.
 - **Status:** registered as `awaiting_promotion`. Promotion to `success` requires training inputs Palette can reproduce: a merged export through `export_subject_mask_training_zarr`, with the COCO conversion as a recorded step after it. The two exploratory models do not meet that and are not candidates for promotion.
 - **Recorded in each seed run:** registered model run id, weights digest, base checkpoint digest, prompt recipe id and text, score threshold, per-component score, source crop run and its binding digest, eye-assignment method, producing commit.
 
-### The chain step
+### The chain
 
-A step `seed_subject_masks` in the `training_store` chain definition, after the crop step: `where: lsf`, `destination` the seed run, its LSF settings (queue, GPU, cores, wall time) in the campaign config. Seeding stops there; preparing the editable run and importing tasks stay operator actions, as box review does.
+Seeding is **its own chain, `subject_mask_seed`**, not a step appended to `training_store`. The stores that can take seeds first were not built by `training_store`, and a chain is only a per-recording list of steps, so nothing ties seeding to the build. The crop run is a sealed input. The November stores will run both chains.
 
-The chain requires a validator that is a thin call into one Palette already has. None exists for a raw `subject_mask_runs` run. This design therefore adds `validate_subject_mask_seed_run` in Palette (not in the runner): schema and channel availability, row identity against the crop run (`crop.frame_indices[source_crop_row_ids] == frame_indices`), dense masks present, per-component provenance, model binding, and completion marker.
+| Step | Where | Command | Validator |
+|---|---|---|---|
+| `seed` | lsf, GPU | the stage above; destination `subject_mask_runs/<run>` | `validate_subject_mask_seed_run` (new, in Palette) |
+| `editable_run` | lsf or local | `prepare_refined_subject_run`; destination `refined_subject_masks_runs/<run>` | `validate_refined_subject_mask_contract` (exists) |
+
+The person comes after the second step, as in the box chain. Importing tasks stays an operator action with the labeling owner.
+
+No validator exists for a raw `subject_mask_runs` run, so this design adds `validate_subject_mask_seed_run` in Palette (not in the runner). It checks schema and channel availability, row identity against the crop run (`crop.frame_indices[source_crop_row_ids] == frame_indices`), dense masks present, per-row validity present, per-component provenance and the completion marker. It refuses a run whose model binding does not match the sealed task, and it returns a 64-hex digest of what it checked, as the chain requires of every validator.
+
+**Environment.** `sam3` needs Python 3.12 and Palette runs on 3.11, so the `seed` step needs its own pinned image holding both. `fisheye.flow.chain` (PR #579) runs `scripts/py` from the pinned deployment and has no per-step image; `fisheye.flow.lsf` already supports a pinned image for the training workflow. The stage therefore **depends on a small addition to the chain module**, which the runner's owner (`intake-workflow`) reviews.
 
 ## What must not change
 
@@ -89,17 +101,21 @@ The chain requires a validator that is a thin call into one Palette already has.
 1. Registry task type and resolver (`cluster-training-workload`).
 2. Eye-instance assignment method in `subject_eye_assignment`, with tests on reviewed rows.
 3. The stage and `validate_subject_mask_seed_run`, with the writer census regenerated and the two contract documents extended.
-4. The chain step and its sealing fields.
-5. A training export for a promotable model: left/right schema passed explicitly, a split by recording in the builder, and the COCO conversion step.
+4. The per-step image in `fisheye.flow.chain` (reviewed by `intake-workflow`).
+5. The chain definition file under `workflows/chains/` and the sealing command, which resolves the model on ws1.
+6. A training export for a promotable model: left/right schema passed explicitly, a split by recording in the builder, and the COCO conversion step.
 
 ## Open questions for the user
 
 1. **Left and right from masks:** accept the mask-heading rule as the seed's assignment, with the keypoint cross-check where keypoints exist?
 2. **Registry:** the new task type `subject_masks_promptable` (preferred), or a model-family column?
-3. **Environment:** the stage needs Palette and `sam3` in one environment (Python 3.12 for `sam3`; Palette's is 3.11). The existing SAM stage uses a separate `palette-sam3` environment. Should the chain step run in its own pinned image built for this stage?
+3. **Environment:** accept a pinned image for the `seed` step, and the change to the chain module that allows a per-step image?
 4. **First stores:** the three sleepyfish 2026-08-06 stores and the June and July stores with acquisition crop runs have crops today; the 16 November stores do not exist yet. Which first?
-5. **Training set for the first promotable model:** the January left/right eyes survive only in the legacy eye-mask export, and one reviewed Batman store is unregistered. May a promotable model's export read them, or must they first be brought into per-recording stores?
+5. **Training inputs for the first promotable model.** The January left/right eyes survive only in the legacy eye-mask export, and one reviewed Batman store is unregistered. Two routes:
+   - **Bring them into registered per-recording stores first** (recommended by `palette-training-data`, in line with "one store per recording, no diverged copies"): recover the January left/right eyes into the 52 registered `<rec>_recovered_training.zarr` stores with a recovery like `fisheye.training.recover_merged_subject_masks`, and register the Batman store once PR #583 allows it without a duplicate recording row. The export then reads registered stores only.
+   - **Let the export read the legacy export and the store by path.** Faster, and it makes a promoted model depend on a compatibility source and an unregistered store.
 
 ## Decision log
 
 - 2026-12-20: drafted. The user chose a new registered-model stage on the generic chain over extending `run_sam_subject_masks`, and asked whether the mask rule means keypoints are no longer used; the section "Left and right eye" answers that it does not.
+- 2026-12-20: revised after review by `palette-training-data`: seeding is its own two-step chain; the model is resolved at sealing on ws1 because no node step may open the registry; empty seeds are carried as per-row validity into the export; the per-step image is named as a dependency on the chain module; question 5 is put as two routes.
