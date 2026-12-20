@@ -67,6 +67,7 @@ from fisheye.refinement.subject_eye_assignment import (
 from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION,
     EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION,
+    REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION,
     build_refined_eye_assignment_evidence,
     EYE_GEOMETRY_STAGE_REFINED_SUBJECT,
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
@@ -4065,16 +4066,27 @@ def _require_v6_eye_assignment_evidence(evidence: Mapping[str, Any]) -> dict[str
 
     run_path = str(evidence.get("refined_subject_masks_run_ref") or "").lstrip("/")
     method = evidence.get("eyes_union_assignment_method")
+    published = (
+        evidence.get("schema_version")
+        == REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION
+    )
+    where = (
+        "its published source-validation receipt (common scientific authority, "
+        "eye_left/eye_right assignment_method)"
+        if published
+        else "eyes_union_assignment_summary.assignment_method"
+    )
     if method is None:
         raise ValueError(
             f"eye_angle_analysis.v6 refuses {run_path}: it records no eyes_union "
-            "assignment method (eyes_union_assignment_summary.assignment_method)."
+            f"assignment method ({where})."
         )
     if method != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD:
         raise ValueError(
             f"eye_angle_analysis.v6 refuses {run_path}: its eye masks were assigned with "
             f"{method!r}, not {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD!r}; "
             "the subject-shape body frame would inherit keypoint-placed eye cuts."
+            + (f" (method read from {where}.)" if published else "")
         )
     if evidence.get("scientific_identity_present") is True:
         identity_methods = evidence.get("scientific_identity_eye_assignment_methods")

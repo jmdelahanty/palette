@@ -12,6 +12,7 @@ from typing import Any, Optional
 import numpy as np
 import zarr
 
+from .archive_identity import ArchiveIdentityError, archive_identity
 from .mask_store import MaskStore, MaskStoreError, open_mask_store
 from .coordinate_descriptor import (
     COORDINATE_DESCRIPTOR_ATTR,
@@ -42,10 +43,14 @@ from .subject_shape_coordinate_publication import (
     load_persisted_subject_shape_coordinate_publication,
     validate_sealed_subject_shape_publication_metadata,
 )
+from .subject_mask_worker_receipt import (
+    validate_recording_subject_mask_assembly_identity,
+)
 from .subject_shape_storage import (
     SUBJECT_SHAPE_ACCESS_AWARE_CANDIDATE_PROFILE_ID,
     validate_subject_shape_candidate_storage,
 )
+from .zarr.manifest_digest import canonical_json_sha256
 from .zarr.metadata_equivalence import (
     METADATA_EQUIVALENCE_SCHEMA_ID,
     METADATA_EQUIVALENCE_SCHEMA_VERSION,
@@ -53,6 +58,15 @@ from .zarr.metadata_equivalence import (
 from .zarr.assignment_keypoint_rebinding import (
     ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE,
     ASSIGNMENT_KEYPOINT_SOURCE_REBINDING_PROFILE,
+)
+from .zarr.subject_mask_core_publication import (
+    SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    SUBJECT_MASK_CORE_RUN_MANIFEST_SCHEMA_ID,
+    read_persisted_subject_mask_core_source_receipt,
+    validate_subject_mask_core_run_manifest,
+)
+from .zarr.subject_mask_validation_receipt import (
+    validate_subject_mask_source_run_manifest,
 )
 from .zarr_run_completion import resolve_authoritative_run_name
 
@@ -91,6 +105,21 @@ REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID = (
     "palette.eye_geometry_refined_eye_assignment_evidence"
 )
 REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION = 1
+# Version 2 is read from a production-published refined run: its core
+# run_manifest, the bound source-validation sidecar and the producer evidence
+# the source manifest's producer identity digests.  Version 1 (attribute
+# summary) is unchanged and is still produced for runs without a core manifest.
+REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION = 2
+REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSIONS = frozenset(
+    {
+        REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION,
+        REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION,
+    }
+)
+REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SOURCE = (
+    "published_core_source_validation_receipt_v1"
+)
+_REFINED_SUBJECT_MASK_STAGE_KIND = "refined_subject_mask"
 _REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR = "subject_mask_scientific_identity"
 EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_ADMISSION_SCHEMA_ID = (
     "palette.eye_geometry_completed_ineligible_subject_shape_admission"
@@ -710,18 +739,180 @@ def resolve_subject_shape_assignment_keypoint_authority_pointer(
     )
 
 
+def _refined_identity_eye_methods(
+    identity: Any,
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    if not isinstance(identity, Mapping):
+        return None, None
+    identity_digest = _normalize_text(identity.get("digest"))
+    try:
+        sources = identity["payload"]["inference_contract"][
+            "component_sources_and_policies"
+        ]
+        identity_methods = {
+            component: _normalize_text(sources[component].get("assignment_method"))
+            for component in EYE_COMPONENTS
+        }
+    except (KeyError, TypeError, AttributeError):
+        identity_methods = {component: None for component in EYE_COMPONENTS}
+    return identity_digest, identity_methods
+
+
+def _published_refined_eye_assignment(
+    group: Any,
+    *,
+    run_name: str,
+    path: str,
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Verify the published chain run_manifest -> sidecar -> producer evidence.
+
+    Every link fails closed.  The sidecar is read once and only the per-eye
+    assignment policy and the digests are retained.
+    """
+
+    def refuse(reason: str) -> ValueError:
+        return ValueError(
+            f"Cannot verify the eye assignment method of {path} from its "
+            f"published source-validation receipt: {reason}"
+        )
+
+    errors = validate_subject_mask_core_run_manifest(manifest)
+    if errors:
+        raise refuse("its core run_manifest is invalid: " + "; ".join(errors))
+    payload = manifest["payload"]
+    if (
+        payload.get("stage_family") != EYE_GEOMETRY_STAGE_REFINED_SUBJECT
+        or payload.get("run_id") != run_name
+    ):
+        raise refuse("its core run_manifest names another run.")
+    source = payload.get("source")
+    try:
+        source_manifest = validate_subject_mask_source_run_manifest(
+            source["manifest"]
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise refuse(f"its source run manifest is invalid: {exc}") from exc
+    if source.get("manifest_digest") != canonical_json_sha256(source_manifest):
+        raise refuse("its source run manifest digest changed.")
+    try:
+        identity = archive_identity(group)
+    except ArchiveIdentityError as exc:
+        raise refuse(f"its archive has no readable identity: {exc}") from exc
+    if identity.kind != "local_store_root":
+        raise refuse("its archive is not a local filesystem store.")
+    archive_root = identity.key[0]
+    try:
+        receipt = read_persisted_subject_mask_core_source_receipt(
+            archive_root, manifest
+        )
+    except (OSError, ValueError) as exc:
+        raise refuse(f"the source-validation sidecar is unusable: {exc}") from exc
+    receipt_payload = receipt["payload"]
+    receipt_binding = source["validation_receipt"]
+    source_payload = source_manifest["payload"]
+    if receipt_payload.get("source") != {
+        "run_path": str(source_payload["run_path"]),
+        "manifest_digest": canonical_json_sha256(source_manifest),
+    }:
+        raise refuse("the sidecar binds another source run manifest.")
+    producer_evidence = receipt_payload.get("producer_evidence")
+    producer = source_payload["producer_identity"]
+    if not isinstance(producer_evidence, Mapping):
+        raise refuse("the sidecar carries no producer evidence.")
+    producer_digest = canonical_json_sha256(producer_evidence)
+    if (
+        producer_digest != producer["digest"]
+        or producer_evidence.get("schema_id") != producer["schema_id"]
+    ):
+        raise refuse(
+            "the sidecar producer evidence differs from the source manifest "
+            "producer identity."
+        )
+    dimensions = source_payload.get("dimensions")
+    try:
+        validated = validate_recording_subject_mask_assembly_identity(
+            producer_evidence,
+            kind=str(source_payload["kind"]),
+            stage_kind=_REFINED_SUBJECT_MASK_STAGE_KIND,
+            source_run_path=str(source_payload["run_path"]),
+            n_rois=int(dimensions["n_rois"]),
+            n_frames=int(dimensions["n_frames"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise refuse(f"the producer evidence is invalid: {exc}") from exc
+    del receipt, receipt_payload, producer_evidence
+    authority = validated["common_scientific_authority"]
+    del validated
+    try:
+        policies = authority["inference_contract"].get(
+            "component_sources_and_policies"
+        )
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise refuse("the common scientific authority is malformed.") from exc
+    per_eye: dict[str, tuple[Optional[str], Any]] = {}
+    for component in EYE_COMPONENTS:
+        policy = policies.get(component) if isinstance(policies, Mapping) else None
+        if policy is None:
+            per_eye[component] = (None, None)
+            continue
+        if not isinstance(policy, Mapping):
+            raise refuse(f"the {component} policy is malformed.")
+        method = policy.get("assignment_method")
+        parameters = policy.get("assignment_parameters")
+        if method is not None and not isinstance(method, str):
+            raise refuse(f"the {component} assignment_method is not text.")
+        if parameters is not None and not isinstance(parameters, Mapping):
+            raise refuse(
+                f"the {component} assignment_parameters are neither null nor an "
+                "object."
+            )
+        per_eye[component] = (
+            method,
+            None if parameters is None else _canonical_json_copy(dict(parameters)),
+        )
+    first, *rest = (per_eye[component] for component in EYE_COMPONENTS)
+    if any(item != first for item in rest):
+        raise refuse(
+            "the two eyes record different assignment methods or parameters: "
+            + ", ".join(
+                f"{component}={per_eye[component][0]!r}" for component in EYE_COMPONENTS
+            )
+            + "."
+        )
+    return {
+        "method": first[0],
+        "parameters": first[1],
+        "run_manifest_payload_digest": str(manifest["payload_digest"]),
+        "source_validation_receipt_payload_digest": str(
+            receipt_binding["payload_digest"]
+        ),
+        "source_validation_receipt_document_sha256": str(
+            receipt_binding["document_sha256"]
+        ),
+        "producer_identity_digest": producer_digest,
+    }
+
+
 def build_refined_eye_assignment_evidence(
     root: Any,
     refined_run: Optional[str],
 ) -> dict[str, Any]:
     """Return digest-bound evidence of a refined run's eye-assignment method.
 
-    The evidence records what the refined run itself declares (its
+    Version 1 records what the refined run's attributes declare (its
     ``eyes_union_assignment_summary`` and, when present, the per-eye
     assignment methods inside its scientific identity) with a digest of the
-    exact summary JSON.  It applies no policy; consumers decide which methods
-    they accept.  It is sealed into the version-3/4 staged subject-shape
-    authority and recomputed from the live archive wherever the refined run is
+    exact summary JSON.  Version 2 is produced for a run carrying a core
+    ``run_manifest`` (production bundle publication): the method comes from
+    the recording-common scientific authority in the manifest-bound
+    source-validation sidecar, every link of that chain is verified, and the
+    digests relied on are sealed.  When such a run also carries an attribute
+    summary, the two must agree or the evidence is refused.
+
+    The evidence applies no policy; consumers decide which methods they
+    accept.  It is sealed into the version-3/4 staged subject-shape authority
+    and recomputed from the live archive wherever the refined run is
     available, so a staged copy cannot substitute an unverified claim.
     """
 
@@ -743,20 +934,60 @@ def build_refined_eye_assignment_evidence(
     method = summary_json.get("assignment_method") if summary_json is not None else None
     parameters = summary_json.get("assignment_parameters") if summary_json is not None else None
     identity = group.attrs.get(_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
-    identity_methods: Optional[dict[str, Any]] = None
-    identity_digest: Optional[str] = None
-    if isinstance(identity, Mapping):
-        identity_digest = _normalize_text(identity.get("digest"))
-        try:
-            sources = identity["payload"]["inference_contract"][
-                "component_sources_and_policies"
-            ]
-            identity_methods = {
-                component: _normalize_text(sources[component].get("assignment_method"))
-                for component in EYE_COMPONENTS
-            }
-        except (KeyError, TypeError, AttributeError):
-            identity_methods = {component: None for component in EYE_COMPONENTS}
+    identity_digest, identity_methods = _refined_identity_eye_methods(identity)
+    core_manifest = group.attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
+    if (
+        isinstance(core_manifest, Mapping)
+        and core_manifest.get("schema_id") == SUBJECT_MASK_CORE_RUN_MANIFEST_SCHEMA_ID
+    ):
+        published = _published_refined_eye_assignment(
+            group,
+            run_name=name,
+            path=path,
+            manifest=_canonical_json_copy(dict(core_manifest)),
+        )
+        if summary_json is not None:
+            summary_parameters = (
+                _canonical_json_copy(parameters)
+                if isinstance(parameters, Mapping)
+                else None
+            )
+            if (method, summary_parameters) != (
+                published["method"],
+                published["parameters"],
+            ):
+                raise ValueError(
+                    f"Cannot verify the eye assignment method of {path}: its "
+                    f"eyes_union_assignment_summary names {method!r} but its "
+                    "published source-validation receipt names "
+                    f"{published['method']!r} (or their parameters differ); "
+                    "refusing to choose between them."
+                )
+        record = {
+            "schema_id": REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID,
+            "schema_version": (
+                REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION
+            ),
+            "evidence_source": REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SOURCE,
+            "refined_subject_masks_run_ref": f"/{path}",
+            "eyes_union_assignment_method": published["method"],
+            "eyes_union_assignment_parameters": published["parameters"],
+            "eyes_union_assignment_summary_sha256": (
+                _canonical_sha256(summary_json) if summary_json is not None else None
+            ),
+            "run_manifest_payload_digest": published["run_manifest_payload_digest"],
+            "source_validation_receipt_payload_digest": published[
+                "source_validation_receipt_payload_digest"
+            ],
+            "source_validation_receipt_document_sha256": published[
+                "source_validation_receipt_document_sha256"
+            ],
+            "producer_identity_digest": published["producer_identity_digest"],
+            "scientific_identity_present": isinstance(identity, Mapping),
+            "scientific_identity_digest": identity_digest,
+            "scientific_identity_eye_assignment_methods": identity_methods,
+        }
+        return {**record, "record_sha256": _canonical_sha256(record)}
     record = {
         "schema_id": REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID,
         "schema_version": REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION,
@@ -777,16 +1008,8 @@ def build_refined_eye_assignment_evidence(
     return {**record, "record_sha256": _canonical_sha256(record)}
 
 
-def _validated_refined_eye_assignment_evidence(
-    value: Any,
-    *,
-    expected_refined_run: Optional[str],
-) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
-        raise ValueError("Staged refined eye-assignment evidence is absent.")
-    canonical = _canonical_json_copy(dict(value))
-    digest = canonical.pop("record_sha256", None)
-    fields = {
+_REFINED_EYE_ASSIGNMENT_EVIDENCE_V1_FIELDS = frozenset(
+    {
         "schema_id",
         "schema_version",
         "refined_subject_masks_run_ref",
@@ -797,22 +1020,78 @@ def _validated_refined_eye_assignment_evidence(
         "scientific_identity_digest",
         "scientific_identity_eye_assignment_methods",
     }
+)
+_REFINED_EYE_ASSIGNMENT_EVIDENCE_V2_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "evidence_source",
+        "refined_subject_masks_run_ref",
+        "eyes_union_assignment_method",
+        "eyes_union_assignment_parameters",
+        "eyes_union_assignment_summary_sha256",
+        "run_manifest_payload_digest",
+        "source_validation_receipt_payload_digest",
+        "source_validation_receipt_document_sha256",
+        "producer_identity_digest",
+        "scientific_identity_present",
+        "scientific_identity_digest",
+        "scientific_identity_eye_assignment_methods",
+    }
+)
+
+
+def _validated_refined_eye_assignment_evidence(
+    value: Any,
+    *,
+    expected_refined_run: Optional[str],
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("Staged refined eye-assignment evidence is absent.")
+    canonical = _canonical_json_copy(dict(value))
+    digest = canonical.pop("record_sha256", None)
+    version = canonical.get("schema_version")
+    fields = (
+        _REFINED_EYE_ASSIGNMENT_EVIDENCE_V2_FIELDS
+        if version == REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION
+        else _REFINED_EYE_ASSIGNMENT_EVIDENCE_V1_FIELDS
+    )
     expected_ref = (
         f"/{EYE_GEOMETRY_STAGE_REFINED_SUBJECT}/{expected_refined_run}"
         if _normalize_text(expected_refined_run)
         else None
     )
-    if (
+    malformed = (
         set(canonical) != fields
         or canonical.get("schema_id") != REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID
-        or canonical.get("schema_version")
-        != REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION
+        or version not in REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSIONS
+        or type(version) is not int
         or not _is_sha256(digest)
         or digest != _canonical_sha256(canonical)
         or expected_ref is None
         or canonical.get("refined_subject_masks_run_ref") != expected_ref
         or type(canonical.get("scientific_identity_present")) is not bool
+    )
+    if (
+        not malformed
+        and version == REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION
     ):
+        summary_digest = canonical.get("eyes_union_assignment_summary_sha256")
+        malformed = (
+            canonical.get("evidence_source")
+            != REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SOURCE
+            or not all(
+                _is_sha256(canonical.get(name))
+                for name in (
+                    "run_manifest_payload_digest",
+                    "source_validation_receipt_payload_digest",
+                    "source_validation_receipt_document_sha256",
+                    "producer_identity_digest",
+                )
+            )
+            or (summary_digest is not None and not _is_sha256(summary_digest))
+        )
+    if malformed:
         raise ValueError(
             "Staged refined eye-assignment evidence is malformed, stale, or names "
             "another refined run."
@@ -2249,7 +2528,10 @@ __all__ = [
     "EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_AUTHORITY_SCHEMA_VERSION",
     "EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_BODY_FRAME_CANDIDATE_AUTHORITY_SCHEMA_VERSION",
     "REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_ID",
+    "REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION",
+    "REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SOURCE",
     "REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSION",
+    "REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSIONS",
     "build_completed_ineligible_subject_shape_candidate_admission",
     "build_refined_eye_assignment_evidence",
     "resolve_eye_geometry_source",
