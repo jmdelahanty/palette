@@ -80,7 +80,32 @@ from fisheye.pose.body_frame import (
     BODY_FRAME_SCHEMA_ID,
     BODY_FRAME_SCHEMA_VERSION,
     build_keypoint_body_frame_contract_attrs,
-    compute_keypoint_body_frame,
+)
+# Names that moved to eye_angle_kernel stay importable from this module.
+from fisheye.analysis.eye_angle_kernel import (
+    ANGLE_SMOOTHING_WINDOW,
+    ELLIPSE_CIRCULARITY_THRESHOLD,
+    MAJOR_AXIS_MARGINAL_DOT_THRESHOLD,
+    REASON_CODE_MAP,
+    REASON_DETECTION_FAILURE,
+    REASON_HEADING_INVALID,
+    REASON_LEFT_ELLIPSE_INVALID,
+    REASON_MULTI_DETECTION,
+    REASON_NO_DETECTION,
+    REASON_NONE,
+    REASON_RIGHT_ELLIPSE_INVALID,
+    EyeAngleResults,
+    _compute_delta,
+    _process_chunk,
+    _project_detection_arrays_to_frames,
+    _project_detection_bool_to_frames,
+    _resolve_smoothing_window,
+    _rotate_body_frame_90,
+    _signed_angle_from_body_axes,
+    _smooth_signal,
+    _to_half_turn,
+    _undirected_axis_separation_deg,
+    _wrap_signed_degrees,
 )
 from fisheye.pose.schema import (
     resolve_keypoint_labels_from_attrs,
@@ -135,34 +160,13 @@ from fisheye.shared.zarr.analysis_storage_planning import (
     AnalysisArrayStoragePlanReceipt,
     AnalysisStoragePlanReceipt,
 )
-from fisheye.shared.heading_convention import wrap_delta_degrees
 
 # Preserve the long-standing module import surface while the implementation
 # and exact declarations live in ``eye_angle_schema``.
 EYE_ANGLE_LAYOUT_HIERARCHICAL_V1 = _EYE_ANGLE_LAYOUT_HIERARCHICAL_V1
 _formula_for_angle_channel = _schema_formula_for_angle_channel
 
-# Reason-code bitmask values (shared across detection- and frame-level QA)
-REASON_NONE = np.uint16(0)
-REASON_DETECTION_FAILURE = np.uint16(1 << 0)
-REASON_HEADING_INVALID = np.uint16(1 << 1)
-REASON_LEFT_ELLIPSE_INVALID = np.uint16(1 << 2)
-REASON_RIGHT_ELLIPSE_INVALID = np.uint16(1 << 3)
-REASON_MULTI_DETECTION = np.uint16(1 << 4)
-REASON_NO_DETECTION = np.uint16(1 << 5)
-
-REASON_CODE_MAP = {
-    int(REASON_DETECTION_FAILURE): "detection_failure",
-    int(REASON_HEADING_INVALID): "heading_invalid",
-    int(REASON_LEFT_ELLIPSE_INVALID): "left_ellipse_invalid",
-    int(REASON_RIGHT_ELLIPSE_INVALID): "right_ellipse_invalid",
-    int(REASON_MULTI_DETECTION): "multiple_detections",
-    int(REASON_NO_DETECTION): "no_detection",
-}
-
-ELLIPSE_CIRCULARITY_THRESHOLD = 0.95  # reject nearly circular fits that lack a stable major axis
 DERIVATIVE_MAX_DT = 0.25  # seconds; ignore large gaps when computing discrete derivatives
-ANGLE_SMOOTHING_WINDOW = 7  # frames; moving-average window for smoothed angle outputs
 _HEAD_KEYPOINT_LABELS = ("swim_bladder", "eye_left", "eye_right")
 SUPPORTED_SCHEDULERS = ("single-threaded", "threads", "processes", "distributed")
 EXECUTION_BACKENDS = ("serial_driver", "dask_worker_chunks")
@@ -179,7 +183,6 @@ EYE_ANGLE_METHOD_VERSION = "eye_angle_analysis.v5"
 EYE_ANGLE_ROW_AXIS = "keypoint_detection_rows"
 EYE_ANGLE_DENSE_CHUNK_ROWS = 4_096
 EYE_ANGLE_DENSE_CHUNK_COLUMNS = 16
-MAJOR_AXIS_MARGINAL_DOT_THRESHOLD = 0.1
 EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_ID = (
     "palette.eye_angle_staged_input_integrity_receipt"
 )
@@ -758,62 +761,6 @@ def _eye_angle_output_schema() -> Dict[str, object]:
 
 
 @dataclass
-class EyeAngleResults:
-    """Container for detection-level outputs."""
-
-    left_deg: np.ndarray
-    right_deg: np.ndarray
-    left_signed_deg: np.ndarray
-    right_signed_deg: np.ndarray
-    left_major_signed_deg: np.ndarray
-    right_major_signed_deg: np.ndarray
-    left_eye_angle_deg: np.ndarray
-    right_eye_angle_deg: np.ndarray
-    vergence_eye_angle_deg: np.ndarray
-    left_minor_signed_deg: np.ndarray
-    right_minor_signed_deg: np.ndarray
-    left_gaze_xy: np.ndarray
-    right_gaze_xy: np.ndarray
-    left_gaze_deg: np.ndarray
-    right_gaze_deg: np.ndarray
-    left_gaze_signed_deg: np.ndarray
-    right_gaze_signed_deg: np.ndarray
-    left_nasal_gaze_deg: np.ndarray
-    right_nasal_gaze_deg: np.ndarray
-    mean_eye_vergence_gaze_deg: np.ndarray
-    vergence_deg: np.ndarray
-    vergence_signed_deg: np.ndarray
-    vergence_major_signed_deg: np.ndarray
-    vergence_minor_signed_deg: np.ndarray
-    vergence_gaze_deg: np.ndarray
-    vergence_gaze_signed_deg: np.ndarray
-    version_deg: np.ndarray
-    version_major_deg: np.ndarray
-    version_minor_deg: np.ndarray
-    version_gaze_deg: np.ndarray
-    ellipse_major: np.ndarray
-    ellipse_minor: np.ndarray
-    ellipse_ratio: np.ndarray
-    valid_left: np.ndarray
-    valid_right: np.ndarray
-    valid_frame: np.ndarray
-    reason_codes: np.ndarray
-    left_major_axis_marginal: np.ndarray
-    right_major_axis_marginal: np.ndarray
-    major_axis_marginal: np.ndarray
-    heading_deg: np.ndarray
-    body_frame_origin_xy: np.ndarray
-    body_frame_forward_axis_xy: np.ndarray
-    body_frame_left_axis_xy: np.ndarray
-    body_frame_valid: np.ndarray
-    body_frame_failure_reason_bytes: np.ndarray
-    # Centroid-based eye-position angles (auxiliary pose context)
-    left_centroid_deg: np.ndarray
-    right_centroid_deg: np.ndarray
-    vergence_centroid_deg: np.ndarray
-
-
-@dataclass
 class EyeAngleInputContext:
     """Resolved zarr inputs for one eye-angle run."""
 
@@ -1328,423 +1275,6 @@ def _row_chunks(total_rows: int, chunk_size: int) -> list[tuple[int, int]]:
     total = max(0, int(total_rows))
     chunk = max(1, int(chunk_size))
     return [(start, min(total, start + chunk)) for start in range(0, total, chunk)]
-
-
-def _to_half_turn(angle_rad: np.ndarray) -> np.ndarray:
-    """Map angles into [0, π) so 180° flips of the major axis are treated identically."""
-    return np.mod(angle_rad, np.pi)
-
-
-def _signed_angle_from_body_axes(
-    vectors_xy: np.ndarray,
-    forward_axis_xy: np.ndarray,
-    left_axis_xy: np.ndarray,
-) -> np.ndarray:
-    """Return anatomical-left-positive signed angles against body axes."""
-    forward = np.einsum("ij,ij->i", vectors_xy, forward_axis_xy)
-    left = np.einsum("ij,ij->i", vectors_xy, left_axis_xy)
-    return np.rad2deg(np.arctan2(left, forward)).astype(np.float32, copy=False)
-
-
-def _wrap_signed_degrees(values: np.ndarray) -> np.ndarray:
-    """Wrap degrees into [-180, 180)."""
-    return wrap_delta_degrees(values).astype(np.float32, copy=False)
-
-
-def _rotate_body_frame_90(
-    vectors_xy: np.ndarray,
-    forward_axis_xy: np.ndarray,
-    left_axis_xy: np.ndarray,
-    *,
-    direction: int,
-) -> np.ndarray:
-    """Rotate ROI/image-space vectors by +/-90 degrees in body-frame coordinates."""
-    forward_component = np.einsum("ij,ij->i", vectors_xy, forward_axis_xy)
-    left_component = np.einsum("ij,ij->i", vectors_xy, left_axis_xy)
-    if int(direction) >= 0:
-        rotated_forward = -left_component
-        rotated_left = forward_component
-    else:
-        rotated_forward = left_component
-        rotated_left = -forward_component
-    rotated = rotated_forward[:, None] * forward_axis_xy + rotated_left[:, None] * left_axis_xy
-    return rotated.astype(np.float64, copy=False)
-
-
-def _undirected_axis_separation_deg(left_signed_deg: np.ndarray, right_signed_deg: np.ndarray) -> np.ndarray:
-    """Return the smaller angle between two directionless eye axes.
-
-    OpenCV ellipse axes have a 180-degree ambiguity. After each eye axis is
-    oriented into the forward half-plane, the biologically useful vergence is
-    the smaller separation between the two undirected axis lines, not the raw
-    directed left/right difference.
-    """
-
-    left = np.asarray(left_signed_deg, dtype=np.float64)
-    right = np.asarray(right_signed_deg, dtype=np.float64)
-    diff = np.abs(left - right)
-    diff = np.mod(diff, 360.0)
-    diff = np.where(diff > 180.0, 360.0 - diff, diff)
-    return np.minimum(diff, 180.0 - diff).astype(np.float32, copy=False)
-
-
-def _resolve_smoothing_window(length: int, desired: int) -> int:
-    """Return an odd window length that fits within the sequence, else 0 for no smoothing."""
-    if length <= 0:
-        return 0
-    window = min(desired, length)
-    if window < 3:
-        return 0
-    if window % 2 == 0:
-        window -= 1
-    if window < 3:
-        return 0
-    return window
-
-
-def _smooth_signal(values: np.ndarray, window: int) -> np.ndarray:
-    """Apply a NaN-aware moving average to 1D data."""
-    if window <= 2:
-        return np.array(values, copy=True)
-    kernel = np.ones(window, dtype=np.float32)
-    finite_mask = np.isfinite(values)
-    if not np.any(finite_mask):
-        return np.full_like(values, np.nan)
-    sums = np.convolve(np.nan_to_num(values, nan=0.0), kernel, mode="same")
-    counts = np.convolve(finite_mask.astype(np.float32), kernel, mode="same")
-    smoothed = np.full_like(values, np.nan)
-    valid = counts > 0
-    smoothed[valid] = sums[valid] / counts[valid]
-    return smoothed
-
-
-def _compute_delta(values: np.ndarray) -> np.ndarray:
-    """Compute absolute frame-to-frame differences, preserving NaNs."""
-    delta = np.full_like(values, np.nan)
-    if values.size > 1:
-        prev = values[:-1]
-        curr = values[1:]
-        mask = np.isfinite(prev) & np.isfinite(curr)
-        diffs = np.abs(curr - prev)
-        out_slice = delta[1:]
-        out_slice[mask] = diffs[mask]
-        delta[1:] = out_slice
-    return delta
-
-
-def _process_chunk(
-    ellipse_params: np.ndarray,
-    ellipse_success: np.ndarray,
-    keypoints_roi: np.ndarray,
-    detection_success: np.ndarray,
-    *,
-    keypoint_indices: Dict[str, int],
-) -> EyeAngleResults:
-    """Process a chunk of detections into eye angles and QA flags."""
-    chunk_len = ellipse_params.shape[0]
-
-    left_angles = np.full(chunk_len, np.nan, dtype=np.float32)
-    right_angles = np.full(chunk_len, np.nan, dtype=np.float32)
-    vergence = np.full(chunk_len, np.nan, dtype=np.float32)
-    left_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    right_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    left_major_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    right_major_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    left_eye_angle = np.full(chunk_len, np.nan, dtype=np.float32)
-    right_eye_angle = np.full(chunk_len, np.nan, dtype=np.float32)
-    vergence_eye_angle = np.full(chunk_len, np.nan, dtype=np.float32)
-    vergence_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    vergence_major_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    version = np.full(chunk_len, np.nan, dtype=np.float32)
-    version_major = np.full(chunk_len, np.nan, dtype=np.float32)
-    left_minor_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    right_minor_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    left_gaze_xy = np.full((chunk_len, 2), np.nan, dtype=np.float32)
-    right_gaze_xy = np.full((chunk_len, 2), np.nan, dtype=np.float32)
-    vergence_minor_signed = np.full(chunk_len, np.nan, dtype=np.float32)
-    version_minor = np.full(chunk_len, np.nan, dtype=np.float32)
-    ellipse_major = np.full(chunk_len, np.nan, dtype=np.float32)
-    ellipse_minor = np.full(chunk_len, np.nan, dtype=np.float32)
-    ellipse_ratio = np.full(chunk_len, np.nan, dtype=np.float32)
-    valid_left = np.zeros(chunk_len, dtype=bool)
-    valid_right = np.zeros(chunk_len, dtype=bool)
-    valid_frame = np.zeros(chunk_len, dtype=bool)
-    reason_codes = np.zeros(chunk_len, dtype=np.uint16)
-    left_major_axis_marginal = np.zeros(chunk_len, dtype=bool)
-    right_major_axis_marginal = np.zeros(chunk_len, dtype=bool)
-
-    bladder = keypoints_roi[:, int(keypoint_indices["swim_bladder"]), :]
-    eye_left_kp = keypoints_roi[:, int(keypoint_indices["eye_left"]), :]
-    eye_right_kp = keypoints_roi[:, int(keypoint_indices["eye_right"]), :]
-    body_frame = compute_keypoint_body_frame(
-        keypoints_roi,
-        keypoint_indices=keypoint_indices,
-        detection_success=detection_success,
-    )
-    heading_out = body_frame.heading_deg.astype(np.float64, copy=True)
-    body_frame_valid = body_frame.valid
-
-    reason_codes[~detection_success] |= REASON_DETECTION_FAILURE
-    reason_codes[~body_frame_valid] |= REASON_HEADING_INVALID
-
-    # ---------- Centroid-based eye-position angles (auxiliary pose context) ----------
-    # Measures eye position angle in fish-frame coordinates.
-    # Paper method: vergence = |theta_L| + |theta_R|
-    left_centroid = np.full(chunk_len, np.nan, dtype=np.float32)
-    right_centroid = np.full(chunk_len, np.nan, dtype=np.float32)
-    vergence_centroid = np.full(chunk_len, np.nan, dtype=np.float32)
-
-    # Paper head center: mean of the 3 ROI keypoints
-    head_center = (bladder + eye_left_kp + eye_right_kp) / 3.0
-
-    centroid_mask = (
-        body_frame_valid
-        & np.all(np.isfinite(head_center), axis=1)
-        & np.all(np.isfinite(eye_left_kp), axis=1)
-        & np.all(np.isfinite(eye_right_kp), axis=1)
-    )
-
-    if np.any(centroid_mask):
-        cidxs = np.where(centroid_mask)[0]
-
-        # Vectors from head center to each eye in image coords
-        vL = eye_left_kp[cidxs] - head_center[cidxs]
-        vR = eye_right_kp[cidxs] - head_center[cidxs]
-
-        theta_L = _signed_angle_from_body_axes(
-            vL,
-            body_frame.forward_axis_xy[cidxs].astype(np.float64, copy=False),
-            body_frame.left_axis_xy[cidxs].astype(np.float64, copy=False),
-        )
-        theta_R = _signed_angle_from_body_axes(
-            vR,
-            body_frame.forward_axis_xy[cidxs].astype(np.float64, copy=False),
-            body_frame.left_axis_xy[cidxs].astype(np.float64, copy=False),
-        )
-
-        left_centroid[cidxs] = theta_L
-        right_centroid[cidxs] = theta_R
-        vergence_centroid[cidxs] = np.abs(theta_L) + np.abs(theta_R)
-
-    for (
-        eye_idx,
-        target_array,
-        valid_array,
-        signed_array,
-        major_array,
-        gaze_vector_array,
-        minor_array,
-        marginal_array,
-        fail_bit,
-    ) in (
-        (
-            0,
-            left_angles,
-            valid_left,
-            left_signed,
-            left_major_signed,
-            left_gaze_xy,
-            left_minor_signed,
-            left_major_axis_marginal,
-            REASON_LEFT_ELLIPSE_INVALID,
-        ),
-        (
-            1,
-            right_angles,
-            valid_right,
-            right_signed,
-            right_major_signed,
-            right_gaze_xy,
-            right_minor_signed,
-            right_major_axis_marginal,
-            REASON_RIGHT_ELLIPSE_INVALID,
-        ),
-    ):
-        ellipse_ok = ellipse_success[:, eye_idx]
-        eye_params = ellipse_params[:, eye_idx, :]
-        angle_deg = eye_params[:, 4]
-        major = eye_params[:, 2]
-        minor = eye_params[:, 3]
-
-        finite_mask = (
-            ellipse_ok
-            & np.isfinite(angle_deg)
-            & np.isfinite(major)
-            & np.isfinite(minor)
-            & (major > 0)
-            & (minor > 0)
-        )
-
-        ratio = np.zeros_like(major, dtype=np.float64)
-        ratio_mask = finite_mask & (major > 0)
-        ratio[ratio_mask] = minor[ratio_mask] / major[ratio_mask]
-        circular_mask = ratio_mask & (ratio > ELLIPSE_CIRCULARITY_THRESHOLD)
-        finite_mask &= ~circular_mask
-        if np.any(circular_mask):
-            reason_codes[circular_mask] |= fail_bit
-
-        combined_mask = finite_mask & body_frame_valid
-        reason_codes[~finite_mask] |= fail_bit
-
-        if np.any(combined_mask):
-            idxs = np.where(combined_mask)[0]
-            # alpha_eye: major-axis angle (radians) in image coordinates; 0 rad along +x, CCW positive
-            alpha_eye = np.deg2rad(angle_deg[idxs]).astype(np.float64)
-            alpha_eye = _to_half_turn(alpha_eye)
-
-            forward_axis = body_frame.forward_axis_xy[idxs].astype(np.float64, copy=False)
-            left_axis = body_frame.left_axis_xy[idxs].astype(np.float64, copy=False)
-
-            axis_major = np.stack([np.cos(alpha_eye), np.sin(alpha_eye)], axis=1)
-            sign_major = np.where(np.einsum("ij,ij->i", axis_major, forward_axis) >= 0.0, 1.0, -1.0)
-            axis_major_aligned = axis_major * sign_major[:, None]
-            major_forward_dot = np.einsum("ij,ij->i", axis_major_aligned, forward_axis)
-            signed_major = _signed_angle_from_body_axes(
-                axis_major_aligned,
-                forward_axis,
-                left_axis,
-            )
-
-            target_array[idxs] = np.abs(signed_major)
-            signed_array[idxs] = signed_major
-            major_array[idxs] = signed_major
-            marginal_array[idxs] = np.abs(major_forward_dot) < MAJOR_AXIS_MARGINAL_DOT_THRESHOLD
-
-            gaze_xy = _rotate_body_frame_90(
-                axis_major_aligned,
-                forward_axis,
-                left_axis,
-                direction=1 if eye_idx == 0 else -1,
-            )
-            signed_gaze = _signed_angle_from_body_axes(gaze_xy, forward_axis, left_axis)
-            signed_gaze = _wrap_signed_degrees(signed_gaze)
-
-            gaze_vector_array[idxs] = gaze_xy.astype(np.float32, copy=False)
-            minor_array[idxs] = signed_gaze
-
-            ellipse_major[idxs] = major[idxs].astype(np.float32, copy=False)
-            ellipse_minor[idxs] = minor[idxs].astype(np.float32, copy=False)
-            # ratio stored post-thresholding to allow post-hoc tuning
-            ellipse_ratio[idxs] = (minor[idxs] / major[idxs]).astype(np.float32, copy=False)
-            valid_array[combined_mask] = True
-
-        # Ensure invalid entries remain NaN
-        target_array[~valid_array] = np.nan
-        signed_array[~valid_array] = np.nan
-        major_array[~valid_array] = np.nan
-        gaze_vector_array[~valid_array, :] = np.nan
-        minor_array[~valid_array] = np.nan
-        marginal_array[~valid_array] = False
-
-    left_signed[~valid_left] = np.nan
-    right_signed[~valid_right] = np.nan
-    left_major_signed[~valid_left] = np.nan
-    right_major_signed[~valid_right] = np.nan
-    left_minor_signed[~valid_left] = np.nan
-    right_minor_signed[~valid_right] = np.nan
-    left_gaze_xy[~valid_left, :] = np.nan
-    right_gaze_xy[~valid_right, :] = np.nan
-
-    valid_frame[:] = valid_left & valid_right & detection_success
-    major_axis_marginal = (left_major_axis_marginal | right_major_axis_marginal) & (valid_left | valid_right)
-
-    if np.any(valid_left):
-        left_eye_angle[valid_left] = _wrap_signed_degrees(-left_major_signed[valid_left])
-    if np.any(valid_right):
-        right_eye_angle[valid_right] = _wrap_signed_degrees(right_major_signed[valid_right])
-    # Bianco/Engert-style nasal-positive angles match nasal_gaze in the usual
-    # regime, but are derived directly from the canonical major-axis AP angle.
-    if np.any(valid_frame):
-        vergence_eye_angle[valid_frame] = (
-            left_eye_angle[valid_frame] + right_eye_angle[valid_frame]
-        ).astype(np.float32, copy=False)
-
-    mask = valid_frame
-    if np.any(mask):
-        # Body-frame signed eye angles are anatomical-left-positive. Ellipse
-        # axes are directionless, so vergence is the smaller angle between the
-        # two undirected eye-axis lines rather than the raw directed delta.
-        left_body = left_signed[mask]
-        right_body = right_signed[mask]
-        left_major_body = left_major_signed[mask]
-        right_major_body = right_major_signed[mask]
-        left_minor_body = left_minor_signed[mask]
-        right_minor_body = right_minor_signed[mask]
-
-        vergence_signed_vals = _undirected_axis_separation_deg(left_body, right_body)
-        vergence[mask] = vergence_signed_vals
-        vergence_signed[mask] = vergence_signed_vals
-        version[mask] = 0.5 * (left_body + right_body)
-
-        vergence_major_signed_vals = _undirected_axis_separation_deg(left_major_body, right_major_body)
-        vergence_major_signed[mask] = vergence_major_signed_vals
-        version_major[mask] = 0.5 * (left_major_body + right_major_body)
-
-        vergence_minor_signed_vals = _undirected_axis_separation_deg(left_minor_body, right_minor_body)
-        vergence_minor_signed[mask] = vergence_minor_signed_vals
-        version_minor[mask] = 0.5 * (left_minor_body + right_minor_body)
-
-    left_nasal_gaze = 90.0 - np.abs(left_minor_signed)
-    right_nasal_gaze = 90.0 - np.abs(right_minor_signed)
-    left_nasal_gaze[~valid_left] = np.nan
-    right_nasal_gaze[~valid_right] = np.nan
-    mean_eye_vergence_gaze = np.full(chunk_len, np.nan, dtype=np.float32)
-    if np.any(valid_frame):
-        mean_eye_vergence_gaze[valid_frame] = (
-            0.5 * (left_nasal_gaze[valid_frame] + right_nasal_gaze[valid_frame])
-        ).astype(np.float32, copy=False)
-
-    return EyeAngleResults(
-        left_deg=left_angles,
-        right_deg=right_angles,
-        left_signed_deg=left_signed,
-        right_signed_deg=right_signed,
-        left_major_signed_deg=left_major_signed,
-        right_major_signed_deg=right_major_signed,
-        left_eye_angle_deg=left_eye_angle,
-        right_eye_angle_deg=right_eye_angle,
-        vergence_eye_angle_deg=vergence_eye_angle,
-        left_minor_signed_deg=left_minor_signed,
-        right_minor_signed_deg=right_minor_signed,
-        left_gaze_xy=left_gaze_xy,
-        right_gaze_xy=right_gaze_xy,
-        left_gaze_deg=np.abs(left_minor_signed),
-        right_gaze_deg=np.abs(right_minor_signed),
-        left_gaze_signed_deg=left_minor_signed,
-        right_gaze_signed_deg=right_minor_signed,
-        left_nasal_gaze_deg=left_nasal_gaze.astype(np.float32, copy=False),
-        right_nasal_gaze_deg=right_nasal_gaze.astype(np.float32, copy=False),
-        mean_eye_vergence_gaze_deg=mean_eye_vergence_gaze,
-        vergence_deg=vergence,
-        vergence_signed_deg=vergence_signed,
-        vergence_major_signed_deg=vergence_major_signed,
-        vergence_minor_signed_deg=vergence_minor_signed,
-        vergence_gaze_deg=vergence_minor_signed,
-        vergence_gaze_signed_deg=vergence_minor_signed,
-        version_deg=version,
-        version_major_deg=version_major,
-        version_minor_deg=version_minor,
-        version_gaze_deg=version_minor,
-        ellipse_major=ellipse_major,
-        ellipse_minor=ellipse_minor,
-        ellipse_ratio=ellipse_ratio,
-        valid_left=valid_left,
-        valid_right=valid_right,
-        valid_frame=valid_frame,
-        reason_codes=reason_codes,
-        left_major_axis_marginal=left_major_axis_marginal,
-        right_major_axis_marginal=right_major_axis_marginal,
-        major_axis_marginal=major_axis_marginal,
-        heading_deg=heading_out.astype(np.float32, copy=False),
-        body_frame_origin_xy=body_frame.origin_xy,
-        body_frame_forward_axis_xy=body_frame.forward_axis_xy,
-        body_frame_left_axis_xy=body_frame.left_axis_xy,
-        body_frame_valid=body_frame.valid,
-        body_frame_failure_reason_bytes=body_frame.failure_reason_bytes,
-        left_centroid_deg=left_centroid,
-        right_centroid_deg=right_centroid,
-        vergence_centroid_deg=vergence_centroid,
-    )
 
 
 def _compute_derivative(
@@ -5467,60 +4997,6 @@ def _compute_dask_tasks(
         if cluster is not None:
             cluster.close()
     return [dict(result) for result in results]
-
-
-def _project_detection_arrays_to_frames(
-    frame_indices: np.ndarray,
-    *,
-    num_frames: int,
-    valid_frame: np.ndarray,
-    reason_codes: np.ndarray,
-    arrays: Dict[str, np.ndarray],
-) -> tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    frame_arrays = {name: np.full(num_frames, np.nan, dtype=np.float32) for name in arrays}
-    frame_valid = np.zeros(num_frames, dtype=bool)
-    frame_reason = np.zeros(num_frames, dtype=np.uint16)
-    if num_frames <= 0:
-        return frame_arrays, frame_valid, frame_reason
-
-    valid_index_mask = (frame_indices >= 0) & (frame_indices < num_frames)
-    valid_indices = frame_indices[valid_index_mask]
-    counts = np.bincount(valid_indices, minlength=num_frames) if valid_indices.size else np.zeros(num_frames, dtype=np.int64)
-    frame_reason[counts == 0] |= REASON_NO_DETECTION
-    frame_reason[counts > 1] |= REASON_MULTI_DETECTION
-
-    detection_indices = np.nonzero(valid_index_mask)[0]
-    unique_detection_indices = detection_indices[counts[frame_indices[detection_indices]] == 1]
-    unique_frames = frame_indices[unique_detection_indices]
-    if unique_detection_indices.size:
-        for name, values in arrays.items():
-            frame_arrays[name][unique_frames] = values[unique_detection_indices]
-        frame_valid[unique_frames] = valid_frame[unique_detection_indices]
-        frame_reason[unique_frames] |= reason_codes[unique_detection_indices]
-    return frame_arrays, frame_valid, frame_reason
-
-
-def _project_detection_bool_to_frames(
-    frame_indices: np.ndarray,
-    *,
-    num_frames: int,
-    values: np.ndarray,
-) -> np.ndarray:
-    """Project row-aligned booleans to frames only when a frame has one detection row."""
-    frame_values = np.zeros(num_frames, dtype=bool)
-    if num_frames <= 0:
-        return frame_values
-    valid_index_mask = (frame_indices >= 0) & (frame_indices < num_frames)
-    valid_indices = frame_indices[valid_index_mask]
-    if not valid_indices.size:
-        return frame_values
-    counts = np.bincount(valid_indices, minlength=num_frames)
-    detection_indices = np.nonzero(valid_index_mask)[0]
-    unique_detection_indices = detection_indices[counts[frame_indices[detection_indices]] == 1]
-    unique_frames = frame_indices[unique_detection_indices]
-    if unique_detection_indices.size:
-        frame_values[unique_frames] = np.asarray(values, dtype=bool)[unique_detection_indices]
-    return frame_values
 
 
 def _is_selector_eligible_eye_angle_output(
