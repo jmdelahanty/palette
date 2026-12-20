@@ -216,7 +216,16 @@ A failed write removes both partial runs, as #561 does.
 
 Before writing anything, the import checks:
 - the root has `zarr_purpose == "training"`;
-- the crop run has the acquisition-crop schema, 384×384 `roi_images`, and `roi_coordinates_full`;
+- the crop run comes from the acquisition crop video by either crop path on main:
+  - (A) `append_acquisition_crop_video_training` (`palette.acquisition_crop_video_training_append.v1`, video path in
+    `source_video_path`);
+  - (B) `publish_training_crop_materialization --acquisition-crop-video` (video path in
+    `acquisition_crop_video_path`).
+
+  Either way it needs 384×384 `roi_images`, `roi_coordinates_full` and per-row `source_crop_video_frame_indices`.
+  The import refuses a run with both video-path keys or neither. On B, rows whose index is -1 (full-frame fallback
+  pixels) are not predicted: they stay all-NaN with origin `missing`, are excluded from the frame check, and are
+  counted;
 - the request's recording id, crop run and video path match the zarr;
 - the receipt names this request's sha256, every range exited 0, and every output file's sha256 matches;
 - the job saw the same model checkpoint sha256, video size and sha256 that the request named;
@@ -348,6 +357,17 @@ pixels (section 2). The design keeps that difference outside the training zarr a
      centre speed has a noise floor (about 1.6 mm/s for the offline centroid), and a fish can bend its tail without
      moving its centre, so the score and the still/moving split are palette-training-data's to set and record in the
      base's sampling provenance.
+     - Built as #568 (approved by Jeremy, 12-19), `fisheye.utils.select_motion_weighted_training_frames`.
+       - Score: centre displacement between f-5 and f+5; moving above 12 px. Defaults 140 moving + 60 still per
+         stream, at least 33 frames apart.
+       - Jumps excluded: the recording is cut at every single-frame centre step above 100 px, every blank or
+         undetected frame and every numbering gap. Frames come only from segments of at least 2,000 frames with
+         median confidence at least 0.6, and at least 16 frames from both segment ends, which also covers the ±16
+         context.
+       - The base records `frame_list_selection` with per-row `frame_motion_class` and `frame_motion_score_px`.
+         Validation reports the model separately on moving and still rows.
+       - Measured on the 16 streams: frame-to-frame centre jitter has a median of about 2 px. 15 streams give 200
+         frames; 2026_11_05_17_58_18 Cam2010094 (a nearly still fish) gives 73 moving + 60 still.
      - The ±16-frame prediction context means moving frames are seen through their whole bout, not one frame alone.
 
 Production analysis runs (a TailCycleNet producer feeding the v2 finalizer, a model-family registry field, 19-point
