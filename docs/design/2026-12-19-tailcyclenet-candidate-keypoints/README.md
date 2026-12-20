@@ -239,16 +239,33 @@ Before writing anything, the import checks:
 - the run name is new in both families;
 - no review state, `authoritative_run` or `latest` attribute changes (checked after writing, as #561 does).
 
-**Origin code.** "Model prediction" needs a code in the vocabulary palette-training-data-exporter owns. This design
-asks it for one (proposed name `model_prediction`) and does not mint its own. Until it exists, the import is blocked
-at that point.
+**Origin code.** "Model prediction" is `model_prediction = 5` in `fisheye.shared.keypoint_origin`, owned by
+palette-training-data-exporter (PR #573, head 41e4ce11, confirmed by Jeremy in that session; not merged yet). The
+import uses its names (`MISSING`, `MANUAL`, `MODEL_PREDICTION`, `MODEL_PREDICTION_CODE`) and declares
+`keypoint_origin_codes = keypoint_origin_codebook(MISSING, MANUAL, MODEL_PREDICTION)`, i.e. `{"missing": 0,
+"manual": 3, "model_prediction": 5}`. `manual` must be declared from the start: a person's correction writes 3, and
+`mask_tail_apply_refresh` refuses origin values missing from a run's codebook. The import does not merge before #573.
 
 ### 3.3 Review
 
 palette-labeling already imports run-targeted tasks (`zarr_path`, `crop_run`, `refined_run`; `web_runtimes.py:184-215`)
 and the #565 review records approval for training only, with no selector moved. A task per imported candidate goes
-to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On save, edited points become `manual`
-(3) and untouched points keep their origin, so a corrected run shows per point what a person changed.
+to delahantyj:8797, which needs Jeremy's word in palette-labeling's session.
+
+**Per-point origin on anchored candidates (gap on main).** The intent is that on save, edited points become `manual`
+(3) and untouched points keep their origin, so a corrected run shows per point what a person changed. On main that
+only happens in crop-only sessions: `keypoint_review_backend.py` calls `record_point_edits` under
+`session.recovered_roi_only` (save and delete), and the web checkpoint/apply path snapshots `keypoint_origin` and
+`keypoint_manual_edit` only for those sessions (`web_keypoint_checkpoints.py` `_RECOVERED_ROW_ARRAYS`). Candidates are
+anchored (their crop runs have `roi_coordinates_full`), so the editor would leave a corrected point saying
+`model_prediction`. Crop-only mode is not an option: it is decided by missing anchoring, and these crops are anchored.
+
+The fix is an editor change, made before any candidate task is imported: an anchored session whose refined run carries
+`keypoint_origin`/`keypoint_manual_edit` (aligned `(n, k)`) and declares `manual` in `keypoint_origin_codes` records
+point edits the same way, in the backend save/delete paths and in the web checkpoint snapshot and apply. Anchored runs
+without those arrays behave exactly as today. It does not touch `training_eligible` (retired) or crop-only behaviour.
+Owner: palette-labeling for the server path, with tests through the real web apply. The raw `keypoints_runs/<name>`
+stays immutable, so a per-point diff against it remains available as a check, not as the source of origin.
 
 ## 4. Invariants
 
@@ -334,7 +351,8 @@ pixels (section 2). The design keeps that difference outside the training zarr a
 ## 7. Staging
 
 1. This design accepted.
-2. Origin code `model_prediction` from palette-training-data-exporter.
+2. Origin code `model_prediction` from palette-training-data-exporter (#573), and the anchored-editor origin fix
+   (section 3.3) before the first review task.
 3. PR A: the job request/receipt grammar, the plan tool, the decode-check script and the launcher. Tested by one
    arena_2 job on the cluster, through whichever runtime Jeremy picks (needs his go-ahead to submit).
 4. PR B: the import tool, its tests and validation items 1-3 on a scratch copy.
@@ -382,7 +400,7 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 - **Q4, species:** resolved; 2026-07-01 and 2026-07-02 DefaultScreen are Danionella, out of scope.
 - **Q5, owners:** palette-training-data-exporter, for the origin code. palette-training-data, for whether a raw
   `keypoints_runs` candidate in a training zarr conflicts with its builders. palette-labeling, for the editor path on
-  anchored candidates.
+  anchored candidates, including per-point origin recording (section 3.3).
 
 ## Decision log
 
@@ -396,5 +414,8 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
   only in zarrs, the retagged copy confined to scratch, and the model's off-contract input declared on the candidate run.
 - 2026-12-19: Jeremy: PyAV stays in the TailCycleNet environment (line added to 4.1). New training zarrs should
   oversample frames where the fish moves, because that is where his models struggle (step 6).
+- 2026-12-20: Origin code `model_prediction = 5` confirmed by Jeremy in palette-training-data-exporter's session (#573).
+  Candidates declare `{missing, manual, model_prediction}`. Found that anchored editor sessions do not record per-point
+  origin; added the editor fix to section 3.3 as a prerequisite for review.
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
