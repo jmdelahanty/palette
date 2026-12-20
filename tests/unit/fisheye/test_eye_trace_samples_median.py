@@ -386,4 +386,9 @@ def test_installed_validated_behaviour_profiles_are_unchanged() -> None:
         profile_id: canonical_json_sha256(cohort._spec_records(profile.table_specs))
         for profile_id, profile in INSTALLED_VALIDATED_BEHAVIOR_PROFILES.items()
     }
-    assert observed == expected
+    # The nine pins are unchanged; the only added profile is the eye-median
+    # successor (pinned in test_validated_behavior_eye_median_profile.py).
+    assert {profile_id: observed[profile_id] for profile_id in expected} == expected
+    assert set(observed) - set(expected) == {
+        "validated_core_behavior_bout_kinematics_frame_clock_eye_median_v1"
+    }
