@@ -203,12 +203,44 @@ finalize the four members, activate that keypoint bundle, publish the successor,
 successor. That order and the activation are full-pipeline-runner's and Jeremy's; this design only has to deliver a
 terminal artifact the unchanged finalizer accepts.
 
+### 7.1 Known blocker: the coordinate successor describes only Ultralytics models
+
+Checked 2026-12-20 on main `6d2811d89` by calling the successor's three model-side checks with the TailCycleNet
+binding, preprocessing reference and packaged checkpoint (no store touched):
+
+- `_model_artifact` accepts the packaged checkpoint (it hashes the file and compares the bound digest).
+- `_keypoint_semantic_attrs` accepts the 19-point binding, including the heading rule derived from the labels.
+- `resolve_keypoint_preprocessing_runtime` **refuses** the `tailcyclenet_flat_cache_v1` preprocessing: "Keypoint
+  preprocessing lacks model_input_transform." It also requires a submitted input mode of `numpy-list` or `tensor`.
+
+Behind that check, `fisheye.shared.keypoint_coordinate_publication` persists a `model_preprocessing` record whose
+fields are statements about Ultralytics (`submitted_input_mode`, `ultralytics_internal_uint8_to_float_v1`,
+`luma_repeated_to_three_rgb_channels_v1`, `ultralytics_result_xy_postprocessed_to_submitted_input_px_v1`), and its
+reader accepts only those two input modes. Putting an identity transform and `numpy-list` in the TailCycleNet document
+would get past the check and store statements that are false for this model. This design does not do that.
+
+Consequence: the four members can be finalized from a TailCycleNet terminal artifact, but a TailCycleNet keypoint
+bundle cannot yet get a coordinate successor, so masks cannot be assigned from it and eye angles cannot use it.
+
+Two ways forward, for Jeremy:
+
+- **Interim:** publish the TailCycleNet members as candidates beside the padded 5-point chain and leave the 5-point
+  bundle as the one masks are assigned from. Heading, position and tail points from TailCycleNet become available;
+  eye angles keep working as today. The two models disagree on which eye is left on 12 of 59,925 trial rows.
+- **Proper fix:** a second, versioned `model_preprocessing` implementation for a model that reports coordinates in
+  native crop pixels from Palette-staged input, with its own branch in `resolve_keypoint_preprocessing_runtime` and in
+  the persisted-context reader. This changes a persisted grammar in the coordinate contract, so it needs its own
+  design note, an explicit version, and the coordinate contract's owner.
+
 ## 8. Staging
 
 - **PR 1:** extract the shared terminal mechanics from the YOLO producer (behavior-preserving, golden test).
 - **PR 2:** the adapter (predictions to twelve arrays) and the preprocessing profile, with unit tests. No cluster use.
+  Open as draft PR #595; built first because it adds files only.
 - **PR 3:** the terminal job module and its tests with a fake `tcn`.
 - **PR 4:** the planner choice, with full-pipeline-runner.
+- **PR 5 (if the proper fix of section 7.1 is chosen):** the second `model_preprocessing` implementation, with the
+  coordinate contract's owner.
 - Then validation items 4 to 6, each needing Jeremy's go-ahead for the cluster jobs.
 
 ## 9. Decision log
