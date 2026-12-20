@@ -70,7 +70,7 @@ python -m fisheye.flow.chain <plan|step|status|controller|node-run> --config CAM
 
 - **`plan`** (ws1, at Snakefile load): reads the chain definition, the campaign config and every sealed task. It refuses a chain, config or task that does not validate, and a task whose seal does not match. For each recording it reports which steps are done (sentinel present), which can be driven now, and which are not driven and why.
 - **`step <recording> <name>`** (ws1, one Snakemake local rule): validates first, then for an `lsf` step submits at most one attempt through `fisheye.flow.lsf.run_attempt` with that step's LSF settings and waits on NFS evidence; for a `local` step it runs the command. It writes the sentinel only if the validator passes. The exact order is under "Order of checks in `step`".
-- **`node-run`** (compute node): the payload of every `lsf` step. It makes a job-local scratch folder, fills in `{node_scratch}`, runs the step's command, removes the scratch folder and passes the command's stdout through. This keeps `fisheye.flow.lsf`, which intake and training share, unchanged.
+- **`node-run`** (compute node): the payload of every `lsf` step. It makes a scratch folder under the job's own node-local directory, fills in `{node_scratch}`, runs the step's command and passes the command's stdout through. It removes the scratch folder on every exit path, including failure and signals, so a crashed job leaves nothing on a shared path. This keeps `fisheye.flow.lsf`, which intake and training share, unchanged.
 - **`status`** (ws1): NFS evidence only.
 - **`controller`**: prints the controller directory, the lock and the job cap for `scripts/palette_flow.sh`, as `provider_behavior` does.
 
@@ -92,6 +92,8 @@ Two conditions make this safe, and the loader and tests enforce them:
 
 - **Every step's command must refuse an existing destination.** A command that overwrites cannot be in a chain with frozen names.
 - **The commands' own exit codes are not interpreted.** Existing Palette commands do not follow the 0/65/75/1 convention. The module treats any nonzero exit as "failed" and then applies the five checks above.
+
+**Retries.** The campaign config gives each step an attempt cap. Attempts are counted from the step's numbered attempt folders. A retry happens only through check 4, at the next controller run, when the destination is absent. Once the cap is reached the step refuses (exit 65) as an operator incident.
 
 ### Human gate
 
