@@ -13,10 +13,7 @@ from typing import Any, Mapping, Sequence
 
 from fisheye.cluster.registry_update_policy import (
     DEFERRED_REGISTRY_UPDATE_KEY,
-    REGISTRY_UPDATE_JOB,
-    add_registry_update_argument,
     deferred_registry_update_record,
-    normalize_registry_update,
 )
 from fisheye.cluster.keypoints import whole_recording as keypoints
 from fisheye.cluster.keypoints.common import safe_component
@@ -828,16 +825,8 @@ def build_plan(
     roi_cache_cleanup_allowed_root: Path = DEFAULT_ROI_CACHE_CLEANUP_ROOT,
     roi_cache_cleanup_resources: LsfResources | None = None,
     roi_cache_bundles: Sequence[Mapping[str, Any]] = (),
-    registry_update: str = REGISTRY_UPDATE_JOB,
 ) -> WholeRecordingAnalysisPlan:
     run_root = run_root.expanduser().resolve()
-    registry_mode = normalize_registry_update(registry_update)
-    if registry_mode != REGISTRY_UPDATE_JOB and cleanup_roi_caches:
-        # The destructive ROI-cache cleanup is gated on registry success.
-        raise ValueError(
-            "ROI-cache cleanup waits on the registry finalizer; it cannot be "
-            "planned with registry_update='none'."
-        )
     if max_active_targets is not None and int(max_active_targets) <= 0:
         raise ValueError("max_active_targets must be positive when provided.")
     if int(validation_sample_rows) <= 0:
@@ -848,11 +837,6 @@ def build_plan(
     run_label = keypoint_plan.run_label
     mask_label = safe_component(mask_run_label, default=f"{run_label}_subject_masks")
     mask_names = build_subject_mask_run_names(mask_label)
-    keypoint_finalizer = next(
-        job
-        for job in keypoint_plan.lsf_workflow.jobs
-        if job.job_key == keypoint_plan.registry_finalizer_job_key
-    )
     jobs = [
         job
         for job in keypoint_plan.lsf_workflow.jobs
@@ -1040,64 +1024,24 @@ def build_plan(
             )
         )
 
-    registry_job_key = "registry_finalize"
-    registry_job_name = safe_component(
-        f"analysis_registry_{run_label}",
-        default="analysis_registry_finalize",
-        max_length=120,
-    )
-    registry_output = (
-        run_root / "registry" / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
-    )
-    registry_worker = (
-        str(keypoint_plan.repo / "scripts" / "py"),
-        "-m",
-        "fisheye.cluster.whole_recording_analysis_registry_finalize",
-        str(run_root),
-        "--registry",
-        str(keypoint_plan.registry),
-        "--apply",
-        "--output-json",
-        str(registry_output),
-    )
-    registry_command = build_runtime_command(
-        registry_worker,
-        status_path_template=(
-            run_root / "status" / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
-        ),
-        workflow_id=run_label,
-        family="analysis.whole_recording",
-        job_key=registry_job_key,
-        stage="registry_finalization",
-        cwd=keypoint_plan.repo,
-        expected_output_templates=(str(registry_output),),
-        python_launcher=(str(keypoint_plan.repo / "scripts" / "py"),),
-    )
-    if registry_mode == REGISTRY_UPDATE_JOB:
-        jobs.append(
-            LsfJob(
-                job_key=registry_job_key,
-                job_name=registry_job_name,
-                command=registry_command,
-                resources=keypoint_finalizer.resources,
-                stdout_path=run_root / "logs" / f"{registry_job_name}.%J.out",
-                stderr_path=run_root / "logs" / f"{registry_job_name}.%J.err",
-                dependency=LsfDependency(
-                    (analysis_validation_job_key,)
-                    if analysis_validation_job_key is not None
-                    else tuple(mask_publication_keys)
-                ),
-                metadata={
-                    "whole_recording_analysis_join": True,
-                    "target_count": len(planned_targets),
-                    "subject_mask_finalizer_job_keys": list(mask_finalizer_keys),
-                    "subject_mask_publication_job_keys": list(mask_publication_keys),
-                    "registry": str(keypoint_plan.registry),
-                },
-            )
-        )
+    # This planner submits no registry job. The registry has one writer, on
+    # the workstation: after the run, one registry_rescan --reconcile-step-status
+    # over the plan's analysis Zarrs (recorded in the plan as
+    # ``deferred_registry_update``). The keypoint planner's own registry job is
+    # dropped from the composed workflow above for the same reason.
+    omitted_registry_job_key = keypoint_plan.registry_finalizer_job_key
     cleanup_job_key: str | None = None
     if cleanup_roi_caches:
+        # The destructive ROI-cache cleanup waits on the plan's last check of
+        # the outputs, the independent output validation. Without it nothing
+        # would stand between a failed run and the deletion of its cache, so
+        # the plan is refused.
+        if analysis_validation_job_key is None:
+            raise ValueError(
+                "ROI-cache cleanup waits on the analysis validation, which "
+                "this plan has switched off."
+            )
+        cleanup_gate_job_key = analysis_validation_job_key
         cleanup_job_key = "roi_cache_cleanup"
         cleanup_job_name = safe_component(
             f"analysis_cache_cleanup_{run_label}",
@@ -1140,9 +1084,10 @@ def build_plan(
                 or LsfResources(queue="short", ncores=1, mem_gb=4, walltime="1:00"),
                 stdout_path=run_root / "logs" / f"{cleanup_job_name}.%J.out",
                 stderr_path=run_root / "logs" / f"{cleanup_job_name}.%J.err",
-                dependency=LsfDependency((registry_job_key,)),
+                dependency=LsfDependency((cleanup_gate_job_key,)),
                 metadata={
                     "destructive_cleanup": True,
+                    "gated_on_job_key": cleanup_gate_job_key,
                     "allowed_root": str(
                         roi_cache_cleanup_allowed_root.expanduser().resolve()
                     ),
@@ -1171,7 +1116,6 @@ def build_plan(
         if analysis_validation_job_key is not None
         else ()
     )
-    registry_jobs = tuple(job for job in jobs if job.job_key == registry_job_key)
     cleanup_jobs = (
         tuple(job for job in jobs if job.job_key == cleanup_job_key)
         if cleanup_job_key is not None
@@ -1205,19 +1149,9 @@ def build_plan(
                 provides=("validated_analysis",),
             ),
             LsfWorkflowFragment(
-                fragment_id="registry",
-                jobs=registry_jobs,
-                requires=(
-                    ("validated_analysis",)
-                    if validation_jobs
-                    else ("refined_keypoints", "refined_subject_masks")
-                ),
-                provides=("registry_reconciled",),
-            ),
-            LsfWorkflowFragment(
                 fragment_id="cache_cleanup",
                 jobs=cleanup_jobs,
-                requires=("registry_reconciled",),
+                requires=("validated_analysis",),
                 provides=("cache_cleaned",),
             ),
         )
@@ -1259,14 +1193,10 @@ def build_plan(
         roi_cache_cleanup_job_key=cleanup_job_key,
         roi_cache_bundles=tuple(dict(bundle) for bundle in roi_cache_bundles),
         lsf_workflow=workflow,
-        deferred_registry_update=(
-            None
-            if registry_mode == REGISTRY_UPDATE_JOB
-            else deferred_registry_update_record(
-                registry_path=keypoint_plan.registry,
-                analysis_zarrs=[target.analysis_zarr for target in planned_targets],
-                omitted_job_keys=(registry_job_key,),
-            )
+        deferred_registry_update=deferred_registry_update_record(
+            registry_path=keypoint_plan.registry,
+            analysis_zarrs=[target.analysis_zarr for target in planned_targets],
+            omitted_job_keys=(omitted_registry_job_key,),
         ),
     )
 
@@ -1502,7 +1432,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Submit a separate terminal job that removes planned NRS ROI "
-            "caches after registry success."
+            "caches after the output validation succeeds."
         ),
     )
     parser.add_argument(
@@ -1510,7 +1440,6 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_ROI_CACHE_CLEANUP_ROOT,
     )
-    add_registry_update_argument(parser)
     mode = parser.add_mutually_exclusive_group(required=True)
     parser.add_argument(
         "--submit-host",
@@ -1691,7 +1620,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             queue="short", ncores=1, mem_gb=4, walltime="1:00"
         ),
         roi_cache_bundles=tuple(bundle.to_json() for bundle in cache_bundle_plans),
-        registry_update=args.registry_update,
     )
     if args.apply:
         submit_host = str(args.submit_host or "").strip()

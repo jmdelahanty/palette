@@ -852,6 +852,17 @@ limit unless one is given, so they get the queue's default (120 minutes on
 H:MM` for long recordings: mask inference took 1,533 s on a 181k-frame
 recording.
 
+#### Registry update and ROI-cache cleanup
+
+The combined keypoint-and-mask planner submits no registry job. The registry
+has one writer, on the workstation: after a run validates, run one
+`fisheye.utils.registry_rescan --reconcile-step-status` over the plan's
+analysis Zarrs. The exact arguments are recorded in `plan.json` under
+`deferred_registry_update`. With `--cleanup-roi-caches-after-success` the
+cleanup job waits on the output validation (`analysis_validate`); a plan that
+switches validation off with `--no-analysis-validation` cannot also ask for
+cleanup.
+
 #### Crop stage before the combined planner
 
 The combined planner reads each target's crop-geometry run from the store when

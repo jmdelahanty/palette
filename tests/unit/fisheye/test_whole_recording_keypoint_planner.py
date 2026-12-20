@@ -553,28 +553,27 @@ def test_whole_recording_analysis_plan_forks_inference_and_joins_finalization(
         "mask_publish:target_0",
         "mask_publish:target_1",
     )
-    assert jobs["registry_finalize"].dependency.upstream_job_keys == (
-        "analysis_validate",
+    # No registry job: the registry has one writer, on the workstation.
+    assert "registry_finalize" not in jobs
+    assert not any("registry_finalize" in str(part) for job in jobs.values() for part in job.command)
+    assert plan.to_json()["deferred_registry_update"]["status"] == (
+        "deferred_to_workstation_rescan"
     )
     assert jobs["roi_cache_cleanup"].dependency.upstream_job_keys == (
-        "registry_finalize",
+        "analysis_validate",
     )
     assert plan.roi_cache_cleanup_job_key == "roi_cache_cleanup"
     assert "fisheye.cluster.whole_recording_analysis_cache_cleanup" in (
         jobs["roi_cache_cleanup"].command
     )
     assert jobs["roi_cache_cleanup"].metadata["destructive_cleanup"] is True
-    assert [job.job_key for job in plan.lsf_workflow.topological_jobs()][-3:] == [
+    assert [job.job_key for job in plan.lsf_workflow.topological_jobs()][-2:] == [
         "analysis_validate",
-        "registry_finalize",
         "roi_cache_cleanup",
     ]
     assert plan.analysis_validation_job_key == "analysis_validate"
     assert "fisheye.cluster.whole_recording_analysis_validate" in (
         jobs["analysis_validate"].command
-    )
-    assert "fisheye.cluster.whole_recording_analysis_registry_finalize" in (
-        jobs["registry_finalize"].command
     )
 
     inference_command = jobs["mask_infer:target_0"].command
@@ -721,7 +720,6 @@ def test_whole_recording_analysis_composes_cache_builds_into_both_inference_bran
         "keypoints",
         "subject_masks",
         "analysis_validation",
-        "registry",
         "cache_cleanup",
     ]
     assert plan.targets[0].roi_cache_manifest_sha256 is None
@@ -1135,57 +1133,51 @@ def _registry_update_plan(tmp_path: Path, monkeypatch, **kwargs):
     )
 
 
-def test_analysis_default_plan_bytes_are_unchanged(
+def test_analysis_plan_never_plans_a_registry_job(
     tmp_path: Path, monkeypatch
 ) -> None:
-    # Planned manifests hash absolute fixture paths, so no stable golden
-    # exists; default bytes were compared with the pre-option planner at a
-    # fixed path.  Here the explicit default must equal the implicit one.
     plan = _registry_update_plan(tmp_path, monkeypatch)
-    explicit = _registry_update_plan(tmp_path, monkeypatch, registry_update="job")
-    assert explicit.to_json() == plan.to_json()
-
-
-def test_analysis_registry_update_none_drops_only_the_registry_finalizer(
-    tmp_path: Path, monkeypatch
-) -> None:
-    default = _registry_update_plan(tmp_path, monkeypatch).to_json()
-    deferred_plan = _registry_update_plan(
-        tmp_path, monkeypatch, registry_update="none"
-    )
-    deferred = deferred_plan.to_json()
-
-    record = deferred.pop("deferred_registry_update")
+    document = plan.to_json()
+    keys = [job["job_key"] for job in document["lsf_workflow"]["jobs"]]
+    assert "registry_finalize" not in keys
+    assert "analysis_validate" in keys
+    record = document["deferred_registry_update"]
     assert record["registry_update"] == "none"
     assert record["status"] == "deferred_to_workstation_rescan"
     assert record["omitted_registry_job_keys"] == ["registry_finalize"]
     assert record["analysis_zarrs"] == [
-        target["analysis_zarr"] for target in default["targets"]
+        target["analysis_zarr"] for target in document["targets"]
     ]
     assert record["rescan_argv"][2] == "fisheye.utils.registry_rescan"
     assert "--reconcile-step-status" in record["rescan_argv"]
-    default_jobs = default.pop("lsf_workflow")
-    deferred_jobs = deferred.pop("lsf_workflow")
-    assert deferred == default
-    keys = [job["job_key"] for job in default_jobs["jobs"]]
-    assert "registry_finalize" in keys
-    assert "analysis_validate" in keys
-    assert [job["job_key"] for job in deferred_jobs["jobs"]] == [
-        key for key in keys if key != "registry_finalize"
-    ]
-    assert [job for job in deferred_jobs["jobs"]] == [
-        job for job in default_jobs["jobs"] if job["job_key"] != "registry_finalize"
-    ]
-    with pytest.raises(ValueError, match="registry_update"):
-        _registry_update_plan(tmp_path, monkeypatch, registry_update="later")
-    with pytest.raises(ValueError, match="ROI-cache cleanup"):
-        _registry_update_plan(
+    # The option that used to choose between a cluster job and no job is gone.
+    with pytest.raises(TypeError):
+        _registry_update_plan(tmp_path, monkeypatch, registry_update="job")
+
+
+def test_analysis_cache_cleanup_waits_on_the_plans_last_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def cleanup_job(**kwargs):
+        plan = _registry_update_plan(
             tmp_path,
             monkeypatch,
-            registry_update="none",
             cleanup_roi_caches=True,
             roi_cache_cleanup_allowed_root=tmp_path / "caches",
+            **kwargs,
         )
+        jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+        return jobs, jobs["roi_cache_cleanup"]
+
+    # Cleanup waits on the independent output validation; no registry job
+    # is planned.
+    jobs, cleanup = cleanup_job()
+    assert "registry_finalize" not in jobs
+    assert cleanup.dependency.upstream_job_keys == ("analysis_validate",)
+    assert cleanup.metadata["gated_on_job_key"] == "analysis_validate"
+    # Without the validation nothing would guard the deletion: refused.
+    with pytest.raises(ValueError, match="ROI-cache cleanup waits on the analysis validation"):
+        cleanup_job(validate_outputs=False)
 
 
 def _publication_worker_flags(command) -> dict[str, str]:
