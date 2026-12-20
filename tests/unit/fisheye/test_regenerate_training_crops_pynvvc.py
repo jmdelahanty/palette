@@ -29,6 +29,8 @@ from fisheye.training.sampled_training_acquisition_crop_materialization import (
     resolve_acquisition_crop_source,
 )
 from fisheye.training.training_crop_materialization_publication import (
+    add_sampled_acquisition_crops_to_training_store,
+    add_sampled_images_full_crops_to_training_store,
     create_sampled_acquisition_crop_training_artifact,
     create_sampled_images_full_training_crop_artifact,
     create_training_crop_artifact,
@@ -1190,6 +1192,176 @@ def test_acquisition_crop_artifact_uses_lossless_rows_and_explicit_fallback(
     )
     assert bound.binding["payload_digest"] == result["binding_digest"]
     assert not list(destination.parent.glob(f".{destination.name}.publish_tmp.*"))
+
+
+def _store_files_outside_crops(store: Path) -> dict[str, bytes]:
+    """Every file of the store except its crop runs and its root metadata."""
+
+    return {
+        str(path.relative_to(store)): path.read_bytes()
+        for path in sorted(store.rglob("*"))
+        if path.is_file()
+        and "crop_runs" not in path.relative_to(store).parts
+        and path.relative_to(store).as_posix() != "zarr.json"
+    }
+
+
+def _fake_acquisition_decoder(
+    _video_path: Path,
+    frame_indices: list[int],
+    *,
+    expected_shape_hw: tuple[int, int],
+    gpu_id: int,
+) -> tuple[dict[int, np.ndarray], dict[str, object]]:
+    assert frame_indices == [0] and expected_shape_hw == (384, 384)
+    return {0: np.full((384, 384), 17, dtype=np.uint8)}, {
+        "backend": "fake_exact_gop1",
+        "seek_count": 1,
+    }
+
+
+def test_acquisition_crops_are_added_to_the_reviewed_store_itself(
+    tmp_path: Path,
+) -> None:
+    store = _make_reviewed_sampled_images_full_base(tmp_path)
+    recording = _make_lossless_acquisition_crop_source(tmp_path)
+    scratch = tmp_path / "node-local" / "in-store"
+    scratch.mkdir(parents=True)
+    before = _store_files_outside_crops(store)
+
+    result = add_sampled_acquisition_crops_to_training_store(
+        training_zarr=store,
+        run_id="reviewed_acquisition_384",
+        refined_run_id="reviewed",
+        scratch_root=scratch,
+        recording_dir=recording,
+        gpu_id=2,
+        decoder=_fake_acquisition_decoder,
+    )
+
+    # One store: the crops are in the store that was reviewed, and no second
+    # store appeared beside it.
+    assert result["status"] == "complete"
+    assert result["destination"] == str(store.resolve())
+    assert sorted(path.name for path in tmp_path.glob("*.zarr")) == [store.name]
+    assert not list(tmp_path.glob(".*publish_tmp*"))
+    assert result["row_count"] == 3 and result["roi_shape"] == [384, 384]
+    assert result["materialization"]["acquisition_crop_video_rows"] == 1
+    assert result["materialization"]["sampled_images_full_fallback_rows"] == 2
+    assert result["detect_run"] == "detected"
+    assert result["refined_detect_run"] == "reviewed"
+
+    root = zarr.open_group(str(store), mode="r", use_consolidated=True)
+    run = root["crop_runs/reviewed_acquisition_384"]
+    assert run.attrs["training_materialization_provider"] == (
+        SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
+    )
+    assert run.attrs["stage_selector_eligible"] is False
+    np.testing.assert_array_equal(run["pixel_source_codes"][:], [0, 1, 1])
+    np.testing.assert_array_equal(run["roi_images"][0], 17)
+    # The crop run records the store it lives in, not a scratch copy.
+    for attr in ("latest", "latest_complete", "authoritative_run"):
+        assert attr not in root["crop_runs"].attrs
+
+    # The store binds the crops to the review they were cut from.
+    bound = bind_training_dataset_composition(
+        store,
+        crop_run_id="reviewed_acquisition_384",
+        detect_run_id="detected",
+        refined_run_id="reviewed",
+    )
+    assert bound.binding["payload_digest"] == result["composition_digest"]
+    assert bound.crop.binding["payload_digest"] == result["binding_digest"]
+    assert len(result["source_detect_review_status_digest"]) == 64
+
+    # Frames, boxes, review and decisions are byte for byte what they were.
+    assert _store_files_outside_crops(store) == before
+    # Nothing is left on node scratch.
+    assert list(scratch.iterdir()) == []
+
+
+def test_sampled_images_full_crops_are_added_to_the_reviewed_store_itself(
+    tmp_path: Path,
+) -> None:
+    store = _make_reviewed_sampled_images_full_base(tmp_path)
+    scratch = tmp_path / "node-local" / "in-store-full"
+    scratch.mkdir(parents=True)
+    before = _store_files_outside_crops(store)
+
+    result = add_sampled_images_full_crops_to_training_store(
+        training_zarr=store,
+        run_id="reviewed_4px",
+        refined_run_id="reviewed",
+        scratch_root=scratch,
+        roi_size_wh=(4, 4),
+    )
+
+    assert result["status"] == "complete" and result["row_count"] == 3
+    root = zarr.open_group(str(store), mode="r", use_consolidated=True)
+    run = root["crop_runs/reviewed_4px"]
+    assert run.attrs["training_materialization_provider"] == (
+        SAMPLED_TRAINING_IMAGES_FULL_MATERIALIZATION_PROVIDER
+    )
+    np.testing.assert_array_equal(run["instance_key"][:], [101, 102, 103])
+    assert sorted(path.name for path in tmp_path.glob("*.zarr")) == [store.name]
+    assert _store_files_outside_crops(store) == before
+
+
+def test_a_second_crop_run_of_the_same_name_is_refused(tmp_path: Path) -> None:
+    store = _make_reviewed_sampled_images_full_base(tmp_path)
+    scratch = tmp_path / "node-local" / "twice"
+    scratch.mkdir(parents=True)
+    arguments = dict(
+        training_zarr=store, run_id="reviewed_4px", refined_run_id="reviewed",
+        scratch_root=scratch, roi_size_wh=(4, 4),
+    )
+    add_sampled_images_full_crops_to_training_store(**arguments)
+    with pytest.raises(FileExistsError, match="Training crop run already exists"):
+        add_sampled_images_full_crops_to_training_store(**arguments)
+
+
+def test_crops_are_not_published_when_the_review_moved_during_the_build(
+    tmp_path: Path,
+) -> None:
+    store = _make_reviewed_sampled_images_full_base(tmp_path)
+    recording = _make_lossless_acquisition_crop_source(tmp_path)
+    scratch = tmp_path / "node-local" / "moved"
+    scratch.mkdir(parents=True)
+
+    def decoder_while_the_review_is_reopened(*args, **kwargs):
+        # A reviewer reopens the store's review while the job is decoding.
+        root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
+        status = dict(root["refined_detect_runs/reviewed"].attrs["detect_review_status"])
+        status["state"] = "needs_review"
+        root["refined_detect_runs/reviewed"].attrs["detect_review_status"] = status
+        return _fake_acquisition_decoder(*args, **kwargs)
+
+    with pytest.raises(Exception, match="approved|changed while its crops"):
+        add_sampled_acquisition_crops_to_training_store(
+            training_zarr=store,
+            run_id="reviewed_acquisition_384",
+            refined_run_id="reviewed",
+            scratch_root=scratch,
+            recording_dir=recording,
+            decoder=decoder_while_the_review_is_reopened,
+        )
+    assert not (store / "crop_runs" / "reviewed_acquisition_384").exists()
+    assert list(scratch.iterdir()) == []
+
+
+def test_an_unreviewed_store_gets_no_crops(tmp_path: Path) -> None:
+    store = _make_reviewed_sampled_images_full_base(tmp_path)
+    root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
+    del root["refined_detect_runs/reviewed"].attrs["source_detect_run"]
+    scratch = tmp_path / "node-local" / "unbound"
+    scratch.mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="must bind one source_detect_run"):
+        add_sampled_images_full_crops_to_training_store(
+            training_zarr=store, run_id="reviewed_4px", refined_run_id="reviewed",
+            scratch_root=scratch, roi_size_wh=(4, 4),
+        )
+    assert not (store / "crop_runs").exists()
 
 
 def test_acquisition_crop_artifact_can_forbid_fallback_rows(tmp_path: Path) -> None:
