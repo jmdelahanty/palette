@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Sequence
 
 from fisheye.training.training_crop_materialization_publication import (
+    add_sampled_acquisition_crops_to_training_store,
+    add_sampled_images_full_crops_to_training_store,
     create_sampled_acquisition_crop_training_artifact,
     create_sampled_images_full_training_crop_artifact,
     create_training_crop_artifact,
@@ -47,9 +49,10 @@ def _parser() -> argparse.ArgumentParser:
         "--sampled-images-full",
         action="store_true",
         help=(
-            "Materialize reviewed positive detections from the copied "
-            "raw_video/images_full surface. Requires --create-artifact and "
-            "--refined-detect-run."
+            "Materialize reviewed positive detections from the store's own "
+            "raw_video/images_full surface. Requires --refined-detect-run. "
+            "The crop run is added to the destination store itself; with "
+            "--create-artifact it is published as a separate copy instead."
         ),
     )
     provider.add_argument(
@@ -58,7 +61,9 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Use native lossless acquisition crop-video pixels, with an "
             "explicit reviewed full-frame fallback where required. Requires "
-            "--create-artifact, --recording-dir, and --refined-detect-run."
+            "--recording-dir and --refined-detect-run. The crop run is added "
+            "to the destination store itself; with --create-artifact it is "
+            "published as a separate copy instead."
         ),
     )
     parser.add_argument(
@@ -114,10 +119,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--create-artifact and --base-training-zarr must be supplied together."
         )
     if args.sampled_images_full:
-        if not args.create_artifact:
-            raise SystemExit(
-                "--sampled-images-full requires --create-artifact and publishes a new whole artifact."
-            )
         if args.refined_detect_run is None:
             raise SystemExit("--sampled-images-full requires --refined-detect-run.")
         if args.source_zarr is not None or args.source_crop_run is not None:
@@ -129,6 +130,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise SystemExit(
                 "--sampled-images-full always materializes the complete reviewed positive rowset."
             )
+        if not args.create_artifact:
+            # The destination is the reviewed store; the crops go into it.
+            result = add_sampled_images_full_crops_to_training_store(
+                training_zarr=args.destination,
+                run_id=args.run_id,
+                refined_run_id=args.refined_detect_run,
+                scratch_root=args.scratch_root,
+                roi_size_wh=(int(args.roi_size), int(args.roi_size)),
+                copy_backend=args.copy_backend,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         result = create_sampled_images_full_training_crop_artifact(
             destination=args.destination,
             base_training_zarr=args.base_training_zarr,
@@ -141,8 +154,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     if args.acquisition_crop_video:
-        if not args.create_artifact:
-            raise SystemExit("--acquisition-crop-video requires --create-artifact.")
         if args.refined_detect_run is None or args.recording_dir is None:
             raise SystemExit(
                 "--acquisition-crop-video requires --refined-detect-run and --recording-dir."
@@ -156,6 +167,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise SystemExit(
                 "--acquisition-crop-video always materializes the complete reviewed rowset."
             )
+        if not args.create_artifact:
+            # The destination is the reviewed store; the crops go into it.
+            result = add_sampled_acquisition_crops_to_training_store(
+                training_zarr=args.destination,
+                run_id=args.run_id,
+                refined_run_id=args.refined_detect_run,
+                scratch_root=args.scratch_root,
+                recording_dir=args.recording_dir,
+                crop_video_path=args.crop_video_path,
+                crop_metadata_path=args.crop_metadata_path,
+                crop_summary_path=args.crop_summary_path,
+                gpu_id=args.gpu_id,
+                allow_full_frame_fallback=not args.forbid_full_frame_fallback,
+                copy_backend=args.copy_backend,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         result = create_sampled_acquisition_crop_training_artifact(
             destination=args.destination,
             base_training_zarr=args.base_training_zarr,
