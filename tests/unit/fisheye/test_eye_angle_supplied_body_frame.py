@@ -13,6 +13,8 @@ import numpy as np
 import pytest
 
 from fisheye.analysis import eye_angle_analysis as mod
+from fisheye.pose.body_frame import compute_keypoint_body_frame
+from fisheye.shared.heading_convention import wrap_delta_degrees
 from tests.unit.fisheye import numeric_golden
 
 KEYPOINT_INDICES = {"swim_bladder": 0, "eye_left": 1, "eye_right": 2}
@@ -92,7 +94,7 @@ def test_process_chunk_outputs_are_preserved() -> None:
 
 
 def _keypoint_frame(keypoints, success):
-    return mod.compute_keypoint_body_frame(
+    return compute_keypoint_body_frame(
         keypoints, keypoint_indices=KEYPOINT_INDICES, detection_success=success
     )
 
@@ -178,7 +180,7 @@ def test_invalid_supplied_rows_fall_back_to_keypoint_frame() -> None:
     # major-axis angle away from the half-plane flip moves by -4 degrees.
     compared = use_supplied & frame.valid
     np.testing.assert_allclose(
-        mod.wrap_delta_degrees(result.heading_deg[compared] - baseline.heading_deg[compared]),
+        wrap_delta_degrees(result.heading_deg[compared] - baseline.heading_deg[compared]),
         4.0,
         atol=1e-3,
     )
