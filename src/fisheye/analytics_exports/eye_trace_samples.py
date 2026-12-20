@@ -23,6 +23,8 @@ from fisheye.analysis.eye_angle_io import (
     EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
     EyeAngleIOError,
     catalog_eye_angle_series,
+    eye_angle_median_procedure,
+    load_eye_angle_median_rows,
     load_eye_angle_series_rows,
     resolve_eye_angle_run,
     resolve_completed_ineligible_eye_angle_run,
@@ -36,13 +38,15 @@ from fisheye.analysis.eye_angle_schema import (
 )
 from fisheye.analytics_exports.arrow_contracts import (
     ARROW_TABLE_CONTRACTS,
+    EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1,
     arrow_contract_envelope,
     exact_arrow_schema,
-    validate_arrow_schema,
+    validate_arrow_schema_against,
 )
 from fisheye.analytics_exports.capabilities import resolve_capabilities
 from fisheye.analytics_exports.contracts import (
     EYE_TRACE_SAMPLES_TABLE,
+    EYE_TRACE_SAMPLES_TABLE_CONTRACT_V1,
     EXPORT_SCHEMA_ID,
     EXPORT_SCHEMA_VERSION,
     TABLE_CONTRACTS,
@@ -70,15 +74,25 @@ from fisheye.shared.zarr.manifest_digest import (
 from fisheye.shared.zarr_io import open_zarr_root
 
 EYE_TRACE_EXPORT_SCHEMA_ID = "palette.analytics_export.eye_trace_samples"
-EYE_TRACE_EXPORT_SCHEMA_VERSION = 1
+# Version 2 adds the median-filtered columns (null for sources without a
+# stored median filter) and the per-source median procedure.  Version-1
+# exports are not written any more and do not validate under this module.
+EYE_TRACE_EXPORT_SCHEMA_VERSION = 2
 EYE_TRACE_SOURCE_BINDING_SCHEMA_ID = "palette.eye_trace.source_binding"
-EYE_TRACE_SOURCE_BINDING_SCHEMA_VERSION = 1
+EYE_TRACE_SOURCE_BINDING_SCHEMA_VERSION = 2
 EYE_TRACE_PROJECTION_SCHEMA_ID = "palette.eye_trace.projection"
-EYE_TRACE_PROJECTION_SCHEMA_VERSION = 1
+EYE_TRACE_PROJECTION_SCHEMA_VERSION = 2
 EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_ID = "palette.eye_trace.projected_payload"
-EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_VERSION = 1
+EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_VERSION = 2
 EYE_TRACE_PARQUET_POLICY_SCHEMA_ID = "palette.eye_trace.parquet_policy"
-EYE_TRACE_PARQUET_POLICY_SCHEMA_VERSION = 1
+# 2: dictionary_columns include the version-2 median procedure digest column.
+EYE_TRACE_PARQUET_POLICY_SCHEMA_VERSION = 2
+# Versions this module validates.  Only the current version is written.
+EYE_TRACE_EXPORT_SCHEMA_VERSION_V1 = 1
+EYE_TRACE_EXPORT_READABLE_SCHEMA_VERSIONS = (
+    EYE_TRACE_EXPORT_SCHEMA_VERSION_V1,
+    EYE_TRACE_EXPORT_SCHEMA_VERSION,
+)
 
 EYE_TRACE_ANGLE_CHANNELS = (
     "left_eye_angle_deg",
@@ -94,6 +108,16 @@ EYE_TRACE_ANGLE_CHANNELS = (
     "mean_eye_vergence_gaze_deg",
     "mean_eye_vergence_gaze_deg_smoothed",
 )
+# Median counterparts of the exported ``_smoothed`` columns, read from
+# ``frame_angles_median`` through ``median_channel_index``.
+EYE_TRACE_MEDIAN_CHANNELS = (
+    "left_eye_angle_deg_median",
+    "right_eye_angle_deg_median",
+    "vergence_eye_angle_deg_median",
+    "left_gaze_signed_deg_median",
+    "right_gaze_signed_deg_median",
+    "mean_eye_vergence_gaze_deg_median",
+)
 EYE_TRACE_QA_CHANNELS = (
     "valid_frame",
     "major_axis_marginal",
@@ -106,6 +130,7 @@ EYE_TRACE_SCIENTIFIC_DTYPES = {
     "valid_frame": "bool",
     "major_axis_marginal": "bool",
     "reason_codes": "uint16",
+    **{name: "nullable_float32" for name in EYE_TRACE_MEDIAN_CHANNELS},
 }
 _NUMPY_DTYPES = {
     "int64": np.dtype("<i8"),
@@ -137,6 +162,7 @@ _SOURCE_BINDING_FIELDS = {
     "selection_snapshot",
     "completion_snapshot",
     "manifest_digests",
+    "median_filter",
     "payload_sha256",
 }
 _SELECTION_SNAPSHOT_FIELDS = {
@@ -162,6 +188,127 @@ _PROJECTED_PAYLOAD_FIELDS = {
     "payload_sha256",
 }
 _SHA256_LENGTH = 64
+
+# ---------------------------------------------------------------------------
+# Frozen eye-trace export version 1 (read and validate only; never written).
+# Literal copies of the pre-median definitions at c989efcef.
+# ---------------------------------------------------------------------------
+_V1_ANGLE_CHANNELS = (
+    "left_eye_angle_deg",
+    "right_eye_angle_deg",
+    "vergence_eye_angle_deg",
+    "left_eye_angle_deg_smoothed",
+    "right_eye_angle_deg_smoothed",
+    "vergence_eye_angle_deg_smoothed",
+    "left_gaze_signed_deg",
+    "right_gaze_signed_deg",
+    "left_gaze_signed_deg_smoothed",
+    "right_gaze_signed_deg_smoothed",
+    "mean_eye_vergence_gaze_deg",
+    "mean_eye_vergence_gaze_deg_smoothed",
+)
+_V1_QA_CHANNELS = ("valid_frame", "major_axis_marginal", "reason_codes")
+_V1_SCIENTIFIC_DTYPES = {
+    "source_acquisition_frame_index": "int64",
+    "time_seconds": "float32",
+    **{name: "float32" for name in _V1_ANGLE_CHANNELS},
+    "valid_frame": "bool",
+    "major_axis_marginal": "bool",
+    "reason_codes": "uint16",
+}
+_V1_SOURCE_BINDING_FIELDS = {
+    "schema_id",
+    "schema_version",
+    "stage_id",
+    "recording_id",
+    "zarr_path",
+    "run_name",
+    "run_path",
+    "source_schema_id",
+    "source_schema_version",
+    "source_layout",
+    "source_method",
+    "source_method_version",
+    "frame_count",
+    "selection_snapshot",
+    "completion_snapshot",
+    "manifest_digests",
+    "payload_sha256",
+}
+
+
+def _eye_trace_projection_contract_v1() -> dict[str, Any]:
+    source_paths = {
+        "source_acquisition_frame_index": "implicit_camera_frame_axis",
+        "time_seconds": "support/frame_time_seconds",
+        **{name: f"frame_angles/{name}" for name in _V1_ANGLE_CHANNELS},
+        **{name: f"frame_qa/{name}" for name in _V1_QA_CHANNELS},
+    }
+    payload: dict[str, Any] = {
+        "schema_id": EYE_TRACE_PROJECTION_SCHEMA_ID,
+        "schema_version": 1,
+        "table_name": EYE_TRACE_SAMPLES_TABLE,
+        "row_axis": "camera_frame",
+        "angle_channels": list(_V1_ANGLE_CHANNELS),
+        "qa_channels": list(_V1_QA_CHANNELS),
+        "scientific_dtypes": dict(_V1_SCIENTIFIC_DTYPES),
+        "source_logical_paths": source_paths,
+        "arrow_schema_sha256": EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1.payload_sha256,
+        "invalid_float_semantics": "source_ieee_nan_not_arrow_null",
+    }
+    return {**payload, "payload_sha256": canonical_json_sha256(payload)}
+
+
+def _eye_trace_parquet_policy_v1(*, row_group_rows: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema_id": EYE_TRACE_PARQUET_POLICY_SCHEMA_ID,
+        "schema_version": 1,
+        "compression": "zstd",
+        "compression_level": 3,
+        "row_group_rows": row_group_rows,
+        "part_policy": "one_part_per_recording",
+        "dictionary_columns": [
+            field.name
+            for field in EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1.fields
+            if field.arrow_type == "string"
+        ],
+    }
+    return {**payload, "payload_sha256": canonical_json_sha256(payload)}
+
+
+class _VersionRules:
+    """What one eye-trace export version declares, for validation."""
+
+    def __init__(self, version: int) -> None:
+        if version == EYE_TRACE_EXPORT_SCHEMA_VERSION_V1:
+            self.source_binding_version = 1
+            self.source_binding_fields = _V1_SOURCE_BINDING_FIELDS
+            self.projection = _eye_trace_projection_contract_v1()
+            self.projected_payload_version = 1
+            self.scientific_dtypes = _V1_SCIENTIFIC_DTYPES
+            self.arrow_contract = EYE_TRACE_SAMPLES_ARROW_CONTRACT_V1
+            self.table_contract = EYE_TRACE_SAMPLES_TABLE_CONTRACT_V1.to_dict()
+            self.median_columns = False
+        elif version == EYE_TRACE_EXPORT_SCHEMA_VERSION:
+            self.source_binding_version = EYE_TRACE_SOURCE_BINDING_SCHEMA_VERSION
+            self.source_binding_fields = _SOURCE_BINDING_FIELDS
+            self.projection = eye_trace_projection_contract()
+            self.projected_payload_version = EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_VERSION
+            self.scientific_dtypes = EYE_TRACE_SCIENTIFIC_DTYPES
+            self.arrow_contract = ARROW_TABLE_CONTRACTS[EYE_TRACE_SAMPLES_TABLE]
+            self.table_contract = TABLE_CONTRACTS[EYE_TRACE_SAMPLES_TABLE].to_dict()
+            self.median_columns = True
+        else:
+            raise ValueError(
+                f"Eye-trace export schema version {version!r} is not supported "
+                f"(readable: {list(EYE_TRACE_EXPORT_READABLE_SCHEMA_VERSIONS)})."
+            )
+        self.version = version
+
+    def parquet_policy(self, *, row_group_rows: Any) -> dict[str, Any]:
+        if self.version == EYE_TRACE_EXPORT_SCHEMA_VERSION_V1:
+            return _eye_trace_parquet_policy_v1(row_group_rows=row_group_rows)
+        return eye_trace_parquet_policy(row_group_rows=row_group_rows)
 
 
 def _recording_id(path: Path) -> str:
@@ -201,6 +348,10 @@ def eye_trace_projection_contract() -> dict[str, Any]:
         "time_seconds": "support/frame_time_seconds",
         **{name: f"frame_angles/{name}" for name in EYE_TRACE_ANGLE_CHANNELS},
         **{name: f"frame_qa/{name}" for name in EYE_TRACE_QA_CHANNELS},
+        **{
+            name: f"frame_angles_median/{name} via median_channel_index"
+            for name in EYE_TRACE_MEDIAN_CHANNELS
+        },
     }
     payload: dict[str, Any] = {
         "schema_id": EYE_TRACE_PROJECTION_SCHEMA_ID,
@@ -213,6 +364,17 @@ def eye_trace_projection_contract() -> dict[str, Any]:
         "source_logical_paths": source_paths,
         "arrow_schema_sha256": arrow_contract.payload_sha256,
         "invalid_float_semantics": "source_ieee_nan_not_arrow_null",
+        "median_channels": list(EYE_TRACE_MEDIAN_CHANNELS),
+        "median_null_semantics": (
+            "every median column is Arrow null on every row of a source whose run "
+            "stores no median filter (eye_angle_analysis.v5); otherwise values follow "
+            "the source IEEE NaN rule"
+        ),
+        "median_procedure_columns": [
+            "source_eye_angle_median_filter_sha256",
+            "source_eye_angle_median_window_ms",
+            "source_eye_angle_median_window_frames",
+        ],
     }
     return {**payload, "payload_sha256": canonical_json_sha256(payload)}
 
@@ -322,6 +484,10 @@ def _source_binding(
             "selector_eligible": attrs.get("stage_selector_eligible"),
         },
         "manifest_digests": manifest_digests,
+        # The run's recorded median-filter procedure, or None (v5 sources).
+        "median_filter": eye_angle_median_procedure(
+            root, run_name=resolved_name, authority_profile_id=authority_profile_id
+        ),
     }
     return {**payload, "payload_sha256": canonical_json_sha256(payload)}
 
@@ -352,13 +518,27 @@ def bind_eye_trace_source(
 
 
 class _ProjectedPayloadHasher:
-    def __init__(self) -> None:
-        self._hashers = {name: hashlib.sha256() for name in EYE_TRACE_SCIENTIFIC_DTYPES}
+    def __init__(
+        self,
+        *,
+        dtypes: Mapping[str, str] | None = None,
+        schema_version: int = EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_VERSION,
+    ) -> None:
+        self._dtypes = dict(EYE_TRACE_SCIENTIFIC_DTYPES if dtypes is None else dtypes)
+        self._schema_version = schema_version
+        self._hashers = {name: hashlib.sha256() for name in self._dtypes}
+        # Nullable columns hash their presence stream separately, so the
+        # digest is independent of batch boundaries.
+        self._presence = {
+            name: hashlib.sha256()
+            for name, dtype_name in self._dtypes.items()
+            if dtype_name == "nullable_float32"
+        }
         self.row_count = 0
 
     def update(self, columns: Mapping[str, np.ndarray]) -> None:
-        missing = set(EYE_TRACE_SCIENTIFIC_DTYPES) - set(columns)
-        unexpected = set(columns) - set(EYE_TRACE_SCIENTIFIC_DTYPES)
+        missing = set(self._dtypes) - set(columns)
+        unexpected = set(columns) - set(self._dtypes)
         if missing or unexpected:
             raise ValueError(
                 f"Eye-trace payload column set differs: missing={sorted(missing)}, "
@@ -368,7 +548,12 @@ class _ProjectedPayloadHasher:
         if len(lengths) != 1:
             raise ValueError("Eye-trace projected columns have unequal row counts.")
         count = lengths.pop()
-        for name, dtype_name in EYE_TRACE_SCIENTIFIC_DTYPES.items():
+        for name, dtype_name in self._dtypes.items():
+            if dtype_name == "nullable_float32":
+                present, values = _nullable_float32(columns[name], count=count, name=name)
+                self._presence[name].update(present.astype("u1").tobytes(order="C"))
+                self._hashers[name].update(np.ascontiguousarray(values).tobytes(order="C"))
+                continue
             dtype = _NUMPY_DTYPES[dtype_name]
             values = np.asarray(columns[name])
             if values.ndim != 1 or int(values.shape[0]) != count:
@@ -383,14 +568,58 @@ class _ProjectedPayloadHasher:
     def finish(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema_id": EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_ID,
-            "schema_version": EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_VERSION,
+            "schema_version": self._schema_version,
             "row_count": self.row_count,
             "column_sha256": {
-                name: self._hashers[name].hexdigest()
-                for name in EYE_TRACE_SCIENTIFIC_DTYPES
+                name: (
+                    hashlib.sha256(
+                        (
+                            self._presence[name].hexdigest()
+                            + self._hashers[name].hexdigest()
+                        ).encode("ascii")
+                    ).hexdigest()
+                    if name in self._presence
+                    else self._hashers[name].hexdigest()
+                )
+                for name in self._dtypes
             },
         }
         return {**payload, "payload_sha256": canonical_json_sha256(payload)}
+
+
+def _nullable_float32(value: Any, *, count: int, name: str) -> tuple[np.ndarray, np.ndarray]:
+    """Return (present mask, little-endian float32 values with NaN at nulls)."""
+
+    items = list(value) if not isinstance(value, np.ndarray) else None
+    if items is None:
+        values = np.asarray(value)
+        if values.ndim != 1 or int(values.shape[0]) != count:
+            raise ValueError(f"{name}: projected eye-trace column must be 1D.")
+        return np.ones(count, dtype=bool), values.astype("<f4", copy=False)
+    if len(items) != count:
+        raise ValueError(f"{name}: projected eye-trace column must be 1D.")
+    present = np.asarray([item is not None for item in items], dtype=bool)
+    values = np.asarray(
+        [np.nan if item is None else item for item in items], dtype="<f4"
+    )
+    return present, values
+
+
+def _decoded_columns(
+    table: Mapping[str, list[Any]], dtypes: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Decoded Parquet columns in the hasher's representation."""
+
+    return {
+        name: (
+            table[name]
+            if dtype_name == "nullable_float32"
+            else np.asarray(table[name], dtype=_NUMPY_DTYPES[dtype_name])
+        )
+        for name, dtype_name in (
+            EYE_TRACE_SCIENTIFIC_DTYPES if dtypes is None else dtypes
+        ).items()
+    }
 
 
 def _footer_metadata() -> dict[bytes, bytes]:
@@ -466,6 +695,23 @@ def eye_trace_constant_values(
         "source_eye_angle_method_version": source_binding["source_method_version"],
         "source_binding_sha256": binding_sha,
         "projection_contract_sha256": projection_sha,
+        **_median_constant_values(source_binding.get("median_filter")),
+    }
+
+
+def _median_constant_values(median_filter: Any) -> dict[str, Any]:
+    if median_filter is None:
+        return {
+            "source_eye_angle_median_filter_sha256": None,
+            "source_eye_angle_median_window_ms": None,
+            "source_eye_angle_median_window_frames": None,
+        }
+    if not isinstance(median_filter, Mapping):
+        raise ValueError("Eye-trace source median filter must be an object or null.")
+    return {
+        "source_eye_angle_median_filter_sha256": canonical_json_sha256(dict(median_filter)),
+        "source_eye_angle_median_window_ms": float(median_filter["window_ms"]),
+        "source_eye_angle_median_window_frames": int(median_filter["window_frames"]),
     }
 
 
@@ -492,7 +738,12 @@ def _arrow_batch(
     arrays = []
     for field in schema:
         if field.name in columns:
-            arrays.append(pa.array(columns[field.name], type=field.type))
+            value = columns[field.name]
+            if field.name in EYE_TRACE_MEDIAN_CHANNELS:
+                present, numeric = _nullable_float32(value, count=count, name=field.name)
+                arrays.append(pa.array(numeric, type=field.type, mask=~present))
+            else:
+                arrays.append(pa.array(value, type=field.type))
         else:
             arrays.append(pa.array([constants[field.name]] * count, type=field.type))
     return pa.Table.from_arrays(arrays, schema=schema)
@@ -535,6 +786,27 @@ def iter_projected_eye_trace_batches(
             authority_profile_id=authority_profile_id,
         )
         columns = _batch_columns(window)
+        median = load_eye_angle_median_rows(
+            root,
+            run_name=str(source_binding["run_name"]),
+            start_row=start,
+            stop_row=stop,
+            median_channels=EYE_TRACE_MEDIAN_CHANNELS,
+            authority_profile_id=authority_profile_id,
+        )
+        if median.available != (source_binding.get("median_filter") is not None) or (
+            median.available and median.procedure != source_binding["median_filter"]
+        ):
+            raise ValueError(
+                "Eye-trace median arrays differ from the source binding's median "
+                "procedure."
+            )
+        for name in EYE_TRACE_MEDIAN_CHANNELS:
+            columns[name] = (
+                np.asarray(median.values[name], dtype=np.float32)
+                if median.available
+                else [None] * (stop - start)
+            )
         expected_frames = np.arange(start, stop, dtype=np.int64)
         if not np.array_equal(
             columns["source_acquisition_frame_index"], expected_frames
@@ -614,16 +886,24 @@ def _validate_eye_trace_envelope(payload: Mapping[str, Any]) -> Mapping[str, Any
         raise ValueError("Eye-trace export envelope has an unexpected field set.")
     if envelope.get("schema_id") != EYE_TRACE_EXPORT_SCHEMA_ID:
         raise ValueError("Eye-trace export schema ID is invalid.")
-    if envelope.get("schema_version") != EYE_TRACE_EXPORT_SCHEMA_VERSION:
+    declared_version = envelope.get("schema_version")
+    if (
+        type(declared_version) is not int
+        or declared_version not in EYE_TRACE_EXPORT_READABLE_SCHEMA_VERSIONS
+    ):
         raise ValueError("Eye-trace export schema version is invalid.")
+    rules = _VersionRules(declared_version)
     body = {key: envelope[key] for key in required - {"payload_sha256"}}
     if envelope.get("payload_sha256") != canonical_json_sha256(body):
         raise ValueError("Eye-trace export envelope digest is invalid.")
     projection = envelope["projection_contract"]
-    if projection != eye_trace_projection_contract():
-        raise ValueError("Eye-trace projection differs from the installed contract.")
+    if projection != rules.projection:
+        raise ValueError(
+            "Eye-trace projection differs from the installed contract of its "
+            f"declared version {declared_version}."
+        )
     source = envelope["source_binding"]
-    if not isinstance(source, Mapping) or set(source) != _SOURCE_BINDING_FIELDS:
+    if not isinstance(source, Mapping) or set(source) != rules.source_binding_fields:
         raise ValueError("Eye-trace source binding is invalid.")
     source_body = dict(source)
     source_digest = source_body.pop("payload_sha256", None)
@@ -631,7 +911,7 @@ def _validate_eye_trace_envelope(payload: Mapping[str, Any]) -> Mapping[str, Any
         raise ValueError("Eye-trace source-binding digest is invalid.")
     if source_body.get("schema_id") != EYE_TRACE_SOURCE_BINDING_SCHEMA_ID:
         raise ValueError("Eye-trace source-binding schema ID is invalid.")
-    if source_body.get("schema_version") != EYE_TRACE_SOURCE_BINDING_SCHEMA_VERSION:
+    if source_body.get("schema_version") != rules.source_binding_version:
         raise ValueError("Eye-trace source-binding schema version is invalid.")
     if source_body.get("stage_id") != "eye_angles":
         raise ValueError("Eye-trace source stage is invalid.")
@@ -693,6 +973,13 @@ def _validate_eye_trace_envelope(payload: Mapping[str, Any]) -> Mapping[str, Any
     expected_eligible = selection.get("mode") == "explicit_run"
     if completion.get("selector_eligible") is not expected_eligible:
         raise ValueError("Eye-trace source lifecycle differs from its selection mode.")
+    median_filter = source_body.get("median_filter")
+    if median_filter is not None and (
+        not isinstance(median_filter, Mapping)
+        or type(median_filter.get("window_frames")) is not int
+        or type(median_filter.get("window_ms")) is not float
+    ):
+        raise ValueError("Eye-trace source median-filter procedure is invalid.")
     manifest_digests = source_body.get("manifest_digests")
     if (
         not isinstance(manifest_digests, Mapping)
@@ -714,17 +1001,14 @@ def _validate_eye_trace_envelope(payload: Mapping[str, Any]) -> Mapping[str, Any
         raise ValueError("Eye-trace projected-payload digest is invalid.")
     if projected_body.get("schema_id") != EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_ID:
         raise ValueError("Eye-trace projected-payload schema ID is invalid.")
-    if (
-        projected_body.get("schema_version")
-        != EYE_TRACE_PROJECTED_PAYLOAD_SCHEMA_VERSION
-    ):
+    if projected_body.get("schema_version") != rules.projected_payload_version:
         raise ValueError("Eye-trace projected-payload schema version is invalid.")
     if (
         type(projected_body.get("row_count")) is not int
         or projected_body["row_count"] < 0
     ):
         raise ValueError("Eye-trace projected-payload row count is invalid.")
-    if set(projected_body.get("column_sha256", {})) != set(EYE_TRACE_SCIENTIFIC_DTYPES):
+    if set(projected_body.get("column_sha256", {})) != set(rules.scientific_dtypes):
         raise ValueError("Eye-trace projected-payload column inventory is invalid.")
     for digest in projected_body["column_sha256"].values():
         _sha256_text(digest, label="projected column digest")
@@ -735,9 +1019,9 @@ def _validate_eye_trace_envelope(payload: Mapping[str, Any]) -> Mapping[str, Any
     policy_digest = policy_body.pop("payload_sha256", None)
     if policy_digest != canonical_json_sha256(policy_body):
         raise ValueError("Eye-trace Parquet-policy digest is invalid.")
-    expected_policy = eye_trace_parquet_policy(
-        row_group_rows=policy_body.get("row_group_rows")
-    )
+    if type(policy_body.get("row_group_rows")) is not int or policy_body["row_group_rows"] <= 0:
+        raise ValueError("Eye-trace Parquet policy row_group_rows is invalid.")
+    expected_policy = rules.parquet_policy(row_group_rows=policy_body["row_group_rows"])
     if dict(policy) != expected_policy:
         raise ValueError(
             "Eye-trace Parquet policy differs from the installed contract."
@@ -754,6 +1038,18 @@ def validate_eye_trace_export_payload(
     import pyarrow.parquet as pq
 
     envelope = _validate_eye_trace_envelope(payload)
+    rules = _VersionRules(int(envelope["schema_version"]))
+    # The manifest's table and Arrow contracts must be the ones of the
+    # declared eye-trace version (no version-1 envelope over a v2 table, etc.).
+    declared_table = (payload.get("table_contracts") or {}).get(EYE_TRACE_SAMPLES_TABLE)
+    declared_arrow = (
+        (payload.get("arrow_schema_contracts") or {}).get("exact_tables") or {}
+    ).get(EYE_TRACE_SAMPLES_TABLE)
+    if declared_table != rules.table_contract or declared_arrow != rules.arrow_contract.to_dict():
+        raise ValueError(
+            "Eye-trace table/Arrow contracts do not match the declared export "
+            f"version {rules.version}."
+        )
     parts = manifest_selected_part_files_from_payload(
         export_root,
         payload,
@@ -765,16 +1061,16 @@ def validate_eye_trace_export_payload(
     source = envelope["source_binding"]
     projection = envelope["projection_contract"]
     assert isinstance(source, Mapping) and isinstance(projection, Mapping)
-    hasher = _ProjectedPayloadHasher()
+    hasher = _ProjectedPayloadHasher(
+        dtypes=rules.scientific_dtypes,
+        schema_version=rules.projected_payload_version,
+    )
     expected_frame = 0
     parquet_file = pq.ParquetFile(parts[0])
-    validate_arrow_schema(EYE_TRACE_SAMPLES_TABLE, parquet_file.schema_arrow)
+    validate_arrow_schema_against(rules.arrow_contract, parquet_file.schema_arrow)
     for batch in parquet_file.iter_batches():
         table = batch.to_pydict()
-        columns = {
-            name: np.asarray(table[name], dtype=_NUMPY_DTYPES[dtype_name])
-            for name, dtype_name in EYE_TRACE_SCIENTIFIC_DTYPES.items()
-        }
+        columns = _decoded_columns(table, rules.scientific_dtypes)
         count = int(columns["source_acquisition_frame_index"].shape[0])
         expected = np.arange(expected_frame, expected_frame + count, dtype=np.int64)
         if not np.array_equal(columns["source_acquisition_frame_index"], expected):
@@ -795,6 +1091,11 @@ def validate_eye_trace_export_payload(
             ("source_eye_angle_method_version", source["source_method_version"]),
             ("source_binding_sha256", source["payload_sha256"]),
             ("projection_contract_sha256", projection["payload_sha256"]),
+            *(
+                _median_constant_values(source.get("median_filter")).items()
+                if rules.median_columns
+                else ()
+            ),
         ):
             if any(value != expected_value for value in table[field]):
                 raise ValueError(
@@ -985,13 +1286,7 @@ def export_eye_trace_samples(
 
             staged_file = pq.ParquetFile(staged_part)
             for batch in staged_file.iter_batches():
-                values = batch.to_pydict()
-                staged_projection.update(
-                    {
-                        name: np.asarray(values[name], dtype=_NUMPY_DTYPES[dtype_name])
-                        for name, dtype_name in EYE_TRACE_SCIENTIFIC_DTYPES.items()
-                    }
-                )
+                staged_projection.update(_decoded_columns(batch.to_pydict()))
             if staged_projection.finish() != projected_payload:
                 raise RuntimeError(
                     "Eye-trace staged decoded payload differs from scratch."
@@ -1026,7 +1321,10 @@ def export_eye_trace_samples(
 __all__ = [
     "EYE_TRACE_ANGLE_CHANNELS",
     "EYE_TRACE_EXPORT_SCHEMA_ID",
+    "EYE_TRACE_EXPORT_READABLE_SCHEMA_VERSIONS",
     "EYE_TRACE_EXPORT_SCHEMA_VERSION",
+    "EYE_TRACE_EXPORT_SCHEMA_VERSION_V1",
+    "EYE_TRACE_MEDIAN_CHANNELS",
     "EYE_TRACE_QA_CHANNELS",
     "EYE_TRACE_SCIENTIFIC_DTYPES",
     "bind_eye_trace_source",
