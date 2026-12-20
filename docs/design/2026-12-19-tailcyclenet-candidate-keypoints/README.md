@@ -83,9 +83,14 @@ owner for one new origin code. No existing writer, reader, store or selector cha
   tag cutover: correctly tagged, so PyAV decodes them as recorded.
 - So nothing is wrong with the pc-tagged videos. The mismatch is that Lili's model was trained on the over-stretched
   decode of tv-tagged videos, and it would see correctly decoded pc-tagged videos about 13 levels darker than
-  anything in its training. They are left out of the first batch (Q2). The lasting fix is on the training side: decode
-  the pre-cutover videos as full range (ignore the tv tag) when building TailCycleNet training sets, so the model
-  learns the true pixels.
+  anything in its training. The lasting fix is on the training side: decode the pre-cutover videos as full range
+  (ignore the tv tag) when building TailCycleNet training sets, so the model learns the true pixels.
+- **Retagging (tailcycle-net, 2026-12-19).** The range is a flag in the HEVC stream header (`video_full_range_flag`).
+  The compressed frames are identical either way. `ffmpeg -i <pc mp4> -c copy -bsf:v
+  hevc_metadata=video_full_range_flag=0 <copy>.mp4` copies the stream without re-encoding and flips only that flag.
+  PyAV then stretches the copy the way Lili's training frames were stretched: within 1 grey level of
+  `round((Y-16)*255/219)` on every pixel (300 frames of 2026-08-12T21-59-55Z arena_4, half exactly equal). Every
+  pc-tagged recording (2026-07-02 on, 362 streams) can therefore run without changing TailCycleNet (Q2).
 
 **TailCycleNet behaviour** (v0.6.3 `6f39088`, Lili's run `delahanty-zebrafish-ff-pose-60k-1xl4-20261215_033500`).
 - It predicts in 12-frame windows, 8-frame stride, each window seeded by the previous window's prediction (`--anchor
@@ -125,6 +130,13 @@ One job = one command, one recording's crop video, one output directory.
 - the frame ranges to predict, each target with context: `[f-16, f+16)` clipped to the video, overlapping ranges
   merged;
 - the exact TailCycleNet argv, fixed parameters included (`--no-refine`, `--max-animals 1`, the dataset name).
+
+**Retag (pc-tagged videos only).** The job first copies the **whole** crop video into its scratch directory with the
+range flag set to tv (the command above), and predicts on that copy.
+- The whole file is copied, not segments. A stream copy can only start a segment at a keyframe, which would move
+  frame numbering, whereas a whole-file copy keeps every frame index. The original video is never modified.
+- Cost: one copy of the file (13 GB for a 23-minute lossless crop video), on scratch.
+- The receipt records the retag command, the ffmpeg version and the copy's sha256.
 
 **Work.** For each range, `tailcyclenet infer ... --start-frame a --end-frame b --out predictions/<a>_<b>`. Then a
 small decode check (Python with only numpy and av, run with `-I` inside the same image) writes `frames_check.npz`: the
@@ -208,9 +220,11 @@ Before writing anything, the import checks:
 - the request's recording id, crop run and video path match the zarr;
 - the receipt names this request's sha256, every range exited 0, and every output file's sha256 matches;
 - the job saw the same model checkpoint sha256, video size and sha256 that the request named;
-- **frame identity and pixels:** for every crop row, the tv→full expansion of `roi_images[i]` equals
-  `frames_check.npz[i]` byte for byte. This refuses a wrong frame, an off-by-N seek, a garbled seek and a pc-tagged
-  video alike;
+- **frame identity and pixels:** for every crop row, the tv→full expansion of `roi_images[i]` matches
+  `frames_check.npz[i]`: byte for byte on tv-tagged videos (measured), within 1 grey level on retagged copies (as
+  tailcycle-net measured; to be confirmed on our targets). A neighbouring frame differs by about 14 levels on average,
+  so the check still refuses a wrong frame, an off-by-N seek, a garbled seek, and a pc-tagged video that was not
+  retagged;
 - `points2d.pq` has exactly the 19 `head_tail11_fins_v2` names, one animal, every target frame present once, and finite
   coordinates where visibility passes;
 - the run name is new in both families;
@@ -261,7 +275,7 @@ to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On 
 4. **Unit tests** in the style of `test_import_refined_detect_boxes.py`:
    - happy path;
    - every refusal in section 3.2, including a wrong-hash receipt, a missing range, a wrong bodypart order and a
-     pc-tagged video;
+     pc-tagged video that was not retagged;
    - selectors unchanged;
    - a failed write leaves nothing behind;
    - CLI dry run.
@@ -282,6 +296,15 @@ to delahantyj:8797, which needs Jeremy's word in palette-labeling's session. On 
 4. PR B: the import tool, its tests and validation items 1-3 on a scratch copy.
 5. First real import on RedScare arena_2, a task for Jeremy, one corrected run. Then the other 27 RedScare 2026-06-23
    recordings (5,550 rows across all 28), one job each.
+6. **New recordings (Jeremy, 2026-12-19).** No post-July recording has a training zarr, so each needs a training base
+   and a crop-video crop run first. Those belong to palette-training-data (its #560 publisher takes an explicit frame
+   list). Start with four lossless, pc-tagged, single-AB-larva recordings suggested by palette-registry-api-service:
+   2026_11_06_14_17_17 solid_gray016_1h, 2026_11_05_17_00_17 solid_black_30min, 2026_11_05_17_58_18
+   solid_gray016_30min, 2026_11_05_21_17_22 phototaxis gray0118. Exclude 12-07 S2 arena_1 (two larvae).
+   - Unified recordings keep the crop video at `<rec>/cams/acquisition/external_crop_recorder/Cam<serial>_crop_external.mp4`,
+     and the registry's `video_path` is NULL for them. The plan step takes the video path from the crop run's own
+     attributes, never from a folder convention.
+   - Crops from 2026-11-20 on are lossy (QP29). Running the model on them is a separate question, not in this batch.
 
 Production analysis runs (a TailCycleNet producer feeding the v2 finalizer, a model-family registry field, 19-point
 anatomy-profile bindings, upm-bm39's candidate design) are a later design.
@@ -289,9 +312,8 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 ## 8. Open questions
 
 - **Q1, runtime:** resolved; a pixi env at a fixed /groups path under csub (section 3.1).
-- **Q2, pc-tagged videos:** left out for now (Jeremy, 2026-12-19). Of the 2026-07-02 recordings only the 4
-  GoodCopBadCop are zebrafish. Later options: train TailCycleNet on full-range decodes (section 2), or measure the
-  model on correctly decoded pixels against a labelled set.
+- **Q2, pc-tagged videos:** resolved by retagging a copy (sections 2 and 3.1). First left out (Jeremy, 2026-12-19),
+  then included once retagging was shown to work.
 - **Q3, approval of untouched model points:** resolved, yes (section 5).
 - **Q4, species:** resolved; 2026-07-01 and 2026-07-02 DefaultScreen are Danionella, out of scope.
 - **Q5, owners:** palette-training-data-exporter, for the origin code. palette-training-data, for whether a raw
@@ -303,5 +325,8 @@ anatomy-profile bindings, upm-bm39's candidate design) are a later design.
 - 2026-12-19: draft opened after Jeremy chose to write the design before any code.
 - 2026-12-19: Jeremy: leave pc-tagged recordings out for now (Q2); untouched model points on reviewed rows count as
   approved (Q3); 07-01/07-02 DefaultScreen are Danionella (Q4). First batch narrowed to 28 RedScare recordings.
+- 2026-12-19: Jeremy: include new recordings, starting with four lossless 11-05/11-06 recordings, once
+  palette-training-data has built training bases and crop runs for them. pc-tagged videos run on a whole-file retagged
+  copy, and the frame check allows 1 grey level on those copies.
 - 2026-12-19: Jeremy chose the pixi env under csub (Q1), relayed by tailcycle-net with an L4 run and its cross-GPU
   tolerance.
