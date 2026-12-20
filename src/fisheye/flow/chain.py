@@ -572,6 +572,15 @@ def job_argv(step: Step, values: Mapping[str, str]) -> list[str]:
     return ["-m", "fisheye.flow.chain", "node-run", "--", *(fill(entry) for entry in step.argv)]
 
 
+def _tracked_changes(deployment: Path, runner: Exec) -> str | None:
+    """Tracked files that differ from HEAD (empty when clean); ``None`` if git fails."""
+
+    completed = runner(
+        ["git", "-C", str(deployment), "status", "--porcelain", "--untracked-files=no"]
+    )
+    return completed.stdout.strip() if completed.returncode == 0 else None
+
+
 def _attempt_count(step_dir: Path) -> int:
     return sum(
         1 for path in step_dir.glob("attempt-*") if path.name.split("-", 1)[1].isdigit()
@@ -642,6 +651,14 @@ def run_step(
     if not ops_commit or not lsf_commit or ops_commit != lsf_commit:
         say(f"deployments are not at one commit: ops_deployment={ops_commit} lsf_repo={lsf_commit}")
         return EXIT_REFUSED
+    # The sentinel records that commit as the code that ran, so it must be
+    # all of the code: no tracked file may differ from it.
+    for label, deployment in (("ops_deployment", config.ops_deployment),
+                              ("lsf_repo", config.lsf_repo)):
+        changes = _tracked_changes(deployment, runner)
+        if changes is None or changes:
+            say(f"{label} has tracked changes or cannot be checked: {deployment}")
+            return EXIT_REFUSED
 
     # Check 1: the gate, again, just before anything is submitted.
     try:

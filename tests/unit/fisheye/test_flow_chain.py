@@ -156,14 +156,25 @@ def _write_task(tmp_path: Path, stem: str, **changes) -> dict:
     return task
 
 
-def _git(heads: dict[str, str] | None = None):
+def _git(heads: dict[str, str] | None = None, dirty: dict[str, str | None] | None = None):
+    """A runner answering ``rev-parse HEAD`` and ``status --porcelain`` per deployment.
+
+    ``dirty`` maps a deployment's folder name to its porcelain output, or to
+    ``None`` for a git failure.
+    """
+
     calls = []
 
     def run(argv):
         calls.append(list(argv))
-        assert argv[0] == "git" and argv[3:] == ["rev-parse", "HEAD"], argv
-        head = (heads or {}).get(Path(argv[2]).name, COMMIT)
-        return _completed(stdout=head + "\n") if head else _completed(returncode=128)
+        assert argv[:2] == ["git", "-C"], argv
+        name = Path(argv[2]).name
+        if argv[3:] == ["rev-parse", "HEAD"]:
+            head = (heads or {}).get(name, COMMIT)
+            return _completed(stdout=head + "\n") if head else _completed(returncode=128)
+        assert argv[3:] == ["status", "--porcelain", "--untracked-files=no"], argv
+        changes = (dirty or {}).get(name, "")
+        return _completed(returncode=128) if changes is None else _completed(stdout=changes)
 
     return run, calls
 
@@ -583,6 +594,25 @@ def test_deployments_at_different_commits_refuse_before_any_submission(tmp_path,
     code = flow.run_step(config, REC, "make", runner=git,
                          bsub_runner=lambda *a, **k: submitted.append(a))
     assert code == 65 and submitted == []
+
+
+@pytest.mark.parametrize("dirty", [
+    {"ops": " M src/fisheye/flow/chain.py\n"},
+    {"lsf-repo": " M src/fisheye/utils/publish_sampled_training_base.py\n"},
+    {"lsf-repo": None},  # git could not say
+])
+def test_a_deployment_with_tracked_changes_refuses_before_any_submission(
+    tmp_path, config, dirty, capsys
+):
+    # The sentinel records the commit as the code that ran; an edited
+    # deployment would make that false.
+    _write_task(tmp_path, REC)
+    git, _ = _git(dirty=dirty)
+    submitted = []
+    code = flow.run_step(config, REC, "make", runner=git,
+                         bsub_runner=lambda *a, **k: submitted.append(a))
+    assert code == 65 and submitted == []
+    assert "has tracked changes or cannot be checked" in capsys.readouterr().err
 
 
 def test_an_existing_sentinel_means_no_submission_and_no_git(tmp_path, config):

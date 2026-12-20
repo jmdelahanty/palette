@@ -18,7 +18,7 @@
 # per workflow: a non-blocking flock makes overlapping cron ticks exit 0.
 set -euo pipefail
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ $# -ge 2 ]] || usage
 action="$1"; workflow="$2"; shift 2
 case "$workflow" in
