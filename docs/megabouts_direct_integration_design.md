@@ -625,6 +625,18 @@ Inputs:
   method version 1 passed the heading unconverted, which mis-rotates the
   trajectory: forward motion `d` at heading `h` aligned to
   `(d cos 2h, -d sin 2h)`. Version 2 converts it.
+  This is the frame Megabouts' own tutorials use for image-tracked data
+  (pixel coordinates times millimetres per pixel, no y flip), and the frame
+  the posture view's tail angles are already in. In it a counterclockwise
+  turn on screen, which is a turn to the fish's left and an increasing
+  Palette heading, is a decreasing yaw. On Megabouts' three example
+  recordings (2026-12-20, v0.1.2) the classifier's `sign = +1` went with a
+  decreasing yaw in 96 to 99.5% of turns over 20 degrees, so under this
+  adapter `+1` reads as a left turn. That was measured on Megabouts' data,
+  not on Palette recordings; derive left and right from the Palette heading
+  change when it matters. The classifier is close to but not exactly
+  mirror-symmetric (categories agree for 83 to 93% of bouts under a full
+  mirror), and the frame of its training data is not documented.
 - optional Megabouts preprocessing outputs only when explicitly selected
 
 Procedure:
