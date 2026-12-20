@@ -12,6 +12,10 @@ from fisheye.shared.flat_roi_cache import (
     stage_flat_roi_cache_manifest,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.utils import run_subject_mask_batch_pipeline as pipeline
 
 
@@ -224,6 +228,9 @@ def _pipeline_args(args: argparse.Namespace, *, cache_manifest: Path | None) -> 
                 "--stage-finalization-input-to-scratch",
             ]
         )
+        eye_assignment_method = getattr(args, "eye_assignment_method", None)
+        if eye_assignment_method not in (None, EYES_UNION_ASSIGNMENT_METHOD):
+            command.extend(["--eye-assignment-method", str(eye_assignment_method)])
     return command
 
 
@@ -255,6 +262,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exact strict crop-v2 authority used for finalization/publication.",
     )
     parser.add_argument("--refined-keypoint-run")
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help="Finalization only: eyes_union assignment method passed to the finalizer.",
+    )
     parser.add_argument("--roi-cache-manifest", type=Path)
     parser.add_argument("--expected-work-units-manifest", type=Path)
     parser.add_argument("--roi-cache-staging-dir", type=Path)

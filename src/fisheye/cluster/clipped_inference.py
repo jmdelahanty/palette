@@ -96,6 +96,10 @@ from fisheye.cluster.native_detection_authority import (
     recording_frame_work_unit_intervals,
     validate_recording_frame_index,
 )
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.registry.db import Registry
 from fisheye.registry.model_resolution import (
     load_candidates,
@@ -183,6 +187,14 @@ def _extend_receipt_composed_subject_mask_publish_command(
     )
     for clip in clips:
         command.extend(["--refined-package", str(clip["package_path"])])
+
+
+def _eye_assignment_package_args(eye_assignment_method: str) -> list[str]:
+    """Clip-package finalizer arguments for a non-default eye assignment."""
+
+    if eye_assignment_method == EYES_UNION_ASSIGNMENT_METHOD:
+        return []
+    return ["--eye-assignment-method", str(eye_assignment_method)]
 
 
 def assignment_keypoint_binding(target: Mapping[str, Any]) -> tuple[str, str]:
@@ -279,8 +291,17 @@ class ClippedInferencePlan:
     registered_gate_run: str | None
     selection_policy_id: str
     lsf_workflow: LsfWorkflow
+    # Recorded in plan.json only when non-default, so default plans are
+    # byte-identical to plans made before the option existed.
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
 
     def to_json(self) -> dict[str, Any]:
+        payload = self._to_json_without_eye_assignment()
+        if self.eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD:
+            payload["eye_assignment_method"] = self.eye_assignment_method
+        return payload
+
+    def _to_json_without_eye_assignment(self) -> dict[str, Any]:
         return {
             "schema": PLAN_SCHEMA,
             "run_label": self.run_label,
@@ -897,6 +918,7 @@ def _build_downstream_target_pipeline(
     cache_gpu: LsfResources,
     upstream_job_keys: tuple[str, ...],
     required_artifacts: tuple[str, ...],
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> _DownstreamTargetPipeline:
     """Compose downstream analysis from one exact recording-level refined run."""
 
@@ -1409,6 +1431,7 @@ def _build_downstream_target_pipeline(
             "--no-write-component-contours",
             "--require-production-proof",
             "--json",
+            *_eye_assignment_package_args(eye_assignment_method),
         ]
         if (
             subject_mask_publication_profile
@@ -1903,12 +1926,27 @@ def build_plan(
     registered_gate_requirement: str = "off",
     registered_gate_run: str | None = None,
     selection_policy_id: str = "manual_review_only_v1",
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> ClippedInferencePlan:
     if not targets:
         raise ValueError("At least one target is required.")
     scope = str(workflow_scope).strip()
     if scope not in WORKFLOW_SCOPES:
         raise ValueError(f"workflow_scope must be one of {WORKFLOW_SCOPES!r}.")
+    eye_assignment_method = str(eye_assignment_method)
+    if eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            f"eye_assignment_method must be one of {EYES_UNION_ASSIGNMENT_METHODS!r}; "
+            f"got {eye_assignment_method!r}."
+        )
+    if eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD and scope not in {
+        WORKFLOW_SCOPE_FULL,
+        WORKFLOW_SCOPE_DOWNSTREAM,
+    }:
+        raise ValueError(
+            "eye_assignment_method applies only to workflow scopes that finalize "
+            "subject masks (full, downstream)."
+        )
     downstream_model_ids = {}
     if scope in {
         WORKFLOW_SCOPE_FULL,
@@ -2577,6 +2615,7 @@ def build_plan(
                 cache_gpu=cache_gpu,
                 upstream_job_keys=gate,
                 required_artifacts=gate_artifacts,
+                eye_assignment_method=eye_assignment_method,
             )
             jobs.extend(downstream.jobs)
             fragments.extend(downstream.fragments)
@@ -3710,6 +3749,7 @@ def build_plan(
                 "--no-write-component-contours",
                 "--require-production-proof",
                 "--json",
+                *_eye_assignment_package_args(eye_assignment_method),
             ]
             if encoded_mask_packages:
                 package_command.extend(
@@ -4085,6 +4125,7 @@ def build_plan(
             registered_gate_run=gate_run,
             selection_policy_id=policy_id,
             lsf_workflow=workflow,
+            eye_assignment_method=eye_assignment_method,
         )
 
     if scope == WORKFLOW_SCOPE_DETECTION:
@@ -4379,6 +4420,7 @@ def build_plan(
         registered_gate_run=gate_run,
         selection_policy_id=policy_id,
         lsf_workflow=workflow,
+        eye_assignment_method=eye_assignment_method,
     )
 
 
@@ -4615,6 +4657,16 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--max-active-targets", type=int, default=3)
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union assignment method rendered into every clip-package "
+            "finalizer job and recorded in plan.json when non-default "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
     parser.add_argument("--detect-array-concurrency", type=int, default=8)
     parser.add_argument(
         "--gpu-array-concurrency",
@@ -4736,6 +4788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         registered_gate_requirement=args.registered_gate_requirement,
         registered_gate_run=args.registered_gate_run,
         selection_policy_id=args.selection_policy_id,
+        eye_assignment_method=args.eye_assignment_method,
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))

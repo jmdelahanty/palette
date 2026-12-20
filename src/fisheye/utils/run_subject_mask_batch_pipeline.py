@@ -11,6 +11,10 @@ The utility is intentionally conservative:
 
 from __future__ import annotations
 
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.shared.batch_logging import utc_now_date as _utc_now_compact
 from fisheye.shared.json_safety import write_json_atomic
 import argparse
@@ -686,6 +690,10 @@ def _finalization_command(
             cmd.extend(["--sampled-contour-k", str(value)])
     if args.retain_source_seeds:
         cmd.append("--retain-source-seeds")
+    eye_assignment_method = getattr(args, "eye_assignment_method", None)
+    if eye_assignment_method not in (None, EYES_UNION_ASSIGNMENT_METHOD):
+        # Rendered only when explicitly selected; default commands unchanged.
+        cmd.extend(["--eye-assignment-method", str(eye_assignment_method)])
     cmd.extend(["--postcompute-backend", args.finalize_postcompute_backend])
     if args.finalize_postcompute_chunk_size is not None:
         cmd.extend(["--postcompute-chunk-size", str(args.finalize_postcompute_chunk_size)])
@@ -1438,6 +1446,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Exact keypoint run to bind for eye assignment. Must be paired with "
             "--assignment-keypoint-group."
+        ),
+    )
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union -> eye_left/eye_right method passed to the finalizer "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
         ),
     )
     parser.add_argument(

@@ -42,6 +42,10 @@ from fisheye.cluster.lsf.runtime import (
 from fisheye.cluster.whole_recording_analysis_cache_cleanup import (
     DEFAULT_ALLOWED_ROOT as DEFAULT_ROI_CACHE_CLEANUP_ROOT,
 )
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.shared.crop_defaults import DEFAULT_ZEBRAFISH_CROP_SIZE_PX
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
@@ -437,10 +441,12 @@ def _build_subject_mask_finalization_job(
     inference_job: LsfJob,
     refinement_job: LsfJob,
     geometry_crop_run: str,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> LsfJob:
     target_id = target.target.target_id
     safe_target = safe_component(target_id, default="target", max_length=56)
     job_key = f"mask_finalize:{target_id}"
+    non_default_assignment = eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD
     job_name = safe_component(
         f"sm_finalize_{workflow_id}_{safe_target}",
         default="subject_mask_finalization",
@@ -476,6 +482,11 @@ def _build_subject_mask_finalization_job(
         "--progress-dir",
         str(run_root / "progress"),
         "--json",
+        *(
+            ("--eye-assignment-method", str(eye_assignment_method))
+            if non_default_assignment
+            else ()
+        ),
     )
     command = build_runtime_command(
         worker,
@@ -516,6 +527,11 @@ def _build_subject_mask_finalization_job(
             "assignment_keypoint_run": target.run_names.refined_keypoint_run,
             "component_contours_requested": False,
             "sampled_component_contours_requested": True,
+            **(
+                {"eye_assignment_method": str(eye_assignment_method)}
+                if non_default_assignment
+                else {}
+            ),
         },
     )
 
@@ -697,7 +713,14 @@ def build_plan(
     roi_cache_cleanup_allowed_root: Path = DEFAULT_ROI_CACHE_CLEANUP_ROOT,
     roi_cache_cleanup_resources: LsfResources | None = None,
     roi_cache_bundles: Sequence[Mapping[str, Any]] = (),
+    mask_eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> WholeRecordingAnalysisPlan:
+    mask_eye_assignment_method = str(mask_eye_assignment_method)
+    if mask_eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            "mask_eye_assignment_method must be one of "
+            f"{EYES_UNION_ASSIGNMENT_METHODS!r}; got {mask_eye_assignment_method!r}."
+        )
     run_root = run_root.expanduser().resolve()
     if max_active_targets is not None and int(max_active_targets) <= 0:
         raise ValueError("max_active_targets must be positive when provided.")
@@ -777,6 +800,7 @@ def build_plan(
             inference_job=inference_job,
             refinement_job=refinement_job,
             geometry_crop_run=geometry_crop_run,
+            eye_assignment_method=mask_eye_assignment_method,
         )
         publication_job = _build_subject_mask_publication_job(
             workflow_id=run_label,
@@ -1237,6 +1261,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mask-model-label-schema-id", default="subject_v1_union")
     parser.add_argument("--mask-model-top-k", type=int, default=5)
+    parser.add_argument(
+        "--mask-eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union assignment method rendered into each subject-mask "
+            "finalization job and recorded in its job metadata when non-default "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
     parser.add_argument("--handoff-package-dir", type=Path)
     parser.add_argument(
         "--max-active-targets",
@@ -1449,6 +1483,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mask_finalization_resources=LsfResources(queue="short", ncores=16, mem_gb=32),
         mask_batch_size=args.batch_size_sm,
         mask_finalize_num_workers=16,
+        mask_eye_assignment_method=args.mask_eye_assignment_method,
         model_coverage_class=args.mask_model_coverage_class,
         model_component_coverage_key=args.mask_model_component_coverage_key,
         model_label_schema_id=args.mask_model_label_schema_id,
