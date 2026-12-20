@@ -11041,8 +11041,6 @@
     }
   ],
   "coverage": {
-    "declared_and_written_leaf_name_count": 122,
-    "declared_leaf_name_count": 270,
     "declared_without_resolved_writer_leaf_names": [
       "HB1_frame",
       "HB1_offset_frames",
@@ -11194,7 +11192,6 @@
       "window_start_frame"
     ],
     "note": "Leaf-name coverage is orientation evidence only; dynamic paths and semantic reuse require manual review.",
-    "writer_leaf_name_count": 644,
     "writer_without_array_spec_leaf_names": [
       "acceleration",
       "acceleration_mm",
@@ -78113,49 +78110,5 @@
     "src/**/*.py",
     "scripts/**/*.py",
     "excluding tests"
-  ],
-  "summary": {
-    "array_spec_ambiguous_leaf_name_count": 43,
-    "array_spec_declaration_count": 450,
-    "array_spec_unique_leaf_name_count": 270,
-    "array_spec_unique_signature_count": 343,
-    "direct_zarr_api_site_count": 681,
-    "dynamic_or_unresolved_writer_site_count": 370,
-    "manual_zarr_metadata_site_count": 1,
-    "reader_required_array_declaration_count": 117,
-    "resolved_writer_leaf_name_count": 644,
-    "schema_occurrences_by_contract_mapping": {
-      "candidate": 58,
-      "exact": 20,
-      "unmapped": 1804
-    },
-    "schema_occurrences_by_source_kind": {
-      "array_spec_stage_binding": 306,
-      "array_spec_unbound_declaration": 144,
-      "reader_required_array_declaration": 117,
-      "writer_observed_schema": 1315
-    },
-    "writer_site_count": 1685,
-    "writer_site_with_chunks_expression_count": 746,
-    "writer_site_with_codec_expression_count": 19,
-    "writer_site_with_shards_expression_count": 17,
-    "writer_site_with_stage_classification_count": 504,
-    "writer_site_without_dtype_evidence_count": 1042,
-    "writer_site_without_shape_evidence_count": 170,
-    "writer_sites_by_status": {
-      "current": 1561,
-      "unclear": 124
-    },
-    "writer_sites_by_surface": {
-      "benchmark": 25,
-      "compaction": 24,
-      "diagnostic": 14,
-      "legacy": 38,
-      "migration_or_maintenance": 47,
-      "production": 1243,
-      "publication": 73,
-      "training": 221
-    },
-    "writer_wrapper_call_site_count": 1003
-  }
+  ]
 }

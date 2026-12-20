@@ -1009,9 +1009,6 @@ def build_detection_document(
     )
     downstream = _downstream_lineage_summary(schema_evidence)
     observations = _sleepyfish_observations()
-    evidence_roles: dict[str, int] = defaultdict(int)
-    for row in schema_evidence:
-        evidence_roles[str(row["affiliation_role"])] += 1
     accepted_target_decisions = [
         {
             "decision_id": "canonical_detection_continuous_geometry_dtype.v1",
@@ -1054,25 +1051,6 @@ def build_detection_document(
             "owned_stages": sorted(_OWNED_STAGES),
             "downstream_lineage_arrays": sorted(_DOWNSTREAM_LINEAGE_ARRAYS),
         },
-        "summary": {
-            "declared_variant_count": len(declared),
-            "declared_array_binding_count": sum(
-                len(item["arrays"]) for item in declared
-            ),
-            "current_runtime_variant_count": len(runtime),
-            "current_runtime_array_binding_count": sum(
-                len(item["arrays"]) for item in runtime
-            ),
-            "unresolved_conflict_count": len(conflicts),
-            "schema_evidence_count": len(schema_evidence),
-            "writer_evidence_count": len(writer_evidence),
-            "schema_evidence_by_role": dict(sorted(evidence_roles.items())),
-            "downstream_lineage_leaf_count": len(downstream),
-            "physical_observation_count": len(observations),
-            "physical_observed_array_binding_count": sum(
-                len(item["arrays"]) for item in observations
-            ),
-        },
         "declared_variants": declared,
         "current_runtime_variants": runtime,
         "accepted_target_decisions": accepted_target_decisions,
@@ -1081,6 +1059,43 @@ def build_detection_document(
         "dated_physical_observations": observations,
         "schema_evidence": schema_evidence,
         "writer_evidence": writer_evidence,
+    }
+
+
+def summarize_detection_inventory(document: Mapping[str, object]) -> dict[str, object]:
+    """Derive the aggregate counts from the persisted document (not persisted).
+
+    Since schema_version 4 the document carries no ``summary`` block, so two
+    branches that both change detection writers do not conflict on count lines.
+    """
+
+    def items(key: str) -> list[Mapping[str, object]]:
+        value = document[key]
+        assert isinstance(value, Sequence)
+        return [item for item in value if isinstance(item, Mapping)]
+
+    def binding_count(key: str) -> int:
+        return sum(len(item["arrays"]) for item in items(key))  # type: ignore[arg-type]
+
+    roles: dict[str, int] = defaultdict(int)
+    for row in items("schema_evidence"):
+        roles[str(row["affiliation_role"])] += 1
+    return {
+        "declared_variant_count": len(items("declared_variants")),
+        "declared_array_binding_count": binding_count("declared_variants"),
+        "current_runtime_variant_count": len(items("current_runtime_variants")),
+        "current_runtime_array_binding_count": binding_count(
+            "current_runtime_variants"
+        ),
+        "unresolved_conflict_count": len(items("conflicts")),
+        "schema_evidence_count": len(items("schema_evidence")),
+        "writer_evidence_count": len(items("writer_evidence")),
+        "schema_evidence_by_role": dict(sorted(roles.items())),
+        "downstream_lineage_leaf_count": len(items("downstream_lineage")),
+        "physical_observation_count": len(items("dated_physical_observations")),
+        "physical_observed_array_binding_count": binding_count(
+            "dated_physical_observations"
+        ),
     }
 
 
@@ -1105,8 +1120,7 @@ def _markdown_table(
 def render_detection_inventory(document: Mapping[str, object]) -> str:
     """Render a concise review document while JSON retains every evidence row."""
 
-    summary = document["summary"]
-    assert isinstance(summary, Mapping)
+    summary = summarize_detection_inventory(document)
     variants = document["current_runtime_variants"]
     conflicts = document["conflicts"]
     observations = document["dated_physical_observations"]

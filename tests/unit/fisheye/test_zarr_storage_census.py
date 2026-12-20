@@ -17,6 +17,7 @@ from fisheye.diagnostics.zarr_storage_census import (
     render_artifacts,
     render_detection_inventory,
     render_summary,
+    summarize_census,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -30,7 +31,7 @@ def _build() -> dict[str, object]:
 def test_array_spec_census_matches_current_repository_baseline() -> None:
     census = _build()
     schema = census["schema_document"]
-    summary = schema["summary"]
+    summary = summarize_census(schema, census["writer_document"])
 
     assert summary["array_spec_declaration_count"] == 450
     assert summary["array_spec_unique_leaf_name_count"] == 270
@@ -98,7 +99,7 @@ def test_training_required_array_declarations_are_schema_evidence() -> None:
 def test_writer_census_covers_direct_wrapped_training_and_manual_writers() -> None:
     writer_document = _build()["writer_document"]
     sites = writer_document["sites"]
-    summary = writer_document["summary"]
+    summary = summarize_census(_build()["schema_document"], writer_document)
 
     assert summary["direct_zarr_api_site_count"] > 0
     assert summary["writer_wrapper_call_site_count"] > 0
@@ -240,9 +241,8 @@ def test_record_ids_are_unique_and_line_free_across_real_repository() -> None:
     for document in (schema, writer, detection):
         assert document["schema_version"] >= 2
         assert "line" not in _walk_keys(document)
-    assert "scanned_python_module_count" not in schema["summary"]
-    assert "parsed_writer_candidate_module_count" not in schema["summary"]
     assert "function_definition_count" not in writer["wrapper_analysis"]
+    assert "writer_function_count" not in writer["wrapper_analysis"]
 
 
 # --- merge stability against a small synthetic source tree -------------------
@@ -431,3 +431,54 @@ def test_with_lines_writes_only_the_requested_path(tmp_path: Path) -> None:
         entry = index[site["site_id"]]
         assert entry["file"] == site["file"]
         assert "create_array" in source[entry["line"] - 1]
+
+
+def test_persisted_json_has_no_aggregate_counts_and_markdown_matches_records() -> None:
+    census = _build()
+    schema = json.loads((REPO_ROOT / SCHEMA_OUTPUT).read_text(encoding="utf-8"))
+    writer = json.loads((REPO_ROOT / WRITER_OUTPUT).read_text(encoding="utf-8"))
+    detection = json.loads((REPO_ROOT / DETECTION_OUTPUT).read_text(encoding="utf-8"))
+    for document in (schema, writer, detection):
+        assert "summary" not in document
+    for document in (schema, writer):
+        assert not any(key.endswith("_count") for key in document["coverage"])
+    assert set(writer["wrapper_analysis"]) == {"writer_functions"}
+
+    # Recount independently from the persisted records, then find each number in
+    # the generated Markdown, which must not depend on any persisted count.
+    occurrences = schema["occurrences"]
+    sites = writer["sites"]
+    declared = [
+        row
+        for row in occurrences
+        if row["source_kind"]
+        in {"array_spec_stage_binding", "array_spec_unbound_declaration"}
+    ]
+    declared_names = {row["array_name"] for row in declared if row["array_name"]}
+    writer_names = {row["array_name"] for row in sites if row["array_name"]}
+    kinds = [row["call_kind"] for row in sites]
+    markdown = (REPO_ROOT / SUMMARY_OUTPUT).read_text(encoding="utf-8")
+    assert markdown == render_summary(census)
+    expected_lines = [
+        f"- `{len(declared)}` `ArraySpec` occurrences, `{len(declared_names)}` leaf names",
+        f"- `{len(schema['array_spec_ambiguities'])}` `ArraySpec` leaf names with multiple signatures;",
+        f"- `{sum(row['source_kind'] == 'reader_required_array_declaration' for row in occurrences)}` additional reader/validator",
+        f"- `{len(sites)}` writer sites: `{kinds.count('direct_zarr_api')}` direct APIs, "
+        f"`{kinds.count('writer_wrapper_call')}` resolved wrapper calls, and "
+        f"`{kinds.count('manual_zarr_metadata')}` manual metadata-created arrays;",
+        f"- `{sum(not row['array_name'] for row in sites)}` writer sites retain a dynamic",
+        f"- `{len(writer_names - declared_names)}` writer-observed leaf names have no `ArraySpec`",
+        f"- Declared leaf names: `{len(declared_names)}`",
+        f"- Writer-observed leaf names: `{len(writer_names)}`",
+        f"- Names present in both views: `{len(declared_names & writer_names)}`",
+        f"- Declared names without a statically resolved writer name: `{len(declared_names - writer_names)}`",
+    ]
+    for expected in expected_lines:
+        assert any(
+            line.startswith(expected) for line in markdown.splitlines()
+        ), expected
+    surfaces: dict[str, int] = {}
+    for row in sites:
+        surfaces[row["surface_class"]] = surfaces.get(row["surface_class"], 0) + 1
+    for surface, count in surfaces.items():
+        assert f"| {surface} | {count} |" in markdown

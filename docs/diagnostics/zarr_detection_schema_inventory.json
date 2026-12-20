@@ -8947,29 +8947,6 @@
     ]
   },
   "status": "review_inventory_not_accepted_contract",
-  "summary": {
-    "current_runtime_array_binding_count": 103,
-    "current_runtime_variant_count": 8,
-    "declared_array_binding_count": 35,
-    "declared_variant_count": 4,
-    "downstream_lineage_leaf_count": 6,
-    "physical_observation_count": 3,
-    "physical_observed_array_binding_count": 45,
-    "schema_evidence_by_role": {
-      "canonical_detection": 8,
-      "detect": 53,
-      "detect_quality": 2,
-      "detection_implementation": 22,
-      "detection_quality": 5,
-      "detection_training": 31,
-      "downstream_detection_lineage": 101,
-      "refined_detect": 50,
-      "refined_detection": 25
-    },
-    "schema_evidence_count": 297,
-    "unresolved_conflict_count": 13,
-    "writer_evidence_count": 214
-  },
   "writer_evidence": [
     {
       "affiliation_basis": "path contains detect_runs",

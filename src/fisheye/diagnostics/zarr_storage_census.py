@@ -1783,10 +1783,7 @@ def _writer_records(
     records.extend(_manual_metadata_records(calls))
     _assign_locators(records, line_index)
     ordered = sorted(records, key=_record_sort_key)
-    metadata = {
-        "writer_function_count": len(writer_symbols),
-        "writer_functions": sorted(writer_symbols),
-    }
+    metadata = {"writer_functions": sorted(writer_symbols)}
     return ordered, metadata
 
 
@@ -1929,39 +1926,99 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
         key=_record_sort_key,
     )
 
-    declared_names = {
-        str(record["array_name"])
-        for record in declared
-        if isinstance(record.get("array_name"), str)
-    }
-    writer_names = {
-        str(record["array_name"])
-        for record in writers
-        if isinstance(record.get("array_name"), str)
-    }
+    declared_names = _leaf_names(declared)
+    writer_names = _leaf_names(writers)
     array_spec_ambiguities = _ambiguities(
         declared,
-        source_kinds=frozenset(
-            {"array_spec_stage_binding", "array_spec_unbound_declaration"}
-        ),
+        source_kinds=_ARRAY_SPEC_SOURCE_KINDS,
     )
     all_ambiguities = _ambiguities(schemas)
+    # Aggregate counts are not persisted (schema_version 2): they are derived
+    # from the records by ``summarize_census`` and would make every pair of
+    # branches that both touch Zarr writers conflict on the same count lines.
     coverage = {
-        "declared_leaf_name_count": len(declared_names),
-        "writer_leaf_name_count": len(writer_names),
-        "declared_and_written_leaf_name_count": len(declared_names & writer_names),
         "declared_without_resolved_writer_leaf_names": sorted(
             declared_names - writer_names
         ),
         "writer_without_array_spec_leaf_names": sorted(writer_names - declared_names),
         "note": "Leaf-name coverage is orientation evidence only; dynamic paths and semantic reuse require manual review.",
     }
-    summary = {
+    schema_document = {
+        "schema_id": "palette.zarr_array_schema_census",
+        "schema_version": SCHEMA_VERSION,
+        "record_locator": RECORD_LOCATOR_POLICY,
+        "generation_policy": "deterministic static AST census; no source execution",
+        "scope": ["src/**/*.py", "scripts/**/*.py", "excluding tests"],
+        "coverage": coverage,
+        "array_spec_ambiguities": array_spec_ambiguities,
+        "all_observed_ambiguities": all_ambiguities,
+        "occurrences": schemas,
+    }
+    writer_document = {
+        "schema_id": "palette.zarr_production_writer_census",
+        "schema_version": SCHEMA_VERSION,
+        "record_locator": RECORD_LOCATOR_POLICY,
+        "generation_policy": "deterministic static AST census; no source execution",
+        "scope": [
+            "direct Zarr array creation",
+            "resolved writer-wrapper calls",
+            "manual encoded-mask Zarr metadata creation",
+            "production, training, publication, compaction, migration, diagnostic, benchmark, and legacy surfaces",
+        ],
+        "wrapper_analysis": writer_metadata,
+        "coverage": coverage,
+        "sites": writers,
+    }
+    return {
+        "schema_document": schema_document,
+        "writer_document": writer_document,
+        "detection_document": build_detection_document(
+            schema_document,
+            writer_document,
+        ),
+        # Not persisted: ``--with-lines`` writes it to an explicit path.
+        "line_index": dict(sorted(line_index.items())),
+    }
+
+
+_ARRAY_SPEC_SOURCE_KINDS = frozenset(
+    {"array_spec_stage_binding", "array_spec_unbound_declaration"}
+)
+
+
+def _leaf_names(records: Iterable[Mapping[str, object]]) -> set[str]:
+    return {
+        str(record["array_name"])
+        for record in records
+        if isinstance(record.get("array_name"), str)
+    }
+
+
+def summarize_census(
+    schema_document: Mapping[str, object],
+    writer_document: Mapping[str, object],
+) -> dict[str, object]:
+    """Derive every aggregate count from the persisted records alone."""
+
+    occurrences = schema_document["occurrences"]
+    writers = writer_document["sites"]
+    assert isinstance(occurrences, Sequence) and isinstance(writers, Sequence)
+    declared = [
+        row for row in occurrences if row["source_kind"] in _ARRAY_SPEC_SOURCE_KINDS
+    ]
+    declared_names = _leaf_names(declared)
+    writer_names = _leaf_names(writers)
+    return {
         "array_spec_declaration_count": len(declared),
         "array_spec_unique_leaf_name_count": len(declared_names),
         "array_spec_unique_signature_count": len({_signature(row) for row in declared}),
-        "array_spec_ambiguous_leaf_name_count": len(array_spec_ambiguities),
-        "reader_required_array_declaration_count": len(required_array_declarations),
+        "array_spec_ambiguous_leaf_name_count": len(
+            schema_document["array_spec_ambiguities"]  # type: ignore[arg-type]
+        ),
+        "reader_required_array_declaration_count": sum(
+            row["source_kind"] == "reader_required_array_declaration"
+            for row in occurrences
+        ),
         "writer_site_count": len(writers),
         "direct_zarr_api_site_count": sum(
             row["call_kind"] == "direct_zarr_api" for row in writers
@@ -1973,6 +2030,7 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
             row["call_kind"] == "manual_zarr_metadata" for row in writers
         ),
         "resolved_writer_leaf_name_count": len(writer_names),
+        "declared_and_written_leaf_name_count": len(declared_names & writer_names),
         "dynamic_or_unresolved_writer_site_count": sum(
             not isinstance(row.get("array_name"), str) for row in writers
         ),
@@ -2007,48 +2065,10 @@ def build_census(repo_root: str | Path) -> dict[str, object]:
         ),
         "writer_sites_by_surface": _counts_by(writers, "surface_class"),
         "writer_sites_by_status": _counts_by(writers, "status"),
-        "schema_occurrences_by_source_kind": _counts_by(schemas, "source_kind"),
+        "schema_occurrences_by_source_kind": _counts_by(occurrences, "source_kind"),
         "schema_occurrences_by_contract_mapping": _counts_by(
-            schemas, "contract_mapping_status"
+            occurrences, "contract_mapping_status"
         ),
-    }
-    schema_document = {
-        "schema_id": "palette.zarr_array_schema_census",
-        "schema_version": SCHEMA_VERSION,
-        "record_locator": RECORD_LOCATOR_POLICY,
-        "generation_policy": "deterministic static AST census; no source execution",
-        "scope": ["src/**/*.py", "scripts/**/*.py", "excluding tests"],
-        "summary": summary,
-        "coverage": coverage,
-        "array_spec_ambiguities": array_spec_ambiguities,
-        "all_observed_ambiguities": all_ambiguities,
-        "occurrences": schemas,
-    }
-    writer_document = {
-        "schema_id": "palette.zarr_production_writer_census",
-        "schema_version": SCHEMA_VERSION,
-        "record_locator": RECORD_LOCATOR_POLICY,
-        "generation_policy": "deterministic static AST census; no source execution",
-        "scope": [
-            "direct Zarr array creation",
-            "resolved writer-wrapper calls",
-            "manual encoded-mask Zarr metadata creation",
-            "production, training, publication, compaction, migration, diagnostic, benchmark, and legacy surfaces",
-        ],
-        "summary": summary,
-        "wrapper_analysis": writer_metadata,
-        "coverage": coverage,
-        "sites": writers,
-    }
-    return {
-        "schema_document": schema_document,
-        "writer_document": writer_document,
-        "detection_document": build_detection_document(
-            schema_document,
-            writer_document,
-        ),
-        # Not persisted: ``--with-lines`` writes it to an explicit path.
-        "line_index": dict(sorted(line_index.items())),
     }
 
 
@@ -2074,7 +2094,7 @@ def render_summary(census: Mapping[str, object]) -> str:
     schema = census["schema_document"]
     writer = census["writer_document"]
     assert isinstance(schema, Mapping) and isinstance(writer, Mapping)
-    summary = schema["summary"]
+    summary = summarize_census(schema, writer)
     coverage = schema["coverage"]
     ambiguities = schema["array_spec_ambiguities"]
     assert isinstance(summary, Mapping) and isinstance(coverage, Mapping)
@@ -2148,9 +2168,9 @@ def render_summary(census: Mapping[str, object]) -> str:
             "",
             "## Declaration-to-Writer Coverage",
             "",
-            f"- Declared leaf names: `{coverage['declared_leaf_name_count']}`",
-            f"- Writer-observed leaf names: `{coverage['writer_leaf_name_count']}`",
-            f"- Names present in both views: `{coverage['declared_and_written_leaf_name_count']}`",
+            f"- Declared leaf names: `{summary['array_spec_unique_leaf_name_count']}`",
+            f"- Writer-observed leaf names: `{summary['resolved_writer_leaf_name_count']}`",
+            f"- Names present in both views: `{summary['declared_and_written_leaf_name_count']}`",
             f"- Declared names without a statically resolved writer name: `{len(coverage['declared_without_resolved_writer_leaf_names'])}`",
             f"- Writer names absent from `ArraySpec`: `{len(coverage['writer_without_array_spec_leaf_names'])}`",
             "",
@@ -2289,7 +2309,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise SystemExit("stale Zarr census artifacts: " + ", ".join(stale))
     elif not args.with_lines:
         print(
-            json.dumps(census["schema_document"]["summary"], indent=2, sort_keys=True)
+            json.dumps(
+                summarize_census(census["schema_document"], census["writer_document"]),
+                indent=2,
+                sort_keys=True,
+            )
         )
     return 0
 

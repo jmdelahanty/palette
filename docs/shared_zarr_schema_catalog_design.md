@@ -25,8 +25,10 @@ detection inventory since version 4) no record carries a source line number.
 A record is located by its file, its enclosing qualified `symbol` (writer sites
 use `enclosing_symbol`), and an `ordinal` that numbers otherwise-identical
 records within that symbol in source order. Record ids hash those parts. The
-documents also omit counts of unrelated code, such as how many Python modules
-were scanned. To see current line numbers, run the census with
+JSON documents carry no aggregate counts: the Markdown summaries derive every
+count from the persisted records, so two branches that both change Zarr writers
+conflict, at most, on the Markdown count lines. To see current line numbers,
+run the census with
 `--with-lines PATH`; it writes an id-to-line map to that path and never into
 `docs/`.
 
