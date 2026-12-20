@@ -1,0 +1,211 @@
+# TailCycleNet as a production keypoint model for whole recordings
+
+- **Status:** draft
+- **Owner:** palette-tailcycle session (for Jeremy Delahanty, maintainer); last reviewed 2026-12-20
+- **Builds on:** `2026-12-19-tailcyclenet-candidate-keypoints` (draft PR #567: the pixel mapping, the pinned
+  TailCycleNet environment, the csub trials); the whole-recording keypoint chain on main
+  (`fisheye.utils.run_whole_recording_keypoint_terminal`, `fisheye.utils.finalize_whole_recording_keypoint_v2`,
+  planner `fisheye.cluster.whole_recording_analysis`). Investigation and evidence: phd-projects
+  `universal-pose-model/problems/upm-bb3b.md`, `upm-bm39.md`.
+- **Supersedes / superseded by:** none. The candidate-label design (#567) stays separate; the two share the pixel
+  mapping and the TailCycleNet environment only.
+
+## 1. What this is for
+
+Jeremy, 2026-12-20: "I'd also like to try prioritizing running tailcycle for keypoint runs for Li and Xiao as part of
+palette. Tailcycle's model is far superior to the currently trained yolopose model and the sooner we can have cluster
+jobs write tailcycle outputs to palette's datastores directly, ideally using the 19 keypoint model, the better it will
+be."
+
+This design adds TailCycleNet as a second model that can fill the keypoint step of the whole-recording chain. A
+cluster job runs Lili Karashchuk's 19-point model on every crop row of one recording and hands the result to the
+existing finalizer, which publishes the same four members the 5-point model publishes today (raw keypoints, quality,
+refined keypoints, body frame).
+
+Not in scope: candidate labels in training zarrs (#567); retraining TailCycleNet; a registry model-family column;
+any consumer of the tail and fin points (none exists yet); activating a keypoint bundle or changing which bundle masks
+are assigned from (full-pipeline-runner's chain, section 7).
+
+**Change class:** new interface. One new producer module and one new preprocessing profile. The finalizer, the
+terminal receipt grammar, the crop runs, the flat ROI cache and every existing 5-point run are unchanged. Nothing here
+activates a selector or writes the registry.
+
+## 2. Facts this design rests on
+
+**Code (Palette main `6d2811d89`, read 2026-12-20; none of it run for this design).**
+- The finalizer reads a terminal artifact: a Zarr tree with `keypoint_terminal_runs/<id>` holding twelve arrays, and
+  `terminal_receipt.json` (`palette.keypoint.whole_recording_terminal`, version 3 for cache-fed pixels).
+  `_load_terminal` checks the receipt schema and digest, `status`, the bound archive and crop run, that the cache
+  manifest file still has the recorded SHA-256, that the run is complete and selector-ineligible, and the twelve
+  array hashes. It does not look at how the arrays were computed.
+- `clip_terminal_result_from_yolo_arrays` checks `instance_key` (uint64), `source_crop_row_ids` and `frame_indices`
+  (int64) row by row against the crop run, `detection_success` (bool) and the failure codes, then narrows
+  `keypoints_roi`, `keypoint_confidences`, `confidence` and `pose_bbox_xyxy_roi` to float32. The keypoint count comes
+  from the pose-model binding, not from the function.
+- `build_explicit_pose_model_schema_binding` binds any skeleton to a model file by SHA-256. No registry row is needed.
+- The preprocessing evidence is a `KeypointPreprocessingReference` (profile id, version, input mode, document). The
+  finalizer validates its shape and digest and carries it; it does not require the profile to be the YOLO one.
+- When the pixel provider (the hybrid crop run) differs from the geometry crop run, the finalizer also requires the
+  cache manifest's `source.crop_run_reference` to equal the live provider reference and
+  `preprocessing.document.roi_provider` to match the provider's record. The YOLO producer gets both from
+  `validate_crop_run_provider_record` and the cache manifest; a TailCycleNet producer can do the same.
+- The `yolo_pose` method filter appears only in training-prep and legacy tools (`zarr_yolo_dataset_loader`,
+  `prepare_keypoint_training_from_registry`, `run_keypoints_batch`, `visualize_keypoints`). Nothing in the
+  whole-recording chain filters on it.
+- `configs/fisheye/pose_schemas/head_tail11_fins_v2.json` defines the 19 labels. Heading and body frame take
+  `swim_bladder`, `eye_left` and `eye_right` by label; all three are in the 19-point skeleton.
+- Palette pins `torch>=2.5,<2.6`; TailCycleNet needs `torch>=2.9`. TailCycleNet is run as a separate program from its
+  pinned environment and is never imported.
+
+**Measurements (2026-12-20; evidence under `universal-pose-model/evidence/upm-bb3b/`).**
+- Ten minutes of 2026_10_17_12_06_15 Cam2010093 on one L4 (csub job 156912295): 60,000 frames in 701 s
+  (85.6 frames/s), 19 points on every frame, every window ok. A 543,596-frame stream is about 1 h 46 min of inference.
+- Eye points against the mask eye-blob centres, same 59,925 rows, median distance: TailCycleNet 1.62 px, 5-point
+  padded 2.37 px, 5-point unpadded 4.50 px. With the tail bent over 120 degrees: 1.74, 5.91, 7.13 px.
+- On the tightest C-bends TailCycleNet's eye points collapse onto the midline or one eye, and the tail trace can
+  tangle, while its visibility output stays near 1 (contact sheet in `evidence/upm-82ro/`). Its confidence head is
+  untrained.
+- The model was trained on frames whose pixels had been stretched: `y' = clip(round((y - 16) * 255 / 219), 0, 255)`
+  applied to the stored full-range luma. A retagged stream copy decoded by TailCycleNet reproduces that mapping
+  within 1 grey level (checked on frames 330000, 360000, 389999; a neighbouring frame differs by 55-222).
+- The flat ROI cache holds contract pixels: cache rows 329988-330051 equal the crop video's raw luma for frames
+  330000-330063 byte for byte.
+- Geometry on that stream: the geometry and hybrid crop runs have the same 543,571 rows. 543,543 are live-crop rows;
+  28 come from the full video; 25 video frames have no row. So the crop video alone cannot cover every row. The cache
+  can.
+
+## 3. Design
+
+One new GPU job per recording replaces the YOLO terminal job. Everything before it (crop runs, cache build) and after
+it (finalizer, masks, cleanup) is the existing chain.
+
+```
+flat ROI cache ──► TailCycleNet terminal job ──► terminal artifact ──► existing finalizer ──► raw, quality,
+(existing job)     (new, this design)            (same grammar)        (unchanged)            refined, body frame
+```
+
+### 3.1 The terminal job: `fisheye.utils.run_whole_recording_tailcyclenet_terminal`
+
+Same inputs as the YOLO terminal job where they mean the same thing (recording, analysis zarr, crop run, cache
+manifest, provider record digest, terminal run id, terminal output, scratch root), plus the TailCycleNet environment
+path, the model path and its expected SHA-256. It does five things on the node:
+
+1. **Bind inputs.** Read the cache manifest and build the same cache evidence the YOLO job builds (manifest and payload
+   digests, shape, dtype, pixel contract). Validate the crop provider record. Hash the model file and refuse if it
+   differs from the expected SHA-256. Read the environment's `IDENTITY.json` (TailCycleNet commit and lock digest).
+2. **Stage pixels.** Copy the cache payload to node scratch with a streamed SHA-256, as the YOLO job does. Apply the
+   declared mapping and write TailCycleNet's input: one session folder with one group of numbered images, in crop-row
+   order, plus whole-crop boxes. Row `i` of the crop run is image `i`. (Image format: section 5, question 1.)
+3. **Run TailCycleNet** as a subprocess: `<env>/tcn infer --data <session> --boxes <boxes> --dataset-name
+   zebrafish-19pt-head-tail11-fins --max-animals 1 --out <scratch>/pred`. Palette records the exact command, exit
+   code and the hashes of the prediction files.
+4. **Adapt.** Read `points2d.pq` and write the twelve arrays (section 3.2) into a scratch `keypoint_shard_runs/<id>`
+   group, completed and selector-ineligible.
+5. **Seal and publish the terminal tree** with the existing `_publish_terminal_tree` mechanics and a version 3 receipt
+   whose payload has the same keys as today. `model` carries the explicit binding and the TailCycleNet identity;
+   `preprocessing` carries the new profile (section 3.3).
+
+Shared mechanics (cache evidence, crop shell staging, terminal tree publication) move from the YOLO module into a small
+shared module that both producers call, in a separate behavior-preserving change with the YOLO job's receipt bytes as
+the golden test. They are not copied.
+
+### 3.2 The twelve arrays, for N crop rows and K = 19
+
+| array | value |
+|---|---|
+| `instance_key`, `source_crop_row_ids`, `source_acquisition_frame_index`, `frame_indices` | copied from the crop run, row order unchanged |
+| `keypoints_roi` | TailCycleNet x, y in crop pixels; a point outside `[0, 384)` or not finite becomes NaN |
+| `keypoints_img` | `keypoints_roi` + the row's `roi_coordinates_full` |
+| `keypoint_confidences` | TailCycleNet `visibility_probability`; NaN where the point is NaN |
+| `confidence` | row score (question 2) |
+| `pose_bbox_xyxy_roi`, `pose_bbox_xyxy_img` | extent of the finite points, padded and clipped to the crop; TailCycleNet has no box output |
+| `detection_success` | false when the row's window did not finish `ok`, or when `swim_bladder`, `eye_left` or `eye_right` is NaN |
+| `pose_failure_codes` | 0 on success; an existing code on failure (question 3) |
+
+Every crop row is present, as the receipt's `row_terminal_semantics` requires. The adapter refuses if the prediction
+table does not have exactly one animal and K points for each of the N images.
+
+### 3.3 Model and preprocessing identity
+
+- **Binding:** `build_explicit_pose_model_schema_binding` with the model file's SHA-256, skeleton
+  `head_tail11_fins_v2`, `model_kpt_shape [19, 3]`, the 19 labels and the schema's edges. The assertion id names the
+  TailCycleNet run and dataset name.
+- **Preprocessing profile:** `tailcyclenet_flat_cache_v1`, input mode `flat_bin_node_scratch`. Its document records the
+  cache digests and pixel contract, the provider record, the mapping by name (`limited_to_full_stretch_v1`) and
+  formula, the staged image format, the TailCycleNet commit, lock digest and environment path, the command, and
+  `box_prompt: whole_crop`. It states `matches_roi_pixel_contract: false`: the model sees mapped pixels, and the
+  stored pixels stay contract pixels.
+- **Model file:** question 4.
+
+### 3.4 Planner
+
+`fisheye.cluster.whole_recording_analysis` gets a keypoint-model choice. With `tailcyclenet` it builds this job in
+place of the YOLO terminal job, with the same dependencies and the same downstream jobs. It uses bsub like the rest
+of the chain. Resources from the trial: one L4, 8 cores, 64 GB, about 2.5 h for a 543,596-frame stream. The planner
+change is made with full-pipeline-runner, which owns that module's use.
+
+## 4. What must stay identical, and what changes
+
+- Identical: every existing 5-point run and receipt; the finalizer; the terminal receipt grammar and version; cache
+  manifests; crop runs. The YOLO terminal job's output for a fixed input stays byte for byte the same after the shared
+  module is extracted.
+- New: a second producer of version 3 terminal artifacts; one preprocessing profile id; one explicit model binding.
+- A TailCycleNet chain is published as production candidates, selector-ineligible, exactly as the finalizer publishes
+  today. Activation is a separate, reviewed step.
+
+## 5. Open questions for Jeremy
+
+1. **Staged image format.** Numbered PNGs (exact pixels, the same route as #567, about 540,000 files per recording on
+   node scratch) or one lossless video encoded on the node (one file; TailCycleNet's decoder then applies the stretch,
+   within 1 grey level). Recommendation: PNGs, if a 60,000-frame test shows the image route keeps roughly the video
+   route's speed; otherwise the lossless video with the frame check from the trial.
+2. **Row score.** TailCycleNet's confidence head is untrained. Recommendation: the smallest visibility among
+   `swim_bladder`, `eye_left` and `eye_right`, since those three drive heading and body frame.
+3. **Failure code.** The existing codes are YOLO-shaped. Recommendation: reuse `KEYPOINT_PAYLOAD_MISSING` for a window
+   that did not finish and `INSUFFICIENT_KEYPOINT_COUNT` for a missing head point, without adding codes now.
+4. **Model file.** Lili's checkpoint is read in place from her results folder, which can change or become unreadable.
+   Recommendation: one packaged copy under `/groups/johnson/johnsonlab/jeremy/models/` with its SHA-256, made with
+   `tailcyclenet package`, with Lili's agreement. Until then the job hashes her file at start and binds that digest.
+5. **C-bend frames.** Visibility does not flag the frames where the head points are wrong. Recommendation: publish as
+   is for the first recording, and add a geometric check (eye separation, eye to swim-bladder distance) as a quality
+   input afterwards, measured against the bend-frame lists in `upm-82ro`.
+
+## 6. Validation before any recording is published
+
+1. Extraction of the shared mechanics: the YOLO terminal job's receipt and arrays unchanged on a fixed input.
+2. Adapter unit tests on synthetic predictions: row order, NaN rules, out-of-crop points, a failed window, a missing
+   head point, wrong animal or point counts refused.
+3. Tampered inputs refused: changed model file, changed cache payload, a cache for another crop provider, a prediction
+   table with a missing row.
+4. Image route against the video route on the 60,000 trial frames: points agree within the smoke test's bound
+   (median about 1 px), and the measured speed is recorded.
+5. One recording end to end (2026_10_17_12_06_15 Cam2010093): cache build, terminal job, finalizer, four members
+   published as candidates; then the eye comparison of section 2 on the whole recording, including the 28 rows the crop
+   video cannot supply.
+6. The same recording through mask finalization in the order section 7 gives, before any batch.
+
+## 7. Order with the mask chain
+
+full-pipeline-runner, 2026-12-20: eye angles accept only masks whose eyes were assigned from a keypoint successor
+published from the raw member of the active keypoint bundle. For a TailCycleNet run to feed eye angles the order is:
+finalize the four members, activate that keypoint bundle, publish the successor, then finalize masks against the
+successor. That order and the activation are full-pipeline-runner's and Jeremy's; this design only has to deliver a
+terminal artifact the unchanged finalizer accepts.
+
+## 8. Staging
+
+- **PR 1:** extract the shared terminal mechanics from the YOLO producer (behavior-preserving, golden test).
+- **PR 2:** the adapter (predictions to twelve arrays) and the preprocessing profile, with unit tests. No cluster use.
+- **PR 3:** the terminal job module and its tests with a fake `tcn`.
+- **PR 4:** the planner choice, with full-pipeline-runner.
+- Then validation items 4 to 6, each needing Jeremy's go-ahead for the cluster jobs.
+
+## 9. Decision log
+
+- 2026-12-20: Jeremy made production runs for Li and Xiao the priority, ahead of candidate labels.
+- 2026-12-20: Jeremy approved a 10-minute trial ("We can do that submission first just to test"), then a
+  whole-recording inference run that writes no Palette store ("Lets do it"; csub job 156913454).
+- 2026-12-20: Jeremy's condition, relayed by full-pipeline-runner: the padded 5-point trial through mask finalization
+  first, then one TailCycleNet recording. full-pipeline-runner reports the condition met the same day.
+- 2026-12-20: palette-tailcycle owns this design and the terminal producer; full-pipeline-runner owns the planner's
+  use and the finalization chain.
