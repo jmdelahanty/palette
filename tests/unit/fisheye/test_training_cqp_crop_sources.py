@@ -89,16 +89,17 @@ def test_a_lossless_source_that_declares_gop_1_keeps_its_exact_binding(tmp_path)
     assert "crop_compression" not in source.encoder_contract
 
 
-def test_a_lossless_source_that_declares_the_routing_period_is_admitted(tmp_path):
-    """Split-GOP recordings (from November 2026): requested 25, every frame a keyframe."""
+@pytest.mark.parametrize("period", [25, 30, 100])
+def test_a_lossless_source_is_admitted_whatever_routing_period_it_declares(tmp_path, period):
+    """The routing period follows camera config (25 in production presets); no value is special."""
 
     source = resolve_acquisition_crop_source(
-        _lossless_source_with(tmp_path, requested_gop_length=25)
+        _lossless_source_with(tmp_path, requested_gop_length=period)
     )
 
     encoder = source.encoder_contract["encoder"]
-    # The binding records what the recorder declared, so the two kinds stay distinguishable.
-    assert encoder["requested_gop_length"] == 25
+    # The binding records what the recorder declared.
+    assert encoder["requested_gop_length"] == period
     assert encoder["resolved_gop_length"] == 1
     assert encoder["tuning"] == "lossless" and encoder["qp"] == 0
     assert "crop_compression" not in source.encoder_contract
@@ -107,8 +108,9 @@ def test_a_lossless_source_that_declares_the_routing_period_is_admitted(tmp_path
 @pytest.mark.parametrize(
     ("fields", "named"),
     [
-        pytest.param({"requested_gop_length": 12}, "requested_gop_length", id="other-period"),
         pytest.param({"requested_gop_length": 0}, "requested_gop_length", id="zero"),
+        pytest.param({"requested_gop_length": -25}, "requested_gop_length", id="negative"),
+        pytest.param({"requested_gop_length": 25.0}, "requested_gop_length", id="float"),
         pytest.param({"requested_gop_length": True}, "requested_gop_length", id="bool"),
         pytest.param({"requested_gop_length": "25"}, "requested_gop_length", id="string"),
         pytest.param({"requested_gop_length": _ABSENT}, "requested_gop_length", id="absent"),
@@ -120,14 +122,16 @@ def test_a_lossless_source_that_declares_the_routing_period_is_admitted(tmp_path
         ),
     ],
 )
-def test_a_lossless_source_with_any_other_gop_declaration_is_refused(tmp_path, fields, named):
+def test_a_lossless_source_with_a_malformed_or_not_all_intra_gop_declaration_is_refused(
+    tmp_path, fields, named
+):
     recording = _lossless_source_with(tmp_path, **fields)
 
     with pytest.raises(ValueError, match="not the frozen lossless contract") as refusal:
         resolve_acquisition_crop_source(recording)
     assert named in str(refusal.value)
     if named == "requested_gop_length":
-        assert "'expected': [1, 25]" in str(refusal.value)
+        assert "'expected': 'a positive integer'" in str(refusal.value)
 
 
 def test_qp29_source_is_admitted_with_its_qp(tmp_path):

@@ -19,11 +19,12 @@ The rule (``palette.orange_crop_cqp_gop1.v1``) reads the recorder summary:
 ``requested_gop_length`` is Orange's shard routing period (25), not the
 encoder GOP, and is not read. Any other combination is refused.
 
-The same field on a lossless crop: recordings before Orange's split-GOP
-encoding declare 1; later ones declare the routing period, 25, with
-``resolved_gop_length`` still 1 (every frame is a keyframe). The lossless
-check accepts exactly those two values (``LOSSLESS_REQUESTED_GOP_LENGTHS``)
-and still requires ``resolved_gop_length`` 1.
+The same field on a lossless crop: it is 1 when crop interleaving is off and
+otherwise the camera's full-frame GOP setting (25 in today's production
+presets), with ``resolved_gop_length`` still 1 because every frame is a
+keyframe. The lossless check therefore requires ``resolved_gop_length`` 1 and
+does not require any particular routing period: ``requested_gop_length`` must
+only be a positive integer, and the binding records the declared value.
 
 The QP the recorder actually received is sealed in the start snapshot at
 ``session.effective_configuration.environment.ORANGE_CROP_EXTERNAL_QP``
@@ -41,9 +42,6 @@ CQP_GOP1_PROFILE = "external_crop_hevc_cqp_gop1"
 CQP_TUNING = "hq"
 QP_RANGE = (1, 51)
 START_SNAPSHOT_QP_ENV = "ORANGE_CROP_EXTERNAL_QP"
-# ``requested_gop_length`` values a lossless, all-intra crop summary may
-# declare: 1 (before split-GOP encoding) or Orange's shard routing period.
-LOSSLESS_REQUESTED_GOP_LENGTHS = (1, 25)
 
 
 class CropCompressionRefusal(ValueError):
