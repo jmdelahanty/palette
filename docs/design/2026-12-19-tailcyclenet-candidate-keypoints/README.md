@@ -114,7 +114,16 @@ Palette.
   `calibration.toml`, `groups.pq`, and per group and camera either a video or an image directory of exactly `n_frames`
   files named `%06d.png`, contiguous from `000000` (spec section 11). Images are read with `cv2.imread` into 3-channel
   uint8 and converted BGR→RGB (`tailcyclenet/data/pixels.py` `load_warps`); a grey PNG gives R = G = B. `--boxes`
-  works with `--data`. Not yet run on such a folder by us: the first PR A smoke test does that.
+  works with `--data`; its key is `<session id>/<group id>`, shape `(1, n_frames, 2, 2)` corner points.
+- **Staged-image smoke (2026-12-20, ws1 A6000, scratch only).** Two 32-frame groups around arena_2 frames 12582 and
+  13281, staged as section 3.1 describes (raw luma decode, then the mapping), ran through `tcn infer --data` with
+  every window `ok`. Results:
+  - The raw luma of both target frames equals the stored `roi_images` exactly.
+  - The staged PNGs differ from PyAV's `rgb24` decode of the same 64 frames by at most 1 grey level (all channels),
+    the rounding in PyAV's colour conversion.
+  - The target-frame points agree with the upm-y6ba continuous `--videos` run of 12000-18000: median 1.26 and 0.88
+    px, worst point 1.9 and 2.8 px (tail points). Same GPU, so this is the effect of the 32-frame context and the
+    1-level rounding, inside validation item 1's 2 px median.
 
 ## 3. Shape
 
@@ -149,7 +158,7 @@ csub's rw root. It is a model-input and model-output area, never a recording or 
    `roi_images[i]` byte for byte. This proves frame identity (a neighbouring frame differs by about 14 levels) with
    no tolerance and no second decoder;
 5. applies the declared mapping `y' = clip(round((y - 16) * 255 / 219), 0, 255)` to every frame. This is the mapping
-   PyAV applied to the tv-tagged videos Lili's model was trained on (measured identical, max difference 0, section
+   PyAV applied to the tv-tagged videos Lili's model was trained on (within 1 grey level of PyAV's `rgb24`, section
    2). It is applied the same way to tv- and pc-tagged videos, so no retagged copy exists;
 6. writes the session folder: `session.toml`, a one-camera `calibration.toml`, `groups.pq`, and
    `frames/<group>/<cam>/%06d.png` (lossless 8-bit grey), plus `boxes.npz` with one whole-crop box (0, 0, 384, 384)
