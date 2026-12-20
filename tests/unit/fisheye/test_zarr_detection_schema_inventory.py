@@ -8,6 +8,7 @@ from fisheye.diagnostics.zarr_detection_schema_inventory import (
     DETECTION_OUTPUT,
     DETECTION_SUMMARY_OUTPUT,
     render_detection_inventory,
+    summarize_detection_inventory,
 )
 from fisheye.diagnostics.zarr_storage_census import build_census
 
@@ -21,7 +22,7 @@ def _build() -> dict[str, object]:
 
 def test_detection_inventory_separates_declarations_from_runtime_variants() -> None:
     document = _build()["detection_document"]
-    summary = document["summary"]
+    summary = summarize_detection_inventory(document)
 
     assert summary["declared_variant_count"] == 4
     assert summary["declared_array_binding_count"] == 35
@@ -62,7 +63,11 @@ def test_detection_inventory_exposes_known_declaration_conflicts() -> None:
     document = _build()["detection_document"]
     conflicts = {row["conflict_id"]: row for row in document["conflicts"]}
 
-    assert len(conflicts) == document["summary"]["unresolved_conflict_count"] == 13
+    assert (
+        len(conflicts)
+        == summarize_detection_inventory(document)["unresolved_conflict_count"]
+        == 13
+    )
     bbox = conflicts["current.detect_yolo_canonical:bbox_norm_coords:dtype"]
     assert bbox["declared"] == "float32"
     assert bbox["observed_current"] == "float64"
@@ -81,7 +86,7 @@ def test_detection_inventory_exposes_known_declaration_conflicts() -> None:
 def test_detection_inventory_records_accepted_float32_geometry_target() -> None:
     document = _build()["detection_document"]
 
-    assert document["schema_version"] == 3
+    assert document["schema_version"] == 4
     assert document["accepted_target_decisions"] == [
         {
             "decision_id": "canonical_detection_continuous_geometry_dtype.v1",
@@ -158,3 +163,76 @@ def test_checked_in_detection_inventory_matches_generator() -> None:
     assert (REPO_ROOT / DETECTION_SUMMARY_OUTPUT).read_text(
         encoding="utf-8"
     ) == expected_markdown
+
+
+def test_detection_evidence_uses_symbols_not_source_lines() -> None:
+    document = _build()["detection_document"]
+    variants = [*document["declared_variants"], *document["current_runtime_variants"]]
+    evidence = [
+        array["evidence"] for variant in variants for array in variant["arrays"]
+    ]
+    assert evidence
+    assert all(set(item) == {"file", "symbol"} for item in evidence)
+    canonical = next(
+        variant
+        for variant in document["current_runtime_variants"]
+        if variant["variant_id"] == "current.detect_yolo_canonical"
+    )
+    assert {array["evidence"]["symbol"] for array in canonical["arrays"]} == {
+        canonical["producer"]
+    }
+    rows = [*document["schema_evidence"], *document["writer_evidence"]]
+    assert rows
+    assert all("line" not in row and isinstance(row["ordinal"], int) for row in rows)
+    ids = [row["evidence_id"] for row in rows]
+    assert len(ids) == len(set(ids))
+
+
+def test_runtime_evidence_symbols_name_existing_definitions() -> None:
+    import ast
+
+    document = _build()["detection_document"]
+    for variant in document["current_runtime_variants"]:
+        for array in variant["arrays"]:
+            evidence = array["evidence"]
+            module, _, qualname = evidence["symbol"].partition(":")
+            assert evidence["file"] == "src/" + module.replace(".", "/") + ".py"
+            tree = ast.parse((REPO_ROOT / evidence["file"]).read_text())
+            names = {
+                node.name
+                for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            } | {
+                target.id
+                for node in tree.body
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                for target in (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if isinstance(target, ast.Name)
+            }
+            assert qualname in names, evidence
+
+
+def test_detection_markdown_counts_are_recomputed_from_persisted_records() -> None:
+    persisted = json.loads((REPO_ROOT / DETECTION_OUTPUT).read_text(encoding="utf-8"))
+    assert "summary" not in persisted
+    markdown = (REPO_ROOT / DETECTION_SUMMARY_OUTPUT).read_text(encoding="utf-8")
+    assert markdown == render_detection_inventory(persisted)
+
+    def bindings(key: str) -> int:
+        return sum(len(item["arrays"]) for item in persisted[key])
+
+    expected_lines = [
+        f"- `{len(persisted['declared_variants'])}` declared variants with "
+        f"`{bindings('declared_variants')}` array bindings;",
+        f"- `{len(persisted['current_runtime_variants'])}` current runtime variants "
+        f"with `{bindings('current_runtime_variants')}` array bindings;",
+        f"- `{len(persisted['conflicts'])}` unresolved declaration/runtime conflicts;",
+        f"- `{len(persisted['downstream_lineage'])}` detection-lineage leaf names",
+        f"- `{len(persisted['dated_physical_observations'])}` dated Sleepyfish "
+        f"observations with `{bindings('dated_physical_observations')}` physical",
+    ]
+    lines = markdown.splitlines()
+    for expected in expected_lines:
+        assert any(line.startswith(expected) for line in lines), expected
