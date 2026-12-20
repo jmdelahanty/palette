@@ -76,8 +76,12 @@ The stage runs only a **registered** model, and the registry is never opened on 
 
 - **Registry:** a new task type `subject_masks_promptable` with its own resolver (option (a) from `cluster-training-workload`), on the user's condition that it records the provenance below. `record_training_model` for this task type refuses a row without: weights sha256, base checkpoint path and sha256, resolved trainer config sha256, `sam3` commit, environment identity, prompt recipe, eye-assignment method id, held-out recordings, and at least one `training_run_inputs` row per source. A row under the existing `subject_masks` type could be selected by `resolve_best_subject_mask_model` and loaded as a U-Net, because that resolver has no architecture filter. A new type needs a code change in the task-type allow-list and no migration. The alternative, a model-family column that the view and both resolvers filter on, needs a migration.
 - **Model store:** `models/subject_masks_promptable/<set_id>/<run_id>/` holding the weights with a `content_v1.json` digest, the base checkpoint by path and digest (not copied), the resolved trainer config, the `sam3` commit, the environment identity, metrics, the training-input manifest, the prompt recipe and the eye-assignment method id.
-- **Status:** registered as `awaiting_promotion`. Promotion to `success` requires training inputs Palette can reproduce: a merged export through `export_subject_mask_training_zarr`, with the COCO conversion as a recorded step after it. The two exploratory models do not meet that and are not candidates for promotion.
-- **Recorded in each seed run:** registered model run id, weights digest, base checkpoint digest, prompt recipe id and text, score threshold, per-component score, source crop run and its binding digest, eye-assignment method, producing commit.
+- **Which models may seed.** A seed is a candidate that a person reviews before anything is trained on it, so the stage may run a model registered as `awaiting_promotion`, on three conditions:
+  - the sealed task names that model explicitly, by registered run id and weights sha256; the sealing command never picks a model by ranking, and it refuses a model that is not registered or lacks the required provenance;
+  - the resolver for unattended use still returns only `success` models, so an `awaiting_promotion` model is never selected implicitly by any stage;
+  - the seed run records the model's status at sealing (`model_status_at_seal`), so a reader can tell which seeds came from an unpromoted model.
+- **Promotion** to `success` still requires training inputs Palette can reproduce: a merged export through `export_subject_mask_training_zarr` from registered stores, with the COCO conversion as a recorded step after it. The two exploratory models do not meet that. They may be registered as `awaiting_promotion` with their inputs recorded as they were (source stores, the scratch COCO export, the exporting script's commit), and may seed on the conditions above. Promotion matters for unattended production inference, not for seeding.
+- **Recorded in each seed run:** registered model run id, the model's status at sealing, weights digest, base checkpoint digest, prompt recipe id and text, score threshold, per-component score, source crop run and its binding digest, eye-assignment method, producing commit.
 
 ### The chain
 
@@ -90,7 +94,7 @@ Seeding is **its own chain, `subject_mask_seed`**, not a step appended to `train
 
 The person comes after the second step, as in the box chain. Importing tasks stays an operator action with the labeling owner.
 
-No validator exists for a raw `subject_mask_runs` run, so this design adds `validate_subject_mask_seed_run` in Palette (not in the runner). It checks schema and channel availability, row identity against the crop run (`crop.frame_indices[source_crop_row_ids] == frame_indices`), dense masks present, per-row validity present, per-component provenance and the completion marker. It refuses a run whose model binding does not match the sealed task, and it returns a 64-hex digest of what it checked, as the chain requires of every validator.
+No validator exists for a raw `subject_mask_runs` run, so this design adds `validate_subject_mask_seed_run` in Palette (not in the runner). It checks schema and channel availability, row identity against the crop run (`crop.frame_indices[source_crop_row_ids] == frame_indices`), dense masks present, per-row validity present, per-component provenance and the completion marker. It refuses a run whose model binding (run id, weights digest, status at sealing) does not match the sealed task, and it returns a 64-hex digest of what it checked, as the chain requires of every validator.
 
 **Environment.** `sam3` needs Python 3.12 and Palette runs on 3.11, so the `seed` step needs its own pinned image holding both. `fisheye.flow.chain` (PR #579) runs `scripts/py` from the pinned deployment and has no per-step image; `fisheye.flow.lsf` already supports a pinned image for the training workflow. The stage therefore **depends on a small addition to the chain module**, which the runner's owner (`intake-workflow`) reviews.
 
@@ -129,6 +133,10 @@ The training stores being built from Li and Xiao's recordings are the first use.
 5. The chain definition file under `workflows/chains/` and the sealing command, which resolves the model on ws1.
 6. A training export for a promotable model: left/right schema passed explicitly, a split by recording in the builder, and the COCO conversion step.
 
+## What gates the first seeds
+
+No hand-labelled masks of the new fish are needed. In the order expected to bind: the stores themselves (base, detector, box review, crops); the stage, eye-side method, validator, chain definition and per-step image; and registration of the model, which needs the new task type. A retrain is not on that path.
+
 ## Open questions for the user
 
 None on 2026-12-20. Two things are unverified and are named where they arise: that assembly accepts a union-schema body in a `subject_v1_lr` run, and how the model behaves on Li and Xiao's fish.
@@ -137,6 +145,7 @@ None on 2026-12-20. Two things are unverified and are named where they arise: th
 
 - 2026-12-20: drafted. The user chose a new registered-model stage on the generic chain over extending `run_sam_subject_masks`, and asked whether the mask rule means keypoints are no longer used; the section "Left and right eye" answers that it does not.
 - 2026-12-20: the user accepted the mask rule with the keypoint cross-check; accepted a new task type on condition that it records the relevant provenance; required a per-step image; and set the first use as re-seeding masks not yet reviewed, then the stores built from Li and Xiao's recordings.
+- 2026-12-20: the user agreed that the seed stage may run an explicitly named `awaiting_promotion` model, so seeding does not wait for a promotable retrain.
 - 2026-12-20: the user chose registered per-recording stores as the only training inputs for a promotable model, and moved the first use to the stores built from Li and Xiao's recordings; re-seeding existing unreviewed masks waits.
 - 2026-12-20: re-seeding rules corrected after `palette-training-data` read the assembly code: approval is carried only through `promote_source_review`, with a byte-identity check.
 - 2026-12-20: revised after review by `palette-training-data`: seeding is its own two-step chain; the model is resolved at sealing on ws1 because no node step may open the registry; empty seeds are carried as per-row validity into the export; the per-step image is named as a dependency on the chain module; question 5 is put as two routes.
