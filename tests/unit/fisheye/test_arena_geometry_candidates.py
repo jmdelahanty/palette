@@ -1195,3 +1195,143 @@ def test_single_video_identity_keeps_whole_video_shape(tmp_path) -> None:
     )
 
     assert (size, name, path) == (7, "Cam1.mp4", None)
+
+
+# --- Preservation goldens (frozen 2026-12-20 at d84b4c353) -------------------
+
+_GOLDEN_FIT_REVIEW_RUN = "arena-geometry-fit-review-golden"
+_GOLDEN_REVIEW = {
+    "reviewer": "reviewer@example.org",
+    "reviewed_at_utc": "2026-12-20T12:00:00Z",
+}
+
+
+def _stub_embedded_fit_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Embedded fit-review evidence whose candidate record is path-free."""
+
+    report, montage = _palette_fit_inputs(tmp_path)
+    prefix = f"analysis/{mod.FIT_REVIEW_RUNS_PARENT}/{_GOLDEN_FIT_REVIEW_RUN}"
+    evidence = SimpleNamespace(
+        run_name=_GOLDEN_FIT_REVIEW_RUN,
+        review_record_sha256="9" * 64,
+        fit_report_bytes=report.read_bytes(),
+        montage_bytes=montage.read_bytes(),
+        acquisition_reveal_bytes=None,
+        fit_report_ref=f"{prefix}/fit_report.json",
+        montage_ref=f"{prefix}/review_montage.png",
+        acquisition_reveal_ref=None,
+    )
+    monkeypatch.setattr(
+        mod, "load_arena_geometry_fit_review_evidence", lambda *_a, **_k: evidence
+    )
+
+
+def _single_video_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    root_arena: dict[str, object] | None = None,
+) -> Path:
+    """A real analysis Zarr for the single-video binding branch.
+
+    Only the two persisted pixel-frame authority loaders are stubbed; the root
+    attributes, the frame node lookup and the arena/coordinate binding rules
+    run unmodified.
+    """
+
+    archive = tmp_path / "recording" / "zarr" / "recording_analysis.zarr"
+    root = zarr.open_group(str(archive), mode="w", zarr_format=3)
+    root.attrs.update(
+        {
+            "camera_id": "2010093",
+            "rig_id": "omnifin0",
+            "canvas_name": "shadow",
+            "arena_id": "arena_1",
+            **(root_arena or {}),
+            "source_video_metadata": {
+                "total_frames": 1000,
+                "source_video": "Cam2010093_test.mp4",
+                "file_fingerprint": {"size_bytes": 1234},
+            },
+        }
+    )
+    root.require_group("analysis/coordinate_frames/source_camera/2010093/continuous")
+    coordinate, _arena, _source = _palette_binding()
+    endpoint = SimpleNamespace(
+        space_id=coordinate["space_id"],
+        pixel_convention=coordinate["pixel_convention"],
+        units=coordinate["units"],
+        width=coordinate["native_width_px"],
+        height=coordinate["native_height_px"],
+        record_ref=coordinate["pixel_frame_record_ref"],
+        record_sha256=coordinate["pixel_frame_record_sha256"],
+    )
+    monkeypatch.setattr(
+        mod,
+        "load_persisted_acquisition_camera_authority",
+        lambda *_a, **_k: (object(), object()),
+    )
+    monkeypatch.setattr(
+        mod,
+        "load_source_camera_pixel_frame_authority",
+        lambda *_a, **_k: SimpleNamespace(
+            endpoint=endpoint, assert_verified=lambda: None
+        ),
+    )
+    return archive
+
+
+def test_acquisition_candidate_identities_are_frozen(tmp_path: Path) -> None:
+    daily = _plan(tmp_path / "recording.zarr")
+    physical = mod.build_acquisition_geometry_candidate_record(
+        _physical_bound_mask(), recovery_binding=None
+    )
+    physical_digest = hashlib.sha256(
+        strict_json_dumps(physical).encode("utf-8")
+    ).hexdigest()
+
+    assert daily.candidate_id == "arena-geometry-acquisition-dddaeb005aebe80bb638d6f6"
+    assert daily.candidate_record_sha256 == (
+        "dddaeb005aebe80bb638d6f6977a4b90409513a8fd93a61170e82fb9c8b62ee5"
+    )
+    assert physical_digest == (
+        "48640ede09add8ba764f5adfd95da959aa490ce4a0a064f9d78ce822ce511cfa"
+    )
+
+
+def test_embedded_palette_candidate_identity_is_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_embedded_fit_review(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "_source_camera_candidate_binding",
+        lambda *_args, **_kwargs: _palette_binding(),
+    )
+
+    plan = mod.plan_reviewed_palette_geometry_candidate(
+        source_zarr=tmp_path / "recording.zarr",
+        fit_review_run=_GOLDEN_FIT_REVIEW_RUN,
+        **_GOLDEN_REVIEW,
+    )
+
+    assert plan.candidate_id == "arena-geometry-palette-88f55233b19a47d0b874de01"
+
+
+def test_single_video_candidate_bound_from_root_attributes_is_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_embedded_fit_review(monkeypatch, tmp_path)
+    archive = _single_video_archive(tmp_path, monkeypatch)
+
+    plan = mod.plan_reviewed_palette_geometry_candidate(
+        source_zarr=archive,
+        fit_review_run=_GOLDEN_FIT_REVIEW_RUN,
+        **_GOLDEN_REVIEW,
+    )
+
+    assert plan.candidate_record["arena_binding"] == _palette_binding()[1]
+    assert plan.candidate_record["coordinate_binding"] == _palette_binding()[0]
+    assert plan.candidate_id == "arena-geometry-palette-88f55233b19a47d0b874de01"

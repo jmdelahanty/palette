@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -146,13 +148,15 @@ def _build_request(
     *,
     selected: str = "palette",
     gate_margin_mm: float | None = None,
+    materialize_paths: bool = True,
 ) -> approval.GeometryReviewApprovalRequest:
     zarr_path = tmp_path / "recording_analysis.zarr"
-    zarr_path.mkdir(exist_ok=True)
     recording_dir = tmp_path / "recording"
-    recording_dir.mkdir(exist_ok=True)
     video = recording_dir / "camera.mp4"
-    video.touch(exist_ok=True)
+    if materialize_paths:
+        zarr_path.mkdir(exist_ok=True)
+        recording_dir.mkdir(exist_ok=True)
+        video.touch(exist_ok=True)
     root = _Root(
         attrs={
             "recording_id": "recording-1",
@@ -736,3 +740,100 @@ def test_approval_registry_update_none_drops_only_the_registry_refresh(
         "detect_quality",
         "detect_refine",
     ]
+
+
+# Fixed, never-created absolute paths: the request identity hashes resolved
+# paths, so goldens need a path that does not depend on pytest's tmp_path.
+_GOLDEN_BASE = Path("/palette-golden-fixture/geometry-review-approval")
+
+# Request bytes and identities frozen on 2026-12-20 at d84b4c353, before the
+# fit-only approval variant existed. They must never change.
+_GOLDEN_REQUESTS = {
+    ("palette", None): (
+        "geometry_review_approval_3cab51a4551c9491f9ef0ec7",
+        "5d3fecf1ec6a5c18d10065f141796841a20e76f2ce7f2206b5b30168b9c8f97b",
+    ),
+    ("acquisition", None): (
+        "geometry_review_approval_ef5cc1ec116fe5974907f76a",
+        "3015e79a335e659c448b5d749de8fb65a7db5e1b94bde4944a01eb730243eb06",
+    ),
+    ("acquisition", 1.5): (
+        "geometry_review_approval_01b58d3097f5c728f3ed095d",
+        "832197637d3d670ab938552d8b4c8117bdfdc4b008e4848cd273da6cca487914",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("selected", "gate_margin_mm"),
+    sorted(_GOLDEN_REQUESTS, key=lambda key: (key[0], key[1] or 0.0)),
+)
+def test_version_1_and_2_request_identities_are_frozen(
+    monkeypatch: pytest.MonkeyPatch,
+    selected: str,
+    gate_margin_mm: float | None,
+) -> None:
+    assert not _GOLDEN_BASE.exists()
+    request = _build_request(
+        _GOLDEN_BASE,
+        monkeypatch,
+        selected=selected,
+        gate_margin_mm=gate_margin_mm,
+        materialize_paths=False,
+    )
+
+    assert (request.request_id, request.request_sha256) == _GOLDEN_REQUESTS[
+        (selected, gate_margin_mm)
+    ]
+    assert request.payload["schema_version"] == (1 if gate_margin_mm is None else 2)
+    assert "variant" not in request.payload["identity"]
+    revalidated = approval.validate_geometry_review_approval_request(request.payload)
+    assert (revalidated.request_id, revalidated.request_sha256) == (
+        request.request_id,
+        request.request_sha256,
+    )
+
+
+_CORPUS_ENV = "PALETTE_GEOMETRY_APPROVAL_CORPUS_ROOT"
+_CORPUS_DIGESTS = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures"
+    / "geometry_review_approval_corpus_2026_12_20"
+    / "request_digests.json"
+)
+
+
+@pytest.mark.skipif(
+    _CORPUS_ENV not in os.environ,
+    reason=(
+        f"opt-in read-only corpus check: set {_CORPUS_ENV} to the approval root "
+        "that holds requests/"
+    ),
+)
+def test_persisted_approval_request_corpus_still_validates() -> None:
+    """Every persisted request re-derives its frozen id and digest (read-only)."""
+
+    expected = json.loads(_CORPUS_DIGESTS.read_text(encoding="utf-8"))
+    digests = expected["request_sha256_by_id"]
+    assert len(digests) == expected["request_count"]
+    requests_root = Path(os.environ[_CORPUS_ENV]).expanduser().resolve() / "requests"
+    observed: dict[str, str] = {}
+    failures: list[str] = []
+    for path in sorted(requests_root.glob("*.json")):
+        try:
+            request = approval.load_geometry_review_approval_request(path)
+        except approval.GeometryReviewApprovalError as exc:
+            failures.append(f"{path.name}: {exc}")
+            continue
+        if path.stem != request.request_id:
+            failures.append(f"{path.name}: file name differs from {request.request_id}")
+        observed[request.request_id] = request.request_sha256
+    assert failures == []
+    missing = sorted(set(digests) - set(observed))
+    assert missing == []
+    changed = sorted(
+        request_id
+        for request_id, digest in digests.items()
+        if observed[request_id] != digest
+    )
+    assert changed == []
