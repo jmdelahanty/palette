@@ -65,6 +65,10 @@ from .validated_behavior_frame_clock_contracts import (
     FRAME_CLOCK_EXPORT_PROFILE_ID,
     RECORDING_CLOCK_METADATA_TABLE,
 )
+from .validated_behavior_eye_median_contracts import (
+    EYE_MEDIAN_CAPABILITY_KEYS,
+    EYE_MEDIAN_EXPORT_PROFILE_ID,
+)
 
 
 class CoreBehaviorExportAdapterError(ValueError):
@@ -126,6 +130,7 @@ class _CoreBehaviorContext:
             CORE_BEHAVIOR_EXPORT_PROFILE_ID,
             BOUT_KINEMATICS_EXPORT_PROFILE_ID,
             FRAME_CLOCK_EXPORT_PROFILE_ID,
+            EYE_MEDIAN_EXPORT_PROFILE_ID,
         }:
             _fail("Core-behavior extractor received an unsupported export profile.")
         self.bound = bind_core_behavior_cohort_sources(
@@ -142,7 +147,9 @@ class _CoreBehaviorContext:
         capabilities = _mapping(
             bundle_member.get("capabilities"), field="bundle capabilities"
         )
-        if self.export_profile_id == FRAME_CLOCK_EXPORT_PROFILE_ID:
+        if self.export_profile_id == EYE_MEDIAN_EXPORT_PROFILE_ID:
+            capability_keys = EYE_MEDIAN_CAPABILITY_KEYS
+        elif self.export_profile_id == FRAME_CLOCK_EXPORT_PROFILE_ID:
             capability_keys = FRAME_CLOCK_CAPABILITY_KEYS
         elif self.export_profile_id == BOUT_KINEMATICS_EXPORT_PROFILE_ID:
             capability_keys = BOUT_KINEMATICS_CAPABILITY_KEYS
@@ -312,15 +319,17 @@ def _eye_trace_samples(context: _CoreBehaviorContext) -> ValidatedBehaviorBatchS
         projection=capability["projection_contract"],
         row_group_rows=context.row_group_rows,
     )
-    # Installed validated-behaviour profiles keep the pre-median eye-trace
-    # roster; the median columns exist only in the standalone eye-trace export.
-    source_fields = {
-        field.name for field in ARROW_TABLE_CONTRACTS[EYE_TRACE_SAMPLES_TABLE].fields
-    } - EYE_TRACE_MEDIAN_FIELDS
-    batches = (
-        {name: value for name, value in batch.items() if name in source_fields}
-        for batch in batches
-    )
+    source_fields: set[str] | None = None
+    if context.export_profile_id != EYE_MEDIAN_EXPORT_PROFILE_ID:
+        # Profiles older than the eye-median profile keep the pre-median
+        # eye-trace roster; only the eye-median profile carries the columns.
+        source_fields = {
+            field.name for field in ARROW_TABLE_CONTRACTS[EYE_TRACE_SAMPLES_TABLE].fields
+        } - EYE_TRACE_MEDIAN_FIELDS
+        batches = (
+            {name: value for name, value in batch.items() if name in source_fields}
+            for batch in batches
+        )
     return _batch_source(
         _cohortize_standalone_batches(
             context,
@@ -805,8 +814,20 @@ def build_core_behavior_bout_frame_clock_row_extractors() -> (
     )
 
 
+def build_core_behavior_bout_frame_clock_eye_median_row_extractors() -> (
+    Mapping[str, Callable[..., Any]]
+):
+    """Return the frame-clock profile's extractors; its eye trace keeps the
+    median columns (selected by the export profile ID in the context)."""
+
+    return _build_row_extractors(
+        {**_PRODUCERS, **_BOUT_PRODUCERS, **_FRAME_CLOCK_PRODUCERS}
+    )
+
+
 __all__ = [
     "CoreBehaviorExportAdapterError",
+    "build_core_behavior_bout_frame_clock_eye_median_row_extractors",
     "build_core_behavior_bout_frame_clock_row_extractors",
     "build_core_behavior_bout_row_extractors",
     "build_core_behavior_row_extractors",
