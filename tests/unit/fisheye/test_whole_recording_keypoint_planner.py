@@ -28,6 +28,11 @@ def _make_target(tmp_path: Path, name: str) -> dict[str, str]:
     recording_dir = tmp_path / "recordings" / name
     zarr_path = recording_dir / "zarr" / f"{name}_analysis.zarr"
     zarr_path.mkdir(parents=True, exist_ok=True)
+    # The analysis planner reads the root keypoint bundle authority (none here).
+    _write_json(
+        zarr_path / "zarr.json",
+        {"zarr_format": 3, "node_type": "group", "attributes": {}},
+    )
     crop_path = zarr_path / "crop_runs" / "crop_001"
     _write_json(
         crop_path / "zarr.json",
@@ -542,9 +547,16 @@ def test_whole_recording_analysis_plan_forks_inference_and_joins_finalization(
     assert jobs["refine:target_0"].dependency.upstream_job_keys == (
         "predict:target_0",
     )
+    assert jobs["keypoint_bundle_activation:target_0"].dependency.upstream_job_keys == (
+        "refine:target_0",
+        "mask_infer:target_0",
+    )
+    assert jobs[
+        "keypoint_coordinate_successor:target_0"
+    ].dependency.upstream_job_keys == ("keypoint_bundle_activation:target_0",)
     assert jobs["mask_finalize:target_0"].dependency.upstream_job_keys == (
         "mask_infer:target_0",
-        "refine:target_0",
+        "keypoint_coordinate_successor:target_0",
     )
     assert jobs["mask_publish:target_0"].dependency.upstream_job_keys == (
         "mask_finalize:target_0",
@@ -648,10 +660,13 @@ def test_whole_recording_analysis_plan_forks_inference_and_joins_finalization(
         "/scratch/__PALETTE_LSF_USER__/__PALETTE_LSF_JOBID__/"
         "subject_mask_output_staging"
     ]
-    exact_index = finalization_command.index("--refined-keypoint-run") + 1
+    assert "--refined-keypoint-run" not in finalization_command
+    group_index = finalization_command.index("--assignment-keypoint-group") + 1
+    assert finalization_command[group_index] == "keypoints_runs"
+    exact_index = finalization_command.index("--assignment-keypoints-run") + 1
     assert (
         finalization_command[exact_index]
-        == "refined_keypoints_goodcopbadcop_20260710"
+        == "keypoints_coordinate_successor_goodcopbadcop_20260710"
     )
     assert all("latest" not in argument for argument in finalization_command)
     assert jobs["mask_finalize:target_0"].metadata[
@@ -705,9 +720,16 @@ def test_whole_recording_analysis_composes_cache_builds_into_both_inference_bran
     assert jobs["refine:target_0"].dependency.upstream_job_keys == (
         "predict:target_0",
     )
+    assert jobs["keypoint_bundle_activation:target_0"].dependency.upstream_job_keys == (
+        "refine:target_0",
+        "mask_infer:target_0",
+    )
+    assert jobs[
+        "keypoint_coordinate_successor:target_0"
+    ].dependency.upstream_job_keys == ("keypoint_bundle_activation:target_0",)
     assert jobs["mask_finalize:target_0"].dependency.upstream_job_keys == (
         "mask_infer:target_0",
-        "refine:target_0",
+        "keypoint_coordinate_successor:target_0",
     )
     assert jobs["mask_publish:target_0"].dependency.upstream_job_keys == (
         "mask_finalize:target_0",
@@ -718,6 +740,7 @@ def test_whole_recording_analysis_composes_cache_builds_into_both_inference_bran
     ] == [
         "roi_cache",
         "keypoints",
+        "keypoint_authority",
         "subject_masks",
         "analysis_validation",
         "cache_cleanup",
@@ -1442,3 +1465,291 @@ def test_mask_finalization_and_publication_pin_native_threads(
         analysis_planner.subject_mask_publication_memory_gb(8)[0]
     )
 
+
+
+def _set_root_attrs(zarr_path: Path, attributes: dict) -> None:
+    _write_json(
+        zarr_path / "zarr.json",
+        {"zarr_format": 3, "node_type": "group", "attributes": attributes},
+    )
+
+
+def _active_authority(raw_run: str) -> dict:
+    return {
+        "schema_id": "palette.keypoint_v2.bundle_authority",
+        "crop": {"run_id": "crop_001"},
+        "members": {
+            "raw_keypoints": {"run_id": raw_run},
+            "keypoint_quality": {"run_id": "keypoint_quality_old"},
+            "refined_keypoints": {"run_id": "refined_keypoints_old"},
+            "body_frame": {"run_id": "body_frame_old"},
+        },
+    }
+
+
+def _target_zarr(tmp_path: Path, index: int) -> Path:
+    return (
+        tmp_path
+        / "recordings"
+        / f"target_{index}"
+        / "zarr"
+        / f"target_{index}_analysis.zarr"
+    )
+
+
+def test_keypoint_authority_jobs_order_mask_finalization_after_the_successor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    order = [job.job_key for job in plan.lsf_workflow.topological_jobs()]
+
+    for index in range(2):
+        target = f"target_{index}"
+        activation = f"keypoint_bundle_activation:{target}"
+        successor = f"keypoint_coordinate_successor:{target}"
+        assert jobs[activation].dependency.upstream_job_keys == (
+            f"refine:{target}",
+            f"mask_infer:{target}",
+        )
+        assert jobs[successor].dependency.upstream_job_keys == (activation,)
+        assert jobs[f"mask_finalize:{target}"].dependency.upstream_job_keys == (
+            f"mask_infer:{target}",
+            successor,
+        )
+        assert order.index(f"refine:{target}") < order.index(activation)
+        assert order.index(activation) < order.index(successor)
+        assert order.index(successor) < order.index(f"mask_finalize:{target}")
+
+        # Mask inference keeps running beside keypoints: no keypoint job is
+        # upstream of it, directly or transitively.
+        upstream: set[str] = set()
+        frontier = [f"mask_infer:{target}"]
+        while frontier:
+            dependency = jobs[frontier.pop()].dependency
+            for key in dependency.upstream_job_keys if dependency else ():
+                if key not in upstream:
+                    upstream.add(key)
+                    frontier.append(key)
+        assert not any(
+            key.split(":", 1)[0]
+            in {
+                "predict",
+                "refine",
+                "keypoint_bundle_activation",
+                "keypoint_coordinate_successor",
+            }
+            for key in upstream
+        )
+
+    document = plan.to_json()
+    metadata = document["lsf_workflow"]["metadata"]
+    fragments = {item["fragment_id"]: item for item in metadata["fragments"]}
+    assert fragments["keypoint_authority"]["provides"] == [
+        "keypoint_coordinate_successor"
+    ]
+    assert "keypoint_coordinate_successor" in fragments["subject_masks"]["requires"]
+    assert metadata["assignment_keypoint_source"] == {
+        "group": "keypoints_runs",
+        "run": "keypoint_coordinate_successor",
+        "eye_angle_profile": "direct",
+    }
+    assert document["deferred_registry_update"]["status"] == (
+        "deferred_to_workstation_rescan"
+    )
+
+
+def test_keypoint_authority_jobs_render_plan_then_apply_commands(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    keypoint_root = tmp_path / "run"
+    zarr_path = _target_zarr(tmp_path, 0)
+    target = plan.to_json()["targets"][0]
+    assert target["keypoint_successor_run"] == (
+        "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    )
+
+    activation = jobs["keypoint_bundle_activation:target_0"]
+    successor = jobs["keypoint_coordinate_successor:target_0"]
+    assert activation.resources == analysis_planner.DEFAULT_KEYPOINT_ACTIVATION_RESOURCES
+    assert successor.resources == analysis_planner.DEFAULT_KEYPOINT_SUCCESSOR_RESOURCES
+    assert activation.resources.queue == successor.resources.queue == "short"
+    assert activation.resources.walltime == successor.resources.walltime == "1:00"
+    for job in (activation, successor):
+        assert "PALETTE_DISABLE_REGISTRY_WRITES=1" in job.command
+        assert "--registry" not in job.command
+        assert job.metadata["registry_access"] == "none"
+        assert job.metadata["prior_authority_at_plan"] is None
+    assert activation.metadata["commits_root_keypoint_bundle_authority"] is True
+    assert successor.metadata["commits_root_keypoint_bundle_authority"] is False
+
+    def worker(job: LsfJob) -> list[str]:
+        command = list(job.command)
+        return command[command.index("--") + 1 :]
+
+    def flag(argv: list[str], name: str) -> str:
+        return argv[argv.index(name) + 1]
+
+    argv = worker(activation)
+    assert argv[1:5] == [
+        "-m",
+        "fisheye.cluster.keypoints.recording_authority",
+        "activation",
+        "--analysis-zarr",
+    ]
+    assert flag(argv, "--analysis-zarr") == str(zarr_path)
+    assert flag(argv, "--crop-run") == "crop_001"
+    assert flag(argv, "--raw-run") == "keypoints_goodcopbadcop_20260710"
+    assert flag(argv, "--quality-run") == "keypoint_quality_goodcopbadcop_20260710"
+    assert flag(argv, "--refined-run") == "refined_keypoints_goodcopbadcop_20260710"
+    assert flag(argv, "--body-frame-run") == "body_frame_goodcopbadcop_20260710"
+    assert flag(argv, "--plan-json") == str(
+        keypoint_root / "activation" / "target_0.plan.json"
+    )
+    assert flag(argv, "--apply-json") == str(
+        keypoint_root / "activation" / "target_0.apply.json"
+    )
+    assert flag(argv, "--job-json") == str(
+        keypoint_root / "activation" / "target_0.job.json"
+    )
+    assert "--replace-active-raw-run" not in argv
+
+    argv = worker(successor)
+    assert argv[3] == "successor"
+    assert flag(argv, "--successor-run") == (
+        "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    )
+    assert flag(argv, "--keypoint-model-path") == str(tmp_path / "model.pt")
+    assert flag(argv, "--inspect-json") == str(
+        keypoint_root / "successor" / "target_0.inspect.json"
+    )
+    assert flag(argv, "--job-json") == str(
+        keypoint_root / "successor" / "target_0.job.json"
+    )
+    expected_outputs = [
+        successor.command[index + 1]
+        for index, part in enumerate(successor.command)
+        if part == "--expected-output"
+    ]
+    assert str(
+        zarr_path / "keypoints_runs" / "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    ) in expected_outputs
+
+
+def test_keypoint_authority_plan_refuses_a_different_active_bundle_unless_named(
+    tmp_path: Path, monkeypatch
+) -> None:
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=2)
+    _set_root_attrs(
+        _target_zarr(tmp_path, 0),
+        {
+            "keypoint_bundle_authority": _active_authority("keypoints_old_label"),
+            "keypoint_bundle_authority_generation": 3,
+        },
+    )
+
+    def build(**kwargs):  # noqa: ANN003, ANN202
+        return analysis_planner.build_plan(
+            keypoint_plan=keypoint_plan,
+            run_root=tmp_path / "combined",
+            mask_run_label="replacement_masks",
+            mask_inference_resources=LsfResources(
+                queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+            ),
+            mask_finalization_resources=LsfResources(
+                queue="short", ncores=16, mem_gb=32
+            ),
+            **kwargs,
+        )
+
+    with pytest.raises(ValueError, match="'keypoints_old_label'"):
+        build()
+    with pytest.raises(ValueError, match="'keypoints_old_label'"):
+        build(replace_active_keypoint_raw_runs=("keypoints_other",))
+
+    plan = build(replace_active_keypoint_raw_runs=("keypoints_old_label",))
+
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    activation = jobs["keypoint_bundle_activation:target_0"]
+    command = list(activation.command)
+    assert command[command.index("--replace-active-raw-run") + 1] == (
+        "keypoints_old_label"
+    )
+    prior = activation.metadata["prior_authority_at_plan"]
+    assert prior["raw_run"] == "keypoints_old_label"
+    assert prior["generation"] == 3
+    assert len(prior["authority_digest"]) == 64
+    # The other recording has no authority and needs no flag.
+    assert "--replace-active-raw-run" not in jobs[
+        "keypoint_bundle_activation:target_1"
+    ].command
+    assert plan.to_json()["targets"][0]["keypoint_authority"][
+        "replace_active_raw_run"
+    ] == "keypoints_old_label"
+
+
+def test_keypoint_authority_plan_refuses_unused_replacement_names(
+    tmp_path: Path, monkeypatch
+) -> None:
+    with pytest.raises(ValueError, match="names no active keypoint bundle"):
+        _registry_update_plan(
+            tmp_path,
+            monkeypatch,
+            replace_active_keypoint_raw_runs=("keypoints_not_active",),
+        )
+
+
+def test_keypoint_authority_plan_refuses_a_lease_or_existing_successor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=1)
+    zarr_path = _target_zarr(tmp_path, 0)
+
+    def build():  # noqa: ANN202
+        return analysis_planner.build_plan(
+            keypoint_plan=keypoint_plan,
+            run_root=tmp_path / "combined",
+            mask_run_label="guard_masks",
+            mask_inference_resources=LsfResources(
+                queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+            ),
+            mask_finalization_resources=LsfResources(
+                queue="short", ncores=16, mem_gb=32
+            ),
+        )
+
+    _set_root_attrs(zarr_path, {"keypoint_bundle_authority_lease": {"owner": "x"}})
+    with pytest.raises(ValueError, match="activation lease"):
+        build()
+
+    _set_root_attrs(zarr_path, {})
+    successor = (
+        zarr_path / "keypoints_runs" / "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    )
+    successor.mkdir(parents=True)
+    with pytest.raises(FileExistsError, match="coordinate successor already exists"):
+        build()
+    assert successor.is_dir()
+
+    successor.rmdir()
+    (zarr_path / "zarr.json").unlink()
+    with pytest.raises(ValueError, match="root metadata"):
+        build()
+
+
+def test_analysis_cli_accepts_repeated_replacement_names() -> None:
+    parser = analysis_planner._build_parser()  # noqa: SLF001
+    action = next(
+        action
+        for action in parser._actions  # noqa: SLF001
+        if action.dest == "replace_active_keypoint_raw_run"
+    )
+    assert action.option_strings == ["--replace-active-keypoint-raw-run"]
+    assert action.default == []
+    namespace = SimpleNamespace()
+    action(parser, namespace, "keypoints_a")
+    action(parser, namespace, "keypoints_b")
+    assert namespace.replace_active_keypoint_raw_run == ["keypoints_a", "keypoints_b"]
+    assert action.default == []

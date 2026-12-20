@@ -155,8 +155,11 @@ PIPELINE_FINALIZE_GOLDEN = "4f11d6ec6672742260db0071b89d85df684faf75849aa2d678a2
 # Baseline is the walkthrough branch at 6a7c62cf7 (no eye option), captured with
 # the same fingerprint function; it replaced the main-based value because that
 # branch's approved default-plan changes moved the baseline when the eye option
-# was merged onto it.
-RECORDING_FINALIZATION_GOLDEN = "ce1a1bcc18fb0c81b59c2f86312eea80b76361a40578216bcfbab226564c8c24"
+# was merged onto it.  Re-captured at 3f94346e5 + successor-assignment change
+# (was ce1a1bcc...): the only argv difference is the assignment binding,
+# ``--assignment-keypoint-group refined_keypoints_runs --assignment-keypoints-run
+# refined_keypoints_exact`` -> ``keypoints_runs keypoints_coordinate_successor_exact``.
+RECORDING_FINALIZATION_GOLDEN = "b73561ffb04fe9e1438ef9c68343984d29949bbb9273e7861591403e321e513b"
 
 
 def _normalized(payload: object, tmp_path: Path) -> str:
@@ -290,8 +293,17 @@ def test_default_planner_outputs_are_unchanged(tmp_path, monkeypatch) -> None:
 # Baseline is the walkthrough branch at 6a7c62cf7 (no eye option), captured with
 # the same fingerprint function; it replaced the main-based value because that
 # branch's approved default-plan changes moved the baseline when the eye option
-# was merged onto it.
-WHOLE_RECORDING_GOLDEN = "b1f984a26e3af1f575e0c3f8505ff55ea57e3efb2d8c1ede5b25f18bc263d66e"
+# was merged onto it.  Re-captured at 3f94346e5 + successor-assignment change
+# (was b1f984a2...).  Structural diff, verified before updating: two added jobs
+# (keypoint_bundle_activation:target_0 after refine+mask_infer,
+# keypoint_coordinate_successor:target_0 after activation); mask_finalize's
+# upstream refine -> successor; its ``--refined-keypoint-run`` argv replaced by
+# ``--assignment-keypoint-group keypoints_runs --assignment-keypoints-run
+# keypoints_coordinate_successor_<label>`` and its assignment metadata to match;
+# the target's new ``keypoint_successor_run``/``keypoint_authority`` records and
+# job keys; the workflow's fragment list, submission order, fork/join contract
+# and new ``assignment_keypoint_source`` metadata.  Nothing else changed.
+WHOLE_RECORDING_GOLDEN = "3725eb50bcbb251d074e7088bdcd444aca1fd03bf9b1e16b7c6b37c97c2bb9b8"
 
 
 def _whole_recording_plan(tmp_path: Path, monkeypatch, **kwargs):

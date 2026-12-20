@@ -22,6 +22,12 @@ from fisheye.refinement.subject_eye_assignment import (
 )
 from fisheye.utils import run_subject_mask_batch_pipeline as pipeline
 
+# Finalization assigns eyes only from a keypoint coordinate successor under
+# ``keypoints_runs`` (the direct profile eye angles accept). The former
+# refined-keypoint binding produced masks eye angles refuse without a
+# rebinding publication, so it is no longer offered here.
+ASSIGNMENT_KEYPOINT_GROUPS = ("keypoints_runs",)
+
 
 def _recording_work_unit_args(manifest_path: Path) -> list[str]:
     path = manifest_path.expanduser().resolve()
@@ -225,12 +231,21 @@ def _pipeline_args(args: argparse.Namespace, *, cache_manifest: Path | None) -> 
                 _recording_work_unit_args(Path(expected_work_units_manifest))
             )
     else:
+        group = str(getattr(args, "assignment_keypoint_group", None) or "")
+        if group not in ASSIGNMENT_KEYPOINT_GROUPS:
+            raise ValueError(
+                f"Finalization assignment keypoint group must be one of "
+                f"{ASSIGNMENT_KEYPOINT_GROUPS!r}; got {group!r}."
+            )
+        assignment_run = str(getattr(args, "assignment_keypoints_run", None) or "")
+        if not assignment_run:
+            raise ValueError("Finalization requires --assignment-keypoints-run.")
         command.extend(
             [
                 "--assignment-keypoint-group",
-                "refined_keypoints_runs",
+                group,
                 "--assignment-keypoints-run",
-                args.refined_keypoint_run,
+                assignment_run,
                 "--stage-finalization-input-to-scratch",
             ]
         )
@@ -238,6 +253,16 @@ def _pipeline_args(args: argparse.Namespace, *, cache_manifest: Path | None) -> 
         if eye_assignment_method not in (None, EYES_UNION_ASSIGNMENT_METHOD):
             command.extend(["--eye-assignment-method", str(eye_assignment_method)])
     return command
+
+
+def _require_assignment_successor(
+    analysis_zarr: Path, *, successor_run: str
+) -> dict[str, object]:
+    from fisheye.cluster.keypoints.recording_authority import (
+        require_assignment_successor,
+    )
+
+    return require_assignment_successor(analysis_zarr, successor_run=successor_run)
 
 
 def _cleanup_staged_cache(staged_manifest: Path) -> None:
@@ -267,7 +292,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--geometry-crop-run",
         help="Exact strict crop-v2 authority used for finalization/publication.",
     )
-    parser.add_argument("--refined-keypoint-run")
+    parser.add_argument(
+        "--assignment-keypoint-group",
+        choices=ASSIGNMENT_KEYPOINT_GROUPS,
+        help="Finalization only: keypoint parent of the assignment run.",
+    )
+    parser.add_argument(
+        "--assignment-keypoints-run",
+        help=(
+            "Finalization only: exact keypoint coordinate successor that eye "
+            "assignment binds."
+        ),
+    )
     parser.add_argument(
         "--eye-assignment-method",
         choices=EYES_UNION_ASSIGNMENT_METHODS,
@@ -313,8 +349,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.stage == "inference" and args.roi_cache_manifest is None:
         raise ValueError("Inference requires --roi-cache-manifest.")
-    if args.stage == "finalization" and not args.refined_keypoint_run:
-        raise ValueError("Finalization requires --refined-keypoint-run.")
+    assignment_admission: dict[str, object] | None = None
+    if args.stage == "finalization":
+        if not args.assignment_keypoint_group or not args.assignment_keypoints_run:
+            raise ValueError(
+                "Finalization requires --assignment-keypoint-group and "
+                "--assignment-keypoints-run."
+            )
+        # Read the archive directly (unconsolidated) with a short bounded
+        # retry: the successor job may have committed on another node seconds
+        # ago. Refuses unless the run is a complete coordinate successor of
+        # the currently active keypoint bundle.
+        assignment_admission = _require_assignment_successor(
+            args.analysis_zarr,
+            successor_run=str(args.assignment_keypoints_run),
+        )
 
     staged_manifest: Path | None = None
     staging_details: dict[str, object] = {}
@@ -337,7 +386,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "run_label": args.run_label,
                         "pixel_crop_run": args.pixel_crop_run or args.crop_run,
                         "geometry_crop_run": args.geometry_crop_run or args.crop_run,
-                        "refined_keypoint_run": args.refined_keypoint_run,
+                        "assignment_keypoint_group": args.assignment_keypoint_group,
+                        "assignment_keypoints_run": args.assignment_keypoints_run,
+                        "assignment_keypoint_admission": assignment_admission,
                         "roi_cache_staging": staging_details,
                     },
                     indent=2,

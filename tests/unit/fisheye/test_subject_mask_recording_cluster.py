@@ -58,7 +58,8 @@ def _args(tmp_path: Path, *, stage: str) -> SimpleNamespace:
         expected_work_units_manifest=None,
         progress_dir=tmp_path / "progress",
         handoff_package_dir=None,
-        refined_keypoint_run="refined_keypoints_exact",
+        assignment_keypoint_group="keypoints_runs",
+        assignment_keypoints_run="keypoints_coordinate_successor_exact",
     )
 
 
@@ -197,11 +198,12 @@ def test_finalization_pipeline_binds_exact_keypoints_and_sampled_contours(
     )
 
     assert command[command.index("--assignment-keypoint-group") + 1] == (
-        "refined_keypoints_runs"
+        "keypoints_runs"
     )
     assert command[command.index("--assignment-keypoints-run") + 1] == (
-        "refined_keypoints_exact"
+        "keypoints_coordinate_successor_exact"
     )
+    assert "refined_keypoints_runs" not in command
     assert "--write-sampled-component-contours" in command
     assert "--no-write-component-contours" in command
     assert "--defer-registry-status" in command
