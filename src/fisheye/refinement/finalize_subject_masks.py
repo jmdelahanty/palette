@@ -29,6 +29,13 @@ from ..shared.crop_row_rebase import (
     resolve_crop_row_rebase,
 )
 from ..shared.detect_reason_codec import read_reason_labels, write_reason_columns
+from ..shared.zarr.refined_keypoint_manifest import (
+    refined_keypoint_source_bindings_from_manifest,
+)
+from ..pose.schema import (
+    resolve_required_keypoint_indices,
+    resolve_required_keypoint_indices_from_attrs,
+)
 from ..shared.json_safety import json_attr_safe
 from ..shared.keypoint_success_authority import (
     resolve_keypoint_success_array,
@@ -196,7 +203,10 @@ from ..shared.zarr.subject_mask_schema import (
 )
 from .subject_eye_assignment import (
     EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+    EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
     EyesUnionAssignmentResult,
+    assign_eyes_union_components_to_lr,
     assign_eyes_union_to_lr,
     reconcile_keypoint_mask_row_identity,
 )
@@ -867,6 +877,8 @@ class _EyeAssignmentContext:
     keypoint_source_kind: str
     row_identity_summary: Mapping[str, object]
     canonical_coordinate_surfaces: BoundKeypointCoordinateSurfaces | None = None
+    assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
+    swim_bladder_keypoint_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2277,7 +2289,9 @@ def _source_payload_for_assigned_eye_component(
         "source_crop_run": source.crop_run,
         "derived_component": str(component_name),
         "derived_from_component": _RAW_EYE_UNION_COMPONENT,
-        "assignment_method": EYES_UNION_ASSIGNMENT_METHOD,
+        "assignment_method": str(
+            assignment_summary.get("assignment_method") or EYES_UNION_ASSIGNMENT_METHOD
+        ),
         "assignment_summary": dict(_json_safe(dict(assignment_summary))),
         "assignment_keypoint_run": str(keypoint_run_name),
         "assignment_keypoint_group": str(keypoint_group_name),
@@ -2289,6 +2303,14 @@ def _source_payload_for_assigned_eye_component(
         "source_surface_kind": union_batch.source_surface_kind,
         **source.source_crop_snapshot,
     }
+    # Only non-default assignment methods record parameters, so default
+    # payloads (and the scientific-identity digest built from them) are
+    # unchanged.
+    assignment_parameters = assignment_summary.get("assignment_parameters")
+    if assignment_parameters is not None:
+        payload["assignment_parameters"] = dict(
+            _json_safe(dict(assignment_parameters))
+        )
     label_schema_id = source.group.attrs.get("label_schema_id")
     if label_schema_id is not None:
         payload["source_label_schema_id"] = str(label_schema_id)
@@ -2536,7 +2558,86 @@ def _require_exact_canonical_assignment_compatibility(
         )
 
 
+def _normalize_eye_assignment_method(value: object) -> str:
+    method = str(value or EYES_UNION_ASSIGNMENT_METHOD)
+    if method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            f"eye_assignment_method must be one of {EYES_UNION_ASSIGNMENT_METHODS}; "
+            f"got {value!r}."
+        )
+    return method
+
+
+def _resolve_optional_swim_bladder_keypoint_index(
+    kp_group: Any, keypoint_run_name: str
+) -> int | None:
+    """Resolve the swim-bladder keypoint label, or ``None`` when absent.
+
+    Used only by the component eye-assignment method, as the second midline
+    axis source for rows whose union is one merged blob and whose finalized
+    swim-bladder mask is empty.
+    """
+
+    if kp_group is None:
+        return None
+    try:
+        keypoints_roi = kp_group.get("keypoints_roi")
+        keypoint_count = int(keypoints_roi.shape[1])
+        source_bindings = kp_group.attrs.get("source_bindings")
+        if isinstance(source_bindings, Mapping):
+            resolved = resolve_required_keypoint_indices(
+                refined_keypoint_source_bindings_from_manifest(
+                    source_bindings
+                ).skeleton_semantics["keypoint_labels"],
+                ("swim_bladder",),
+                keypoint_count=keypoint_count,
+            )
+        else:
+            resolved = resolve_required_keypoint_indices_from_attrs(
+                kp_group.attrs,
+                ("swim_bladder",),
+                keypoint_count=keypoint_count,
+            )
+    except Exception:
+        return None
+    return int(resolved["swim_bladder"])
+
+
 def _resolve_eye_assignment_context(
+    root: zarr.Group,
+    source: SourceSubjectMaskRun,
+    *,
+    assignment_keypoint_group: Optional[str] = None,
+    assignment_keypoints_run: Optional[str] = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+) -> _EyeAssignmentContext:
+    context = _resolve_eye_assignment_keypoint_context(
+        root,
+        source,
+        assignment_keypoint_group=assignment_keypoint_group,
+        assignment_keypoints_run=assignment_keypoints_run,
+    )
+    method = _normalize_eye_assignment_method(eye_assignment_method)
+    if method == EYES_UNION_ASSIGNMENT_METHOD:
+        return context
+    try:
+        kp_group = (
+            context.canonical_coordinate_surfaces.context._run_group
+            if context.canonical_coordinate_surfaces is not None
+            else root[context.keypoint_group_name][context.keypoint_run_name]
+        )
+    except Exception:
+        kp_group = None
+    return replace(
+        context,
+        assignment_method=method,
+        swim_bladder_keypoint_index=_resolve_optional_swim_bladder_keypoint_index(
+            kp_group, context.keypoint_run_name
+        ),
+    )
+
+
+def _resolve_eye_assignment_keypoint_context(
     root: zarr.Group,
     source: SourceSubjectMaskRun,
     *,
@@ -2653,6 +2754,7 @@ def _assign_finalized_eyes_union_rows(
     component_area_support_profile: (
         SubjectMaskComponentAreaSupportProfile | None
     ) = None,
+    swim_bladder_batch: _FinalizedComponentBatch | None = None,
 ) -> _EyeAssignmentChunk:
     minimum_area_by_name = (
         {
@@ -2665,17 +2767,39 @@ def _assign_finalized_eyes_union_rows(
         if component_area_support_profile is not None
         else None
     )
-    assignment = assign_eyes_union_to_lr(
-        np.asarray(union_batch.masks, dtype=np.uint8),
-        keypoints_roi=np.asarray(
-            context.keypoints_roi[int(start_row) : int(stop_row)], dtype=np.float32
-        ),
-        keypoint_success=np.asarray(
-            context.keypoint_success[int(start_row) : int(stop_row)], dtype=bool
-        ),
-        eye_keypoint_indices=context.eye_keypoint_indices,
-        minimum_component_area_px_by_name=minimum_area_by_name,
-    )
+    if context.assignment_method == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD:
+        # The finalized swim-bladder rows of this same chunk (when the run
+        # outputs swim_bladder) give the keypoint-free midline axis.
+        assignment = assign_eyes_union_components_to_lr(
+            np.asarray(union_batch.masks, dtype=np.uint8),
+            keypoints_roi=np.asarray(
+                context.keypoints_roi[int(start_row) : int(stop_row)],
+                dtype=np.float32,
+            ),
+            keypoint_success=np.asarray(
+                context.keypoint_success[int(start_row) : int(stop_row)], dtype=bool
+            ),
+            eye_keypoint_indices=context.eye_keypoint_indices,
+            swim_bladder_masks=(
+                np.asarray(swim_bladder_batch.masks, dtype=np.uint8)
+                if swim_bladder_batch is not None
+                else None
+            ),
+            swim_bladder_keypoint_index=context.swim_bladder_keypoint_index,
+            minimum_component_area_px_by_name=minimum_area_by_name,
+        )
+    else:
+        assignment = assign_eyes_union_to_lr(
+            np.asarray(union_batch.masks, dtype=np.uint8),
+            keypoints_roi=np.asarray(
+                context.keypoints_roi[int(start_row) : int(stop_row)], dtype=np.float32
+            ),
+            keypoint_success=np.asarray(
+                context.keypoint_success[int(start_row) : int(stop_row)], dtype=bool
+            ),
+            eye_keypoint_indices=context.eye_keypoint_indices,
+            minimum_component_area_px_by_name=minimum_area_by_name,
+        )
     summary = dict(assignment.summary)
     summary["keypoint_run"] = context.keypoint_run_name
     summary["keypoint_group"] = context.keypoint_group_name
@@ -2726,10 +2850,18 @@ def _assign_finalized_eyes_union_rows(
 def _merge_assignment_summary(
     target: dict[str, object], chunk_summary: Mapping[str, object]
 ) -> dict[str, object]:
+    chunk_method = str(
+        chunk_summary.get("assignment_method") or EYES_UNION_ASSIGNMENT_METHOD
+    )
+    if target and str(target.get("assignment_method")) != chunk_method:
+        raise RuntimeError(
+            "Eye-assignment chunks disagree on assignment_method: "
+            f"{target.get('assignment_method')!r} != {chunk_method!r}."
+        )
     if not target:
         target.update(
             {
-                "assignment_method": EYES_UNION_ASSIGNMENT_METHOD,
+                "assignment_method": chunk_method,
                 "total_rows": 0,
                 "assigned_rows": 0,
                 "assigned_needs_review_rows": 0,
@@ -2776,6 +2908,29 @@ def _merge_assignment_summary(
     target["below_model_supported_area_rows_by_component"] = (
         component_support_counts
     )
+    # Keys emitted only by the component assignment method; absent for the
+    # keypoint-distance method, so its merged summary is unchanged.
+    if "assignment_parameters" in chunk_summary:
+        parameters = dict(_json_safe(dict(chunk_summary["assignment_parameters"])))
+        existing = target.setdefault("assignment_parameters", parameters)
+        if existing != parameters:
+            raise RuntimeError("Eye-assignment chunks disagree on assignment_parameters.")
+        for key in ("swim_bladder_masks_supplied", "swim_bladder_keypoint_index"):
+            value = chunk_summary.get(key)
+            if key in target and target[key] != value:
+                raise RuntimeError(f"Eye-assignment chunks disagree on {key}.")
+            target[key] = value
+    for key in ("split_mode_rows", "midline_axis_source_rows"):
+        if key not in chunk_summary:
+            continue
+        merged = dict(target.get(key) or {})
+        for item_key, item_value in dict(chunk_summary.get(key) or {}).items():
+            merged[str(item_key)] = int(merged.get(str(item_key), 0)) + int(item_value)
+        target[key] = merged
+    if "label_geometry_disagree_rows" in chunk_summary:
+        target["label_geometry_disagree_rows"] = int(
+            target.get("label_geometry_disagree_rows") or 0
+        ) + int(chunk_summary.get("label_geometry_disagree_rows") or 0)
     return target
 
 
@@ -6236,6 +6391,7 @@ def _process_and_write_finalizer_chunk_open(
             start_row=start_row,
             stop_row=stop_row,
             component_area_support_profile=component_area_support_profile,
+            swim_bladder_batch=chunk_batches.get("swim_bladder"),
         )
         elapsed = timing.add("eye_assignment", time.perf_counter() - phase_start)
         chunk_timing["eye_assignment_seconds"] = elapsed
@@ -6334,6 +6490,7 @@ def _process_and_write_finalizer_shard(
     worker_count: int,
     progress_jsonl: Optional[str],
     progress_start_time: Optional[float],
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> list[dict[str, object]]:
     root = open_zarr_root(zarr_path, mode="a")
     source, _collection = _load_subject_mask_source(
@@ -6391,6 +6548,7 @@ def _process_and_write_finalizer_shard(
             source,
             assignment_keypoint_group=assignment_keypoint_group,
             assignment_keypoints_run=assignment_keypoints_run,
+            eye_assignment_method=eye_assignment_method,
         )
 
     results: list[dict[str, object]] = []
@@ -6474,6 +6632,7 @@ def _compute_finalizer_process_shards(
     retain_source_seeds: bool,
     num_workers: Optional[int],
     progress: Optional[_ProgressJsonlReporter] = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> list[dict[str, object]]:
     shards = _row_chunk_shards(chunk_ranges, num_workers=num_workers)
     if not shards:
@@ -6543,6 +6702,7 @@ def _compute_finalizer_process_shards(
                     str(progress.path) if progress.path is not None else None
                 ),
                 progress_start_time=float(progress.start_time),
+                eye_assignment_method=eye_assignment_method,
             )
             future_to_shard[future] = shard_payload
         completed = 0
@@ -6605,8 +6765,17 @@ def finalize_subject_mask_run(
     require_production_proof: bool = False,
     review_draft: bool = False,
     progress_jsonl: str | Path | None = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> dict[str, object]:
-    """Finalize one subject-mask run into a canonical refined-subject run."""
+    """Finalize one subject-mask run into a canonical refined-subject run.
+
+    ``eye_assignment_method`` selects how ``eyes_union`` becomes eye_left /
+    eye_right: the default keypoint-distance split
+    (``subject_eyes_union_keypoint_assignment_v1``) or the component method
+    (``subject_eyes_union_component_assignment_v1``).  The selected method and
+    its parameters are recorded in the eye components' source payloads (part
+    of the scientific identity) and in ``eyes_union_assignment_summary``.
+    """
 
     if bool(assignment_keypoint_group) != bool(assignment_keypoints_run):
         raise ValueError(
@@ -6784,6 +6953,14 @@ def finalize_subject_mask_run(
         if raw_component not in _FINALIZABLE_RAW_COMPONENTS:
             raise ValueError(f"Unsupported raw component {raw_component!r}.")
         _require_available_component(source, raw_component, "subject_mask_runs")
+    eye_assignment_method = _normalize_eye_assignment_method(eye_assignment_method)
+    if eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD and not set(
+        _EYE_COMPONENTS
+    ).issubset(component_names):
+        raise ValueError(
+            f"eye_assignment_method={eye_assignment_method!r} requires both eye "
+            "components in the refined output."
+        )
 
     component_area_support_binding = _component_area_support_publication_binding(
         component_area_support_profile,
@@ -6845,6 +7022,8 @@ def finalize_subject_mask_run(
         "review_draft": bool(review_draft),
         "component_area_support_profile": component_area_support_binding,
     }
+    if eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD:
+        summary["eye_assignment_method"] = eye_assignment_method
     if shard_collection is not None:
         summary.update(
             {
@@ -6949,6 +7128,7 @@ def finalize_subject_mask_run(
             source,
             assignment_keypoint_group=assignment_keypoint_group,
             assignment_keypoints_run=assignment_keypoints_run,
+            eye_assignment_method=eye_assignment_method,
         )
         assignment_keypoint_attrs = build_assignment_keypoint_attrs(
             eye_assignment_context.keypoint_run_name,
@@ -7215,6 +7395,7 @@ def finalize_subject_mask_run(
                     retain_source_seeds=bool(retain_source_seeds),
                     num_workers=normalized_num_workers,
                     progress=progress,
+                    eye_assignment_method=eye_assignment_method,
                 )
 
         for result in sorted(
@@ -7396,6 +7577,7 @@ def finalize_subject_mask_run(
                     start_row=start_row,
                     stop_row=stop_row,
                     component_area_support_profile=(component_area_support_profile),
+                    swim_bladder_batch=chunk_batches.get("swim_bladder"),
                 )
                 elapsed = timing.add(
                     "eye_assignment", time.perf_counter() - phase_start
@@ -8406,6 +8588,7 @@ def finalize_subject_masks(
     defer_registry_status: bool = False,
     progress_jsonl: str | Path | None = None,
     console: Any = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> dict[str, object]:
     root = open_zarr_root(zarr_path, mode="r" if dry_run else "a")
     summary = finalize_subject_mask_run(
@@ -8442,6 +8625,7 @@ def finalize_subject_masks(
         require_production_proof=bool(require_production_proof),
         review_draft=bool(review_draft),
         progress_jsonl=progress_jsonl,
+        eye_assignment_method=eye_assignment_method,
     )
     if not dry_run and not defer_registry_status:
         run_name = str(summary["refined_run"])
@@ -8685,6 +8869,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit keypoint run to use for eyes_union -> eye_left/eye_right assignment.",
     )
     parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "How eyes_union becomes eye_left/eye_right. The default splits the "
+            "union at the eye-keypoint bisector; "
+            f"{EYES_UNION_COMPONENT_ASSIGNMENT_METHOD} keeps connected components "
+            "whole, splits a merged blob along the body midline, and uses the eye "
+            "keypoints only to label left/right. Recorded in run provenance."
+        ),
+    )
+    parser.add_argument(
         "--attempt-id",
         help="Optional UUID for this immutable refined-mask execution attempt.",
     )
@@ -8784,6 +8980,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         registry=args.registry,
         defer_registry_status=bool(args.defer_registry_status),
         progress_jsonl=args.progress_jsonl,
+        eye_assignment_method=args.eye_assignment_method,
     )
     print(json.dumps(summary, indent=None if args.json else 2, sort_keys=True))
     return 0
