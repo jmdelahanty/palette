@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from typing import Dict, Optional
 
 import pytest
+import zarr
 
 from fisheye.registry.maintenance import _build_recording_step_rows_from_root
 from fisheye.registry.refined_step_selection import (
@@ -84,7 +86,7 @@ def _root() -> _FakeGroup:
     return root
 
 
-def _step(root: _FakeGroup, step_name: str) -> Dict[str, object]:
+def _step(root: object, step_name: str) -> Dict[str, object]:
     rows = _build_recording_step_rows_from_root(
         root=root,
         dataset_id="dataset_selection",
@@ -689,3 +691,58 @@ def test_worker_draft_is_identified_by_its_audit_manifest_not_its_name() -> None
     assert not is_refined_subject_mask_worker_draft(published)
     assert not is_refined_subject_mask_worker_draft(sealed_in_place)
     assert not is_refined_subject_mask_worker_draft(historical)
+
+
+# --------------------------------------------------------------------------
+# The same layout in a real Zarr store
+# --------------------------------------------------------------------------
+
+
+def _write_groups(fake: _FakeGroup, group: zarr.Group) -> None:
+    group.attrs.update(fake.attrs)
+    for name, child in fake._children.items():
+        _write_groups(child, group.create_group(name))
+
+
+def test_snapshot_and_bundle_selection_on_a_real_zarr_root(tmp_path: Path) -> None:
+    """The draft-hiding parent view and both routes work on ``zarr.Group``."""
+
+    fake = _mask_root()
+    keypoints = _keypoint_root(_snapshot_attrs(RAW_KP))
+    for family in ("keypoints_runs", "refined_keypoints_runs"):
+        fake._children[family] = keypoints[family]
+    # The store epoch is then read from the root through the parent's store,
+    # which the draft-hiding view must hand through unchanged.
+    fake.attrs["palette_store_epoch"] = 1
+    del fake["refined_subject_masks_runs"].attrs["palette_store_epoch"]
+    store_path = tmp_path / "recording_analysis.zarr"
+    _write_groups(fake, zarr.open_group(str(store_path), mode="w"))
+
+    root = zarr.open_group(str(store_path), mode="r", use_consolidated=False)
+    refined_keypoints = _step(root, "refined_keypoints")
+    refined_masks = _step(root, "refined_subject_masks")
+
+    assert refined_keypoints["status"] == "ok"
+    assert refined_keypoints["run_name"] == REFINED_KP
+    assert (
+        refined_keypoints["details"]["latest_selector"]
+        == "snapshot_source_match_sorted_fallback"
+    )
+    assert refined_masks["status"] == "ok"
+    assert refined_masks["run_name"] == REFINED_SM
+    assert (
+        refined_masks["details"]["latest_selector"]
+        == "subject_mask_bundle_member_inactive"
+    )
+    assert refined_masks["details"]["ignored_worker_draft_runs"] == [DRAFT_SM]
+
+    # Without the bundle the flat resolver sees the parent through the view:
+    # the published run is "latest", the draft stays invisible.
+    visible, hidden = refined_subject_mask_runs_without_worker_drafts(
+        root["refined_subject_masks_runs"]
+    )
+    assert hidden == (DRAFT_SM,)
+    assert sorted(visible.group_keys()) == [REFINED_SM]
+    assert DRAFT_SM not in visible
+    assert visible.attrs["palette_completion_epoch"] == 2
+    assert visible.store is root["refined_subject_masks_runs"].store
