@@ -339,12 +339,31 @@ def test_runtime_requires_approved_version_and_exact_preprocessing_probe(
         expected_model_sha256=document["payload"]["model"]["weights"]["sha256"],
     )
     assert binding.runtime_ultralytics_versions == ("8.3.214",)
+
+    # Pin only the reported version string, so the test does not depend on the
+    # installed Ultralytics release. The preprocessing probe still runs against
+    # the installed library, and 8.3.169 and 8.3.214 both reproduce the frozen
+    # probe digest.
+    monkeypatch.setattr(mod.importlib.metadata, "version", lambda _name: "8.3.214")
     assert validate_pose_runtime_compatibility(binding)[
         "runtime_ultralytics_version"
-    ] == mod.importlib.metadata.version("ultralytics")
+    ] == "8.3.214"
 
     monkeypatch.setattr(mod.importlib.metadata, "version", lambda _name: "8.3.168")
     with pytest.raises(PoseModelInputContractError, match="not an approved runtime"):
+        validate_pose_runtime_compatibility(binding)
+
+    # An approved version string is not enough: the probe must still match.
+    monkeypatch.setattr(mod.importlib.metadata, "version", lambda _name: "8.3.214")
+    real_probe = mod.build_pose_preprocessing_equivalence_probe
+
+    def drifted_probe(**kwargs):
+        probe = dict(real_probe(**kwargs))
+        probe["output_sha256"] = "0" * 64
+        return probe
+
+    monkeypatch.setattr(mod, "build_pose_preprocessing_equivalence_probe", drifted_probe)
+    with pytest.raises(PoseModelInputContractError, match="equivalence probe"):
         validate_pose_runtime_compatibility(binding)
 
 
