@@ -61,6 +61,9 @@ from fisheye.shared.detect_reason_codec import (
     REASON_BYTES_MIN_WIDTH,
     encode_reason_bytes,
 )
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
+)
 from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGE_REFINED_SUBJECT,
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
@@ -80,7 +83,9 @@ from fisheye.shared.zarr.assignment_keypoint_rebinding import (
     load_assignment_keypoint_source,
 )
 from fisheye.pose.body_frame import (
+    BODY_FRAME_ANGLE_CONVENTION,
     BODY_FRAME_COORDINATE_SPACE_ROI,
+    BODY_FRAME_ESTIMATOR_KEYPOINT_HEAD_AXIS,
     BODY_FRAME_REASON_OK,
     BODY_FRAME_SCHEMA_ID,
     BODY_FRAME_SCHEMA_VERSION,
@@ -156,6 +161,9 @@ REASON_LEFT_ELLIPSE_INVALID = np.uint16(1 << 2)
 REASON_RIGHT_ELLIPSE_INVALID = np.uint16(1 << 3)
 REASON_MULTI_DETECTION = np.uint16(1 << 4)
 REASON_NO_DETECTION = np.uint16(1 << 5)
+# eye_angle_analysis.v6 only: the subject-shape body frame was unusable for
+# the row, so the keypoint body frame (if valid) was used instead.
+REASON_BODY_FRAME_KEYPOINT_FALLBACK = np.uint16(1 << 6)
 
 REASON_CODE_MAP = {
     int(REASON_DETECTION_FAILURE): "detection_failure",
@@ -164,6 +172,11 @@ REASON_CODE_MAP = {
     int(REASON_RIGHT_ELLIPSE_INVALID): "right_ellipse_invalid",
     int(REASON_MULTI_DETECTION): "multiple_detections",
     int(REASON_NO_DETECTION): "no_detection",
+}
+# v5 runs persist REASON_CODE_MAP unchanged; v6 runs persist this superset.
+REASON_CODE_MAP_V6 = {
+    **REASON_CODE_MAP,
+    int(REASON_BODY_FRAME_KEYPOINT_FALLBACK): "body_frame_keypoint_fallback",
 }
 
 ELLIPSE_CIRCULARITY_THRESHOLD = 0.95  # reject nearly circular fits that lack a stable major axis
@@ -181,7 +194,18 @@ EYE_ANGLE_VARIANT_SCHEMA_VERSION = 1
 EYE_ANGLE_ALGORITHM_CONTRACT_SCHEMA_ID = "analysis.eye_angle_algorithm_contract"
 EYE_ANGLE_ALGORITHM_CONTRACT_SCHEMA_VERSION = 1
 EYE_ANGLE_METHOD = "ellipse_and_centroid_eye_angles"
-EYE_ANGLE_METHOD_VERSION = "eye_angle_analysis.v5"
+EYE_ANGLE_METHOD_VERSION_V5 = "eye_angle_analysis.v5"
+# v6: eye angles against the subject-shape (mask-centroid) body frame, with
+# the keypoint body frame as a flagged per-row fallback.  Explicitly selected;
+# v5 stays the default and the value of EYE_ANGLE_METHOD_VERSION.
+EYE_ANGLE_METHOD_VERSION_V6 = "eye_angle_analysis.v6"
+EYE_ANGLE_METHOD_VERSION = EYE_ANGLE_METHOD_VERSION_V5
+EYE_ANGLE_METHOD_VERSIONS = (EYE_ANGLE_METHOD_VERSION_V5, EYE_ANGLE_METHOD_VERSION_V6)
+EYE_ANGLE_V6_BODY_FRAME_RECIPE = "subject_shape_body_frame_with_keypoint_fallback_v1"
+EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR = (
+    "subject_shape_mask_centroid_axis_with_keypoint_head_axis_fallback"
+)
+EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD = EYES_UNION_COMPONENT_ASSIGNMENT_METHOD
 EYE_ANGLE_ROW_AXIS = "keypoint_detection_rows"
 EYE_ANGLE_DENSE_CHUNK_ROWS = 4_096
 EYE_ANGLE_DENSE_CHUNK_COLUMNS = 16
@@ -208,6 +232,22 @@ _EYE_ANGLE_WORKER_LOGICAL_INPUTS = (
     "instance_key",
     "source_acquisition_frame_index",
 )
+# v6 worker inputs: the v5 closure plus the subject-shape body-frame axes and
+# validity.  The supplied origin is never read (see _process_chunk_v6).
+_EYE_ANGLE_V6_BODY_FRAME_LOGICAL_INPUTS = (
+    "body_frame_forward_axis_xy",
+    "body_frame_left_axis_xy",
+    "body_frame_axis_valid",
+)
+_EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6 = (
+    _EYE_ANGLE_WORKER_LOGICAL_INPUTS + _EYE_ANGLE_V6_BODY_FRAME_LOGICAL_INPUTS
+)
+# Staged-input receipt/chunk schema version -> closed logical input inventory.
+EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6 = 2
+_EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION = {
+    1: _EYE_ANGLE_WORKER_LOGICAL_INPUTS,
+    2: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6,
+}
 EYE_ANGLE_WORKER_INPUT_ATTESTATION_SCHEMA_ID = (
     "palette.eye_angle_worker_input_attestation"
 )
@@ -845,6 +885,9 @@ class EyeAngleInputContext:
     source_total_frames: Optional[int]
     canonical_keypoint_surfaces: Any = None
     canonical_keypoint_authority: Optional[Mapping[str, Any]] = None
+    method_version: str = EYE_ANGLE_METHOD_VERSION_V5
+    # v6 only: verified description of the subject-shape body-frame supplier.
+    body_frame_supplier: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -857,6 +900,9 @@ class _EyeAngleChunkInputSnapshot:
     detection_success: np.ndarray
     instance_key: np.ndarray
     source_acquisition_frame_index: np.ndarray
+    body_frame_forward_axis_xy: Optional[np.ndarray] = None
+    body_frame_left_axis_xy: Optional[np.ndarray] = None
+    body_frame_axis_valid: Optional[np.ndarray] = None
 
 
 _SOURCE_CONTRACT_ATTRS = (
@@ -874,6 +920,102 @@ _SOURCE_CONTRACT_ATTRS = (
     "created_at_utc",
     "completed_at_utc",
 )
+
+
+def _require_eye_angle_method_version(value: Any) -> str:
+    if type(value) is not str or value not in EYE_ANGLE_METHOD_VERSIONS:
+        raise ValueError(
+            f"Eye-angle method version must be one of {EYE_ANGLE_METHOD_VERSIONS}; "
+            f"got {value!r}."
+        )
+    return value
+
+
+def _replace_keypoint_body_frame_estimator(value: Any, estimator: str) -> Any:
+    """Return ``value`` with every ``body_frame_estimator`` entry replaced."""
+
+    if isinstance(value, Mapping):
+        return {
+            key: (
+                estimator
+                if key == "body_frame_estimator"
+                else _replace_keypoint_body_frame_estimator(item, estimator)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_replace_keypoint_body_frame_estimator(item, estimator) for item in value]
+    return value
+
+
+def _eye_angle_definition_attrs_for(method_version: str) -> Dict[str, object]:
+    """Definition attrs for one method version; v5 is byte-identical to before."""
+
+    attrs = _eye_angle_definition_attrs()
+    if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
+        return attrs
+    return _replace_keypoint_body_frame_estimator(attrs, EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR)
+
+
+def _eye_angle_output_schema_for(method_version: str) -> Dict[str, object]:
+    """Output schema for one method version.
+
+    The array layout (schema id/version 9) is identical for v5 and v6; only the
+    body-frame estimator named inside the schema differs, so v6 states what it
+    did without bumping the layout version.  v5 is byte-identical to before.
+    """
+
+    schema = _eye_angle_output_schema()
+    if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
+        return schema
+    return _replace_keypoint_body_frame_estimator(schema, EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR)
+
+
+def eye_angle_reason_code_map(method_version: str) -> Dict[int, str]:
+    """Reason-code map persisted by runs of ``method_version``."""
+
+    if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
+        return dict(REASON_CODE_MAP)
+    return dict(REASON_CODE_MAP_V6)
+
+
+def _eye_angle_body_frame_contract_attrs(
+    context: "EyeAngleInputContext",
+    *,
+    source_keypoints_run: Optional[str],
+    source_refined_keypoints_run: Optional[str],
+) -> Dict[str, object]:
+    """Body-frame contract attrs describing what this run's method did."""
+
+    attrs = build_keypoint_body_frame_contract_attrs(
+        source_keypoints_run=source_keypoints_run,
+        source_refined_keypoints_run=source_refined_keypoints_run,
+        coordinate_space=BODY_FRAME_COORDINATE_SPACE_ROI,
+    )
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V5:
+        return attrs
+    supplier = dict(context.body_frame_supplier or {})
+    attrs.update(
+        {
+            "body_frame_estimator": EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR,
+            "body_frame_estimator_version": 1,
+            "body_frame_recipe": EYE_ANGLE_V6_BODY_FRAME_RECIPE,
+            "body_frame_fallback_estimator": BODY_FRAME_ESTIMATOR_KEYPOINT_HEAD_AXIS,
+            "body_frame_fallback_reason_bit": int(REASON_BODY_FRAME_KEYPOINT_FALLBACK),
+            "body_frame_origin_definition": (
+                "0.5 * (eye_left_keypoint_xy + eye_right_keypoint_xy) in ROI pixels "
+                "for every valid row; reported only, never used in an angle"
+            ),
+            "body_frame_source_refs": {
+                **dict(attrs.get("body_frame_source_refs") or {}),
+                "subject_shape_body_frame_path": supplier.get("body_frame_group_path"),
+                "subject_shape_forward_axis_path": supplier.get("forward_axis_path"),
+                "subject_shape_left_axis_path": supplier.get("left_axis_path"),
+                "subject_shape_axis_validity_path": supplier.get("axis_validity_path"),
+            },
+        }
+    )
+    return attrs
 
 
 def _source_group_contract(group: Optional[zarr.Group], *, path: Optional[str]) -> Dict[str, object]:
@@ -947,7 +1089,7 @@ def _eye_angle_source_contracts(context: EyeAngleInputContext) -> Dict[str, obje
 
     geometry = context.eye_geometry
     source_authority = getattr(geometry, "source_authority", None)
-    return {
+    contracts = {
         "eye_geometry": {
             **_source_group_contract(geometry.group, path=geometry.group_path),
             "stage_group": geometry.stage_group,
@@ -998,6 +1140,12 @@ def _eye_angle_source_contracts(context: EyeAngleInputContext) -> Dict[str, obje
             "source_acquisition_frame_index": context.frame_indices_path,
         },
     }
+    # v6 only; v5 source contracts keep their exact historical key set.
+    if context.method_version != EYE_ANGLE_METHOD_VERSION_V5:
+        contracts["body_frame"] = _canonical_json_copy(
+            dict(context.body_frame_supplier or {})
+        )
+    return contracts
 
 
 def _build_eye_angle_algorithm_contract(
@@ -1010,14 +1158,91 @@ def _build_eye_angle_algorithm_contract(
     smoothing_window_source: str,
     detection_smoothing_window: int,
     frame_smoothing_window: int,
+    method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
 ) -> Dict[str, object]:
     """Describe the exact scientific transformations used for eye-angle outputs."""
+
+    contract = _build_eye_angle_algorithm_contract_v5_body(
+        component_sources=component_sources,
+        keypoint_indices=keypoint_indices,
+        fps=fps,
+        fps_source=fps_source,
+        smoothing_window_requested=smoothing_window_requested,
+        smoothing_window_source=smoothing_window_source,
+        detection_smoothing_window=detection_smoothing_window,
+        frame_smoothing_window=frame_smoothing_window,
+    )
+    if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
+        return contract
+    keypoint_frame = dict(contract["body_frame"])
+    fallback = {
+        key: value
+        for key, value in keypoint_frame.items()
+        if key not in {"schema_id", "schema_version", "signed_angle_formula", "signed_angle_convention"}
+    }
+    contract["method_version"] = method_version
+    contract["body_frame"] = {
+        "schema_id": BODY_FRAME_SCHEMA_ID,
+        "schema_version": BODY_FRAME_SCHEMA_VERSION,
+        "estimator": EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR,
+        "recipe": EYE_ANGLE_V6_BODY_FRAME_RECIPE,
+        "coordinate_space": BODY_FRAME_COORDINATE_SPACE_ROI,
+        "supplied_axes": {
+            "source": "eye_angle_source_contracts.body_frame (subject-shape body_frame group)",
+            "forward_axis_formula": (
+                "unit(midpoint(eye_left_mask_centroid, eye_right_mask_centroid) "
+                "- swim_bladder_mask_centroid), as persisted by subject shape"
+            ),
+            "left_axis_resolution": "as persisted by subject shape for the same row",
+            "arrays_read": ["forward_axis_xy", "left_axis_xy", "axis validity"],
+            "origin_read": False,
+            "usable_row_rule": (
+                "axis validity true, both axes finite, keypoint eye midpoint finite, "
+                "and detection_success true"
+            ),
+            "required_refined_eye_assignment_method": (
+                EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD
+            ),
+            "orientation_requirement": (
+                "y-down pixels in ROI or translation-only source-camera space; "
+                "directions are identical to the ellipse ROI orientation"
+            ),
+        },
+        "fallback": {
+            **fallback,
+            "applies_when": "supplied axes are not usable for the row",
+            "reason_bit": int(REASON_BODY_FRAME_KEYPOINT_FALLBACK),
+            "reason_label": REASON_CODE_MAP_V6[int(REASON_BODY_FRAME_KEYPOINT_FALLBACK)],
+            "reason_bit_set_when": "supplied axes are not usable, whatever the fallback validity",
+        },
+        "origin_formula": (
+            "0.5 * (eye_left_keypoint_xy + eye_right_keypoint_xy) in ROI pixels; "
+            "reported only, never used in an angle"
+        ),
+        "signed_angle_formula": keypoint_frame["signed_angle_formula"],
+        "signed_angle_convention": keypoint_frame["signed_angle_convention"],
+    }
+    return contract
+
+
+def _build_eye_angle_algorithm_contract_v5_body(
+    *,
+    component_sources: Sequence[Mapping[str, object]],
+    keypoint_indices: Mapping[str, int],
+    fps: Optional[float],
+    fps_source: str,
+    smoothing_window_requested: int,
+    smoothing_window_source: str,
+    detection_smoothing_window: int,
+    frame_smoothing_window: int,
+) -> Dict[str, object]:
+    """The unchanged eye_angle_analysis.v5 algorithm contract."""
 
     return {
         "schema_id": EYE_ANGLE_ALGORITHM_CONTRACT_SCHEMA_ID,
         "schema_version": EYE_ANGLE_ALGORITHM_CONTRACT_SCHEMA_VERSION,
         "method": EYE_ANGLE_METHOD,
-        "method_version": EYE_ANGLE_METHOD_VERSION,
+        "method_version": EYE_ANGLE_METHOD_VERSION_V5,
         "source_contracts_attr": "eye_angle_source_contracts",
         "ellipse_input": {
             "parameter_order": [
@@ -1181,6 +1406,7 @@ def _eye_angle_algorithm_contract(
         smoothing_window_source=smoothing_window_source,
         detection_smoothing_window=detection_smoothing_window,
         frame_smoothing_window=frame_smoothing_window,
+        method_version=context.method_version,
     )
 
 
@@ -1189,9 +1415,16 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
 ) -> Dict[str, object]:
     """Reconstruct the only valid algorithm contract for one compact-v7 run."""
 
+    method_version = _require_eye_angle_method_version(attrs.get("method_version"))
     source_contracts = attrs.get("eye_angle_source_contracts")
     if type(source_contracts) is not dict:
         raise ValueError("eye_angle_source_contracts must be one exact JSON object.")
+    has_body_frame_supplier = "body_frame" in source_contracts
+    if has_body_frame_supplier != (method_version == EYE_ANGLE_METHOD_VERSION_V6):
+        raise ValueError(
+            "eye_angle_source_contracts.body_frame must be present exactly for "
+            f"{EYE_ANGLE_METHOD_VERSION_V6}."
+        )
     eye_geometry = source_contracts.get("eye_geometry")
     if type(eye_geometry) is not dict:
         raise ValueError("eye_angle_source_contracts.eye_geometry must be an object.")
@@ -1250,6 +1483,7 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
             "angle_smoothing_window_frames",
             required=False,
         ),
+        method_version=method_version,
     )
 
 
@@ -1259,8 +1493,15 @@ def validate_eye_angle_persisted_contract_manifests(
     """Deeply validate static and reconstructed compact-v7 contract manifests."""
 
     errors: list[str] = []
+    observed_method_version = attrs.get("method_version")
+    method_version = (
+        observed_method_version
+        if type(observed_method_version) is str
+        and observed_method_version in EYE_ANGLE_METHOD_VERSIONS
+        else EYE_ANGLE_METHOD_VERSION_V5
+    )
     expected_static = {
-        "eye_angle_output_schema": _eye_angle_output_schema(),
+        "eye_angle_output_schema": _eye_angle_output_schema_for(method_version),
         "eye_angle_variant_schema": _eye_angle_variant_schema(),
     }
     for attr_name, expected in expected_static.items():
@@ -1288,13 +1529,25 @@ def validate_eye_angle_persisted_contract_manifests(
             )
     exact_scalars = {
         "method": EYE_ANGLE_METHOD,
-        "method_version": EYE_ANGLE_METHOD_VERSION,
         "row_axis": EYE_ANGLE_ROW_AXIS,
     }
     for attr_name, expected in exact_scalars.items():
         observed = attrs.get(attr_name)
         if type(observed) is not str or observed != expected:
             errors.append(f"{attr_name} must be exact string {expected!r}")
+    if (
+        type(observed_method_version) is not str
+        or observed_method_version not in EYE_ANGLE_METHOD_VERSIONS
+    ):
+        # Same message as before v6 existed (v5 is the default method).
+        errors.append(f"method_version must be exact string {EYE_ANGLE_METHOD_VERSION!r}")
+    elif observed_method_version == EYE_ANGLE_METHOD_VERSION_V6:
+        expected_map = json.loads(json.dumps(REASON_CODE_MAP_V6))
+        observed_map = attrs.get("reason_code_map")
+        if not isinstance(observed_map, Mapping) or {
+            str(key): value for key, value in observed_map.items()
+        } != expected_map:
+            errors.append("reason_code_map must exactly equal the v6 reason-code map")
     return tuple(errors)
 
 
@@ -1467,6 +1720,73 @@ EYE_ANGLE_BODY_FRAME_SOURCE_SUPPLIED = 1
 EYE_ANGLE_BODY_FRAME_SOURCE_KEYPOINT_FALLBACK = 2
 
 
+def _supplied_body_frame_usable(
+    *,
+    origin_xy: np.ndarray,
+    forward_axis_xy: np.ndarray,
+    left_axis_xy: np.ndarray,
+    valid: np.ndarray,
+) -> np.ndarray:
+    """Rows whose supplied frame (axes and reported origin) can be used."""
+
+    return (
+        np.asarray(valid, dtype=bool).reshape(-1)
+        & np.all(np.isfinite(forward_axis_xy), axis=1)
+        & np.all(np.isfinite(left_axis_xy), axis=1)
+        & np.all(np.isfinite(origin_xy), axis=1)
+    )
+
+
+def _process_chunk_v6(
+    ellipse_params: np.ndarray,
+    ellipse_success: np.ndarray,
+    keypoints_roi: np.ndarray,
+    detection_success: np.ndarray,
+    *,
+    keypoint_indices: Dict[str, int],
+    body_frame_forward_axis_xy: np.ndarray,
+    body_frame_left_axis_xy: np.ndarray,
+    body_frame_axis_valid: np.ndarray,
+) -> tuple[EyeAngleResults, np.ndarray]:
+    """eye_angle_analysis.v6 chunk: subject-shape axes, keypoint fallback.
+
+    The reported ``body_frame_origin_xy`` is the keypoint eye midpoint in ROI
+    pixels, which keeps the output's ``roi_pixels`` declaration true (the
+    canonical subject-shape origin is in source-camera pixels and is never
+    read).  Rows whose supplied frame is unusable carry
+    ``REASON_BODY_FRAME_KEYPOINT_FALLBACK`` and are valid when the keypoint
+    frame is.
+    """
+
+    keypoints = np.asarray(keypoints_roi)
+    origin = (
+        0.5
+        * (
+            keypoints[:, int(keypoint_indices["eye_left"]), :2].astype(np.float64)
+            + keypoints[:, int(keypoint_indices["eye_right"]), :2].astype(np.float64)
+        )
+    ).astype(np.float32)
+    result, source = _process_chunk_with_supplied_body_frame(
+        ellipse_params,
+        ellipse_success,
+        keypoints_roi,
+        detection_success,
+        keypoint_indices=keypoint_indices,
+        supplied_origin_xy=origin,
+        supplied_forward_axis_xy=body_frame_forward_axis_xy,
+        supplied_left_axis_xy=body_frame_left_axis_xy,
+        supplied_valid=body_frame_axis_valid,
+    )
+    unusable = ~_supplied_body_frame_usable(
+        origin_xy=origin,
+        forward_axis_xy=np.asarray(body_frame_forward_axis_xy, dtype=np.float32),
+        left_axis_xy=np.asarray(body_frame_left_axis_xy, dtype=np.float32),
+        valid=body_frame_axis_valid,
+    )
+    result.reason_codes[unusable] |= REASON_BODY_FRAME_KEYPOINT_FALLBACK
+    return result, source
+
+
 def _merge_supplied_body_frame(
     keypoint_frame: BodyFrameResult,
     *,
@@ -1497,10 +1817,13 @@ def _merge_supplied_body_frame(
     if valid.shape != (rows,):
         raise ValueError(f"Supplied body-frame validity must have shape ({rows},).")
     use_supplied = (
-        valid
+        _supplied_body_frame_usable(
+            origin_xy=origin,
+            forward_axis_xy=forward,
+            left_axis_xy=left,
+            valid=valid,
+        )
         & np.asarray(detection_success, dtype=bool).reshape(rows)
-        & np.all(np.isfinite(forward), axis=1)
-        & np.all(np.isfinite(left), axis=1)
     )
     fallback = ~use_supplied & np.asarray(keypoint_frame.valid, dtype=bool)
     source = np.full(rows, EYE_ANGLE_BODY_FRAME_SOURCE_NONE, dtype=np.int8)
@@ -1973,10 +2296,13 @@ def _is_sha256(value: Any) -> bool:
     )
 
 
-def _count_reason_bits(reason_codes: np.ndarray) -> Dict[str, int]:
+def _count_reason_bits(
+    reason_codes: np.ndarray,
+    code_map: Optional[Mapping[int, str]] = None,
+) -> Dict[str, int]:
     """Aggregate counts for each reason bit."""
     counts: Dict[str, int] = {}
-    for code, name in REASON_CODE_MAP.items():
+    for code, name in (REASON_CODE_MAP if code_map is None else code_map).items():
         mask = (reason_codes & code) > 0
         counts[name] = int(mask.sum())
     return counts
@@ -2660,6 +2986,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-name",
         type=str,
         help="Optional name for the output run (default: timestamp-based).",
+    )
+    parser.add_argument(
+        "--eye-angle-method-version",
+        choices=EYE_ANGLE_METHOD_VERSIONS,
+        default=EYE_ANGLE_METHOD_VERSION_V5,
+        help=(
+            f"Scientific method version (default: {EYE_ANGLE_METHOD_VERSION_V5}, "
+            "keypoint body frame). "
+            f"{EYE_ANGLE_METHOD_VERSION_V6} uses the subject-shape body frame "
+            f"({EYE_ANGLE_V6_BODY_FRAME_RECIPE}) and requires refined eye masks "
+            f"made with {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD}; its runs "
+            "stay selector-ineligible."
+        ),
     )
     parser.add_argument(
         "--chunk-size",
@@ -3707,6 +4046,177 @@ def _resolve_refined_keypoint_diagnostic(
     return group, f"refined_keypoints_runs/{run_name}", tuple(labels), source_group, source_path
 
 
+_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR = "subject_mask_scientific_identity"
+_V6_SUPPLIED_AXIS_COORDINATE_SPACES = frozenset({"roi_pixels", "source_camera_image_px"})
+
+
+def _verified_refined_eye_assignment_method(
+    root: zarr.Group,
+    refined_run: Optional[str],
+) -> dict[str, Any]:
+    """Fail closed unless the refined eye masks used the component method.
+
+    The subject-shape body frame is built from refined eye-mask centroids, so a
+    keypoint-distance eye split would put keypoint jitter back into the v6
+    heading.  The method is read from the refined run's
+    ``eyes_union_assignment_summary`` and, when present, cross-checked against
+    both eye components in its scientific identity.
+    """
+
+    if not refined_run:
+        raise ValueError(
+            "eye_angle_analysis.v6 requires the subject-shape run to name its source "
+            "refined_subject_masks_runs/<run>; none is recorded."
+        )
+    run_path = f"refined_subject_masks_runs/{refined_run}"
+    try:
+        refined = root[run_path]
+    except KeyError:
+        refined = None
+    if not isinstance(refined, zarr.Group):
+        raise ValueError(
+            f"eye_angle_analysis.v6 cannot verify the eye assignment method: {run_path} "
+            "is not present in this archive."
+        )
+    summary = refined.attrs.get("eyes_union_assignment_summary")
+    summary_method = summary.get("assignment_method") if isinstance(summary, Mapping) else None
+    if summary_method is None:
+        raise ValueError(
+            f"eye_angle_analysis.v6 refuses {run_path}: it records no eyes_union "
+            "assignment method (eyes_union_assignment_summary.assignment_method)."
+        )
+    if summary_method != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD:
+        raise ValueError(
+            f"eye_angle_analysis.v6 refuses {run_path}: its eye masks were assigned with "
+            f"{summary_method!r}, not {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD!r}; "
+            "the subject-shape body frame would inherit keypoint-placed eye cuts."
+        )
+    identity = refined.attrs.get(_REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
+    identity_methods: Optional[dict[str, Any]] = None
+    identity_digest: Optional[str] = None
+    if identity is not None:
+        try:
+            sources = identity["payload"]["inference_contract"][
+                "component_sources_and_policies"
+            ]
+            identity_methods = {
+                component: sources[component].get("assignment_method")
+                for component in ("eye_left", "eye_right")
+            }
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(
+                f"eye_angle_analysis.v6 refuses {run_path}: its scientific identity "
+                "does not record the eye assignment method of both eyes."
+            ) from exc
+        if any(
+            value != EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD
+            for value in identity_methods.values()
+        ):
+            raise ValueError(
+                f"eye_angle_analysis.v6 refuses {run_path}: its scientific identity "
+                f"names eye assignment methods {identity_methods!r}."
+            )
+        identity_digest = identity.get("digest") if isinstance(identity, Mapping) else None
+    parameters = summary.get("assignment_parameters")
+    return {
+        "refined_subject_masks_run_path": run_path,
+        "eye_assignment_method": str(summary_method),
+        "eye_assignment_parameters": (
+            _canonical_json_copy(dict(parameters)) if isinstance(parameters, Mapping) else None
+        ),
+        "verified_from": [
+            "eyes_union_assignment_summary.assignment_method",
+            *(
+                ["subject_mask_scientific_identity.component_sources_and_policies"]
+                if identity_methods is not None
+                else []
+            ),
+        ],
+        "scientific_identity_digest": (
+            str(identity_digest) if identity_digest is not None else None
+        ),
+    }
+
+
+def _resolve_v6_body_frame_supplier(
+    root: zarr.Group,
+    eye_geometry: Any,
+    *,
+    row_count: int,
+) -> dict[str, Any]:
+    """Bind the subject-shape body frame that eye_angle_analysis.v6 reads."""
+
+    if eye_geometry.stage_group != EYE_GEOMETRY_STAGE_SUBJECT_SHAPE:
+        raise ValueError(
+            "eye_angle_analysis.v6 requires subject-shape eye geometry; the resolved "
+            f"source is {eye_geometry.stage_group!r}."
+        )
+    group = eye_geometry.group
+    body_frame = group.get("body_frame")
+    group_path = f"{eye_geometry.group_path}/body_frame"
+    if not isinstance(body_frame, zarr.Group):
+        raise ValueError(f"eye_angle_analysis.v6 requires {group_path}; it is absent.")
+    attrs = dict(body_frame.attrs)
+    if attrs.get("body_frame_schema_id") != BODY_FRAME_SCHEMA_ID:
+        raise ValueError(
+            f"{group_path} is not a {BODY_FRAME_SCHEMA_ID!r} body frame."
+        )
+    if attrs.get("body_frame_angle_convention") != BODY_FRAME_ANGLE_CONVENTION:
+        raise ValueError(
+            f"{group_path} does not declare the {BODY_FRAME_ANGLE_CONVENTION!r} "
+            "angle convention used by eye angles."
+        )
+    coordinate_space = attrs.get("body_frame_coordinate_space")
+    if coordinate_space not in _V6_SUPPLIED_AXIS_COORDINATE_SPACES:
+        raise ValueError(
+            f"{group_path} declares unsupported coordinate space {coordinate_space!r}; "
+            "v6 needs y-down ROI or translation-only source-camera pixels."
+        )
+    validity_name = "axis_valid" if "axis_valid" in body_frame else "valid"
+    expected = {
+        "forward_axis_xy": ((row_count, 2), "f"),
+        "left_axis_xy": ((row_count, 2), "f"),
+        validity_name: ((row_count,), "b"),
+    }
+    for name, (shape, kind) in expected.items():
+        node = body_frame.get(name)
+        if (
+            node is None
+            or not hasattr(node, "shape")
+            or tuple(int(value) for value in node.shape) != shape
+            or np.dtype(node.dtype).kind != kind
+        ):
+            raise ValueError(
+                f"eye_angle_analysis.v6 requires {group_path}/{name} with shape "
+                f"{shape} and dtype kind {kind!r} aligned to the eye rows."
+            )
+    assignment = _verified_refined_eye_assignment_method(
+        root, eye_geometry.source_refined_subject_run
+    )
+    return {
+        "recipe": EYE_ANGLE_V6_BODY_FRAME_RECIPE,
+        "estimator": EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR,
+        "body_frame_group_path": group_path,
+        "forward_axis_path": f"{group_path}/forward_axis_xy",
+        "left_axis_path": f"{group_path}/left_axis_xy",
+        "axis_validity_path": f"{group_path}/{validity_name}",
+        "source_body_frame_attrs": {
+            key: _canonical_json_copy(attrs[key])
+            for key in (
+                "body_frame_schema_id",
+                "body_frame_schema_version",
+                "body_frame_estimator",
+                "body_frame_coordinate_space",
+                "body_frame_angle_convention",
+                "forward_axis_definition",
+                "left_axis_definition",
+            )
+            if key in attrs
+        },
+        "source_eye_assignment": assignment,
+    }
+
+
 def _resolve_eye_angle_inputs(
     root: zarr.Group,
     *,
@@ -3720,7 +4230,15 @@ def _resolve_eye_angle_inputs(
         Mapping[str, Any]
     ] = None,
     _verify_staged_payload: bool = True,
+    method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
 ) -> EyeAngleInputContext:
+    method_version = _require_eye_angle_method_version(method_version)
+    if method_version != EYE_ANGLE_METHOD_VERSION_V5 and (
+        diagnostic_refined_keypoint_run is not None
+    ):
+        raise ValueError(
+            "eye_angle_analysis.v6 cannot use refined-keypoint diagnostics."
+        )
     expected_keypoint_run = _exact_child_run_name(
         keypoint_run,
         label="Canonical base keypoint run",
@@ -3830,6 +4348,11 @@ def _resolve_eye_angle_inputs(
     ):
         raise ValueError("Eye keypoint inputs require exact uint64 instance_key rows.")
 
+    body_frame_supplier = (
+        _resolve_v6_body_frame_supplier(root, eye_geometry, row_count=row_count)
+        if method_version == EYE_ANGLE_METHOD_VERSION_V6
+        else None
+    )
     return EyeAngleInputContext(
         eye_geometry=eye_geometry,
         kp_group=kp_group,
@@ -3856,6 +4379,8 @@ def _resolve_eye_angle_inputs(
         source_total_frames=source_total_frames,
         canonical_keypoint_surfaces=canonical_surfaces,
         canonical_keypoint_authority=canonical_authority,
+        method_version=method_version,
+        body_frame_supplier=body_frame_supplier,
     )
 
 
@@ -3907,6 +4432,48 @@ def _staged_input_source_identity(context: EyeAngleInputContext) -> dict[str, An
         "instance_key_path": context.instance_key_path,
         "source_acquisition_frame_index_path": str(context.frame_indices_path),
     }
+
+
+def _context_worker_logical_inputs(context: EyeAngleInputContext) -> tuple[str, ...]:
+    return (
+        _EYE_ANGLE_WORKER_LOGICAL_INPUTS
+        if context.method_version == EYE_ANGLE_METHOD_VERSION_V5
+        else _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6
+    )
+
+
+def _context_receipt_schema_version(context: EyeAngleInputContext) -> int:
+    return (
+        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
+        if context.method_version == EYE_ANGLE_METHOD_VERSION_V5
+        else EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
+    )
+
+
+def _v6_body_frame_sources(
+    context: EyeAngleInputContext,
+) -> dict[str, tuple[Any, str, Any, str]]:
+    """Return ``name -> (node, path, snapshot dtype, assembly)`` for v6 inputs."""
+
+    supplier = context.body_frame_supplier
+    if not isinstance(supplier, Mapping):
+        raise ValueError("eye_angle_analysis.v6 context lacks its body-frame supplier.")
+    group = context.eye_geometry.group
+    prefix = f"{context.eye_geometry.group_path}/"
+    sources: dict[str, tuple[Any, str, Any, str]] = {}
+    for name, path_key, dtype, assembly in (
+        ("body_frame_forward_axis_xy", "forward_axis_path", np.float32, "owned_c_order_astype_float32"),
+        ("body_frame_left_axis_xy", "left_axis_path", np.float32, "owned_c_order_astype_float32"),
+        ("body_frame_axis_valid", "axis_validity_path", bool, "owned_c_order_astype_bool"),
+    ):
+        path = str(supplier[path_key])
+        if not path.startswith(prefix):
+            raise ValueError(
+                "eye_angle_analysis.v6 body-frame arrays must live in the bound "
+                "subject-shape eye-geometry run."
+            )
+        sources[name] = (group[path[len(prefix):]], path, dtype, assembly)
+    return sources
 
 
 def _logical_input_source_specs(
@@ -3983,6 +4550,14 @@ def _logical_input_source_specs(
         "instance_key": "owned_c_order_astype_uint64",
         "source_acquisition_frame_index": "owned_c_order_astype_int64",
     }
+    if context.method_version != EYE_ANGLE_METHOD_VERSION_V5:
+        for name, (node, path, dtype, assembly) in _v6_body_frame_sources(
+            context
+        ).items():
+            direct_nodes[name] = node
+            direct_paths[name] = path
+            normalized_dtypes[name] = np.dtype(dtype).str
+            normalized_assemblies[name] = assembly
     for name, node in direct_nodes.items():
         snapshot_dtype = normalized_dtypes.get(name, np.dtype(node.dtype).str)
         specs[name] = {
@@ -3994,7 +4569,7 @@ def _logical_input_source_specs(
             "snapshot_shape": [int(value) for value in node.shape],
             "canonicalization": EYE_ANGLE_INPUT_PAYLOAD_CANONICALIZATION,
         }
-    return {name: specs[name] for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS}
+    return {name: specs[name] for name in _context_worker_logical_inputs(context)}
 
 
 def _owned_c_array(values: Any, *, dtype: Any = None) -> np.ndarray:
@@ -4039,16 +4614,42 @@ def _load_eye_angle_chunk_input_snapshot(
             context.frame_indices_source[context.frame_indices_key][row_slice],
             dtype=np.int64,
         ),
+        **(
+            {
+                name: _owned_c_array(node[row_slice], dtype=dtype)
+                for name, (node, _path, dtype, _assembly) in _v6_body_frame_sources(
+                    context
+                ).items()
+            }
+            if context.method_version != EYE_ANGLE_METHOD_VERSION_V5
+            else {}
+        ),
     )
 
 
 def _chunk_snapshot_arrays(
     snapshot: _EyeAngleChunkInputSnapshot,
 ) -> dict[str, np.ndarray]:
-    return {
-        name: getattr(snapshot, name)
-        for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS
-    }
+    return {name: getattr(snapshot, name) for name in _snapshot_logical_inputs(snapshot)}
+
+
+def _snapshot_logical_inputs(snapshot: _EyeAngleChunkInputSnapshot) -> tuple[str, ...]:
+    present = [
+        getattr(snapshot, name) is not None
+        for name in _EYE_ANGLE_V6_BODY_FRAME_LOGICAL_INPUTS
+    ]
+    if all(present):
+        return _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6
+    if any(present):
+        raise ValueError("Eye-angle snapshot has a partial body-frame input set.")
+    return _EYE_ANGLE_WORKER_LOGICAL_INPUTS
+
+
+def _receipt_version_for_inventory(names: Any) -> int:
+    for version, inventory in _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION.items():
+        if set(names) == set(inventory):
+            return version
+    raise ValueError("Eye-angle logical input inventory is not a supported closed set.")
 
 
 def _snapshot_payload_record(values: np.ndarray) -> dict[str, Any]:
@@ -4372,22 +4973,27 @@ def _scan_stacked_receipt_input(
 def _receipt_chunk_records(
     accumulators: Mapping[str, _LogicalInputReceiptAccumulator],
 ) -> list[dict[str, Any]]:
-    if set(accumulators) != set(_EYE_ANGLE_WORKER_LOGICAL_INPUTS):
-        raise ValueError("Receipt accumulators do not cover the worker input closure.")
-    ranges = accumulators[_EYE_ANGLE_WORKER_LOGICAL_INPUTS[0]].ranges
+    try:
+        chunk_schema_version = _receipt_version_for_inventory(accumulators)
+    except ValueError as exc:
+        raise ValueError(
+            "Receipt accumulators do not cover the worker input closure."
+        ) from exc
+    inventory = _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION[chunk_schema_version]
+    ranges = accumulators[inventory[0]].ranges
     if any(accumulator.ranges != ranges for accumulator in accumulators.values()):
         raise ValueError("Receipt accumulator chunk boundaries differ.")
     records: list[dict[str, Any]] = []
     for chunk_index, (start_row, stop_row) in enumerate(ranges):
         body = {
             "schema_id": EYE_ANGLE_STAGED_INPUT_CHUNK_SCHEMA_ID,
-            "schema_version": EYE_ANGLE_STAGED_INPUT_CHUNK_SCHEMA_VERSION,
+            "schema_version": chunk_schema_version,
             "chunk_index": int(chunk_index),
             "start_row": int(start_row),
             "stop_row": int(stop_row),
             "logical_inputs": {
                 name: accumulators[name].chunk_payload(chunk_index)
-                for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS
+                for name in inventory
             },
         }
         records.append({**body, "record_sha256": _canonical_json_sha256(body)})
@@ -4417,7 +5023,9 @@ def _chunk_integrity_record(
 ) -> dict[str, Any]:
     body = {
         "schema_id": EYE_ANGLE_STAGED_INPUT_CHUNK_SCHEMA_ID,
-        "schema_version": EYE_ANGLE_STAGED_INPUT_CHUNK_SCHEMA_VERSION,
+        "schema_version": _receipt_version_for_inventory(
+            _snapshot_logical_inputs(snapshot)
+        ),
         "chunk_index": int(chunk_index),
         "start_row": int(start_row),
         "stop_row": int(stop_row),
@@ -4521,6 +5129,8 @@ def _build_staged_eye_angle_input_integrity_receipt(
 
     row_count = int(geometry.ellipse_params.shape[0])
     logical_input_specs = _logical_input_source_specs(context)
+    logical_input_names = _context_worker_logical_inputs(context)
+    receipt_schema_version = _context_receipt_schema_version(context)
     keypoint_input_names = (
         "keypoints_roi",
         "detection_success",
@@ -4533,7 +5143,7 @@ def _build_staged_eye_angle_input_integrity_receipt(
             shape=logical_input_specs[name]["snapshot_shape"],
             chunk_rows=chunk_rows,
         )
-        for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS
+        for name in logical_input_names
     }
     geometry_paths = {
         "left_params": "components/eye_left/ellipse_params",
@@ -4606,7 +5216,21 @@ def _build_staged_eye_angle_input_integrity_receipt(
             },
         ),
     ]
-    for name in keypoint_input_names:
+    if receipt_schema_version != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION:
+        # v6 body-frame inputs are sealed by this receipt only; the staged
+        # subject-shape authority does not yet carry body-frame digests.
+        for name, (node, array_ref, dtype, _assembly) in _v6_body_frame_sources(
+            context
+        ).items():
+            direct_sources[name] = (node, array_ref, dtype)
+    for name in (
+        *keypoint_input_names,
+        *(
+            _EYE_ANGLE_V6_BODY_FRAME_LOGICAL_INPUTS
+            if receipt_schema_version != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
+            else ()
+        ),
+    ):
         node, array_ref, dtype = direct_sources[name]
         scan_tasks.append(
             (
@@ -4682,7 +5306,12 @@ def _build_staged_eye_angle_input_integrity_receipt(
 
     body = {
         "schema_id": EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_ID,
-        "schema_version": EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION,
+        "schema_version": receipt_schema_version,
+        **(
+            {"eye_angle_method_version": context.method_version}
+            if receipt_schema_version != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
+            else {}
+        ),
         "integrity_scope": EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCOPE,
         "receipt_role": "materializer_private_integrity_not_coordinate_authority",
         "source_identity": _staged_input_source_identity(context),
@@ -4737,7 +5366,7 @@ def _build_staged_eye_angle_input_integrity_receipt(
                 "effective_read_workers": int(effective_read_workers),
                 "requested_receipt_chunk_rows": int(chunk_rows),
                 "receipt_chunk_count": len(chunk_records),
-                "logical_worker_inputs": list(_EYE_ANGLE_WORKER_LOGICAL_INPUTS),
+                "logical_worker_inputs": list(logical_input_names),
                 "authority_only_not_worker_inputs": [
                     f"{geometry_path}/relations/eye_pair/separation_px"
                 ],
@@ -4775,7 +5404,7 @@ def _canonical_chunk_integrity_record(value: Any) -> dict[str, Any]:
         canonical.get("schema_id") != EYE_ANGLE_STAGED_INPUT_CHUNK_SCHEMA_ID
         or type(canonical.get("schema_version")) is not int
         or canonical.get("schema_version")
-        != EYE_ANGLE_STAGED_INPUT_CHUNK_SCHEMA_VERSION
+        not in _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION
         or not _is_sha256(digest)
         or digest != _canonical_json_sha256(canonical)
     ):
@@ -4792,12 +5421,13 @@ def _canonical_chunk_integrity_record(value: Any) -> dict[str, Any]:
     ):
         raise ValueError("Staged eye-angle chunk receipt bounds are invalid.")
     logical = canonical.get("logical_inputs")
-    if not isinstance(logical, Mapping) or set(logical) != set(
-        _EYE_ANGLE_WORKER_LOGICAL_INPUTS
-    ):
+    chunk_inventory = _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION[
+        canonical["schema_version"]
+    ]
+    if not isinstance(logical, Mapping) or set(logical) != set(chunk_inventory):
         raise ValueError("Staged eye-angle chunk logical input inventory is not closed.")
     row_count = stop_row - start_row
-    for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS:
+    for name in chunk_inventory:
         record = logical.get(name)
         if not isinstance(record, Mapping) or set(record) != {
             "dtype",
@@ -4858,13 +5488,23 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
         "normal_reader_authority",
         "coordinate_authority",
     }
+    receipt_version = canonical.get("schema_version")
+    if (
+        type(receipt_version) is int
+        and receipt_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
+    ):
+        expected_fields = expected_fields | {"eye_angle_method_version"}
+        if canonical.get("eye_angle_method_version") != EYE_ANGLE_METHOD_VERSION_V6:
+            raise ValueError(
+                "Staged eye-angle v2 receipt must name eye_angle_analysis.v6."
+            )
     if set(canonical) != expected_fields:
         raise ValueError("Staged eye-angle input integrity receipt fields are not exact.")
     if (
         canonical.get("schema_id") != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_ID
         or type(canonical.get("schema_version")) is not int
         or canonical.get("schema_version")
-        != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
+        not in _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION
         or canonical.get("integrity_scope")
         != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCOPE
         or canonical.get("receipt_role")
@@ -4931,8 +5571,9 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
     ):
         raise ValueError("Staged eye-angle receipt row or chunk count is invalid.")
     logical_specs = canonical.get("logical_inputs")
+    receipt_inventory = _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION[receipt_version]
     if not isinstance(logical_specs, Mapping) or set(logical_specs) != set(
-        _EYE_ANGLE_WORKER_LOGICAL_INPUTS
+        receipt_inventory
     ):
         raise ValueError("Staged eye-angle logical input specification is not closed.")
     spec_fields = {
@@ -4944,7 +5585,7 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
         "snapshot_shape",
         "canonicalization",
     }
-    for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS:
+    for name in receipt_inventory:
         spec = logical_specs.get(name)
         if not isinstance(spec, Mapping) or set(spec) != spec_fields:
             raise ValueError(
@@ -4999,6 +5640,10 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
     cursor = 0
     for expected_index, raw_chunk in enumerate(chunks):
         chunk = _canonical_chunk_integrity_record(raw_chunk)
+        if chunk["schema_version"] != receipt_version:
+            raise ValueError(
+                "Staged eye-angle chunk receipt version differs from its receipt."
+            )
         if (
             chunk["chunk_index"] != expected_index
             or chunk["start_row"] != cursor
@@ -5012,7 +5657,7 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
             raise ValueError(
                 "Staged eye-angle chunk receipts have a gap, overlap, or wrong order."
             )
-        for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS:
+        for name in receipt_inventory:
             payload = chunk["logical_inputs"][name]
             spec = logical_specs[name]
             expected_shape = [
@@ -5059,8 +5704,13 @@ def _validate_chunk_snapshot_against_receipt(
 ) -> str:
     chunk = _canonical_chunk_integrity_record(chunk_receipt)
     observed = _chunk_snapshot_arrays(snapshot)
+    if set(observed) != set(chunk["logical_inputs"]):
+        raise ValueError(
+            "Staged eye-angle worker input inventory differs from its exact "
+            "integrity receipt (method version mismatch)."
+        )
     errors: list[str] = []
-    for name in _EYE_ANGLE_WORKER_LOGICAL_INPUTS:
+    for name in chunk["logical_inputs"]:
         values = observed[name]
         expected = chunk["logical_inputs"][name]
         if np.dtype(values.dtype).str != expected["dtype"]:
@@ -5194,6 +5844,12 @@ def _validate_staged_eye_angle_input_integrity_receipt(
     if type(verify_payload) is not bool:
         raise ValueError("Staged eye-angle payload verification flag must be an exact bool.")
     canonical = _canonical_staged_input_integrity_receipt(receipt)
+    if canonical["schema_version"] != _context_receipt_schema_version(context):
+        raise ValueError(
+            f"Staged eye-angle integrity receipt version {canonical['schema_version']} "
+            f"cannot drive {context.method_version}; it requires version "
+            f"{_context_receipt_schema_version(context)}."
+        )
     geometry = context.eye_geometry
     authority = getattr(geometry, "source_authority", None)
     if (
@@ -5477,13 +6133,25 @@ def _process_and_write_eye_angle_chunk_groups(
     timing["read_seconds"] = float(time.perf_counter() - phase_start)
 
     phase_start = time.perf_counter()
-    chunk_result = _process_chunk(
-        ellipse_params=snapshot.ellipse_params,
-        ellipse_success=snapshot.ellipse_success,
-        keypoints_roi=snapshot.keypoints_roi,
-        detection_success=snapshot.detection_success,
-        keypoint_indices=context.keypoint_indices,
-    )
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V5:
+        chunk_result = _process_chunk(
+            ellipse_params=snapshot.ellipse_params,
+            ellipse_success=snapshot.ellipse_success,
+            keypoints_roi=snapshot.keypoints_roi,
+            detection_success=snapshot.detection_success,
+            keypoint_indices=context.keypoint_indices,
+        )
+    else:
+        chunk_result, _body_frame_source = _process_chunk_v6(
+            snapshot.ellipse_params,
+            snapshot.ellipse_success,
+            snapshot.keypoints_roi,
+            snapshot.detection_success,
+            keypoint_indices=context.keypoint_indices,
+            body_frame_forward_axis_xy=snapshot.body_frame_forward_axis_xy,
+            body_frame_left_axis_xy=snapshot.body_frame_left_axis_xy,
+            body_frame_axis_valid=snapshot.body_frame_axis_valid,
+        )
     timing["compute_seconds"] = float(time.perf_counter() - phase_start)
 
     if fps:
@@ -5529,6 +6197,7 @@ def _process_and_write_eye_angle_chunk(
     chunk_index: int,
     fps: Optional[float],
     _staged_input_integrity_receipt: Optional[Mapping[str, Any]] = None,
+    method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
 ) -> dict[str, object]:
     staged_subject_shape_authority = (
         _staged_subject_shape_authority_from_input_receipt(
@@ -5554,6 +6223,7 @@ def _process_and_write_eye_angle_chunk(
         _staged_subject_shape_authority=staged_subject_shape_authority,
         _staged_keypoint_authority=staged_keypoint_authority,
         _verify_staged_payload=(staged_subject_shape_authority is None),
+        method_version=method_version,
     )
     staged_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -5680,14 +6350,21 @@ def _is_selector_eligible_eye_angle_output(
     staged_input_integrity_receipt: Optional[Mapping[str, Any]],
     output_layout: str,
     storage_candidate: bool = False,
+    method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
 ) -> bool:
-    """Allow canonical activation only for the maintained compact-v7 layout."""
+    """Allow canonical activation only for the maintained compact-v7 layout.
+
+    eye_angle_analysis.v6 runs stay selector-ineligible: selecting v6 must
+    never silently become the ``latest`` eye-angle run that default readers
+    and exports pick up.  Activation of v6 is a separate decision.
+    """
 
     return (
         not diagnostic_output
         and staged_input_integrity_receipt is None
         and output_layout == EYE_ANGLE_LAYOUT_COMPACT_DENSE_V2
         and not storage_candidate
+        and method_version == EYE_ANGLE_METHOD_VERSION_V5
     )
 
 
@@ -5701,6 +6378,9 @@ def run(
 
     backend = _normalize_execution_backend(args.execution_backend)
     scheduler_key = _normalize_scheduler(args.scheduler)
+    method_version = _require_eye_angle_method_version(
+        getattr(args, "eye_angle_method_version", None) or EYE_ANGLE_METHOD_VERSION_V5
+    )
     staged_subject_shape_authority = (
         _staged_subject_shape_authority_from_input_receipt(
             _staged_input_integrity_receipt
@@ -5728,6 +6408,7 @@ def run(
         # those same reads; unreceipted diagnostic execution retains its
         # historical full resolver validation.
         _verify_staged_payload=(_staged_input_integrity_receipt is None),
+        method_version=method_version,
     )
     staged_input_integrity_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -5863,6 +6544,10 @@ def run(
                 "publication_scope": "storage_benchmark_candidate_only",
             }
         )
+    if method_version != EYE_ANGLE_METHOD_VERSION_V5:
+        initial_publication_attrs["publication_scope"] = (
+            "method_version_candidate_selector_ineligible"
+        )
     if diagnostic_output:
         initial_publication_attrs.update(
             {
@@ -5909,14 +6594,14 @@ def run(
         storage_plan=storage_plan,
     )
     run_group["support"]["body_frame"].attrs.update(
-        build_keypoint_body_frame_contract_attrs(
+        _eye_angle_body_frame_contract_attrs(
+            context,
             source_keypoints_run=(
                 keypoint_run_name if not diagnostic_output else None
             ),
             source_refined_keypoints_run=(
                 keypoint_run_name if diagnostic_output else None
             ),
-            coordinate_space=BODY_FRAME_COORDINATE_SPACE_ROI,
         )
     )
     run_group["support"]["body_frame"].attrs.update(
@@ -5969,6 +6654,7 @@ def run(
                 _staged_input_integrity_receipt=(
                     worker_staged_input_integrity_receipt
                 ),
+                method_version=method_version,
             )
             for chunk_index, (start_row, stop_row) in enumerate(chunks)
         ]
@@ -7081,6 +7767,7 @@ def run(
             else None
         ),
         _verify_staged_payload=(staged_input_integrity_receipt is None),
+        method_version=method_version,
     )
     if staged_input_integrity_receipt is not None:
         verified_staged_receipt = (
@@ -7146,10 +7833,10 @@ def run(
                 else {}
             ),
             "method": EYE_ANGLE_METHOD,
-            "method_version": EYE_ANGLE_METHOD_VERSION,
+            "method_version": context.method_version,
             "row_axis": EYE_ANGLE_ROW_AXIS,
             "report_version": "2.0",
-            "reason_code_map": REASON_CODE_MAP,
+            "reason_code_map": eye_angle_reason_code_map(context.method_version),
             "source_eye_geometry_stage": eye_geometry.stage_group,
             "source_eye_geometry_run": eye_geometry.run_name,
             "source_geometry_kind": _source_geometry_kind(eye_geometry.stage_group),
@@ -7189,7 +7876,9 @@ def run(
             },
             "eye_angle_source_contracts": source_contracts,
             "eye_angle_algorithm_contract": algorithm_contract,
-            "eye_angle_output_schema": _eye_angle_output_schema(),
+            "eye_angle_output_schema": _eye_angle_output_schema_for(
+                context.method_version
+            ),
             "eye_angle_variant_schema": _eye_angle_variant_schema(),
             **build_source_keypoints_attrs(
                 (
@@ -7200,7 +7889,8 @@ def run(
                 ),
                 include_legacy_alias=False,
             ),
-            **build_keypoint_body_frame_contract_attrs(
+            **_eye_angle_body_frame_contract_attrs(
+                context,
                 source_keypoints_run=(
                     keypoint_run_name
                     if context.keypoint_source_mode
@@ -7213,7 +7903,6 @@ def run(
                     == EYE_ANGLE_KEYPOINT_SOURCE_REFINED_DIAGNOSTIC
                     else None
                 ),
-                coordinate_space=BODY_FRAME_COORDINATE_SPACE_ROI,
             ),
             "fps": float(fps) if fps else None,
             "fps_source": fps_source,
@@ -7231,7 +7920,7 @@ def run(
             "valid_frame_fraction": float(frame_valid.sum() / num_frames) if num_frames else 0.0,
             "circularity_reject_ratio": float(ELLIPSE_CIRCULARITY_THRESHOLD),
             "major_axis_marginal_dot_threshold": float(MAJOR_AXIS_MARGINAL_DOT_THRESHOLD),
-            **_eye_angle_definition_attrs(),
+            **_eye_angle_definition_attrs_for(context.method_version),
             "schema_migration_note": (
                 "v5 makes the resolved ellipse major axis the canonical eye-orientation "
                 "representation and derives gaze/minor direction from that major axis without clipping."
@@ -7546,8 +8235,16 @@ def run(
             "frame_right_centroid_delta_deg_smoothed": True,
             "frame_vergence_centroid_delta_deg_smoothed": True,
         },
-        "valid_reason_counts": _count_reason_bits(reason_codes),
-        "frame_reason_counts": _count_reason_bits(frame_reason) if num_frames else {},
+        "valid_reason_counts": _count_reason_bits(
+            reason_codes, eye_angle_reason_code_map(context.method_version)
+        ),
+        "frame_reason_counts": (
+            _count_reason_bits(
+                frame_reason, eye_angle_reason_code_map(context.method_version)
+            )
+            if num_frames
+            else {}
+        ),
     }
     run_group.attrs["provenance"] = json.loads(json.dumps(provenance, default=_to_serializable))
     if output_layout == EYE_ANGLE_LAYOUT_COMPACT_DENSE_V2:
@@ -7608,6 +8305,7 @@ def run(
         staged_input_integrity_receipt=staged_input_integrity_receipt,
         output_layout=output_layout,
         storage_candidate=storage_candidate,
+        method_version=context.method_version,
     ):
         # Publish selectors while the completed candidate still fails closed,
         # then make eligibility the final canonical activation write. Strict
