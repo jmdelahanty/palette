@@ -186,7 +186,11 @@ def resolve_acquisition_crop_source(
     """Resolve and fail closed on Orange's exact crop encoder declaration.
 
     Two declarations are admitted. The frozen lossless contract
-    (``external_crop_hevc_lossless_gop1``) is unchanged. A constant-QP crop is
+    (``external_crop_hevc_lossless_gop1``, QP 0) requires
+    ``resolved_gop_length`` 1, the encoder GOP. ``requested_gop_length`` is
+    the recorder's shard routing period, which follows camera config and is
+    not the encoder GOP: it must be a positive integer, no particular value,
+    and the binding records what was declared. A constant-QP crop is
     admitted only under ``palette.orange_crop_cqp_gop1.v1``
     (``fisheye.shared.orange_crop_compression``); its encoder contract then
     carries ``crop_compression`` with the QP, and the materialized run's
@@ -226,6 +230,11 @@ def resolve_acquisition_crop_source(
     document = json.loads(summary.read_text(encoding="utf-8"))
     encoder = document.get("video_metadata", {}).get("encoder", {})
     pixel = document.get("video_metadata", {}).get("source_pixel_contract", {})
+    requested_gop_length = encoder.get("requested_gop_length")
+    # A routing period, not the encoder GOP: any positive integer, recorded
+    # as declared. All-intra is established by resolved_gop_length below.
+    requested_is_admitted = type(requested_gop_length) is int and requested_gop_length >= 1
+    lossless_requested_gop_length = requested_gop_length if requested_is_admitted else 1
     required_encoder = {
         "codec": "hevc",
         "tuning": "lossless",
@@ -233,7 +242,9 @@ def resolve_acquisition_crop_source(
         "profile_name": "external_crop_hevc_lossless_gop1",
         "qp": 0,
         "resize_enabled": False,
-        "requested_gop_length": 1,
+        # The declared routing period, so a source that declares 1 keeps the
+        # binding bytes it always had.
+        "requested_gop_length": lossless_requested_gop_length,
         "resolved_gop_length": 1,
         "source_format": "mono8",
         "output_width": 384,
@@ -265,6 +276,12 @@ def resolve_acquisition_crop_source(
         for key, expected in required_encoder.items()
         if encoder.get(key) != expected
     }
+    if crop_compression is None and not requested_is_admitted:
+        # Stated outright: ``True == 1`` would otherwise pass the comparison.
+        mismatches["requested_gop_length"] = {
+            "expected": "a positive integer",
+            "observed": requested_gop_length,
+        }
     required_pixel = {
         "id": "orange.crop.mono8.v1",
         "dtype": "uint8",

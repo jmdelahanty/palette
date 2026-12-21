@@ -1,0 +1,266 @@
+{
+ "context": {
+  "bbox_roi_placement": {
+   "coordinate_role": "pixel_edge_half_open_bboxes",
+   "direction": "roi_local_bbox_px_to_source_camera_bbox_px",
+   "roi_frame_ref": "/keypoints_runs/k1/coordinate_frames/roi_bbox_pixel_edge_half_open@pixel_frame_authority",
+   "roi_frame_sha256": "d13a8a7c936251914976fcbbfef310f5a77f6088860b8e8e1153ce57fcdb7df3",
+   "source_crop_xywh": {
+    "array_ref": "/keypoints_runs/k1/source_crop_xywh",
+    "array_values_sha256": "5350ec9ad53fcabd60b0b58fd70924ae493e99a4a29102870ed1f1151f8edc4b",
+    "dtype": "<f8",
+    "shape": [
+     2,
+     4
+    ]
+   },
+   "transform_chain": [
+    {
+     "record_ref": "/keypoints_runs/k1/source_crop_xywh@directed_transform_v2_pixel_edge_half_open",
+     "record_sha256": "56520e0b16218149965d323a50b7c5675607082c160801bba6c63dc57f4d9c64"
+    }
+   ]
+  },
+  "keypoint_collection_axis": {
+   "axis": 1,
+   "label_authority_ref": "/keypoints_runs/k1@keypoint_label_authority",
+   "label_authority_sha256": "1c66dd73c2343b0d7dcf8b83ee488304f93e4def8788a7357789f05537aa5eb1",
+   "role": "keypoint"
+  },
+  "model_artifact": {
+   "fingerprint_scheme": "content_v1",
+   "mtime_ns": 456,
+   "path": "/models/pose.pt",
+   "pose_schema_binding": {
+    "authority": {
+     "assertion_id": "fixture-reviewed-pose-model",
+     "consistency_policy": "explicit_digest_bound_exact_schema_assertion_v1",
+     "registry_skeleton_id": null,
+     "registry_skeleton_spec_sha256": null,
+     "training_manifest_path": null,
+     "training_manifest_sha256": null
+    },
+    "binding_kind": "explicit_digest_bound_assertion_v1",
+    "binding_sha256": "bd12adc0aff134b8f2742e66396b2a9eac8ee46aa20ff24a37ae942aecf5ef97",
+    "canonicalization": "canonical_json_sort_keys_v1",
+    "model": {
+     "registry_run_id": null,
+     "registry_set_id": null,
+     "role": "keypoint_model",
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "pose_schema": {
+     "edges": [
+      [
+       0,
+       1
+      ]
+     ],
+     "keypoint_labels": [
+      "swim_bladder",
+      "eye_left"
+     ],
+     "kpt_shape": [
+      2,
+      2
+     ],
+     "metadata": {
+      "heading_computation": null,
+      "heading_computation_source": null,
+      "model_kpt_shape": [
+       2,
+       3
+      ],
+      "registry_skeleton_id": null,
+      "registry_skeleton_spec_sha256": null,
+      "training_manifest_skeleton_id": "pose_skel_fixture_v1"
+     },
+     "name": "pose_skel_fixture_v1",
+     "nodes": [
+      {
+       "id": 0,
+       "name": "swim_bladder"
+      },
+      {
+       "id": 1,
+       "name": "eye_left"
+      }
+     ],
+     "skeleton_id": "pose_skel_fixture_v1",
+     "source": "explicit_assertion:fixture-reviewed-pose-model"
+    },
+    "schema_id": "palette.pose_model_schema_binding",
+    "schema_version": 1
+   },
+   "role": "keypoint_model",
+   "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "size_bytes": 123,
+   "source": "computed"
+  },
+  "model_preprocessing": {
+   "direction_used_for_input": "roi_local_px_to_detector_model_input_px",
+   "implementation": "palette.keypoint_model_input_preparation.v1",
+   "inverse_transform_ref": "/keypoints_runs/k1/coordinate_transforms/model_input_to_roi@directed_transform_v2",
+   "inverse_transform_sha256": "073da0065cf8b39389746151f3fec8aa2e716dda85f34e833f91635315dc9503",
+   "matrix": {
+    "array_ref": "/keypoints_runs/k1/coordinate_transforms/model_input_to_roi",
+    "array_values_sha256": "83a317d971213e92ad618a57149174f7190a044bd78024aba5af31d0c2abf035",
+    "dtype": "<f8",
+    "shape": [
+     3,
+     3
+    ]
+   },
+   "model_frame_ref": "/keypoints_runs/k1/coordinate_frames/model_input@pixel_frame_authority",
+   "model_frame_sha256": "c3ec882bf0f9824541105a6e48e0065931c4f81b37cf707c464003fd27ca98a4",
+   "persisted_transform_direction": "detector_model_input_px_to_roi_local_px",
+   "policy": {
+    "coordinate_mapping": "native_xy = model_xy - [pad_left, pad_top]",
+    "model_shape_hw": [
+     48,
+     52
+    ],
+    "name": "pad_to_size",
+    "native_shape_hw": [
+     40,
+     40
+    ],
+    "pad_bottom": 4,
+    "pad_left": 6,
+    "pad_right": 6,
+    "pad_top": 4
+   },
+   "result_coordinate_contract": "ultralytics_result_xy_postprocessed_to_submitted_input_px_v1",
+   "submitted_channel_semantics": "luma_repeated_to_three_rgb_channels_v1",
+   "submitted_dtype": "float32",
+   "submitted_input_mode": "tensor",
+   "submitted_input_shape_hw": [
+    48,
+    52
+   ],
+   "submitted_normalization": "palette_uint8_divide_255_to_float32_v1",
+   "submitted_value_range": "closed_0_1"
+  },
+  "output_identity": {
+   "instance_key": {
+    "array_ref": "/keypoints_runs/k1/instance_key",
+    "array_values_sha256": "d80e499348cbe0c86daaa6693bf1a0cfa3ecf9faf8b44b54ccc2775151bcdf29",
+    "dtype": "<u8",
+    "shape": [
+     2
+    ]
+   },
+   "record_ref": "/keypoints_runs/k1@row_identity_contract",
+   "record_sha256": "44885f89768484abaf43d2e46acceaf58409607a33bef390a183c7a11a9e48a4"
+  },
+  "output_temporal_authority": {
+   "record_ref": "/keypoints_runs/k1@source_row_temporal_authority",
+   "record_sha256": "89b30ecc79a6941e13bb59dc1caea44cea9dc48141f32e05682d697a9cf375c8",
+   "source_acquisition_frame_index": {
+    "array_ref": "/keypoints_runs/k1/source_acquisition_frame_index",
+    "array_values_sha256": "e680531a525a94ecbaa1d72f2cfbf5a2fc53d91f57de2edc0a9ec97726fcf9d7",
+    "dtype": "<i8",
+    "shape": [
+     2
+    ]
+   }
+  },
+  "point_normalization": {
+   "coordinate_role": "continuous_points",
+   "direction": "source_camera_normalized_point_xy_to_source_camera_point_px",
+   "normalized_frame_ref": "/keypoints_runs/k1/coordinate_frames/source_camera_normalized_points@pixel_frame_authority",
+   "normalized_frame_sha256": "6ed1dc0493da02da20786349edded0dcb60590ffa4bf7f71eb0e3656f3361263",
+   "transform_chain": [
+    {
+     "record_ref": "/keypoints_runs/k1/coordinate_transforms/source_camera_normalized_points_to_image@directed_transform_v2",
+     "record_sha256": "dbc3c9abe77257a2fa99ac6ab4283fccf253fef9aabbd09f544a8af7818584f7"
+    }
+   ]
+  },
+  "publication_scope": "one_constant_preprocessing_transform_for_all_rows_v1",
+  "roi_placement": {
+   "coordinate_role": "continuous_points",
+   "direction": "roi_local_px_to_source_camera_image_px",
+   "roi_frame_ref": "/keypoints_runs/k1/coordinate_frames/roi_local@pixel_frame_authority",
+   "roi_frame_sha256": "45e669067014581295c8a893b3473336253ad7859c4c50b40c000838d6e0c59a",
+   "source_crop_xywh": {
+    "array_ref": "/keypoints_runs/k1/source_crop_xywh",
+    "array_values_sha256": "5350ec9ad53fcabd60b0b58fd70924ae493e99a4a29102870ed1f1151f8edc4b",
+    "dtype": "<f8",
+    "shape": [
+     2,
+     4
+    ]
+   },
+   "transform_chain": [
+    {
+     "record_ref": "/keypoints_runs/k1/source_crop_xywh@directed_transform_v2",
+     "record_sha256": "1ca4fc79e4cec0ff585bfb50cacef5ece1916084d705b962c35ffac083f7fc15"
+    }
+   ]
+  },
+  "schema_id": "palette.keypoint_coordinate_context",
+  "schema_version": 2,
+  "source_crop_path": "crop_runs/c1",
+  "source_crop_selection": {
+   "roi_derivation_ref": "/crop_runs/c1@crop_roi_geometry_derivation",
+   "roi_derivation_sha256": "0c392c887458789c1d9233ed90955694e246914b7bdeac7527582e75f020e107",
+   "selection_record_ref": "/crop_runs/c1@crop_geometry_selection",
+   "selection_record_sha256": "d85a18cdfc1875c925efe362dea358632b44b0f5640e7093a107425eb14e80e7",
+   "source_crop_row_ids": {
+    "array_ref": "/keypoints_runs/k1/source_crop_row_ids",
+    "array_values_sha256": "ac82909b8a9d1080ff34e425c1d83e4c73cf189990ca03c0648d4152539d9685",
+    "dtype": "<i8",
+    "shape": [
+     2
+    ]
+   }
+  }
+ },
+ "context_sha256": "af5876174bddc8cf8a3937acf0db71c572f4577017e491bcc5e6457312509892",
+ "model_preprocessing": {
+  "direction_used_for_input": "roi_local_px_to_detector_model_input_px",
+  "implementation": "palette.keypoint_model_input_preparation.v1",
+  "inverse_transform_ref": "/keypoints_runs/k1/coordinate_transforms/model_input_to_roi@directed_transform_v2",
+  "inverse_transform_sha256": "073da0065cf8b39389746151f3fec8aa2e716dda85f34e833f91635315dc9503",
+  "matrix": {
+   "array_ref": "/keypoints_runs/k1/coordinate_transforms/model_input_to_roi",
+   "array_values_sha256": "83a317d971213e92ad618a57149174f7190a044bd78024aba5af31d0c2abf035",
+   "dtype": "<f8",
+   "shape": [
+    3,
+    3
+   ]
+  },
+  "model_frame_ref": "/keypoints_runs/k1/coordinate_frames/model_input@pixel_frame_authority",
+  "model_frame_sha256": "c3ec882bf0f9824541105a6e48e0065931c4f81b37cf707c464003fd27ca98a4",
+  "persisted_transform_direction": "detector_model_input_px_to_roi_local_px",
+  "policy": {
+   "coordinate_mapping": "native_xy = model_xy - [pad_left, pad_top]",
+   "model_shape_hw": [
+    48,
+    52
+   ],
+   "name": "pad_to_size",
+   "native_shape_hw": [
+    40,
+    40
+   ],
+   "pad_bottom": 4,
+   "pad_left": 6,
+   "pad_right": 6,
+   "pad_top": 4
+  },
+  "result_coordinate_contract": "ultralytics_result_xy_postprocessed_to_submitted_input_px_v1",
+  "submitted_channel_semantics": "luma_repeated_to_three_rgb_channels_v1",
+  "submitted_dtype": "float32",
+  "submitted_input_mode": "tensor",
+  "submitted_input_shape_hw": [
+   48,
+   52
+  ],
+  "submitted_normalization": "palette_uint8_divide_255_to_float32_v1",
+  "submitted_value_range": "closed_0_1"
+ },
+ "submitted_input_mode": "tensor"
+}
