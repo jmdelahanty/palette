@@ -24,6 +24,8 @@ from fisheye.shared.zarr.storage_intent import StoragePlan
 from fisheye.shared.zarr.storage_profiles import PUBLISHED_HTTP_V1, StorageProfile
 from fisheye.shared.zarr.subject_mask_quality_manifest import (
     SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
+    subject_mask_quality_assembly_policy_errors,
+    subject_mask_quality_assembly_raw_binding_errors,
     build_subject_mask_quality_run_manifest,
     subject_mask_quality_output_write_units,
     validate_subject_mask_quality_publication,
@@ -32,8 +34,24 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_V1_LR_COMPONENTS,
     SubjectMaskQualityPayload,
     SubjectV1LrObservationQualityPolicy,
-    compute_subject_mask_quality_block,
-    quality_profile_for_policy,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
+    RAW_EYES_UNION_FOREGROUND_INPUT,
+    SubjectV1LrRawAgreementQualityPolicy,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_source import (
+    RawProbabilityIdentityVerifier,
+    SubjectMaskQualityRawSourceReference,
+    build_subject_mask_quality_raw_source_reference,
+    raw_eyes_union_block_foreground,
+    require_raw_narrow_arrays_match,
+    require_raw_source_row_identity,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    default_subject_mask_quality_recipe,
+    require_persisted_quality_recipe,
+    subject_mask_quality_recipe_for_policy,
+    subject_mask_quality_recipe_raw_channel,
 )
 from fisheye.shared.zarr.subject_mask_quality_partition import (
     validate_subject_mask_quality_partition_assembly,
@@ -120,6 +138,8 @@ class SubjectMaskQualityShadowPublication:
     write_receipt: Mapping[str, Any]
     phase_seconds: Mapping[str, float]
     elapsed_seconds: float
+    raw_source: SubjectMaskQualityRawSourceReference | None = None
+    raw_source_manifest: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -529,7 +549,8 @@ def _validate_source_surface(
         components.as_manifest()
     ):
         raise ValueError("Source component registry digest mismatch.")
-    profile = quality_profile_for_policy(SubjectV1LrObservationQualityPolicy())
+    default_recipe = default_subject_mask_quality_recipe()
+    profile = default_recipe.profile(default_recipe.default_policy())
     dimensions = SubjectMaskQualityDimensions(
         n_frames=int(n_frames),
         n_rois=n_rois,
@@ -632,6 +653,7 @@ def validate_subject_mask_quality_shadow_publication(
             consolidated_metadata_declarations=consolidated,
             arrays=arrays,
             source_manifest=publication.source_manifest,
+            raw_source_manifest=publication.raw_source_manifest,
         )
     )
     if run.attrs.get("status") != "complete":
@@ -676,16 +698,24 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     shadow_root: Path = DEFAULT_SUBJECT_MASK_QUALITY_SHADOW_ROOT,
     scratch_root: Path | None = None,
     storage_profile: StorageProfile = PUBLISHED_HTTP_V1,
-    policy: SubjectV1LrObservationQualityPolicy = (
-        SubjectV1LrObservationQualityPolicy()
-    ),
+    policy: (
+        SubjectV1LrObservationQualityPolicy | SubjectV1LrRawAgreementQualityPolicy
+    ) = SubjectV1LrObservationQualityPolicy(),
     source_compute_block_bytes: int = DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
     compute_workers: int = 1,
     precomputed_arrays: Mapping[str, Any] | None = None,
     worker_assembly: Mapping[str, Any] | None = None,
     created_by: str = "subject_mask_quality_shadow",
+    raw_source_arrays: Mapping[str, Any] | None = None,
+    raw_source_manifest: Mapping[str, Any] | None = None,
 ) -> SubjectMaskQualityShadowPublication:
-    """Compute, write, consolidate, and gate one immutable QC snapshot."""
+    """Compute, write, consolidate, and gate one immutable QC snapshot.
+
+    A policy whose recipe reads the raw member (raw ``eyes_union``
+    foreground) requires ``raw_source_arrays`` and ``raw_source_manifest``
+    (the published raw member of the same recording); the run is then the
+    raw-bound manifest v4.  Any other policy refuses raw inputs.
+    """
 
     output_path = require_safe_subject_mask_quality_shadow_destination(
         destination, shadow_root=shadow_root
@@ -694,6 +724,22 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         raise ValueError("created_by cannot be empty.")
     if type(compute_workers) is not int or compute_workers <= 0:
         raise ValueError("compute_workers must be a positive integer.")
+    if (raw_source_arrays is None) != (raw_source_manifest is None):
+        raise ValueError(
+            "raw_source_arrays and raw_source_manifest must be supplied together."
+        )
+    # Resolve the recipe before reading any source array: a recipe the
+    # persisted grammar cannot record is refused before any work or store.
+    recipe = require_persisted_quality_recipe(
+        subject_mask_quality_recipe_for_policy(policy),
+        bound_extra_inputs=(
+            (RAW_EYES_UNION_FOREGROUND_INPUT,)
+            if raw_source_manifest is not None
+            else ()
+        ),
+    )
+    profile = recipe.profile(policy)
+    compute_block = recipe.compute_block
     adopting_partitions = precomputed_arrays is not None or worker_assembly is not None
     if (precomputed_arrays is None) != (worker_assembly is None):
         raise ValueError(
@@ -716,7 +762,6 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         if isinstance(source, SubjectMaskQualityComposableSourceExpectation)
         else None
     )
-    profile = quality_profile_for_policy(policy)
     dimensions = SubjectMaskQualityDimensions(
         n_frames=base_dimensions.n_frames,
         n_rois=base_dimensions.n_rois,
@@ -727,10 +772,56 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         n_observation_metrics=len(profile.observation_metrics),
     )
     plans = plan_subject_mask_quality_storage(dimensions, profile=storage_profile)
+    raw_source: SubjectMaskQualityRawSourceReference | None = None
+    raw_available: np.ndarray | None = None
+    if raw_source_manifest is not None:
+        assert raw_source_arrays is not None
+        raw_source = build_subject_mask_quality_raw_source_reference(
+            raw_source_manifest,
+            raw_channel=subject_mask_quality_recipe_raw_channel(recipe),
+        )
+        require_raw_source_row_identity(
+            raw_source,
+            refined_source=(
+                source.as_source_reference()
+                if isinstance(source, SubjectMaskQualityComposableSourceExpectation)
+                else source
+            ),
+            dimensions=dimensions,
+            refined_source_manifest=source_manifest,
+        )
+        raw_available = require_raw_narrow_arrays_match(raw_source, raw_source_arrays)
     if worker_assembly is not None:
         validate_subject_mask_quality_partition_assembly(
             worker_assembly, n_rois=dimensions.n_rois
         )
+        raw_assembly_errors = subject_mask_quality_assembly_raw_binding_errors(
+            worker_assembly,
+            raw_bound=raw_source is not None,
+            raw_source=raw_source,
+        )
+        if raw_source is not None:
+            # Raw-agreement recipe only: adopted partitions must have been made
+            # with this publication's policy.  The existing recipe's adoption
+            # path is deliberately unchanged.
+            raw_assembly_errors.extend(
+                subject_mask_quality_assembly_policy_errors(
+                    worker_assembly, policy=policy
+                )
+            )
+            assert raw_available is not None
+            contract = worker_assembly["payload"].get("raw_source_contract")
+            if not isinstance(contract, Mapping) or contract.get(
+                "raw_channel_available"
+            ) is not bool(raw_available[raw_source.raw_channel_index]):
+                raw_assembly_errors.append(
+                    "quality worker raw channel availability differs from the raw member"
+                )
+        if raw_assembly_errors:
+            raise ValueError(
+                "Quality partitions do not bind the raw member: "
+                + "; ".join(raw_assembly_errors)
+            )
         expected_precomputed = set(SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths) - {
             "frame_row_offsets"
         }
@@ -793,6 +884,13 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             {} if adopting_partitions else _create_scratch_arrays(scratch_path, plans)
         )
         source_digest = hashlib.sha256()
+        raw_verifier = (
+            RawProbabilityIdentityVerifier(
+                raw_source.source_array_identities["mask_probs_roi"]
+            )
+            if raw_source is not None and not adopting_partitions
+            else None
+        )
         composable_mask_verifier = (
             _ComposableMaskIdentityVerifier(
                 composable_expectation.source_array_logical_identities["masks_roi"],
@@ -894,21 +992,40 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                     )
                 if adopting_partitions:
                     continue
+                # Passed only for the raw-bound recipe so the default kernel
+                # call is exactly the existing one.
+                extra: dict[str, Any] = {}
+                if raw_verifier is not None:
+                    assert raw_source is not None and raw_source_arrays is not None
+                    assert raw_available is not None
+                    raw_block = np.ascontiguousarray(
+                        _read_rows(raw_source_arrays["mask_probs_roi"], start, stop)
+                    )
+                    raw_verifier.append(start, raw_block)
+                    extra["raw_eyes_union_foreground"] = (
+                        raw_eyes_union_block_foreground(
+                            raw_block,
+                            raw_source=raw_source,
+                            raw_available=raw_available,
+                        )
+                    )
                 if executor is None:
-                    payload = compute_subject_mask_quality_block(
+                    payload = compute_block(
                         masks,
                         available_channels=available,
                         components=components,
                         policy=policy,
+                        **extra,
                     )
                     write_payload(start, stop, keys, frames, payload)
                     continue
                 future = executor.submit(
-                    compute_subject_mask_quality_block,
+                    compute_block,
                     masks,
                     available_channels=available,
                     components=components,
                     policy=policy,
+                    **extra,
                 )
                 pending.append((start, stop, keys, frames, future))
                 if len(pending) >= effective_compute_workers:
@@ -984,6 +1101,8 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         }
         if composable_mask_verifier is not None:
             composable_mask_verifier.finish()
+        if raw_verifier is not None:
+            raw_verifier.finish()
         if composable_expectation is None and observed_source_digests != dict(
             source.source_array_values_sha256
         ):
@@ -1226,6 +1345,8 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             # schema gate immediately above. The manifest still records every
             # exact write-time logical digest without another array traversal.
             validate_logical_arrays=False,
+            raw_source=raw_source,
+            raw_source_manifest=raw_source_manifest,
         )
         run.attrs[SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE] = manifest
         phase_seconds["build_manifest"] = time.perf_counter() - phase_started
@@ -1243,6 +1364,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             consolidated_metadata_declarations=consolidated,
             arrays=destination_arrays,
             source_manifest=source_manifest,
+            raw_source_manifest=raw_source_manifest,
         )
         phase_seconds["final_consolidation_and_gate"] = (
             time.perf_counter() - phase_started
@@ -1283,6 +1405,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             consolidated_metadata_declarations=final_consolidated,
             arrays=destination_arrays,
             source_manifest=source_manifest,
+            raw_source_manifest=raw_source_manifest,
         )
         if final_errors:
             mark_run_failed(
@@ -1310,6 +1433,10 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             write_receipt=receipt,
             phase_seconds=phase_seconds,
             elapsed_seconds=time.perf_counter() - started,
+            raw_source=raw_source,
+            raw_source_manifest=(
+                dict(raw_source_manifest) if raw_source_manifest is not None else None
+            ),
         )
         reopen_errors = validate_subject_mask_quality_shadow_publication(publication)
         if reopen_errors:

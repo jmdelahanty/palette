@@ -216,6 +216,16 @@ def _inventory_digest(files: Sequence[TreeFile]) -> str:
     return digest.hexdigest()
 
 
+def physical_inventory_digest(files: Sequence[TreeFile]) -> str:
+    """The ``inventory_sha256`` grammar of a physical-copy receipt.
+
+    Lets a reader re-derive a recorded inventory digest from an inventory it
+    reconstructs, without restating the digest grammar.
+    """
+
+    return _inventory_digest(files)
+
+
 def tree_inventory(root: Path, *, hash_content: bool) -> TreeInventory:
     files = tuple(
         TreeFile(
@@ -1248,6 +1258,8 @@ __all__ = [
     "DEFAULT_COPY_INTEGRITY_POLICY",
     "AtomicRunPublishSpec",
     "SERIALIZATION_POLICY",
+    "TreeFile",
     "atomic_publish_run_group",
+    "physical_inventory_digest",
     "tree_inventory",
 ]

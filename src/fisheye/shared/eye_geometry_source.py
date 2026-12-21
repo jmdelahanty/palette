@@ -44,6 +44,7 @@ from .subject_shape_coordinate_publication import (
     validate_sealed_subject_shape_publication_metadata,
 )
 from .subject_mask_worker_receipt import (
+    recording_common_authority_eye_assignment_policies,
     validate_recording_subject_mask_assembly_identity,
 )
 from .subject_shape_storage import (
@@ -845,32 +846,18 @@ def _published_refined_eye_assignment(
     authority = validated["common_scientific_authority"]
     del validated
     try:
-        policies = authority["inference_contract"].get(
-            "component_sources_and_policies"
+        policies = recording_common_authority_eye_assignment_policies(
+            authority, components=EYE_COMPONENTS
         )
-    except (KeyError, TypeError, AttributeError) as exc:
-        raise refuse("the common scientific authority is malformed.") from exc
-    per_eye: dict[str, tuple[Optional[str], Any]] = {}
-    for component in EYE_COMPONENTS:
-        policy = policies.get(component) if isinstance(policies, Mapping) else None
-        if policy is None:
-            per_eye[component] = (None, None)
-            continue
-        if not isinstance(policy, Mapping):
-            raise refuse(f"the {component} policy is malformed.")
-        method = policy.get("assignment_method")
-        parameters = policy.get("assignment_parameters")
-        if method is not None and not isinstance(method, str):
-            raise refuse(f"the {component} assignment_method is not text.")
-        if parameters is not None and not isinstance(parameters, Mapping):
-            raise refuse(
-                f"the {component} assignment_parameters are neither null nor an "
-                "object."
-            )
-        per_eye[component] = (
+    except ValueError as exc:
+        raise refuse(str(exc)) from exc
+    per_eye: dict[str, tuple[Optional[str], Any]] = {
+        component: (
             method,
             None if parameters is None else _canonical_json_copy(dict(parameters)),
         )
+        for component, (method, parameters) in policies.items()
+    }
     first, *rest = (per_eye[component] for component in EYE_COMPONENTS)
     if any(item != first for item in rest):
         raise refuse(

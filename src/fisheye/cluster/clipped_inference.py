@@ -98,6 +98,11 @@ from fisheye.cluster.native_detection_authority import (
     resolve_clipped_recording_indexes,
     validate_recording_frame_index,
 )
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    default_subject_mask_quality_recipe,
+    subject_mask_quality_recipe_by_name,
+    subject_mask_quality_recipe_names,
+)
 from fisheye.refinement.subject_eye_assignment import (
     EYES_UNION_ASSIGNMENT_METHOD,
     EYES_UNION_ASSIGNMENT_METHODS,
@@ -189,6 +194,14 @@ def _extend_receipt_composed_subject_mask_publish_command(
     )
     for clip in clips:
         command.extend(["--refined-package", str(clip["package_path"])])
+
+
+def _quality_recipe_args(subject_mask_quality_recipe: str | None) -> list[str]:
+    """Package/publisher arguments for an opt-in subject-mask quality recipe."""
+
+    if subject_mask_quality_recipe is None:
+        return []
+    return ["--quality-recipe", str(subject_mask_quality_recipe)]
 
 
 def _eye_assignment_package_args(eye_assignment_method: str) -> list[str]:
@@ -303,6 +316,9 @@ class ClippedInferencePlan:
     # Recorded in plan.json only when non-default, so default plans are
     # byte-identical to plans made before the option existed.
     eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
+    # Recorded in plan.json only when selected, so default plans keep their
+    # bytes.
+    subject_mask_quality_recipe: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         payload = self._to_json()
@@ -323,6 +339,8 @@ class ClippedInferencePlan:
             }
         if self.eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD:
             payload["eye_assignment_method"] = self.eye_assignment_method
+        if self.subject_mask_quality_recipe is not None:
+            payload["subject_mask_quality_recipe"] = self.subject_mask_quality_recipe
         return payload
 
     def _to_json(self) -> dict[str, Any]:
@@ -1354,6 +1372,7 @@ def _build_downstream_target_pipeline(
     activate_subject_mask_bundle: bool = False,
     keypoint_model_input_runtime: PoseModelInputRuntimePlan | None = None,
     eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+    subject_mask_quality_recipe: str | None = None,
 ) -> _DownstreamTargetPipeline:
     """Compose downstream analysis from one exact recording-level refined run."""
 
@@ -1943,6 +1962,7 @@ def _build_downstream_target_pipeline(
                     str(clip["frame_stop"]),
                     "--quality-compute-workers",
                     "4",
+                    *_quality_recipe_args(subject_mask_quality_recipe),
                 ]
             )
         if encoded_mask_packages:
@@ -2062,6 +2082,7 @@ def _build_downstream_target_pipeline(
         "--quality-scratch-root",
         mask_quality_scratch,
         "--json",
+        *_quality_recipe_args(subject_mask_quality_recipe),
     ]
     if receipt_composed:
         _extend_receipt_composed_subject_mask_publish_command(
@@ -2482,6 +2503,7 @@ def build_plan(
     hybrid_crop_native_shape_hw: tuple[int, int] | None = None,
     replace_active_keypoint_bundle: bool = False,
     eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+    subject_mask_quality_recipe: str | None = None,
 ) -> ClippedInferencePlan:
     if not targets:
         raise ValueError("At least one target is required.")
@@ -2554,6 +2576,23 @@ def build_plan(
             "eye_assignment_method applies only to workflow scopes that finalize "
             "subject masks (full, downstream)."
         )
+    if subject_mask_quality_recipe is not None:
+        resolved_quality_recipe = subject_mask_quality_recipe_by_name(
+            subject_mask_quality_recipe
+        )
+        # Naming the default recipe explicitly renders nothing, so the plan
+        # stays byte-identical to a plan made without the option.
+        subject_mask_quality_recipe = (
+            None
+            if resolved_quality_recipe is default_subject_mask_quality_recipe()
+            else resolved_quality_recipe.profile_id
+        )
+    if subject_mask_quality_recipe is not None:
+        if scope not in {WORKFLOW_SCOPE_FULL, WORKFLOW_SCOPE_DOWNSTREAM}:
+            raise ValueError(
+                "subject_mask_quality_recipe applies only to workflow scopes that "
+                "publish subject masks (full, downstream)."
+            )
     downstream_model_ids = {}
     if scope in {
         WORKFLOW_SCOPE_FULL,
@@ -3260,6 +3299,7 @@ def build_plan(
                     model_input_runtime if hybrid_native_shape is not None else None
                 ),
                 eye_assignment_method=eye_assignment_method,
+                subject_mask_quality_recipe=subject_mask_quality_recipe,
             )
             if activate_subject_mask_bundle:
                 target_payload["subject_mask_bundle_activation"] = {
@@ -4437,6 +4477,7 @@ def build_plan(
                         str(clip["frame_stop"]),
                         "--quality-compute-workers",
                         "4",
+                        *_quality_recipe_args(subject_mask_quality_recipe),
                     ]
                 )
             package_tasks.append(
@@ -4552,6 +4593,7 @@ def build_plan(
             "--quality-scratch-root",
             mask_quality_scratch,
             "--json",
+            *_quality_recipe_args(subject_mask_quality_recipe),
         ]
         if receipt_composed:
             _extend_receipt_composed_subject_mask_publish_command(
@@ -4834,6 +4876,7 @@ def build_plan(
                 else None
             ),
             eye_assignment_method=eye_assignment_method,
+            subject_mask_quality_recipe=subject_mask_quality_recipe,
         )
 
     if scope == WORKFLOW_SCOPE_DETECTION:
@@ -5129,6 +5172,7 @@ def build_plan(
         selection_policy_id=policy_id,
         lsf_workflow=workflow,
         eye_assignment_method=eye_assignment_method,
+        subject_mask_quality_recipe=subject_mask_quality_recipe,
     )
 
 
@@ -5378,6 +5422,16 @@ def _parser() -> argparse.ArgumentParser:
             f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
         ),
     )
+    parser.add_argument(
+        "--subject-mask-quality-recipe",
+        choices=subject_mask_quality_recipe_names(),
+        default=None,
+        help=(
+            "Opt-in subject-mask quality recipe rendered into every clip-package "
+            "finalizer and the bundle publisher, and recorded in plan.json only "
+            "when selected (default: the existing recipe, nothing rendered)."
+        ),
+    )
     parser.add_argument("--detect-array-concurrency", type=int, default=8)
     parser.add_argument(
         "--gpu-array-concurrency",
@@ -5542,6 +5596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         replace_active_keypoint_bundle=args.replace_active_keypoint_bundle,
         eye_assignment_method=args.eye_assignment_method,
+        subject_mask_quality_recipe=args.subject_mask_quality_recipe,
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))

@@ -21,11 +21,20 @@ from uuid import uuid4
 
 import zarr
 
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    selected_subject_mask_quality_recipe_name,
+    subject_mask_quality_recipe_names,
+)
 from fisheye.cluster.subject_masks.publish_recording_bundle import (
+    preflight_referenced_raw_member,
     publish_recording_subject_mask_bundle,
 )
 from fisheye.shared.run_provenance import json_ready
 from fisheye.shared.runtime_telemetry import PhaseTelemetry
+from fisheye.shared.zarr.subject_mask_bundle_publication import (
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS,
+)
 from fisheye.shared.zarr.subject_mask_core_publication import (
     SubjectMaskCoreValidationMode,
 )
@@ -36,6 +45,10 @@ from fisheye.utils.finalize_subject_mask_clip_package import PACKAGE_SCHEMA_ID
 
 
 DEFAULT_PACKAGE_EXTRACT_WORKERS = 4
+# Package member path of each clip's raw final-layout unit.  In reference mode
+# it is still required in every package (the package grammar is unchanged)
+# but it is neither extracted nor used.
+_RAW_UNIT_MEMBER = "publication_evidence/raw_final_layout_unit"
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,7 @@ class _ExtractedClipPackage:
     publication_evidence: Mapping[str, Any]
     required_evidence: Mapping[str, Path]
     compressed_bytes: int
+    skipped_raw_unit_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -61,9 +75,29 @@ class _ClipPackageAssembly:
     compressed_bytes: int
     extract_workers_requested: int
     extract_workers_effective: int
+    skipped_raw_unit_bytes: int = 0
 
 
-def _safe_extract(tar: tarfile.TarFile, destination: Path) -> None:
+def _is_raw_unit_member(name: str) -> bool:
+    normalized = PurePosixPath(name).as_posix().lstrip("./")
+    return normalized == _RAW_UNIT_MEMBER or normalized.startswith(
+        f"{_RAW_UNIT_MEMBER}/"
+    )
+
+
+def _safe_extract(
+    tar: tarfile.TarFile,
+    destination: Path,
+    *,
+    skip_raw_unit: bool = False,
+) -> int | None:
+    """Validate every member, extract them, and return skipped raw-unit bytes.
+
+    ``skip_raw_unit`` (reference mode) still validates the raw final-layout
+    unit's members but does not write them; ``None`` means the package has
+    no raw unit at all.
+    """
+
     root = destination.resolve()
     members = tar.getmembers()
     for member in members:
@@ -74,7 +108,17 @@ def _safe_extract(tar: tarfile.TarFile, destination: Path) -> None:
             raise ValueError(f"Package links are forbidden: {member.name}")
         if not member.isfile() and not member.isdir():
             raise ValueError(f"Package special members are forbidden: {member.name}")
-    tar.extractall(destination, members=members)
+    if not skip_raw_unit:
+        tar.extractall(destination, members=members)
+        return 0
+    raw_members = [member for member in members if _is_raw_unit_member(member.name)]
+    if not raw_members:
+        return None
+    tar.extractall(
+        destination,
+        members=[member for member in members if not _is_raw_unit_member(member.name)],
+    )
+    return sum(int(member.size) for member in raw_members if member.isfile())
 
 
 def _copy_root_attributes(source: Path, destination: Path) -> None:
@@ -91,6 +135,7 @@ def _extract_one_clip_package(
     *,
     extract_root: Path,
     refined_parent_name: str,
+    skip_raw_unit: bool = False,
 ) -> _ExtractedClipPackage:
     """Extract and validate one immutable package without shared-tree mutation."""
 
@@ -100,7 +145,9 @@ def _extract_one_clip_package(
     extracted = extract_root / f"package_{int(index):06d}"
     extracted.mkdir()
     with tarfile.open(package, "r:gz") as handle:
-        _safe_extract(handle, extracted)
+        skipped_raw_unit_bytes = _safe_extract(
+            handle, extracted, skip_raw_unit=skip_raw_unit
+        )
     manifest = json.loads((extracted / "package.json").read_text(encoding="utf-8"))
     publication_evidence = manifest.get("publication_evidence")
     if (
@@ -122,7 +169,13 @@ def _extract_one_clip_package(
         "contour": evidence / "sampled_contour_receipt.json",
         "quality": evidence / "quality_partition",
     }
-    missing = [name for name, value in required.items() if not value.exists()]
+    # A skipped raw unit is proven present (and safe) inside the package.
+    missing = [
+        name
+        for name, value in required.items()
+        if not value.exists()
+        and not (skip_raw_unit and name == "raw" and skipped_raw_unit_bytes is not None)
+    ]
     if missing:
         raise ValueError(
             f"Clip package publication evidence is incomplete ({package}): {missing}"
@@ -139,6 +192,7 @@ def _extract_one_clip_package(
         publication_evidence=dict(publication_evidence),
         required_evidence=required,
         compressed_bytes=int(package.stat().st_size),
+        skipped_raw_unit_bytes=int(skipped_raw_unit_bytes or 0),
     )
 
 
@@ -147,6 +201,7 @@ def _extract_clip_packages(
     *,
     assembly: Path,
     extract_workers: int,
+    skip_raw_unit: bool = False,
 ) -> _ClipPackageAssembly:
     if type(extract_workers) is not int or extract_workers <= 0:
         raise ValueError("extract_workers must be a positive integer.")
@@ -164,6 +219,7 @@ def _extract_clip_packages(
                 raw_path,
                 extract_root=extract_root,
                 refined_parent_name=refined_parent.name,
+                skip_raw_unit=skip_raw_unit,
             )
             for index, raw_path in enumerate(package_paths)
         ]
@@ -181,6 +237,7 @@ def _extract_clip_packages(
                         raw_path,
                         extract_root=extract_root,
                         refined_parent_name=refined_parent.name,
+                        skip_raw_unit=skip_raw_unit,
                     )
                 )
             try:
@@ -238,6 +295,9 @@ def _extract_clip_packages(
         compressed_bytes=sum(item.compressed_bytes for item in extracted_packages),
         extract_workers_requested=int(extract_workers),
         extract_workers_effective=effective_workers,
+        skipped_raw_unit_bytes=sum(
+            item.skipped_raw_unit_bytes for item in extracted_packages
+        ),
     )
 
 
@@ -247,7 +307,7 @@ def publish_receipt_composed_bundle(
     crop_run: str,
     raw_draft_runs: Sequence[str],
     refined_package_paths: Sequence[Path],
-    raw_run: str,
+    raw_run: str | None = None,
     refined_run: str,
     quality_run: str,
     cache_run: str,
@@ -259,15 +319,59 @@ def publish_receipt_composed_bundle(
     package_extract_workers: int = DEFAULT_PACKAGE_EXTRACT_WORKERS,
     copy_backend: str = "python",
     allow_signed_hybrid_crop_rebase: bool = False,
+    quality_recipe: str | None = None,
+    reference_raw_member: str | None = None,
+    reference_raw_manifest_payload_digest: str | None = None,
+    referenced_raw_content_verification: str = (
+        SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED
+    ),
 ) -> dict[str, object]:
-    """Stage exact worker views and invoke the fail-closed composable publisher."""
+    """Stage exact worker views and invoke the fail-closed composable publisher.
 
+    ``quality_recipe`` is the opt-in quality recipe the clip packages' quality
+    partitions were made with; ``None`` keeps the default recipe and the
+    exact existing publisher call.
+
+    ``reference_raw_member`` (reference mode) binds the existing archive raw
+    member ``subject_mask_runs/<run>`` instead of composing and importing raw
+    from the packages' raw final-layout units: before anything is written
+    the archive member and the named raw shard runs are checked
+    (``preflight_referenced_raw_member`` without refined drafts); package raw
+    units are required but not extracted; the recording publisher then runs
+    the full preflight, including every extracted refined worker's binding
+    to that raw member, before any local materialization.  Without it,
+    ``raw_run`` is required and the publisher call is unchanged.
+    """
+
+    # Naming the default recipe is the same as omitting it.
+    quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
     if not raw_draft_runs or len(raw_draft_runs) != len(refined_package_paths):
         raise ValueError("Raw runs and refined clip packages must have 1:1 coverage.")
     if type(package_extract_workers) is not int or package_extract_workers <= 0:
         raise ValueError("package_extract_workers must be a positive integer.")
     if copy_backend not in {"python", "rsync"}:
         raise ValueError("copy_backend must be 'python' or 'rsync'.")
+    if reference_raw_member is None:
+        if raw_run is None:
+            raise ValueError("raw_run is required unless a raw member is referenced.")
+        if reference_raw_manifest_payload_digest is not None:
+            raise ValueError(
+                "reference_raw_manifest_payload_digest requires reference_raw_member."
+            )
+    else:
+        if raw_run is not None and raw_run != reference_raw_member:
+            raise ValueError(
+                "A referenced raw member is the bundle's raw run; raw_run must be "
+                "omitted or equal reference_raw_member."
+            )
+        if (
+            referenced_raw_content_verification
+            not in SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS
+        ):
+            raise ValueError(
+                "referenced_raw_content_verification must be one of "
+                f"{list(SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS)}."
+            )
     telemetry = PhaseTelemetry(
         materializer="publish_receipt_composed_subject_mask_bundle",
         context={
@@ -277,6 +381,29 @@ def publish_receipt_composed_bundle(
         },
     )
     output = local_output_root.expanduser().resolve()
+    archive_preflight: dict[str, Any] | None = None
+    if reference_raw_member is not None:
+        # Before the output root, any extraction or assembly: the archive raw
+        # member, the immutable target names and the named raw shard runs.
+        with telemetry.phase("referenced_raw_archive_preflight"):
+            archive_preflight = preflight_referenced_raw_member(
+                analysis_zarr=analysis_zarr.expanduser().resolve(),
+                draft_zarr=analysis_zarr.expanduser().resolve(),
+                crop_run=crop_run,
+                raw_draft_parent="subject_mask_shard_runs",
+                raw_draft_names=tuple(str(value) for value in raw_draft_runs),
+                refined_draft_names=None,
+                reference_raw_member=reference_raw_member,
+                expected_manifest_payload_digest=(
+                    reference_raw_manifest_payload_digest
+                ),
+                new_member_run_ids={
+                    "refined": refined_run,
+                    "quality": quality_run,
+                    "presentation_cache": cache_run,
+                },
+                bundle_id=bundle_id,
+            )
     with telemetry.phase("output_and_staging_setup"):
         output.mkdir(parents=True, exist_ok=False)
     temporary = output / f".receipt_composed_inputs.{uuid4().hex}"
@@ -299,6 +426,12 @@ def publish_receipt_composed_bundle(
                 refined_package_paths,
                 assembly=assembly,
                 extract_workers=int(package_extract_workers),
+                # Passed only in reference mode so the default call is unchanged.
+                **(
+                    {"skip_raw_unit": True}
+                    if reference_raw_member is not None
+                    else {}
+                ),
             )
         with telemetry.phase("recording_bundle_publication"):
             result = publish_recording_subject_mask_bundle(
@@ -310,7 +443,19 @@ def publish_receipt_composed_bundle(
                 raw_draft_runs=tuple(raw_draft_runs),
                 refined_draft_run=extracted.refined_runs[0],
                 refined_draft_runs=extracted.refined_runs,
-                raw_run=raw_run,
+                **(
+                    {"raw_run": raw_run}
+                    if reference_raw_member is None
+                    else {
+                        "reference_raw_member": reference_raw_member,
+                        "reference_raw_manifest_payload_digest": (
+                            reference_raw_manifest_payload_digest
+                        ),
+                        "referenced_raw_content_verification": (
+                            referenced_raw_content_verification
+                        ),
+                    }
+                ),
                 refined_run=refined_run,
                 quality_run=quality_run,
                 cache_run=cache_run,
@@ -324,7 +469,9 @@ def publish_receipt_composed_bundle(
                 core_validation_mode=(
                     SubjectMaskCoreValidationMode.PRODUCTION_COMPOSABLE
                 ),
-                raw_final_layout_unit_packages=extracted.raw_units,
+                raw_final_layout_unit_packages=(
+                    extracted.raw_units if reference_raw_member is None else ()
+                ),
                 refined_final_layout_unit_packages=extracted.refined_units,
                 require_complete_final_layout_units=True,
                 sampled_contour_worker_receipts=extracted.contours,
@@ -334,24 +481,46 @@ def publish_receipt_composed_bundle(
                 expected_work_units=list(extracted.work_units),
                 activate=False,
                 copy_backend=copy_backend,
+                # Passed only when selected so the default call is unchanged.
+                **(
+                    {"quality_recipe": quality_recipe}
+                    if quality_recipe is not None
+                    else {}
+                ),
             )
     finally:
         with telemetry.phase("staging_cleanup"):
             shutil.rmtree(temporary, ignore_errors=True)
+    package_extraction: dict[str, object] = {
+        "transport": "gzip_tar_independent_packages_v1",
+        "package_count": extracted.package_count,
+        "compressed_bytes": extracted.compressed_bytes,
+        "workers_requested": extracted.extract_workers_requested,
+        "workers_effective": extracted.extract_workers_effective,
+        "ordering": "input_index_results_with_work_unit_index_plan_sort_v1",
+        "shared_tree_mutation": "serialized_after_parallel_validation_v1",
+    }
+    if reference_raw_member is not None:
+        # Present only in reference mode: package raw units were required and
+        # validated as members but neither extracted nor composed.
+        package_extraction["raw_final_layout_units"] = (
+            "required_not_extracted_raw_member_referenced_v1"
+        )
+        package_extraction["raw_final_layout_unit_bytes_not_extracted"] = (
+            extracted.skipped_raw_unit_bytes
+        )
+        result = {
+            **result,
+            "referenced_raw_archive_preflight_seconds": (
+                archive_preflight["elapsed_seconds"]  # type: ignore[index]
+            ),
+        }
     return {
         **result,
         "publication_profile": "receipt_composed_clip_workers_v1",
         "worker_count": len(extracted.refined_runs),
         "producer_commit": producer_commit,
-        "package_extraction": {
-            "transport": "gzip_tar_independent_packages_v1",
-            "package_count": extracted.package_count,
-            "compressed_bytes": extracted.compressed_bytes,
-            "workers_requested": extracted.extract_workers_requested,
-            "workers_effective": extracted.extract_workers_effective,
-            "ordering": "input_index_results_with_work_unit_index_plan_sort_v1",
-            "shared_tree_mutation": "serialized_after_parallel_validation_v1",
-        },
+        "package_extraction": package_extraction,
         "receipt_composed_runtime_telemetry": telemetry.to_json(),
     }
 
@@ -362,7 +531,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--crop-run", required=True)
     parser.add_argument("--raw-draft-run", action="append", required=True)
     parser.add_argument("--refined-package", action="append", required=True, type=Path)
-    parser.add_argument("--raw-run", required=True)
+    parser.add_argument(
+        "--raw-run",
+        help=(
+            "Raw member run id to compose and import. Required unless "
+            "--reference-raw-member is given (then omit it or repeat that id)."
+        ),
+    )
     parser.add_argument("--refined-run", required=True)
     parser.add_argument("--quality-run", required=True)
     parser.add_argument("--cache-run", required=True)
@@ -394,6 +569,44 @@ def _parser() -> argparse.ArgumentParser:
             "candidate published from that provider."
         ),
     )
+    parser.add_argument(
+        "--quality-recipe",
+        choices=subject_mask_quality_recipe_names(),
+        default=None,
+        help=(
+            "Opt-in subject-mask quality recipe the clip packages were made "
+            "with. Omit for the default recipe."
+        ),
+    )
+    parser.add_argument(
+        "--reference-raw-member",
+        metavar="RUN",
+        help=(
+            "Reference mode: bind the existing archive raw member "
+            "subject_mask_runs/RUN (a member of a complete bundle of this "
+            "recording, assembled from exactly the --raw-draft-run shards) "
+            "instead of composing and importing raw; package raw units are "
+            "not extracted. Publishes bundle manifest v6."
+        ),
+    )
+    parser.add_argument(
+        "--reference-raw-manifest-digest",
+        metavar="SHA256",
+        help=(
+            "Reference mode: refuse unless the referenced raw member's manifest "
+            "payload digest is exactly this value."
+        ),
+    )
+    parser.add_argument(
+        "--referenced-raw-content-verification",
+        choices=SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS,
+        default=SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+        help=(
+            "Reference mode: decode and rehash every array of the referenced "
+            "raw member before import (default), or compare its bounded "
+            "samples only; the bundle manifest records which."
+        ),
+    )
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -417,6 +630,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         package_extract_workers=int(args.package_extract_workers),
         copy_backend=args.copy_backend,
         allow_signed_hybrid_crop_rebase=bool(args.allow_signed_hybrid_crop_rebase),
+        **(
+            {"quality_recipe": args.quality_recipe}
+            if args.quality_recipe is not None
+            else {}
+        ),
+        # Passed only in reference mode so the default call is unchanged.
+        **(
+            {
+                "reference_raw_member": args.reference_raw_member,
+                "reference_raw_manifest_payload_digest": (
+                    args.reference_raw_manifest_digest
+                ),
+                "referenced_raw_content_verification": (
+                    args.referenced_raw_content_verification
+                ),
+            }
+            if args.reference_raw_member is not None
+            or args.reference_raw_manifest_digest is not None
+            else {}
+        ),
     )
     print(
         json.dumps(json_ready(result), indent=None if args.json else 2, sort_keys=True)

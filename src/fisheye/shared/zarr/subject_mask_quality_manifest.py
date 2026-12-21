@@ -23,7 +23,22 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION,
     SUBJECT_V1_LR_QUALITY_PROFILE_ID,
     SubjectV1LrObservationQualityPolicy,
-    quality_profile_for_policy,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
+    RAW_EYES_UNION_FOREGROUND_INPUT,
+    SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID,
+    SubjectV1LrRawAgreementQualityPolicy,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_source import (
+    SubjectMaskQualityRawSourceReference,
+    build_subject_mask_quality_raw_source_reference,
+    quality_raw_source_from_manifest,
+    require_raw_source_row_identity,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    require_persisted_quality_recipe,
+    subject_mask_quality_recipe_for_policy,
+    subject_mask_quality_recipe_raw_channel,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -35,6 +50,7 @@ from fisheye.shared.zarr.subject_mask_quality_schema import (
     SubjectMaskQualitySourceReference,
 )
 from fisheye.shared.zarr.subject_mask_quality_partition import (
+    SUBJECT_MASK_QUALITY_RAW_BOUND_PARTITION_ASSEMBLY_SCHEMA_VERSION,
     validate_subject_mask_quality_partition_assembly,
 )
 from fisheye.shared.zarr.subject_mask_quality_storage import (
@@ -52,6 +68,11 @@ SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_ID = (
 )
 SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION = 3
 SUBJECT_MASK_QUALITY_RUN_MANIFEST_SUPPORTED_VERSIONS = (2, 3)
+# A quality run whose recipe reads the raw member (raw eyes_union foreground)
+# also binds that raw member.  Versions 2 and 3 keep their exact meaning and
+# never carry a raw source; version 4 always does, whatever the refined
+# source kind (whole-array or composable) recorded beside it.
+SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION = 4
 SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE = "run_manifest"
 SUBJECT_MASK_QUALITY_RUN_MANIFEST_PERSISTED_PATH = (
     "subject_mask_quality_runs/<run>/zarr.json.attributes.run_manifest"
@@ -61,6 +82,10 @@ SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_ID = (
 )
 SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_VERSION = 2
 SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SUPPORTED_VERSIONS = (1, 2)
+# Logical content of a raw-bound run: the version-1/2 refined-source fields
+# for its refined source kind, plus the raw-source snapshot and manifest
+# digests.
+SUBJECT_MASK_QUALITY_RAW_BOUND_LOGICAL_CONTENT_SCHEMA_VERSION = 3
 SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM = "sha256_c_contiguous_bytes_v1"
 SUBJECT_MASK_QUALITY_METADATA_DIGEST_SCOPE = (
     "exact_group_and_array_declarations_redacting_manifest_lifecycle_"
@@ -267,6 +292,19 @@ def quality_source_from_manifest(
 
 def quality_policy_from_manifest(
     value: Mapping[str, Any],
+) -> SubjectV1LrObservationQualityPolicy | SubjectV1LrRawAgreementQualityPolicy:
+    """Parse one persisted quality policy, dispatching on its exact family."""
+
+    if (
+        isinstance(value, Mapping)
+        and value.get("policy_id") == SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID
+    ):
+        return raw_agreement_quality_policy_from_manifest(value)
+    return _subject_v1_lr_quality_policy_from_manifest(value)
+
+
+def _subject_v1_lr_quality_policy_from_manifest(
+    value: Mapping[str, Any],
 ) -> SubjectV1LrObservationQualityPolicy:
     expected = {
         "schema_id",
@@ -309,6 +347,61 @@ def quality_policy_from_manifest(
     )
     if dict(value) != policy.as_manifest():
         raise ValueError("Subject-mask quality policy differs from its builder.")
+    return policy
+
+
+_RAW_AGREEMENT_POLICY_FLOAT_FIELDS = (
+    "raw_eye_sizeable_blob_minimum_fraction_of_largest",
+    "label_primary_blob_minimum_share",
+    "maximum_stored_outside_raw_source_fraction",
+    "minimum_eye_pair_separation_over_equivalent_diameter",
+    "minimum_eye_pair_area_ratio",
+    "shaved_eye_recorded_kept_fraction",
+    "shaved_eye_unusable_kept_fraction",
+)
+
+
+def raw_agreement_quality_policy_from_manifest(
+    value: Mapping[str, Any],
+) -> SubjectV1LrRawAgreementQualityPolicy:
+    """Rebuild a persisted raw-agreement policy and require exact bytes."""
+
+    expected = set(SubjectV1LrRawAgreementQualityPolicy().as_manifest())
+    if not isinstance(value, Mapping) or set(value) != expected:
+        raise ValueError(
+            "Subject-mask raw-agreement quality policy has an unexpected field set."
+        )
+    if (
+        value.get("schema_id") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_ID
+        or value.get("schema_version") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION
+        or value.get("policy_id") != SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID
+    ):
+        raise ValueError("Subject-mask raw-agreement quality policy identity mismatch.")
+    for name in _RAW_AGREEMENT_POLICY_FLOAT_FIELDS:
+        if type(value.get(name)) is not float:
+            raise TypeError(
+                f"Subject-mask raw-agreement quality policy {name} must be a float."
+            )
+    if type(value.get("raw_eye_sizeable_blob_minimum_area_px")) is not int:
+        raise TypeError(
+            "Subject-mask raw-agreement quality policy minimum area must be an int."
+        )
+    base_value = value.get("base_policy")
+    if not isinstance(base_value, Mapping):
+        raise ValueError("Subject-mask raw-agreement base policy must be an object.")
+    base = _subject_v1_lr_quality_policy_from_manifest(base_value)
+    policy = SubjectV1LrRawAgreementQualityPolicy(
+        base_policy=base,
+        raw_eye_sizeable_blob_minimum_area_px=value.get(
+            "raw_eye_sizeable_blob_minimum_area_px"
+        ),
+        **{name: value.get(name) for name in _RAW_AGREEMENT_POLICY_FLOAT_FIELDS},
+        policy_version=value.get("schema_version"),
+    )
+    if dict(value) != policy.as_manifest():
+        raise ValueError(
+            "Subject-mask raw-agreement quality policy differs from its builder."
+        )
     return policy
 
 
@@ -374,6 +467,7 @@ def subject_mask_quality_logical_content_document(
     validate_logical_arrays: bool,
     digest_block_rows: int = 65_536,
     array_values_sha256: Mapping[str, str] | None = None,
+    raw_source: SubjectMaskQualityRawSourceReference | None = None,
 ) -> dict[str, object]:
     if validate_logical_arrays:
         SUBJECT_MASK_QUALITY_SCHEMA_V1.require(
@@ -414,10 +508,8 @@ def subject_mask_quality_logical_content_document(
         }
     document: dict[str, object] = {
         "schema_id": SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_ID,
-        "schema_version": (
-            SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_VERSION
-            if isinstance(source, SubjectMaskQualityComposableSourceReference)
-            else 1
+        "schema_version": _expected_logical_content_version(
+            source, raw_bound=raw_source is not None
         ),
         "logical_schema": {
             "id": SUBJECT_MASK_QUALITY_SCHEMA_V1.schema_id,
@@ -450,7 +542,38 @@ def subject_mask_quality_logical_content_document(
                 "source_array_values_sha256": dict(source.source_array_values_sha256),
             }
         )
+    if raw_source is not None:
+        document.update(_raw_logical_content_fields(raw_source))
     return document
+
+
+def _expected_logical_content_version(
+    source: SubjectMaskQualityAnySourceReference | None, *, raw_bound: bool
+) -> int:
+    if raw_bound:
+        return SUBJECT_MASK_QUALITY_RAW_BOUND_LOGICAL_CONTENT_SCHEMA_VERSION
+    if isinstance(source, SubjectMaskQualityComposableSourceReference):
+        return SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_VERSION
+    return 1
+
+
+def _expected_manifest_version(
+    source: SubjectMaskQualityAnySourceReference | None, *, raw_bound: bool
+) -> int:
+    if raw_bound:
+        return SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    if isinstance(source, SubjectMaskQualityComposableSourceReference):
+        return SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION
+    return 2
+
+
+def _raw_logical_content_fields(
+    raw_source: SubjectMaskQualityRawSourceReference,
+) -> dict[str, object]:
+    return {
+        "source_raw_snapshot_digest": canonical_json_sha256(raw_source.as_manifest()),
+        "source_raw_manifest_digest": raw_source.manifest_digest,
+    }
 
 
 def subject_mask_quality_metadata_declarations_digest(
@@ -536,15 +659,45 @@ def build_subject_mask_quality_run_manifest(
     write_receipt: Mapping[str, Any],
     validate_logical_arrays: bool = True,
     array_values_sha256: Mapping[str, str] | None = None,
+    raw_source: SubjectMaskQualityRawSourceReference | None = None,
+    raw_source_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
-    """Build the exact selector-ineligible persisted manifest envelope."""
+    """Build the exact selector-ineligible persisted manifest envelope.
+
+    ``raw_source``/``raw_source_manifest`` are required exactly when the
+    policy's recipe reads the raw member; the envelope is then version 4.
+    """
 
     resolved_run_id = _require_run_id(run_id)
     if canonical_json_sha256(source_manifest) != source.manifest_digest:
         raise ValueError("Source mask manifest differs from the bound digest.")
     if profile.policy_digest != policy.policy_digest:
         raise ValueError("Quality profile and policy digests differ.")
-    if profile.as_manifest() != quality_profile_for_policy(policy).as_manifest():
+    if (raw_source is None) != (raw_source_manifest is None):
+        raise ValueError("raw_source and raw_source_manifest are supplied together.")
+    recipe = require_persisted_quality_recipe(
+        subject_mask_quality_recipe_for_policy(policy),
+        bound_extra_inputs=(
+            (RAW_EYES_UNION_FOREGROUND_INPUT,) if raw_source is not None else ()
+        ),
+    )
+    if raw_source is not None:
+        assert raw_source_manifest is not None
+        if (
+            build_subject_mask_quality_raw_source_reference(
+                raw_source_manifest,
+                raw_channel=subject_mask_quality_recipe_raw_channel(recipe),
+            )
+            != raw_source
+        ):
+            raise ValueError("Raw source manifest differs from the bound raw source.")
+        require_raw_source_row_identity(
+            raw_source,
+            refined_source=source,
+            dimensions=dimensions,
+            refined_source_manifest=source_manifest,
+        )
+    if profile.as_manifest() != recipe.profile(policy).as_manifest():
         raise ValueError("Quality profile differs from the frozen policy builder.")
     if storage_plan.dimensions != dimensions:
         raise ValueError("Quality storage-plan dimensions differ.")
@@ -557,6 +710,7 @@ def build_subject_mask_quality_run_manifest(
         source_arrays=source_arrays,
         validate_logical_arrays=bool(validate_logical_arrays),
         array_values_sha256=array_values_sha256,
+        raw_source=raw_source,
     )
     metadata_digest = subject_mask_quality_metadata_declarations_digest(
         direct_metadata_declarations,
@@ -593,12 +747,12 @@ def build_subject_mask_quality_run_manifest(
             "document": content,
         },
     }
+    if raw_source is not None:
+        payload["source_raw_subject_mask_snapshot"] = raw_source.as_manifest()
     envelope = {
         "schema_id": SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_ID,
-        "schema_version": (
-            SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION
-            if isinstance(source, SubjectMaskQualityComposableSourceReference)
-            else 2
+        "schema_version": _expected_manifest_version(
+            source, raw_bound=raw_source is not None
         ),
         "persisted_attribute": SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
         "persisted_path": SUBJECT_MASK_QUALITY_RUN_MANIFEST_PERSISTED_PATH,
@@ -619,7 +773,8 @@ def _parse_manifest_components(
     SubjectMaskComponentRegistry | None,
     SubjectMaskQualityProfile | None,
     SubjectMaskQualityAnySourceReference | None,
-    SubjectV1LrObservationQualityPolicy | None,
+    SubjectV1LrObservationQualityPolicy | SubjectV1LrRawAgreementQualityPolicy | None,
+    SubjectMaskQualityRawSourceReference | None,
 ]:
     errors: list[str] = []
     expected_envelope = {
@@ -635,8 +790,12 @@ def _parse_manifest_components(
         errors.append("subject-mask quality manifest envelope has unexpected fields")
     if (
         manifest.get("schema_id") != SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_ID
-        or manifest.get("schema_version")
-        not in SUBJECT_MASK_QUALITY_RUN_MANIFEST_SUPPORTED_VERSIONS
+        or (
+            manifest.get("schema_version")
+            not in SUBJECT_MASK_QUALITY_RUN_MANIFEST_SUPPORTED_VERSIONS
+            and manifest.get("schema_version")
+            != SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+        )
         or manifest.get("persisted_attribute")
         != SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE
         or manifest.get("persisted_path")
@@ -648,6 +807,7 @@ def _parse_manifest_components(
     if not isinstance(payload, Mapping):
         return (
             [*errors, "subject-mask quality manifest payload must be an object"],
+            None,
             None,
             None,
             None,
@@ -673,6 +833,12 @@ def _parse_manifest_components(
         "write_receipt",
         "logical_content",
     }
+    raw_bound_version = (
+        manifest.get("schema_version")
+        == SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    )
+    if raw_bound_version:
+        expected_payload.add("source_raw_subject_mask_snapshot")
     if set(payload) != expected_payload:
         errors.append("subject-mask quality manifest payload has unexpected fields")
     try:
@@ -768,10 +934,53 @@ def _parse_manifest_components(
             errors.append(str(exc))
     else:
         errors.append("subject-mask quality policy must be an object")
+    raw_source: SubjectMaskQualityRawSourceReference | None = None
+    raw_value = payload.get("source_raw_subject_mask_snapshot")
+    if "source_raw_subject_mask_snapshot" in payload:
+        if not raw_bound_version:
+            errors.append(
+                "subject-mask quality manifest version cannot carry a raw source"
+            )
+        if isinstance(raw_value, Mapping):
+            try:
+                raw_source = quality_raw_source_from_manifest(raw_value)
+            except (TypeError, ValueError) as exc:
+                errors.append(f"subject-mask quality raw source is invalid: {exc}")
+        else:
+            errors.append("source_raw_subject_mask_snapshot must be an object")
+    elif raw_bound_version:
+        errors.append("subject-mask quality raw-bound manifest lacks its raw source")
+    if raw_source is not None and source is not None:
+        try:
+            require_raw_source_row_identity(
+                raw_source, refined_source=source, dimensions=dimensions
+            )
+        except ValueError as exc:
+            errors.append(f"subject-mask quality raw/refined binding differs: {exc}")
+
     if policy is not None and profile is not None:
         if policy.policy_digest != profile.policy_digest:
             errors.append("subject-mask quality policy/profile digests differ")
-        if profile.as_manifest() != quality_profile_for_policy(policy).as_manifest():
+        try:
+            recipe = require_persisted_quality_recipe(
+                subject_mask_quality_recipe_for_policy(policy),
+                bound_extra_inputs=(
+                    (RAW_EYES_UNION_FOREGROUND_INPUT,) if raw_bound_version else ()
+                ),
+            )
+            expected_profile = recipe.profile(policy).as_manifest()
+        except ValueError:
+            expected_profile = None
+        else:
+            if (
+                raw_source is not None
+                and raw_source.raw_channel
+                != subject_mask_quality_recipe_raw_channel(recipe)
+            ):
+                errors.append(
+                    "subject-mask quality raw channel differs from the recipe's raw input"
+                )
+        if profile.as_manifest() != expected_profile:
             errors.append("subject-mask quality profile differs from policy builder")
     if components is not None and source is not None:
         if source.component_registry_digest != canonical_json_sha256(
@@ -779,14 +988,21 @@ def _parse_manifest_components(
         ):
             errors.append("subject-mask quality component registry digest mismatch")
     if source is not None:
-        expected_manifest_version = (
-            SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION
-            if isinstance(source, SubjectMaskQualityComposableSourceReference)
-            else 2
+        expected_manifest_version = _expected_manifest_version(
+            source, raw_bound=raw_bound_version
         )
         if manifest.get("schema_version") != expected_manifest_version:
             errors.append("subject-mask quality manifest/source version mismatch")
-    return errors, payload, dimensions, components, profile, source, policy
+    return (
+        errors,
+        payload,
+        dimensions,
+        components,
+        profile,
+        source,
+        policy,
+        raw_source,
+    )
 
 
 def _validate_logical_content(
@@ -796,6 +1012,8 @@ def _validate_logical_content(
     profile: SubjectMaskQualityProfile | None,
     source: SubjectMaskQualityAnySourceReference | None,
     errors: list[str],
+    raw_bound: bool = False,
+    raw_source: SubjectMaskQualityRawSourceReference | None = None,
 ) -> None:
     logical_content = payload.get("logical_content")
     if not isinstance(logical_content, Mapping) or set(logical_content) != {
@@ -844,12 +1062,14 @@ def _validate_logical_content(
                 "source_array_values_sha256",
             }
         )
+    if raw_bound:
+        expected_fields.update(
+            {"source_raw_snapshot_digest", "source_raw_manifest_digest"}
+        )
     if set(document) != expected_fields:
         errors.append("subject-mask quality logical_content has unexpected fields")
-    expected_content_version = (
-        SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_VERSION
-        if isinstance(source, SubjectMaskQualityComposableSourceReference)
-        else 1
+    expected_content_version = _expected_logical_content_version(
+        source, raw_bound=raw_bound
     )
     if (
         document.get("schema_id") != SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_ID
@@ -897,6 +1117,8 @@ def _validate_logical_content(
                     ),
                 }
             )
+        if raw_source is not None:
+            expected_source.update(_raw_logical_content_fields(raw_source))
         for name, expected_value in expected_source.items():
             if document.get(name) != expected_value:
                 errors.append(f"subject-mask quality logical_content {name} mismatch")
@@ -948,16 +1170,133 @@ def _validate_logical_content(
             errors.append(str(exc))
 
 
+def subject_mask_quality_assembly_raw_binding_errors(
+    assembly: Mapping[str, Any],
+    *,
+    raw_bound: bool,
+    raw_source: SubjectMaskQualityRawSourceReference | None,
+) -> list[str]:
+    """Join a partition assembly's raw grammar to the manifest's raw source."""
+
+    assembly_raw = (
+        assembly.get("schema_version")
+        == SUBJECT_MASK_QUALITY_RAW_BOUND_PARTITION_ASSEMBLY_SCHEMA_VERSION
+    )
+    if assembly_raw != raw_bound:
+        return ["subject-mask quality worker assembly raw grammar differs"]
+    if not raw_bound or raw_source is None:
+        return []
+    payload = assembly.get("payload")
+    if not isinstance(payload, Mapping):
+        return ["subject-mask quality worker assembly payload is absent"]
+    contract = payload.get("raw_source_contract")
+    expected_contract = {
+        "component_labels": list(raw_source.component_labels),
+        "raw_channel": raw_source.raw_channel,
+        "raw_channel_index": raw_source.raw_channel_index,
+        "probability_encoding": raw_source.probability_encoding,
+        "threshold": raw_source.threshold,
+    }
+    errors: list[str] = []
+    if not isinstance(contract, Mapping) or any(
+        contract.get(name) != value for name, value in expected_contract.items()
+    ):
+        errors.append(
+            "subject-mask quality worker raw contract differs from the sealed raw member"
+        )
+    if (
+        raw_source.producer_evidence_digest is None
+        or payload.get("raw_source_producer_evidence_digest")
+        != raw_source.producer_evidence_digest
+    ):
+        errors.append(
+            "subject-mask quality worker raw evidence differs from the raw member"
+        )
+    return errors
+
+
+def subject_mask_quality_assembly_policy_errors(
+    assembly: Mapping[str, Any],
+    *,
+    policy: Any,
+) -> list[str]:
+    """Require an adopted assembly's quality policy to be the run's policy.
+
+    Applied to raw-bound (raw-agreement recipe) runs only; the existing
+    recipe's adoption path is unchanged.
+    """
+
+    payload = assembly.get("payload") if isinstance(assembly, Mapping) else None
+    assembly_policy = payload.get("quality_policy") if isinstance(payload, Mapping) else None
+    if policy is None or not isinstance(assembly_policy, Mapping):
+        return ["subject-mask quality worker assembly policy is absent"]
+    try:
+        equal = canonical_json_sha256(assembly_policy) == canonical_json_sha256(
+            policy.as_manifest()
+        )
+    except (TypeError, ValueError):
+        equal = False
+    if not equal:
+        return [
+            "subject-mask quality worker assembly policy differs from the "
+            "publication policy"
+        ]
+    return []
+
+
+def _raw_source_manifest_errors(
+    manifest: Mapping[str, Any],
+    *,
+    raw_source: SubjectMaskQualityRawSourceReference | None,
+    raw_source_manifest: Mapping[str, Any] | None,
+    policy: Any = None,
+) -> list[str]:
+    raw_bound = (
+        manifest.get("schema_version")
+        == SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    )
+    if not raw_bound:
+        if raw_source_manifest is not None:
+            return ["subject-mask quality run does not bind the supplied raw manifest"]
+        return []
+    if raw_source_manifest is None:
+        return ["subject-mask quality raw-bound run requires its raw member manifest"]
+    if raw_source is None:
+        return ["subject-mask quality raw source could not be reconstructed"]
+    try:
+        # The channel comes from the run's recipe, never from the snapshot.
+        required_channel = subject_mask_quality_recipe_raw_channel(
+            subject_mask_quality_recipe_for_policy(policy)
+        )
+    except ValueError:
+        return ["subject-mask quality raw-bound run's recipe reads no raw channel"]
+    try:
+        if canonical_json_sha256(raw_source_manifest) != raw_source.manifest_digest:
+            return ["subject-mask quality raw source manifest digest mismatch"]
+        rebuilt = build_subject_mask_quality_raw_source_reference(
+            raw_source_manifest, raw_channel=required_channel
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"subject-mask quality raw source manifest is invalid: {exc}"]
+    if rebuilt != raw_source:
+        return ["subject-mask quality raw source differs from its raw manifest"]
+    return []
+
+
 def validate_subject_mask_quality_run_manifest(
     manifest: Mapping[str, Any],
 ) -> tuple[str, ...]:
     """Deeply validate the persisted envelope without array reads."""
 
-    errors, payload, dimensions, _components, profile, source, policy = (
+    errors, payload, dimensions, _components, profile, source, policy, raw_source = (
         _parse_manifest_components(manifest)
     )
     if payload is None:
         return tuple(errors)
+    raw_bound = (
+        manifest.get("schema_version")
+        == SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    )
     storage = payload.get("storage_plan")
     if not isinstance(storage, Mapping):
         errors.append("subject-mask quality storage_plan must be an object")
@@ -1109,6 +1448,17 @@ def validate_subject_mask_quality_run_manifest(
                     errors.append(
                         "subject-mask quality worker assembly is invalid: " f"{exc}"
                     )
+                errors.extend(
+                    subject_mask_quality_assembly_raw_binding_errors(
+                        assembly, raw_bound=raw_bound, raw_source=raw_source
+                    )
+                )
+                if raw_bound:
+                    errors.extend(
+                        subject_mask_quality_assembly_policy_errors(
+                            assembly, policy=policy
+                        )
+                    )
         compute_fields = (
             "source_compute_block_rows",
             "source_compute_block_bytes_budget",
@@ -1202,6 +1552,8 @@ def validate_subject_mask_quality_run_manifest(
         profile=profile,
         source=source,
         errors=errors,
+        raw_bound=raw_bound,
+        raw_source=raw_source,
     )
     if policy is None:
         errors.append("subject-mask quality policy could not be reconstructed")
@@ -1216,6 +1568,7 @@ def _validate_subject_mask_quality_publication(
     arrays: Mapping[str, Any],
     source_manifest: Mapping[str, Any],
     recompute_decoded_content: bool,
+    raw_source_manifest: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     """Validate one publication with an explicit payload-validation policy."""
 
@@ -1227,10 +1580,19 @@ def _validate_subject_mask_quality_publication(
         components,
         profile,
         source,
-        _,
+        policy,
+        raw_source,
     ) = _parse_manifest_components(manifest)
     if any(item is None for item in (payload, dimensions, components, profile, source)):
         return (*errors, "subject-mask quality manifest components are invalid")
+    errors.extend(
+        _raw_source_manifest_errors(
+            manifest,
+            raw_source=raw_source,
+            raw_source_manifest=raw_source_manifest,
+            policy=policy,
+        )
+    )
     try:
         source_manifest_digest = canonical_json_sha256(source_manifest)
     except (TypeError, ValueError) as exc:
@@ -1238,6 +1600,19 @@ def _validate_subject_mask_quality_publication(
     else:
         if source_manifest_digest != source.manifest_digest:
             errors.append("subject-mask quality source manifest digest mismatch")
+        elif raw_source is not None:
+            # The raw crop boxes must be the refined member's pixel grid.
+            try:
+                require_raw_source_row_identity(
+                    raw_source,
+                    refined_source=source,
+                    dimensions=dimensions,
+                    refined_source_manifest=source_manifest,
+                )
+            except ValueError as exc:
+                errors.append(
+                    f"subject-mask quality raw/refined binding differs: {exc}"
+                )
     if recompute_decoded_content:
         try:
             content = subject_mask_quality_logical_content_document(
@@ -1247,6 +1622,7 @@ def _validate_subject_mask_quality_publication(
                 profile=profile,
                 source=source,
                 validate_logical_arrays=False,
+                raw_source=raw_source,
             )
         except (KeyError, TypeError, ValueError) as exc:
             errors.append(f"subject-mask quality array digest failed: {exc}")
@@ -1310,8 +1686,13 @@ def validate_subject_mask_quality_publication(
     consolidated_metadata_declarations: Mapping[str, Mapping[str, Any]],
     arrays: Mapping[str, Any],
     source_manifest: Mapping[str, Any],
+    raw_source_manifest: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
-    """Recompute decoded, source, metadata, and physical evidence."""
+    """Recompute decoded, source, metadata, and physical evidence.
+
+    A raw-bound (version 4) run is valid only with its exact raw member
+    manifest; any other run is refused if a raw manifest is supplied.
+    """
 
     return _validate_subject_mask_quality_publication(
         manifest,
@@ -1320,6 +1701,7 @@ def validate_subject_mask_quality_publication(
         arrays=arrays,
         source_manifest=source_manifest,
         recompute_decoded_content=True,
+        raw_source_manifest=raw_source_manifest,
     )
 
 
@@ -1331,6 +1713,7 @@ def validate_receipt_bound_subject_mask_quality_publication(
     consolidated_metadata_declarations: Mapping[str, Mapping[str, Any]],
     arrays: Mapping[str, Any],
     source_manifest: Mapping[str, Any],
+    raw_source_manifest: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     """Validate an immutable outer-manifest-bound member without payload reads.
 
@@ -1350,6 +1733,7 @@ def validate_receipt_bound_subject_mask_quality_publication(
         arrays=arrays,
         source_manifest=source_manifest,
         recompute_decoded_content=False,
+        raw_source_manifest=raw_source_manifest,
     )
 
 
@@ -1357,6 +1741,8 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM",
     "SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_ID",
     "SUBJECT_MASK_QUALITY_LOGICAL_CONTENT_SCHEMA_VERSION",
+    "SUBJECT_MASK_QUALITY_RAW_BOUND_LOGICAL_CONTENT_SCHEMA_VERSION",
+    "SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION",
     "SUBJECT_MASK_QUALITY_METADATA_DIGEST_SCOPE",
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE",
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_PERSISTED_PATH",
@@ -1366,8 +1752,11 @@ __all__ = [
     "component_registry_from_manifest",
     "quality_policy_from_manifest",
     "quality_profile_from_manifest",
+    "raw_agreement_quality_policy_from_manifest",
     "quality_source_from_manifest",
     "streaming_array_sha256",
+    "subject_mask_quality_assembly_policy_errors",
+    "subject_mask_quality_assembly_raw_binding_errors",
     "subject_mask_quality_logical_content_document",
     "subject_mask_quality_metadata_declarations_digest",
     "subject_mask_quality_output_write_units",

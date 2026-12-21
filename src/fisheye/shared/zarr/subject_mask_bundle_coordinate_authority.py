@@ -17,6 +17,8 @@ from fisheye.shared.zarr.crop_manifest import (
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_bundle_publication import (
     SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR,
+    SUBJECT_MASK_BUNDLE_AUTHORITY_GENERATION_ATTR,
+    SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR,
     SUBJECT_MASK_BUNDLE_FAMILY,
     SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE,
     SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR,
@@ -219,13 +221,119 @@ def _selected_bundle(
     return selected, False
 
 
+_SUBJECT_MASK_BUNDLE_AUTHORITY_SCHEMA_ID = "palette.subject_mask.bundle_authority"
+_SUBJECT_MASK_BUNDLE_AUTHORITY_SCHEMA_VERSION = 1
+
+
+def _require_superseded_bundle(root: Any, *, selected: str) -> None:
+    """Prove that a ready-flagged, non-active bundle was once the authority.
+
+    Activation is the only writer that sets a bundle's readiness flag to
+    ``True``.  It does so under a root lease, then commits the root authority
+    and generation in one root write; a failed attempt restores the prior flag
+    and removes the lease, and stale-lease recovery resets the flag of every
+    bundle that is not the committed authority.  A later activation replaces
+    the root authority without clearing the earlier bundle's flag.
+
+    Under that protocol a non-active bundle whose flag is ``True`` while no
+    lease names it was the committed authority at an earlier generation.  The
+    root authority keeps no list of earlier bundles, so the durable evidence
+    is the protocol state itself: a well-formed current authority naming a
+    different bundle, an exact root generation equal to the authority's own,
+    at least one earlier commit (generation >= 2), and no more ready-flagged
+    non-active bundles than earlier commits could have selected (a bundle
+    named by an unfinished lease is itself refused and is not counted).
+    Anything else is a flag with no evidence behind it and is refused.  This
+    is protocol evidence, not tamper-proof evidence: an out-of-protocol flag
+    write on a store with more earlier commits than ready inactive bundles is
+    indistinguishable from a genuine supersession.
+    """
+
+    lease = root.attrs.get(SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR)
+    if lease is not None and (
+        not isinstance(lease, Mapping) or lease.get("bundle_id") == selected
+    ):
+        raise SubjectMaskBundleCoordinateAuthorityError(
+            "Inactive explicit bundle is selector eligible while an "
+            "unfinished subject-mask activation lease names it (or the lease "
+            "is malformed); recover the activation before opening it."
+        )
+    authority = root.attrs.get(SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR)
+    if authority is None:
+        raise SubjectMaskBundleCoordinateAuthorityError(
+            "Inactive explicit bundle is selector eligible without evidence "
+            "that it was ever the subject-mask authority: the archive has no "
+            "committed subject-mask authority."
+        )
+    if (
+        not isinstance(authority, Mapping)
+        or authority.get("schema_id") != _SUBJECT_MASK_BUNDLE_AUTHORITY_SCHEMA_ID
+        or authority.get("schema_version")
+        != _SUBJECT_MASK_BUNDLE_AUTHORITY_SCHEMA_VERSION
+    ):
+        raise SubjectMaskBundleCoordinateAuthorityError(
+            "Subject-mask authority chain is malformed; a selector-eligible "
+            "inactive bundle cannot be proven superseded."
+        )
+    active_id = authority.get("bundle_id")
+    generation = authority.get("generation")
+    root_generation = root.attrs.get(SUBJECT_MASK_BUNDLE_AUTHORITY_GENERATION_ATTR)
+    if (
+        not isinstance(active_id, str)
+        or not active_id
+        or "/" in active_id
+        or active_id == selected
+        or authority.get("bundle_path")
+        != f"{SUBJECT_MASK_BUNDLE_FAMILY}/{active_id}"
+        or type(generation) is not int
+        or type(root_generation) is not int
+        or generation != root_generation
+    ):
+        raise SubjectMaskBundleCoordinateAuthorityError(
+            "Subject-mask authority chain is inconsistent (authority identity "
+            "or generation does not match the root generation); a "
+            "selector-eligible inactive bundle cannot be proven superseded."
+        )
+    earlier_commits = generation - 1
+    if earlier_commits < 1:
+        raise SubjectMaskBundleCoordinateAuthorityError(
+            "Inactive explicit bundle is selector eligible without evidence "
+            "that it was ever the subject-mask authority: the only committed "
+            f"activation (generation {generation}) selected {active_id!r}."
+        )
+    # A bundle named by an unfinished lease owes its readiness to that
+    # in-flight activation, not to an earlier commit.
+    leased_id = lease.get("bundle_id") if isinstance(lease, Mapping) else None
+    family = root[SUBJECT_MASK_BUNDLE_FAMILY]
+    ready_inactive = sorted(
+        name
+        for name, group in family.groups()
+        if name not in {active_id, leased_id}
+        and group.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR) is True
+    )
+    if selected not in ready_inactive or len(ready_inactive) > earlier_commits:
+        raise SubjectMaskBundleCoordinateAuthorityError(
+            "Inactive explicit bundle is selector eligible without evidence "
+            "that it was ever the subject-mask authority: "
+            f"{len(ready_inactive)} inactive bundles carry readiness but the "
+            f"authority chain records only {earlier_commits} earlier "
+            "activation(s)."
+        )
+
+
 def load_recording_subject_mask_coordinate_authority(
     analysis_zarr: Path,
     *,
     bundle_id: str | None = None,
     allow_inactive: bool = False,
 ) -> BoundRecordingSubjectMaskCoordinateAuthority:
-    """Load one activated or explicitly authorized inactive coordinate bundle."""
+    """Load one activated or explicitly authorized inactive coordinate bundle.
+
+    With ``allow_inactive=True`` a named non-active bundle opens when it was
+    never activated (readiness ``False``) or when the activation state proves
+    it was superseded by a later activation (see
+    :func:`_require_superseded_bundle`).  Default selection is unchanged.
+    """
 
     if type(allow_inactive) is not bool:
         raise TypeError("allow_inactive must be an exact bool.")
@@ -256,10 +364,15 @@ def load_recording_subject_mask_coordinate_authority(
             raise SubjectMaskBundleCoordinateAuthorityError(
                 "Activated bundle is not selector eligible."
             )
-    elif bundle.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR) is not False:
-        raise SubjectMaskBundleCoordinateAuthorityError(
-            "Inactive explicit bundle unexpectedly became selector eligible."
-        )
+    else:
+        readiness = bundle.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR)
+        if readiness is True:
+            # Activated earlier, then replaced: openable by name only.
+            _require_superseded_bundle(root, selected=selected)
+        elif readiness is not False:
+            raise SubjectMaskBundleCoordinateAuthorityError(
+                "Inactive explicit bundle unexpectedly became selector eligible."
+            )
 
     payload = manifest["payload"]
     recording_identity = str(payload.get("recording_identity") or "")
