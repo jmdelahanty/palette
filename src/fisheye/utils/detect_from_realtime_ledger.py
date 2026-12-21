@@ -47,7 +47,6 @@ from fisheye.shared.detection_producer_lifecycle import (
     TRAINING_LEDGER_PRODUCER_KIND,
     TRAINING_STORE_PRODUCER_SOURCE_EVIDENCE_ATTR,
 )
-from fisheye.shared.instance_keys import resolve_recording_identity
 from fisheye.shared.zarr.sampled_training_detection_publication import (
     _mapping_from_archive,
     build_and_publish_sampled_training_detection,
@@ -139,6 +138,38 @@ def _declared_values(run: Any, rows: np.ndarray) -> dict[str, list[str]]:
     return declared
 
 
+def boxes_inside_frame(xyxy: np.ndarray, *, width: int, height: int) -> np.ndarray:
+    """Which pixel boxes lie inside the frame, by the writer's own test.
+
+    The output stores boxes as normalized centre and size, and the writer
+    refuses one whose normalized edges leave 0..1. A box that ends exactly on
+    the frame edge in pixels can round to just past 1.0 in that form. Such a
+    box is treated as leaving the frame here (counted, left for the reviewer)
+    so that one edge-touching box never refuses a whole run.
+    """
+
+    boxes = np.asarray(xyxy, dtype=np.float64).reshape(-1, 4)
+    with np.errstate(invalid="ignore"):
+        in_pixels = (
+            (boxes[:, 0] >= 0.0)
+            & (boxes[:, 1] >= 0.0)
+            & (boxes[:, 2] <= float(width))
+            & (boxes[:, 3] <= float(height))
+        )
+        finite = np.isfinite(boxes).all(axis=1)
+        normalized = np.zeros((boxes.shape[0], 4), dtype=np.float64)
+        if finite.any():
+            normalized[finite] = bbox_img_xyxy_to_norm_cxcywh(
+                boxes[finite], width=int(width), height=int(height)
+            )
+        left = normalized[:, 0] - normalized[:, 2] / 2.0
+        right = normalized[:, 0] + normalized[:, 2] / 2.0
+        top = normalized[:, 1] - normalized[:, 3] / 2.0
+        bottom = normalized[:, 1] + normalized[:, 3] / 2.0
+        in_normalized = (left >= 0.0) & (top >= 0.0) & (right <= 1.0) & (bottom <= 1.0)
+    return finite & in_pixels & in_normalized
+
+
 def _sibling_analysis_zarr(training_zarr: Path) -> Path:
     candidates = sorted(training_zarr.resolve().parent.glob("*_analysis.zarr"))
     if len(candidates) != 1:
@@ -160,7 +191,11 @@ def plan_realtime_detection(training_zarr: Path, analysis_zarr: Path) -> dict[st
         )
     store_recording = str(store_root.attrs.get("recording_id") or "")
     analysis_root = open_zarr_group_direct(analysis_zarr, mode="r")
-    recording_id = resolve_recording_identity(analysis_root.attrs)
+    # Read strictly, as the store and the binder do: no fallback to a
+    # recording name or session id.
+    recording_id = str(analysis_root.attrs.get("recording_id") or "")
+    if not recording_id:
+        raise ValueError("The recording's Zarr does not name its recording (recording_id).")
     if not store_recording or recording_id != store_recording:
         raise ValueError(
             f"The recording Zarr is {recording_id!r} but the training store is "
@@ -226,13 +261,7 @@ def plan_realtime_detection(training_zarr: Path, analysis_zarr: Path) -> dict[st
                 "The crop ledger holds a detected row whose box is not finite "
                 "and positive-size, or whose confidence is not within 0..1."
             )
-    with np.errstate(invalid="ignore"):
-        inside = (
-            (xyxy[:, 0] >= 0.0)
-            & (xyxy[:, 1] >= 0.0)
-            & (xyxy[:, 2] <= float(frame_width))
-            & (xyxy[:, 3] <= float(frame_height))
-        )
+    inside = boxes_inside_frame(xyxy, width=frame_width, height=frame_height)
     kept = detected & inside
     boxes = (
         bbox_img_xyxy_to_norm_cxcywh(xyxy[kept], width=frame_width, height=frame_height)
@@ -289,7 +318,15 @@ def _store_skeleton(store: Path, destination: Path) -> None:
         shutil.copytree(store / relative, destination / relative)
 
 
-def _existing_artifact_matches(store: Path, artifact_name: str, producer: dict[str, Any]) -> None:
+def _existing_artifact_matches(store: Path, artifact_name: str, plan: dict[str, Any]) -> None:
+    """Refuse to reuse an existing output unless it is exactly this request's.
+
+    Both what it says about its source and the rows it holds are compared. An
+    output written by another version of this tool, which chose or converted
+    boxes differently from the same ledger, has the same source record and
+    different rows; it is not this request's output.
+    """
+
     artifact = zarr.open_group(
         str(store / DETECTION_ARTIFACT_RUN_FAMILY / artifact_name),
         mode="r",
@@ -297,11 +334,29 @@ def _existing_artifact_matches(store: Path, artifact_name: str, producer: dict[s
     )
     evidence = artifact.attrs.get(TRAINING_STORE_PRODUCER_SOURCE_EVIDENCE_ATTR)
     recorded = evidence.get("producer") if isinstance(evidence, dict) else None
-    if recorded != json.loads(json.dumps(producer)):
+    if recorded != json.loads(json.dumps(plan["producer"])):
         raise ValueError(
             "The existing detector output was made from another ledger, "
             "detector or set of frames than this request; it is not reused."
         )
+    expected = {
+        "frame_indices": np.asarray(plan["_frame_indices"], dtype=np.int32),
+        "bbox_norm_coords": np.asarray(plan["_boxes"], dtype=np.float64),
+        "scores": np.asarray(plan["_confidence"], dtype=np.float32),
+        "class_ids": np.full(plan["boxes"], REALTIME_CLASS_ID, dtype=np.int32),
+    }
+    for name, values in expected.items():
+        stored = np.asarray(artifact[name][:]) if name in artifact else None
+        if (
+            stored is None
+            or stored.shape != values.shape
+            or stored.dtype != values.dtype
+            or not np.array_equal(stored, values)
+        ):
+            raise ValueError(
+                f"The existing detector output's {name} differ from what this "
+                "request would write from the same ledger; it is not reused."
+            )
 
 
 def detect_from_realtime_ledger(
@@ -355,7 +410,7 @@ def detect_from_realtime_ledger(
     if artifact_exists:
         # A retried job: an earlier attempt published the output and stopped
         # before binding it. Bind it only if it is this request's output.
-        _existing_artifact_matches(store, artifact_name, plan["producer"])
+        _existing_artifact_matches(store, artifact_name, plan)
         result["artifact_publication"] = {"status": "reused_existing_immutable_artifact"}
     else:
         with tempfile.TemporaryDirectory(

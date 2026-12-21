@@ -377,6 +377,88 @@ def test_a_retry_refuses_an_output_made_from_another_ledger(
     assert not (store / "detect_runs" / DETECT_RUN).exists()
 
 
+@pytest.mark.parametrize(
+    ("field", "change", "named"),
+    [
+        ("_confidence", lambda v: v * np.float32(0.5), "scores"),
+        ("_boxes", lambda v: v + 1e-6, "bbox_norm_coords"),
+        ("_frame_indices", lambda v: np.asarray([1, 3], dtype=np.int32), "frame_indices"),
+    ],
+)
+def test_a_retry_refuses_an_output_whose_rows_differ_although_its_source_record_matches(
+    tmp_path: Path, monkeypatch, scratch, field: str, change, named: str
+) -> None:
+    """An earlier version of the tool may have chosen or converted boxes differently."""
+
+    store, _recording = _pair(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        tool, "build_and_publish_sampled_training_detection",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("node lost")),
+    )
+    with pytest.raises(RuntimeError):
+        _run(store, scratch)
+    monkeypatch.undo()
+    real_plan = tool.plan_realtime_detection
+
+    def same_source_other_rows(*args, **kwargs):
+        plan = real_plan(*args, **kwargs)
+        plan[field] = change(plan[field])  # the producer record is untouched
+        return plan
+
+    monkeypatch.setattr(tool, "plan_realtime_detection", same_source_other_rows)
+    with pytest.raises(ValueError, match=f"output's {named} differ"):
+        _run(store, scratch, reuse_artifact_if_present=True)
+    assert not (store / "detect_runs" / DETECT_RUN).exists()
+
+
+@pytest.mark.parametrize("failing", ["write_training_store_detection_artifact", "publish_detection_artifact_run"])
+def test_a_failure_while_writing_or_importing_the_output_leaves_the_store_as_it_was(
+    tmp_path: Path, monkeypatch, scratch, failing: str
+) -> None:
+    store, recording = _pair(tmp_path, monkeypatch)
+    before = (_tree(store), _tree(recording))
+    monkeypatch.setattr(
+        tool, failing, lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk went away"))
+    )
+
+    with pytest.raises(OSError, match="disk went away"):
+        _run(store, scratch)
+
+    assert (_tree(store), _tree(recording)) == before
+    assert list(scratch.iterdir()) == []
+    monkeypatch.undo()
+    # Nothing was left that would block a clean second attempt.
+    assert _run(store, scratch)["status"] == "complete"
+
+
+def test_every_box_the_tool_keeps_is_one_the_writer_accepts() -> None:
+    """Edge-touching boxes: 'inside the frame' has one definition, the writer's."""
+
+    rng = np.random.default_rng(20261221)
+    width, height, count = 4512, 1792, 20000
+    w = rng.uniform(5.0, 200.0, count)
+    h = rng.uniform(5.0, 200.0, count)
+    # Half the boxes end exactly on the right or bottom edge.
+    x = np.where(rng.random(count) < 0.5, width - w, rng.uniform(0.0, width - 200.0, count))
+    y = np.where(rng.random(count) < 0.5, height - h, rng.uniform(0.0, height - 200.0, count))
+    xyxy = np.stack([x, y, x + w, y + h], axis=1)
+
+    kept = tool.boxes_inside_frame(xyxy, width=width, height=height)
+
+    boxes = tool.bbox_img_xyxy_to_norm_cxcywh(xyxy[kept], width=width, height=height)
+    assert kept.sum() > count // 2
+    # The writer's test, verbatim.
+    assert (boxes[:, 0] - boxes[:, 2] / 2.0 >= 0.0).all()
+    assert (boxes[:, 1] - boxes[:, 3] / 2.0 >= 0.0).all()
+    assert (boxes[:, 0] + boxes[:, 2] / 2.0 <= 1.0).all()
+    assert (boxes[:, 1] + boxes[:, 3] / 2.0 <= 1.0).all()
+    # Boxes that really leave the frame, and non-finite ones, are never kept.
+    outside = np.asarray(
+        [[-1.0, 0.0, 10.0, 10.0], [0.0, 0.0, width + 0.5, 10.0], [0.0, np.nan, 5.0, 5.0]]
+    )
+    assert not tool.boxes_inside_frame(outside, width=width, height=height).any()
+
+
 def test_a_store_frame_the_ledger_does_not_cover_gets_no_box(
     tmp_path: Path, monkeypatch, scratch
 ) -> None:
@@ -413,6 +495,7 @@ def test_a_store_where_the_detector_found_nothing_still_gets_a_valid_empty_run(
         ({"record": {"engine_sha256": ""}}, "does not identify the detector"),
         ({"layout": "xyxy"}, "not declared as xywh_top_left"),
         ({"recording_id": "source_recording_other"}, "but the training store is for"),
+        ({"recording_id": ""}, "does not name its recording"),
         ({"frame_hw": (300, 800)}, "but the training store holds 400x800 frames"),
     ],
 )
