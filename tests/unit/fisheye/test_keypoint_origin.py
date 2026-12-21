@@ -15,6 +15,7 @@ from fisheye.shared.keypoint_origin import (
     EXISTING_KEYPOINT_CODE,
     KEYPOINT_ORIGIN_CODES,
     MANUAL_CODE,
+    MANUAL_NOT_VISIBLE_CODE,
     MODEL_PREDICTION,
     MODEL_PREDICTION_CODE,
     keypoint_origin_codebook,
@@ -32,9 +33,15 @@ def test_codebook_is_append_only_and_unique():
     assert dict(KEYPOINT_ORIGIN_CODES) == {
         **NATIVE_CODEBOOK,
         "model_prediction": 5,
+        "manual_not_visible": 6,
     }
     assert len(set(KEYPOINT_ORIGIN_CODES.values())) == len(KEYPOINT_ORIGIN_CODES)
-    assert (MANUAL_CODE, EXISTING_KEYPOINT_CODE, MODEL_PREDICTION_CODE) == (3, 4, 5)
+    assert (
+        MANUAL_CODE,
+        EXISTING_KEYPOINT_CODE,
+        MODEL_PREDICTION_CODE,
+        MANUAL_NOT_VISIBLE_CODE,
+    ) == (3, 4, 5, 6)
     with pytest.raises(TypeError):
         KEYPOINT_ORIGIN_CODES["model_prediction"] = 6  # type: ignore[index]
 
