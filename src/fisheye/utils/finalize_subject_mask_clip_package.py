@@ -52,6 +52,10 @@ from fisheye.shared.zarr.subject_mask_final_layout_units import (
 from fisheye.shared.zarr.subject_mask_quality_partition import (
     compute_subject_mask_quality_partition,
 )
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    subject_mask_quality_recipe_by_name,
+    subject_mask_quality_recipe_names,
+)
 from fisheye.shared.zarr.subject_mask_sampled_contour_worker_receipt import (
     write_subject_mask_sampled_contour_worker_receipt,
 )
@@ -228,6 +232,7 @@ def _build_publication_evidence(
     global_frame_stop: int,
     quality_compute_workers: int,
     telemetry: PhaseTelemetry | None = None,
+    quality_recipe: str | None = None,
 ) -> dict[str, Any]:
     """Seal all immutable inputs needed by receipt-composed publication."""
 
@@ -330,6 +335,22 @@ def _build_publication_evidence(
     )
     quality_run.path = refined_run.path  # type: ignore[attr-defined]
     quality_run.attrs = refined_run.attrs  # type: ignore[attr-defined]
+    # Passed only for a selected recipe so the default call is unchanged.  A
+    # recipe that reads the raw member binds this clip's validated raw worker.
+    quality_recipe_kwargs: dict[str, Any] = {}
+    if quality_recipe is not None:
+        quality_recipe_kwargs["quality_recipe"] = quality_recipe
+        if subject_mask_quality_recipe_by_name(quality_recipe).required_extra_inputs:
+            quality_run["source_crop_row_ids"] = refined_run["source_crop_row_ids"]
+            quality_recipe_kwargs.update(
+                {
+                    "raw_run": raw_run,
+                    "raw_worker_receipt": raw_receipt,
+                    "raw_scientific_identity": raw_run.attrs[
+                        REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR
+                    ],
+                }
+            )
     quality = _telemetry_call(
         telemetry,
         "quality_partition",
@@ -345,6 +366,7 @@ def _build_publication_evidence(
         producer_commit=producer_commit,
         destination=destination / "quality_partition",
         compute_workers=int(quality_compute_workers),
+        **quality_recipe_kwargs,
     )
     return {
         "schema_id": "palette.subject_mask.clip_publication_evidence",
@@ -505,8 +527,17 @@ def finalize_subject_mask_clip_package(
     overwrite: bool = False,
     cleanup: bool = True,
     eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+    quality_recipe: str | None = None,
 ) -> dict[str, Any]:
     source_zarr = source_zarr.expanduser().resolve()
+    if quality_recipe is not None:
+        # Refuse an unknown recipe before any staging work.
+        subject_mask_quality_recipe_by_name(quality_recipe)
+        if publication_evidence_producer_commit is None:
+            raise ValueError(
+                "quality_recipe applies only to receipt-composed publication "
+                "evidence (--publication-evidence-producer-commit)."
+            )
     eye_assignment_method = str(eye_assignment_method)
     if eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
         # Refuse before any staging work.
@@ -682,6 +713,11 @@ def finalize_subject_mask_clip_package(
                 global_frame_stop=int(global_frame_stop),
                 quality_compute_workers=int(quality_compute_workers),
                 telemetry=telemetry,
+                **(
+                    {"quality_recipe": quality_recipe}
+                    if quality_recipe is not None
+                    else {}
+                ),
             )
             run.attrs["clip_publication_evidence"] = dict(
                 json_ready(publication_evidence_summary)
@@ -717,6 +753,11 @@ def finalize_subject_mask_clip_package(
                     if non_default_assignment
                     else {}
                 ),
+                **(
+                    {"quality_recipe": quality_recipe}
+                    if quality_recipe is not None
+                    else {}
+                ),
             },
             overwrite=bool(overwrite),
             schema_id=package_schema_id,
@@ -749,6 +790,8 @@ def finalize_subject_mask_clip_package(
         }
         if non_default_assignment:
             result["eye_assignment_method"] = eye_assignment_method
+        if quality_recipe is not None:
+            result["quality_recipe"] = quality_recipe
     finally:
         if cleanup:
             with telemetry.phase("cleanup"):
@@ -822,6 +865,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--global-frame-start", type=int)
     parser.add_argument("--global-frame-stop", type=int)
     parser.add_argument("--quality-compute-workers", type=int, default=4)
+    parser.add_argument(
+        "--quality-recipe",
+        choices=subject_mask_quality_recipe_names(),
+        default=None,
+        help=(
+            "Opt-in subject-mask quality recipe for the publication-evidence "
+            "quality partition. Omit for the default recipe."
+        ),
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-cleanup", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -871,6 +923,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         overwrite=bool(args.overwrite),
         cleanup=not bool(args.no_cleanup),
         eye_assignment_method=args.eye_assignment_method,
+        **(
+            {"quality_recipe": args.quality_recipe}
+            if args.quality_recipe is not None
+            else {}
+        ),
     )
     if args.json:
         print(json.dumps(json_ready(result), indent=2, sort_keys=True))

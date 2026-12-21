@@ -7,11 +7,12 @@ keyed by ``(profile_id, profile_version)`` so a second recipe can coexist with
 ``subject_v1_lr_observation_local`` version 1 without changing that recipe's
 bytes.
 
-Only recipes whose kernel needs nothing beyond the refined dense masks can be
-used by the persisted partition, manifest and publication paths today.  A
-recipe that declares ``required_extra_inputs`` (for example raw network
-foreground) is refused there until the persisted grammar records that second
-source under a new, explicitly versioned contract.
+A recipe that declares ``required_extra_inputs`` (for example raw network
+foreground) is admitted by the persisted partition, manifest and publication
+paths only when the caller binds exactly that extra source; each such source
+is recorded under its own explicitly versioned grammar (quality run manifest
+v4, partition receipt and assembly v3 for the raw ``eyes_union`` source).
+Recipes needing nothing extra keep the existing grammar byte for byte.
 """
 
 from __future__ import annotations
@@ -146,23 +147,81 @@ def default_subject_mask_quality_recipe() -> SubjectMaskQualityRecipe:
     return SUBJECT_MASK_QUALITY_RECIPES[SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY]
 
 
+# Extra inputs the persisted quality grammar can bind, each under its own
+# explicitly versioned manifest, partition-receipt and assembly grammar.
+SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS = frozenset(
+    {RAW_EYES_UNION_FOREGROUND_INPUT}
+)
+
+
 def require_persisted_quality_recipe(
     recipe: SubjectMaskQualityRecipe,
+    *,
+    bound_extra_inputs: tuple[str, ...] = (),
 ) -> SubjectMaskQualityRecipe:
-    """Refuse recipes the persisted quality grammar cannot yet record."""
+    """Refuse a recipe unless the caller binds exactly its extra inputs.
 
-    if not recipe.persisted_publication_supported:
+    ``bound_extra_inputs`` names the extra sources the calling persisted path
+    has bound under a versioned grammar (for example the raw member's
+    ``eyes_union`` foreground).  A recipe needing nothing extra is admitted
+    only when nothing extra is bound, so the existing grammar never records a
+    second source it does not declare.
+    """
+
+    bound = tuple(str(value) for value in bound_extra_inputs)
+    unknown = sorted(set(bound) - SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS)
+    if unknown:
+        raise ValueError(
+            f"Persisted subject-mask quality paths cannot bind extra inputs {unknown!r}."
+        )
+    if set(recipe.required_extra_inputs) != set(bound):
+        missing = sorted(set(recipe.required_extra_inputs) - set(bound))
+        if missing:
+            raise ValueError(
+                f"Subject-mask quality recipe {recipe.profile_id!r} version "
+                f"{recipe.profile_version} needs {missing!r}; the persisted "
+                "quality manifest, partition receipt and publication do not yet "
+                "bind that input on this path."
+            )
         raise ValueError(
             f"Subject-mask quality recipe {recipe.profile_id!r} version "
-            f"{recipe.profile_version} needs {list(recipe.required_extra_inputs)!r}, "
-            "which the persisted quality manifest, partition receipt and "
-            "publication do not yet bind."
+            f"{recipe.profile_version} does not use the bound extra inputs "
+            f"{sorted(set(bound) - set(recipe.required_extra_inputs))!r}."
         )
     return recipe
 
 
+def subject_mask_quality_recipe_names() -> tuple[str, ...]:
+    """Selectable recipe names (each registered profile id), default first."""
+
+    default = default_subject_mask_quality_recipe().profile_id
+    others = sorted(
+        {recipe.profile_id for recipe in SUBJECT_MASK_QUALITY_RECIPES.values()}
+        - {default}
+    )
+    return (default, *others)
+
+
+def subject_mask_quality_recipe_by_name(name: object) -> SubjectMaskQualityRecipe:
+    """Resolve one selectable recipe name to its unique registered recipe."""
+
+    resolved = str(name).strip()
+    matches = [
+        recipe
+        for recipe in SUBJECT_MASK_QUALITY_RECIPES.values()
+        if recipe.profile_id == resolved
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Unknown subject-mask quality recipe {resolved!r}; expected one of "
+            f"{list(subject_mask_quality_recipe_names())!r}."
+        )
+    return matches[0]
+
+
 __all__ = [
     "SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY",
+    "SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS",
     "SUBJECT_MASK_QUALITY_RECIPES",
     "SUBJECT_V1_LR_QUALITY_RECIPE",
     "SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE",
@@ -171,5 +230,7 @@ __all__ = [
     "default_subject_mask_quality_recipe",
     "require_persisted_quality_recipe",
     "resolve_subject_mask_quality_recipe",
+    "subject_mask_quality_recipe_by_name",
     "subject_mask_quality_recipe_for_policy",
+    "subject_mask_quality_recipe_names",
 ]

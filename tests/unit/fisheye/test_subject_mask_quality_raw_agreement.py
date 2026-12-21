@@ -882,8 +882,8 @@ def test_persisted_paths_refuse_the_raw_agreement_recipe(tmp_path: Path) -> None
         raw_agreement_quality_profile_for_policy(policy).as_manifest()
     )
     manifest["payload_digest"] = canonical_json_sha256(manifest["payload"])
-    # Stage 3 owns a persisted policy grammar for this recipe; today the
-    # existing parser refuses it.
-    assert "Subject-mask quality policy has an unexpected field set." in (
+    # The raw-agreement policy now has its own persisted parser, but a v2
+    # manifest binds no raw source, so the recipe is refused there.
+    assert "subject-mask quality profile differs from policy builder" in (
         validate_subject_mask_quality_run_manifest(manifest)
     )

@@ -50,6 +50,7 @@ from fisheye.shared.zarr.subject_mask_cache_publication import (
     validate_subject_mask_cache_run_manifest,
 )
 from fisheye.shared.zarr.subject_mask_quality_manifest import (
+    SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
     validate_receipt_bound_subject_mask_quality_publication,
     validate_subject_mask_quality_publication,
@@ -57,6 +58,10 @@ from fisheye.shared.zarr.subject_mask_quality_manifest import (
 )
 from fisheye.shared.zarr.subject_mask_quality_publication import (
     subject_mask_quality_metadata_declaration_maps,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_source import (
+    build_subject_mask_quality_raw_source_reference,
+    quality_raw_source_from_manifest,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -83,6 +88,16 @@ SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE = "run_manifest"
 SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_ID = "palette.subject_mask.bundle_manifest"
 SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_VERSION = 4
 SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS = (1, 2, 3, 4)
+# A bundle whose quality member binds the raw member (raw-agreement recipe,
+# quality manifest v4).  Its cross-binding additionally proves that the
+# quality run's raw reference is the bundle's own raw member and the refined
+# member's raw core.  Versions 1-4 keep their exact cross-binding bytes and
+# refuse a raw-bound quality member.
+SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION = 5
+_ALL_SUPPORTED_BUNDLE_VERSIONS = (
+    *SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS,
+    SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION,
+)
 SUBJECT_MASK_BUNDLE_PUBLICATION_SCHEMA_ID = "palette.subject_mask.bundle_publication"
 SUBJECT_MASK_BUNDLE_PUBLICATION_SCHEMA_VERSION = 1
 SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR = "subject_mask_authority"
@@ -138,9 +153,78 @@ _COORDINATE_CORE_MANIFEST_VERSIONS = {
 def _member_specs_for_version(version: int) -> Mapping[str, tuple[str, str]]:
     if version in (1, 2):
         return _MEMBER_SPECS
-    if version in (3, 4):
+    if version in (3, 4, SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION):
         return _V3_MEMBER_SPECS
     raise ValueError(f"Unsupported subject-mask bundle schema version: {version}.")
+
+
+def _quality_is_raw_bound(quality_manifest: Mapping[str, Any]) -> bool:
+    return (
+        quality_manifest.get("schema_version")
+        == SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    )
+
+
+def _quality_raw_cross_binding(
+    *,
+    raw_manifest: Mapping[str, Any],
+    refined_manifest: Mapping[str, Any],
+    quality_manifest: Mapping[str, Any],
+) -> dict[str, object]:
+    """Prove the quality run's raw reference is the bundle's raw member."""
+
+    quality_payload = quality_manifest.get("payload")
+    snapshot_value = (
+        quality_payload.get("source_raw_subject_mask_snapshot")
+        if isinstance(quality_payload, Mapping)
+        else None
+    )
+    if not isinstance(snapshot_value, Mapping):
+        raise ValueError("Raw-bound quality member lacks its raw-source binding.")
+    snapshot = quality_raw_source_from_manifest(snapshot_value)
+    raw_payload = raw_manifest.get("payload")
+    if (
+        not isinstance(raw_payload, Mapping)
+        or snapshot.run_name != raw_payload.get("run_id")
+        or snapshot.manifest_payload_digest != raw_manifest.get("payload_digest")
+        or snapshot.manifest_digest != canonical_json_sha256(raw_manifest)
+    ):
+        raise ValueError("Quality member binds another raw run than the bundle's.")
+    if (
+        build_subject_mask_quality_raw_source_reference(
+            raw_manifest, raw_channel=snapshot.raw_channel
+        )
+        != snapshot
+    ):
+        raise ValueError("Quality raw-source binding differs from the raw member.")
+    refined_payload = refined_manifest.get("payload")
+    dependencies = (
+        refined_payload.get("coordinate_dependencies")
+        if isinstance(refined_payload, Mapping)
+        else None
+    )
+    document = dependencies.get("document") if isinstance(dependencies, Mapping) else None
+    refined_raw_core = document.get("raw_core") if isinstance(document, Mapping) else None
+    if refined_raw_core is not None and (
+        not isinstance(refined_raw_core, Mapping)
+        or refined_raw_core.get("run_id") != snapshot.run_name
+        or refined_raw_core.get("manifest_payload_digest")
+        != snapshot.manifest_payload_digest
+    ):
+        raise ValueError("Quality raw source differs from the refined member's raw core.")
+    return {
+        "raw_run_id": snapshot.run_name,
+        "raw_manifest_payload_digest": snapshot.manifest_payload_digest,
+        "raw_manifest_document_digest": snapshot.manifest_digest,
+        "raw_source_snapshot_digest": canonical_json_sha256(snapshot.as_manifest()),
+        "raw_channel": snapshot.raw_channel,
+        "probability_encoding": snapshot.probability_encoding,
+        "threshold": snapshot.threshold,
+        "refined_raw_core_bound": refined_raw_core is not None,
+        "binding_policy": (
+            "quality_raw_snapshot_equals_bundle_raw_member_and_refined_raw_core_v1"
+        ),
+    }
 
 
 def _strict_json(path: Path) -> dict[str, Any]:
@@ -332,8 +416,16 @@ def _bundle_cross_binding(
     schema_version: int = SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_VERSION,
 ) -> dict[str, object]:
     version = int(schema_version)
-    if version not in SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS:
+    if version not in _ALL_SUPPORTED_BUNDLE_VERSIONS:
         raise ValueError(f"Unsupported subject-mask bundle schema version: {version}.")
+    raw_bound_bundle = (
+        version == SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION
+    )
+    if _quality_is_raw_bound(quality_manifest) != raw_bound_bundle:
+        raise ValueError(
+            "A raw-bound quality member requires bundle v5, and bundle v5 requires "
+            "a raw-bound quality member."
+        )
     raw_dimensions = dict(_manifest_dimensions(raw_manifest))
     refined_dimensions = dict(_manifest_dimensions(refined_manifest))
     raw_components = dict(_manifest_components(raw_manifest))
@@ -612,6 +704,12 @@ def _bundle_cross_binding(
                 expected_source_hashes["masks_roi"]
             )
         cross_binding["presentation_cache"] = presentation_binding
+    if raw_bound_bundle:
+        cross_binding["quality_raw_source"] = _quality_raw_cross_binding(
+            raw_manifest=raw_manifest,
+            refined_manifest=refined_manifest,
+            quality_manifest=quality_manifest,
+        )
     return cross_binding
 
 
@@ -731,8 +829,7 @@ def validate_subject_mask_bundle_manifest(
     raw_version = manifest.get("schema_version")
     if (
         manifest.get("schema_id") != SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_ID
-        or manifest.get("schema_version")
-        not in SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS
+        or manifest.get("schema_version") not in _ALL_SUPPORTED_BUNDLE_VERSIONS
         or manifest.get("digest_algorithm") != CANONICAL_JSON_DIGEST_ALGORITHM
         or not isinstance(payload, Mapping)
     ):
@@ -975,6 +1072,7 @@ SubjectMaskQualityMemberValidator = Callable[
         Mapping[str, Mapping[str, Any]],
         Mapping[str, Any],
         Mapping[str, Any],
+        Mapping[str, Any] | None,
     ],
     tuple[str, ...],
 ]
@@ -1067,12 +1165,23 @@ def _validate_persisted_members_with_quality_validator(
                 path: quality_run[path]
                 for path in SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths
             }
+            # A raw-bound quality run is validated against the bundle's own
+            # raw member manifest (metadata only); any other run gets None,
+            # exactly as before.
+            raw_source_manifest = None
+            if _quality_is_raw_bound(quality_manifest):
+                raw_source_manifest = zarr.open_group(
+                    str(archive / "subject_mask_runs" / raw_run_id),
+                    mode="r",
+                    use_consolidated=False,
+                ).attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
             quality_errors = quality_validator(
                 quality_manifest,
                 direct,
                 consolidated,
                 arrays,
                 refined_manifest,
+                raw_source_manifest,
             )
             if quality_run.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
                 quality_errors = (*quality_errors, "quality run is not complete")
@@ -1163,6 +1272,7 @@ def _validate_persisted_members(
         consolidated: Mapping[str, Mapping[str, Any]],
         arrays: Mapping[str, Any],
         source_manifest: Mapping[str, Any],
+        raw_source_manifest: Mapping[str, Any] | None,
     ) -> tuple[str, ...]:
         return validate_subject_mask_quality_publication(
             manifest,
@@ -1170,6 +1280,7 @@ def _validate_persisted_members(
             consolidated_metadata_declarations=consolidated,
             arrays=arrays,
             source_manifest=source_manifest,
+            raw_source_manifest=raw_source_manifest,
         )
 
     _validate_persisted_members_with_quality_validator(
@@ -1209,6 +1320,7 @@ def _validate_receipt_bound_persisted_members(
         consolidated: Mapping[str, Mapping[str, Any]],
         arrays: Mapping[str, Any],
         source_manifest: Mapping[str, Any],
+        raw_source_manifest: Mapping[str, Any] | None,
     ) -> tuple[str, ...]:
         return validate_receipt_bound_subject_mask_quality_publication(
             manifest,
@@ -1217,6 +1329,7 @@ def _validate_receipt_bound_persisted_members(
             consolidated_metadata_declarations=consolidated,
             arrays=arrays,
             source_manifest=source_manifest,
+            raw_source_manifest=raw_source_manifest,
         )
 
     _validate_persisted_members_with_quality_validator(
@@ -1348,6 +1461,14 @@ def publish_subject_mask_bundle_candidate(
         and local_manifests["presentation_cache"].get("schema_version") == 3
     ):
         bundle_schema_version = 4
+    if _quality_is_raw_bound(local_manifests["quality"]):
+        if cache_run_id is None:
+            raise ValueError(
+                "A raw-bound quality member requires the four-member bundle v5."
+            )
+        bundle_schema_version = (
+            SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION
+        )
     # Prove all cross-member identities before copying the first immutable
     # member into the destination archive.  A source-binding error therefore
     # cannot leave an otherwise-valid but unrelated imported cache orphan.
@@ -2012,6 +2133,7 @@ __all__ = [
     "SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_ID",
     "SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_VERSION",
     "SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS",
+    "SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION",
     "SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR",
     "activate_subject_mask_bundle",
     "build_subject_mask_bundle_manifest",
