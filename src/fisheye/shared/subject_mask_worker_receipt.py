@@ -274,6 +274,23 @@ def _validate_refined_worker_source_join(
         )
 
 
+def validate_refined_worker_binds_raw_worker(
+    refined_worker: Mapping[str, Any],
+    raw_worker: Mapping[str, Any],
+) -> None:
+    """Prove one refined worker was derived from exactly this raw worker.
+
+    ``refined_worker`` needs its ``global_row_interval`` and
+    ``scientific_identity``; ``raw_worker`` is one worker entry of a raw
+    recording assembly (``global_row_interval``, ``run_path``,
+    ``scientific_identity`` and ``worker_receipt``).  The same per-worker
+    join the recording assembly and the persisted producer join apply, for a
+    caller that must check one worker before the refined assembly exists.
+    """
+
+    _validate_refined_worker_source_join(refined_worker, raw_worker)
+
+
 def validate_recording_subject_mask_refined_source_join(
     *,
     raw_producer_evidence: Mapping[str, Any],
@@ -1536,4 +1553,5 @@ __all__ = [
     "validate_subject_mask_worker_semantic_receipt",
     "validate_recording_subject_mask_assembly_identity",
     "validate_recording_subject_mask_refined_source_join",
+    "validate_refined_worker_binds_raw_worker",
 ]

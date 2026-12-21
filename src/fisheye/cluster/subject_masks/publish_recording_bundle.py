@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import time
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -31,10 +32,15 @@ from fisheye.shared.subject_mask_attempt import (
 )
 from fisheye.shared.subject_mask_worker_receipt import (
     build_recording_subject_mask_source_receipt,
+    validate_recording_subject_mask_assembly_identity,
+    validate_refined_worker_binds_raw_worker,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_bundle_publication import (
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS,
     activate_subject_mask_bundle,
+    preflight_referenced_subject_mask_member,
     publish_subject_mask_bundle_candidate,
 )
 from fisheye.shared.zarr.subject_mask_core_publication import (
@@ -757,6 +763,187 @@ def _prebuilt_source_documents(
     return validated_manifest, validated_receipt
 
 
+REFERENCED_RAW_PREFLIGHT_POLICY = "referenced_raw_member_early_metadata_preflight_v1"
+
+
+def _refined_draft_worker(run: Any) -> dict[str, Any]:
+    """The row interval and scientific identity of one refined draft worker."""
+
+    science = run.attrs.get(_SCIENCE_ATTR)
+    if not isinstance(science, Mapping) or validate_subject_mask_scientific_identity(
+        science
+    ):
+        raise ValueError(f"{run.path} lacks a valid scientific identity.")
+    rows = np.asarray(run["source_crop_row_ids"][:], dtype=np.int64)
+    if rows.size == 0 or np.any(np.diff(rows) != 1):
+        raise ValueError(f"{run.path} crop rows are not one contiguous interval.")
+    return {
+        "global_row_interval": {
+            "start_row": int(rows[0]),
+            "stop_row": int(rows[-1]) + 1,
+        },
+        "scientific_identity": dict(science),
+    }
+
+
+def preflight_referenced_raw_member(
+    *,
+    analysis_zarr: Path,
+    draft_zarr: Path,
+    crop_run: str,
+    raw_draft_parent: str,
+    raw_draft_names: Sequence[str],
+    refined_draft_names: Sequence[str] | None,
+    reference_raw_member: str,
+    expected_manifest_payload_digest: str | None,
+    new_member_run_ids: Mapping[str, str],
+    bundle_id: str,
+) -> dict[str, Any]:
+    """Every check of a referenced raw member that needs no local work.
+
+    In order, reading only metadata, the raw member's JSON sidecar and the
+    refined drafts' attributes and crop row ids:
+
+    1. the archive raw member (``preflight_referenced_subject_mask_member``):
+       exists, complete, selector-ineligible and unselected, a coordinate
+       v4/v5 raw core, carries the expected manifest digest, passes
+       persisted-core validation, already belongs to a complete bundle of the
+       archive's recording, its files match its import receipt inventory, its
+       source-validation sidecar verifies; and the refined, quality, cache
+       and bundle names this publication will create do not exist yet;
+    2. the raw member is bound to this job's crop run and crop-v2 manifest;
+    3. the sidecar's producer evidence is the producer identity the raw
+       manifest binds and validates as a current recording assembly;
+    4. the raw drafts the caller names are exactly that assembly's workers;
+    5. every refined draft worker (the clip packages' refined runs) was
+       finalized from the raw worker of that assembly covering the same rows,
+       and together they cover every raw worker exactly once.
+
+    ``draft_zarr`` supplies the crop run and the refined drafts.  A caller
+    that has no refined drafts yet (the receipt-composed publisher, before it
+    extracts its clip packages) passes ``refined_draft_names=None`` to run
+    checks 1-4 only; the recording publisher then runs all five.
+
+    Returns the raw manifest and sidecar the publication then uses in place
+    of a locally materialized raw member.
+    """
+
+    started = time.perf_counter()
+    target = analysis_zarr.expanduser().resolve()
+    member = preflight_referenced_subject_mask_member(
+        target,
+        run_id=reference_raw_member,
+        expected_manifest_payload_digest=expected_manifest_payload_digest,
+        new_member_run_ids=new_member_run_ids,
+        bundle_id=bundle_id,
+    )
+    manifest = member["manifest"]
+    receipt = member["source_validation_receipt"]
+    label = f"Referenced raw member {member['run_path']}"
+    payload = manifest["payload"]  # type: ignore[index]
+    draft = open_zarr_root(draft_zarr.expanduser().resolve(), mode="r")
+    crop = draft[f"crop_runs/{crop_run}"]
+    crop_manifest = crop.attrs.get(CROP_RUN_MANIFEST_ATTRIBUTE)
+    dependencies = payload.get("coordinate_dependencies")
+    document = (
+        dependencies.get("document") if isinstance(dependencies, Mapping) else None
+    )
+    raw_crop = document.get("crop") if isinstance(document, Mapping) else None
+    if (
+        not isinstance(crop_manifest, Mapping)
+        or not isinstance(raw_crop, Mapping)
+        or raw_crop.get("run_path") != f"crop_runs/{crop_run}"
+        or raw_crop.get("manifest_payload_digest")
+        != crop_manifest.get("payload_digest")
+    ):
+        raise RuntimeError(
+            f"{label} is bound to another crop run or crop manifest than "
+            f"crop_runs/{crop_run}."
+        )
+    source = payload["source"]
+    evidence = receipt["payload"].get("producer_evidence")  # type: ignore[index]
+    producer = source["manifest"]["payload"].get("producer_identity")
+    if (
+        not isinstance(evidence, Mapping)
+        or not isinstance(producer, Mapping)
+        or canonical_json_sha256(evidence) != producer.get("digest")
+    ):
+        raise RuntimeError(
+            f"{label} sidecar producer evidence differs from the producer "
+            "identity its manifest binds."
+        )
+    dimensions = payload["logical_schema"]["dimensions"]
+    try:
+        validated = validate_recording_subject_mask_assembly_identity(
+            evidence,
+            kind="raw_probability_uint8",
+            stage_kind="raw_subject_mask",
+            source_run_path=str(source["run_path"]),
+            n_rois=int(dimensions["n_rois"]),
+            n_frames=int(dimensions["n_frames"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"{label} producer evidence is not a valid recording assembly: {exc}"
+        ) from exc
+    raw_workers = list(validated["workers"])
+    worker_paths = [str(worker["run_path"]) for worker in raw_workers]
+    named = sorted(f"{raw_draft_parent}/{name}" for name in raw_draft_names)
+    if named != sorted(worker_paths):
+        raise RuntimeError(
+            f"{label} was assembled from workers {sorted(worker_paths)!r}, not "
+            f"the raw drafts named {named!r}."
+        )
+    by_interval = {
+        (
+            int(worker["global_row_interval"]["start_row"]),
+            int(worker["global_row_interval"]["stop_row"]),
+        ): worker
+        for worker in raw_workers
+    }
+    matched: set[tuple[int, int]] = set()
+    for name in refined_draft_names or ():
+        run = draft[f"refined_subject_masks_runs/{name}"]
+        refined_worker = _refined_draft_worker(run)
+        interval = (
+            refined_worker["global_row_interval"]["start_row"],
+            refined_worker["global_row_interval"]["stop_row"],
+        )
+        raw_worker = by_interval.get(interval)
+        if raw_worker is None or interval in matched:
+            raise RuntimeError(
+                f"Refined draft {name!r} covers rows {list(interval)}, which no "
+                f"single worker of {label} covers."
+            )
+        try:
+            validate_refined_worker_binds_raw_worker(refined_worker, raw_worker)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Refined draft {name!r} was not finalized from {label}: {exc}"
+            ) from exc
+        matched.add(interval)
+    if refined_draft_names is not None and matched != set(by_interval):
+        raise RuntimeError(
+            f"The refined drafts do not cover every worker of {label}."
+        )
+    return {
+        "policy": REFERENCED_RAW_PREFLIGHT_POLICY,
+        "recording_identity": member["recording_identity"],
+        "raw_run_id": member["run_id"],
+        "raw_run_path": member["run_path"],
+        "manifest": manifest,
+        "manifest_payload_digest": member["manifest_payload_digest"],
+        "logical_content_digest": member["logical_content_digest"],
+        "owner_bundle_ids": list(member["owner_bundle_ids"]),  # type: ignore[call-overload]
+        "physical_verification": member["physical_verification"],
+        "source_validation_receipt": receipt,
+        "source_run_path": str(source["run_path"]),
+        "raw_worker_count": len(raw_workers),
+        "refined_drafts_checked": refined_draft_names is not None,
+        "elapsed_seconds": float(time.perf_counter() - started),
+    }
+
+
 def publish_recording_subject_mask_bundle(
     *,
     analysis_zarr: Path,
@@ -766,7 +953,7 @@ def publish_recording_subject_mask_bundle(
     raw_draft_run: str,
     raw_draft_runs: Sequence[str] | None = None,
     refined_draft_run: str,
-    raw_run: str,
+    raw_run: str | None = None,
     refined_run: str,
     quality_run: str,
     bundle_id: str,
@@ -796,7 +983,29 @@ def publish_recording_subject_mask_bundle(
     expected_work_units: Sequence[Mapping[str, Any]] | None = None,
     copy_backend: str = "python",
     quality_recipe: str | None = None,
+    reference_raw_member: str | None = None,
+    reference_raw_manifest_payload_digest: str | None = None,
+    referenced_raw_content_verification: str = (
+        SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED
+    ),
 ) -> dict[str, object]:
+    """Publish one inactive recording subject-mask bundle.
+
+    ``reference_raw_member`` (reference mode) names a raw member already
+    published in ``analysis_zarr`` as a member of a complete bundle of the
+    same recording.  The bundle then references that member (bundle manifest
+    v6) instead of importing a freshly materialized raw copy: no raw core is
+    assembled or written locally, its manifest and source-validation sidecar
+    are read from the archive, and a quality recipe that reads raw reads the
+    archive member.  Every check that needs no local work
+    (``preflight_referenced_raw_member``) runs before anything is written.
+    ``reference_raw_manifest_payload_digest`` optionally pins the member's
+    manifest payload digest; ``referenced_raw_content_verification`` is
+    passed to the bundle publisher (default: every array decoded and
+    rehashed).  Without ``reference_raw_member`` behaviour is unchanged and
+    ``raw_run`` is required.
+    """
+
     # Resolve the opt-in quality recipe before any work.  ``None`` (or the
     # default recipe named explicitly) keeps every existing call and byte.
     quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
@@ -839,9 +1048,77 @@ def publish_recording_subject_mask_bundle(
         raise ValueError(
             "Worker sampled-contour receipts require their exact producer commit."
         )
+    reference: dict[str, Any] | None = None
+    if reference_raw_member is None:
+        if raw_run is None:
+            raise ValueError("raw_run is required unless a raw member is referenced.")
+        if reference_raw_manifest_payload_digest is not None:
+            raise ValueError(
+                "reference_raw_manifest_payload_digest requires reference_raw_member."
+            )
+    else:
+        if raw_run is not None and raw_run != reference_raw_member:
+            raise ValueError(
+                "A referenced raw member is the bundle's raw run; raw_run must be "
+                "omitted or equal reference_raw_member."
+            )
+        raw_run = reference_raw_member
+        if cache_run is None:
+            raise ValueError(
+                "A referenced raw member requires --cache-run (bundle v6 has four "
+                "members)."
+            )
+        if str(coordinate_contract_policy).strip() != "require_crop_v2":
+            raise ValueError(
+                "A referenced raw member requires the crop-v2 coordinate contract."
+            )
+        if raw_final_layout_unit_packages:
+            raise ValueError(
+                "A referenced raw member is not materialized; raw final-layout "
+                "packages must not be supplied."
+            )
+        if (
+            referenced_raw_content_verification
+            not in SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS
+        ):
+            raise ValueError(
+                "referenced_raw_content_verification must be one of "
+                f"{list(SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS)}."
+            )
     target = analysis_zarr.expanduser().resolve()
     draft_path = draft_zarr.expanduser().resolve()
     output = local_output_root.expanduser().resolve()
+    if reference_raw_member is not None:
+        # Before any local output: everything about the referenced raw member
+        # and the refined drafts' raw binding that needs no local work.
+        reference = preflight_referenced_raw_member(
+            analysis_zarr=target,
+            draft_zarr=draft_path,
+            crop_run=crop_run,
+            raw_draft_parent=raw_draft_parent,
+            raw_draft_names=tuple(
+                dict.fromkeys(
+                    str(value)
+                    for value in (raw_draft_runs or (raw_draft_run,))
+                    if str(value).strip()
+                )
+            ),
+            refined_draft_names=tuple(
+                dict.fromkeys(
+                    str(value)
+                    for value in (refined_draft_runs or (refined_draft_run,))
+                    if str(value).strip()
+                )
+            ),
+            reference_raw_member=reference_raw_member,
+            expected_manifest_payload_digest=reference_raw_manifest_payload_digest,
+            new_member_run_ids={
+                "refined": refined_run,
+                "quality": quality_run,
+                "presentation_cache": str(cache_run),
+            },
+            bundle_id=bundle_id,
+        )
     output.mkdir(parents=True, exist_ok=True)
     draft = open_zarr_root(draft_path, mode="r")
     crop = draft[f"crop_runs/{crop_run}"]
@@ -881,8 +1158,9 @@ def publish_recording_subject_mask_bundle(
     )
     if not raw_names:
         raise ValueError("At least one raw draft run is required.")
-    raw_drafts = [draft[f"{raw_draft_parent}/{name}"] for name in raw_names]
-    raw_draft = raw_drafts[0]
+    if reference is None:
+        raw_drafts = [draft[f"{raw_draft_parent}/{name}"] for name in raw_names]
+        raw_draft = raw_drafts[0]
     refined_names = tuple(
         dict.fromkeys(
             str(value)
@@ -904,31 +1182,41 @@ def publish_recording_subject_mask_bundle(
     crop_frames = np.asarray(
         source_crop_arrays["source_acquisition_frame_index"][:], dtype=np.int64
     )
-    raw_labels = tuple(str(value) for value in raw_draft.attrs["mask_labels"])
+    raw_labels = (
+        tuple(str(value) for value in raw_draft.attrs["mask_labels"])
+        if reference is None
+        else tuple(
+            str(value)
+            for value in reference["manifest"]["payload"]["logical_schema"][
+                "components"
+            ]["labels"]
+        )
+    )
     refined_labels = tuple(str(value) for value in refined_draft.attrs["mask_labels"])
     raw_components = SubjectMaskComponentRegistry(raw_labels)
     refined_components = SubjectMaskComponentRegistry(refined_labels)
-    if len(raw_drafts) == 1:
-        raw_arrays = _raw_arrays(
-            raw_draft,
-            crop,
-            n_frames=n_frames,
-            source_crop_arrays=source_crop_arrays,
-        )
-        raw_workers = [_worker_evidence(draft_path, raw_draft)]
-        raw_source_path = f"{raw_draft_parent}/{raw_names[0]}"
-    else:
-        if raw_draft_parent != "subject_mask_shard_runs":
-            raise ValueError("Multiple raw drafts must be immutable shard runs.")
-        raw_arrays, raw_workers = _raw_shard_collection(
-            raw_drafts,
-            crop,
-            n_frames=n_frames,
-            archive=draft_path,
-            source_crop_arrays=source_crop_arrays,
-            crop_frames=crop_frames,
-        )
-        raw_source_path = f"subject_mask_shard_collections/{raw_run}"
+    if reference is None:
+        if len(raw_drafts) == 1:
+            raw_arrays = _raw_arrays(
+                raw_draft,
+                crop,
+                n_frames=n_frames,
+                source_crop_arrays=source_crop_arrays,
+            )
+            raw_workers = [_worker_evidence(draft_path, raw_draft)]
+            raw_source_path = f"{raw_draft_parent}/{raw_names[0]}"
+        else:
+            if raw_draft_parent != "subject_mask_shard_runs":
+                raise ValueError("Multiple raw drafts must be immutable shard runs.")
+            raw_arrays, raw_workers = _raw_shard_collection(
+                raw_drafts,
+                crop,
+                n_frames=n_frames,
+                archive=draft_path,
+                source_crop_arrays=source_crop_arrays,
+                crop_frames=crop_frames,
+            )
+            raw_source_path = f"subject_mask_shard_collections/{raw_run}"
     if len(refined_drafts) == 1:
         refined_arrays = _refined_arrays(
             refined_draft,
@@ -966,13 +1254,27 @@ def publish_recording_subject_mask_bundle(
             refined_drafts,
             labels=refined_labels,
         )
-    raw_dimensions = SubjectMaskDimensions(
-        n_frames=n_frames,
-        n_rois=int(raw_arrays["mask_probs_roi"].shape[0]),
-        n_channels=int(raw_arrays["mask_probs_roi"].shape[1]),
-        roi_height=int(raw_arrays["mask_probs_roi"].shape[2]),
-        roi_width=int(raw_arrays["mask_probs_roi"].shape[3]),
-    )
+    if reference is None:
+        raw_dimensions = SubjectMaskDimensions(
+            n_frames=n_frames,
+            n_rois=int(raw_arrays["mask_probs_roi"].shape[0]),
+            n_channels=int(raw_arrays["mask_probs_roi"].shape[1]),
+            roi_height=int(raw_arrays["mask_probs_roi"].shape[2]),
+            roi_width=int(raw_arrays["mask_probs_roi"].shape[3]),
+        )
+    else:
+        # The referenced member's own dimensions; its frame domain must be
+        # this crop's.
+        referenced_dimensions = reference["manifest"]["payload"]["logical_schema"][
+            "dimensions"
+        ]
+        raw_dimensions = SubjectMaskDimensions(
+            n_frames=int(referenced_dimensions["n_frames"]),
+            n_rois=int(referenced_dimensions["n_rois"]),
+            n_channels=int(referenced_dimensions["n_channels"]),
+            roi_height=int(referenced_dimensions["roi_height"]),
+            roi_width=int(referenced_dimensions["roi_width"]),
+        )
     refined_dimensions = SubjectMaskDimensions(
         n_frames=n_frames,
         n_rois=int(refined_arrays["masks_roi"].shape[0]),
@@ -986,79 +1288,89 @@ def publish_recording_subject_mask_bundle(
                 "Raw and refined subject-mask row/pixel domains differ for "
                 f"{name!r}."
             )
-    threshold = float(raw_draft.attrs.get("mask_probability_threshold", 0.5))
-    raw_documents = _prebuilt_source_documents(
-        draft_path,
-        raw_draft,
-        kind="raw_probability_uint8",
-        source_run_path=raw_source_path,
-        schema=RAW_SUBJECT_MASK_UINT8_SCHEMA_V1,
-        arrays=raw_arrays,
-        dimensions=raw_dimensions,
-        components=raw_components,
-        threshold=threshold,
-    )
-    raw_source_manifest, raw_receipt = raw_documents or (
-        build_recording_subject_mask_source_receipt(
+    if reference is None:
+        threshold = float(raw_draft.attrs.get("mask_probability_threshold", 0.5))
+        raw_documents = _prebuilt_source_documents(
+            draft_path,
+            raw_draft,
             kind="raw_probability_uint8",
-            stage_kind="raw_subject_mask",
             source_run_path=raw_source_path,
             schema=RAW_SUBJECT_MASK_UINT8_SCHEMA_V1,
             arrays=raw_arrays,
             dimensions=raw_dimensions,
             components=raw_components,
             threshold=threshold,
-            workers=raw_workers,
-            expected_work_units=expected_work_units,
         )
-    )
-    raw_coordinate_dependencies = (
-        build_subject_mask_core_coordinate_dependencies(
-            kind="raw_probability_uint8",
-            crop_run_path=f"crop_runs/{crop_run}",
-            crop_manifest=crop_manifest,
-            source_crop_arrays=source_crop_arrays,
-            source_run_path=raw_source_path,
-            source_validation_receipt=raw_receipt,
-            n_rois=raw_dimensions.n_rois,
-            allow_signed_hybrid_crop_rebase=allow_signed_hybrid_crop_rebase,
-        )
-        if crop_manifest is not None
-        else None
-    )
-    raw_store = output / "raw.zarr"
-    raw_publication = publish_selector_ineligible_subject_mask_core_snapshot(
-        raw_arrays,
-        source_crop_arrays=source_crop_arrays,
-        source_manifest=raw_source_manifest,
-        n_frames=n_frames,
-        components=raw_components,
-        destination=raw_store,
-        run_id=raw_run,
-        kind="raw_probability_uint8",
-        source_run_path=raw_source_path,
-        source_attributes=(
-            _strict_attrs(
-                raw_draft.attrs,
-                (
-                    "mask_labels",
-                    _SCIENCE_ATTR,
-                    _ATTEMPT_ATTR,
-                    _WORKER_RECEIPT_ATTR,
-                ),
+        raw_source_manifest, raw_receipt = raw_documents or (
+            build_recording_subject_mask_source_receipt(
+                kind="raw_probability_uint8",
+                stage_kind="raw_subject_mask",
+                source_run_path=raw_source_path,
+                schema=RAW_SUBJECT_MASK_UINT8_SCHEMA_V1,
+                arrays=raw_arrays,
+                dimensions=raw_dimensions,
+                components=raw_components,
+                threshold=threshold,
+                workers=raw_workers,
+                expected_work_units=expected_work_units,
             )
-            if len(raw_drafts) == 1
-            else {"mask_labels": list(raw_labels)}
-        ),
-        threshold=threshold,
-        validation_mode=resolved_core_validation_mode,
-        source_validation_receipt=raw_receipt,
-        coordinate_dependencies=raw_coordinate_dependencies,
-        created_by="publish_recording_subject_mask_bundle",
-        physical_unit_workers=core_physical_unit_workers,
-        final_layout_unit_packages=tuple(raw_final_layout_unit_packages or ()),
-        require_complete_final_layout_units=require_complete_final_layout_units,
-    )
+        )
+        raw_coordinate_dependencies = (
+            build_subject_mask_core_coordinate_dependencies(
+                kind="raw_probability_uint8",
+                crop_run_path=f"crop_runs/{crop_run}",
+                crop_manifest=crop_manifest,
+                source_crop_arrays=source_crop_arrays,
+                source_run_path=raw_source_path,
+                source_validation_receipt=raw_receipt,
+                n_rois=raw_dimensions.n_rois,
+                allow_signed_hybrid_crop_rebase=allow_signed_hybrid_crop_rebase,
+            )
+            if crop_manifest is not None
+            else None
+        )
+        raw_store: Path | None = output / "raw.zarr"
+        raw_publication = publish_selector_ineligible_subject_mask_core_snapshot(
+            raw_arrays,
+            source_crop_arrays=source_crop_arrays,
+            source_manifest=raw_source_manifest,
+            n_frames=n_frames,
+            components=raw_components,
+            destination=raw_store,
+            run_id=raw_run,
+            kind="raw_probability_uint8",
+            source_run_path=raw_source_path,
+            source_attributes=(
+                _strict_attrs(
+                    raw_draft.attrs,
+                    (
+                        "mask_labels",
+                        _SCIENCE_ATTR,
+                        _ATTEMPT_ATTR,
+                        _WORKER_RECEIPT_ATTR,
+                    ),
+                )
+                if len(raw_drafts) == 1
+                else {"mask_labels": list(raw_labels)}
+            ),
+            threshold=threshold,
+            validation_mode=resolved_core_validation_mode,
+            source_validation_receipt=raw_receipt,
+            coordinate_dependencies=raw_coordinate_dependencies,
+            created_by="publish_recording_subject_mask_bundle",
+            physical_unit_workers=core_physical_unit_workers,
+            final_layout_unit_packages=tuple(raw_final_layout_unit_packages or ()),
+            require_complete_final_layout_units=require_complete_final_layout_units,
+        )
+        raw_manifest = raw_publication.manifest
+    else:
+        # Reference mode: nothing raw is assembled, validated or written
+        # locally.  The archive member's manifest and its verified
+        # source-validation sidecar take the place of the local snapshot's.
+        raw_manifest = reference["manifest"]
+        raw_receipt = reference["source_validation_receipt"]
+        raw_source_path = reference["source_run_path"]
+        raw_store = None
     refined_documents = (
         _prebuilt_source_documents(
             draft_path,
@@ -1091,7 +1403,7 @@ def publish_recording_subject_mask_bundle(
             ),
             assembly_context={
                 "source_raw_publication_manifest_digest": (
-                    raw_publication.manifest["payload_digest"]
+                    raw_manifest["payload_digest"]
                 )
             },
             expected_work_units=expected_work_units,
@@ -1108,7 +1420,7 @@ def publish_recording_subject_mask_bundle(
             source_run_path=refined_source_path,
             source_validation_receipt=refined_receipt,
             n_rois=refined_dimensions.n_rois,
-            raw_core_manifest=raw_publication.manifest,
+            raw_core_manifest=raw_manifest,
             allow_signed_hybrid_crop_rebase=allow_signed_hybrid_crop_rebase,
         )
         if crop_manifest is not None
@@ -1230,16 +1542,22 @@ def publish_recording_subject_mask_bundle(
     if selected_quality_recipe is not None:
         quality_recipe_kwargs["policy"] = selected_quality_recipe.default_policy()
     if quality_raw_bound:
-        raw_published_run = open_zarr_root(raw_store, mode="r")[
-            f"subject_mask_runs/{raw_run}"
-        ]
+        # The raw member the bundle will bind: the local snapshot, or in
+        # reference mode the archive member itself (read-only, direct
+        # metadata; a complete immutable member), through the same
+        # raw-source arrays and manifest the recipe's raw binding checks.
+        raw_published_run = (
+            open_zarr_root(raw_store, mode="r")[f"subject_mask_runs/{raw_run}"]
+            if raw_store is not None
+            else open_zarr_root(target, mode="r")[f"subject_mask_runs/{raw_run}"]
+        )
         quality_recipe_kwargs.update(
             {
                 "raw_source_arrays": {
                     path: raw_published_run[path]
                     for path in SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS
                 },
-                "raw_source_manifest": raw_publication.manifest,
+                "raw_source_manifest": raw_manifest,
             }
         )
     quality_publication = publish_selector_ineligible_subject_mask_quality_snapshot(
@@ -1291,11 +1609,16 @@ def publish_recording_subject_mask_bundle(
     recording_identity = str(
         open_zarr_root(target, mode="r").attrs.get("recording_id") or ""
     )
+    if reference is not None and reference["recording_identity"] != recording_identity:
+        raise RuntimeError(
+            "The archive recording identity changed during reference-mode "
+            "publication."
+        )
     bundle = publish_subject_mask_bundle_candidate(
         analysis_zarr=target,
         recording_identity=recording_identity,
         raw_snapshot_root=raw_store,
-        raw_run_id=raw_run,
+        raw_run_id=str(raw_run),
         refined_snapshot_root=refined_store,
         refined_run_id=refined_run,
         quality_snapshot_root=quality_store,
@@ -1306,18 +1629,29 @@ def publish_recording_subject_mask_bundle(
             cache_publication.run_id if cache_publication is not None else None
         ),
         copy_backend=copy_backend,
+        # Passed only in reference mode so the default call is unchanged.
+        **(
+            {
+                "referenced_members": {"raw": reference["manifest_payload_digest"]},
+                "referenced_member_content_verification": (
+                    referenced_raw_content_verification
+                ),
+            }
+            if reference is not None
+            else {}
+        ),
     )
     authority = (
         activate_subject_mask_bundle(analysis_zarr=target, bundle_id=bundle_id)
         if activate
         else None
     )
-    return {
+    result: dict[str, object] = {
         "status": "complete",
         "recording_identity": recording_identity,
         "n_frames": n_frames,
         "n_rois": raw_dimensions.n_rois,
-        "raw_manifest_digest": raw_publication.manifest["payload_digest"],
+        "raw_manifest_digest": raw_manifest["payload_digest"],
         "refined_manifest_digest": refined_publication.manifest["payload_digest"],
         "quality_manifest_digest": quality_publication.manifest["payload_digest"],
         "cache_manifest_digest": (
@@ -1343,13 +1677,17 @@ def publish_recording_subject_mask_bundle(
                 if int(core_physical_unit_workers) == 1
                 else "bounded_threaded_disjoint_whole_physical_row_bands_v1"
             ),
-            "raw_same_layout_stored_unit_copies": dict(
-                raw_publication.same_layout_stored_unit_copies or {}
+            "raw_same_layout_stored_unit_copies": (
+                dict(raw_publication.same_layout_stored_unit_copies or {})
+                if reference is None
+                else None
             ),
             "refined_same_layout_stored_unit_copies": dict(
                 refined_publication.same_layout_stored_unit_copies or {}
             ),
-            "raw_phase_seconds": dict(raw_publication.phase_seconds),
+            "raw_phase_seconds": (
+                dict(raw_publication.phase_seconds) if reference is None else None
+            ),
             "refined_phase_seconds": dict(refined_publication.phase_seconds),
             "quality_phase_seconds": dict(quality_publication.phase_seconds),
             "quality_source_mode": (
@@ -1371,10 +1709,14 @@ def publish_recording_subject_mask_bundle(
                 if cache_publication is not None
                 else {}
             ),
-            "raw_final_layout_unit_adoption": dict(
-                open_zarr_root(raw_store, mode="r")[
-                    f"subject_mask_runs/{raw_run}"
-                ].attrs["final_layout_unit_adoption"]
+            "raw_final_layout_unit_adoption": (
+                dict(
+                    open_zarr_root(raw_store, mode="r")[
+                        f"subject_mask_runs/{raw_run}"
+                    ].attrs["final_layout_unit_adoption"]
+                )
+                if raw_store is not None
+                else None
             ),
             "refined_final_layout_unit_adoption": dict(
                 open_zarr_root(refined_store, mode="r")[
@@ -1385,6 +1727,29 @@ def publish_recording_subject_mask_bundle(
         "bundle": bundle,
         "authority": authority,
     }
+    if reference is not None:
+        # Present only in reference mode: the raw member was referenced, not
+        # materialized or imported, and which complete bundles vouched for it.
+        result["raw_member_acquisition"] = "referenced"
+        result["raw_reference"] = {
+            "policy": reference["policy"],
+            "raw_run_id": reference["raw_run_id"],
+            "raw_run_path": reference["raw_run_path"],
+            "manifest_payload_digest": reference["manifest_payload_digest"],
+            "logical_content_digest": reference["logical_content_digest"],
+            "source_run_path": reference["source_run_path"],
+            "owner_bundle_ids": list(reference["owner_bundle_ids"]),
+            "raw_worker_count": reference["raw_worker_count"],
+            "physical_verification": dict(reference["physical_verification"]),
+            "content_verification": referenced_raw_content_verification,
+            "manifest_digest_pinned_by_caller": (
+                reference_raw_manifest_payload_digest is not None
+            ),
+            "preflight_seconds": reference["elapsed_seconds"],
+            "local_raw_materialized": False,
+            "raw_imported": False,
+        }
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1399,7 +1764,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--raw-draft-run", action="append", required=True)
     parser.add_argument("--refined-draft-run", action="append", required=True)
-    parser.add_argument("--raw-run", required=True)
+    parser.add_argument(
+        "--raw-run",
+        help=(
+            "Raw member run id to materialize and import. Required unless "
+            "--reference-raw-member is given (then omit it or repeat that id)."
+        ),
+    )
     parser.add_argument("--refined-run", required=True)
     parser.add_argument("--quality-run", required=True)
     parser.add_argument(
@@ -1552,6 +1923,34 @@ def _build_parser() -> argparse.ArgumentParser:
         default="python",
         help="Atomic bundle-member transfer backend (default: python).",
     )
+    parser.add_argument(
+        "--reference-raw-member",
+        metavar="RUN",
+        help=(
+            "Reference mode: bind the existing archive raw member "
+            "subject_mask_runs/RUN (a member of a complete bundle of this "
+            "recording) instead of materializing and importing raw; publishes "
+            "bundle manifest v6. Every metadata check runs before local work."
+        ),
+    )
+    parser.add_argument(
+        "--reference-raw-manifest-digest",
+        metavar="SHA256",
+        help=(
+            "Reference mode: refuse unless the referenced raw member's manifest "
+            "payload digest is exactly this value."
+        ),
+    )
+    parser.add_argument(
+        "--referenced-raw-content-verification",
+        choices=SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS,
+        default=SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+        help=(
+            "Reference mode: decode and rehash every array of the referenced "
+            "raw member before import (default), or compare its bounded "
+            "samples only; the bundle manifest records which."
+        ),
+    )
     parser.add_argument("--activate", action="store_true")
     parser.add_argument("--json", action="store_true")
     return parser
@@ -1623,6 +2022,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.quality_recipe is not None
             else {}
         ),
+        **(
+            {
+                "reference_raw_member": args.reference_raw_member,
+                "reference_raw_manifest_payload_digest": (
+                    args.reference_raw_manifest_digest
+                ),
+                "referenced_raw_content_verification": (
+                    args.referenced_raw_content_verification
+                ),
+            }
+            if args.reference_raw_member is not None
+            or args.reference_raw_manifest_digest is not None
+            else {}
+        ),
     )
     print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
     return 0
@@ -1632,4 +2045,9 @@ if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
 
 
-__all__ = ["main", "publish_recording_subject_mask_bundle"]
+__all__ = [
+    "REFERENCED_RAW_PREFLIGHT_POLICY",
+    "main",
+    "preflight_referenced_raw_member",
+    "publish_recording_subject_mask_bundle",
+]

@@ -1936,6 +1936,134 @@ def _require_referenceable_member(
     return manifest, containing, verification
 
 
+def preflight_referenced_subject_mask_member(
+    analysis_zarr: Path,
+    *,
+    run_id: str,
+    role: str = "raw",
+    expected_manifest_payload_digest: str | None = None,
+    new_member_run_ids: Mapping[str, str] | None = None,
+    bundle_id: str | None = None,
+) -> dict[str, object]:
+    """Metadata-level checks a referenced member must pass, for an early gate.
+
+    A caller that will publish a bundle referencing ``run_id`` runs this
+    before any local work so that a doomed job fails in seconds.  It applies
+    every pre-import check ``publish_subject_mask_bundle_candidate`` applies
+    to a referenced member except the decoded content scan (which needs every
+    array read, and which publication repeats): existence, completion,
+    selector state, coordinate-core version, kind and run id, the expected
+    manifest payload digest (the member's own digest when none is given),
+    persisted-core validation (exact metadata and bounded samples), that a
+    complete bundle of the archive's recording already binds it, and that its
+    files match the physical inventory its own import receipt recorded.  Its
+    source-validation sidecar is then read and verified against the manifest
+    binding.  ``new_member_run_ids`` (role to run id) and ``bundle_id`` name
+    the immutable targets the publication will create; any that already
+    exists is refused here as publication would refuse it after local work.
+
+    Nothing is written.  Publication repeats every check; this is not a
+    substitute for it.
+    """
+
+    if role not in SUBJECT_MASK_BUNDLE_REFERENCEABLE_ROLES:
+        raise ValueError(f"Only the raw member may be referenced, not {role!r}.")
+    archive = Path(analysis_zarr).expanduser().resolve()
+    if not archive.is_dir():
+        raise FileNotFoundError(f"Analysis Zarr not found: {archive}")
+    resolved_run = _require_run_id(run_id, name="run_id")
+    root = open_zarr_root(archive, mode="r")
+    identity = str(root.attrs.get("recording_id") or "").strip()
+    if not identity:
+        raise ValueError("Analysis Zarr root lacks its recording_id.")
+    family = _V3_MEMBER_SPECS[role][0]
+    digest = expected_manifest_payload_digest
+    if digest is None:
+        existing = (
+            root[f"{family}/{resolved_run}"].attrs.get(
+                SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE
+            )
+            if family in root and resolved_run in root[family]
+            else None
+        )
+        digest = (
+            str(existing.get("payload_digest") or "")
+            if isinstance(existing, Mapping)
+            else ""
+        )
+    elif not _is_sha256_text(digest):
+        raise ValueError(
+            f"Referenced {role} member needs its exact manifest payload digest."
+        )
+    manifest, containing, verification = _require_referenceable_member(
+        archive,
+        root,
+        role=role,
+        run_id=resolved_run,
+        expected_manifest_payload_digest=str(digest),
+        recording_identity=identity,
+        archive_root_metadata=_strict_json(archive / "zarr.json"),
+        content_verification=SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED,
+    )
+    del verification["content"]
+    try:
+        receipt = read_persisted_subject_mask_core_source_receipt(archive, manifest)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise RuntimeError(
+            f"Referenced {role} member {family}/{resolved_run} source-validation "
+            f"sidecar failed verification: {type(exc).__name__}: {exc}"
+        ) from exc
+    if new_member_run_ids is not None or bundle_id is not None:
+        targets = {
+            str(name): _require_run_id(value, name=f"{name}_run_id")
+            for name, value in (new_member_run_ids or {}).items()
+        }
+        unknown = sorted(set(targets) - set(_V3_MEMBER_SPECS))
+        if unknown or role in targets:
+            raise ValueError(f"Unsupported new member roles: {unknown or [role]}.")
+        _preflight_immutable_targets(
+            root,
+            ids=targets,
+            bundle_id=_require_run_id(str(bundle_id or ""), name="bundle_id"),
+            member_specs={name: _V3_MEMBER_SPECS[name] for name in targets},
+        )
+    return {
+        "recording_identity": identity,
+        "role": role,
+        "family": family,
+        "run_id": resolved_run,
+        "run_path": f"{family}/{resolved_run}",
+        "manifest": manifest,
+        "manifest_payload_digest": str(manifest["payload_digest"]),
+        "logical_content_digest": str(
+            manifest["payload"]["logical_content"]["digest"]
+        ),
+        "owner_bundle_ids": [bundle for bundle, _manifest in containing],
+        "physical_verification": verification,
+        "source_validation_receipt": receipt,
+    }
+
+
+def read_subject_mask_refined_derivation_from_sidecar(
+    analysis_zarr: Path,
+    refined_manifest: Mapping[str, Any],
+) -> dict[str, object]:
+    """The derivation fields of one refined member, read from its sidecar.
+
+    The same fields a v6 bundle's derivation summary records for its refined
+    member (finalization method, per-eye assignment method and parameters
+    digest, common scientific authority digest, producer evidence digest
+    without its run path), read the way publication reads them: from the
+    refined member's source-validation sidecar, verified against the manifest
+    binding and its producer identity.  For bundles written before v6, which
+    carry no summary.  A JSON sidecar read; no array is read.
+    """
+
+    return _derivation_summary_sidecar_fields(
+        Path(analysis_zarr).expanduser().resolve(), refined_manifest
+    )
+
+
 def _require_not_duplicate_bundle(
     archive: Path,
     root: Any,
@@ -3511,7 +3639,9 @@ __all__ = [
     "SUBJECT_MASK_BUNDLE_SHARED_MEMBER_MANIFEST_SCHEMA_VERSION",
     "activate_subject_mask_bundle",
     "build_subject_mask_bundle_manifest",
+    "preflight_referenced_subject_mask_member",
     "publish_subject_mask_bundle_candidate",
+    "read_subject_mask_refined_derivation_from_sidecar",
     "validate_subject_mask_bundle_admission",
     "validate_subject_mask_bundle_candidate",
     "validate_subject_mask_bundle_manifest",
