@@ -222,7 +222,9 @@ would get past the check and store statements that are false for this model. Thi
 Consequence: the four members can be finalized from a TailCycleNet terminal artifact, but a TailCycleNet keypoint
 bundle cannot yet get a coordinate successor, so masks cannot be assigned from it and eye angles cannot use it.
 
-Two ways forward, for Jeremy:
+**Decided (Jeremy, 2026-12-20): the proper fix ("The proper fix is better"), owned by the
+eye-angles-troubleshooter session ("Lets let the troubleshooter take it").** The interim was not asked for, so no
+TailCycleNet run is published before the fix exists. The two options as put to him:
 
 - **Interim:** publish the TailCycleNet members as candidates beside the padded 5-point chain and leave the 5-point
   bundle as the one masks are assigned from. Heading, position and tail points from TailCycleNet become available;
@@ -239,8 +241,8 @@ Two ways forward, for Jeremy:
   Open as draft PR #595; built first because it adds files only.
 - **PR 3:** the terminal job module and its tests with a fake `tcn`.
 - **PR 4:** the planner choice, with full-pipeline-runner.
-- **PR 5 (if the proper fix of section 7.1 is chosen):** the second `model_preprocessing` implementation, with the
-  coordinate contract's owner.
+- **Separate PR, owned by eye-angles-troubleshooter:** the second `model_preprocessing` implementation of section 7.1.
+  Required before a TailCycleNet bundle can be activated.
 - Then validation items 4 to 6, each needing Jeremy's go-ahead for the cluster jobs.
 
 ## 9. Decision log
@@ -252,5 +254,7 @@ Two ways forward, for Jeremy:
   first, then one TailCycleNet recording. full-pipeline-runner reports the condition met the same day.
 - 2026-12-20: Jeremy rejected staging PNGs for whole recordings and agreed the row score, the failure codes and the
   packaged model copy (section 5).
+- 2026-12-20: the coordinate successor refuses a TailCycleNet run (section 7.1). Jeremy chose the proper fix and gave
+  it to eye-angles-troubleshooter.
 - 2026-12-20: palette-tailcycle owns this design and the terminal producer; full-pipeline-runner owns the planner's
   use and the finalization chain.
