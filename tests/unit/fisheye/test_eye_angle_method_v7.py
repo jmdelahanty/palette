@@ -1,0 +1,1031 @@
+"""eye_angle_analysis.v7: v6 with ellipses from an analysis/eye_geometry_runs run.
+
+v7 reads the per-eye ``ellipse_params``/``ellipse_success`` from an explicitly
+named eye-geometry run (darkness-weighted second moments inside the refined
+eye masks) and everything else exactly as v6: the subject-shape body frame
+with keypoint fallback, the stored median arrays, the reason bits.
+
+Fixture: the shared v6 materializer source (``tmv6.build_v6_source``) plus an
+eye-geometry run written through the contract module's own writer sequence
+(the same sequence as ``eye_geometry_run_fixture``) into the same archive,
+derived from the same refined run and rows as the subject-shape run.  The
+refined run carries a stub core ``run_manifest``; the published
+source-validation chain behind v6's version-2 refined eye-assignment evidence
+is exercised in ``test_refined_eye_assignment_published_evidence`` and is
+replaced here by a seam that returns the same evidence fields
+(``_published_refined_eye_assignment``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.analysis import eye_angle_analysis as eye_writer
+from fisheye.analysis.eye_angle_io import (
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    EyeAngleIOError,
+)
+from fisheye.analysis_workflows.materializers import eye_angles as mod
+from fisheye.analytics_exports import validated_behavior_cohort as cohort
+from fisheye.analytics_exports.eye_trace_samples import bind_eye_trace_source
+from fisheye.shared import eye_geometry_source as egs
+from fisheye.shared.eye_geometry_run_contract import (
+    EYE_GEOMETRY_COMPONENT_ORDER,
+    EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
+    UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
+    build_coordinates_binding,
+    build_eye_geometry_execution_record,
+    build_eye_geometry_run_authority,
+    build_eye_geometry_scientific_identity,
+    build_pixel_source_binding,
+    build_refined_source_binding,
+    build_row_identity_binding,
+    create_eye_geometry_run_group,
+    eye_geometry_run_path,
+    seal_eye_geometry_run,
+    stamp_eye_geometry_run_manifest,
+    write_eye_geometry_row_identity,
+)
+from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
+from fisheye.shared.roi_pixel_contract import ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME
+from fisheye.shared.subject_mask_attempt import build_subject_mask_scientific_identity
+from fisheye.shared.subject_shape_coordinate_publication import (
+    project_subject_shape_ellipses,
+)
+from fisheye.shared.zarr.crop_consumer import (
+    CROP_RUN_REFERENCE_SCHEMA_ID,
+    CROP_RUN_REFERENCE_SCHEMA_VERSION,
+    CROP_RUN_REFERENCE_STRICT_PROFILE,
+)
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.subject_mask_core_publication import (
+    SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    SUBJECT_MASK_CORE_RUN_MANIFEST_SCHEMA_ID,
+)
+from tests.unit.fisheye import test_eye_angle_materializer as tm
+from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
+from tests.unit.fisheye.eye_geometry_run_fixture import (
+    _synthetic_eye_rows,
+    restamp_record,
+)
+
+V5 = eye_writer.EYE_ANGLE_METHOD_VERSION_V5
+V6 = eye_writer.EYE_ANGLE_METHOD_VERSION_V6
+V7 = eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+COMPONENT_METHOD = tmv6.COMPONENT_METHOD
+REFINED_RUN = "refined_masks_1"
+GEOMETRY_RUN = "eye_geometry_2026-12-21_00-00-00"
+GEOMETRY_PATH = f"analysis/eye_geometry_runs/{GEOMETRY_RUN}"
+RAW_RUN_PATH = "subject_mask_runs/raw_v7_fixture"
+ROWS = 11
+LEFT_INVALID = int(eye_writer.REASON_LEFT_ELLIPSE_INVALID)
+RIGHT_INVALID = int(eye_writer.REASON_RIGHT_ELLIPSE_INVALID)
+
+
+@pytest.fixture(autouse=True)
+def _no_registry(monkeypatch):
+    monkeypatch.setattr(
+        eye_writer, "emit_eye_angle_stage_completion", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        mod,
+        "emit_eye_angle_stage_completion",
+        lambda *a, **k: pytest.fail("a v7 publication emitted a registry update"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fixture
+# ---------------------------------------------------------------------------
+
+
+def install_published_evidence_seam(monkeypatch, *, digest_override: str | None = None):
+    """Version-2 refined eye-assignment evidence read from the stub manifest."""
+
+    def published(group, *, run_name, path, manifest):
+        del group, run_name, path
+        return {
+            "method": COMPONENT_METHOD,
+            "parameters": {"minimum_pair_area_ratio": 0.3},
+            "run_manifest_payload_digest": digest_override or str(manifest["payload_digest"]),
+            "source_validation_receipt_payload_digest": "e" * 64,
+            "source_validation_receipt_document_sha256": "e" * 64,
+            "producer_identity_digest": "e" * 64,
+        }
+
+    monkeypatch.setattr(egs, "_published_refined_eye_assignment", published)
+
+
+def _publish_refined_run(root, refined_run: str, *, rows: int, instance_key, record_pixel_digest: bool, pixels_sha256: str) -> None:
+    raw = root.require_group(RAW_RUN_PATH)
+    raw_identity = build_subject_mask_scientific_identity(
+        stage_kind="raw_subject_mask",
+        model={"role": "fixture"},
+        crop={"run_id": "crop_fixture"},
+        pixels=(
+            {"decoded_pixels_sha256": pixels_sha256, "decoded_dtype": "uint8"}
+            if record_pixel_digest
+            else {"decoded_dtype": "uint8"}
+        ),
+        row_identity={"row_count": rows},
+        inference_contract={"segmenter": "fixture"},
+        schema_version=1,
+    )
+    raw.attrs["subject_mask_scientific_identity"] = raw_identity
+    if record_pixel_digest:
+        raw.attrs["source_roi_pixels_sha256"] = pixels_sha256
+    refined = root.require_group(f"refined_subject_masks_runs/{refined_run}")
+    row_arrays = {
+        "instance_key": np.asarray(instance_key, dtype=np.uint64),
+        "source_crop_row_ids": np.arange(rows, dtype=np.int64),
+        "source_acquisition_frame_index": np.arange(rows, dtype=np.int64),
+        "frame_row_offsets": np.arange(rows + 1, dtype=np.int64),
+    }
+    for name, values in row_arrays.items():
+        if name in refined:
+            del refined[name]
+        refined.create_array(name, data=values, chunks=values.shape)
+    payload = {
+        "run_id": refined_run,
+        "arrays": {
+            name: canonical_json_sha256(values.tolist())
+            for name, values in row_arrays.items()
+        },
+    }
+    refined.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = {
+        "schema_id": SUBJECT_MASK_CORE_RUN_MANIFEST_SCHEMA_ID,
+        "schema_version": 5,
+        "payload": payload,
+        "payload_digest": canonical_json_sha256(payload),
+    }
+    refined.attrs["eyes_union_assignment_summary"] = {
+        "assignment_method": COMPONENT_METHOD,
+        "assignment_parameters": {"minimum_pair_area_ratio": 0.3},
+    }
+    refined.attrs["subject_mask_scientific_identity"] = build_subject_mask_scientific_identity(
+        stage_kind="refined_subject_mask",
+        model={"role": "deterministic_refinement_policy"},
+        crop={"run_id": "crop_fixture"},
+        pixels={
+            "semantic_input": "raw_subject_mask_surface",
+            "source_input_binding": {
+                "run_path": RAW_RUN_PATH,
+                "scientific_identity_digest": raw_identity["digest"],
+            },
+        },
+        row_identity={"row_count": rows},
+        inference_contract={
+            "method": "fixture",
+            "component_sources_and_policies": {
+                "eye_left": {"assignment_method": COMPONENT_METHOD},
+                "eye_right": {"assignment_method": COMPONENT_METHOD},
+            },
+        },
+        schema_version=1,
+    )
+
+
+def write_eye_geometry_run(
+    root,
+    *,
+    rows: int = ROWS,
+    refined_run: str = REFINED_RUN,
+    instance_key=None,
+    record_pixel_digest: bool = True,
+    run_name: str = GEOMETRY_RUN,
+) -> dict[str, np.ndarray]:
+    """Write a valid eye-geometry run (contract writer sequence) into ``root``."""
+
+    keys = (
+        np.arange(1, rows + 1, dtype=np.uint64)
+        if instance_key is None
+        else np.asarray(instance_key, dtype=np.uint64)
+    )
+    pixels = np.random.default_rng(0).integers(0, 256, size=(rows, 8, 8), dtype=np.uint8)
+    pixels_sha256 = hashlib.sha256(np.ascontiguousarray(pixels).tobytes()).hexdigest()
+    _publish_refined_run(
+        root,
+        refined_run,
+        rows=rows,
+        instance_key=keys,
+        record_pixel_digest=record_pixel_digest,
+        pixels_sha256=pixels_sha256,
+    )
+    recipe = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
+    run = create_eye_geometry_run_group(
+        root,
+        run_name,
+        row_count=rows,
+        owner_uuid="0123456789abcdef0123456789abcdef",
+        refined_run_name=refined_run,
+        recipe=recipe,
+    )
+    write_eye_geometry_row_identity(
+        run,
+        instance_key=keys,
+        source_crop_row_ids=np.arange(rows, dtype=np.int64),
+        source_acquisition_frame_index=np.arange(rows, dtype=np.int64),
+    )
+    offsets = np.stack(
+        [100.0 + np.arange(rows), 200.0 + 2.0 * np.arange(rows)], axis=1
+    ).astype(np.float64)
+    written: dict[str, np.ndarray] = {}
+    for component in EYE_GEOMETRY_COMPONENT_ORDER:
+        values = _synthetic_eye_rows(rows, component)
+        values["ellipse_params"] = project_subject_shape_ellipses(
+            values["ellipse_params"], offsets, values["ellipse_success"]
+        )
+        for name, array in values.items():
+            run[f"components/{component}/{name}"][...] = array
+            written[f"components/{component}/{name}"] = array
+    pixel_source = build_pixel_source_binding(
+        pixel_contract_name=ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
+        crop_run_reference={
+            "schema_id": CROP_RUN_REFERENCE_SCHEMA_ID,
+            "schema_version": CROP_RUN_REFERENCE_SCHEMA_VERSION,
+            "profile": CROP_RUN_REFERENCE_STRICT_PROFILE,
+            "run_id": "crop_fixture",
+            "run_manifest_digest": "c" * 64,
+        },
+        comparisons=[
+            {
+                "row_start": 0,
+                "row_stop": rows,
+                "mask_run_path": RAW_RUN_PATH,
+                "mask_run_recorded_pixels_sha256": (
+                    pixels_sha256 if record_pixel_digest else None
+                ),
+                "consumed_pixels_sha256": pixels_sha256,
+            }
+        ],
+        unverified_reason=(
+            None if record_pixel_digest else UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST
+        ),
+    )
+    identity = build_eye_geometry_scientific_identity(
+        recipe=recipe,
+        refined_source=build_refined_source_binding(root, refined_run),
+        pixel_source=pixel_source,
+        row_identity=build_row_identity_binding(run, root),
+        coordinates=build_coordinates_binding(offsets),
+    )
+    seal_eye_geometry_run(
+        root,
+        run_name,
+        scientific_identity=identity,
+        execution=build_eye_geometry_execution_record(
+            producing_commit="f" * 40, producing_commit_dirty=False, fisheye_version=None
+        ),
+        run_provenance={
+            "git_sha": "f" * 40,
+            "config_hash": "b" * 64,
+            "params": {"recipe_id": recipe.recipe_id},
+            "input_run_ids": {"refined_subject_masks_runs": refined_run},
+            "command": "eye-geometry-v7-test",
+            "fisheye_version": None,
+        },
+    )
+    return written
+
+
+def build_v7_source(monkeypatch, source: Path, *, rows: int = ROWS, **kwargs) -> dict[str, np.ndarray]:
+    tmv6.build_v6_source(monkeypatch, source, rows=rows)
+    install_published_evidence_seam(monkeypatch)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    written = write_eye_geometry_run(root, **kwargs)
+    zarr.consolidate_metadata(str(source))
+    return written
+
+
+def _plan(source: Path, tmp_path: Path, *, run_name: str = "eye_v7", **kwargs):
+    arguments = dict(tmv6._MATERIALIZE_ARGS)
+    arguments.update(kwargs)
+    return mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / f"scratch_{run_name}",
+        run_name=run_name,
+        **{"eye_angle_method_version": V7, "eye_geometry_run": GEOMETRY_RUN, **arguments},
+    )
+
+
+def _resolve(root, method_version: str, **kwargs):
+    return eye_writer._resolve_eye_angle_inputs(
+        root,
+        subject_shape_run="shape_1",
+        refined_subject_run=None,
+        keypoint_run="kp_raw_1",
+        method_version=method_version,
+        **kwargs,
+    )
+
+
+def _resign(record: dict[str, Any]) -> dict[str, Any]:
+    body = {key: value for key, value in record.items() if key != "record_sha256"}
+    return {**body, "record_sha256": canonical_json_sha256(body)}
+
+
+def _open(source: Path, mode: str = "r"):
+    return zarr.open_group(str(source), mode=mode, use_consolidated=False)
+
+
+# ---------------------------------------------------------------------------
+# (a) Selection: v7 needs an eye-geometry run; no other method takes one.
+# ---------------------------------------------------------------------------
+
+
+def test_v7_requires_an_eye_geometry_run_and_other_methods_refuse_one(
+    tmp_path, monkeypatch
+) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    root = _open(source)
+    with pytest.raises(ValueError, match="v7 requires an explicit eye-geometry run"):
+        _resolve(root, V7)
+    for method in (V5, V6):
+        with pytest.raises(ValueError, match="applies only to eye_angle_analysis.v7"):
+            _resolve(root, method, eye_geometry_run=GEOMETRY_RUN)
+    with pytest.raises(ValueError, match="v7 requires an explicit --eye-geometry-run"):
+        _plan(source, tmp_path, eye_geometry_run=None)
+    with pytest.raises(ValueError, match="applies only to eye_angle_analysis.v7"):
+        _plan(source, tmp_path, eye_angle_method_version=V6)
+    # The writer CLI exposes the selection; the latest selector is never used.
+    args = eye_writer.build_parser().parse_args(
+        [str(source), "--eye-angle-method-version", V7, "--eye-geometry-run", GEOMETRY_RUN]
+    )
+    assert (args.eye_angle_method_version, args.eye_geometry_run) == (V7, GEOMETRY_RUN)
+    with pytest.raises(ValueError, match="no latest selector|not one exact canonical"):
+        _resolve(root, V7, eye_geometry_run="latest")
+    # Accepted spelled as the full parent path too.
+    context = _resolve(root, V7, eye_geometry_run=GEOMETRY_PATH)
+    assert context.ellipse_source.run_name == GEOMETRY_RUN
+
+
+def test_writer_eligibility_never_admits_v7() -> None:
+    assert (
+        eye_writer._is_selector_eligible_eye_angle_output(
+            diagnostic_output=False,
+            staged_input_integrity_receipt=None,
+            output_layout=eye_writer.EYE_ANGLE_LAYOUT_COMPACT_DENSE_V2,
+            storage_candidate=False,
+            method_version=V7,
+        )
+        is False
+    )
+
+
+# ---------------------------------------------------------------------------
+# (b) Plan, receipt v3 and the sealed source/algorithm contracts.
+# ---------------------------------------------------------------------------
+
+
+def test_v7_plan_seals_eye_geometry_authority_contract_and_receipt_v3(
+    tmp_path, monkeypatch
+) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    plan = _plan(source, tmp_path)
+    payload = plan.to_receipt_payload()
+    assert payload["eye_angle_method_version"] == V7
+    assert payload["eye_geometry_run"] == GEOMETRY_RUN
+    receipt = plan.staged_input_integrity_receipt
+    assert receipt["schema_version"] == 3
+    assert receipt["eye_angle_method_version"] == V7
+    assert all(chunk["schema_version"] == 3 for chunk in receipt["chunks"])
+    live_authority = build_eye_geometry_run_authority(_open(source), GEOMETRY_RUN)
+    assert receipt["eye_geometry_run_authority"] == live_authority
+    assert receipt["eye_geometry_run_authority_sha256"] == live_authority["record_sha256"]
+    # The subject-shape authority is the unchanged v6 body-frame version.
+    assert receipt["subject_shape_authority"]["schema_version"] == 3
+    # Ellipse inputs come from the eye-geometry run; body frame from subject shape.
+    specs = receipt["logical_inputs"]
+    assert specs["ellipse_params"]["source_array_refs"] == [
+        f"{GEOMETRY_PATH}/components/eye_left/ellipse_params",
+        f"{GEOMETRY_PATH}/components/eye_right/ellipse_params",
+    ]
+    assert specs["body_frame_axis_valid"]["source_array_refs"] == [
+        "analysis/subject_shape_runs/shape_1/body_frame/axis_valid"
+    ]
+    for path in live_authority["allowed_arrays"].values():
+        assert path["array_ref"][1:] in plan.selected_arrays
+
+    contract = plan.source_contracts["ellipse_source"]
+    assert contract["run_name"] == GEOMETRY_RUN
+    assert contract["recipe_id"] == "darkness_weighted_second_moments_in_refined_mask_v1"
+    assert contract["recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.digest
+    assert contract["pixels_verified"] is True
+    assert contract["candidate_status"] == "pixels_verified_candidate"
+    assert contract["selector_eligible"] is False
+    assert contract["ellipse_descriptor"] == live_authority["ellipse_descriptor"]
+    assert contract["source_authority"] == live_authority
+    assert "4 * sqrt(eigenvalue)" in contract["ellipse_axis_definition"]
+    assert contract["circularity_gate"]["threshold"] == 0.95
+    admission = contract["admission"]
+    assert admission["refined_run_path"] == f"refined_subject_masks_runs/{REFINED_RUN}"
+    assert admission["row_count"] == ROWS
+    assert admission["row_identity_sha256"] == live_authority["row_identity"]["record_sha256"]
+    for component in contract["components"]:
+        assert component["ellipse_source_contract"]["ellipse_method"] == (
+            "darkness_weighted_second_moments_in_refined_mask_v1"
+        )
+    # v6 parts are present and unchanged in kind.
+    assert plan.source_contracts["body_frame"]["source_eye_assignment"][
+        "eyes_union_assignment_method"
+    ] == COMPONENT_METHOD
+    # Round trip; the method and run cannot be re-spelled or dropped.
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+    for forged, match in (
+        ({**payload, "eye_angle_method_version": V5}, "unsupported method version"),
+        ({**payload, "eye_angle_method_version": V6}, "fields are not exact"),
+        ({k: v for k, v in payload.items() if k != "eye_geometry_run"}, "one exact eye-geometry run"),
+        ({**payload, "eye_geometry_run": "eye_geometry_2026-12-21_00-00-01"}, "method version differs"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            mod.EyeAngleMaterializationPlan.from_json(forged)
+
+
+def test_v7_algorithm_contract_restates_the_ellipse_estimator(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    context = _resolve(_open(source), V7, eye_geometry_run=GEOMETRY_RUN)
+    v6_context = _resolve(_open(source), V6)
+    kwargs = dict(
+        fps=100.0,
+        fps_source="cli_override",
+        smoothing_window_requested=3,
+        smoothing_window_source="cli_override",
+        detection_smoothing_window=3,
+        frame_smoothing_window=3,
+    )
+    v7 = eye_writer._eye_angle_algorithm_contract(context, **kwargs)
+    v6 = eye_writer._eye_angle_algorithm_contract(v6_context, **kwargs)
+    assert v7["method_version"] == V7 and v6["method_version"] == V6
+    # Only the ellipse_input block differs.
+    assert {k: v for k, v in v7.items() if k not in {"method_version", "ellipse_input"}} == {
+        k: v for k, v in v6.items() if k not in {"method_version", "ellipse_input"}
+    }
+    ellipse = v7["ellipse_input"]
+    assert "cv2.fitEllipse" not in ellipse["parameter_normalization"]
+    assert "4 * sqrt(eigenvalue)" in ellipse["parameter_normalization"]
+    assert ellipse["circularity_threshold"] == v6["ellipse_input"]["circularity_threshold"] == 0.95
+    assert "not retuned" in ellipse["circularity_gate_statement"]
+    assert ellipse["component_sources"] == context.ellipse_source_contract["components"]
+    assert "cv2.fitEllipse" in v6["ellipse_input"]["parameter_normalization"]
+
+
+# ---------------------------------------------------------------------------
+# (c) Values: equal to v6 fed the same ellipses; failed rows are invalid.
+# ---------------------------------------------------------------------------
+
+
+def build_v6_twin_with_ellipses(monkeypatch, source: Path, written: dict[str, np.ndarray]) -> None:
+    """The v6 source with its subject-shape ellipses replaced, before the
+    synthetic publication is sealed, by the eye-geometry run's ellipses."""
+
+    tm._build_source(source, rows=ROWS)
+    root = _open(source, "a")
+    tmv6.add_body_frame_and_refined_run(root, rows=ROWS)
+    for component in ("eye_left", "eye_right"):
+        for name in ("ellipse_params", "ellipse_success"):
+            node = root[f"{tm._SHAPE_RUN_PATH}/components/{component}/{name}"]
+            node[...] = written[f"components/{component}/{name}"]
+    tmv6.accept_v6_publication(monkeypatch, source)
+    zarr.consolidate_metadata(str(source))
+
+
+def _all_arrays(run) -> dict[str, np.ndarray]:
+    from tests.unit.fisheye.test_eye_angle_method_v6 import _arrays
+
+    return _arrays(run)
+
+
+def test_v7_output_equals_v6_fed_the_same_ellipses(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "v7" / "source.zarr"
+    written = build_v7_source(monkeypatch, source)
+    result = tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "v7" / "scratch",
+        run_name="eye_v7",
+        eye_angle_method_version=V7,
+        eye_geometry_run=GEOMETRY_RUN,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert result["status"] == "complete"
+
+    twin = tmp_path / "v6" / "source.zarr"
+    monkeypatch.setattr(mod, "emit_eye_angle_stage_completion", lambda *a, **k: True)
+    build_v6_twin_with_ellipses(monkeypatch, twin, written)
+    twin_result = tm._apply_receipt_bound_eye_angles(
+        twin,
+        scratch_root=tmp_path / "v6" / "scratch",
+        run_name="eye_v6",
+        eye_angle_method_version=V6,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert twin_result["status"] == "complete"
+
+    v7_run = _open(source)["analysis/eye_angle_runs/eye_v7"]
+    v6_run = _open(twin)["analysis/eye_angle_runs/eye_v6"]
+    v7_arrays = _all_arrays(v7_run)
+    v6_arrays = _all_arrays(v6_run)
+    assert list(v7_arrays) == list(v6_arrays)
+    for name, values in v6_arrays.items():
+        np.testing.assert_array_equal(v7_arrays[name], values, err_msg=name)
+        assert v7_arrays[name].tobytes() == values.tobytes(), name
+    # Medians are computed exactly as v6 (same stored contract).
+    assert v7_run.attrs["eye_angle_median_filter"] == v6_run.attrs["eye_angle_median_filter"]
+
+    # Kernel level: the same rows through _process_chunk_v6 directly.
+    root = _open(source)
+    params = np.stack(
+        [written["components/eye_left/ellipse_params"], written["components/eye_right/ellipse_params"]],
+        axis=1,
+    )
+    success = np.stack(
+        [written["components/eye_left/ellipse_success"], written["components/eye_right/ellipse_success"]],
+        axis=1,
+    )
+    shape = root[tm._SHAPE_RUN_PATH]
+    expected, _source_kind = eye_writer._process_chunk_v6(
+        params,
+        success,
+        np.asarray(root["keypoints_runs/kp_raw_1/keypoints_roi"][:]),
+        np.asarray(root["keypoints_runs/kp_raw_1/detection_success"][:], dtype=bool),
+        keypoint_indices={"swim_bladder": 0, "eye_left": 1, "eye_right": 2},
+        body_frame_forward_axis_xy=np.asarray(shape["body_frame/forward_axis_xy"][:], dtype=np.float32),
+        body_frame_left_axis_xy=np.asarray(shape["body_frame/left_axis_xy"][:], dtype=np.float32),
+        body_frame_axis_valid=np.asarray(shape["body_frame/axis_valid"][:], dtype=bool),
+    )
+    decoded = tmv6._decoded_outputs(v7_run)
+    for field in ("left_major_signed_deg", "right_major_signed_deg"):
+        assert decoded[f"roi_angles/{field}"].tobytes() == np.asarray(
+            getattr(expected, field), dtype=np.float32
+        ).tobytes(), field
+    # Rows whose eye-geometry ellipse failed are invalid with the ellipse bits.
+    reasons = np.asarray(decoded["roi_qa/reason_codes"]).astype(np.int64)
+    left_failed = ~written["components/eye_left/ellipse_success"]
+    right_failed = ~written["components/eye_right/ellipse_success"]
+    assert left_failed.any() and right_failed.any()
+    assert ((reasons & LEFT_INVALID) != 0).tolist() == left_failed.tolist()
+    assert ((reasons & RIGHT_INVALID) != 0).tolist() == right_failed.tolist()
+    valid = np.asarray(decoded["roi_qa/valid_frame"]).astype(bool)
+    assert not valid[left_failed | right_failed].any()
+
+
+# ---------------------------------------------------------------------------
+# (d) Publication: always selector-ineligible; production consumers refuse it.
+# ---------------------------------------------------------------------------
+
+
+def test_v7_publishes_selector_ineligible_and_never_moves_latest(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    result = tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch",
+        run_name="eye_v7",
+        eye_angle_method_version=V7,
+        eye_geometry_run=GEOMETRY_RUN,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert result["status"] == "complete"
+    assert result["publish"]["registry_updated"] is False
+    assert result["publish"]["promotion_policy"] == (
+        "immutable_named_candidate_no_pointer_or_registry_activation"
+    )
+    for consolidated in (False, True):
+        root = zarr.open_group(str(source), mode="r", use_consolidated=consolidated)
+        parent = root["analysis/eye_angle_runs"]
+        assert parent.attrs.get("latest") is None
+        assert parent.attrs.get("latest_complete") is None
+        run = parent["eye_v7"]
+        assert run.attrs["stage_selector_eligible"] is False
+        assert run.attrs["palette_run_completion_status"] == "complete"
+        assert run.attrs["method_version"] == V7
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    assert attrs["eye_angle_source_contracts"]["ellipse_source"]["run_name"] == GEOMETRY_RUN
+    # A v7 contract cannot be re-labelled v6 (or the reverse).
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(
+        dict(attrs, method_version=V6)
+    )
+    # Production (selector-eligible) eye-trace binding refuses the candidate.
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    with pytest.raises(EyeAngleIOError):
+        bind_eye_trace_source(
+            root,
+            zarr_path=source,
+            eye_angle_run="eye_v7",
+            authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+        )
+    canary = bind_eye_trace_source(
+        root,
+        zarr_path=source,
+        eye_angle_run="eye_v7",
+        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    )
+    assert canary["source_method_version"] == V7
+    assert canary["completion_snapshot"]["selector_eligible"] is False
+
+
+def test_v7_direct_writer_run_is_ineligible_and_matches_the_materializer(
+    tmp_path, monkeypatch
+) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    args = eye_writer.build_parser().parse_args(
+        [
+            str(source),
+            "--subject-shape-run",
+            "shape_1",
+            "--keypoint-run",
+            "kp_raw_1",
+            "--run-name",
+            "eye_direct",
+            "--fps",
+            "100",
+            "--chunk-size",
+            "3",
+            "--smoothing-window",
+            "3",
+            "--quiet",
+            "--eye-angle-method-version",
+            V7,
+            "--eye-geometry-run",
+            GEOMETRY_RUN,
+        ]
+    )
+    eye_writer.run(args)
+    root = _open(source)
+    parent = root["analysis/eye_angle_runs"]
+    assert parent.attrs.get("latest") is None
+    direct = parent["eye_direct"]
+    assert direct.attrs["stage_selector_eligible"] is False
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(dict(direct.attrs)) == ()
+
+    tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch",
+        run_name="eye_v7",
+        eye_angle_method_version=V7,
+        eye_geometry_run=GEOMETRY_RUN,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    root = _open(source)
+    materialized = tmv6._decoded_outputs(root["analysis/eye_angle_runs/eye_v7"])
+    for name, values in tmv6._decoded_outputs(direct).items():
+        np.testing.assert_array_equal(materialized[name], values, err_msg=name)
+    assert (
+        direct.attrs["eye_angle_source_contracts"]["ellipse_source"]
+        == root["analysis/eye_angle_runs/eye_v7"].attrs["eye_angle_source_contracts"][
+            "ellipse_source"
+        ]
+    )
+
+
+def test_mixed_v7_cohorts_are_refused_by_default(tmp_path) -> None:
+    from tests.unit.fisheye import test_eye_angle_v6_eligibility as te
+
+    for index, versions in enumerate(([V5, V7], [V6, V7])):
+        base = tmp_path / str(index)
+        membership, bundle_set = te._cohort_inputs(base, versions)
+        with pytest.raises(cohort.ValidatedBehaviorExportError) as excinfo:
+            te._plan(base, membership, bundle_set)
+        assert "mix eye-angle method versions" in str(excinfo.value)
+        assert V7 in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# (e) Admission refusals.
+# ---------------------------------------------------------------------------
+
+
+def test_pixels_unverified_run_is_admitted_and_recorded(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source, record_pixel_digest=False)
+    plan = _plan(source, tmp_path)
+    contract = plan.source_contracts["ellipse_source"]
+    assert contract["pixels_verified"] is False
+    assert contract["candidate_status"] == "pixels_unverified_candidate"
+    assert contract["source_authority"]["pixels_verified"] is False
+    assert contract["admission"]["pixels_verified_required"] is False
+
+
+def test_incomplete_eye_geometry_run_is_refused(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    _open(source, "a")[GEOMETRY_PATH].attrs["palette_run_completion_status"] = "running"
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match="not a complete, valid eye-geometry run: .*run_incomplete"):
+        _plan(source, tmp_path)
+
+
+def test_unregistered_recipe_is_refused(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    run = _open(source, "a")[GEOMETRY_PATH]
+    identity = dict(run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR])
+    identity["recipe"] = {**identity["recipe"], "recipe_id": "unregistered_recipe_v9"}
+    restamp_record(run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, identity)
+    stamp_eye_geometry_run_manifest(run)
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match="recipe_unregistered"):
+        _plan(source, tmp_path)
+
+
+def test_registered_but_not_admitted_recipe_is_refused(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    monkeypatch.setattr(
+        eye_writer, "EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS", frozenset({"other_v1"})
+    )
+    with pytest.raises(ValueError, match="does not admit eye-geometry recipe"):
+        _plan(source, tmp_path)
+
+
+def test_refined_run_mismatch_is_refused(tmp_path, monkeypatch) -> None:
+    # (i) The eye-geometry run derives from another refined run.
+    source = tmp_path / "a" / "source.zarr"
+    build_v7_source(monkeypatch, source, refined_run="refined_other")
+    with pytest.raises(ValueError, match="do not derive from the same refined mask run"):
+        _plan(source, tmp_path / "a")
+    # (ii) Same refined run name, but the subject-shape side reads another
+    # refined run-manifest payload digest (like-with-like digest comparison).
+    source = tmp_path / "b" / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    install_published_evidence_seam(monkeypatch, digest_override="9" * 64)
+    with pytest.raises(ValueError, match="run-manifest payload digest"):
+        _plan(source, tmp_path / "b")
+    # (iii) A bundle-sourced subject shape sealed another refined digest.
+    install_published_evidence_seam(monkeypatch)
+    root = _open(source, "a")
+    shape = root[tm._SHAPE_RUN_PATH]
+    binding = {
+        "authorities": {
+            "refined_run_path": f"refined_subject_masks_runs/{REFINED_RUN}",
+            "refined_manifest_payload_digest": "8" * 64,
+        }
+    }
+    shape.attrs["subject_shape_source_binding"] = binding
+    shape.attrs["subject_shape_source_binding_sha256"] = canonical_json_sha256(binding)
+    zarr.consolidate_metadata(str(source))
+    context_error = pytest.raises(ValueError, match="bundle-sourced subject-shape run")
+    with context_error:
+        _resolve(_open(source), V7, eye_geometry_run=GEOMETRY_RUN)
+
+
+def test_row_identity_and_row_count_mismatch_are_refused(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "a" / "source.zarr"
+    build_v7_source(monkeypatch, source, instance_key=np.arange(101, 101 + ROWS))
+    with pytest.raises(ValueError, match="row-identity digest"):
+        _plan(source, tmp_path / "a")
+    source = tmp_path / "b" / "source.zarr"
+    tmv6.build_v6_source(monkeypatch, source, rows=ROWS)
+    install_published_evidence_seam(monkeypatch)
+    write_eye_geometry_run(_open(source, "a"), rows=ROWS - 1)
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match=f"has {ROWS - 1} rows"):
+        _plan(source, tmp_path / "b")
+
+
+def test_subject_shape_authorities_cannot_stand_in_for_the_eye_geometry_run(
+    tmp_path, monkeypatch
+) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    v7_plan = _plan(source, tmp_path)
+    v5_plan = mod.build_eye_angle_materialization_plan(
+        source, scratch_root=tmp_path / "scratch_v5", run_name="eye_v5", **tmv6._MATERIALIZE_ARGS
+    )
+    v1 = v5_plan.staged_input_integrity_receipt["subject_shape_authority"]
+    v3 = v7_plan.staged_input_integrity_receipt["subject_shape_authority"]
+    assert (v1["schema_version"], v3["schema_version"]) == (1, 3)
+    v2 = _resign({**v1, "schema_version": 2})
+    v4 = _resign({**v3, "schema_version": 4})
+    mod.stage_eye_angle_sources(v7_plan, copy_backend="python", check_capacity=False)
+    staged = _open(v7_plan.staged_zarr)
+    receipt = v7_plan.staged_input_integrity_receipt
+    for authority in (v1, v2, v3, v4):
+        with pytest.raises(ValueError, match="invalid or tampered: authority_invalid"):
+            egs.resolve_eye_geometry_run_ellipse_source(
+                staged,
+                eye_geometry_run=GEOMETRY_RUN,
+                _staged_eye_geometry_run_authority=authority,
+            )
+        forged = _resign(
+            {
+                **receipt,
+                "eye_geometry_run_authority": authority,
+                "eye_geometry_run_authority_sha256": authority["record_sha256"],
+            }
+        )
+        with pytest.raises(ValueError, match="Nested eye-geometry run authority is invalid"):
+            eye_writer._canonical_staged_input_integrity_receipt(forged)
+
+
+def test_tampered_eye_geometry_authority_is_refused(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    plan = _plan(source, tmp_path)
+    mod.stage_eye_angle_sources(plan, copy_backend="python", check_capacity=False)
+    staged = _open(plan.staged_zarr)
+    authority = plan.staged_input_integrity_receipt["eye_geometry_run_authority"]
+    resolve = lambda record, verify=True: egs.resolve_eye_geometry_run_ellipse_source(  # noqa: E731
+        staged,
+        eye_geometry_run=GEOMETRY_RUN,
+        _staged_eye_geometry_run_authority=record,
+        _verify_staged_payload=verify,
+    )
+    assert resolve(authority).source_authority == authority
+    # Edited without resealing: the self-digest no longer reproduces.
+    with pytest.raises(ValueError, match="authority_digest_mismatch"):
+        resolve({**authority, "pixels_verified": False})
+    # Resealed with a forged array digest: the staged payload disagrees.
+    allowed = {
+        **authority["allowed_arrays"],
+        "components/eye_left/ellipse_params": {
+            **authority["allowed_arrays"]["components/eye_left/ellipse_params"],
+            "content_sha256": "0" * 64,
+        },
+    }
+    with pytest.raises(ValueError, match="allowed_arrays content digest"):
+        resolve(_resign({**authority, "allowed_arrays": allowed}))
+    # Resealed with forged attrs: the staged run attrs disagree.
+    attrs = {**authority["source_contract_attrs"], "eye_geometry_candidate_status": "x"}
+    with pytest.raises(ValueError, match="attrs differ from its authority"):
+        resolve(_resign({**authority, "source_contract_attrs": attrs}))
+    # A staged payload edit is caught against the sealed digest.
+    root = _open(plan.staged_zarr, "a")
+    node = root[f"{GEOMETRY_PATH}/components/eye_right/ellipse_params"]
+    values = np.asarray(node[:])
+    values[0, 4] = 1.0
+    node[...] = values
+    with pytest.raises(ValueError, match="allowed_arrays content digest"):
+        resolve(authority)
+
+
+def test_stale_eye_geometry_authority_is_refused_at_apply(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    plan = _plan(source, tmp_path)
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    root = _open(source, "a")
+    run = root[GEOMETRY_PATH]
+    node = run["components/eye_left/ellipse_params"]
+    values = np.asarray(node[:])
+    values[0, 4] = (float(values[0, 4]) + 1.0) % 180.0
+    node[...] = values
+    stamp_eye_geometry_run_manifest(run)
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match="authority_stale"):
+        egs.validate_live_eye_geometry_run_authority(
+            _open(source), plan.staged_input_integrity_receipt["eye_geometry_run_authority"]
+        )
+    with pytest.raises(RuntimeError, match="eye-geometry run authority is stale or invalid"):
+        mod.apply_eye_angle_materialization_plan(
+            receipt, copy_backend="python", check_capacity=False
+        )
+    assert "eye_angle_runs" not in _open(source).get("analysis", {})
+
+
+# ---------------------------------------------------------------------------
+# (f) Receipt and plan reuse across methods.
+# ---------------------------------------------------------------------------
+
+
+def test_v6_and_v7_receipts_and_plans_are_not_interchangeable(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    root = _open(source)
+    v6_context = _resolve(root, V6)
+    v7_context = _resolve(root, V7, eye_geometry_run=GEOMETRY_RUN)
+    v2 = eye_writer._build_staged_eye_angle_input_integrity_receipt(
+        v6_context, chunk_rows=3, fps=100.0, fps_source="cli_override"
+    )
+    v3 = eye_writer._build_staged_eye_angle_input_integrity_receipt(
+        v7_context, chunk_rows=3, fps=100.0, fps_source="cli_override"
+    )
+    assert (v2["schema_version"], v3["schema_version"]) == (2, 3)
+    eye_writer._validate_staged_eye_angle_input_integrity_receipt(v7_context, v3, verify_payload=True)
+    with pytest.raises(ValueError, match="version 2 cannot drive eye_angle_analysis.v7"):
+        eye_writer._validate_staged_eye_angle_input_integrity_receipt(
+            v7_context, v2, verify_payload=False
+        )
+    with pytest.raises(ValueError, match="version 3 cannot drive eye_angle_analysis.v6"):
+        eye_writer._validate_staged_eye_angle_input_integrity_receipt(
+            v6_context, v3, verify_payload=False
+        )
+    # Relabelling a v3 receipt as v2 (or the reverse) is refused.
+    relabelled = {
+        k: v
+        for k, v in v3.items()
+        if k not in {"eye_geometry_run_authority", "eye_geometry_run_authority_sha256"}
+    }
+    with pytest.raises(ValueError):
+        eye_writer._canonical_staged_input_integrity_receipt(
+            _resign({**relabelled, "eye_angle_method_version": V6, "schema_version": 2})
+        )
+    with pytest.raises(ValueError, match="v3 receipt must name eye_angle_analysis.v7"):
+        eye_writer._canonical_staged_input_integrity_receipt(
+            _resign({**v3, "eye_angle_method_version": V6})
+        )
+    # The v7 worker snapshot reads the eye-geometry ellipses: a v2 chunk with
+    # the same inventory but subject-shape payloads does not attest it.
+    snapshot = eye_writer._load_eye_angle_chunk_input_snapshot(v7_context, start_row=0, stop_row=3)
+    with pytest.raises(ValueError, match="ellipse_params: payload changed"):
+        eye_writer._validate_chunk_snapshot_against_receipt(snapshot, v2["chunks"][0])
+
+    # Plans: a v6 admission receipt cannot be applied as v7 and vice versa.
+    v7_plan = _plan(source, tmp_path)
+    v6_plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch_v6",
+        run_name="eye_v6",
+        eye_angle_method_version=V6,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    common = dict(tmv6._MATERIALIZE_ARGS)
+    common.pop("subject_shape_run")
+    common.pop("keypoint_run")
+    request = dict(
+        source_zarr=source,
+        subject_shape_run="shape_1",
+        keypoint_run="kp_raw_1",
+        subject_shape_candidate_owner=None,
+        storage_profile=v7_plan.storage_profile_id,
+        native_threads=v7_plan.native_threads,
+        **common,
+    )
+    with pytest.raises(ValueError, match="eye_angle_method_version differs"):
+        mod._validate_reused_plan_request(
+            v6_plan,
+            scratch_root=v6_plan.scratch_root,
+            run_name="eye_v6",
+            eye_angle_method_version=V7,
+            eye_geometry_run=GEOMETRY_RUN,
+            **request,
+        )
+    with pytest.raises(ValueError, match="eye_angle_method_version differs"):
+        mod._validate_reused_plan_request(
+            v7_plan,
+            scratch_root=v7_plan.scratch_root,
+            run_name="eye_v7",
+            eye_angle_method_version=V6,
+            **request,
+        )
+    with pytest.raises(ValueError, match="eye_geometry_run differs"):
+        mod._validate_reused_plan_request(
+            v7_plan,
+            scratch_root=v7_plan.scratch_root,
+            run_name="eye_v7",
+            eye_angle_method_version=V7,
+            eye_geometry_run="eye_geometry_2026-12-21_00-00-01",
+            **request,
+        )
+    with pytest.raises(ValueError, match="eye_geometry_run differs"):
+        mod._validate_reused_plan_request(
+            v6_plan,
+            scratch_root=v6_plan.scratch_root,
+            run_name="eye_v6",
+            eye_angle_method_version=V6,
+            eye_geometry_run=GEOMETRY_RUN,
+            **request,
+        )
+
+
+def test_full_payload_source_audit_replays_the_planned_method(tmp_path, monkeypatch) -> None:
+    """The diagnostic full-payload audit resolves with the plan's method (and,
+    for v7, its eye-geometry run).  Before v7 it always resolved as v5, so a
+    v6 plan was reported as changed; both are now current."""
+
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    v7_plan = _plan(source, tmp_path)
+    v6_plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch_v6",
+        run_name="eye_v6",
+        eye_angle_method_version=V6,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    for plan in (v7_plan, v6_plan):
+        audit = mod.audit_eye_angle_source_revision_full_payload(plan)
+        assert audit["status"] == "current", audit["errors"]

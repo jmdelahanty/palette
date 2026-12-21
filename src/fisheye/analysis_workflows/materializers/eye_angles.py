@@ -54,11 +54,13 @@ from ...registry.derived_analysis_status import (
     emit_eye_angle_stage_completion,
 )
 from ...shared.eye_geometry_source import (
+    EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN,
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
     EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_MODE,
     _canonical_subject_shape_candidate_admission,
     build_completed_ineligible_subject_shape_candidate_admission,
     build_refined_eye_assignment_evidence,
+    validate_live_eye_geometry_run_authority,
 )
 from ...shared.json_safety import json_attr_safe
 from ...shared.metadata import get_fps
@@ -215,6 +217,10 @@ class EyeAngleMaterializationPlan:
     # plan, its admission receipt and their digests are byte-identical to
     # plans made before v6 existed.
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5
+    # eye_angle_analysis.v7 only: the exact analysis/eye_geometry_runs/<run>
+    # supplying the ellipses.  Serialized only for v7, so v5/v6 plans keep
+    # their bytes.
+    eye_geometry_run: str | None = None
 
     @property
     def files_manifest_path(self) -> Path:
@@ -307,6 +313,8 @@ class EyeAngleMaterializationPlan:
         }
         if self.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5:
             payload["eye_angle_method_version"] = self.eye_angle_method_version
+        if self.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
+            payload["eye_geometry_run"] = self.eye_geometry_run
         return json_attr_safe(payload)
 
     def to_receipt_payload(self) -> dict[str, Any]:
@@ -396,14 +404,30 @@ class EyeAngleMaterializationPlan:
         if "eye_angle_method_version" in payload:
             # Only non-default methods are serialized; an explicit v5 key would
             # be a second spelling of the historical v5 plan and is refused.
-            if payload["eye_angle_method_version"] != (
-                eye_writer.EYE_ANGLE_METHOD_VERSION_V6
+            if payload["eye_angle_method_version"] not in (
+                eye_writer.EYE_ANGLE_METHOD_VERSION_V6,
+                eye_writer.EYE_ANGLE_METHOD_VERSION_V7,
             ):
                 raise ValueError(
                     "Eye-angle materialization plan names an unsupported method version."
                 )
-            eye_angle_method_version = eye_writer.EYE_ANGLE_METHOD_VERSION_V6
+            eye_angle_method_version = str(payload["eye_angle_method_version"])
             expected_fields = expected_fields | {"eye_angle_method_version"}
+        eye_geometry_run = None
+        if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
+            # v7 always names its eye-geometry run; no other method may.
+            expected_fields = expected_fields | {"eye_geometry_run"}
+            raw_geometry_run = payload.get("eye_geometry_run")
+            if (
+                type(raw_geometry_run) is not str
+                or not raw_geometry_run
+                or raw_geometry_run != raw_geometry_run.strip()
+                or "/" in raw_geometry_run
+            ):
+                raise ValueError(
+                    "Eye-angle v7 plan must name one exact eye-geometry run."
+                )
+            eye_geometry_run = raw_geometry_run
         if set(payload) != expected_fields:
             raise ValueError("Eye-angle materialization plan fields are not exact.")
         if (
@@ -627,7 +651,19 @@ class EyeAngleMaterializationPlan:
             eye_writer.EYE_ANGLE_METHOD_VERSION_V5
         )) != eye_angle_method_version or (
             ("body_frame" in source_contracts)
-            != (eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V6)
+            != (
+                eye_angle_method_version
+                in eye_writer.EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+            )
+        ) or (
+            ("ellipse_source" in source_contracts)
+            != (eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7)
+        ) or (
+            eye_geometry_run is not None
+            and (
+                not isinstance(source_contracts.get("ellipse_source"), Mapping)
+                or source_contracts["ellipse_source"].get("run_name") != eye_geometry_run
+            )
         ):
             raise ValueError(
                 "Eye-angle plan method version differs from its sealed receipt or "
@@ -718,6 +754,7 @@ class EyeAngleMaterializationPlan:
             source_contracts=dict(source_contracts),
             staged_input_integrity_receipt=dict(staged_receipt),
             eye_angle_method_version=eye_angle_method_version,
+            eye_geometry_run=eye_geometry_run,
         )
         if plan.to_receipt_payload() != payload:
             raise ValueError(
@@ -1139,6 +1176,38 @@ def _body_frame_selected_arrays(source_contracts: Mapping[str, Any]) -> list[str
     return [str(path) for path in paths]
 
 
+def _ellipse_source_selected_arrays(source_contracts: Mapping[str, Any]) -> list[str]:
+    """v7 only: the eye-geometry run arrays its sealed authority binds.
+
+    The staged subset holds exactly this closed inventory (both eyes'
+    ellipse_params/ellipse_success plus the run's instance_key), so the staged
+    authority can verify it; the worker reads only the ellipse arrays.
+    """
+
+    ellipse_source = source_contracts.get("ellipse_source")
+    if ellipse_source is None:
+        return []
+    if not isinstance(ellipse_source, Mapping):
+        raise ValueError("Eye-angle ellipse-source contract is malformed.")
+    authority = ellipse_source.get("source_authority")
+    allowed = authority.get("allowed_arrays") if isinstance(authority, Mapping) else None
+    if not isinstance(allowed, Mapping) or not allowed:
+        raise ValueError("Eye-angle ellipse-source contract lacks its array inventory.")
+    paths: list[str] = []
+    for entry in allowed.values():
+        ref = entry.get("array_ref") if isinstance(entry, Mapping) else None
+        path = ref[1:] if isinstance(ref, str) and ref.startswith("/") else None
+        if (
+            path is None
+            or not path.startswith(f"{EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/")
+            or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise ValueError("Eye-angle ellipse-source array path is unsafe.")
+        paths.append(path)
+    return paths
+
+
 def _resolve_source_plan(
     source_zarr: Path,
     *,
@@ -1150,6 +1219,7 @@ def _resolve_source_plan(
     verify_staged_payload: bool = True,
     _opened_root: Any = None,
     method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
+    eye_geometry_run: str | None = None,
 ) -> tuple[
     Any,
     dict[str, Any],
@@ -1199,6 +1269,13 @@ def _resolve_source_plan(
         if staged_input_integrity_receipt is not None and receipt_bound_staged_subset
         else None
     )
+    staged_eye_geometry_run_authority = (
+        eye_writer._staged_eye_geometry_run_authority_from_input_receipt(
+            staged_input_integrity_receipt
+        )
+        if staged_input_integrity_receipt is not None and receipt_bound_staged_subset
+        else None
+    )
     context = eye_writer._resolve_eye_angle_inputs(
         root,
         subject_shape_run=subject_shape_run,
@@ -1206,6 +1283,8 @@ def _resolve_source_plan(
         keypoint_run=keypoint_run,
         _staged_subject_shape_authority=staged_subject_shape_authority,
         _staged_keypoint_authority=staged_keypoint_authority,
+        eye_geometry_run=eye_geometry_run,
+        _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
         _completed_ineligible_subject_shape_candidate=(
             completed_ineligible_subject_shape_candidate
         ),
@@ -1250,6 +1329,7 @@ def _resolve_source_plan(
         str(path) for path in source_contracts["resolved_arrays"].values() if path
     )
     selected_arrays.extend(_body_frame_selected_arrays(source_contracts))
+    selected_arrays.extend(_ellipse_source_selected_arrays(source_contracts))
     selected_arrays = sorted(set(selected_arrays))
 
     selected_files: set[Path] = set()
@@ -1325,17 +1405,31 @@ def build_eye_angle_materialization_plan(
     smoothing_window: int | None = None,
     _receipt_capture_telemetry: dict[str, Any] | None = None,
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
+    eye_geometry_run: str | None = None,
 ) -> EyeAngleMaterializationPlan:
     """Resolve exact inputs without creating scratch or mutating the archive.
 
     ``eye_angle_method_version`` is chosen here, at planning time, and sealed
-    in the plan (serialized only for v6), the staged-input receipt (v2 for v6)
-    and the source contracts; apply can only replay it.
+    in the plan (serialized only when not v5), the staged-input receipt (v2
+    for v6, v3 for v7) and the source contracts; apply can only replay it.
+    v7 requires ``eye_geometry_run`` (sealed in the plan and, through its
+    authority, in the receipt and source contracts); other methods refuse it.
     """
 
     eye_angle_method_version = eye_writer._require_eye_angle_method_version(
         eye_angle_method_version
     )
+    if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
+        if eye_geometry_run is None:
+            raise ValueError(
+                f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} requires an explicit "
+                "--eye-geometry-run."
+            )
+    elif eye_geometry_run is not None:
+        raise ValueError(
+            "--eye-geometry-run applies only to "
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}."
+        )
 
     planner_identity = git_identity()
     planner_git_sha = planner_identity.get("git_sha")
@@ -1436,6 +1530,7 @@ def build_eye_angle_materialization_plan(
         ),
         _opened_root=source_root,
         method_version=eye_angle_method_version,
+        eye_geometry_run=eye_geometry_run,
     )
     resolved_name = _validate_run_name(run_name)
     existing_parent = source_root.get("analysis/eye_angle_runs")
@@ -1577,6 +1672,11 @@ def build_eye_angle_materialization_plan(
         source_contracts=contracts,
         staged_input_integrity_receipt=staged_input_integrity_receipt,
         eye_angle_method_version=eye_angle_method_version,
+        eye_geometry_run=(
+            context.ellipse_source.run_name
+            if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+            else None
+        ),
     )
 
 
@@ -1609,12 +1709,22 @@ def _validate_reused_plan_request(
     fps: float | None,
     smoothing_window: int | None,
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
+    eye_geometry_run: str | None = None,
 ) -> None:
     """Require an apply request to equal every receipt-bound plan setting."""
 
     if eye_angle_method_version != plan.eye_angle_method_version:
         raise ValueError(
             "Eye-angle admission receipt eye_angle_method_version differs from request."
+        )
+    requested_geometry_run = (
+        None
+        if eye_geometry_run is None
+        else str(eye_geometry_run).strip().strip("/").rsplit("/", 1)[-1]
+    )
+    if requested_geometry_run != plan.eye_geometry_run:
+        raise ValueError(
+            "Eye-angle admission receipt eye_geometry_run differs from request."
         )
 
     current_identity = git_identity()
@@ -1764,6 +1874,7 @@ def _sealed_selected_arrays(
         if path is not None:
             selected.append(require_relative_array_path(path))
     selected.extend(_body_frame_selected_arrays(contracts))
+    selected.extend(_ellipse_source_selected_arrays(contracts))
     return tuple(sorted(set(selected)))
 
 
@@ -1873,6 +1984,22 @@ def _validate_receipt_bound_live_source_metadata(
             else:
                 if live_evidence != sealed_evidence:
                     errors.append("refined eye-assignment evidence changed")
+        if plan.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
+            sealed_geometry_run = (
+                eye_writer._staged_eye_geometry_run_authority_from_input_receipt(receipt)
+            )
+            try:
+                if (
+                    sealed_geometry_run is None
+                    or sealed_geometry_run.get("source_eye_geometry_run")
+                    != plan.eye_geometry_run
+                ):
+                    raise ValueError("the receipt seals another eye-geometry run")
+                validate_live_eye_geometry_run_authority(
+                    source_root, sealed_geometry_run
+                )
+            except ValueError as exc:
+                errors.append(f"eye-geometry run authority is stale or invalid: {exc}")
         allowed_arrays = subject_authority["allowed_arrays"]
         for relative_path, entry in allowed_arrays.items():
             node = subject_group.get(relative_path)
@@ -2008,6 +2135,14 @@ def _validate_reused_plan_source(plan: EyeAngleMaterializationPlan) -> dict[str,
         plan.source_zarr,
         subtree_path=f"keypoints_runs/{plan.keypoint_run}",
     ).to_json()
+    eye_geometry_run_metadata = (
+        validate_direct_consolidated_subtree(
+            plan.source_zarr,
+            subtree_path=f"{EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/{plan.eye_geometry_run}",
+        ).to_json()
+        if plan.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+        else None
+    )
     candidate_admission = plan.subject_shape_candidate_admission
     if candidate_admission is not None and subject_shape_metadata != (
         candidate_admission["direct_consolidated_metadata"]
@@ -2028,6 +2163,15 @@ def _validate_reused_plan_source(plan: EyeAngleMaterializationPlan) -> dict[str,
                 subject_shape_metadata if candidate_admission is not None else None
             ),
             "keypoint_direct_consolidated_metadata": keypoint_metadata,
+            **(
+                {
+                    "eye_geometry_run_direct_consolidated_metadata": (
+                        eye_geometry_run_metadata
+                    )
+                }
+                if eye_geometry_run_metadata is not None
+                else {}
+            ),
         }
     )
 
@@ -2155,6 +2299,8 @@ def _audit_eye_angle_source_revision(
                     SOURCE_PHYSICAL_PROFILE_AUTHORITATIVE_PUBLICATION
                 ),
                 verify_staged_payload=True,
+                method_version=plan.eye_angle_method_version,
+                eye_geometry_run=plan.eye_geometry_run,
             )
             if context.eye_geometry.run_name != plan.subject_shape_run:
                 errors.append("resolved subject-shape run changed")
@@ -2284,6 +2430,7 @@ def stage_eye_angle_sources(
         source_physical_profile=(SOURCE_PHYSICAL_PROFILE_RECEIPT_BOUND_STAGED_SUBSET),
         verify_staged_payload=False,
         method_version=plan.eye_angle_method_version,
+        eye_geometry_run=plan.eye_geometry_run,
     )
     if (
         staged_context.eye_geometry.run_name != plan.subject_shape_run
@@ -2879,10 +3026,13 @@ def publish_eye_angle_run(
     # activation.  Its physical storage still follows the plan's storage
     # profile (sharded for the default profile).  v5 publication is unchanged
     # (it does not consult the subject-shape candidate admission here).
+    # eye_angle_analysis.v7 reads a selector-ineligible eye-geometry candidate,
+    # so every v7 run publishes on this candidate path: complete,
+    # selector-ineligible, parent pointers untouched, no registry activation.
     candidate_source_publication = (
         plan.subject_shape_candidate_admission is not None
         and plan.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5
-    )
+    ) or plan.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7
     ineligible_publication = storage_candidate or candidate_source_publication
     median_filtered = is_median_filtered_method_version(plan.eye_angle_method_version)
     expected_array_count = _eye_angle_array_count(median_filtered=median_filtered)
@@ -3357,6 +3507,7 @@ def materialize_eye_angles(
     admission_receipt: Mapping[str, Any] | str | Path | None = None,
     admission_receipt_output: str | Path | None = None,
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
+    eye_geometry_run: str | None = None,
 ) -> dict[str, Any]:
     """Plan or execute the complete staged eye-angle materialization."""
 
@@ -3431,6 +3582,7 @@ def materialize_eye_angles(
                 fps=fps,
                 smoothing_window=smoothing_window,
                 eye_angle_method_version=eye_angle_method_version,
+                eye_geometry_run=eye_geometry_run,
             )
             receipt_source_check = _validate_reused_plan_source(receipt_plan)
             plan = receipt_plan
@@ -3457,6 +3609,7 @@ def materialize_eye_angles(
                 smoothing_window=smoothing_window,
                 _receipt_capture_telemetry=receipt_capture_telemetry,
                 eye_angle_method_version=eye_angle_method_version,
+                eye_geometry_run=eye_geometry_run,
             )
     telemetry.context["plan_resolution"] = {
         "mode": receipt_reuse_mode,
@@ -3596,6 +3749,8 @@ def materialize_eye_angles(
             writer_argv.extend(
                 ("--eye-angle-method-version", plan.eye_angle_method_version)
             )
+        if plan.eye_geometry_run is not None:
+            writer_argv.extend(("--eye-geometry-run", plan.eye_geometry_run))
         with telemetry.phase("scientific_compute"):
             compute_started = time.perf_counter()
             eye_writer.main(
@@ -3999,6 +4154,7 @@ def apply_eye_angle_materialization_plan(
         publication_acceptance_validator=publication_acceptance_validator,
         admission_receipt=receipt,
         eye_angle_method_version=plan.eye_angle_method_version,
+        eye_geometry_run=plan.eye_geometry_run,
     )
     if receipt_path is not None:
         result["admission_receipt_path"] = str(receipt_path)
@@ -4039,7 +4195,16 @@ def _build_parser() -> argparse.ArgumentParser:
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V6} reads the subject-shape body "
             "frame and requires component-assigned refined eye masks. It is "
             "selector-eligible like v5, except that a run from a subject-shape "
-            "candidate stays selector-ineligible and never moves latest."
+            "candidate stays selector-ineligible and never moves latest. "
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} is v6 with ellipses from "
+            "--eye-geometry-run; its runs are always selector-ineligible."
+        ),
+    )
+    parser.add_argument(
+        "--eye-geometry-run",
+        help=(
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only (required there): the "
+            "exact analysis/eye_geometry_runs/<run> supplying the ellipses."
         ),
     )
     parser.add_argument(
@@ -4137,6 +4302,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         admission_receipt=args.admission_receipt,
         admission_receipt_output=args.admission_receipt_output,
         eye_angle_method_version=args.eye_angle_method_version,
+        eye_geometry_run=args.eye_geometry_run,
     )
     if args.report is not None:
         _write_json_atomic(args.report.expanduser().resolve(), result)
