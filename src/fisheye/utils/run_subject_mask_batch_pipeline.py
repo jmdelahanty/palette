@@ -11,6 +11,10 @@ The utility is intentionally conservative:
 
 from __future__ import annotations
 
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.shared.batch_logging import utc_now_date as _utc_now_compact
 from fisheye.shared.json_safety import write_json_atomic
 import argparse
@@ -45,7 +49,13 @@ from fisheye.shared.subject_mask_registry_status import (
     emit_refined_subject_mask_stage_completion,
     emit_subject_mask_stage_completion,
 )
-from fisheye.shared.subject_mask_chunks import DEFAULT_MASK_PROBS_SHARD_ROIS
+from fisheye.shared.subject_mask_chunks import (
+    DEFAULT_MASK_PROBS_SHARD_ROIS,
+    MASK_PROBS_LAYOUT_EXPLICIT,
+    MASK_PROBS_LAYOUT_PUBLISHED,
+    REFINED_MASKS_LAYOUT_EXPLICIT,
+    REFINED_MASKS_LAYOUT_PUBLISHED,
+)
 from fisheye.shared.workflow_profile import WorkflowProfiler
 from fisheye.shared.zarr_helpers import consolidate_metadata_capture_expected_warnings
 from fisheye.shared.zarr_run_completion import (
@@ -534,8 +544,6 @@ def _inference_command(
         str(args.batch_size),
         "--mask-probs-dtype",
         args.mask_probs_dtype,
-        "--mask-probs-chunk-rois",
-        str(args.mask_probs_chunk_rois),
         "--no-write-masks-roi",
         "--async-output",
         "--output-queue-size",
@@ -560,11 +568,19 @@ def _inference_command(
                 str(plan.assignment_keypoint_run),
             ]
         )
+    mask_probs_layout = getattr(args, "mask_probs_layout", MASK_PROBS_LAYOUT_EXPLICIT)
     mask_probs_shard_rois = getattr(args, "mask_probs_shard_rois", None)
-    if mask_probs_shard_rois is not None:
-        cmd.extend(["--mask-probs-shard-rois", str(int(mask_probs_shard_rois))])
+    if mask_probs_layout == MASK_PROBS_LAYOUT_PUBLISHED:
+        # The published layout owner supplies chunk and shard rows.
+        cmd.extend(["--mask-probs-layout", MASK_PROBS_LAYOUT_PUBLISHED])
+    elif mask_probs_layout != MASK_PROBS_LAYOUT_EXPLICIT:
+        raise ValueError(f"Unsupported mask_probs_layout {mask_probs_layout!r}.")
     else:
-        cmd.append("--no-mask-probs-sharding")
+        cmd.extend(["--mask-probs-chunk-rois", str(args.mask_probs_chunk_rois)])
+        if mask_probs_shard_rois is not None:
+            cmd.extend(["--mask-probs-shard-rois", str(int(mask_probs_shard_rois))])
+        else:
+            cmd.append("--no-mask-probs-sharding")
     if args.model_require_unique:
         cmd.append("--model-require-unique")
     if args.model_include_non_success:
@@ -673,7 +689,23 @@ def _finalization_command(
         cmd.extend(["--subject-run", subject_run])
     if args.finalize_num_workers is not None:
         cmd.extend(["--num-workers", str(args.finalize_num_workers)])
-    if args.finalize_dense_mask_row_chunk is not None:
+    finalize_mask_layout = getattr(
+        args, "finalize_mask_layout", REFINED_MASKS_LAYOUT_EXPLICIT
+    )
+    if finalize_mask_layout == REFINED_MASKS_LAYOUT_PUBLISHED:
+        # The published layout owner supplies the refined chunk and shard rows.
+        if args.finalize_dense_mask_row_chunk not in (
+            None,
+            DEFAULT_FINALIZE_DENSE_MASK_ROW_CHUNK,
+        ):
+            raise ValueError(
+                "--finalize-mask-layout published_core_layout_v1 takes its rows from "
+                "the published layout; do not pass --finalize-dense-mask-row-chunk."
+            )
+        cmd.extend(["--dense-mask-layout", REFINED_MASKS_LAYOUT_PUBLISHED])
+    elif finalize_mask_layout != REFINED_MASKS_LAYOUT_EXPLICIT:
+        raise ValueError(f"Unsupported finalize_mask_layout {finalize_mask_layout!r}.")
+    elif args.finalize_dense_mask_row_chunk is not None:
         cmd.extend(["--dense-mask-row-chunk", str(args.finalize_dense_mask_row_chunk)])
     if args.write_eye_geometry:
         cmd.append("--write-eye-geometry")
@@ -686,6 +718,10 @@ def _finalization_command(
             cmd.extend(["--sampled-contour-k", str(value)])
     if args.retain_source_seeds:
         cmd.append("--retain-source-seeds")
+    eye_assignment_method = getattr(args, "eye_assignment_method", None)
+    if eye_assignment_method not in (None, EYES_UNION_ASSIGNMENT_METHOD):
+        # Rendered only when explicitly selected; default commands unchanged.
+        cmd.extend(["--eye-assignment-method", str(eye_assignment_method)])
     cmd.extend(["--postcompute-backend", args.finalize_postcompute_backend])
     if args.finalize_postcompute_chunk_size is not None:
         cmd.extend(["--postcompute-chunk-size", str(args.finalize_postcompute_chunk_size)])
@@ -1441,6 +1477,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union -> eye_left/eye_right method passed to the finalizer "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
+    parser.add_argument(
         "--subject-output-parent",
         choices=SUBJECT_MASK_OUTPUT_PARENTS,
         default=SUBJECT_MASK_CANONICAL_OUTPUT_PARENT,
@@ -1477,6 +1522,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--roi-live-gpu-chunk-frames", type=int, default=32)
     parser.add_argument("--mask-probs-dtype", choices=("uint8", "float16"), default="uint8")
     parser.add_argument("--mask-probs-chunk-rois", type=int, default=32)
+    parser.add_argument(
+        "--mask-probs-layout",
+        choices=(MASK_PROBS_LAYOUT_EXPLICIT, MASK_PROBS_LAYOUT_PUBLISHED),
+        default=MASK_PROBS_LAYOUT_EXPLICIT,
+        help=(
+            f"{MASK_PROBS_LAYOUT_PUBLISHED!r} writes the raw core in the published "
+            "layout and ignores --mask-probs-chunk-rois/--mask-probs-shard-rois."
+        ),
+    )
     probability_storage = parser.add_mutually_exclusive_group()
     probability_storage.add_argument(
         "--mask-probs-shard-rois",
@@ -1562,6 +1616,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "Rows per physical Zarr chunk for dense refined masks_roi "
             f"(default: {DEFAULT_FINALIZE_DENSE_MASK_ROW_CHUNK}, current batch production candidate). "
             "Pass 16 explicitly for the historical small-chunk dense layout."
+        ),
+    )
+    parser.add_argument(
+        "--finalize-mask-layout",
+        choices=(REFINED_MASKS_LAYOUT_EXPLICIT, REFINED_MASKS_LAYOUT_PUBLISHED),
+        default=REFINED_MASKS_LAYOUT_EXPLICIT,
+        help=(
+            f"{REFINED_MASKS_LAYOUT_PUBLISHED!r} writes the refined draft's publishable "
+            "arrays in the published layout and ignores --finalize-dense-mask-row-chunk "
+            "(refused when it differs from the default)."
         ),
     )
     parser.add_argument(

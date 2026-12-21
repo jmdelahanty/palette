@@ -139,17 +139,49 @@ def test_strict_metadata_rejects_duplicate_keys_and_nonfinite_values(tmp_path: P
         load_source_recording_identity_profile(nonfinite)
 
 
-def test_metadata_is_bounded(tmp_path: Path) -> None:
+def test_root_metadata_larger_than_a_manifest_is_admitted(tmp_path: Path) -> None:
+    """A consolidated root outgrows the manifest bound through normal processing."""
+
+    root = tmp_path / "processed"
+    root.mkdir()
+    (root / "zarr.json").write_bytes(
+        b'{"zarr_format":3,"node_type":"group","attributes":{},'
+        b'"consolidated_metadata":{"kind":"inline","must_understand":false,'
+        b'"metadata":{"x":"'
+        + b"a" * MAX_RECORDING_MANIFEST_BYTES
+        + b'"}}}'
+    )
+
+    assert load_source_recording_identity_profile(root) is None
+
+
+def test_root_metadata_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fisheye.shared.source_recording_identity as identity
+
+    monkeypatch.setattr(identity, "MAX_ZARR_ROOT_METADATA_BYTES", 1024)
     root = tmp_path / "oversized"
     root.mkdir()
     (root / "zarr.json").write_bytes(
         b'{"zarr_format":3,"node_type":"group","attributes":{"x":"'
-        + b"a" * MAX_RECORDING_MANIFEST_BYTES
+        + b"a" * 1024
         + b'"}}'
     )
 
-    with pytest.raises(SourceRecordingIdentityError):
+    with pytest.raises(SourceRecordingIdentityError, match="root metadata is"):
         load_source_recording_identity_profile(root)
+
+
+def test_recording_manifest_keeps_its_four_mebibyte_bound(tmp_path: Path) -> None:
+    from fisheye.shared.source_recording_identity import load_strict_json_object
+
+    manifest = tmp_path / "recording_manifest.json"
+    manifest.write_bytes(b'{"x":"' + b"a" * MAX_RECORDING_MANIFEST_BYTES + b'"}')
+
+    assert MAX_RECORDING_MANIFEST_BYTES == 4 * 1024 * 1024
+    with pytest.raises(SourceRecordingIdentityError, match="exceeds"):
+        load_strict_json_object(manifest)
 
 
 def test_missing_direct_metadata_is_rejected(tmp_path: Path) -> None:

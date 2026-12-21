@@ -1,19 +1,29 @@
 """Byte-derived immutable storage plans for subject-mask core arrays.
 
-The module consumes exact logical schemas and emits storage manifests only.  It
-does not import Zarr, create arrays, activate selectors, or modify production
-writers.  Editable-draft and variable-length cache plans are separate future
-contracts because their write ownership and access units differ.
+The module consumes exact logical schemas and emits storage manifests.  It is
+also the single owner of the *published physical layout* (chunk grid, shard
+grid, codecs, dtype, fill value) of every publishable subject-mask array:
+inference and finalization create their draft copies of those arrays through
+:func:`create_published_layout_subject_mask_array`, and the publisher plans its
+destination arrays from the same functions, so a draft that already has the
+published layout can be published by copying its encoded shards.  It does not
+import Zarr, activate selectors, or decide which arrays a producer writes.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from typing import Any, Mapping
+
 from fisheye.shared.zarr.array_contracts import (
     ArrayContract,
     ArrayContractBinding,
     ArrayContractCatalog,
+)
+from fisheye.shared.zarr.array_factory import (
+    create_array_from_plan,
+    validate_array_metadata_declaration_from_plan,
 )
 from fisheye.shared.zarr.storage_intent import AccessPattern, StoragePlan, WriteMode
 from fisheye.shared.zarr.storage_planner import plan_storage
@@ -347,7 +357,182 @@ def plan_refined_subject_mask_publication_storage(
     )
 
 
+# Draft layout policies recorded by producers on the arrays they create.
+SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY = "published_core_layout_v1"
+SUBJECT_MASK_PUBLISHED_LAYOUT_FILL_VALUE = 0
+# The core kinds the publisher accepts (fisheye.shared.zarr.subject_mask_core_publication).
+SUBJECT_MASK_PUBLISHABLE_KINDS = (
+    "raw_probability_uint8",
+    "refined_dense_core",
+)
+
+
+def _plan_set_for_kind(
+    kind: str,
+    dimensions: SubjectMaskDimensions,
+    *,
+    profile: StorageProfile,
+) -> tuple[SubjectMaskStoragePlanSet, RawSubjectMaskSchema | RefinedSubjectMaskCoreSchema]:
+    if kind == "raw_probability_uint8":
+        encoding = SubjectMaskProbabilityEncoding.LINEAR_UINT8_0_255
+    elif kind == "refined_dense_core":
+        return (
+            plan_refined_subject_mask_publication_storage(dimensions, profile=profile),
+            REFINED_SUBJECT_MASK_CORE_SCHEMA_V1,
+        )
+    else:
+        raise ValueError(f"Unsupported publishable subject-mask kind {kind!r}.")
+    schema, _stage_kind = _raw_schema(encoding)
+    return (
+        plan_raw_subject_mask_storage(
+            dimensions,
+            encoding=encoding,
+            include_threshold_cache=True,
+            profile=profile,
+        ),
+        schema,
+    )
+
+
+def published_subject_mask_array_layout(
+    kind: str,
+    path: str,
+    *,
+    n_rois: int,
+    n_channels: int,
+    roi_height: int,
+    roi_width: int,
+    profile: StorageProfile = PUBLISHED_HTTP_V1,
+) -> tuple[ArrayContract, StoragePlan]:
+    """Return the contract and published storage plan of one core array.
+
+    This is the one definition producers and the publisher share. Row-domain
+    arrays do not depend on the frame count, so ``frame_row_offsets`` (the only
+    frame-domain array, which the publisher derives) is not a producer array.
+    """
+
+    resolved_path = str(path).strip().strip("/")
+    if resolved_path == "frame_row_offsets":
+        raise ValueError(
+            "frame_row_offsets is derived at publication, not written by producers."
+        )
+    dimensions = SubjectMaskDimensions(
+        n_frames=1,
+        n_rois=int(n_rois),
+        n_channels=int(n_channels),
+        roi_height=int(roi_height),
+        roi_width=int(roi_width),
+    )
+    plans, schema = _plan_set_for_kind(str(kind), dimensions, profile=profile)
+    entries = {entry.rule.path: entry for entry in plans.entries}
+    if resolved_path not in entries:
+        raise ValueError(
+            f"{resolved_path!r} is not a publishable {kind} subject-mask array."
+        )
+    bindings = {binding.path: binding for binding in schema.bindings}
+    binding = bindings[resolved_path]
+    contract = schema.contracts.resolve(binding.contract_id, binding.contract_version)
+    return contract, entries[resolved_path].plan
+
+
+def publishable_subject_mask_array_paths(kind: str) -> tuple[str, ...]:
+    """Producer-written core array paths of one kind (excludes derived arrays)."""
+
+    dimensions = SubjectMaskDimensions(
+        n_frames=1, n_rois=1, n_channels=1, roi_height=1, roi_width=1
+    )
+    plans, _schema = _plan_set_for_kind(str(kind), dimensions, profile=PUBLISHED_HTTP_V1)
+    return tuple(
+        entry.rule.path
+        for entry in plans.entries
+        if entry.rule.path != "frame_row_offsets"
+    )
+
+
+def create_published_layout_subject_mask_array(
+    group: Any,
+    name: str,
+    *,
+    kind: str,
+    path: str,
+    n_rois: int,
+    n_channels: int,
+    roi_height: int,
+    roi_width: int,
+    attributes: Mapping[str, object] | None = None,
+    overwrite: bool = False,
+    profile: StorageProfile = PUBLISHED_HTTP_V1,
+) -> Any:
+    """Create a producer array with exactly the published physical layout."""
+
+    contract, plan = published_subject_mask_array_layout(
+        kind,
+        path,
+        n_rois=n_rois,
+        n_channels=n_channels,
+        roi_height=roi_height,
+        roi_width=roi_width,
+        profile=profile,
+    )
+    if overwrite and name in group:
+        del group[name]
+    return create_array_from_plan(
+        group,
+        name=name,
+        contract=contract,
+        plan=plan,
+        fill_value=SUBJECT_MASK_PUBLISHED_LAYOUT_FILL_VALUE,
+        attributes={
+            **dict(attributes or {}),
+            "subject_mask_layout_policy": SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY,
+        },
+    )
+
+
+def subject_mask_array_has_published_layout(
+    declaration: Mapping[str, Any],
+    *,
+    kind: str,
+    path: str,
+    n_rois: int,
+    n_channels: int,
+    roi_height: int,
+    roi_width: int,
+    profile: StorageProfile = PUBLISHED_HTTP_V1,
+) -> bool:
+    """Whether one array's Zarr metadata (``zarr.json``) is the published layout.
+
+    Every physical field (shape, dtype, chunk grid, chunk-key encoding, codecs
+    including the shard index, fill value, dimension names) and the reserved
+    storage attributes must equal the published plan; other attributes may
+    differ.
+    """
+
+    contract, plan = published_subject_mask_array_layout(
+        kind,
+        path,
+        n_rois=n_rois,
+        n_channels=n_channels,
+        roi_height=roi_height,
+        roi_width=roi_width,
+        profile=profile,
+    )
+    return not validate_array_metadata_declaration_from_plan(
+        declaration,
+        contract=contract,
+        plan=plan,
+        fill_value=SUBJECT_MASK_PUBLISHED_LAYOUT_FILL_VALUE,
+    )
+
+
 __all__ = [
+    "SUBJECT_MASK_PUBLISHABLE_KINDS",
+    "SUBJECT_MASK_PUBLISHED_LAYOUT_FILL_VALUE",
+    "SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY",
+    "create_published_layout_subject_mask_array",
+    "published_subject_mask_array_layout",
+    "publishable_subject_mask_array_paths",
+    "subject_mask_array_has_published_layout",
     "SUBJECT_MASK_STORAGE_SCHEMA_ID",
     "SUBJECT_MASK_STORAGE_SCHEMA_VERSION",
     "SubjectMaskStoragePlanEntry",

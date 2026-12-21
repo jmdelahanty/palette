@@ -30,8 +30,11 @@ from fisheye.shared.refined_subject_component_contours import (
     SAMPLED_COMPONENT_CONTOUR_CANONICALIZATION,
     SAMPLED_COMPONENT_CONTOUR_PUBLICATION_PROFILE_ID,
     SAMPLED_COMPONENT_CONTOUR_PUBLICATION_PROFILE_VERSION,
-    extract_largest_external_contour,
-    sample_contours_fixed_k,
+    sample_largest_external_contours_block,
+)
+from fisheye.shared.subject_mask_worker_pool import (
+    initialize_subject_mask_worker,
+    subject_mask_worker_process_context,
 )
 from fisheye.shared.zarr.array_factory import (
     create_array_from_plan,
@@ -170,12 +173,9 @@ def _compute_sampled_contour_block(
     masks = np.asarray(run["masks_roi"][int(start) : int(stop)])
     payload: dict[str, np.ndarray] = {}
     for component_index, component in enumerate(component_labels):
-        contours = [
-            extract_largest_external_contour(mask) for mask in masks[:, component_index]
-        ]
-        points, valid, source_counts = sample_contours_fixed_k(
-            contours,
-            sample_count=int(sample_counts[component]),
+        points, valid, source_counts = sample_largest_external_contours_block(
+            masks[:, component_index],
+            int(sample_counts[component]),
             min_points=2,
         )
         prefix = f"components/{component}/sampled_contours"
@@ -226,14 +226,12 @@ def _generate_sampled_contours(
                 masks = np.asarray(masks_roi[start:stop])
                 payload: dict[str, np.ndarray] = {}
                 for component_index, component in enumerate(components.labels):
-                    contours = [
-                        extract_largest_external_contour(mask)
-                        for mask in masks[:, component_index]
-                    ]
-                    points, valid, source_counts = sample_contours_fixed_k(
-                        contours,
-                        sample_count=sample_counts[component],
-                        min_points=2,
+                    points, valid, source_counts = (
+                        sample_largest_external_contours_block(
+                            masks[:, component_index],
+                            sample_counts[component],
+                            min_points=2,
+                        )
                     )
                     prefix = f"components/{component}/sampled_contours"
                     payload[f"{prefix}/points_xy"] = points
@@ -246,7 +244,14 @@ def _generate_sampled_contours(
 
     range_iterator = iter(ranges)
     max_pending = effective_workers * 2
-    with ProcessPoolExecutor(max_workers=effective_workers) as pool:
+    # Fresh interpreters with capped native threads (see
+    # fisheye.shared.subject_mask_worker_pool). Workers re-open the source and
+    # return small payloads; the parent writes.
+    with ProcessPoolExecutor(
+        max_workers=effective_workers,
+        mp_context=subject_mask_worker_process_context(),
+        initializer=initialize_subject_mask_worker,
+    ) as pool:
         pending = set()
         for _ in range(min(max_pending, len(ranges))):
             start, stop = next(range_iterator)

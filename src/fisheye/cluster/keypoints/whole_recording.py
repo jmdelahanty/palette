@@ -605,7 +605,12 @@ def build_plan(
             run_names=run_names,
             resources=refinement_resources,
             prediction_job=prediction_job,
-            crop_run=cache.crop_run,
+            # With a separate crop-geometry run, the finalizer binds that run
+            # and treats the cache's crop run as the signed pixel provider.
+            crop_run=target.geometry_crop_run or cache.crop_run,
+            terminal_crop_run=(
+                cache.crop_run if target.geometry_crop_run else None
+            ),
             recording_identity=target.recording_id,
         )
         jobs.extend((prediction_job, refinement_job))

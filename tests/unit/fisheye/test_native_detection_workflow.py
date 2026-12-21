@@ -207,3 +207,29 @@ def test_native_detection_refuses_frame_index_for_identity_mapping(
             clips=(clip,),
             recording_frame_index=tmp_path / "index.parquet",
         )
+
+
+def test_max_detections_per_frame_reaches_every_work_unit_only_when_set(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    default = build_native_detection_fragment(_inputs(tmp_path))
+    for task in default.fragment.jobs[0].execution_group.tasks:
+        assert "--max-det" not in task.command
+    assert "max_detections_per_frame" not in default.fragment.metadata
+
+    several = build_native_detection_fragment(
+        replace(_inputs(tmp_path), max_detections_per_frame=5)
+    )
+    for task in several.fragment.jobs[0].execution_group.tasks:
+        index = task.command.index("--max-det")
+        assert task.command[index + 1] == "5"
+        assert "--config" in task.command
+    assert several.fragment.metadata["max_detections_per_frame"] == 5
+    # Everything else in the plan is unchanged.
+    assert several.fragment.jobs[1].command == default.fragment.jobs[1].command
+
+    for bad in (0, -1, True, 2.0):
+        with pytest.raises(ValueError, match="max_detections_per_frame"):
+            replace(_inputs(tmp_path), max_detections_per_frame=bad)

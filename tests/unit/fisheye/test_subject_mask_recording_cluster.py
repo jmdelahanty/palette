@@ -45,7 +45,6 @@ def _args(tmp_path: Path, *, stage: str) -> SimpleNamespace:
         geometry_crop_run="crop_strict_geometry_v2",
         device="0",
         batch_size=128,
-        mask_probs_shard_rois=2048,
         finalize_num_workers=16,
         model_coverage_class="dense_all_components",
         model_component_coverage_key="body+eyes+swim_bladder",
@@ -59,7 +58,8 @@ def _args(tmp_path: Path, *, stage: str) -> SimpleNamespace:
         expected_work_units_manifest=None,
         progress_dir=tmp_path / "progress",
         handoff_package_dir=None,
-        refined_keypoint_run="refined_keypoints_exact",
+        assignment_keypoint_group="keypoints_runs",
+        assignment_keypoints_run="keypoints_coordinate_successor_exact",
     )
 
 
@@ -119,7 +119,12 @@ def test_inference_pipeline_has_no_keypoint_dependency(tmp_path: Path) -> None:
         "subject_mask_shard_runs"
     )
     assert "--require-production-proof" in command
-    assert command[command.index("--mask-probs-shard-rois") + 1] == "2048"
+    # Raw drafts are written in the published layout; no restated numbers.
+    assert command[command.index("--mask-probs-layout") + 1] == (
+        "published_core_layout_v1"
+    )
+    assert "--mask-probs-shard-rois" not in command
+    assert "--mask-probs-chunk-rois" not in command
     assert command[command.index("--crop-run") + 1] == "crop_hybrid_pixels"
     assert command[command.index("--model-set-id") + 1] == (
         "subject_mask_set_exact"
@@ -193,11 +198,12 @@ def test_finalization_pipeline_binds_exact_keypoints_and_sampled_contours(
     )
 
     assert command[command.index("--assignment-keypoint-group") + 1] == (
-        "refined_keypoints_runs"
+        "keypoints_runs"
     )
     assert command[command.index("--assignment-keypoints-run") + 1] == (
-        "refined_keypoints_exact"
+        "keypoints_coordinate_successor_exact"
     )
+    assert "refined_keypoints_runs" not in command
     assert "--write-sampled-component-contours" in command
     assert "--no-write-component-contours" in command
     assert "--defer-registry-status" in command
@@ -208,3 +214,8 @@ def test_finalization_pipeline_binds_exact_keypoints_and_sampled_contours(
     assert command[command.index("--crop-run") + 1] == (
         "crop_strict_geometry_v2"
     )
+    # The refined draft is written in the published layout; no restated rows.
+    assert command[command.index("--finalize-mask-layout") + 1] == (
+        "published_core_layout_v1"
+    )
+    assert "--finalize-dense-mask-row-chunk" not in command

@@ -11,6 +11,7 @@ import numpy as np
 import zarr
 
 from .mask_store import MaskStoreError, open_mask_store
+from .subject_mask_chunks import whole_array_row_shards
 from .zarr_row_chunk_updates import update_rows_by_chunk
 
 COMPONENT_CONTOUR_SCHEMA_ID = "component_contours_v1"
@@ -80,6 +81,24 @@ def _group_source_path(group: zarr.Group) -> str:
     return str(getattr(group, "name", "") or "")
 
 
+def foreground_bounding_crop(
+    foreground: np.ndarray,
+) -> tuple[int, int, int, int] | None:
+    """Return the foreground bounding box grown by one pixel, clipped to the ROI."""
+
+    rows = np.flatnonzero(foreground.any(axis=1))
+    if rows.size == 0:
+        return None
+    columns = np.flatnonzero(foreground.any(axis=0))
+    height, width = (int(foreground.shape[0]), int(foreground.shape[1]))
+    return (
+        max(0, int(rows[0]) - 1),
+        min(height, int(rows[-1]) + 2),
+        max(0, int(columns[0]) - 1),
+        min(width, int(columns[-1]) + 2),
+    )
+
+
 def extract_largest_external_contour(
     mask: np.ndarray,
     *,
@@ -87,10 +106,59 @@ def extract_largest_external_contour(
 ) -> np.ndarray | None:
     """Return the largest external contour in ``(x, y)`` coordinates."""
 
-    mask_u8 = (np.asarray(mask, dtype=np.uint8) > 0).astype(np.uint8, copy=False)
-    if int(np.count_nonzero(mask_u8)) == 0:
+    values = np.asarray(mask)
+    if values.dtype == np.bool_:
+        foreground = values
+    elif values.dtype == np.uint8:
+        foreground = values != 0
+    else:
+        # Other dtypes keep the historical cast-then-threshold semantics.
+        foreground = np.asarray(values, dtype=np.uint8) > 0
+    if foreground.ndim != 2:
+        mask_u8 = foreground.astype(np.uint8)
+        if int(np.count_nonzero(mask_u8)) == 0:
+            return None
+        contours, _ = cv2.findContours(
+            mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+        )
+        return _select_largest_contour(contours, min_points=min_points)
+    crop = foreground_bounding_crop(foreground)
+    if crop is None:
         return None
-    contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    return largest_external_contour_in_crop(foreground, crop, min_points=min_points)
+
+
+def largest_external_contour_in_crop(
+    foreground: np.ndarray,
+    crop: tuple[int, int, int, int],
+    *,
+    min_points: int = 2,
+) -> np.ndarray | None:
+    """Largest external contour of a 2-D bool mask, traced inside ``crop``.
+
+    ``crop`` must be :func:`foreground_bounding_crop` of ``foreground``.
+    Border following is local and OpenCV pads the image with zeros, so the
+    foreground bounding box plus a one-pixel background margin (clipped at the
+    ROI edge) yields the identical contour point sequences; ``offset``
+    restores ROI coordinates.
+    """
+
+    row_start, row_stop, column_start, column_stop = crop
+    contours, _ = cv2.findContours(
+        np.ascontiguousarray(
+            foreground[row_start:row_stop, column_start:column_stop],
+            dtype=np.uint8,
+        ),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_NONE,
+        offset=(int(column_start), int(row_start)),
+    )
+    return _select_largest_contour(contours, min_points=min_points)
+
+
+def _select_largest_contour(
+    contours: Sequence[np.ndarray], *, min_points: int
+) -> np.ndarray | None:
     if not contours:
         return None
     candidates = tuple(
@@ -99,13 +167,29 @@ def extract_largest_external_contour(
         )
         for contour in contours
     )
-    contour = min(
-        candidates,
-        key=lambda points: (
-            -float(abs(cv2.contourArea(points.reshape(-1, 1, 2)))),
-            tuple(float(value) for value in points.ravel()),
-        ),
-    )
+    # Equivalent to min(key=(-|area|, coordinates)): the largest |area| wins
+    # and the coordinate tuple only breaks exact area ties (first minimum).
+    if len(candidates) == 1:
+        contour = candidates[0]
+    else:
+        areas = [
+            float(abs(cv2.contourArea(points.reshape(-1, 1, 2))))
+            for points in candidates
+        ]
+        largest = max(areas)
+        tied = [
+            points
+            for points, area in zip(candidates, areas, strict=True)
+            if area == largest
+        ]
+        contour = (
+            tied[0]
+            if len(tied) == 1
+            else min(
+                tied,
+                key=lambda points: tuple(float(value) for value in points.ravel()),
+            )
+        )
     if int(contour.shape[0]) < int(min_points):
         return None
     return contour
@@ -235,6 +319,323 @@ def sample_contours_fixed_k(
     return points_xy, valid, source_point_count
 
 
+_BLOCK_KEY_SHIFT = 1 << 20
+_BLOCK_PAD_BUDGET = 1 << 20  # padded vertices per vectorised group
+
+
+# ---------------------------------------------------------------------------
+# column windows
+# ---------------------------------------------------------------------------
+
+
+def _block_rows_contiguous(masks: np.ndarray) -> np.ndarray:
+    """Copy only if each 2D mask is not C-contiguous (a ``block[:, c]`` view is fine)."""
+
+    if masks.strides[-1] != masks.itemsize or masks.strides[-2] != masks.shape[-1] * masks.itemsize:
+        return np.ascontiguousarray(masks)
+    return masks
+
+
+def _block_as_uint8(masks: np.ndarray) -> np.ndarray:
+    """uint8 view for uint8/bool input (no copy), else ``(m > 0)`` as uint8."""
+
+    if masks.dtype == np.bool_:
+        masks = masks.view(np.uint8)
+    elif masks.dtype != np.uint8:
+        masks = (masks > 0).astype(np.uint8)
+    return _block_rows_contiguous(masks)
+
+
+def _block_foreground_windows(masks: np.ndarray, row_block: int = 8) -> np.ndarray:
+    """Return ``(N, 4)`` int64 ``[y0, y1, x0, x1)`` windows; empty rows get -1.
+
+    Columns are exact; rows are rounded outward to ``row_block`` rows.  The
+    window always contains every foreground pixel, which is all the
+    exactness argument needs (extra rows are zero).
+    """
+
+    masks = _block_rows_contiguous(masks)
+    n, h, w = masks.shape
+    out = np.full((n, 4), -1, dtype=np.int64)
+    if masks.dtype.itemsize == 1 and w % 8 == 0 and h % row_block == 0:
+        words = masks.view(np.uint64).reshape(n, h // row_block, row_block, w // 8)
+        coarse = np.bitwise_or.reduce(words, axis=2)  # (n, h/rb, w/8)
+        cols = (
+            np.bitwise_or.reduce(coarse, axis=1).view(np.uint8).reshape(n, w) != 0
+        )
+        rows = (coarse != 0).any(axis=2)  # (n, h/rb)
+        scale = row_block
+    else:
+        cols = masks.any(axis=1)
+        rows = masks.any(axis=2)
+        scale = 1
+    nonempty = cols.any(axis=1)
+    if nonempty.any():
+        c = cols[nonempty]
+        r = rows[nonempty]
+        out[nonempty, 0] = np.argmax(r, axis=1) * scale
+        out[nonempty, 1] = (r.shape[1] - np.argmax(r[:, ::-1], axis=1)) * scale
+        out[nonempty, 2] = np.argmax(c, axis=1)
+        out[nonempty, 3] = w - np.argmax(c[:, ::-1], axis=1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# per-mask contour selection (raw integer contour or original canonical form)
+# ---------------------------------------------------------------------------
+
+
+def _block_original_tie_key(points: np.ndarray) -> tuple:
+    return (
+        -float(abs(cv2.contourArea(points.reshape(-1, 1, 2)))),
+        tuple(float(value) for value in points.ravel()),
+    )
+
+
+def _block_select_largest(mask: np.ndarray, window) -> tuple | None:
+    """Return ('raw', int contour (n,2)) or ('canon', float32 canonical) or None."""
+
+    h, w = mask.shape
+    y0, y1, x0, x1 = window
+    a = x0 - 1 if x0 > 0 else 0
+    b = x1 + 1 if x1 < w else w
+    c = y0 - 1 if y0 > 0 else 0
+    d = y1 + 1 if y1 < h else h
+    contours, _ = cv2.findContours(
+        mask[c:d, a:b], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE, offset=(a, c)
+    )
+    if not contours:
+        return None
+    if len(contours) == 1:
+        return ("raw", contours[0].reshape(-1, 2))
+    areas = [abs(cv2.contourArea(c)) for c in contours]
+    best = max(areas)
+    tied = [c for c, area in zip(contours, areas) if area == best]
+    if len(tied) == 1:
+        return ("raw", tied[0].reshape(-1, 2))
+    candidates = [
+        canonicalize_closed_contour(c.reshape(-1, 2).astype(np.float32)) for c in tied
+    ]
+    return ("canon", min(candidates, key=_block_original_tie_key))
+
+
+def _block_canonicalize_many(contours: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Canonicalise raw integer contours in one padded array.
+
+    Returns ``closed`` float32 ``(M, Lmax + 1, 2)`` holding each canonical
+    contour in ``[:n]`` and its first point repeated in ``[n:]`` (the closing
+    point plus padding), and ``ok`` bool ``(M,)``; rows with ``ok == False``
+    are not fast-path eligible and must use the original functions.
+    """
+
+    m = len(contours)
+    lengths = np.fromiter((c.shape[0] for c in contours), dtype=np.int64, count=m)
+    lmax = int(lengths.max())
+    flat = np.concatenate(contours, axis=0)
+    fx = flat[:, 0].astype(np.int64)
+    fy = flat[:, 1].astype(np.int64)
+    total = int(fx.shape[0])
+    ptr = np.zeros(m, dtype=np.int64)
+    np.cumsum(lengths[:-1], out=ptr[1:])
+    ends = ptr + lengths - 1
+    local = np.arange(total, dtype=np.int64) - np.repeat(ptr, lengths)
+    # signed area (twice), exact in int64: sum x_i * y_next - x_next * y_i
+    nxt = np.arange(1, total + 1, dtype=np.int64)
+    nxt[ends] = ptr
+    cross = fx * fy[nxt] - fx[nxt] * fy
+    area2 = np.add.reduceat(cross, ptr)
+    # consecutive duplicate vertices inside a contour (not across contours)
+    same_next = (fx[nxt] == fx) & (fy[nxt] == fy)
+    same_next[ends] = False
+    consecutive_dup = np.add.reduceat(same_next.astype(np.int64), ptr) > 0
+    closing_dup = (fx[ptr] == fx[ends]) & (fy[ptr] == fy[ends])
+    # unique topmost-then-leftmost vertex (orientation independent)
+    key = fy * _BLOCK_KEY_SHIFT + fx
+    kmin = np.minimum.reduceat(key, ptr)
+    hits = key == np.repeat(kmin, lengths)
+    unique_start = np.add.reduceat(hits.astype(np.int64), ptr) == 1
+    start_raw = np.maximum.reduceat(np.where(hits, local, -1), ptr)
+    reverse = area2 < 0
+    ok = (lengths > 2) & ~consecutive_dup & ~closing_dup & (area2 != 0) & unique_start
+    # canonical position c -> raw (p + c) mod n (clockwise already) or
+    # (p - c) mod n (reversed); positions c >= n repeat canonical position 0
+    n = lengths[:, None]
+    c_pos = np.arange(lmax + 1, dtype=np.int64)[None, :]
+    c_pos = np.where(c_pos < n, c_pos, 0)
+    signed = np.where(reverse[:, None], -c_pos, c_pos)
+    idx = ptr[:, None] + (start_raw[:, None] + signed) % n
+    closed = np.empty((m, lmax + 1, 2), dtype=np.float32)
+    closed[..., 0] = np.take(fx, idx)
+    closed[..., 1] = np.take(fy, idx)
+    return closed, ok
+
+
+# ---------------------------------------------------------------------------
+# batched resampling of canonical contours
+# ---------------------------------------------------------------------------
+
+
+def _block_resample_closed_padded(
+    closed: np.ndarray, lengths: np.ndarray, sample_count: int
+) -> np.ndarray:
+    """Batched ``resample_closed_contour`` for canonical contours.
+
+    ``closed`` is float32 ``(M, L, 2)``: canonical points in ``[:n]``, first
+    point repeated in ``[n:]`` (``L >= n + 1``); integer valued, n >= 2.
+    """
+
+    k = int(sample_count)
+    m, lpad, _ = closed.shape
+    out = np.empty((m, k, 2), dtype=np.float32)
+    if m == 0:
+        return out
+    lengths = np.asarray(lengths, dtype=np.int64)
+    d = np.diff(closed, axis=1)
+    seg = np.sqrt(d[..., 0] * d[..., 0] + d[..., 1] * d[..., 1])  # float32
+    add_reduce = np.add.reduce
+    perim = np.fromiter(
+        (float(add_reduce(seg[i, :ni])) for i, ni in enumerate(lengths.tolist())),
+        dtype=np.float64,
+        count=m,
+    )
+    cum = np.zeros((m, lpad), dtype=np.float64)
+    cum[:, 1:] = np.cumsum(seg, axis=1)
+    targets = np.arange(k, dtype=np.float64)[None, :] * (perim / float(k))[:, None]
+    targets += 0.0
+    row_f = np.arange(m, dtype=np.float64)[:, None]
+    keys = np.empty((m, lpad), dtype=np.complex128)
+    keys.real = row_f
+    keys.imag = cum
+    query = np.empty((m, k), dtype=np.complex128)
+    query.real = row_f
+    query.imag = targets
+    j = np.searchsorted(keys.ravel(), query.ravel(), side="right").reshape(m, k)
+    j -= (np.arange(m, dtype=np.int64) * lpad)[:, None] + 1
+    last = lengths[:, None]  # closing-point index == len(xp) - 1
+    at_end = j >= last
+    j = np.minimum(j, last - 1)
+    rows = np.arange(m)[:, None]
+    x0 = cum[rows, j]
+    dx = cum[rows, j + 1] - x0
+    exact_hit = x0 == targets
+    t_minus = targets - x0
+    for axis in (0, 1):
+        fp = closed[..., axis].astype(np.float64)
+        y0 = fp[rows, j]
+        res = ((fp[rows, j + 1] - y0) / dx) * t_minus + y0
+        res = np.where(exact_hit, y0, res)
+        res = np.where(at_end, fp[rows, last], res)
+        out[..., axis] = res
+    return out
+
+
+def sample_largest_external_contours_block(
+    masks: np.ndarray,
+    sample_count: int,
+    *,
+    min_points: int = 2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Block form of the sampled-contour cache computation.
+
+    Returns exactly ``sample_contours_fixed_k([extract_largest_external_contour(m)
+    for m in masks], sample_count=K, min_points=min_points)``: same float32
+    points (bitwise), validity and source point counts.  Each shortcut is exact
+    by construction or defers to the per-row functions for that row:
+
+    * one 64-bit OR pass gives each mask's exact occupied columns and its rows
+      rounded outward to 8-row blocks; ``findContours`` runs on that window
+      plus a one-pixel ring with ``offset`` (empty masks are skipped);
+    * integer contour areas are exact, so only exact area ties are
+      canonicalized and compared with the original ``(-area, coordinates)``
+      key;
+    * canonicalization is vectorized only for contours with more than two
+      vertices, no duplicate vertices, non-zero area and a unique
+      topmost-then-leftmost vertex; others use ``canonicalize_closed_contour``
+      and ``resample_closed_contour``;
+    * batched resampling reproduces ``resample_closed_contour`` operation by
+      operation (float32 segment norms and pairwise perimeter sum, sequential
+      cumulative sum, numpy ``linspace``/``interp`` arithmetic).
+
+    The equality depends on OpenCV contour tracing and numpy's ``linspace`` /
+    ``interp`` arithmetic; ``test_refined_subject_sampled_contour_block`` pins it.
+    """
+
+    masks = np.asarray(masks)
+    masks = _block_as_uint8(masks)
+    n_rows = int(masks.shape[0])
+    k = int(sample_count)
+    points_xy = np.full((n_rows, k, 2), np.nan, dtype=np.float32)
+    valid = np.zeros((n_rows,), dtype=bool)
+    source_point_count = np.zeros((n_rows,), dtype=np.int32)
+    windows = _block_foreground_windows(masks)
+    window_list = windows.tolist()
+
+    raw_rows: list[int] = []
+    raw_contours: list[np.ndarray] = []
+    slow: list[tuple[int, np.ndarray]] = []  # (row, original canonical contour)
+    for row in np.flatnonzero(windows[:, 0] >= 0).tolist():
+        picked = _block_select_largest(masks[row], window_list[row])
+        if picked is None:
+            continue
+        kind, contour = picked
+        if kind == "raw":
+            raw_rows.append(row)
+            raw_contours.append(contour)
+        else:
+            slow.append((row, contour))
+
+    if raw_contours:
+        all_rows = np.asarray(raw_rows, dtype=np.int64)
+        all_len = np.fromiter(
+            (c.shape[0] for c in raw_contours), dtype=np.int64, count=len(raw_contours)
+        )
+        # bound padded memory: process length-sorted groups whose
+        # rows * max_length stays under the budget (rows are independent)
+        order = np.argsort(all_len, kind="stable")
+        groups: list[np.ndarray] = []
+        begin = 0
+        while begin < order.size:
+            end = begin + 1
+            while end < order.size and (end - begin + 1) * int(all_len[order[end]]) <= _BLOCK_PAD_BUDGET:
+                end += 1
+            groups.append(order[begin:end])
+            begin = end
+        for group in groups:
+            contours = [raw_contours[i] for i in group.tolist()]
+            closed, ok = _block_canonicalize_many(contours)
+            fast = np.flatnonzero(ok)
+            if fast.size:
+                rows = all_rows[group[fast]]
+                sel_len = all_len[group[fast]]
+                sel = closed[fast, : int(sel_len.max()) + 1]
+                points_xy[rows] = _block_resample_closed_padded(sel, sel_len, k)
+                valid[rows] = True
+                source_point_count[rows] = sel_len.astype(np.int32)
+            for i in np.flatnonzero(~ok).tolist():
+                slow.append(
+                    (
+                        int(all_rows[group[i]]),
+                        canonicalize_closed_contour(contours[i].astype(np.float32)),
+                    )
+                )
+
+    for row, contour in slow:
+        # identical to extract (min_points=2) followed by sample_contours_fixed_k
+        if int(contour.shape[0]) < 2:
+            continue
+        pts = np.asarray(contour, dtype=np.float32).reshape(-1, 2)
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        source_point_count[row] = np.int32(pts.shape[0])
+        if int(pts.shape[0]) < int(min_points):
+            continue
+        sampled = resample_closed_contour(pts, k)
+        if not bool(np.isfinite(sampled).all()):
+            continue
+        points_xy[row] = sampled
+        valid[row] = True
+    return points_xy, valid, source_point_count
+
+
 def write_sampled_component_contours(
     component_group: zarr.Group,
     contours_by_row: Sequence[np.ndarray | None],
@@ -249,6 +650,7 @@ def write_sampled_component_contours(
     boundary_policy: str = DEFAULT_BOUNDARY_POLICY,
     coordinate_space: str = DEFAULT_CONTOUR_COORDINATE_SPACE,
     min_points: int = 2,
+    whole_array_shard: bool = False,
 ) -> SampledComponentContourSummary:
     """Write a fixed-K sampled display contour cache for one component."""
 
@@ -271,6 +673,7 @@ def write_sampled_component_contours(
         boundary_policy=boundary_policy,
         coordinate_space=coordinate_space,
         min_points=int(min_points),
+        whole_array_shard=bool(whole_array_shard),
     )
 
 
@@ -289,8 +692,13 @@ def write_sampled_component_contour_arrays(
     boundary_policy: str = DEFAULT_BOUNDARY_POLICY,
     coordinate_space: str = DEFAULT_CONTOUR_COORDINATE_SPACE,
     min_points: int = 2,
+    whole_array_shard: bool = False,
 ) -> SampledComponentContourSummary:
-    """Persist a precomputed fixed-K sampled contour payload."""
+    """Persist a precomputed fixed-K sampled contour payload.
+
+    ``whole_array_shard`` stores each array as one shard of ``row_chunk``-row
+    inner chunks instead of one file per row chunk.
+    """
 
     points_xy = np.asarray(points_xy, dtype=np.float32)
     valid = np.asarray(valid, dtype=bool).reshape(-1)
@@ -347,18 +755,28 @@ def write_sampled_component_contour_arrays(
             "row_chunk": int(chunk),
         }
     )
+    def _layout(chunks: tuple[int, ...]) -> dict[str, object]:
+        if not whole_array_shard:
+            return {"chunks": chunks}
+        return {
+            "chunks": chunks,
+            "shards": whole_array_row_shards(chunks, total_rois),
+        }
+
     sampled_group.create_array(
         "points_xy",
         data=points_xy,
-        chunks=(chunk, sample_count, 2),
         overwrite=True,
+        **_layout((chunk, sample_count, 2)),
     )
-    sampled_group.create_array("valid", data=valid, chunks=(chunk,), overwrite=True)
+    sampled_group.create_array(
+        "valid", data=valid, overwrite=True, **_layout((chunk,))
+    )
     sampled_group.create_array(
         "source_point_count",
         data=source_point_count,
-        chunks=(chunk,),
         overwrite=True,
+        **_layout((chunk,)),
     )
     return SampledComponentContourSummary(
         component=str(component),
@@ -1095,6 +1513,7 @@ def write_refined_subject_sampled_component_contours(
     row_chunk: int = DEFAULT_SAMPLED_CONTOUR_ROW_CHUNK,
     min_points: int = 2,
     read_chunk_size: int = 256,
+    whole_array_shard: bool = False,
 ) -> list[SampledComponentContourSummary]:
     """Build fixed-K sampled contours directly from authoritative masks."""
 
@@ -1139,6 +1558,7 @@ def write_refined_subject_sampled_component_contours(
                 source_mask_run=source_mask_run,
                 source_mask_label_schema_id=source_label_schema,
                 min_points=int(min_points),
+                whole_array_shard=bool(whole_array_shard),
             )
         )
     return summaries

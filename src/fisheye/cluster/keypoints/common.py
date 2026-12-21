@@ -1146,7 +1146,15 @@ def build_refinement_job(
     prediction_job: LsfJob,
     crop_run: str,
     recording_identity: str,
+    terminal_crop_run: str | None = None,
 ) -> LsfJob:
+    """Plan the strict keypoint-v2 finalizer.
+
+    ``crop_run`` is the crop-geometry run the finalizer binds. When the
+    prediction read its pixels through a different signed provider run (a
+    hybrid crop run), pass that as ``terminal_crop_run``.
+    """
+
     safe_target = safe_component(target_id, default="target", max_length=56)
     job_key = f"refine:{target_id}"
     job_name = safe_component(
@@ -1180,6 +1188,11 @@ def build_refinement_job(
         str(analysis_zarr),
         "--crop-run",
         crop_run,
+        *(
+            ("--terminal-crop-run", terminal_crop_run)
+            if terminal_crop_run and terminal_crop_run != crop_run
+            else ()
+        ),
         "--terminal-artifact",
         str(terminal_output),
         "--raw-run",

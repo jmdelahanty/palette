@@ -138,8 +138,15 @@ def test_eye_trace_arrow_contract_preserves_exact_source_dtypes() -> None:
     assert fields["left_eye_angle_deg"].arrow_type == "float32"
     assert fields["reason_codes"].arrow_type == "uint16"
     assert fields["valid_frame"].arrow_type == "bool"
+    # Unsmoothed and smoothed angles are never null; the version-2 median
+    # columns are null exactly when the source run stores no median filter.
     assert all(
-        not field.nullable for field in contract.fields if "angle_deg" in field.name
+        not field.nullable
+        for field in contract.fields
+        if "angle_deg" in field.name and not field.name.endswith("_median")
+    )
+    assert all(
+        field.nullable for field in contract.fields if field.name.endswith("_median")
     )
 
     schema = exact_arrow_schema(EYE_TRACE_SAMPLES_TABLE, metadata={})

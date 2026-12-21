@@ -12,6 +12,10 @@ from fisheye.cluster.geometry_review_approval import (
     build_geometry_review_approval_workflow,
 )
 from fisheye.cluster.lsf import build_ssh_bsub_runner, submit_lsf_workflow
+from fisheye.cluster.registry_update_policy import (
+    REGISTRY_UPDATE_JOB,
+    add_registry_update_argument,
+)
 from fisheye.cluster.lsf.bundle import write_json_snapshot
 from fisheye.registry.geometry_review_approval import (
     build_geometry_review_approval_request,
@@ -79,10 +83,10 @@ def prepare_geometry_review_approval_submission(
     recording_id: str,
     analysis_zarr: str | Path,
     fit_review_run: str,
-    acquisition_candidate_run: str,
+    acquisition_candidate_run: str | None,
     source_detection_group_path: str,
     selected_candidate_kind: str,
-    semantic_compatibility: str,
+    semantic_compatibility: str | None,
     reviewer: str,
     reviewed_at_utc: str,
     decision_reason: str,
@@ -91,6 +95,8 @@ def prepare_geometry_review_approval_submission(
     submit: bool = False,
     submit_host: str | None = None,
     required_ci_success: bool = False,
+    gate_margin_mm: float | None = None,
+    registry_update: str = REGISTRY_UPDATE_JOB,
 ) -> dict[str, Any]:
     """Persist an immutable request and optionally submit its complete DAG."""
 
@@ -118,6 +124,7 @@ def prepare_geometry_review_approval_submission(
         reviewed_at_utc=reviewed_at_utc,
         decision_reason=decision_reason,
         palette_commit=commit,
+        registered_gate_margin_mm=gate_margin_mm,
     )
     verify_geometry_review_registry_precondition(request)
     root = _durable_approval_root(
@@ -133,6 +140,7 @@ def prepare_geometry_review_approval_submission(
         request_path=request_path,
         palette_repo=repo,
         run_root=run_root,
+        registry_update=registry_update,
     )
     approval_plan_path = run_root / "approval_plan.json"
     lsf_plan_path = run_root / "lsf_plan.json"
@@ -155,6 +163,8 @@ def prepare_geometry_review_approval_submission(
         "jobs_submitted": False,
         "workflow": plan.workflow.to_json(),
     }
+    if plan.deferred_registry_update is not None:
+        result["deferred_registry_update"] = dict(plan.deferred_registry_update)
     if not submit:
         return result
     existing = _existing_submission(submission_path)
@@ -197,6 +207,15 @@ def prepare_geometry_review_approval_submission(
     return result
 
 
+# --select value -> builder selected_candidate_kind.
+SELECT_CHOICES = {
+    "palette": "palette",
+    "acquisition": "acquisition",
+    "palette-fit-only": "palette_fit_only",
+}
+COMPARED_SELECT_CHOICES = frozenset({"palette", "acquisition"})
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", type=Path, required=True)
@@ -204,9 +223,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--recording-id", required=True)
     parser.add_argument("--analysis-zarr", type=Path, required=True)
     parser.add_argument("--fit-review-run", required=True)
-    parser.add_argument("--acquisition-candidate-run", required=True)
+    parser.add_argument(
+        "--acquisition-candidate-run",
+        help="Required with --select palette or acquisition; refused with "
+        "--select palette-fit-only.",
+    )
     parser.add_argument("--source-detection-group", required=True)
-    parser.add_argument("--select", choices=("palette", "acquisition"), required=True)
+    parser.add_argument(
+        "--select",
+        choices=tuple(SELECT_CHOICES),
+        required=True,
+        help=(
+            "palette-fit-only approves the Palette fit alone for a recording "
+            "whose geometry contract selects no rig-registered dish and that "
+            "has no acquisition candidate; it is refused otherwise."
+        ),
+    )
     parser.add_argument(
         "--semantic-compatibility",
         choices=(
@@ -214,7 +246,8 @@ def _parser() -> argparse.ArgumentParser:
             "different_feature_confirmed",
             "projected_edges_unresolved",
         ),
-        required=True,
+        help="Required with --select palette or acquisition; refused with "
+        "--select palette-fit-only.",
     )
     parser.add_argument("--reviewer", required=True)
     parser.add_argument("--reviewed-at-utc", required=True)
@@ -224,12 +257,46 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--submit-host")
     parser.add_argument("--required-ci-success", action="store_true")
     parser.add_argument("--submit", action="store_true")
+    parser.add_argument(
+        "--gate-margin-mm",
+        type=float,
+        default=None,
+        help=(
+            "Gate on the acquisition candidate's physical inner rim widened by "
+            "this many millimetres (rig camera scale). Requires --select "
+            "acquisition. Omit for the candidate's own valid_detection_region."
+        ),
+    )
+    add_registry_update_argument(parser)
     parser.add_argument("--result-json", type=Path)
     return parser
 
 
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.select in COMPARED_SELECT_CHOICES:
+        for flag, value in (
+            ("--acquisition-candidate-run", args.acquisition_candidate_run),
+            ("--semantic-compatibility", args.semantic_compatibility),
+        ):
+            if value is None:
+                parser.error(f"the following arguments are required: {flag}")
+    else:
+        for flag, value in (
+            ("--acquisition-candidate-run", args.acquisition_candidate_run),
+            ("--semantic-compatibility", args.semantic_compatibility),
+        ):
+            if value is not None:
+                parser.error(
+                    f"{flag} is not allowed with --select palette-fit-only: there "
+                    "is no acquisition candidate to compare."
+                )
+    return args
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parse_args(argv)
     result = prepare_geometry_review_approval_submission(
         registry_path=args.registry,
         dataset_id=args.dataset_id,
@@ -238,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fit_review_run=args.fit_review_run,
         acquisition_candidate_run=args.acquisition_candidate_run,
         source_detection_group_path=args.source_detection_group,
-        selected_candidate_kind=args.select,
+        selected_candidate_kind=SELECT_CHOICES[args.select],
         semantic_compatibility=args.semantic_compatibility,
         reviewer=args.reviewer,
         reviewed_at_utc=args.reviewed_at_utc,
@@ -248,6 +315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         submit=bool(args.submit),
         submit_host=args.submit_host,
         required_ci_success=bool(args.required_ci_success),
+        gate_margin_mm=args.gate_margin_mm,
+        registry_update=args.registry_update,
     )
     if args.result_json is not None:
         write_json_snapshot(args.result_json.expanduser().resolve(), result)

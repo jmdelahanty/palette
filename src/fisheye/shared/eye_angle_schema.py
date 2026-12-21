@@ -26,6 +26,11 @@ from fisheye.shared.zarr.storage_intent import AccessPattern, WriteMode
 
 EYE_ANGLE_ARRAY_SCHEMA_ID = "palette.analysis.eye_angle.compact_dense_arrays"
 EYE_ANGLE_ARRAY_SCHEMA_VERSION = 1
+# Version 2 is the version-1 inventory plus the stored median-filtered angle
+# arrays.  It is written by, and required for, the method versions below.
+EYE_ANGLE_MEDIAN_FILTERED_ARRAY_SCHEMA_VERSION = 2
+EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS = frozenset({"eye_angle_analysis.v6"})
+EYE_ANGLE_MEDIAN_SUFFIX = "_median"
 EYE_ANGLE_RUN_PARENT = "analysis/eye_angle_runs"
 EYE_ANGLE_RUN_SCHEMA_ID = "analysis.eye_angle_runs"
 EYE_ANGLE_RUN_SCHEMA_VERSION = 7
@@ -304,6 +309,38 @@ def canonical_angle_channels(block_width: int = 16) -> tuple[str, ...]:
 
 CANONICAL_ANGLE_CHANNELS = canonical_angle_channels()
 
+# Median-filtered channels mirror every base output that has a ``_smoothed``
+# variant on either row axis (no delta or derivative variants).
+_ROI_SMOOTHED_SET = frozenset(CANONICAL_ROI_ANGLE_CHANNELS)
+_FRAME_SMOOTHED_SET = frozenset(CANONICAL_FRAME_ANGLE_CHANNELS)
+MEDIAN_SOURCE_ANGLE_CHANNELS = tuple(
+    name
+    for name in ROI_ANGLE_BASE_OUTPUTS
+    if _variant(name, "smoothed") in _ROI_SMOOTHED_SET | _FRAME_SMOOTHED_SET
+)
+MEDIAN_ANGLE_CHANNELS = tuple(
+    f"{name}{EYE_ANGLE_MEDIAN_SUFFIX}" for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+)
+MEDIAN_ROI_SOURCE_CHANNELS = frozenset(
+    name
+    for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+    if _variant(name, "smoothed") in _ROI_SMOOTHED_SET
+)
+MEDIAN_FRAME_SOURCE_CHANNELS = frozenset(
+    name
+    for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+    if _variant(name, "smoothed") in _FRAME_SMOOTHED_SET
+)
+if set(FRAME_ANGLE_BASE_OUTPUTS) - set(ROI_ANGLE_BASE_OUTPUTS):
+    raise RuntimeError("Frame angle base outputs must be a subset of the ROI outputs.")
+
+
+def is_median_filtered_method_version(method_version: Any) -> bool:
+    return (
+        type(method_version) is str
+        and method_version in EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS
+    )
+
 
 def is_supported_legacy_eye_angle_run(attrs: Mapping[str, Any]) -> bool:
     """Return whether attrs name one exact, closed v2-v6 compatibility layout."""
@@ -516,9 +553,9 @@ def eye_qa_channel_metadata(
 
 
 def expected_eye_angle_channel_index_content(
-    *, angle_block_width: int
+    *, angle_block_width: int, median_filtered: bool = False
 ) -> dict[str, tuple[str, ...] | tuple[bool, ...]]:
-    """Return the exact semantic payload of all three channel-index groups."""
+    """Return the exact semantic payload of all channel-index groups."""
 
     angle_names = canonical_angle_channels(angle_block_width)
     roi_sets = {
@@ -558,11 +595,27 @@ def expected_eye_angle_channel_index_content(
         content[f"{group}/frame_available"] = tuple(
             name in frame_sets[group] for name in group_names
         )
+    if median_filtered:
+        content.update(_expected_median_channel_index_content())
     return content
 
 
+def _expected_median_channel_index_content() -> dict[str, tuple[Any, ...]]:
+    return {
+        "median_channel_index/name": MEDIAN_ANGLE_CHANNELS,
+        "median_channel_index/source_channel": MEDIAN_SOURCE_ANGLE_CHANNELS,
+        "median_channel_index/roi_available": tuple(
+            name in MEDIAN_ROI_SOURCE_CHANNELS for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+        ),
+        "median_channel_index/frame_available": tuple(
+            name in MEDIAN_FRAME_SOURCE_CHANNELS
+            for name in MEDIAN_SOURCE_ANGLE_CHANNELS
+        ),
+    }
+
+
 def expected_eye_angle_channel_index_attrs(
-    *, angle_block_width: int
+    *, angle_block_width: int, median_filtered: bool = False
 ) -> dict[str, dict[str, object]]:
     """Return exact group attributes for all compact-v7 channel indexes."""
 
@@ -571,6 +624,8 @@ def expected_eye_angle_channel_index_attrs(
         "vector_channel_index": len(ROI_VECTOR_CHANNELS),
         "qa_channel_index": len(ROI_QA_CHANNELS),
     }
+    if median_filtered:
+        counts["median_channel_index"] = len(MEDIAN_ANGLE_CHANNELS)
     return {
         group_name: eye_angle_channel_index_attrs(
             group_name,
@@ -604,6 +659,14 @@ def eye_angle_channel_index_attrs(
         )
     elif group_name == "vector_channel_index":
         attrs["component_axis"] = 2
+    elif group_name == "median_channel_index":
+        attrs.update(
+            {
+                "logical_lookup": "name",
+                "data_arrays": ["roi_angles_median", "frame_angles_median"],
+                "physical_order": "median_channel_index/name order",
+            }
+        )
     elif group_name != "qa_channel_index":
         raise ValueError(f"Unknown eye-angle channel-index group {group_name!r}.")
     return attrs
@@ -614,6 +677,7 @@ class EyeAngleDimensions:
     n_roi_rows: int
     n_frames: int
     angle_block_width: int = 16
+    median_filtered: bool = False
 
     def __post_init__(self) -> None:
         if type(self.n_roi_rows) is not int or self.n_roi_rows < 0:
@@ -626,10 +690,12 @@ class EyeAngleDimensions:
             raise ValueError(
                 "angle_block_width must be an exact integer of at least three."
             )
+        if type(self.median_filtered) is not bool:
+            raise ValueError("median_filtered must be an exact bool.")
 
     @property
     def contract_dimensions(self) -> dict[str, int]:
-        return {
+        dimensions = {
             "n_roi_rows": self.n_roi_rows,
             "n_frames": self.n_frames,
             "n_angle_channels": len(CANONICAL_ANGLE_CHANNELS),
@@ -637,6 +703,9 @@ class EyeAngleDimensions:
             "n_qa_channels": len(ROI_QA_CHANNELS),
             "angle_block_width": self.angle_block_width,
         }
+        if self.median_filtered:
+            dimensions["n_median_channels"] = len(MEDIAN_ANGLE_CHANNELS)
+        return dimensions
 
 
 def eye_angle_dimensions_from_run_attrs(
@@ -657,6 +726,7 @@ def eye_angle_dimensions_from_run_attrs(
         n_roi_rows=n_roi_rows,
         n_frames=n_frames,
         angle_block_width=order_contract.get("semantic_bundle_width"),
+        median_filtered=is_median_filtered_method_version(attrs.get("method_version")),
     )
 
 
@@ -739,9 +809,12 @@ def _declaration(
 
 
 def build_eye_angle_array_declarations(
-    *, byte_planner_adopted: bool = False
+    *, byte_planner_adopted: bool = False, median_filtered: bool = False
 ) -> tuple[AnalysisArrayDeclaration, ...]:
     """Return the exact 41-array inventory for one physical-policy mode.
+
+    ``median_filtered`` (array schema version 2, eye_angle_analysis.v6 only)
+    appends the six median-filtered arrays, giving 47.
 
     The default retains the established production declaration unchanged.
     Candidate byte-planned runs opt in explicitly and differ only in the
@@ -751,6 +824,8 @@ def build_eye_angle_array_declarations(
 
     if type(byte_planner_adopted) is not bool:
         raise TypeError("byte_planner_adopted must be an exact bool.")
+    if type(median_filtered) is not bool:
+        raise TypeError("median_filtered must be an exact bool.")
 
     def declared(*args: Any, **kwargs: Any) -> AnalysisArrayDeclaration:
         kwargs["byte_planner_adopted"] = byte_planner_adopted
@@ -1006,10 +1081,61 @@ def build_eye_angle_array_declarations(
             ),
         )
     )
+    if median_filtered:
+        for path, axis_dimension, axis_name in (
+            ("roi_angles_median", "n_roi_rows", "observation"),
+            ("frame_angles_median", "n_frames", "camera_frame"),
+        ):
+            declarations.append(
+                declared(
+                    path,
+                    FLOAT32,
+                    (axis_dimension, "n_median_channels"),
+                    (axis_name, "median_channel"),
+                    access=AccessPattern.WINDOWED,
+                    authority="derived_analysis_payload",
+                    fill=(
+                        "NaN where the source channel is non-finite, where fewer than "
+                        "min_finite finite samples share the window, where the row "
+                        "shares its frame with another detection row, and where the "
+                        "channel is unavailable on the axis"
+                    ),
+                    null="no separate null bitmap",
+                    units="deg",
+                    coordinate_space="mixed_angle_domain_declared_by_median_channel_index",
+                )
+            )
+        for name, width in (("name", 256), ("source_channel", 256)):
+            declarations.append(
+                declared(
+                    f"median_channel_index/{name}",
+                    UINT8,
+                    ("n_median_channels", width),
+                    ("channel", "utf8_byte"),
+                    access=AccessPattern.EAGER,
+                    authority="semantic_channel_index",
+                    fill="zero_padded_null_terminated_utf8",
+                    null="empty_string_is_all_zero_bytes",
+                )
+            )
+        for name in ("roi_available", "frame_available"):
+            declarations.append(
+                declared(
+                    f"median_channel_index/{name}",
+                    BOOL,
+                    ("n_median_channels",),
+                    ("channel",),
+                    access=AccessPattern.EAGER,
+                    authority="semantic_channel_availability",
+                    fill="false_means_channel_unavailable_on_axis",
+                )
+            )
+    expected_count = 47 if median_filtered else 41
     paths = [item.path for item in declarations]
-    if len(paths) != 41 or len(paths) != len(set(paths)):
+    if len(paths) != expected_count or len(paths) != len(set(paths)):
         raise RuntimeError(
-            "Eye-angle compact-v7 declaration inventory must contain 41 unique arrays."
+            "Eye-angle compact-v7 declaration inventory must contain "
+            f"{expected_count} unique arrays."
         )
     return tuple(declarations)
 
@@ -1023,11 +1149,16 @@ def eye_angle_array_schema_manifest(
     byte_planner_adopted: bool = False,
 ) -> dict[str, object]:
     declarations = build_eye_angle_array_declarations(
-        byte_planner_adopted=byte_planner_adopted
+        byte_planner_adopted=byte_planner_adopted,
+        median_filtered=dimensions.median_filtered,
     )
     return {
         "schema_id": EYE_ANGLE_ARRAY_SCHEMA_ID,
-        "schema_version": EYE_ANGLE_ARRAY_SCHEMA_VERSION,
+        "schema_version": (
+            EYE_ANGLE_MEDIAN_FILTERED_ARRAY_SCHEMA_VERSION
+            if dimensions.median_filtered
+            else EYE_ANGLE_ARRAY_SCHEMA_VERSION
+        ),
         "run_schema_id": EYE_ANGLE_RUN_SCHEMA_ID,
         "run_schema_version": EYE_ANGLE_RUN_SCHEMA_VERSION,
         "layout": EYE_ANGLE_LAYOUT,
@@ -1101,6 +1232,7 @@ def collect_eye_angle_channel_index_attrs(
         "angle_channel_index",
         "vector_channel_index",
         "qa_channel_index",
+        "median_channel_index",
     ):
         try:
             group = run_group[group_name]
@@ -1118,7 +1250,12 @@ def validate_eye_angle_compact_arrays(
     channel_index_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[EyeAngleSchemaIssue, ...]:
     issues: list[EyeAngleSchemaIssue] = []
-    expected = {item.path: item for item in build_eye_angle_array_declarations()}
+    expected = {
+        item.path: item
+        for item in build_eye_angle_array_declarations(
+            median_filtered=dimensions.median_filtered
+        )
+    }
     for path in sorted(set(arrays) - set(expected)):
         issues.append(
             EyeAngleSchemaIssue(
@@ -1166,7 +1303,8 @@ def validate_eye_angle_compact_arrays(
             )
         )
     content = expected_eye_angle_channel_index_content(
-        angle_block_width=dimensions.angle_block_width
+        angle_block_width=dimensions.angle_block_width,
+        median_filtered=dimensions.median_filtered,
     )
     for path, expected_values in content.items():
         if path not in arrays:
@@ -1204,7 +1342,8 @@ def validate_eye_angle_compact_arrays(
             )
 
     expected_attrs = expected_eye_angle_channel_index_attrs(
-        angle_block_width=dimensions.angle_block_width
+        angle_block_width=dimensions.angle_block_width,
+        median_filtered=dimensions.median_filtered,
     )
     if channel_index_attrs is None:
         for group_name in expected_attrs:

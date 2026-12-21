@@ -8,7 +8,12 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from fisheye.shared.keypoint_origin import MANUAL, MANUAL_CODE
+from fisheye.shared.keypoint_origin import (
+    MANUAL,
+    MANUAL_CODE,
+    MANUAL_NOT_VISIBLE,
+    MANUAL_NOT_VISIBLE_CODE,
+)
 from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
@@ -121,8 +126,34 @@ def anchored_point_origin_gaps(refined):
     return gaps
 
 
-def record_point_edits(refined, row, old_points, new_points):
-    """Only changed landmarks acquire manual origin; untouched seeds keep lineage."""
+def not_visible_mark_refusal(refined, *, recovered_roi_only):
+    """Why points in ``refined`` cannot be marked not visible; None when they can.
+
+    The mark needs both origin arrays and a run that already declares
+    ``manual_not_visible`` in ``keypoint_origin_codes``. The codebook is never
+    extended on first use: recovered and native runs bind it into their
+    contract digest, so crop-only (recovered) runs never take the mark.
+    """
+    if recovered_roi_only:
+        return "crop-only runs cannot record a not-visible point"
+    if any(name not in refined for name in POINT_ORIGIN_ARRAYS):
+        return "this run records no per-point origin"
+    codes = refined.attrs.get("keypoint_origin_codes")
+    declared = codes.get(MANUAL_NOT_VISIBLE) if isinstance(codes, Mapping) else None
+    if declared != MANUAL_NOT_VISIBLE_CODE:
+        return (
+            "this run's keypoint_origin_codes does not declare "
+            f"{MANUAL_NOT_VISIBLE}={MANUAL_NOT_VISIBLE_CODE}"
+        )
+    return None
+
+
+def record_point_edits(refined, row, old_points, new_points, not_visible=()):
+    """Only changed landmarks acquire manual origin; untouched seeds keep lineage.
+
+    Points in ``not_visible`` were marked not visible by a person: they take
+    ``manual_not_visible`` even when the seed was already NaN.
+    """
     dtype = refined["keypoints_roi"].dtype
     new_points = np.asarray(new_points, dtype=dtype)
     changed = ~np.all(
@@ -133,5 +164,8 @@ def record_point_edits(refined, row, old_points, new_points):
     edited = np.asarray(refined["keypoint_manual_edit"][row]).copy()
     origins[changed] = MANUAL_CODE
     edited[changed] = True
+    marked = [int(index) for index in not_visible]
+    origins[marked] = MANUAL_NOT_VISIBLE_CODE
+    edited[marked] = True
     refined["keypoint_origin"][row] = origins
     refined["keypoint_manual_edit"][row] = edited

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import filecmp
 import json
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -12,6 +13,7 @@ import pyarrow.parquet as pq
 from fisheye.cluster.native_detection import NativeDetectionAuthoritySpec
 from fisheye.shared.clipped_video_collection import (
     SOURCE_VIDEO_COLLECTION_METADATA_SCHEMA_ID,
+    ClippedVideoCollectionEvidenceError,
     verify_clipped_video_collection_live_files,
 )
 from fisheye.shared.pixel_frame_authority import (
@@ -309,13 +311,160 @@ def load_native_clip_collection_authority(
     )
 
 
+# Recording-relative directories where clipped recordings keep their index
+# files: the 2026-08 clipped analysis shell writes them at the recording root;
+# current transfer intake (organize_transfer_recordings INDEX_DIRECTORY) writes
+# them under derived/recording_frame_index.  Readers never write either.
+CLIPPED_INDEX_LOCATIONS = (".", "derived/recording_frame_index")
+RECORDING_CLIP_INDEX_NAME = "recording_clip_index.json"
+RECORDING_FRAME_INDEX_NAME = "recording_frame_index.parquet"
+
+
+@dataclass(frozen=True)
+class ClippedRecordingIndexes:
+    """The clip and frame index files one clipped recording is read through.
+
+    ``basis`` is ``sealed_collection`` when the acquisition record seals the
+    files (paths, SHA-256 and member identities live-verified), or
+    ``location_probe`` for historical records that do not seal a clipped
+    collection and so can only be resolved by their on-disk location.
+    """
+
+    recording_clip_index: Path
+    recording_frame_index: Path
+    basis: str
+    collection: NativeClipCollectionAuthority | None = None
+
+
+def _index_candidates(recording_dir: Path, name: str) -> tuple[Path, ...]:
+    return tuple(
+        (recording_dir / location / name).resolve()
+        for location in CLIPPED_INDEX_LOCATIONS
+    )
+
+
+def _searched_index_paths(recording_dir: Path) -> str:
+    return ", ".join(
+        str(path)
+        for name in (RECORDING_CLIP_INDEX_NAME, RECORDING_FRAME_INDEX_NAME)
+        for path in _index_candidates(recording_dir, name)
+    )
+
+
+def _require_no_conflicting_copy(
+    recording_dir: Path, selected: Path, *, label: str
+) -> None:
+    for candidate in _index_candidates(recording_dir, selected.name):
+        if candidate == selected or not candidate.exists():
+            continue
+        if not candidate.is_file() or not filecmp.cmp(
+            candidate, selected, shallow=False
+        ):
+            raise ValueError(
+                f"Clipped recording has two different {label} files: "
+                f"{selected} (sealed) and {candidate}. Refusing to choose."
+            )
+
+
+def _probe_clipped_index_location(recording_dir: Path) -> tuple[Path, Path]:
+    """Resolve unsealed historical indexes by location; refuse ambiguity."""
+
+    found: list[tuple[Path, Path]] = []
+    for location in CLIPPED_INDEX_LOCATIONS:
+        base = (recording_dir / location).resolve()
+        clip_index = base / RECORDING_CLIP_INDEX_NAME
+        frame_index = base / RECORDING_FRAME_INDEX_NAME
+        present = (clip_index.is_file(), frame_index.is_file())
+        if present == (True, True):
+            found.append((clip_index, frame_index))
+        elif any(present):
+            raise FileNotFoundError(
+                "Clipped recording index location is incomplete: "
+                f"{clip_index} exists={present[0]}, "
+                f"{frame_index} exists={present[1]}."
+            )
+    if not found:
+        raise FileNotFoundError(
+            "Clipped recording has no recording clip/frame index; searched "
+            f"{_searched_index_paths(recording_dir)}."
+        )
+    selected = found[0]
+    for other in found[1:]:
+        for chosen, candidate in zip(selected, other, strict=True):
+            if not filecmp.cmp(chosen, candidate, shallow=False):
+                raise ValueError(
+                    "Clipped recording has two different index files: "
+                    f"{chosen} and {candidate}. Refusing to choose."
+                )
+    return selected
+
+
+def resolve_clipped_recording_indexes(
+    target: NativeDetectionTarget,
+    *,
+    recording_dir: Path,
+) -> ClippedRecordingIndexes:
+    """Resolve a clipped recording's index files independent of its layout.
+
+    A sealed clipped collection in the acquisition record is the authority:
+    its recording-relative index paths are used and live-verified through
+    :func:`load_native_clip_collection_authority`.  Historical records that do
+    not seal a clipped collection resolve by location.  Either way, a second
+    index copy at the other known location must be byte-identical, otherwise
+    resolution refuses and names both paths.  Nothing is written.
+    """
+
+    recording = Path(recording_dir).expanduser().resolve()
+    _authority, raw_record = _load_native_archive_record(target)
+    metadata = raw_record.get("source_video_metadata")
+    frame_domain = raw_record.get("frame_domain")
+    sealed = (
+        isinstance(metadata, Mapping)
+        and metadata.get("schema_id") == SOURCE_VIDEO_COLLECTION_METADATA_SCHEMA_ID
+        and isinstance(frame_domain, Mapping)
+        and frame_domain.get("mode") == EXTERNAL_CLIPPED_FRAME_DOMAIN_MODE
+    )
+    if not sealed:
+        clip_index, frame_index = _probe_clipped_index_location(recording)
+        return ClippedRecordingIndexes(
+            recording_clip_index=clip_index,
+            recording_frame_index=frame_index,
+            basis="location_probe",
+        )
+    try:
+        collection = load_native_clip_collection_authority(
+            target, recording_dir=recording
+        )
+    except ClippedVideoCollectionEvidenceError as exc:
+        raise ClippedVideoCollectionEvidenceError(
+            f"Sealed clipped collection for {target.recording_id!r} does not "
+            f"verify against its live files ({exc}); known index locations: "
+            f"{_searched_index_paths(recording)}."
+        ) from exc
+    _require_no_conflicting_copy(
+        recording, collection.recording_clip_index, label="recording clip index"
+    )
+    _require_no_conflicting_copy(
+        recording, collection.recording_frame_index, label="recording frame index"
+    )
+    return ClippedRecordingIndexes(
+        recording_clip_index=collection.recording_clip_index,
+        recording_frame_index=collection.recording_frame_index,
+        basis="sealed_collection",
+        collection=collection,
+    )
+
+
 __all__ = [
+    "CLIPPED_INDEX_LOCATIONS",
+    "ClippedRecordingIndexes",
     "EXTERNAL_CLIPPED_FRAME_DOMAIN_MODE",
     "NativeArchiveAuthority",
     "NativeClipCollectionAuthority",
     "NativeClipCollectionMember",
     "load_native_archive_authority",
     "load_native_clip_collection_authority",
+    "resolve_clipped_recording_indexes",
     "validate_recording_frame_index",
     "recording_frame_work_unit_intervals",
 ]

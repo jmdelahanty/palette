@@ -56,6 +56,7 @@ from ..shared.subject_mask_registry_status import emit_subject_mask_stage_comple
 from ..shared.stage_provenance import build_stage_provenance, write_stage_provenance
 from ..shared.subject_mask_chunks import (
     DEFAULT_MASK_PROBS_SHARD_ROIS,
+    MASK_PROBS_LAYOUT_EXPLICIT,
     subject_mask_metric_row_chunk,
     subject_mask_storage_chunks,
 )
@@ -98,6 +99,11 @@ from ..shared.zarr_run_completion import (
     require_runs_parent,
 )
 from ..shared.zarr.manifest_digest import canonical_json_bytes
+from ..shared.zarr.subject_mask_storage import (
+    SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY,
+    create_published_layout_subject_mask_array,
+    published_subject_mask_array_layout,
+)
 from ..shared.zarr.training_crop_materialization import (
     bind_training_crop_materialization,
 )
@@ -2472,7 +2478,7 @@ class _DoubleBufferedProbabilityShardWriter:
             "row_count": self.total_rows,
             "channel_count": self.channel_count,
             "inner_chunk_shape": [int(value) for value in self.destination.chunks],
-            "outer_shard_shape": [int(value) for value in self.destination.shards],
+            "outer_shard_shape": [int(value) for value in (self.destination.shards or self.destination.chunks)],
             "inner_chunks_per_shard": int(
                 self.shard_rows // int(self.destination.chunks[0])
             ),
@@ -2623,8 +2629,16 @@ def _write_subject_mask_outputs(
         Mapping[str, SubjectMaskArrayUnitAccumulator] | None
     ) = None,
     mask_probs_destination_validation: str = (MASK_PROBS_DESTINATION_VALIDATION_FULL),
+    mask_probs_layout: str = MASK_PROBS_LAYOUT_EXPLICIT,
 ) -> float:
     total_rois = int(roi_source.total_rois)
+    published_layout = mask_probs_layout == SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY
+    if published_layout and write_masks_roi:
+        raise ValueError(
+            "The published raw layout does not cover the optional masks_roi cache."
+        )
+    if published_layout:
+        _raw_publishable_kind(mask_probs_dtype)
     height, width = map(int, roi_source.roi_shape)
     n_channels = int(len(mask_labels))
     storage_chunks = subject_mask_storage_chunks(total_rois, height, width)
@@ -2635,7 +2649,7 @@ def _write_subject_mask_outputs(
             storage_chunks[2],
             storage_chunks[3],
         )
-    if mask_probs_shard_rois is not None:
+    if mask_probs_shard_rois is not None and not published_layout:
         shard_rows = int(mask_probs_shard_rois)
         if (
             shard_rows <= int(storage_chunks[0])
@@ -2681,17 +2695,43 @@ def _write_subject_mask_outputs(
             **compression_kwargs,
         )
     else:
-        outer_shards = (int(mask_probs_shard_rois), 1, height, width)
-        probability_destination = run_group.create_array(
-            MASK_PROBS_CANONICAL_ARRAY,
-            shape=(total_rois, n_channels, height, width),
-            dtype=stored_prob_dtype,
-            chunks=storage_chunks,
-            shards=outer_shards,
-            fill_value=np.uint8(0) if mask_probs_dtype == "uint8" else np.float16(0.0),
-            overwrite=True,
-            **compression_kwargs,
-        )
+        if published_layout:
+            probability_destination = create_published_layout_subject_mask_array(
+                run_group,
+                MASK_PROBS_CANONICAL_ARRAY,
+                kind=_raw_publishable_kind(mask_probs_dtype),
+                path="mask_probs_roi",
+                n_rois=total_rois,
+                n_channels=n_channels,
+                roi_height=height,
+                roi_width=width,
+                overwrite=True,
+            )
+            storage_chunks = tuple(int(value) for value in probability_destination.chunks)
+            outer_shards = tuple(
+                int(value)
+                for value in (
+                    probability_destination.shards or probability_destination.chunks
+                )
+            )
+            if int(mask_probs_shard_rois or 0) != outer_shards[0]:
+                raise RuntimeError(
+                    "Published probability layout differs from the resolved rows."
+                )
+        else:
+            outer_shards = (int(mask_probs_shard_rois), 1, height, width)
+            probability_destination = run_group.create_array(
+                MASK_PROBS_CANONICAL_ARRAY,
+                shape=(total_rois, n_channels, height, width),
+                dtype=stored_prob_dtype,
+                chunks=storage_chunks,
+                shards=outer_shards,
+                fill_value=(
+                    np.uint8(0) if mask_probs_dtype == "uint8" else np.float16(0.0)
+                ),
+                overwrite=True,
+                **compression_kwargs,
+            )
         probability_destination.attrs.update(
             {
                 "storage_layout": "indexed_sharding_v1",
@@ -2709,11 +2749,24 @@ def _write_subject_mask_outputs(
             destination_validation_mode=mask_probs_destination_validation,
         )
         probs_arr = probability_shard_writer
-    run_group.create_array(
-        "available_channels",
-        data=np.ones((n_channels,), dtype=bool),
-        overwrite=True,
-    )
+    if published_layout:
+        create_published_layout_subject_mask_array(
+            run_group,
+            "available_channels",
+            kind=_raw_publishable_kind(mask_probs_dtype),
+            path="available_channels",
+            n_rois=total_rois,
+            n_channels=n_channels,
+            roi_height=height,
+            roi_width=width,
+            overwrite=True,
+        )[...] = np.ones((n_channels,), dtype=bool)
+    else:
+        run_group.create_array(
+            "available_channels",
+            data=np.ones((n_channels,), dtype=bool),
+            overwrite=True,
+        )
 
     metrics_group = run_group.require_group("metrics")
     prob_max = np.zeros((total_rois, n_channels), dtype=np.float32)
@@ -2899,47 +2952,151 @@ def _write_subject_mask_outputs(
                 output_worker.join()
         _raise_async_writer_error(output_errors)
 
-    metrics_group.create_array(
-        "prob_max", data=prob_max, chunks=(metric_row_chunk, n_channels), overwrite=True
-    )
-    metrics_group.create_array(
-        "mask_present",
-        data=mask_present,
-        chunks=(metric_row_chunk, n_channels),
-        overwrite=True,
-    )
-    metrics_group.create_array(
-        "area_px", data=area_px, chunks=(metric_row_chunk, n_channels), overwrite=True
-    )
-    metrics_group.create_array(
-        "centroid_xy",
-        data=centroid_xy,
-        chunks=(metric_row_chunk, n_channels, 2),
-        overwrite=True,
-    )
-    metrics_group.create_array(
-        "centroid_valid",
-        data=centroid_valid,
-        chunks=(metric_row_chunk, n_channels),
-        overwrite=True,
-    )
-    metrics_group.create_array(
-        "bbox_xyxy",
-        data=bbox_xyxy,
-        chunks=(metric_row_chunk, n_channels, 4),
-        overwrite=True,
-    )
-    metrics_group.create_array(
-        "bbox_valid",
-        data=bbox_valid,
-        chunks=(metric_row_chunk, n_channels),
-        overwrite=True,
-    )
+    metric_values = {
+        "prob_max": prob_max,
+        "mask_present": mask_present,
+        "area_px": area_px,
+        "centroid_xy": centroid_xy,
+        "centroid_valid": centroid_valid,
+        "bbox_xyxy": bbox_xyxy,
+        "bbox_valid": bbox_valid,
+    }
+    for metric_name in _RAW_PUBLISHED_METRIC_PATHS:
+        values = metric_values[metric_name]
+        if published_layout:
+            # One writer, whole arrays: each published shard is written once.
+            create_published_layout_subject_mask_array(
+                metrics_group,
+                metric_name,
+                kind=_raw_publishable_kind(mask_probs_dtype),
+                path=f"metrics/{metric_name}",
+                n_rois=total_rois,
+                n_channels=n_channels,
+                roi_height=height,
+                roi_width=width,
+                overwrite=True,
+            )[...] = values
+        else:
+            metrics_group.create_array(
+                metric_name,
+                data=values,
+                chunks=(metric_row_chunk, *values.shape[1:]),
+                overwrite=True,
+            )
     if probability_shard_writer is not None:
         run_group.attrs["mask_probs_shard_write"] = probability_shard_writer.finish(
             validation_row_step=int(storage_chunks[0]),
         )
     return float(time.perf_counter() - stage_start)
+
+
+_RAW_PUBLISHED_ROW_IDENTITY_PATHS = (
+    "source_crop_row_ids",
+    "instance_key",
+    "source_acquisition_frame_index",
+    "source_crop_xywh",
+)
+_RAW_PUBLISHED_METRIC_PATHS = (
+    "prob_max",
+    "mask_present",
+    "area_px",
+    "centroid_xy",
+    "centroid_valid",
+    "bbox_xyxy",
+    "bbox_valid",
+)
+
+
+def _raw_publishable_kind(mask_probs_dtype: str) -> str:
+    if str(mask_probs_dtype) != "uint8":
+        raise ValueError(
+            "The published raw layout exists only for uint8 probabilities "
+            "(raw_probability_uint8)."
+        )
+    return "raw_probability_uint8"
+
+
+def _apply_published_probability_layout(
+    args: argparse.Namespace,
+    *,
+    total_rois: int,
+    n_channels: int,
+    roi_height: int,
+    roi_width: int,
+) -> None:
+    """Resolve mask_probs_roi chunk/shard rows from the published layout owner.
+
+    The effective rows are written back to ``args`` so every existing
+    provenance field (run attrs, stage parameters, receipt unit rows) records
+    the layout actually written.
+    """
+
+    if bool(args.write_masks_roi):
+        raise ValueError(
+            "The published raw layout does not cover the optional masks_roi "
+            "threshold cache; omit --write-masks-roi."
+        )
+    if int(args.mask_probs_chunk_rois) != 32 or args.mask_probs_shard_rois != (
+        DEFAULT_MASK_PROBS_SHARD_ROIS
+    ):
+        raise ValueError(
+            "--mask-probs-layout published_core_layout_v1 takes its chunk and shard "
+            "rows from the published layout; do not pass --mask-probs-chunk-rois, "
+            "--mask-probs-shard-rois or --no-mask-probs-sharding."
+        )
+    _contract, plan = published_subject_mask_array_layout(
+        _raw_publishable_kind(args.mask_probs_dtype),
+        "mask_probs_roi",
+        n_rois=int(total_rois),
+        n_channels=int(n_channels),
+        roi_height=int(roi_height),
+        roi_width=int(roi_width),
+    )
+    assert plan.chunk_shape is not None
+    args.mask_probs_chunk_rois = int(plan.chunk_shape[0])
+    args.mask_probs_shard_rois = int((plan.shard_shape or plan.chunk_shape)[0])
+
+
+def _relayout_published_raw_row_identity_arrays(
+    run_group: zarr.Group,
+    *,
+    kind: str,
+    total_rois: int,
+    n_channels: int,
+    roi_height: int,
+    roi_width: int,
+) -> None:
+    """Rewrite the small row-identity arrays once, as whole published shards.
+
+    Several selection paths write these arrays with their own chunking; this
+    single writer rematerializes each present array in the published layout
+    and refuses any value or dtype change.
+    """
+
+    for path in _RAW_PUBLISHED_ROW_IDENTITY_PATHS:
+        if path not in run_group:
+            continue
+        values = np.asarray(run_group[path][...])
+        destination = create_published_layout_subject_mask_array(
+            run_group,
+            path,
+            kind=kind,
+            path=path,
+            n_rois=int(total_rois),
+            n_channels=int(n_channels),
+            roi_height=int(roi_height),
+            roi_width=int(roi_width),
+            overwrite=True,
+        )
+        if np.dtype(destination.dtype) != values.dtype or tuple(
+            destination.shape
+        ) != tuple(values.shape):
+            raise ValueError(
+                f"Raw {path} does not match its published dtype/shape contract."
+            )
+        destination[...] = values
+        if not np.array_equal(np.asarray(destination[...]), values):
+            raise RuntimeError(f"Published-layout rewrite of {path} changed values.")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -3196,6 +3353,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_const",
         const=None,
         help="Use ordinary mask_probs_roi chunks instead of the default indexed-sharded layout.",
+    )
+    parser.add_argument(
+        "--mask-probs-layout",
+        choices=(MASK_PROBS_LAYOUT_EXPLICIT, SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY),
+        default=MASK_PROBS_LAYOUT_EXPLICIT,
+        help=(
+            "Physical layout of the raw-core arrays. "
+            f"{SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY!r} writes mask_probs_roi, the "
+            "metrics and the row-identity arrays in exactly the published layout "
+            "(fisheye.shared.zarr.subject_mask_storage), so publication can copy "
+            "their shards; it takes no chunk/shard numbers. "
+            f"{MASK_PROBS_LAYOUT_EXPLICIT!r} (default) keeps --mask-probs-chunk-rois "
+            "/ --mask-probs-shard-rois."
+        ),
     )
     parser.add_argument(
         "--mask-probs-dtype",
@@ -3610,6 +3781,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "crop selection, placement, ROI extent, and acquisition mapping."
             )
     roi_height, roi_width = map(int, crop_source.roi_shape)
+    if args.mask_probs_layout == SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY:
+        _apply_published_probability_layout(
+            args,
+            total_rois=int(total_rois),
+            n_channels=len(mask_labels),
+            roi_height=int(roi_height),
+            roi_width=int(roi_width),
+        )
     model_input_size = (
         int(args.model_input_size)
         if args.model_input_size is not None
@@ -3781,7 +3960,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             mask_probs_destination_validation=str(
                 args.mask_probs_destination_validation
             ),
+            **(
+                {"mask_probs_layout": SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY}
+                if args.mask_probs_layout == SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY
+                else {}
+            ),
         )
+        if args.mask_probs_layout == SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY:
+            _relayout_published_raw_row_identity_arrays(
+                run_group,
+                kind=_raw_publishable_kind(args.mask_probs_dtype),
+                total_rois=int(total_rois),
+                n_channels=len(mask_labels),
+                roi_height=int(roi_height),
+                roi_width=int(roi_width),
+            )
         if package_selection is not None:
             assert selected_crop_rows is not None
             _validate_package_subject_mask_selection(
@@ -3966,7 +4159,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
     if args.mask_probs_chunk_rois is not None:
         run_group.attrs["mask_probs_chunk_rois"] = int(args.mask_probs_chunk_rois)
-    if args.mask_probs_shard_rois is not None:
+    if args.mask_probs_layout == SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY:
+        run_group.attrs["mask_probs_shard_rois"] = int(args.mask_probs_shard_rois)
+        run_group.attrs["mask_probs_storage_layout"] = "indexed_sharding_v1"
+        run_group.attrs["mask_probs_storage_policy"] = (
+            SUBJECT_MASK_PUBLISHED_LAYOUT_POLICY
+        )
+    elif args.mask_probs_shard_rois is not None:
         run_group.attrs["mask_probs_shard_rois"] = int(args.mask_probs_shard_rois)
         run_group.attrs["mask_probs_storage_layout"] = "indexed_sharding_v1"
         run_group.attrs["mask_probs_storage_policy"] = "default_indexed_sharding_v1"

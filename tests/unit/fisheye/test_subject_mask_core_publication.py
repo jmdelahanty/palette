@@ -215,6 +215,135 @@ def test_parallel_physical_row_bands_write_real_sharded_zarr(
     assert receipt["effective_physical_unit_workers"] == 3
 
 
+def _band_write_source() -> np.ndarray:
+    rng = np.random.default_rng(20261219)
+    return rng.integers(0, 255, size=(11, 2, 3, 3), dtype=np.uint8)
+
+
+def _expected_band_write_receipt(
+    source: np.ndarray, *, band_rows: int, workers: int
+) -> dict[str, object]:
+    starts = list(range(0, source.shape[0], band_rows))
+
+    def band_sha(start: int) -> str:
+        stop = min(source.shape[0], start + band_rows)
+        return hashlib.sha256(
+            np.ascontiguousarray(source[start:stop]).view(np.uint8)
+        ).hexdigest()
+
+    return {
+        "shape": list(source.shape),
+        "dtype": "uint8",
+        "physical_write_count": len(starts),
+        "encoded_physical_unit_copy_count": 0,
+        "boundary_reencode_count": len(starts),
+        "same_layout_stored_unit_copy_count": 0,
+        "same_layout_stored_object_copy_count": 0,
+        "encoded_object_copy_count": 0,
+        "encoded_bytes_copied": 0,
+        "effective_physical_unit_workers": min(workers, len(starts)),
+        "bounded_reopen_samples": [
+            {
+                "start_row": starts[index],
+                "stop_row": min(source.shape[0], starts[index] + band_rows),
+                "sha256": band_sha(starts[index]),
+            }
+            for index in sorted({0, len(starts) - 1})
+        ],
+        "digest_algorithm": core_publication.SUBJECT_MASK_CORE_ARRAY_DIGEST_ALGORITHM,
+        "sha256": hashlib.sha256(source.view(np.uint8)).hexdigest(),
+    }
+
+
+def _unit_receipt_record(source: np.ndarray, unit_rows: int) -> dict[str, object]:
+    units = []
+    for start in range(0, source.shape[0], unit_rows):
+        stop = min(source.shape[0], start + unit_rows)
+        units.append(
+            {
+                "start_row": start,
+                "stop_row": stop,
+                "sha256": hashlib.sha256(
+                    np.ascontiguousarray(source[start:stop]).view(np.uint8)
+                ).hexdigest(),
+            }
+        )
+    return {
+        "digest_algorithm": core_publication.SUBJECT_MASK_ARRAY_UNIT_DIGEST_ALGORITHM,
+        "units": units,
+    }
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize("record_kind", ["none", "whole", "units"])
+def test_physical_row_band_receipt_is_exact_for_every_digest_mode(
+    workers: int, record_kind: str
+) -> None:
+    """Preservation: band writes return the same receipt bytes in every mode."""
+
+    source = _band_write_source()
+    record: dict[str, object] | None
+    if record_kind == "whole":
+        record = {
+            "digest_algorithm": core_publication.SUBJECT_MASK_ARRAY_DIGEST_ALGORITHM,
+            "sha256": hashlib.sha256(source.view(np.uint8)).hexdigest(),
+        }
+    elif record_kind == "units":
+        # Units of three rows straddle the two-row physical bands.
+        record = _unit_receipt_record(source, 3)
+    else:
+        record = None
+    destination = np.zeros_like(source)
+    receipt = core_publication._write_physical_units(
+        destination,
+        source,
+        SimpleNamespace(shard_shape=(2, 2, 3, 3), chunk_shape=(1, 2, 3, 3)),
+        source_validation_record=record,
+        physical_unit_workers=workers,
+    )
+    np.testing.assert_array_equal(destination, source)
+    assert receipt == _expected_band_write_receipt(
+        source, band_rows=2, workers=workers
+    )
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize(
+    "tamper", ["middle_unit", "last_unit", "missing_unit", "extra_unit", "whole"]
+)
+def test_physical_row_band_receipt_mismatch_is_refused(
+    workers: int, tamper: str
+) -> None:
+    source = _band_write_source()
+    if tamper == "whole":
+        record: dict[str, object] = {
+            "digest_algorithm": core_publication.SUBJECT_MASK_ARRAY_DIGEST_ALGORITHM,
+            "sha256": "0" * 64,
+        }
+    else:
+        record = _unit_receipt_record(source, 3)
+        units = record["units"]
+        assert isinstance(units, list)
+        if tamper == "middle_unit":
+            units[1] = {**units[1], "sha256": "0" * 64}
+        elif tamper == "last_unit":
+            units[-1] = {**units[-1], "sha256": "0" * 64}
+        elif tamper == "missing_unit":
+            units.pop()
+        else:
+            units.append({"start_row": 11, "stop_row": 12, "sha256": "0" * 64})
+    with pytest.raises(
+        RuntimeError, match="differ from the validated source receipt"
+    ):
+        core_publication._write_physical_units(
+            np.zeros_like(source),
+            source,
+            SimpleNamespace(shard_shape=(2, 2, 3, 3), chunk_shape=(1, 2, 3, 3)),
+            source_validation_record=record,
+            physical_unit_workers=workers,
+        )
+
+
 def _components() -> SubjectMaskComponentRegistry:
     return SubjectMaskComponentRegistry(
         ("subject_body", "eye_left", "eye_right", "swim_bladder")
