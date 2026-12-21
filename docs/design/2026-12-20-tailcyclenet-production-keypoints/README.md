@@ -181,6 +181,19 @@ Still open:
    is for the first recording, and add a geometric check (eye separation, eye to swim-bladder distance) as a quality
    input afterwards, measured against the bend-frame lists in `upm-82ro`.
 
+   Evidence and direction since (2026-12-21). On the whole recording the stored quality member (policy
+   `observation_local_baseline`: flags for low confidence and source failed only; temporal and heading metrics
+   forbidden) marks exactly the 126 rows where the padded 5-point model returned nothing. A one-off script over
+   TailCycleNet's own points marks about 1,800 more frames: eye separation more than 30% off its median (585 frames),
+   a tail segment over three times its usual length (970), tail length more than 30% off (759); head visibility falls
+   below 0.5 on 7 frames. Jeremy on that policy: "this was meant to only be assuming the case of randomly sampled
+   frames, but from a full prediction on a video where that temporal information is readily available, it was meant to
+   be a method eventually. I think I just never got around to it". So the intended answer is a second, versioned
+   quality policy for whole-recording runs with geometry and temporal metrics, driven by the run's pose schema so it
+   serves every skeleton. It is a persisted-grammar addition to the quality member and needs its own design note and
+   owner; it is not part of this design's PRs. Until it exists, TailCycleNet runs are published with the baseline
+   policy, which will mark almost nothing.
+
 ## 6. Validation before any recording is published
 
 1. Extraction of the shared mechanics: the YOLO terminal job's receipt and arrays unchanged on a fixed input.
@@ -256,5 +269,7 @@ TailCycleNet run is published before the fix exists. The two options as put to h
   packaged model copy (section 5).
 - 2026-12-20: the coordinate successor refuses a TailCycleNet run (section 7.1). Jeremy chose the proper fix and gave
   it to eye-angles-troubleshooter.
+- 2026-12-21: Jeremy confirmed that richer keypoint quality checks for whole-recording predictions were always
+  intended (section 5, item 5). No owner yet.
 - 2026-12-20: palette-tailcycle owns this design and the terminal producer; full-pipeline-runner owns the planner's
   use and the finalization chain.
