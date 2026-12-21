@@ -51,6 +51,7 @@ from fisheye.cluster.lsf import (
     LsfResources,
     LsfWorkflow,
     build_bsub_command,
+    build_ssh_bsub_runner,
     shell_join,
     submit_lsf_workflow,
     write_json_snapshot,
@@ -1311,6 +1312,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--finalizer-mem-gb", type=int, default=8)
     parser.add_argument("--finalizer-walltime", default="1:00")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--submit-host",
+        default=os.environ.get("PALETTE_LSF_SUBMIT_HOST"),
+        help=(
+            "SSH host that runs each bsub command in --apply mode (for example "
+            "login1-citrus-poller), so the planner can run on a workstation "
+            "without LSF. Unset: bsub runs on this machine."
+        ),
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
@@ -1468,7 +1478,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         registered_gate_run=args.registered_gate_run,
     )
     if args.apply:
-        result = apply_plan(plan)
+        submit_host = str(args.submit_host or "").strip()
+        result = apply_plan(
+            plan,
+            runner=(
+                build_ssh_bsub_runner(submit_host) if submit_host else subprocess.run
+            ),
+        )
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:

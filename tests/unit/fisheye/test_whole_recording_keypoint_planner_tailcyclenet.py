@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1381,3 +1382,131 @@ def test_registered_recording_dir_check_reads_the_registry(tmp_path: Path) -> No
                 recording_id="rec_a",
                 recording_dir=tmp_path / "recordings" / "elsewhere",
             )
+
+
+# --- where --apply sends bsub ------------------------------------------------
+
+
+def _apply_through_the_command_line(
+    tmp_path: Path, monkeypatch, *extra: str, environment_host: str | None = None
+) -> dict:
+    """Run ``main --apply`` with submission replaced; return what it was given.
+
+    ``apply_plan`` is the planner's only submission path.  It is replaced here,
+    so no plan is written and no command is run.
+    """
+
+    _prepare_cli(tmp_path, monkeypatch)
+    if environment_host is None:
+        monkeypatch.delenv("PALETTE_LSF_SUBMIT_HOST", raising=False)
+    else:
+        monkeypatch.setenv("PALETTE_LSF_SUBMIT_HOST", environment_host)
+    seen: dict = {"hosts": []}
+
+    def ssh_runner_for(host: str):
+        seen["hosts"].append(host)
+        return ("ssh runner", host)
+
+    def record_apply(plan, *, runner):
+        seen["runner"] = runner
+        seen["plan"] = plan
+        return {"status": "submitted"}
+
+    monkeypatch.setattr(planner, "build_ssh_bsub_runner", ssh_runner_for)
+    monkeypatch.setattr(planner, "apply_plan", record_apply)
+    stream = io.StringIO()
+    with contextlib.redirect_stdout(stream):
+        assert (
+            planner.main(
+                [
+                    *_cli_arguments(tmp_path),
+                    "--model-set-id",
+                    "pose_set",
+                    "--model-run-id",
+                    "pose_run",
+                    "--model-input-contract",
+                    str(tmp_path / "pose_model_input_contract.json"),
+                    *extra,
+                ]
+            )
+            == 0
+        )
+    seen["stdout"] = stream.getvalue()
+    return seen
+
+
+def test_apply_runs_bsub_on_this_machine_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    seen = _apply_through_the_command_line(tmp_path, monkeypatch, "--apply")
+
+    assert seen["runner"] is subprocess.run
+    assert seen["hosts"] == []
+    assert not (tmp_path / "run_cli").exists()
+
+
+def test_apply_sends_bsub_through_the_submit_host(tmp_path: Path, monkeypatch) -> None:
+    seen = _apply_through_the_command_line(
+        tmp_path, monkeypatch, "--apply", "--submit-host", "login1-citrus-poller"
+    )
+
+    assert seen["runner"] == ("ssh runner", "login1-citrus-poller")
+    assert seen["hosts"] == ["login1-citrus-poller"]
+    assert seen["plan"].run_root == (tmp_path / "run_cli").resolve()
+
+
+def test_submit_host_defaults_to_the_environment_and_the_option_wins(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from_environment = _apply_through_the_command_line(
+        tmp_path / "a", monkeypatch, "--apply", environment_host="login1-citrus-poller"
+    )
+    overridden = _apply_through_the_command_line(
+        tmp_path / "b",
+        monkeypatch,
+        "--apply",
+        "--submit-host",
+        "another-host",
+        environment_host="login1-citrus-poller",
+    )
+    blank = _apply_through_the_command_line(
+        tmp_path / "c", monkeypatch, "--apply", "--submit-host", "  "
+    )
+
+    assert from_environment["runner"] == ("ssh runner", "login1-citrus-poller")
+    assert overridden["runner"] == ("ssh runner", "another-host")
+    assert blank["runner"] is subprocess.run and blank["hosts"] == []
+
+
+def test_submit_host_does_nothing_in_a_dry_run(tmp_path: Path, monkeypatch) -> None:
+    seen = _apply_through_the_command_line(
+        tmp_path, monkeypatch, "--dry-run", "--submit-host", "login1-citrus-poller"
+    )
+
+    assert "runner" not in seen and seen["hosts"] == []
+    assert "bsub command templates (no jobs submitted)" in seen["stdout"]
+    assert not (tmp_path / "run_cli" / "lsf_submission.json").exists()
+
+
+def test_submit_host_is_the_crop_planners_option() -> None:
+    """Same option, default and help as ``whole_recording_crop``."""
+
+    from fisheye.cluster import whole_recording_crop as crop_planner
+
+    def submit_host_action(parser):
+        (action,) = [
+            action
+            for action in parser._actions  # noqa: SLF001
+            if "--submit-host" in action.option_strings
+        ]
+        return action
+
+    ours = submit_host_action(planner.build_parser())
+    theirs = submit_host_action(crop_planner._build_parser())  # noqa: SLF001
+    assert (ours.option_strings, ours.default, ours.help, ours.type, ours.nargs) == (
+        theirs.option_strings,
+        theirs.default,
+        theirs.help,
+        theirs.type,
+        theirs.nargs,
+    )
