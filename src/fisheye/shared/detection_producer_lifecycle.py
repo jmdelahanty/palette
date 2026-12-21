@@ -1766,6 +1766,13 @@ def require_training_store_producer_declaration(schema_id: str, producer: Any) -
         )
     for name in sha256_fields:
         _require_sha256(producer.get(name), field_name=f"producer.{name}")
+    _exact_text(producer.get("recording_id"), field_name="producer.recording_id")
+    class_id = producer.get("class_id")
+    if type(class_id) is not int or class_id < 0:
+        raise ValueError(
+            "Training-store producer must declare the one class index of its "
+            "boxes (producer.class_id, a non-negative integer)."
+        )
 
 
 def _validate_source_evidence_internal_consistency(
@@ -1866,6 +1873,13 @@ def _validate_source_evidence_internal_consistency(
         require_training_store_producer_declaration(
             schema_id, evidence.get("producer")
         )
+        # The output is for one recording: the store it was written into and
+        # the source its producer read must be the same recording.
+        if evidence.get("recording_id") != evidence["producer"]["recording_id"]:
+            raise ValueError(
+                "Training-store detector output and its producer name "
+                "different recordings."
+            )
     else:  # pragma: no cover - registry validation makes this unreachable
         raise RuntimeError(f"Unsupported artifact source evidence schema: {schema_id!r}.")
 

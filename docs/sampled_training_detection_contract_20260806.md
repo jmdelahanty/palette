@@ -71,8 +71,14 @@ ledger:
 | Boxes are relative to | the stored array the model saw (full frame, or a no-padding resize) | the source camera's full frame |
 | Arrays | the same eight | the same eight |
 
+- The output is for one recording. Its sealed evidence names the recording of
+  the store it was written into, the `producer` block names the recording the
+  source was read from, and the two must be equal. The binder refuses the
+  output in a store that is for another recording, because instance keys are
+  minted under the store's recording identity.
 - The `producer` block says where the boxes came from: `kind`
-  (`acquisition_realtime_detector`), the ledger run and its record and
+  (`acquisition_realtime_detector`), the recording, the one class index every
+  box carries, the ledger run and its record and
   source-metadata SHA-256, the realtime-products record SHA-256, the detector
   that record names, what the recorder declared about the boxes, and how many
   rows the producer left out and why. It is part of the sealed source
@@ -88,8 +94,10 @@ ledger:
 - The binder is unchanged for model-made outputs: their evidence record has
   exactly the fields it always had, and existing bound runs validate as before.
   For the new family it checks that the evidence is about this store as it is
-  now (frame axis, frame mapping, camera extent) and records the producer in
-  the bound run's manifest.
+  now (recording, frame axis, frame mapping, camera extent) and records the
+  producer in the bound run's manifest. A v1 output must be the model family's
+  and a v2 output must be a registered producer family's; a mislabelled output
+  is refused.
 - Everything after the bound `detect_runs/<run>` is the same for both
   families: the review run, the box review, acceptance and crops.
 - Not covered: a source with no confidences, such as a table of boxes. The

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
@@ -37,6 +38,8 @@ def _producer(**changes) -> dict:
     producer = {
         "kind": "acquisition_realtime_detector",
         "score_semantics": "detector_confidence",
+        "recording_id": "recording-a",
+        "class_id": 0,
         "analysis_zarr": "/recordings/rec/zarr/rec_analysis.zarr",
         "ledger_run": "ledger_20261105",
         "ledger_record_sha256": "a" * 64,
@@ -62,6 +65,47 @@ def _store(tmp_path: Path) -> Path:
         {"stage_selector_eligible": False}
     )
     return store
+
+
+def _other_store(
+    tmp_path: Path, *, recording_id: str = "recording-a", hw: tuple[int, int] = (90, 120)
+) -> Path:
+    """Another store with the same sampling: another recording, or another camera size."""
+
+    store = tmp_path / "other" / "other_training.zarr"
+    store.parent.mkdir()
+    root = zarr.open_group(str(store), mode="w", zarr_format=3)
+    root.attrs.update(
+        {
+            "zarr_purpose": "training",
+            "zarr_use": "training",
+            "recording_id": recording_id,
+            "stage_selector_eligible": False,
+            "source_video_width": hw[1],
+            "source_video_height": hw[0],
+        }
+    )
+    raw = root.create_group("raw_video")
+    raw.attrs.update(
+        {"source_frame_count": 20, "source_video_width": hw[1], "source_video_height": hw[0]}
+    )
+    raw.create_array("images_full", data=np.zeros((3, *hw), dtype=np.uint8), chunks=(1, *hw))
+    raw.create_array(
+        "original_frame_indices", data=np.asarray([0, 5, 10], dtype=np.int32), chunks=(3,)
+    )
+    return store
+
+
+def _move_output(source: Path, destination: Path) -> None:
+    """Put one store's finished detector output into another store, byte for byte."""
+
+    lifecycle.require_detection_artifact_parent(
+        zarr.open_group(str(destination), mode="r+", use_consolidated=False)
+    )
+    shutil.copytree(
+        source / "detection_artifact_runs" / ARTIFACT,
+        destination / "detection_artifact_runs" / ARTIFACT,
+    )
 
 
 def _write(store: Path, **changes):
@@ -228,6 +272,14 @@ def test_an_output_with_no_boxes_at_all_still_binds(
         ({"class_ids": [0]}, "share one row count"),
         # The lifecycle refuses a source that does not identify itself.
         ({"producer": _producer(ledger_record_sha256="not-a-digest")}, "ledger_record_sha256"),
+        # The producer read another recording than the store is for.
+        ({"producer": _producer(recording_id="recording-b")}, "but the training store is for"),
+        ({"producer": _producer(recording_id="")}, "producer.recording_id"),
+        # One declared class: every row carries it.
+        ({"class_ids": [0, 1]}, "the one class index the producer declares"),
+        ({"producer": {k: v for k, v in _producer().items() if k != "class_id"}},
+         "must declare the one class index"),
+        ({"producer": _producer(class_id=True)}, "must declare the one class index"),
     ],
 )
 def test_a_malformed_output_is_refused_and_leaves_nothing(
@@ -291,6 +343,70 @@ def test_the_binder_refuses_a_tampered_stale_or_unfinished_output(
         _bind(store, scratch_outside_tmp)
 
     assert not (store / "detect_runs" / DETECT_RUN).exists()
+
+
+def test_an_output_made_for_one_recording_does_not_bind_in_another_recordings_store(
+    tmp_path: Path, scratch_outside_tmp: Path
+) -> None:
+    """Instance keys are minted under the store's recording: this must never bind."""
+
+    store = _store(tmp_path)
+    _write(store)
+    other = _other_store(tmp_path, recording_id="recording-b")
+    _move_output(store, other)
+
+    with pytest.raises(ValueError, match="made for another recording"):
+        build_and_publish_sampled_training_detection(
+            archive=other, artifact_run_id=ARTIFACT,
+            scratch_root=scratch_outside_tmp, run_id=DETECT_RUN,
+        )
+
+    assert not (other / "detect_runs").exists()
+    # The same bytes still bind in the store they were made for.
+    _bind(store, scratch_outside_tmp)
+
+
+def test_an_output_made_for_another_camera_size_does_not_bind(
+    tmp_path: Path, scratch_outside_tmp: Path
+) -> None:
+    store = _store(tmp_path)
+    _write(store)
+    other = _other_store(tmp_path, hw=(180, 240))
+    _move_output(store, other)
+
+    with pytest.raises(ValueError, match="another frame axis or camera extent"):
+        build_and_publish_sampled_training_detection(
+            archive=other, artifact_run_id=ARTIFACT,
+            scratch_root=scratch_outside_tmp, run_id=DETECT_RUN,
+        )
+
+    assert not (other / "detect_runs").exists()
+
+
+def test_the_schema_label_and_the_registered_family_must_agree(
+    tmp_path: Path, monkeypatch, scratch_outside_tmp: Path
+) -> None:
+    # A model-family output relabelled as the new schema.
+    target = fixtures._target_with_artifact(tmp_path, monkeypatch, "artifact-model")
+    model_output = zarr.open_group(
+        str(target / "detection_artifact_runs" / "artifact-model"), mode="r+",
+        use_consolidated=False,
+    )
+    model_output.attrs["schema_id"] = TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID
+    with pytest.raises(ValueError, match="not a registered training-store producer"):
+        build_and_publish_sampled_training_detection(
+            archive=target, artifact_run_id="artifact-model",
+            scratch_root=scratch_outside_tmp, run_id="detect-model",
+        )
+
+    # A realtime-detector output relabelled as a model-made one.
+    (tmp_path / "live").mkdir()
+    store = _store(tmp_path / "live")
+    _write(store)
+    _artifact(store, "r+").attrs["schema_id"] = "palette.training_detection_artifact.v1"
+    with pytest.raises(ValueError, match="must be the registered model family's"):
+        _bind(store, scratch_outside_tmp)
+    assert not (store / "detect_runs").exists()
 
 
 def test_a_bound_run_stops_validating_when_its_output_is_changed_afterwards(

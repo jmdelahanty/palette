@@ -302,6 +302,7 @@ def _artifact_evidence(
     artifact_run_id: str,
     raw: Any,
     dimensions: SampledTrainingDetectionDimensions,
+    recording_identity: str,
 ) -> tuple[Any, dict[str, Any]]:
     path = _artifact_path(archive, artifact_run_id)
     if not path.is_dir():
@@ -315,9 +316,16 @@ def _artifact_evidence(
             seal=seal,
             raw=raw,
             dimensions=dimensions,
+            recording_identity=recording_identity,
         )
     if artifact.attrs.get("schema_id") != "palette.training_detection_artifact.v1":
         raise ValueError("Artifact is not a sampled-training detector output.")
+    if seal.get("unbound_numeric_manifest_id") != _MODEL_OUTPUT_MANIFEST_ID:
+        # A second training manifest exists now; a v1 label must mean the model family.
+        raise ValueError(
+            "A v1 sampled-training detector output must be the registered "
+            f"model family's ({_MODEL_OUTPUT_MANIFEST_ID!r})."
+        )
     if artifact.attrs.get("stage_selector_eligible") is not False:
         raise ValueError("Detection artifact must remain selector-ineligible.")
     if artifact.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
@@ -354,6 +362,9 @@ def _artifact_evidence(
     }
 
 
+_MODEL_OUTPUT_MANIFEST_ID = "training_detection_with_source_mapping.v1"
+
+
 def _producer_artifact_evidence(
     artifact: Any,
     *,
@@ -361,13 +372,16 @@ def _producer_artifact_evidence(
     seal: Mapping[str, Any],
     raw: Any,
     dimensions: SampledTrainingDetectionDimensions,
+    recording_identity: str,
 ) -> dict[str, Any]:
     """Evidence for a detector output whose boxes no model run on the store made.
 
     The payload seal has already validated the output's registered manifest,
     its source evidence digest and that evidence against the run binding.
     What is checked here is that the evidence is about THIS store as it is
-    now: the same frame axis, the same frame mapping, the same camera extent.
+    now: the same recording, the same frame axis, the same frame mapping, the
+    same camera extent. Instance keys are minted under the store's recording
+    identity, so an output made for another recording must never bind here.
     """
 
     manifest_id = str(seal.get("unbound_numeric_manifest_id") or "")
@@ -396,6 +410,17 @@ def _producer_artifact_evidence(
         or artifact.attrs.get("producer_kind") != producer.get("kind")
     ):
         raise ValueError("Detector output producer declaration is inconsistent.")
+    if not recording_identity or evidence.get("recording_id") != recording_identity:
+        raise ValueError(
+            "Detector output was made for another recording "
+            f"({evidence.get('recording_id')!r}) than this store's "
+            f"({recording_identity!r})."
+        )
+    if producer.get("recording_id") != recording_identity:
+        raise ValueError("Detector output's producer read another recording.")
+    classes = np.asarray(artifact["class_ids"][:])
+    if classes.size and np.any(classes != producer.get("class_id")):
+        raise ValueError("Detector output rows differ from the producer's declared class.")
     extent = evidence.get("source_camera_extent")
     mapping_evidence = evidence.get("original_frame_mapping")
     if (
@@ -650,6 +675,7 @@ def _expected_arrays(
         artifact_run_id=artifact_run_id,
         raw=raw,
         dimensions=base_dimensions,
+        recording_identity=str(root.attrs.get("recording_id") or ""),
     )
     local_frames = np.asarray(artifact["frame_indices"][:], dtype=np.int32)
     bbox_norm = np.asarray(artifact["bbox_norm_coords"][:], dtype=np.float32)

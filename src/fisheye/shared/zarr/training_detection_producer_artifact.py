@@ -90,6 +90,7 @@ def _rows(
     scores: Any,
     class_ids: Any,
     score_semantics: str,
+    declared_class_id: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     frames = np.asarray(frame_indices)
     boxes = np.asarray(bbox_norm_coords, dtype=np.float64)
@@ -114,8 +115,11 @@ def _rows(
         raise ValueError("frame_indices leave the store's sampled frame axis.")
     if count and np.any(frames[1:] < frames[:-1]):
         raise ValueError("Detector output rows must be ordered by frame.")
-    if count and np.any(classes < 0):
-        raise ValueError("class_ids cannot be negative.")
+    if count and np.any(classes != declared_class_id):
+        raise ValueError(
+            "Every box must carry the one class index the producer declares "
+            f"(producer.class_id = {declared_class_id})."
+        )
     if not np.isfinite(boxes).all() or (count and np.any(boxes[:, 2:] <= 0.0)):
         raise ValueError("Boxes must be finite with positive width and height.")
     if count:
@@ -186,7 +190,15 @@ def write_training_store_detection_artifact(
 
     read_root, raw, mapping, dimensions = _mapping_from_archive(path)
     mapping_sha256 = array_payload_sha256(np.asarray(raw["original_frame_indices"][:]))
+    recording_id = str(read_root.attrs.get("recording_id") or "")
     _close_store(read_root)
+    if not recording_id:
+        raise ValueError("The training store does not name its recording (recording_id).")
+    if producer.get("recording_id") != recording_id:
+        raise ValueError(
+            f"The producer read recording {producer.get('recording_id')!r} but "
+            f"the training store is for {recording_id!r}."
+        )
     n_frames = int(dimensions.n_frames)
     frames, boxes, confidences, classes = _rows(
         n_frames=n_frames,
@@ -195,6 +207,7 @@ def write_training_store_detection_artifact(
         scores=scores,
         class_ids=class_ids,
         score_semantics=score_semantics,
+        declared_class_id=int(producer["class_id"]),
     )
     row_count = int(frames.shape[0])
     source_frames = mapping[frames.astype(np.int64, copy=False)].astype(np.int64)
@@ -204,6 +217,9 @@ def write_training_store_detection_artifact(
     evidence = {
         "schema_id": manifest.source_evidence_schema_id,
         "status": "unbound_source_evidence",
+        # The store this output was written into. The binder refuses the
+        # output in any store that is for another recording.
+        "recording_id": recording_id,
         "reference_node_path": TRAINING_STORE_REFERENCE_NODE_PATH,
         "source_camera_extent": {"width": width, "height": height, "units": "pixels"},
         "frame_row_count": n_frames,
