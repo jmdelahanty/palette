@@ -526,6 +526,26 @@ def test_each_labeler_sees_only_their_own_tasks_in_the_queue(tmp_path):
         store.close()
 
 
+def test_restoring_a_backup_is_blocked_while_per_task_labelers_have_open_tasks(tmp_path):
+    from fisheye.labeling.web_zarr_backup import _restore_assignment_conflicts_impl
+
+    store = _store(tmp_path)
+    try:
+        store.upsert_task(**_mask_task("part-a", [0, 1]), task_assignee_user="ana")
+        store.upsert_task(**_mask_task("part-b", [2, 3]), task_assignee_user="ben")
+        assert store.get_assignment("rec") is None
+        (conflict,) = _restore_assignment_conflicts_impl(store, ["rec", "unknown-rec"])
+        assert conflict["recording_id"] == "rec"
+        assert conflict["assignee_user"] == "ana, ben"
+        assert "one task at a time" in conflict["details"]
+        # Finished work no longer blocks a restore.
+        for task_id in ("part-a", "part-b"):
+            store.update_task_state(task_id=task_id, state="complete")
+        assert _restore_assignment_conflicts_impl(store, ["rec"]) == []
+    finally:
+        store.close()
+
+
 # --- two labelers, one mask run, the real save and Apply path -------------------
 
 

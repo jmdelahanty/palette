@@ -32,6 +32,8 @@ from fisheye.shared.zarr.sampled_training_detection_publication import (
 )
 from fisheye.shared.zarr_helpers import archive_metadata_publication_lock
 from fisheye.utils.predict_training_detections import (
+    ModelInputSpec,
+    read_model_spec_document,
     resolve_model_input_spec,
     run_training_zarr_prediction,
     select_frame_source,
@@ -91,7 +93,7 @@ def run_sampled_training_detection_canary(
     *,
     archive: str | Path,
     scratch_root: str | Path,
-    registry_path: str | Path,
+    registry_path: str | Path | None,
     model_run_id: Optional[str],
     model_path: Optional[str | Path],
     model_set_id: Optional[str],
@@ -106,22 +108,38 @@ def run_sampled_training_detection_canary(
     copy_backend: str,
     reuse_existing_artifact: bool = False,
     argv: Optional[Sequence[str]] = None,
+    model_spec: Optional[ModelInputSpec] = None,
+    reuse_artifact_if_present: bool = False,
 ) -> dict[str, Any]:
-    """Execute the complete node-local inference and strict publication chain."""
+    """Execute the complete node-local inference and strict publication chain.
+
+    With ``model_spec`` the model was resolved beforehand and no registry is
+    opened here; ``registry_path`` must then be ``None``.
+
+    ``reuse_artifact_if_present`` is for a retried job: an artifact run that an
+    earlier attempt published is bound after the same checks as
+    ``reuse_existing_artifact``; without one, inference runs as usual.
+    """
 
     target = Path(archive).expanduser().resolve()
     scratch = _node_local_scratch(Path(scratch_root))
-    registry = Path(registry_path).expanduser().resolve()
+    if (model_spec is None) == (registry_path is None):
+        raise ValueError("Give either a registry to resolve the model from or a model spec.")
+    registry = (
+        Path(registry_path).expanduser().resolve() if registry_path is not None else None
+    )
     artifact_name = _safe_run_id(artifact_run_id, option="artifact_run_id")
     detect_name = _safe_run_id(detect_run_id, option="detect_run_id")
     if not target.is_dir() or target.suffix != ".zarr":
         raise FileNotFoundError(f"Training Zarr does not exist: {target}")
-    if not registry.is_file():
+    if registry is not None and not registry.is_file():
         raise FileNotFoundError(f"Registry does not exist: {registry}")
     if batch_size <= 0 or max_det <= 0:
         raise ValueError("batch_size and max_det must be positive.")
     artifact_path = target / "detection_artifact_runs" / artifact_name
     artifact_exists = artifact_path.exists()
+    if reuse_artifact_if_present and artifact_exists:
+        reuse_existing_artifact = True
     if artifact_exists and not reuse_existing_artifact:
         raise FileExistsError(
             f"Target artifact run already exists: detection_artifact_runs/{artifact_name}"
@@ -136,7 +154,7 @@ def run_sampled_training_detection_canary(
             f"Target detect run already exists: detect_runs/{detect_name}"
         )
 
-    spec = resolve_model_input_spec(
+    spec = model_spec or resolve_model_input_spec(
         registry,
         model_run_id=model_run_id,
         model_path=(Path(model_path) if model_path is not None else None),
@@ -228,7 +246,8 @@ def run_sampled_training_detection_canary(
         "schema_version": CANARY_SCHEMA_VERSION,
         "status": "complete",
         "archive": str(target),
-        "registry": str(registry),
+        "registry": str(registry) if registry is not None else None,
+        "model_resolution": "model_spec" if model_spec is not None else "registry",
         "model": asdict(spec),
         "artifact_run_id": artifact_name,
         "detect_run_id": detect_name,
@@ -240,6 +259,7 @@ def run_sampled_training_detection_canary(
             "cpu": bool(cpu),
             "copy_backend": str(copy_backend),
             "reuse_existing_artifact": bool(reuse_existing_artifact),
+            "reuse_artifact_if_present": bool(reuse_artifact_if_present),
         },
         "source_copy": copy_receipt,
         "inference": inference,
@@ -261,6 +281,16 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--model-set-id")
     parser.add_argument(
+        "--model-spec",
+        type=Path,
+        help=(
+            "A palette.training_detection_model_spec document written by "
+            "fisheye.utils.resolve_detection_model_spec. The model is taken "
+            "from it and no registry is opened. Not with --registry, "
+            "--model-run-id, --model-path or --model-set-id."
+        ),
+    )
+    parser.add_argument(
         "--artifact-kind",
         choices=("training", "onnx", "tensorrt"),
         default="training",
@@ -281,6 +311,15 @@ def _parser() -> argparse.ArgumentParser:
             "repeating source copy, inference, or artifact publication."
         ),
     )
+    parser.add_argument(
+        "--reuse-artifact-if-present",
+        action="store_true",
+        help=(
+            "For a retried job: bind the named artifact if an earlier attempt "
+            "published it (same checks as --reuse-existing-artifact); "
+            "otherwise run inference."
+        ),
+    )
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--json", action="store_true")
     return parser
@@ -290,18 +329,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parser().parse_args(argv)
     archive = args.archive.expanduser().resolve()
     scratch = _node_local_scratch(args.scratch_root)
-    registry = (
-        (args.registry or RegistryPaths.from_env(Path.cwd()).path)
-        .expanduser()
-        .resolve()
-    )
-    spec = resolve_model_input_spec(
-        registry,
-        model_run_id=args.model_run_id,
-        model_path=args.model_path,
-        set_id=args.model_set_id,
-        artifact_kind=args.artifact_kind,
-    )
+    model_spec: Optional[ModelInputSpec] = None
+    registry: Optional[Path] = None
+    if args.model_spec is not None:
+        if any(
+            value is not None
+            for value in (args.registry, args.model_run_id, args.model_path, args.model_set_id)
+        ):
+            raise SystemExit(
+                "--model-spec already names the model; do not also pass --registry, "
+                "--model-run-id, --model-path or --model-set-id."
+            )
+        model_spec = read_model_spec_document(args.model_spec)
+        spec = model_spec
+    else:
+        registry = (
+            (args.registry or RegistryPaths.from_env(Path.cwd()).path)
+            .expanduser()
+            .resolve()
+        )
+        spec = resolve_model_input_spec(
+            registry,
+            model_run_id=args.model_run_id,
+            model_path=args.model_path,
+            set_id=args.model_set_id,
+            artifact_kind=args.artifact_kind,
+        )
     root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
     selection = select_frame_source(root, spec)
     artifact_path = (
@@ -320,7 +373,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "mode": "apply" if args.apply else "dry_run",
         "archive": str(archive),
         "scratch_root": str(scratch),
-        "registry": str(registry),
+        "registry": str(registry) if registry is not None else None,
+        "model_resolution": "model_spec" if model_spec is not None else "registry",
         "model": asdict(spec),
         "frame_source": asdict(selection),
         "artifact_run_id": _safe_run_id(
@@ -335,6 +389,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "cpu": bool(args.cpu),
             "copy_backend": str(args.copy_backend),
             "reuse_existing_artifact": bool(args.reuse_existing_artifact),
+            "reuse_artifact_if_present": bool(args.reuse_artifact_if_present),
         },
         "invariants": {
             "node_local_inference": True,
@@ -352,6 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         archive=archive,
         scratch_root=args.scratch_root,
         registry_path=registry,
+        model_spec=model_spec,
         model_run_id=args.model_run_id,
         model_path=args.model_path,
         model_set_id=args.model_set_id,
@@ -365,6 +421,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cpu=bool(args.cpu),
         copy_backend=str(args.copy_backend),
         reuse_existing_artifact=bool(args.reuse_existing_artifact),
+        reuse_artifact_if_present=bool(args.reuse_artifact_if_present),
         argv=list(argv) if argv is not None else sys.argv,
     )
     if args.json:

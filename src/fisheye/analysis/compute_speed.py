@@ -59,8 +59,24 @@ TRANSITION_REASON_FRAME_GAP = 2
 TRANSITION_REASON_NONPOSITIVE_DT = 3
 TRANSITION_REASON_POSITION_NAN = 4
 TRANSITION_REASON_TELEPORT = 5
+# Added with ``palette.track_transition_validity.v2``.  Emitted only when the
+# caller supplies ``sample_valid`` and only for a transition that every older
+# rule accepts (consecutive frames, positive dt, finite positions, displacement
+# below the teleport bound) but whose source or destination sample is not
+# valid.  It therefore has the LOWEST precedence of the invalid reasons:
+# nonpositive_dt > frame_gap > position_nan > teleport > sample_invalid.  A
+# transition labelled with codes 2-5 keeps that label whether or not the
+# sample mask is supplied; code 6 marks exactly the transitions whose validity
+# the sample mask changed.
+TRANSITION_REASON_SAMPLE_INVALID = 6
 
-TRANSITION_REASON_CODES = {
+TRANSITION_VALIDITY_SCHEMA_ID_V1 = "palette.track_transition_validity.v1"
+TRANSITION_VALIDITY_SCHEMA_ID_V2 = "palette.track_transition_validity.v2"
+
+# Frozen catalog persisted by every ``palette.track_transition_validity.v1``
+# artifact.  Historical evidence is validated against this exact mapping; do
+# not extend it.
+TRANSITION_REASON_CODES_V1 = {
     str(TRANSITION_REASON_OK): "ok",
     str(TRANSITION_REASON_FIRST_SAMPLE): "first_sample",
     str(TRANSITION_REASON_FRAME_GAP): "frame_gap",
@@ -69,8 +85,22 @@ TRANSITION_REASON_CODES = {
     str(TRANSITION_REASON_TELEPORT): "teleport",
 }
 
+# Current catalog (``palette.track_transition_validity.v2``): v1 codes keep
+# their numbers and names; code 6 is appended.
+TRANSITION_REASON_CODES = {
+    **TRANSITION_REASON_CODES_V1,
+    str(TRANSITION_REASON_SAMPLE_INVALID): "sample_invalid",
+}
+
 SMOOTHING_ALIGNMENTS = ("centered", "causal")
 HYSTERESIS_BAND_POLICIES = ("reset", "latch")
+# How the hysteresis state machine treats an invalid transition:
+# ``carry`` (historical) leaves ``is_moving`` and the exit debounce counter
+# untouched, so state survives frame gaps, non-finite positions and teleports;
+# ``reset`` returns to not-moving with a zero counter, so motion after any
+# invalid transition must re-cross the high threshold.
+HYSTERESIS_GAP_POLICIES = ("carry", "reset")
+LEGACY_HYSTERESIS_GAP_POLICY = "carry"
 
 
 @dataclass
@@ -396,6 +426,9 @@ def compute_track_speed(
     smoothing_method: str = "moving_average",
     smoothing_alignment: str = "centered",
     savgol_polyorder: int = 3,
+    *,
+    sample_valid: Optional[np.ndarray] = None,
+    hysteresis_gap_policy: str = LEGACY_HYSTERESIS_GAP_POLICY,
 ) -> TrackSpeeds:
     """Compute instantaneous and smoothed speeds for a single track.
 
@@ -420,6 +453,21 @@ def compute_track_speed(
         hysteresis_band_policy: "reset" preserves legacy Palette behavior;
             "latch" preserves state and low_count in the dead band.
         savgol_polyorder: Polynomial order for Savitzky-Golay (default: 3)
+        sample_valid: Optional exact bool array aligned with ``frames`` (it is
+            reordered with them).  ``None`` (default) preserves the historical
+            behaviour, where only frame continuity, dt, finiteness and the
+            teleport bound decide transition validity.  When given, a
+            transition is additionally valid only if BOTH its source and
+            destination samples are valid; transitions rejected solely by this
+            rule get ``TRANSITION_REASON_SAMPLE_INVALID``, NaN speeds and zero
+            path distance, exactly like a non-finite position.
+        hysteresis_gap_policy: "carry" (default) preserves the historical
+            behaviour, where an invalid transition leaves the hysteresis state
+            untouched; "reset" clears the moving state and the exit debounce
+            counter on every invalid transition.
+
+    The defaults of ``sample_valid`` and ``hysteresis_gap_policy`` reproduce
+    the ``track_kinematics.v1`` kernel bit-for-bit.
     """
     if hysteresis_band_policy not in HYSTERESIS_BAND_POLICIES:
         expected = ", ".join(HYSTERESIS_BAND_POLICIES)
@@ -429,6 +477,20 @@ def compute_track_speed(
         raise ValueError(f"Unsupported smoothing alignment {smoothing_alignment!r}; expected one of: {expected}")
     if smoothing_alignment == "causal" and smoothing_method == "savitzky_golay":
         raise ValueError("causal smoothing currently supports smoothing_method='moving_average' only")
+    if hysteresis_gap_policy not in HYSTERESIS_GAP_POLICIES:
+        expected = ", ".join(HYSTERESIS_GAP_POLICIES)
+        raise ValueError(
+            f"Unsupported hysteresis gap policy {hysteresis_gap_policy!r}; "
+            f"expected one of: {expected}"
+        )
+    if sample_valid is not None:
+        sample_valid = np.asarray(sample_valid)
+        if sample_valid.dtype != np.dtype(bool) or sample_valid.shape != (
+            int(np.asarray(frames).shape[0]),
+        ):
+            raise ValueError(
+                "sample_valid must be one exact bool array aligned with frames"
+            )
 
     if frames.size == 0:
         empty = np.array([], dtype=np.float32)
@@ -476,6 +538,9 @@ def compute_track_speed(
     order = np.argsort(frames)
     frames = frames[order].astype(np.int64, copy=False)
     positions = positions[order].astype(np.float64, copy=False)
+    if sample_valid is not None:
+        # Same permutation as frames/positions, so the mask stays row-aligned.
+        sample_valid = sample_valid[order]
 
     speed_raw = np.full(frames.shape[0], np.nan, dtype=np.float64)
     speed_filtered = np.full(frames.shape[0], np.nan, dtype=np.float64)
@@ -538,9 +603,19 @@ def compute_track_speed(
         reasonable_displacement = displacement < 500.0
 
         valid = (delta_seconds > 0) & np.isfinite(displacement) & consecutive_frames & reasonable_displacement
+        if sample_valid is not None:
+            # A transition needs two valid endpoint samples.  Only transitions
+            # that pass every historical rule can be rejected here, which is
+            # what gives the new reason code its lowest precedence.
+            sample_rejected = valid & ~(sample_valid[:-1] & sample_valid[1:])
+            valid = valid & ~sample_rejected
+        else:
+            sample_rejected = None
         transition_valid[1:] = valid
 
         reason = np.full(delta_frames.shape, TRANSITION_REASON_OK, dtype=np.int16)
+        if sample_rejected is not None:
+            reason[sample_rejected] = TRANSITION_REASON_SAMPLE_INVALID
         reason[~reasonable_displacement] = TRANSITION_REASON_TELEPORT
         reason[~position_finite] = TRANSITION_REASON_POSITION_NAN
         reason[~consecutive_frames] = TRANSITION_REASON_FRAME_GAP
@@ -564,9 +639,17 @@ def compute_track_speed(
             is_moving = False
             low_count = 0
 
+            reset_on_invalid = hysteresis_gap_policy == "reset"
+
             for i in range(displacement_post_hysteresis.size):
                 if not valid[i]:
-                    # Invalid frames don't affect state
+                    # "carry" (historical): invalid transitions don't affect
+                    # state.  "reset": no motion evidence survives an invalid
+                    # transition, so the next valid one starts from rest and
+                    # must exceed the high threshold again.
+                    if reset_on_invalid:
+                        is_moving = False
+                        low_count = 0
                     continue
 
                 current_displacement = displacement_post_hysteresis[i]
@@ -864,8 +947,11 @@ def save_tracks(
         sub.attrs.update(
             {
                 "num_samples": int(summary.get("samples", data.frames.size)),
-                "transition_validity_schema_id": "palette.track_transition_validity.v1",
-                "transition_reason_codes": dict(TRANSITION_REASON_CODES),
+                # This legacy writer never supplies ``sample_valid`` and
+                # keeps ``hysteresis_gap_policy="carry"``, so it stays on the
+                # frozen v1 transition grammar.
+                "transition_validity_schema_id": TRANSITION_VALIDITY_SCHEMA_ID_V1,
+                "transition_reason_codes": dict(TRANSITION_REASON_CODES_V1),
                 "mean_speed": float(summary.get("mean_speed", float("nan"))),
                 "median_speed": float(summary.get("median_speed", float("nan"))),
                 "max_speed": float(summary.get("max_speed", float("nan"))),

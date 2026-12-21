@@ -4,8 +4,16 @@ This is a training annotation surface, never a camera-coordinate publication.
 The immutable seed retains the original per-landmark origin after manual edits.
 """
 
+from collections.abc import Mapping
+
 import numpy as np
 
+from fisheye.shared.keypoint_origin import (
+    MANUAL,
+    MANUAL_CODE,
+    MANUAL_NOT_VISIBLE,
+    MANUAL_NOT_VISIBLE_CODE,
+)
 from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
@@ -87,8 +95,65 @@ def validate_points_inside_crop(points, image_shape):
         raise ValueError("Every training keypoint must be visible inside the crop")
 
 
-def record_point_edits(refined, row, old_points, new_points):
-    """Only changed landmarks acquire manual origin; untouched seeds keep lineage."""
+POINT_ORIGIN_ARRAYS = ("keypoint_origin", "keypoint_manual_edit")
+
+
+def anchored_point_origin_gaps(refined):
+    """Why an anchored run's per-point origin cannot be recorded; None if it has none.
+
+    A run without ``keypoint_origin`` and ``keypoint_manual_edit`` records no
+    per-point origin, and saves leave it exactly as before. A run with either
+    array must carry both, aligned (rows, points) with ``keypoints_roi``, and
+    declare ``manual`` with the codebook's code, so a correction is never
+    left marked with its old origin. Returns the list of problems (empty when
+    edits can be recorded).
+    """
+    present = [name for name in POINT_ORIGIN_ARRAYS if name in refined]
+    if not present:
+        return None
+    gaps = [f"missing {name}" for name in POINT_ORIGIN_ARRAYS if name not in present]
+    expected = tuple(refined["keypoints_roi"].shape[:2])
+    for name in present:
+        shape = tuple(refined[name].shape)
+        if shape != expected:
+            gaps.append(f"{name} shape {shape} is not (rows, points) {expected}")
+    codes = refined.attrs.get("keypoint_origin_codes")
+    declared = codes.get(MANUAL) if isinstance(codes, Mapping) else None
+    if declared != MANUAL_CODE:
+        gaps.append(
+            f"keypoint_origin_codes does not declare {MANUAL}={MANUAL_CODE}"
+        )
+    return gaps
+
+
+def not_visible_mark_refusal(refined, *, recovered_roi_only):
+    """Why points in ``refined`` cannot be marked not visible; None when they can.
+
+    The mark needs both origin arrays and a run that already declares
+    ``manual_not_visible`` in ``keypoint_origin_codes``. The codebook is never
+    extended on first use: recovered and native runs bind it into their
+    contract digest, so crop-only (recovered) runs never take the mark.
+    """
+    if recovered_roi_only:
+        return "crop-only runs cannot record a not-visible point"
+    if any(name not in refined for name in POINT_ORIGIN_ARRAYS):
+        return "this run records no per-point origin"
+    codes = refined.attrs.get("keypoint_origin_codes")
+    declared = codes.get(MANUAL_NOT_VISIBLE) if isinstance(codes, Mapping) else None
+    if declared != MANUAL_NOT_VISIBLE_CODE:
+        return (
+            "this run's keypoint_origin_codes does not declare "
+            f"{MANUAL_NOT_VISIBLE}={MANUAL_NOT_VISIBLE_CODE}"
+        )
+    return None
+
+
+def record_point_edits(refined, row, old_points, new_points, not_visible=()):
+    """Only changed landmarks acquire manual origin; untouched seeds keep lineage.
+
+    Points in ``not_visible`` were marked not visible by a person: they take
+    ``manual_not_visible`` even when the seed was already NaN.
+    """
     dtype = refined["keypoints_roi"].dtype
     new_points = np.asarray(new_points, dtype=dtype)
     changed = ~np.all(
@@ -97,7 +162,10 @@ def record_point_edits(refined, row, old_points, new_points):
     )
     origins = np.asarray(refined["keypoint_origin"][row]).copy()
     edited = np.asarray(refined["keypoint_manual_edit"][row]).copy()
-    origins[changed] = 3
+    origins[changed] = MANUAL_CODE
     edited[changed] = True
+    marked = [int(index) for index in not_visible]
+    origins[marked] = MANUAL_NOT_VISIBLE_CODE
+    edited[marked] = True
     refined["keypoint_origin"][row] = origins
     refined["keypoint_manual_edit"][row] = edited

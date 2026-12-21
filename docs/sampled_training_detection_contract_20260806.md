@@ -53,6 +53,58 @@ mapping decision. Missing, stale, arbitrary, or padded transforms fail closed.
 Letterboxed inference requires a separately versioned inverse-box transform and
 is not accepted by this contract.
 
+### Detector outputs that no model run on the store made (2026-12-21)
+
+The unbound output under `detection_artifact_runs/<run>` names a registered
+producer family (`unbound_numeric_manifest_id`, in
+`fisheye.shared.detection_producer_lifecycle`). Until now a training store had
+one: the registered model run on the store's own frames
+(`training_detection_with_source_mapping.v1`). A second family exists for boxes
+the rig's realtime detector made, read from the recording's canonical crop
+ledger:
+
+| | Model on stored frames | Rig's realtime detector |
+|---|---|---|
+| Manifest | `training_detection_with_source_mapping.v1` | `training_detection_from_acquisition_ledger.v1` |
+| Output `schema_id` | `palette.training_detection_artifact.v1` | `palette.training_detection_artifact.v2` |
+| Source evidence | `artifact_frame_source_lineage` | `training_detection_source_evidence`, with a `producer` block |
+| Boxes are relative to | the stored array the model saw (full frame, or a no-padding resize) | the source camera's full frame |
+| Arrays | the same eight | the same eight |
+
+- The output is for one recording. Its sealed evidence names the recording of
+  the store it was written into, the `producer` block names the recording the
+  source was read from, and the two must be equal. The binder refuses the
+  output in a store that is for another recording, because instance keys are
+  minted under the store's recording identity.
+- The `producer` block says where the boxes came from: `kind`
+  (`acquisition_realtime_detector`), the recording, the one class index every
+  box carries, the ledger run and its record and
+  source-metadata SHA-256, the realtime-products record SHA-256, the detector
+  that record names, what the recorder declared about the boxes, and how many
+  rows the producer left out and why. It is part of the sealed source
+  evidence, so changing it invalidates the output and every run bound from it.
+- Because the boxes are already in full-frame coordinates, the stored image's
+  size and padding do not matter to this family.
+- The one writer is
+  `fisheye.shared.zarr.training_detection_producer_artifact.write_training_store_detection_artifact`.
+  It refuses a box that leaves the frame (the producer leaves such a frame
+  without a row and counts it; nothing is clipped), a score that is not a real
+  confidence in 0..1, and a source that does not identify itself, all before a
+  run is started.
+- The binder is unchanged for model-made outputs: their evidence record has
+  exactly the fields it always had, and existing bound runs validate as before.
+  For the new family it checks that the evidence is about this store as it is
+  now (recording, frame axis, frame mapping, camera extent) and records the
+  producer in the bound run's manifest. A v1 output must be the model family's
+  and a v2 output must be a registered producer family's; a mislabelled output
+  is refused.
+- Everything after the bound `detect_runs/<run>` is the same for both
+  families: the review run, the box review, acceptance and crops.
+- Not covered: a source with no confidences, such as a table of boxes. The
+  bound run is a canonical detection table, which requires every score to be
+  finite and within 0..1. That is an open decision
+  (`docs/design/2026-12-20-training-detector-run-producers/`).
+
 ## Lifecycle
 
 Checklist:
@@ -106,6 +158,34 @@ scripts/py -m fisheye.utils.run_sampled_training_detection_canary \
   --reuse-existing-artifact \
   --apply
 ```
+
+### Running without a registry (2026-12-20)
+
+A cluster job must not open the Palette registry. The model is therefore
+resolved once on the workstation, read-only, and written down:
+
+```bash
+scripts/py -m fisheye.utils.resolve_detection_model_spec \
+  --registry /path/to/palette_registry.sqlite \
+  --model-run-id <registered_detect_run_id> \
+  --output /path/to/detector.model_spec.json
+```
+
+The document (`palette.training_detection_model_spec` version 1) holds the
+resolved model row and the SHA-256 and size of its artifact. The job then runs
+
+```bash
+scripts/py -m fisheye.utils.run_sampled_training_detection_canary \
+  /path/to/training.zarr \
+  --scratch-root /node/local/bounded-scratch \
+  --model-spec /path/to/detector.model_spec.json \
+  --artifact-run-id <artifact> --detect-run-id <detect_run> --apply
+```
+
+and opens no registry. It refuses a spec whose artifact is missing or no
+longer has the recorded size and digest, and refuses `--model-spec` together
+with `--registry`, `--model-run-id`, `--model-path` or `--model-set-id`. The
+artifact it writes records the same model identity as a registry-resolved run.
 
 The compatibility reader resolves modern columns from `instances/` and legacy
 columns from the run root. New writers do not create root aliases. Manual

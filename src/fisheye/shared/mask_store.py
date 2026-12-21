@@ -12,6 +12,10 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import zarr
 
+from .subject_mask_worker_pool import (
+    initialize_subject_mask_worker,
+    subject_mask_worker_process_context,
+)
 from .mask_bitpack import (
     MASK_BITPACKED_AXIS,
     MASK_BITPACKED_BITORDER,
@@ -1274,7 +1278,11 @@ def _encode_dense_component_rle(
         }
 
     component_names = tuple(str(value) for value in names)
-    with ProcessPoolExecutor(max_workers=min(worker_count, len(shards))) as pool:
+    with ProcessPoolExecutor(
+        max_workers=min(worker_count, len(shards)),
+        mp_context=subject_mask_worker_process_context(),
+        initializer=initialize_subject_mask_worker,
+    ) as pool:
         futures = [
             pool.submit(
                 _encode_component_rle_process_worker,

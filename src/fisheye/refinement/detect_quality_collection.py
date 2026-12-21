@@ -65,6 +65,11 @@ CLEAN = np.int8(0)
 BLIP = np.int8(2)
 JUMP = np.int8(3)
 OVER_EXPECTED = np.int8(4)
+# Same code refinement assigns to rows outside the registered dish gate
+# (refine_detect._REGISTERED_DISH_GATE_QUALITY_LABEL).  Written only when a
+# gate was applied to quality; such rows never count toward a frame.
+OUTSIDE_REGISTERED_GATE = np.int8(6)
+GATED_QUALITY_POLICY = "registered_gate_outside_rows_excluded_before_counting_v1"
 
 DEFAULT_SHARD_ROWS = 131_072
 DEFAULT_ROW_CHUNK_ROWS = 16_384
@@ -629,7 +634,18 @@ def _aggregate_quality(
     blip_gap_threshold: int,
     relocation_confirm_count: int,
     relocation_cluster_radius_pixels: float,
+    gate_inside: np.ndarray | None = None,
 ) -> dict[str, Any]:
+    """Aggregate per-frame and per-row quality.
+
+    With ``gate_inside`` (one bool per row, from an exact validated registered
+    gate) rows outside the gate are labelled ``OUTSIDE_REGISTERED_GATE`` and are
+    excluded before anything else: they do not count toward the per-frame
+    count, do not make inside rows over-expected, and take no part in the
+    jump/blip reconciliation.  Without it the historical behaviour and bytes
+    are unchanged.
+    """
+
     frames = np.asarray(trace["frame_indices"], dtype=np.int64).reshape(-1)
     keys = np.asarray(trace["instance_key"], dtype=np.uint64).reshape(-1)
     if frames.size > 1 and np.any(np.diff(frames) < 0):
@@ -639,7 +655,19 @@ def _aggregate_quality(
     if int(np.unique(keys).shape[0]) != int(keys.shape[0]):
         raise ValueError("Modern source detection instance_key values are not unique.")
 
-    frame_counts = np.bincount(frames, minlength=frame_count).astype(np.int32, copy=False)
+    # Rows that count toward frames.  Without a gate this is every row, which
+    # reproduces the historical arrays exactly.
+    if gate_inside is None:
+        counted_rows = np.arange(frames.shape[0], dtype=np.int64)
+    else:
+        inside = np.asarray(gate_inside, dtype=bool).reshape(-1)
+        if inside.shape != frames.shape:
+            raise ValueError("Registered gate decisions do not cover every source row.")
+        counted_rows = np.flatnonzero(inside).astype(np.int64, copy=False)
+    counted_frames = frames[counted_rows]
+    frame_counts = np.bincount(counted_frames, minlength=frame_count).astype(
+        np.int32, copy=False
+    )
     if frame_counts.shape != (frame_count,):
         raise ValueError("Could not establish complete recording frame coverage.")
     quality_flags = np.full(frame_count, NO_DETECTION, dtype=np.int8)
@@ -652,7 +680,8 @@ def _aggregate_quality(
         "accepted_relocations": 0,
     }
     if expected_subject_count is None or expected_subject_count == 1:
-        unique_frames, first_rows = np.unique(frames, return_index=True)
+        unique_frames, first_counted = np.unique(counted_frames, return_index=True)
+        first_rows = counted_rows[first_counted]
         single = frame_counts[unique_frames] == 1
         representative_frames = unique_frames[single]
         representative_centroids = np.asarray(trace["centroids_px"])[first_rows[single]]
@@ -671,8 +700,11 @@ def _aggregate_quality(
     over_expected_frames = frame_counts > expected_threshold
     quality_flags[over_expected_frames] = OVER_EXPECTED
     detection_labels = quality_flags[frames]
+    if gate_inside is not None:
+        detection_labels[~inside] = OUTSIDE_REGISTERED_GATE
 
-    _, first_rows = np.unique(frames, return_index=True)
+    _, first_counted = np.unique(counted_frames, return_index=True)
+    first_rows = counted_rows[first_counted]
     sizes = np.asarray(trace["bbox_sizes"], dtype=np.float64)[first_rows]
     out_of_range = np.asarray(trace["bbox_out_of_range"], dtype=bool)[first_rows]
     malformed = np.asarray(trace["bbox_malformed"], dtype=bool)[first_rows]
@@ -745,7 +777,7 @@ def _aggregate_quality(
             else 0.0
         ),
     }
-    return {
+    result: dict[str, Any] = {
         "quality_flags": quality_flags,
         "detection_quality_labels": detection_labels,
         "instance_key": keys,
@@ -756,6 +788,25 @@ def _aggregate_quality(
         "quality_score": quality_score,
         "summary": summary,
     }
+    if gate_inside is not None:
+        all_frame_counts = np.bincount(frames, minlength=frame_count)
+        outside_rows = int(frames.shape[0] - counted_rows.shape[0])
+        gated = {
+            "policy": GATED_QUALITY_POLICY,
+            "outside_label": int(OUTSIDE_REGISTERED_GATE),
+            "inside_detections": int(counted_rows.shape[0]),
+            "outside_detections": outside_rows,
+            "frames_with_outside_detections": int(
+                np.sum(all_frame_counts > frame_counts)
+            ),
+            "frames_with_only_outside_detections": int(
+                np.sum((all_frame_counts > 0) & (frame_counts == 0))
+            ),
+        }
+        summary["registered_gate_outside_detections"] = outside_rows
+        summary["registered_gate_inside_detections"] = gated["inside_detections"]
+        result["registered_gate"] = gated
+    return result
 
 
 def _write_shardwise(array: Any, values: np.ndarray) -> None:
@@ -795,6 +846,48 @@ def _validate_source(source: Any) -> int:
     return rows
 
 
+def _resolve_registered_gate(
+    archive: Path,
+    source: Any,
+    *,
+    source_group_path: str,
+    gate_run: str | None,
+) -> tuple[np.ndarray | None, dict[str, Any] | None]:
+    """Validate one exact keyed gate with the join refinement uses; fail closed."""
+
+    if gate_run is None:
+        return None, None
+    name = str(gate_run).strip()
+    if not name:
+        raise ValueError("registered_gate_run must name one exact gate run.")
+    from ..analysis_workflows.materializers.registered_detection_gate import (
+        validate_registered_detection_gate_consumption,
+    )
+
+    keys = np.asarray(source["instance_key"][:], dtype=np.uint64).reshape(-1)
+    try:
+        evidence = validate_registered_detection_gate_consumption(
+            archive,
+            source_group_path=source_group_path,
+            gate_run=name,
+            expected_instance_keys=keys,
+            require_modern_operational_selection=True,
+        )
+    except Exception as exc:
+        raise ValueError(
+            f"Registered detection gate for quality is invalid: {type(exc).__name__}: {exc}"
+        ) from exc
+    inside = np.asarray(evidence.pop("inside"), dtype=bool).reshape(-1)
+    if inside.shape != keys.shape:
+        raise ValueError("Registered gate row count differs from the quality source.")
+    binding = {
+        "policy": GATED_QUALITY_POLICY,
+        "outside_label": int(OUTSIDE_REGISTERED_GATE),
+        **evidence,
+    }
+    return inside, binding
+
+
 def run_collection_detect_quality(
     *,
     zarr_path: str | Path,
@@ -820,6 +913,7 @@ def run_collection_detect_quality(
     require_active_canonical_source: bool = False,
     expected_source_manifest_digest: str | None = None,
     source_publication_receipt: str | Path | None = None,
+    registered_gate_run: str | None = None,
 ) -> dict[str, Any]:
     archive = Path(zarr_path).expanduser().resolve()
     source_group_path = _safe_group_path(source_group_path)
@@ -896,6 +990,12 @@ def run_collection_detect_quality(
         for start in range(0, row_count, task_rows)
     ]
     source_identity = _resolve_source_identity(root, source_group_path)
+    gate_inside, gate_binding = _resolve_registered_gate(
+        archive,
+        source,
+        source_group_path=source_group_path,
+        gate_run=registered_gate_run,
+    )
     params = {
         "schema": COLLECTION_QUALITY_SCHEMA,
         "temporal_policy": TEMPORAL_POLICY_SCHEMA,
@@ -941,6 +1041,8 @@ def run_collection_detect_quality(
             else "requested_rows_unsharded_source"
         ),
     }
+    if gate_binding is not None:
+        params["registered_detection_gate"] = gate_binding
     params_hash = hashlib.sha256(
         json.dumps(params, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -996,6 +1098,7 @@ def run_collection_detect_quality(
             blip_gap_threshold=blip_gap_threshold,
             relocation_confirm_count=relocation_confirm_count,
             relocation_cluster_radius_pixels=cluster_radius,
+            gate_inside=gate_inside,
         )
 
         write_root = open_zarr_root(archive, mode="a")
@@ -1006,19 +1109,24 @@ def run_collection_detect_quality(
         mark_run_started(target, run_name=output_run, stage="detect_quality_collection")
         if promote:
             note_pending_latest(parent, output_run)
+        label_codes = {
+            "-1": "no_detection",
+            "0": "clean",
+            "2": "blip",
+            "3": "jump",
+            "4": "over_expected_detections",
+        }
+        if gate_binding is not None:
+            label_codes[str(int(OUTSIDE_REGISTERED_GATE))] = (
+                "outside_registered_detection_gate"
+            )
         try:
             target.attrs.update(
                 {
                     "schema_id": COLLECTION_QUALITY_SCHEMA,
                     "artifact_mutability": "immutable_snapshot",
                     "quality_label_schema_id": LABEL_SCHEMA,
-                    "quality_label_codes": {
-                        "-1": "no_detection",
-                        "0": "clean",
-                        "2": "blip",
-                        "3": "jump",
-                        "4": "over_expected_detections",
-                    },
+                    "quality_label_codes": label_codes,
                     "temporal_artifact_policy": TEMPORAL_POLICY_SCHEMA,
                     "source_detect_identity_kind": source_identity["kind"],
                     "source_detect_run": source_identity["id"],
@@ -1056,6 +1164,16 @@ def run_collection_detect_quality(
                     "detection_quality_summary": aggregate["summary"],
                 }
             )
+            if gate_binding is not None:
+                target.attrs.update(
+                    {
+                        "registered_detection_gate_applied": True,
+                        "registered_detection_gate": {
+                            **gate_binding,
+                            **aggregate["registered_gate"],
+                        },
+                    }
+                )
             quality_flags = target.create_array(
                 "quality_flags",
                 shape=(resolved_frame_count,),
@@ -1104,14 +1222,22 @@ def run_collection_detect_quality(
                 raise RuntimeError("Stored instance_key values differ from the source trace.")
             if not np.array_equal(np.asarray(keys[:], dtype=np.uint64), aggregate["instance_key"]):
                 raise RuntimeError("Stored instance_key values failed exact reread validation.")
-            if not np.array_equal(
-                np.asarray(labels[:], dtype=np.int8),
-                aggregate["quality_flags"][trace["frame_indices"]],
-            ):
+            expected_labels = aggregate["quality_flags"][trace["frame_indices"]]
+            label_codes_written: tuple[np.int8, ...] = (
+                NO_DETECTION,
+                CLEAN,
+                BLIP,
+                JUMP,
+                OVER_EXPECTED,
+            )
+            if gate_inside is not None:
+                expected_labels[~gate_inside] = OUTSIDE_REGISTERED_GATE
+                label_codes_written = (*label_codes_written, OUTSIDE_REGISTERED_GATE)
+            if not np.array_equal(np.asarray(labels[:], dtype=np.int8), expected_labels):
                 raise RuntimeError("Detection labels do not map exactly from frame quality flags.")
             label_counts = {
                 str(code): int(np.sum(aggregate["detection_quality_labels"] == code))
-                for code in (NO_DETECTION, CLEAN, BLIP, JUMP, OVER_EXPECTED)
+                for code in label_codes_written
             }
             if label_counts["-1"] != 0:
                 raise RuntimeError("Per-detection labels may not contain no-detection rows.")
@@ -1136,6 +1262,8 @@ def run_collection_detect_quality(
                 "quality_params_uniform": True,
                 "label_schema_uniform": True,
             }
+            if gate_inside is not None:
+                validation["registered_gate_outside_rows_excluded"] = True
             target.attrs["collection_quality_validation"] = validation
             provenance = build_writer_run_provenance(
                 command="fisheye.refinement.detect_quality_collection",
@@ -1145,6 +1273,16 @@ def run_collection_detect_quality(
                     "source_detection_group_path": source_group_path,
                     "experiment_setup_path": experiment_setup.group_path,
                     "experiment_setup_sha256": experiment_setup.record_sha256,
+                    **(
+                        {
+                            "registered_detection_gate": gate_binding["gate_group_path"],
+                            "registered_detection_gate_decoded_array_sha256": (
+                                gate_binding["gate_decoded_array_sha256"]
+                            ),
+                        }
+                        if gate_binding is not None
+                        else {}
+                    ),
                 },
                 cwd=Path.cwd(),
             )
@@ -1216,6 +1354,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--expected-source-manifest-digest")
     parser.add_argument("--source-publication-receipt", type=Path)
+    parser.add_argument(
+        "--registered-gate-run",
+        default=None,
+        help=(
+            "Exact analysis/detection_gate_runs child. Rows outside it are "
+            "labelled 6 and excluded before per-frame counting and jump/blip "
+            "reconciliation. Omit for ungated quality."
+        ),
+    )
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -1246,6 +1393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         require_active_canonical_source=args.require_active_canonical_source,
         expected_source_manifest_digest=args.expected_source_manifest_digest,
         source_publication_receipt=args.source_publication_receipt,
+        registered_gate_run=args.registered_gate_run,
     )
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))

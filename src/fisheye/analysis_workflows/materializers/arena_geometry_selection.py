@@ -20,6 +20,7 @@ from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
     ACQUISITION_CANDIDATE_KIND,
     CANDIDATE_RUNS_PARENT,
     PALETTE_CANDIDATE_KIND,
+    complete_acquisition_candidate_runs,
     validate_arena_geometry_candidate_record,
 )
 from fisheye.analysis_workflows.materializers.arena_geometry_comparison import (
@@ -41,6 +42,7 @@ from fisheye.shared.selector_activation import (
     activate_selector_eligible_run,
 )
 from fisheye.shared.zarr.arena_geometry_selection import (
+    ACQUISITION_CANDIDATE_ABSENCE_FIELD,
     COMPARISON_BOUND_SELECTION_POLICY,
     LEGACY_SELECTION_RECORD_SCHEMA_VERSION,
     MANUAL_PALETTE_SELECTION_POLICY,
@@ -51,6 +53,7 @@ from fisheye.shared.zarr.arena_geometry_selection import (
     SELECTION_RUN_SCHEMA_ID,
     SELECTION_RUN_SCHEMA_VERSION,
     SELECTION_RUNS_PARENT,
+    validate_acquisition_candidate_absence,
     validate_arena_geometry_selection_record,
 )
 from fisheye.shared.zarr_io import open_zarr_root
@@ -204,8 +207,15 @@ def build_arena_geometry_selection_plan(
     decision_source: str = "manual_review",
     comparison_run: str | None = None,
     comparison_binding: Mapping[str, Any] | None = None,
+    acquisition_candidate_absence: Mapping[str, Any] | None = None,
 ) -> ArenaGeometrySelectionPlan:
-    """Bind one exact candidate to an immutable operational selection."""
+    """Bind one exact candidate to an immutable operational selection.
+
+    ``acquisition_candidate_absence`` is only for the fit-only approval route:
+    a manually reviewed Palette candidate selected with no comparison because
+    the recording has no rig-registered dish. It is recorded in the version-3
+    decision and refused in every other case.
+    """
 
     zarr_path = Path(source_zarr).expanduser().resolve()
     root = open_zarr_root(zarr_path, mode="r")
@@ -260,6 +270,29 @@ def build_arena_geometry_selection_plan(
             )
     elif source == "automatic_policy":
         raise ValueError("Automatic geometry selection requires a comparison artifact.")
+    absence: dict[str, str] | None = None
+    if acquisition_candidate_absence is not None:
+        absence = validate_acquisition_candidate_absence(
+            _canonical_copy(acquisition_candidate_absence)
+        )
+        if (
+            comparison_run is not None
+            or comparison_binding is not None
+            or candidate["candidate_kind"] != PALETTE_CANDIDATE_KIND
+            or source != "manual_review"
+        ):
+            raise ValueError(
+                "Acquisition-candidate absence is recorded only for a manually "
+                "reviewed Palette candidate selected without comparison."
+            )
+        present = complete_acquisition_candidate_runs(
+            root, camera_serial=str(candidate["arena_binding"].get("camera_serial"))
+        )
+        if present:
+            raise ValueError(
+                "A complete acquisition candidate exists for this camera; "
+                f"acquisition-candidate absence cannot be recorded: {list(present)}."
+            )
     if comparison is not None:
         schema_version = SELECTION_RECORD_SCHEMA_VERSION
         selection_policy = COMPARISON_BOUND_SELECTION_POLICY
@@ -302,6 +335,8 @@ def build_arena_geometry_selection_plan(
         "candidate_mutated": False,
         "legacy_dish_mask_projection_written": False,
     }
+    if absence is not None:
+        record["decision"][ACQUISITION_CANDIDATE_ABSENCE_FIELD] = absence
     normalized = _canonical_copy(record)
     validate_arena_geometry_selection_record(normalized)
     digest = _payload_sha256(normalized)
@@ -430,11 +465,28 @@ def _revalidate_selection_source(plan: ArenaGeometrySelectionPlan) -> dict[str, 
             "comparison_run": current["run_name"],
             "comparison_record_sha256": current["comparison_record_sha256"],
         }
+    absence_audit: Mapping[str, Any] | None = None
+    if ACQUISITION_CANDIDATE_ABSENCE_FIELD in plan.selection_record["decision"]:
+        present = complete_acquisition_candidate_runs(
+            root,
+            camera_serial=str(candidate["arena_binding"].get("camera_serial")),
+        )
+        if present:
+            raise RuntimeError(
+                "A complete acquisition candidate appeared during fit-only "
+                f"selection publication: {list(present)}."
+            )
+        absence_audit = {"complete_acquisition_candidate_runs": []}
     return {
         "status": "current",
         "candidate_run": plan.candidate_run,
         "candidate_record_sha256": plan.candidate_record_sha256,
         "comparison": comparison_audit,
+        **(
+            {"acquisition_candidate_absence": absence_audit}
+            if absence_audit is not None
+            else {}
+        ),
     }
 
 

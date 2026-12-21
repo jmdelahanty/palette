@@ -773,6 +773,56 @@ def test_inference_command_forwards_regular_probability_chunk_override(tmp_path:
     assert "--mask-probs-shard-rois" not in cmd
 
 
+def test_inference_command_published_layout_restates_no_layout_numbers(
+    tmp_path: Path,
+) -> None:
+    args = SimpleNamespace(
+        registry=tmp_path / "registry.sqlite",
+        model_coverage_class="dense_all_components",
+        model_component_coverage_key="body+eyes+swim_bladder",
+        model_label_schema_id="subject_v1_union",
+        model_top_k=5,
+        model_require_unique=False,
+        model_include_non_success=False,
+        device="0",
+        batch_size=128,
+        mask_probs_dtype="uint8",
+        mask_probs_layout="published_core_layout_v1",
+        mask_probs_chunk_rois=32,
+        mask_probs_shard_rois=2048,
+        output_queue_size=2,
+        profile_timings=False,
+        roi_cache_policy="never",
+        roi_live_acceleration="auto",
+        roi_live_gpu_chunk_frames=32,
+        roi_cache_dir=None,
+        roi_cache_manifest=None,
+        overwrite=False,
+    )
+    plan = mod.ArchivePlan(
+        zarr_path=str(tmp_path / "recording_analysis.zarr"),
+        subject_run="subject_run",
+        refined_run="refined_run",
+        crop_run="crop_run",
+        assignment_keypoint_group=None,
+        assignment_keypoint_run=None,
+        has_subject_runs=False,
+        has_refined_subject_runs=False,
+        run_inference=True,
+        run_finalization=False,
+    )
+
+    cmd = mod._inference_command(args, plan)
+
+    assert cmd[cmd.index("--mask-probs-layout") + 1] == "published_core_layout_v1"
+    for flag in (
+        "--mask-probs-chunk-rois",
+        "--mask-probs-shard-rois",
+        "--no-mask-probs-sharding",
+    ):
+        assert flag not in cmd
+
+
 def test_inference_command_omits_missing_assignment_keypoints(tmp_path: Path) -> None:
     args = SimpleNamespace(
         registry=tmp_path / "registry.sqlite",
@@ -1008,6 +1058,81 @@ def test_finalization_command_uses_proof_bound_shard_source(tmp_path: Path) -> N
     assert cmd[cmd.index("--subject-shard-run") + 1] == "subject_run"
     assert cmd[cmd.index("--target-crop-run") + 1] == "crop_run"
     assert "--require-production-proof" in cmd
+
+
+def _published_layout_finalization_args(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = dict(
+        finalize_chunk_size=256,
+        metric_level="cheap",
+        finalize_execution_backend="process_shards",
+        finalize_num_workers=16,
+        finalize_dense_mask_row_chunk=mod.DEFAULT_FINALIZE_DENSE_MASK_ROW_CHUNK,
+        finalize_mask_layout=mod.REFINED_MASKS_LAYOUT_PUBLISHED,
+        finalize_postcompute_backend="process_shards",
+        finalize_postcompute_chunk_size=None,
+        finalize_postcompute_num_workers=None,
+        mask_storage="dense_uint8",
+        mask_rle_validation_mode="invariants",
+        write_eye_geometry=True,
+        write_component_contours=False,
+        write_sampled_component_contours=True,
+        sampled_contour_row_chunk=1024,
+        sampled_contour_k=[],
+        retain_source_seeds=False,
+        progress_dir=None,
+        overwrite=False,
+        require_production_proof=True,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _shard_finalization_plan(tmp_path: Path) -> "mod.ArchivePlan":
+    zarr_path = tmp_path / "recording_analysis.zarr"
+    root = zarr.open_group(str(zarr_path), mode="w")
+    root.require_group("subject_mask_shard_runs").create_group("subject_run")
+    return mod.ArchivePlan(
+        zarr_path=str(zarr_path),
+        subject_run="subject_run",
+        refined_run="refined_draft",
+        crop_run="crop_run",
+        assignment_keypoint_group="refined_keypoints_runs",
+        assignment_keypoint_run="refined_keypoints",
+        has_subject_runs=True,
+        has_refined_subject_runs=False,
+        run_inference=False,
+        run_finalization=True,
+        subject_output_parent=mod.SUBJECT_MASK_SHARD_OUTPUT_PARENT,
+    )
+
+
+def test_finalization_command_published_layout_takes_no_row_numbers(
+    tmp_path: Path,
+) -> None:
+    plan = _shard_finalization_plan(tmp_path)
+    cmd = mod._finalization_command(_published_layout_finalization_args(), plan)
+    assert cmd[cmd.index("--dense-mask-layout") + 1] == "published_core_layout_v1"
+    assert "--dense-mask-row-chunk" not in cmd
+    with pytest.raises(ValueError, match="do not pass --finalize-dense-mask-row-chunk"):
+        mod._finalization_command(
+            _published_layout_finalization_args(finalize_dense_mask_row_chunk=256),
+            plan,
+        )
+    explicit = mod._finalization_command(
+        _published_layout_finalization_args(
+            finalize_mask_layout=mod.REFINED_MASKS_LAYOUT_EXPLICIT
+        ),
+        plan,
+    )
+    assert "--dense-mask-layout" not in explicit
+    assert explicit[explicit.index("--dense-mask-row-chunk") + 1] == str(
+        mod.DEFAULT_FINALIZE_DENSE_MASK_ROW_CHUNK
+    )
+
+
+def test_parser_defaults_to_the_explicit_refined_layout() -> None:
+    args = mod._build_parser().parse_args(["/recordings"])
+    assert args.finalize_mask_layout == mod.REFINED_MASKS_LAYOUT_EXPLICIT
 
 
 def test_finalization_command_passes_postcompute_options(tmp_path: Path) -> None:

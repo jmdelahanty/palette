@@ -211,6 +211,40 @@ observation identity, not frame ordinal. Two selected fish in one frame
 therefore remain two rows, and the output `frame_row_offsets` is recomputed for
 that selected rowset.
 
+### Crops go into the training store itself (2026-12-20)
+
+A recording has one training store, `<recording>_training.zarr` beside the
+recording. The sampled base is published there, its boxes are reviewed there,
+and its crops are added there. The two reviewed-row providers therefore
+publish into the store they are given:
+
+```bash
+scripts/py -m fisheye.utils.publish_training_crop_materialization \
+  /path/to/<recording>_training.zarr \
+  --acquisition-crop-video \
+  --recording-dir /path/to/recording \
+  --refined-detect-run <accepted review run> \
+  --run-id <crop run name> \
+  --scratch-root /scratch/$USER/palette-training/job-003
+```
+
+`--sampled-images-full` works the same way. What happens:
+
+- the store must hold an approved detection review whose run names its
+  detector run, with a decision for every frame, exactly as for the copy mode;
+- the store is copied to node-local scratch and the crops are built there;
+- before anything is published, the store's review is read again. If its
+  status, its detector run or its boxes changed since the copy, nothing is
+  published;
+- only the finished `crop_runs/<run>` group is imported, atomically and
+  unselected. Frames, boxes, the review and its decisions are not rewritten;
+- the root records the composition (crop run, detector run, review run and
+  the review's digests) and the metadata is consolidated once;
+- an existing crop run of that name is refused.
+
+`--create-artifact` still publishes a separate copy, as the August 2026
+canaries did. Do not use it for a recording's training store.
+
 With `--create-artifact`, the base sampled training Zarr is copied to
 node-local scratch, enriched, validated, and published as one checked new
 archive. This retains its full/downsampled frames and detection/refined-

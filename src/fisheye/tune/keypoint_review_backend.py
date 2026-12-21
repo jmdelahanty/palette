@@ -13,7 +13,11 @@ import numpy as np
 import zarr
 
 from ..pose.heading import compute_heading_from_attrs
-from ..shared.keypoint_review_state import require_keypoint_review_state
+from ..shared.keypoint_review_state import (
+    crop_anchoring_gaps,
+    require_keypoint_review_state,
+    review_selects_recording_run,
+)
 from ..refinement.keypoint_quality import (
     compute_geometry_metrics,
     resolve_head_triangle_for_labels,
@@ -29,6 +33,7 @@ from ..shared.keypoint_manual_review_qc import (
     ManualKeypointQcPolicy,
     evaluate_manual_keypoint_qc,
 )
+from ..shared.keypoint_origin import MANUAL_NOT_VISIBLE_CODE
 from ..shared.subject_mask_stale import mark_downstream_subject_mask_runs_stale
 from ..shared.tabular_deltas import (
     KEYPOINT_DELTA_REASON_CODE_MAP,
@@ -67,7 +72,9 @@ from .keypoint_failure_review import (
 )
 from .keypoint_review import _update_postprocess_summary
 from .recovered_keypoint_review import (
+    anchored_point_origin_gaps,
     is_recovered_roi_review,
+    not_visible_mark_refusal,
     record_point_edits,
     validate_points_inside_crop,
 )
@@ -180,6 +187,43 @@ class ReviewSession:
     instance_keys: Optional[np.ndarray] = None
     delta_overlay: Optional[ResolvedKeypointDeltaOverlay] = None
     recovered_roi_only: bool = False
+    # Anchored runs that carry per-point origin arrays record manual edits the
+    # same way recovered runs do (recovered runs always record them).
+    records_point_origin: bool = False
+
+
+def _records_point_origin(session: ReviewSession) -> bool:
+    """Whether saves on this session record per-point manual origin."""
+
+    return bool(session.recovered_roi_only or session.records_point_origin)
+
+
+def resolve_not_visible_points(
+    session: ReviewSession, not_visible: Optional[Sequence[object]]
+) -> tuple[int, ...]:
+    """Validate the point indices a person marked not visible on one save."""
+
+    if not not_visible:
+        return ()
+    if session.immutable_base or session.manual_qc_policy is not None:
+        raise ValueError("Cannot mark a point not visible: this run is immutable.")
+    refusal = not_visible_mark_refusal(
+        session.refined, recovered_roi_only=bool(session.recovered_roi_only)
+    )
+    if refusal is None and not session.records_point_origin:
+        refusal = "this run records no per-point origin"
+    if refusal is not None:
+        raise ValueError(f"Cannot mark a point not visible: {refusal}.")
+    indices = []
+    for value in not_visible:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ValueError("Not-visible points must be point indices.")
+        indices.append(int(value))
+    if len(set(indices)) != len(indices) or any(
+        index < 0 or index >= session.keypoint_count for index in indices
+    ):
+        raise ValueError("Not-visible point indices are out of range or repeated.")
+    return tuple(sorted(indices))
 
 
 def _coerce_ints(values: Optional[Sequence[object]]) -> list[int]:
@@ -741,12 +785,31 @@ def resolve_review_session(
         raise RuntimeError("Crop run is missing frame_indices.")
     if "roi_images" not in crop:
         raise RuntimeError("Crop run is missing roi_images.")
-    recovered_roi_only = is_recovered_roi_review(root, refined, crop)
-    if "roi_coordinates_full" not in crop and not recovered_roi_only:
-        raise RuntimeError("Crop run is missing roi_coordinates_full.")
+    anchoring_gaps = crop_anchoring_gaps(root, crop)
+    # The recovered contract validators still run (and raise on a malformed
+    # crop-only run); whether the editor works in crop-only mode is decided by
+    # anchoring alone.
+    recovered_contract = is_recovered_roi_review(root, refined, crop)
+    if anchoring_gaps and not recovered_contract:
+        if "roi_coordinates_full" not in crop:
+            raise RuntimeError("Crop run is missing roi_coordinates_full.")
+        raise RuntimeError(
+            "Crop run is not anchored: " + "; ".join(anchoring_gaps) + "."
+        )
+    recovered_roi_only = bool(anchoring_gaps)
 
     if "keypoints_roi" not in refined:
         raise RuntimeError("Refined run is missing keypoints_roi.")
+    records_point_origin = False
+    if not recovered_roi_only:
+        origin_gaps = anchored_point_origin_gaps(refined)
+        if origin_gaps:
+            raise RuntimeError(
+                "Refined run cannot record per-point origin: "
+                + "; ".join(origin_gaps)
+                + "."
+            )
+        records_point_origin = origin_gaps is not None
 
     frame_indices = np.asarray(crop["frame_indices"][:], dtype=np.int64)
     roi_images = crop["roi_images"]
@@ -774,6 +837,12 @@ def resolve_review_session(
     delta_overlay: Optional[ResolvedKeypointDeltaOverlay] = None
     instance_keys: Optional[np.ndarray] = None
     keypoint_count = int(refined["keypoints_roi"].shape[1])
+    if immutable_base and records_point_origin:
+        # Edits to an immutable base go to its delta run; recording origin
+        # would write the base's own arrays in place.
+        raise RuntimeError(
+            "Immutable refined-keypoint base cannot record per-point origin."
+        )
     if immutable_base:
         manifest = refined.attrs.get(REFINED_KEYPOINT_RUN_MANIFEST_ATTRIBUTE)
         if not isinstance(manifest, Mapping):
@@ -986,6 +1055,7 @@ def resolve_review_session(
         instance_keys=instance_keys,
         delta_overlay=delta_overlay,
         recovered_roi_only=recovered_roi_only,
+        records_point_origin=records_point_origin,
     )
 
 
@@ -1032,6 +1102,22 @@ def load_roi_payload(session: ReviewSession, position: int) -> Mapping[str, obje
         "reason": reason,
         "status": status,
         "roi_image": image_payload,
+        **_not_visible_payload(session, roi_idx),
+    }
+
+
+def _not_visible_payload(session: ReviewSession, roi_idx: int) -> dict[str, object]:
+    """Whether the editor may mark points not visible, and which already are."""
+
+    try:
+        resolve_not_visible_points(session, [0])
+    except ValueError:
+        return {"not_visible_supported": False, "not_visible": []}
+    origins = np.asarray(session.refined["keypoint_origin"][roi_idx])
+    marked = np.flatnonzero(origins == MANUAL_NOT_VISIBLE_CODE)
+    return {
+        "not_visible_supported": True,
+        "not_visible": [int(index) for index in marked],
     }
 
 
@@ -1123,22 +1209,30 @@ def save_roi_correction(
     *,
     position: int,
     points: Sequence[Sequence[float]],
+    not_visible: Optional[Sequence[int]] = None,
 ) -> dict[str, object]:
     if session.failures.size == 0:
         raise IndexError("No ROIs are currently loaded for review.")
     if position < 0 or position >= int(session.failures.size):
         raise IndexError("ROI position is out of range.")
 
-    points_arr = np.asarray(points, dtype=np.float64)
+    points_arr = np.array(points, dtype=np.float64)
     if points_arr.shape != (session.keypoint_count, 2):
         raise ValueError(
             f"Expected points shape ({session.keypoint_count}, 2), got {points_arr.shape}."
         )
-    if not np.isfinite(points_arr).all():
+    hidden = resolve_not_visible_points(session, not_visible)
+    # A point marked not visible is stored as NaN, whatever the browser sent.
+    points_arr[list(hidden)] = np.nan
+    placed = np.ones(session.keypoint_count, dtype=bool)
+    placed[list(hidden)] = False
+    if not np.isfinite(points_arr[placed]).all():
         missing = [
             label
-            for label, point in zip(session.keypoint_labels, points_arr)
-            if not np.isfinite(point).all()
+            for index, (label, point) in enumerate(
+                zip(session.keypoint_labels, points_arr)
+            )
+            if placed[index] and not np.isfinite(point).all()
         ]
         detail = ", ".join(missing)
         raise ValueError(
@@ -1181,8 +1275,13 @@ def save_roi_correction(
         # Fail closed if an interrupted save leaves only some fields written.
         session.refined["training_eligible"][roi_idx] = False
         _set_roi_value_if_changed(session.usable_arr, roi_idx, False)
+    if _records_point_origin(session):
         record_point_edits(
-            session.refined, roi_idx, np.asarray(session.kp_roi_arr[roi_idx]), points_arr
+            session.refined,
+            roi_idx,
+            np.asarray(session.kp_roi_arr[roi_idx]),
+            points_arr,
+            not_visible=hidden,
         )
 
     changed |= _set_roi_value_if_changed(session.kp_roi_arr, roi_idx, points_arr)
@@ -1264,11 +1363,13 @@ def save_roi_correction(
             replacement_confidence,
             dtype=np.float64,
         )
+        # A not-visible point has no confidence; the placed points decide.
+        conf_vals[~placed] = np.nan
         changed |= _set_roi_value_if_changed(session.conf_arr, roi_idx, conf_vals)
         conf_ok = (
             manual_qc_result.confidence_valid
             if manual_qc_result is not None
-            else bool(np.all(conf_vals >= session.confidence_threshold))
+            else bool(np.all(conf_vals[placed] >= session.confidence_threshold))
         )
 
     changed |= _set_roi_value_if_changed(session.confidence_arr, roi_idx, 1.0)
@@ -1415,6 +1516,7 @@ def _clear_keypoint_solution(
     changed = False
     if session.recovered_roi_only:
         session.refined["training_eligible"][idx] = False
+    if _records_point_origin(session):
         record_point_edits(
             session.refined, idx, np.asarray(session.kp_roi_arr[idx]),
             _nan_like_row(session.kp_roi_arr, idx),
@@ -1687,11 +1789,23 @@ def apply_review_status(
 ) -> dict[str, object]:
     # Refuse an unknown state before any authority or registry side effect.
     require_keypoint_review_state(state)
-    if session.recovered_roi_only:
-        raise RuntimeError(
-            "Recovered crop-only annotations cannot use recording authority approval. "
-            "Save or reject individual rows; export and registry approval are separate steps."
-        )
+    # Recording the review always happens. Selecting the recording's
+    # keypoints (``palette approve`` and the single-run slots) happens only for
+    # an anchored run outside a training zarr: an unanchored run has no
+    # camera-frame position, and a training zarr may hold several approved
+    # runs, one per skeleton.
+    anchored = not session.recovered_roi_only
+    selects_recording_run = anchored and review_selects_recording_run(
+        session.root, session.zarr_path
+    )
+    if not anchored:
+        requested_use = str(intended_use or "").strip().lower()
+        if requested_use not in ("", "training"):
+            raise RuntimeError(
+                "A crop-only (unanchored) run can only be reviewed for training; "
+                f"intended use {intended_use!r} is refused."
+            )
+        intended_use = "training"
     if session.immutable_base:
         raise RuntimeError(
             "An immutable refined-keypoint base plus review deltas cannot be approved in place. Freeze and compact the delta generation into a new validated immutable snapshot first."
@@ -1705,13 +1819,23 @@ def apply_review_status(
         root=session.root,
         zarr_path=session.zarr_path,
     )
-    authoritative_approval = _approve_authoritative_refined_keypoints(
-        session,
-        state=str(state),
-        reviewer=reviewer,
-        notes=notes,
-    )
-    if str(state).strip().lower() == "approved" and not _authoritative_approval_ok(
+    if selects_recording_run:
+        authoritative_approval = _approve_authoritative_refined_keypoints(
+            session,
+            state=str(state),
+            reviewer=reviewer,
+            notes=notes,
+        )
+    else:
+        authoritative_approval = {
+            "attempted": False,
+            "reason": (
+                "unanchored_run_review_only"
+                if not anchored
+                else "training_zarr_review_only"
+            ),
+        }
+    if selects_recording_run and str(state).strip().lower() == "approved" and not _authoritative_approval_ok(
         authoritative_approval
     ):
         return {
@@ -1733,6 +1857,8 @@ def apply_review_status(
         session.refined_run,
         session.refined,
         zarr_path=session.zarr_path,
+        sync_registry=anchored,
+        archive_root=session.root,
         state=str(state),
         method=str(method),
         intended_use=resolved_intended_use,

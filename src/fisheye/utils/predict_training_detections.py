@@ -13,8 +13,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sqlite3
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -33,6 +34,7 @@ from fisheye.shared.detection_producer_lifecycle import (
     stamp_unbound_artifact_numeric_semantics,
 )
 from fisheye.shared.run_provenance import build_run_provenance_from_stage_record
+from fisheye.shared.zarr.training_detection_producer_artifact import array_payload_sha256
 from fisheye.shared.stage_provenance import build_stage_provenance, write_stage_provenance
 from fisheye.shared.system_metadata import get_environment_info, get_git_info
 
@@ -84,17 +86,7 @@ def _canonical_sha256(value: dict[str, Any]) -> str:
     return hashlib.sha256(_json_dumps(value).encode("utf-8")).hexdigest()
 
 
-def _array_payload_sha256(values: np.ndarray) -> str:
-    array = np.asarray(values)
-    if array.dtype.hasobject:
-        raise ValueError("Artifact lineage arrays cannot use object dtype.")
-    digest = hashlib.sha256()
-    digest.update(b"palette.ndarray_payload.v1\x00")
-    digest.update(array.dtype.str.encode("ascii"))
-    digest.update(b"\x00")
-    digest.update(np.asarray(array.shape, dtype="<i8").tobytes())
-    digest.update(np.ascontiguousarray(array).tobytes(order="C"))
-    return digest.hexdigest()
+_array_payload_sha256 = array_payload_sha256
 
 
 def _normalize_run_name(run_name: str) -> str:
@@ -177,6 +169,95 @@ def _row_to_spec(row: Any) -> ModelInputSpec:
     )
 
 
+MODEL_SPEC_SCHEMA_ID = "palette.training_detection_model_spec"
+MODEL_SPEC_SCHEMA_VERSION = 1
+_MODEL_SPEC_DOCUMENT_KEYS = frozenset(
+    {"schema_id", "schema_version", "model", "artifact_sha256", "artifact_size_bytes"}
+)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def model_spec_document(spec: "ModelInputSpec") -> dict[str, Any]:
+    """A resolved detector model, with the digest of its artifact as it is now.
+
+    The document lets a job run the detector without opening a registry: the
+    model was resolved where the registry may be read, and the job checks the
+    artifact against the digest recorded here.
+    """
+
+    artifact = Path(spec.artifact_path).expanduser()
+    if not artifact.is_file():
+        raise FileNotFoundError(f"Resolved model artifact does not exist: {artifact}")
+    return {
+        "schema_id": MODEL_SPEC_SCHEMA_ID,
+        "schema_version": MODEL_SPEC_SCHEMA_VERSION,
+        "model": asdict(spec),
+        "artifact_sha256": _sha256_file(artifact),
+        "artifact_size_bytes": int(artifact.stat().st_size),
+    }
+
+
+def read_model_spec_document(path: str | Path) -> "ModelInputSpec":
+    """Read a model spec document and check the artifact it names. No registry."""
+
+    source = Path(path).expanduser().resolve()
+    try:
+        document = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Model spec {source} is not readable JSON: {exc}") from exc
+    if (
+        not isinstance(document, dict)
+        or document.get("schema_id") != MODEL_SPEC_SCHEMA_ID
+        or document.get("schema_version") != MODEL_SPEC_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            f"Model spec must declare {MODEL_SPEC_SCHEMA_ID} version {MODEL_SPEC_SCHEMA_VERSION}."
+        )
+    if set(document) != _MODEL_SPEC_DOCUMENT_KEYS:
+        raise ValueError(
+            f"Model spec must have exactly the fields {sorted(_MODEL_SPEC_DOCUMENT_KEYS)}."
+        )
+    model = document["model"]
+    names = {field.name for field in fields(ModelInputSpec)}
+    if not isinstance(model, dict) or set(model) != names:
+        raise ValueError("Model spec 'model' does not hold exactly the resolved model fields.")
+    spec = ModelInputSpec(**model)
+    if spec.task_type != "detect" or spec.img_h is None or spec.img_w is None:
+        raise ValueError("Model spec does not describe a usable detect model.")
+    artifact = Path(spec.artifact_path).expanduser()
+    if not artifact.is_file():
+        raise FileNotFoundError(f"Model artifact does not exist: {artifact}")
+    if int(artifact.stat().st_size) != document["artifact_size_bytes"] or _sha256_file(
+        artifact
+    ) != document["artifact_sha256"]:
+        raise ValueError(
+            f"Model artifact {artifact} is not the file the spec was resolved for "
+            "(size or SHA-256 differs)."
+        )
+    return spec
+
+
+class _ReadOnlyRegistry:
+    """The registry opened for one read: SQLite ``mode=ro``, rows by name."""
+
+    def __init__(self, registry_path: Path) -> None:
+        path = Path(registry_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Registry does not exist: {path}")
+        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.conn.row_factory = sqlite3.Row
+
+    def close(self) -> None:
+        self.conn.close()
+
+
 def resolve_model_input_spec(
     registry_path: Path,
     *,
@@ -184,10 +265,16 @@ def resolve_model_input_spec(
     model_path: Optional[Path],
     set_id: Optional[str],
     artifact_kind: str,
+    read_only: bool = False,
 ) -> ModelInputSpec:
-    """Resolve the detection model artifact and normalized input shape."""
+    """Resolve the detection model artifact and normalized input shape.
 
-    registry = Registry(registry_path)
+    ``read_only`` opens the registry with SQLite's read-only mode and never
+    constructs ``Registry``, so it can neither migrate nor lock the file. Use
+    it wherever the registry must only be looked at.
+    """
+
+    registry = _ReadOnlyRegistry(registry_path) if read_only else Registry(registry_path)
     try:
         where = [
             "task_type = 'detect'",

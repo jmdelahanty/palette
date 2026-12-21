@@ -503,6 +503,19 @@ def _build_fixture_plan(
             },
         ),
     )
+    # This fixture fakes the acquisition authority; resolve the indexes at the
+    # legacy root, as the planner did before layout-neutral resolution. Real
+    # sealed-record resolution is covered in test_clipped_inference_index_layout.
+    monkeypatch.setattr(
+        workflow,
+        "resolve_clipped_recording_indexes",
+        lambda target, *, recording_dir: SimpleNamespace(
+            recording_clip_index=recording_dir / "recording_clip_index.json",
+            recording_frame_index=recording_dir / "recording_frame_index.parquet",
+            basis="location_probe",
+            collection=None,
+        ),
+    )
     monkeypatch.setattr(
         workflow,
         "validate_recording_frame_index",

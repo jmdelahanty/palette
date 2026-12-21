@@ -32,6 +32,7 @@ from fisheye.detection.native_canonical_candidate import (
 from fisheye.shared.json_safety import json_attr_safe, write_json_atomic
 from fisheye.shared.zarr.benchmark_runtime import utc_now
 from fisheye.shared.zarr.canonical_detection_activation import (
+    CANONICAL_DETECTION_ACTIVATION_PARENT_ATTRS,
     CANONICAL_DETECTION_SELECTOR_ATTRS,
     CanonicalDetectionSelectorActivation,
 )
@@ -319,6 +320,31 @@ def _prepare_parent(root: Any) -> tuple[Any, ...]:
     )
 
 
+class ActiveDetectionFamilyError(RuntimeError):
+    """The detect family already selects a detection authority."""
+
+
+def active_detection_family_attrs(family_attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return every selector or canonical-authority attr the family sets."""
+
+    return {
+        name: family_attrs.get(name)
+        for name in CANONICAL_DETECTION_ACTIVATION_PARENT_ATTRS
+        if family_attrs.get(name) not in (None, "")
+    }
+
+
+def _prepare_parent_requiring_no_active_detection(root: Any) -> tuple[Any, ...]:
+    parents = _prepare_parent(root)
+    active = active_detection_family_attrs(parents[0].attrs)
+    if active:
+        raise ActiveDetectionFamilyError(
+            "Refusing to publish: detect_runs already selects a detection "
+            f"authority {active!r}."
+        )
+    return parents
+
+
 def _require_unselected(root: Any, *, run_id: str) -> None:
     family = root["detect_runs"]
     collisions = [name for name in _SELECTOR_ATTRS if family.attrs.get(name) == run_id]
@@ -404,8 +430,15 @@ def publish_native_canonical_detection_candidate(
     activate: bool = False,
     copy_backend: str = "python",
     result_json: Path | None = None,
+    require_no_active_detection: bool = False,
 ) -> dict[str, object]:
-    """Atomically publish one canonical raw run and optionally activate it."""
+    """Atomically publish one canonical raw run and optionally activate it.
+
+    ``require_no_active_detection`` additionally refuses, under the archive
+    publication lock and before any copy, when ``detect_runs`` already sets
+    any selector or canonical-authority attribute.  The default keeps the
+    historical behaviour (activation replaces the selected run).
+    """
 
     archive = analysis_zarr.expanduser().resolve()
     if not archive.is_dir():
@@ -414,6 +447,8 @@ def publish_native_canonical_detection_candidate(
         raise ValueError("copy_backend must be 'python' or 'rsync'.")
     if type(activate) is not bool:
         raise TypeError("activate must be an exact bool.")
+    if type(require_no_active_detection) is not bool:
+        raise TypeError("require_no_active_detection must be an exact bool.")
     identity = str(recording_identity).strip()
     if not identity:
         raise ValueError("recording_identity cannot be empty.")
@@ -490,7 +525,11 @@ def publish_native_canonical_detection_candidate(
         ),
         copy_backend=copy_backend,
         validate_run=validator,
-        prepare_parents=_prepare_parent,
+        prepare_parents=(
+            _prepare_parent_requiring_no_active_detection
+            if require_no_active_detection
+            else _prepare_parent
+        ),
         complete_run=complete_run,
         verify_pointers=lambda current: _require_unselected(
             current,
@@ -616,8 +655,10 @@ def publish_native_canonical_detection_candidate(
 
 
 __all__ = [
+    "ActiveDetectionFamilyError",
     "NATIVE_CANONICAL_DETECTION_PUBLICATION_SCHEMA_ID",
     "NATIVE_CANONICAL_DETECTION_PUBLICATION_SCHEMA_VERSION",
+    "active_detection_family_attrs",
     "load_native_canonical_detection_candidate",
     "publish_native_canonical_detection_candidate",
     "tombstone_native_canonical_detection_postcopy_failure",

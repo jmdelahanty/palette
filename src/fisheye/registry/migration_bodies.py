@@ -9528,3 +9528,60 @@ class RegistryMigrationMixin:
         if not self._table_exists("recordings"):
             return
         self._ensure_columns("recordings", {"dish_design_correction_id": "TEXT"})
+
+    def _migration_085_recording_discovery(self) -> None:
+        """Protocol assay families and the ``recording_discovery`` view.
+
+        Adds ``protocol_assay_assignments`` (empty until an assignment file is
+        applied with ``python -m fisheye.registry.protocol_assays --apply``)
+        and the view ``recording_discovery``: one row per recording with its
+        species, dpf, line, fish ids, protocol, assay family, stimulus and
+        chaser evidence, rig, start time, zarr paths and video or clip-index
+        paths (:mod:`fisheye.registry.recording_discovery` owns the SQL). The
+        view reads ``recording_overview`` and ``dataset_context_current``; a
+        later migration that redefines either must recreate this view after
+        it. Additive: a new empty table, its index and a new view.
+        """
+
+        from .recording_discovery import (
+            ASSAY_ASSIGNMENTS_INDEX_SQL,
+            ASSAY_ASSIGNMENTS_TABLE_SQL,
+            VIEW_DEPENDENCIES,
+            recording_discovery_sql,
+        )
+
+        self.conn.execute(ASSAY_ASSIGNMENTS_TABLE_SQL)
+        for statement in ASSAY_ASSIGNMENTS_INDEX_SQL:
+            self.conn.execute(statement)
+        self.conn.execute("DROP VIEW IF EXISTS recording_discovery;")
+        if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
+            self.conn.execute(recording_discovery_sql())
+
+    def _migration_086_run_inventory(self) -> None:
+        """Run inventory: one row per Zarr run, run family and dataset scan.
+
+        Adds ``zarr_run_scans``, ``zarr_run_families`` and ``zarr_runs``, empty
+        until ``python -m fisheye.registry.run_inventory scan --apply`` (or
+        ``rescan_dataset``) writes a dataset's scan
+        (:mod:`fisheye.registry.run_inventory` owns the SQL and the only
+        writer). The rows project the analysis Zarrs' run metadata; completion
+        follows ``fisheye.shared.zarr_run_completion``. Also adds the views
+        ``recording_stage_runs`` and ``recording_processing``
+        (:mod:`fisheye.registry.run_inventory.views`), which read
+        ``recording_overview``; a later migration that redefines it must
+        recreate them. Additive: three new empty tables, their indexes and
+        two new views; no existing table changes meaning.
+        """
+
+        from .run_inventory import RUN_INVENTORY_INDEX_SQL, RUN_INVENTORY_TABLE_SQL
+        from .run_inventory.views import VIEW_DEPENDENCIES, VIEW_SQL
+
+        if not self._table_exists("datasets"):
+            return
+        for statement in RUN_INVENTORY_TABLE_SQL + RUN_INVENTORY_INDEX_SQL:
+            self.conn.execute(statement)
+        for view_name, _ in VIEW_SQL:
+            self.conn.execute(f"DROP VIEW IF EXISTS {view_name};")
+        if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
+            for _, statement in VIEW_SQL:
+                self.conn.execute(statement)

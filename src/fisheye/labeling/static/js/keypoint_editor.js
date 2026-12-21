@@ -14,9 +14,23 @@
     let uncertainApplyAttempt = null;
     let savedPointsJson = "[]";
     let reviewSelectTouched = false;
+    // Point indices a person marked not visible; each is saved as NaN.
+    let notVisible = new Set();
+
+    function notVisibleList() {
+      return [...notVisible].sort((a, b) => a - b);
+    }
+
+    function editStateJson() {
+      return JSON.stringify([points, notVisibleList()]);
+    }
+
+    function needsPlacing(index) {
+      return !notVisible.has(index) && points[index].some((value) => !Number.isFinite(value));
+    }
 
     function hasUnsavedEdits() {
-      return Boolean(payload) && JSON.stringify(points) !== savedPointsJson;
+      return Boolean(payload) && editStateJson() !== savedPointsJson;
     }
 
     // Leaving a row (Prev/Next/closing the tab) must never drop unsaved
@@ -31,7 +45,9 @@
     }
 
     function currentReviewState() {
-      return String(payload?.state?.review_status?.state || "pending");
+      // A task covering only some rows shows its own state, not the run's.
+      const scoped = payload?.state?.task_review_scope;
+      return String((scoped ? scoped.state : payload?.state?.review_status?.state) || "pending");
     }
 
     // The control shows the saved state; it never preselects a value to apply.
@@ -53,7 +69,8 @@
       "save-button",
       "save-next-button",
       "no-keypoints-button",
-      "detection-issue-button"
+      "detection-issue-button",
+      "not-visible-button"
     ];
     const checkpointStateFields = [
       "checkpoint_save_supported",
@@ -180,6 +197,8 @@
       if (completeButton) completeButton.disabled = foregroundBusy || pendingGuard;
       const applyButton = document.getElementById("apply-button");
       if (applyButton) applyButton.disabled = foregroundBusy || applyBusy || !canStartApply();
+      const notVisibleButton = document.getElementById("not-visible-button");
+      if (notVisibleButton) notVisibleButton.hidden = payload?.not_visible_supported !== true;
     }
 
     function beginForeground() {
@@ -202,6 +221,7 @@
     }
 
     const viewport = createImageCanvasViewport(canvas, draw);
+    if (typeof attachImageDisplayControls === "function") attachImageDisplayControls(viewport);
 
     function decodeRawImage(image) {
       const raw = atob(image.pixels);
@@ -340,7 +360,9 @@
         const active = index === activePoint;
         const style = pointStyle(index);
         const key = pointHotkey(index);
-        const coordinates = Number.isFinite(x) && Number.isFinite(y) ? `${x.toFixed(1)}, ${y.toFixed(1)}` : "missing";
+        const coordinates = notVisible.has(index)
+          ? "not visible"
+          : Number.isFinite(x) && Number.isFinite(y) ? `${x.toFixed(1)}, ${y.toFixed(1)}` : "missing";
         return `<div class="point-row${active ? " active" : ""}" role="button" tabindex="0" data-point-index="${index}"${active ? ' aria-current="true"' : ""}>`
           + `<span class="kp-swatch${style.hollow ? " hollow" : ""}" style="--kp:${style.color}"></span>`
           + `<span class="kp-name">${label}</span><span class="kp-coord">${coordinates}</span>`
@@ -378,10 +400,10 @@
       const recoveredReview = Boolean(state.recovered_roi_only);
       const mutableReviewControls = document.getElementById("mutable-review-controls");
       const immutableReviewNote = document.getElementById("immutable-delta-review-note");
-      if (mutableReviewControls) mutableReviewControls.hidden = immutableDeltaReview || recoveredReview;
+      if (mutableReviewControls) mutableReviewControls.hidden = immutableDeltaReview;
       if (immutableReviewNote) {
         immutableReviewNote.hidden = !immutableDeltaReview && !recoveredReview;
-        if (recoveredReview) immutableReviewNote.textContent = "Training labels are checkpointed per row and written with Apply. Registry approval and export are separate steps.";
+        if (recoveredReview && !immutableDeltaReview) immutableReviewNote.textContent = "Crop-only training labels: rows are checkpointed and written with Apply. Setting the review records it for training only; it never selects the recording's keypoints.";
       }
       const editStorage = immutableDeltaReview
         ? `delta ${state.delta_run || ""}/${state.delta_generation || ""}`
@@ -438,9 +460,9 @@
       const nextState = responseState || roi?.state || {};
       payload = {...roi, state: nextState};
       points = decodeKeypoints(Array.isArray(payload.points) ? payload.points : []);
-      savedPointsJson = JSON.stringify(points);
-      const firstMissing = points.findIndex((point) =>
-        point.some((value) => !Number.isFinite(value)));
+      notVisible = new Set(Array.isArray(payload.not_visible) ? payload.not_visible : []);
+      savedPointsJson = editStateJson();
+      const firstMissing = points.findIndex((_, index) => needsPlacing(index));
       activePoint = firstMissing >= 0
         ? firstMissing
         : previousActivePoint >= 0 && previousActivePoint < points.length
@@ -452,6 +474,7 @@
       draw();
       localGeneration += 1;
       checkpointStateGeneration += 1;
+      refreshControls();
     }
 
     function mergeCheckpointState(state) {
@@ -532,10 +555,10 @@
       const expectedCount = Array.isArray(payload?.labels) ? payload.labels.length : points.length;
       const allFinite = points.length > 0
         && points.length === expectedCount
-        && points.every((point) => Array.isArray(point)
+        && points.every((point, index) => notVisible.has(index) || (Array.isArray(point)
           && point.length >= 2
           && Number.isFinite(point[0])
-          && Number.isFinite(point[1]));
+          && Number.isFinite(point[1])));
       if (!allFinite) throw new Error("Place every missing landmark before saving this row.");
     }
 
@@ -561,11 +584,15 @@
         : null;
       try {
         validateSavePoints();
-        const sentPointsJson = JSON.stringify(points);
+        const sentPointsJson = editStateJson();
+        const marked = notVisibleList();
         const result = await api("/save", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({points, advance, target_token: payload?.state?.target_token})
+          body: JSON.stringify({
+            points, advance, target_token: payload?.state?.target_token,
+            ...(marked.length ? {not_visible: marked} : {})
+          })
         });
         if (result.roi && canAdoptResponseRoi(captured, result)) {
           adoptRoi(result.roi, result.state || result.roi.state);
@@ -579,7 +606,7 @@
         }
         // The row on screen is clean when it still holds exactly what was saved
         // (a reload after Save already set the baseline itself).
-        if (JSON.stringify(points) === sentPointsJson) savedPointsJson = sentPointsJson;
+        if (editStateJson() === sentPointsJson) savedPointsJson = sentPointsJson;
         setStatus(saveStatusText(result, result.result?.roi_idx ?? savedRoiIdx, saveMode));
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
@@ -641,7 +668,7 @@
         });
         reviewSelectTouched = false;
         await loadCurrent();
-        setStatus(`Review state set to ${reviewState}.` + mutationStatusSuffix(result));
+        setStatus(scopedReviewMessage(result) || (`Review state set to ${reviewState}.` + mutationStatusSuffix(result)));
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
       } finally {
@@ -797,11 +824,35 @@
     function resetPoints() {
       if (foregroundBusy || !payload) return;
       points = decodeKeypoints(payload.points);
-      activePoint = points.findIndex((p) => p.some((v) => !Number.isFinite(v)));
+      notVisible = new Set(Array.isArray(payload.not_visible) ? payload.not_visible : []);
+      activePoint = points.findIndex((_, index) => needsPlacing(index));
       localGeneration += 1;
       renderPoints();
       draw();
       setStatus("Reset points from current ROI.");
+    }
+
+    // V marks the active point not visible (it is saved as NaN), or unmarks it.
+    function toggleNotVisible() {
+      if (foregroundBusy || !payload || activePoint < 0) return;
+      if (payload.not_visible_supported !== true) {
+        setStatus("This run cannot record a not-visible point; place every landmark.", true);
+        return;
+      }
+      const label = payload.labels?.[activePoint] || String(activePoint + 1);
+      if (notVisible.has(activePoint)) {
+        notVisible.delete(activePoint);
+        setStatus(`${label} unmarked; place it before saving.`);
+      } else {
+        notVisible.add(activePoint);
+        points[activePoint] = [NaN, NaN];
+        setStatus(`${label} marked not visible.`);
+        const next = points.findIndex((_, index) => needsPlacing(index));
+        if (next >= 0) activePoint = next;
+      }
+      localGeneration += 1;
+      renderPoints();
+      draw();
     }
 
     canvas.addEventListener("mousedown", (event) => {
@@ -811,12 +862,13 @@
       const [canvasX, canvasY] = canvasPoint(event);
       const [x, y] = canvasToImage(canvasX, canvasY);
       const nearest = nearestPoint(x, y);
-      const placingMissing = activePoint >= 0 && points[activePoint].some((v) => !Number.isFinite(v));
+      const placingMissing = activePoint >= 0 && needsPlacing(activePoint);
       if (nearest >= 0 && !placingMissing) {
         activePoint = nearest;
       }
       dragging = activePoint >= 0;
       if (dragging) {
+        notVisible.delete(activePoint);
         points[activePoint] = [Math.max(0, Math.min(viewport.imageWidth - 1, x)), Math.max(0, Math.min(viewport.imageHeight - 1, y))];
         localGeneration += 1;
         renderPoints();
@@ -888,5 +940,6 @@
       }
       if (event.key === "r" || event.key === "R") { event.preventDefault(); resetPoints(); return; }
       if (event.key === "x" || event.key === "X") { event.preventDefault(); action("mark_no_keypoints"); return; }
+      if (event.key === "v" || event.key === "V") { event.preventDefault(); toggleNotVisible(); return; }
     });
     loadCurrent();

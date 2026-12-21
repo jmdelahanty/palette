@@ -12,7 +12,13 @@ import pyarrow.parquet as pq
 
 from fisheye.cluster.clipped_inference import (
     SUPPORTED_PLAN_SCHEMAS,
+    CampaignTarget,
     assignment_keypoint_binding,
+)
+from fisheye.cluster.native_detection_authority import (
+    load_native_archive_authority,
+    resolve_clipped_recording_indexes,
+    validate_recording_frame_index,
 )
 from fisheye.cluster.lsf import write_json_snapshot
 from fisheye.cluster.whole_recording_analysis_validate import (
@@ -389,6 +395,56 @@ def _refined_clip_component_presence(
     return reports
 
 
+def _recording_frame_count(
+    root_attrs: Mapping[str, Any], target: Mapping[str, Any]
+) -> int:
+    """Return the canonical recording frame universe for one plan target.
+
+    The legacy clipped shell stamps ``recording_frame_index_row_count`` on the
+    analysis root; it stays the answer when present, and must agree with the
+    acquisition authority when that exists.  Current-layout archives carry no
+    such attr, so the count comes from the acquisition authority, with the
+    layout-neutral, live-verified recording frame index checked against it.
+    """
+
+    campaign_target = CampaignTarget(
+        target_id=str(target["target_id"]),
+        recording_id=str(target["recording_id"]),
+        recording_dir=Path(str(target["recording_dir"])).expanduser().resolve(),
+        analysis_zarr=Path(str(target["analysis_zarr"])).expanduser().resolve(),
+    )
+    if "recording_frame_index_row_count" in root_attrs:
+        recording_frame_count = int(
+            root_attrs.get("recording_frame_index_row_count") or 0
+        )
+        if recording_frame_count <= 0:
+            raise RuntimeError(
+                "Root recording_frame_index_row_count is required for clipped "
+                "collection validation."
+            )
+        try:
+            authority = load_native_archive_authority(campaign_target)
+        except (FileNotFoundError, ValueError):
+            # Historical shell without a published acquisition authority:
+            # the root attr is the only frame-universe evidence, as before.
+            return recording_frame_count
+        if authority.n_frames != recording_frame_count:
+            raise RuntimeError(
+                "Root recording_frame_index_row_count "
+                f"{recording_frame_count} and acquisition authority n_frames "
+                f"{authority.n_frames} disagree."
+            )
+        return recording_frame_count
+    authority = load_native_archive_authority(campaign_target)
+    indexes = resolve_clipped_recording_indexes(
+        campaign_target, recording_dir=campaign_target.recording_dir
+    )
+    validate_recording_frame_index(
+        indexes.recording_frame_index, n_frames=authority.n_frames
+    )
+    return authority.n_frames
+
+
 def validate_target(
     plan_path: Path,
     *,
@@ -740,11 +796,7 @@ def validate_target(
                 f"{label} instance_key order does not exactly match selected refined detections."
             )
 
-    recording_frame_count = int(root.attrs.get("recording_frame_index_row_count") or 0)
-    if recording_frame_count <= 0:
-        raise RuntimeError(
-            "Root recording_frame_index_row_count is required for clipped collection validation."
-        )
+    recording_frame_count = _recording_frame_count(root.attrs, target)
     crop_frames_array = _required_vector(
         crop, "frame_indices", label=f"crop_runs/{crop_run}"
     )

@@ -10,9 +10,13 @@ specific the Snakefiles call (docs/design/2026-10-07-workflow-runner):
   evidence, with a shared ``bjobs`` cache refreshed at most once per
   ``bjobs_min_interval_s`` (the login-node budget);
 - :mod:`fisheye.flow.intake` - the intake steps the Snakefile runs, built
-  only on the ``python -m fisheye.intake`` CLI contract.
+  only on the ``python -m fisheye.intake`` CLI contract;
+- :mod:`fisheye.flow.provider_behavior` - one provider behaviour chain per
+  recording from sealed task files (``workflows/provider_behavior.smk``).
 
 A sentinel ``<flow_root>/intake/<sha>/<step>.done.json`` is written only
 from a ``fisheye.intake`` JSON result whose verdict is true: it caches
-Palette's verdict and is never read back as evidence by Palette.
+Palette's verdict and is never read back as evidence by Palette. The
+provider behaviour sentinel follows the same rule: it is written only after
+the chain's receipt validates for the exact sealed task.
 """

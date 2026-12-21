@@ -750,7 +750,7 @@ RAW_VIDEO_SPEC = StageSpec(
             "int32",
             ("n_import_frames",),
             required=False,
-            description="Present when frame_step > 1.",
+            description="Present when frame_step > 1 or the frames came from an explicit list.",
         ),
     ),
 )

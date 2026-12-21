@@ -54,7 +54,9 @@ class TrainingImageRecipe:
 
     ``proven_by_fixture`` is false while the recipe is a reading of the
     producer's source code that has not yet reproduced the producer's own
-    output. Writers of production stores must refuse an unproven recipe.
+    output. Writers of production stores must refuse an unproven recipe. It is
+    true only for a recipe whose ``reference["contract"]`` names the
+    producer's published fixture and whose pixels reproduce that fixture.
     """
 
     recipe_id: str
@@ -82,9 +84,25 @@ TRAINING_IMAGE_RECIPES: Mapping[str, TrainingImageRecipe] = {
             "function": "mono_to_yolo_pixel",
             "producer_commit": "c99296de",
             "spatial_input_mask": "off",
-            "contract": None,
+            # Orange's contract and byte-exact fixture, pinned from the merged
+            # agent-contracts commit. The 12 mask-off planes are the proof.
+            "contract": {
+                "repository": "agent-contracts",
+                "commit": "0f2a70ac958abb2c5a83ca13131d5319bbd55f27",
+                "path": "orange-palette/rig_detector_letterbox_v1/README.md",
+                "sha256": (
+                    "15b4c153a025fc1e9e4785fefa5a4d057d65a20a531a1dc7c3417e884745e1b8"
+                ),
+                "fixture_sha256sums_sha256": (
+                    "96c3cbe5c440d0e3e56fe9a34f07925d7606b3fae04fbac602e7a52b1a3009a3"
+                ),
+                "producer_kernel_git_blob": (
+                    "b946543b9e4ba19648135f47fad13d557253b0f4"
+                ),
+            },
         },
-        proven_by_fixture=False,
+        # Reproduced on 2026-12-20: every pixel of all six fixture frames.
+        proven_by_fixture=True,
     )
 }
 
@@ -168,6 +186,62 @@ def sampled_training_downsample_transform(
         "interpolation": str(method),
         "padding_value_uint8": 0,
     }
+
+
+def direct_resize_preserves_aspect(
+    source_hw: Sequence[int], stored_hw: Sequence[int]
+) -> bool:
+    """Whether resizing straight to ``stored_hw`` keeps the frame's proportions.
+
+    Exact, in integers: a source and a stored image have the same aspect ratio
+    only when ``source_h * stored_w == source_w * stored_h``. There is no
+    tolerance, because any tolerance is a distortion somebody chose silently.
+    """
+
+    source_h, source_w = (int(value) for value in source_hw)
+    stored_h, stored_w = (int(value) for value in stored_hw)
+    if min(source_h, source_w, stored_h, stored_w) <= 0:
+        raise ValueError("Source and stored image dimensions must be positive.")
+    return source_h * stored_w == source_w * stored_h
+
+
+def require_direct_resize_preserves_aspect(
+    source_hw: Sequence[int], stored_hw: Sequence[int], *, writer: str
+) -> None:
+    """Refuse a direct resize that would stretch the frame.
+
+    A stretched image is not what any rig detector sees, and boxes drawn on it
+    cannot be compared with boxes on the rig's input. A frame whose shape does
+    not match the stored image needs a registered recipe (see
+    ``TRAINING_IMAGE_RECIPES``), which this writer does not apply.
+    """
+
+    if direct_resize_preserves_aspect(source_hw, stored_hw):
+        return
+    source_h, source_w = (int(value) for value in source_hw)
+    stored_h, stored_w = (int(value) for value in stored_hw)
+    raise ValueError(
+        f"{writer} would stretch a {source_h}x{source_w} (height x width) frame "
+        f"into {stored_h}x{stored_w}, which changes its proportions. Make the "
+        "stored image with a registered training image recipe instead "
+        f"(registered: {', '.join(sorted(TRAINING_IMAGE_RECIPES))}); the sampled "
+        "training importer applies one when import.downsampled.recipe names it."
+    )
+
+
+def require_proven_training_image_recipe(recipe_id: str, *, writer: str) -> None:
+    """Refuse a recipe that has not reproduced its producer's own output."""
+
+    recipe = TRAINING_IMAGE_RECIPES.get(str(recipe_id))
+    if recipe is None:
+        raise ValueError(f"Unknown training image recipe {recipe_id!r}.")
+    if not recipe.proven_by_fixture:
+        raise ValueError(
+            f"{writer} refuses training image recipe {recipe_id!r}: it is a "
+            "reading of the producer's source code and has not yet reproduced "
+            "a fixture made by the producer. Production stores wait for that "
+            "fixture."
+        )
 
 
 def _shape_hw(value: object, name: str) -> tuple[int, int]:
@@ -283,6 +357,52 @@ def validate_training_image_transform(transform: object) -> str:
     raise ValueError(f"Unknown training image transform schema {schema_id!r}.")
 
 
+def _fused_multiply_add_float32(
+    a: np.ndarray, c: np.ndarray, addend: np.ndarray
+) -> np.ndarray:
+    """``a * c + addend`` in float32 with one rounding, as a hardware FMA gives.
+
+    numpy has no fused multiply-add. The product of two float32 values is
+    exact in float64. Adding ``addend`` in float64 may round, and rounding
+    that sum again to float32 is wrong only when the float64 sum lands exactly
+    halfway between two float32 values while the true sum does not. The exact
+    error of the float64 addition (TwoSum) says which side the true sum is on.
+    """
+
+    product = a.astype(np.float64) * c.astype(np.float64)
+    term = np.broadcast_to(addend.astype(np.float64), product.shape)
+    total = product + term
+    partial = total - product
+    residual = (product - (total - partial)) + (term - partial)
+    rounded = total.astype(np.float32)
+    back = rounded.astype(np.float64)
+    upper = np.nextafter(rounded, np.float32(np.inf))
+    lower = np.nextafter(rounded, np.float32(-np.inf))
+    halfway_above = (total > back) & ((total - back) == (upper.astype(np.float64) - total))
+    halfway_below = (total < back) & ((back - total) == (total - lower.astype(np.float64)))
+    rounded = np.where(halfway_above & (residual > 0), upper, rounded)
+    rounded = np.where(halfway_below & (residual < 0), lower, rounded)
+    return rounded.astype(np.float32, copy=False)
+
+
+def _rig_lerp(a: np.ndarray, b: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    """One bilinear step exactly as the rig's compiled kernel evaluates it.
+
+    The kernel computes ``a * (1 - w) + b * w``, which its compiler contracts
+    to ``fma(a, 1 - w, b * w)``: ``b * w`` is rounded to float32 first, then
+    the fused multiply-add is rounded once. The textbook ``a + (b - a) * w``
+    differs by a few float32 ulp, which is enough to round a value near a .5
+    tie to the other uint8 level (Orange's fixture, 2026-12-19: one pixel in
+    five frames).
+    """
+
+    f32 = np.float32
+    weight = weight.astype(f32, copy=False)
+    one_minus_weight = (f32(1.0) - weight).astype(f32)
+    weighted_b = (b.astype(np.float64) * weight.astype(np.float64)).astype(f32)
+    return _fused_multiply_add_float32(a, one_minus_weight, weighted_b)
+
+
 def apply_training_image_transform(
     frame: np.ndarray, transform: Mapping[str, Any]
 ) -> np.ndarray:
@@ -322,11 +442,14 @@ def apply_training_image_transform(
     x0 = np.clip(np.floor(source_x).astype(np.int64), 0, source_w - 1)
     y1 = np.minimum(y0 + 1, source_h - 1)
     x1 = np.minimum(x0 + 1, source_w - 1)
-    top = source[y0][:, x0].astype(f32)
-    top = top + (source[y0][:, x1].astype(f32) - top) * weight_x
-    bottom = source[y1][:, x0].astype(f32)
-    bottom = bottom + (source[y1][:, x1].astype(f32) - bottom) * weight_x
-    value = top + (bottom - top) * weight_y
+    # Lerp in x on both rows, then in y, each in the rig's own float32 form.
+    top = _rig_lerp(
+        source[y0][:, x0].astype(f32), source[y0][:, x1].astype(f32), weight_x
+    )
+    bottom = _rig_lerp(
+        source[y1][:, x0].astype(f32), source[y1][:, x1].astype(f32), weight_x
+    )
+    value = _rig_lerp(top, bottom, weight_y)
     stored = np.full(
         (stored_h, stored_w), int(transform["padding_value_uint8"]), dtype=np.uint8
     )
@@ -415,6 +538,9 @@ __all__ = [
     "TrainingImageRecipe",
     "apply_training_image_transform",
     "compute_letterbox_dimensions",
+    "direct_resize_preserves_aspect",
+    "require_direct_resize_preserves_aspect",
+    "require_proven_training_image_recipe",
     "sampled_training_downsample_transform",
     "sampled_training_image_chunk_shape",
     "source_to_stored_boxes",

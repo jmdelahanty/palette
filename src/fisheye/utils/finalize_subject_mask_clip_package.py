@@ -20,6 +20,10 @@ import numpy as np
 import zarr
 
 from fisheye.refinement.finalize_subject_masks import finalize_subject_mask_run
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.refinement.finalize_subject_masks import (
     REFINED_SUBJECT_MASK_ATTEMPT_ATTR,
     REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR,
@@ -500,8 +504,17 @@ def finalize_subject_mask_clip_package(
     quality_compute_workers: int = 4,
     overwrite: bool = False,
     cleanup: bool = True,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> dict[str, Any]:
     source_zarr = source_zarr.expanduser().resolve()
+    eye_assignment_method = str(eye_assignment_method)
+    if eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
+        # Refuse before any staging work.
+        raise ValueError(
+            f"eye_assignment_method must be one of {EYES_UNION_ASSIGNMENT_METHODS}; "
+            f"got {eye_assignment_method!r}."
+        )
+    non_default_assignment = eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD
     publication_evidence_requested = publication_evidence_producer_commit is not None
     telemetry = PhaseTelemetry(
         materializer="finalize_subject_mask_clip_package",
@@ -588,6 +601,12 @@ def finalize_subject_mask_clip_package(
             retain_source_seeds=bool(retain_source_seeds),
             overwrite=bool(overwrite),
             require_production_proof=bool(require_production_proof),
+            # Passed only when selected so the default call is unchanged.
+            **(
+                {"eye_assignment_method": eye_assignment_method}
+                if non_default_assignment
+                else {}
+            ),
         )
         run = root["refined_subject_masks_runs"][refined_run]
         worker_proof = None
@@ -692,6 +711,12 @@ def finalize_subject_mask_clip_package(
                     else "auto"
                 ),
                 "effective_mask_validation_mode": effective_mask_validation_mode,
+                # Non-default only: default package manifests are unchanged.
+                **(
+                    {"eye_assignment_method": eye_assignment_method}
+                    if non_default_assignment
+                    else {}
+                ),
             },
             overwrite=bool(overwrite),
             schema_id=package_schema_id,
@@ -722,6 +747,8 @@ def finalize_subject_mask_clip_package(
             "effective_mask_validation_mode": effective_mask_validation_mode,
             "cleanup": bool(cleanup),
         }
+        if non_default_assignment:
+            result["eye_assignment_method"] = eye_assignment_method
     finally:
         if cleanup:
             with telemetry.phase("cleanup"):
@@ -767,6 +794,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--postcompute-chunk-size", type=int)
     parser.add_argument("--assignment-keypoint-group")
     parser.add_argument("--assignment-keypoints-run")
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union -> eye_left/eye_right method passed to the finalizer and "
+            "recorded in the refined run's scientific identity "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
     parser.add_argument("--no-write-eye-geometry", action="store_true")
     parser.add_argument("--no-write-component-contours", action="store_true")
     parser.add_argument(
@@ -833,6 +870,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         quality_compute_workers=int(args.quality_compute_workers),
         overwrite=bool(args.overwrite),
         cleanup=not bool(args.no_cleanup),
+        eye_assignment_method=args.eye_assignment_method,
     )
     if args.json:
         print(json.dumps(json_ready(result), indent=2, sort_keys=True))

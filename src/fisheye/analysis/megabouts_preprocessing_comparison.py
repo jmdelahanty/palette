@@ -330,7 +330,7 @@ def _build_dense_traj_df(
     if frame_axis.size:
         lookup = _frame_to_index(frame_axis)
         positions = np.asarray(track_arrays["positions_mm"], dtype=np.float32)
-        heading = np.asarray(track_arrays["heading"], dtype=np.float32)
+        heading = np.asarray(track_arrays["megabouts_yaw"], dtype=np.float32)
         sample_valid = np.asarray(track_arrays["sample_valid"], dtype=bool)
         for row_idx, frame in enumerate(track_frames.tolist()):
             dense_idx = lookup.get(int(frame))

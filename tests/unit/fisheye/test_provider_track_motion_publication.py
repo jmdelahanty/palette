@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import zarr
 
+import fisheye.analysis.track_kinematics as track_kinematics
 import fisheye.analysis_workflows.materializers.provider_track_motion as provider_mod
 from fisheye.analysis_workflows.materializers.provider_track_motion import (
     PROVIDER_TRACK_MOTION_PARENT_PATH,
@@ -315,3 +317,35 @@ def test_publication_reopens_timing_authority_and_fails_before_write(
 
     assert not plan.local_zarr.exists()
     assert not plan.target_run_path.exists()
+
+
+def test_default_smoothing_alignment_is_the_core_causal_constant(tmp_path) -> None:
+    default = inspect.signature(prepare_provider_track_motion).parameters[
+        "smoothing_alignment"
+    ].default
+    assert default == track_kinematics.DEFAULT_SMOOTHING_ALIGNMENT
+    assert default == "causal"
+
+    tracked = _tracked(tmp_path)
+    prepared = prepare_provider_track_motion(
+        tracked,
+        fps=10.0,
+        smooth_seconds=0.0,
+        allow_pixel_only=True,
+    )
+    centered = prepare_provider_track_motion(
+        tracked,
+        fps=10.0,
+        smooth_seconds=0.0,
+        smoothing_alignment="centered",
+        allow_pixel_only=True,
+    )
+
+    assert prepared.computation_record["parameters"]["smoothing_alignment"] == (
+        "causal"
+    )
+    # The acausal alignment stays available, but only as an explicit request.
+    assert centered.computation_record["parameters"]["smoothing_alignment"] == (
+        "centered"
+    )
+    assert centered.computation_sha256 != prepared.computation_sha256

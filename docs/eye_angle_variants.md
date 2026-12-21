@@ -379,6 +379,44 @@ abs(dot(resolved_major_axis_xy, forward_axis_xy)) < 0.1
 This should be rare in normal data. Consumers should show it as a QA flag and
 avoid silently dropping those rows unless the analysis explicitly requires it.
 
+## Temporal Filters: `_smoothed` And The 5-Frame Median
+
+Two filters apply to angle columns along the frame axis.
+
+| Property | `_smoothed` (moving average, default 7 frames) | 5-frame median |
+| --- | --- | --- |
+| Implementation | `_smooth_signal` in `eye_angle_analysis.py` | `median_filter_signal` in `fisheye/analysis/angle_temporal_filters.py` |
+| Statistic | Mean of the finite samples in a centered window (default 7 samples; `ANGLE_SMOOTHING_WINDOW`, overridden by `--smoothing-window`) | Median of the finite samples in a centered 5-sample window |
+| One-frame spike | Spreads the spike over 7 frames at 1/7 of its height | Removes the spike |
+| Two-frame spike | Spreads it over 8 frames: 1/7 of its height on the two edge frames and 2/7 on the six frames between | Removes it |
+| Lasting step | Replaces the step with a ramp about 7 frames wide | Keeps the step sharp (the output steps at the same frame as the input) |
+| Sustained alternation between two levels, frame by frame | Averages toward the mid-level | Keeps the alternation in the interior of the series |
+| Invalid frame (NaN input) | Finite whenever one finite sample lies in the window | NaN when `keep_invalid_nan` is true (the default) |
+| Too few finite samples | NaN only when the window holds no finite sample | NaN when fewer than `min_finite` samples (default 3) are finite |
+| Series ends | Window truncated; same mean over the remaining samples | Window truncated; same `min_finite` rule on the remaining samples |
+| Gaps in the frame index | `_smooth_signal` treats rows as consecutive. The exported `_smoothed` columns are computed on the per-frame grid (one row per source frame), where a frame without exactly one detection is a NaN row, so the export has no index gaps | Optional `frame_index` argument: a sample joins a window only when its frame number is within `window // 2` frames of the window center |
+| Angle wrapping | None | None (linear median) |
+| Persisted columns | `_smoothed` | `_median`, in `eye_angle_analysis.v6` runs only (`roi_angles_median` / `frame_angles_median`, see below) |
+
+`median_filter_signal(values, window=5, min_finite=3, keep_invalid_nan=True,
+frame_index=None)` raises `ValueError` for an even window, a window under 3, or
+`min_finite` outside `[1, window]`. When the number of finite samples in a
+window is even, the output is the mean of the two middle values.
+
+Stored `_median` columns (`eye_angle_analysis.v6`): the window is a duration,
+150 ms by default (`--median-window-ms`), converted to the nearest odd frame
+count at the run's fps (ties to the larger, at least 3; 5 frames at 30 fps, 15
+at 100 fps), with `min_finite = window_frames // 2 + 1`. Detection rows are
+windowed by acquisition-frame index; rows sharing a frame are NaN. Channels
+with a seam period are unwrapped before filtering. The procedure is recorded in
+the run attribute `eye_angle_median_filter`. The eye-trace export (version 2)
+and the cohort profile
+`validated_core_behavior_bout_kinematics_frame_clock_eye_median_v1` carry
+`left_eye_angle_deg_median`, `right_eye_angle_deg_median`,
+`vergence_eye_angle_deg_median`, `left_gaze_signed_deg_median`,
+`right_gaze_signed_deg_median` and `mean_eye_vergence_gaze_deg_median`, null
+for sources whose run stores no median filter (v5).
+
 ## Practical Selection Guide
 
 | If you are doing this | Use |

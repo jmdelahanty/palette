@@ -19,6 +19,9 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from fisheye.shared.subject_mask_worker_pool import (
+    cap_subject_mask_driver_opencv_threads,
+)
 from fisheye.shared.subject_mask_crop_placement import (
     normalize_subject_mask_crop_placement,
 )
@@ -1249,6 +1252,12 @@ def publish_recording_subject_mask_bundle(
                 if int(core_physical_unit_workers) == 1
                 else "bounded_threaded_disjoint_whole_physical_row_bands_v1"
             ),
+            "raw_same_layout_stored_unit_copies": dict(
+                raw_publication.same_layout_stored_unit_copies or {}
+            ),
+            "refined_same_layout_stored_unit_copies": dict(
+                refined_publication.same_layout_stored_unit_copies or {}
+            ),
             "raw_phase_seconds": dict(raw_publication.phase_seconds),
             "refined_phase_seconds": dict(refined_publication.phase_seconds),
             "quality_phase_seconds": dict(quality_publication.phase_seconds),
@@ -1449,6 +1458,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    cap_subject_mask_driver_opencv_threads()
     expected_work_units = None
     if args.expected_work_units_manifest is not None:
         document = json.loads(

@@ -16,11 +16,15 @@ def _():
     import marimo as mo
 
     from apps.marimo.components.geometry_review import (
+        approval_progress_by_dataset,
+        approval_status_text,
         discover_fit_review_runs,
         discover_geometry_approval_inputs,
         dropdown_label_for_value,
         load_geometry_review_evidence,
         numerical_fit_rows,
+        one_click_approval_defaults,
+        one_click_approval_values,
         open_published_geometry_workspace,
     )
     from apps.marimo.components.registry import discover_geometry_review_queue
@@ -34,6 +38,8 @@ def _():
     return (
         Path,
         REGISTERED_GEOMETRY_STAGES,
+        approval_progress_by_dataset,
+        approval_status_text,
         datetime,
         discover_fit_review_runs,
         discover_geometry_approval_inputs,
@@ -43,6 +49,8 @@ def _():
         load_geometry_review_evidence,
         mo,
         numerical_fit_rows,
+        one_click_approval_defaults,
+        one_click_approval_values,
         open_published_geometry_workspace,
         prepare_geometry_review_approval_submission,
         timezone,
@@ -50,7 +58,7 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(Path, discover_geometry_review_queue, mo):
+def _(Path, discover_geometry_review_queue, mo, one_click_approval_defaults):
     cli_args = mo.cli_args()
     direct_raw = cli_args.get("zarr-path")
     registry_raw = cli_args.get("registry")
@@ -77,6 +85,15 @@ def _(Path, discover_geometry_review_queue, mo):
     approval_root_raw = str(cli_args.get("approval-root") or "").strip()
     submit_host = str(cli_args.get("submit-host") or "").strip() or None
     reviewer_default = str(cli_args.get("reviewer") or "").strip()
+    if not reviewer_default:
+        import getpass as _getpass
+
+        reviewer_default = _getpass.getuser()
+    # What one press of Accept records: --accept-gate, --accept-edge-relationship,
+    # --gate-margin-mm, --accept-reason and --registry-update, fixed at launch.
+    accept_defaults = one_click_approval_defaults(cli_args)
+    review_queue_raw = str(cli_args.get("review-queue-json") or "").strip()
+    queue_labels = {}
     if approval_mode != "disabled":
         if not registry_raw:
             raise ValueError("Approval modes require registry-backed queue mode.")
@@ -97,13 +114,39 @@ def _(Path, discover_geometry_review_queue, mo):
     is_registry_mode = bool(registry_raw)
     if registry_raw:
         registry_path = Path(str(registry_raw)).expanduser().resolve()
+        # With a triage list, keep its recordings listed after they are decided,
+        # so the list shows what was accepted and not only what is left.
         queue_items = discover_geometry_review_queue(
-            registry_path, include_inactive=include_inactive
+            registry_path,
+            include_inactive=include_inactive or bool(review_queue_raw),
         )
         queue_scope = (
             "all geometry states" if include_inactive else "waiting for approval"
         )
         mode_label = f"Registry queue ({queue_scope}): `{registry_path}`"
+        if review_queue_raw:
+            # Optional triage list: show only these recordings, in this order,
+            # under these labels (for example the fits outside a tolerance).
+            import json as _json
+
+            review_queue_path = Path(review_queue_raw).expanduser().resolve()
+            listed = _json.loads(review_queue_path.read_text(encoding="utf-8"))[
+                "needs_review"
+            ]
+            by_dataset = {item.dataset_id: item for item in queue_items}
+            queue_labels = {
+                str(row["dataset_id"]): str(row.get("label") or row["dataset_id"])
+                for row in listed
+            }
+            queue_items = [
+                by_dataset[dataset_id]
+                for dataset_id in queue_labels
+                if dataset_id in by_dataset
+            ]
+            mode_label += (
+                f" · limited to {len(queue_items)} of {len(queue_labels)} recordings "
+                f"listed in `{review_queue_path}`"
+            )
         direct_path = None
     else:
         direct_path = Path(str(direct_raw)).expanduser().resolve()
@@ -113,6 +156,7 @@ def _(Path, discover_geometry_review_queue, mo):
         queue_items = []
         mode_label = f"Direct single-Zarr mode: `{direct_path}`"
     return (
+        accept_defaults,
         approval_mode,
         approval_root,
         direct_path,
@@ -120,6 +164,7 @@ def _(Path, discover_geometry_review_queue, mo):
         mode_label,
         palette_repo,
         queue_items,
+        queue_labels,
         registry_path,
         requested_dataset_id,
         requested_run_id,
@@ -130,18 +175,50 @@ def _(Path, discover_geometry_review_queue, mo):
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    # Bumped after each recorded approval so the list and its statuses rebuild.
+    get_accept_tick, set_accept_tick = mo.state(0)
+    # The last approval's outcome, shown at the top after the list moves on.
+    get_last_action, set_last_action = mo.state(None)
+    status_refresh = mo.ui.refresh(
+        options=["15s", "30s", "1m", "5m"],
+        default_interval="30s",
+        label="Refresh statuses every",
+    )
+    return (
+        get_accept_tick,
+        get_last_action,
+        set_accept_tick,
+        set_last_action,
+        status_refresh,
+    )
+
+
+@app.cell(hide_code=True)
 def _(
+    approval_progress_by_dataset,
+    approval_root,
+    approval_status_text,
     direct_path,
     dropdown_label_for_value,
+    get_accept_tick,
     is_registry_mode,
     mo,
     queue_items,
+    queue_labels,
     requested_dataset_id,
 ):
+    accept_tick = get_accept_tick()
     if is_registry_mode and queue_items:
+        picker_progress = approval_progress_by_dataset(approval_root)
         recording_options = {
             (
-                f"{item.recording_id} · {item.geometry_state} · " f"{item.dataset_id}"
+                f"{approval_status_text(picker_progress.get(item.dataset_id))} — "
+                + (
+                    queue_labels[item.dataset_id]
+                    if item.dataset_id in queue_labels
+                    else f"{item.recording_id} · {item.dataset_id}"
+                )
             ): item.dataset_id
             for item in queue_items
         }
@@ -151,11 +228,18 @@ def _(
                 f"Requested dataset ID is not in the registry geometry queue: "
                 f"{requested_dataset_id}"
             )
-        initial_dataset = (
-            requested_dataset_id
-            if requested_dataset_id in dataset_ids
-            else queue_items[0].dataset_id
-        )
+        still_waiting = [
+            item.dataset_id
+            for item in queue_items
+            if item.dataset_id not in picker_progress
+        ]
+        if accept_tick == 0 and requested_dataset_id in dataset_ids:
+            initial_dataset = requested_dataset_id
+        elif still_waiting:
+            # After an approval the list moves to the next recording not yet decided.
+            initial_dataset = still_waiting[0]
+        else:
+            initial_dataset = queue_items[0].dataset_id
     elif is_registry_mode:
         if requested_dataset_id:
             raise ValueError(
@@ -183,7 +267,82 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(approval_mode, mo, mode_label, recording_picker):
+def _(
+    approval_progress_by_dataset,
+    approval_root,
+    approval_status_text,
+    get_accept_tick,
+    get_last_action,
+    is_registry_mode,
+    json,
+    mo,
+    queue_items,
+    queue_labels,
+    status_refresh,
+):
+    # Re-read on a timer and after each approval, so finished and failed jobs show.
+    status_refresh.value
+    get_accept_tick()
+    if not (is_registry_mode and queue_items):
+        queue_status_output = mo.md("")
+    else:
+        status_progress = approval_progress_by_dataset(approval_root)
+        status_rows = [
+            {
+                "Status": approval_status_text(status_progress.get(item.dataset_id)),
+                "Recording": queue_labels.get(item.dataset_id, item.recording_id),
+            }
+            for item in queue_items
+        ]
+        decided = sum(1 for item in queue_items if item.dataset_id in status_progress)
+        failed = sum(
+            1
+            for item in queue_items
+            if item.dataset_id in status_progress
+            and status_progress[item.dataset_id].state == "failed"
+        )
+        headline = f"**{decided} of {len(queue_items)} recordings decided**"
+        if decided == len(queue_items):
+            headline += " — nothing left to review on this list"
+        if failed:
+            headline += f" · **{failed} with a failed job**"
+        status_parts = [mo.md(headline)]
+        last_action = get_last_action()
+        if last_action is not None:
+            status_parts.append(
+                mo.callout(
+                    mo.vstack(
+                        [
+                            mo.md(last_action["message"]),
+                            mo.accordion(
+                                {
+                                    "Details": mo.md(
+                                        "```json\n"
+                                        + json.dumps(
+                                            last_action["details"],
+                                            indent=2,
+                                            sort_keys=True,
+                                            default=str,
+                                        )
+                                        + "\n```"
+                                    )
+                                }
+                            ),
+                        ]
+                    ),
+                    kind=last_action["kind"],
+                )
+            )
+        status_parts.append(
+            mo.ui.table(status_rows, selection=None, page_size=25)
+        )
+        status_parts.append(status_refresh)
+        queue_status_output = mo.vstack(status_parts, gap=1)
+    return (queue_status_output,)
+
+
+@app.cell(hide_code=True)
+def _(approval_mode, mo, mode_label, queue_status_output, recording_picker):
     if approval_mode == "disabled":
         authority_callout = mo.callout(
             "Read-only mode: this process cannot record a decision, submit jobs, "
@@ -209,6 +368,7 @@ def _(approval_mode, mo, mode_label, recording_picker):
             mo.md("# Registered-dish geometry evidence review"),
             authority_callout,
             mo.md(mode_label),
+            queue_status_output,
             recording_picker,
         ]
     )
@@ -690,6 +850,7 @@ def _(
 
 @app.cell(hide_code=True)
 def _(
+    accept_defaults,
     approval_blocker,
     approval_candidates,
     approval_detections,
@@ -697,18 +858,53 @@ def _(
     datetime,
     dropdown_label_for_value,
     mo,
+    one_click_approval_values,
     reviewer_default,
     timezone,
 ):
+    accept_button = None
+    accept_values = None
     if approval_blocker is not None:
         approval_form = None
         approval_controls_output = mo.vstack(
             [
-                mo.md("## Operator approval"),
+                mo.md("## Approval"),
                 mo.callout(approval_blocker, kind="info"),
             ]
         )
     else:
+        reviewed_at_default = (
+            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        outcome = (
+            "submits the LSF workflow"
+            if approval_mode == "submit"
+            else "builds the dry-run plan and submits nothing"
+        )
+        try:
+            accept_values = one_click_approval_values(
+                accept_defaults,
+                candidates=approval_candidates,
+                detections=approval_detections,
+                reviewer=reviewer_default,
+                reviewed_at_utc=reviewed_at_default,
+            )
+            accept_note = mo.md(
+                f"**Accept** uses {accept_defaults.gate_description} as the gate "
+                f"for this recording and {outcome}. Recorded as reviewer "
+                f"`{reviewer_default}`."
+            )
+            accept_button = mo.ui.run_button(label="Accept", kind="success")
+            accept_block = [accept_note, accept_button]
+        except Exception as exc:
+            accept_block = [
+                mo.callout(
+                    f"One-press Accept is unavailable for this recording: {exc} "
+                    "Use the other choices below.",
+                    kind="warn",
+                )
+            ]
+
         candidate_options = {
             (
                 f"{candidate.run_id} · "
@@ -723,69 +919,64 @@ def _(
             ): detection.group_path
             for detection in approval_detections
         }
-        first_candidate = approval_candidates[0].run_id
-        first_detection = approval_detections[0].group_path
         choice_options = {
-            "Use Palette fit as the centroid gate": "palette",
-            "Use acquisition fit as the centroid gate": "acquisition",
+            "Use the rig's dish as the gate": "acquisition",
+            "Use Palette's fit as the gate": "palette",
         }
         semantic_options = {
-            "Different projected edge confirmed": "different_feature_confirmed",
-            "Same physical feature confirmed": "same_feature_confirmed",
-            "Projected edge identity remains unresolved": "projected_edges_unresolved",
+            "Not decided which edge each circle follows": "projected_edges_unresolved",
+            "The two circles follow different edges": "different_feature_confirmed",
+            "The two circles follow the same edge": "same_feature_confirmed",
         }
-        reviewed_at_default = (
-            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        )
 
         def _validate_approval(value):
             if not isinstance(value, dict):
-                return "Complete the approval form."
-            reviewer = str(value.get("reviewer") or "").strip()
-            reason = str(value.get("decision_reason") or "").strip()
-            selected = str(value.get("selected_candidate_kind") or "").strip()
-            confirmation = str(value.get("confirmation") or "").strip()
-            if not reviewer:
-                return "Reviewer identity is required."
-            if not reason:
-                return "A decision reason is required."
-            expected = f"SELECT {selected.upper()}"
-            if confirmation != expected:
-                return f"Type {expected} exactly to confirm this decision."
+                return "Complete the form."
+            if not str(value.get("reviewer") or "").strip():
+                return "Reviewer is required."
+            if not str(value.get("decision_reason") or "").strip():
+                return "A reason is required."
             return None
 
         approval_fields = mo.ui.dictionary(
             {
                 "selected_candidate_kind": mo.ui.radio(
                     options=choice_options,
-                    value="Use Palette fit as the centroid gate",
-                    label="Geometry to use for bounding-box-centroid gating",
+                    value=dropdown_label_for_value(
+                        choice_options,
+                        selected_value=accept_defaults.selected_candidate_kind,
+                    ),
+                    label="Circle to use as the gate",
                 ),
                 "semantic_compatibility": mo.ui.dropdown(
                     options=semantic_options,
-                    value="Different projected edge confirmed",
-                    label="Relationship between visible edges",
+                    value=dropdown_label_for_value(
+                        semantic_options,
+                        selected_value=accept_defaults.semantic_compatibility,
+                    ),
+                    label="Which edge the circles follow",
                     full_width=True,
                 ),
                 "acquisition_candidate_run": mo.ui.dropdown(
                     options=candidate_options,
                     value=dropdown_label_for_value(
-                        candidate_options, selected_value=first_candidate
+                        candidate_options,
+                        selected_value=approval_candidates[0].run_id,
                     ),
-                    label="Exact acquisition candidate",
+                    label="Rig dish record",
                     full_width=True,
                 ),
                 "source_detection_group_path": mo.ui.dropdown(
                     options=detection_options,
                     value=dropdown_label_for_value(
-                        detection_options, selected_value=first_detection
+                        detection_options,
+                        selected_value=approval_detections[0].group_path,
                     ),
-                    label="Exact immutable raw detection source",
+                    label="Raw detection run",
                     full_width=True,
                 ),
                 "reviewer": mo.ui.text(
                     value=reviewer_default,
-                    placeholder="operator identity",
                     label="Reviewer",
                     full_width=True,
                 ),
@@ -796,53 +987,55 @@ def _(
                     full_width=True,
                 ),
                 "decision_reason": mo.ui.text_area(
-                    placeholder=(
-                        "Explain why the selected circle is the better operational "
-                        "centroid gate for this recording."
-                    ),
-                    label="Decision reason",
-                    rows=4,
-                    full_width=True,
-                ),
-                "confirmation": mo.ui.text(
-                    placeholder="SELECT PALETTE or SELECT ACQUISITION",
-                    label="Typed confirmation",
+                    value=accept_defaults.decision_reason,
+                    label="Reason",
+                    rows=3,
                     full_width=True,
                 ),
             }
         )
-        submit_label = (
-            "Freeze approval and submit LSF workflow"
-            if approval_mode == "submit"
-            else "Freeze approval and build dry-run plan"
-        )
         approval_form = mo.ui.form(
             approval_fields,
-            submit_button_label=submit_label,
+            submit_button_label="Approve with these choices",
             clear_on_submit=False,
             validate=_validate_approval,
-            label="Geometry approval",
+            label="Other choices",
+        )
+        margin_note = (
+            f" The {accept_defaults.gate_margin_mm:g} mm margin is added only when "
+            "the rig's dish is chosen."
+            if accept_defaults.gate_margin_mm is not None
+            else ""
         )
         approval_controls_output = mo.vstack(
             [
-                mo.md("## Operator approval"),
-                mo.callout(
-                    "This decision selects only the post-detection bounding-box-centroid "
-                    "gate. It does not reinterpret the physical inner-rim raster mask. "
-                    "The exact request is immutable and all source bindings are checked "
-                    "again by the publication job.",
-                    kind="warn",
+                mo.md("## Approval"),
+                *accept_block,
+                mo.accordion(
+                    {
+                        "Other choices": mo.vstack(
+                            [
+                                mo.md(
+                                    "Only needed to pick a different circle, record "
+                                    "or reason." + margin_note
+                                ),
+                                approval_form,
+                            ]
+                        )
+                    }
                 ),
-                approval_form,
             ],
             gap=2,
         )
     approval_controls_output
-    return (approval_form,)
+    return accept_button, accept_values, approval_form
 
 
 @app.cell(hide_code=True)
 def _(
+    accept_button,
+    accept_defaults,
+    accept_values,
     approval_form,
     approval_mode,
     approval_root,
@@ -851,16 +1044,24 @@ def _(
     mo,
     palette_repo,
     prepare_geometry_review_approval_submission,
+    queue_labels,
     registry_path,
     required_ci_success,
     selected_queue_item,
     selected_zarr_path,
+    set_accept_tick,
+    set_last_action,
     submit_host,
 ):
-    if approval_form is None or approval_form.value is None:
+    if accept_button is not None and accept_button.value and accept_values is not None:
+        form_value = accept_values
+    elif approval_form is not None and approval_form.value is not None:
+        form_value = approval_form.value
+    else:
+        form_value = None
+    if form_value is None:
         approval_result_output = mo.md("")
     else:
-        form_value = approval_form.value
         try:
             approval_result = prepare_geometry_review_approval_submission(
                 registry_path=registry_path,
@@ -880,6 +1081,10 @@ def _(
                 submit=approval_mode == "submit",
                 submit_host=submit_host,
                 required_ci_success=required_ci_success,
+                gate_margin_mm=accept_defaults.margin_for(
+                    form_value["selected_candidate_kind"]
+                ),
+                registry_update=accept_defaults.registry_update,
             )
             status = str(approval_result["status"])
             kind = (
@@ -887,23 +1092,53 @@ def _(
                 if status in {"planned", "submitted", "already_submitted"}
                 else "warn"
             )
+            # Keep the outcome visible at the top, then move the list on.
+            set_last_action(
+                {
+                    "kind": kind,
+                    "message": (
+                        f"Last decision: `{status}` for "
+                        f"{queue_labels.get(selected_queue_item.dataset_id, selected_queue_item.recording_id)}"
+                    ),
+                    "details": approval_result,
+                }
+            )
+            set_accept_tick(lambda value: value + 1)
             approval_result_output = mo.vstack(
                 [
-                    mo.callout(f"Approval operation status: `{status}`", kind=kind),
-                    mo.md(
-                        "```json\n"
-                        + json.dumps(
-                            approval_result, indent=2, sort_keys=True, default=str
-                        )
-                        + "\n```"
+                    mo.callout(f"Approval status: `{status}`", kind=kind),
+                    mo.accordion(
+                        {
+                            "Details": mo.md(
+                                "```json\n"
+                                + json.dumps(
+                                    approval_result,
+                                    indent=2,
+                                    sort_keys=True,
+                                    default=str,
+                                )
+                                + "\n```"
+                            )
+                        }
                     ),
                 ]
             )
         except Exception as exc:
             approval_result_output = mo.callout(
-                "Approval failed closed. No automatic fallback was attempted.\n\n"
+                "Approval was refused and nothing was submitted.\n\n"
                 f"`{type(exc).__name__}: {exc}`",
                 kind="danger",
+            )
+            set_last_action(
+                {
+                    "kind": "danger",
+                    "message": (
+                        "Last decision was REFUSED and nothing was submitted for "
+                        f"{queue_labels.get(selected_queue_item.dataset_id, selected_queue_item.recording_id)}: "
+                        f"`{type(exc).__name__}: {exc}`"
+                    ),
+                    "details": {"error": f"{type(exc).__name__}: {exc}"},
+                }
             )
     approval_result_output
     return

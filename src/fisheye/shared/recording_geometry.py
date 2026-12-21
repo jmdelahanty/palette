@@ -93,6 +93,11 @@ RECORDING_GEOMETRY_CONTRACT_NAME = "recording_geometry_contract.json"
 RECORDING_GEOMETRY_ASSETS_NAME = "recording_geometry_assets"
 RECORDING_GEOMETRY_BUNDLE_RELATIVE_PATH = Path("raw/recording_geometry_bundle")
 
+# Registered-dish selection state of one camera in the recording's own contract.
+REGISTERED_DISH_ABSENT = "absent"
+REGISTERED_DISH_DAILY_SELECTED = "daily_registration_selected"
+REGISTERED_DISH_PHYSICAL_SELECTED = "physical_registration_selected"
+
 
 class GeometryLoadPolicy(str, Enum):
     """How callers handle unavailable recording-bound geometry."""
@@ -223,6 +228,29 @@ class RegisteredDishMaskCollection:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "masks", MappingProxyType(dict(self.masks)))
+
+
+@dataclass(frozen=True)
+class RecordingArenaIdentity:
+    """One camera's arena identity from the recording's own geometry contract.
+
+    Read-only and geometry-free: it names the rig, canvas and arena the camera
+    recorded, and whether the contract selects a registered dish for it. It
+    is never a dish mask and never a scale.
+    """
+
+    recording_root: Path
+    contract_path: Path
+    contract_sha256: str
+    contract_schema_version: int
+    rig_id: str
+    canvas_name: str
+    arena_id: str
+    camera_serial: str
+    registered_dish_status: str
+    daily_registration_mode: str | None
+    daily_registration_status: str
+    physical_registration_status: str | None
 
 
 @dataclass(frozen=True)
@@ -1031,6 +1059,63 @@ def _verify_manifest_row(
         raise RecordingGeometryError(f"Materialized {relative_path} checksum disagrees with the contract.")
 
 
+def _verified_snapshot_contract(
+    source_root: Path,
+    snapshot_path: Path,
+) -> tuple[Mapping[str, Any], Mapping[str, Any], Path, str]:
+    """Read the snapshot, follow its contract pointer and verify the contract.
+
+    Returns the snapshot, the parsed contract, the contract path and its
+    ``sha256:`` digest. Raises ``RecordingGeometryError`` (or ``OSError`` for an
+    unreadable file) exactly as the folder mask loader always has.
+    """
+
+    snapshot = _strict_json_loads(snapshot_path.read_bytes(), label="recording_snapshot.json")
+    contract_path, expected_sha, _ = _snapshot_contract_pointer(
+        snapshot,
+        root=source_root,
+        required=True,
+    )
+    assert contract_path is not None and expected_sha is not None
+    contract_bytes = contract_path.read_bytes()
+    contract_sha = _sha256_bytes(contract_bytes)
+    if contract_sha != expected_sha:
+        raise RecordingGeometryError("Recording geometry contract checksum mismatch.")
+    contract = _strict_json_loads(contract_bytes, label="recording geometry contract")
+    _require_geometry_contract(contract, label="recording geometry contract")
+    return snapshot, contract, contract_path, contract_sha
+
+
+def _registration_selection(
+    contract: Mapping[str, Any],
+) -> tuple[
+    Mapping[str, Any],
+    str,
+    bool,
+    Mapping[str, Mapping[str, Any]],
+    dict[str, Mapping[str, Any]],
+]:
+    """The contract's daily and physical registration selection state.
+
+    Returns the daily block, its status, whether daily registration is
+    selected, every physical camera entry, and the selected_resolved ones.
+    """
+
+    daily = _required_mapping(contract.get("daily_registration_geometry"), label="daily_registration_geometry")
+    daily_status = str(daily.get("status") or "missing")
+    daily_selected = daily.get("mode") == "selected_daily_registration" and daily_status in {
+        "selected_resolved",
+        "selected_partial",
+    }
+    physical_cameras = _physical_cameras(contract)
+    physical_chosen = {
+        serial: camera
+        for serial, camera in physical_cameras.items()
+        if camera.get("status") == "selected_resolved"
+    }
+    return daily, daily_status, daily_selected, physical_cameras, physical_chosen
+
+
 def load_registered_dish_masks_from_recording_folder(
     root: str | Path,
     *,
@@ -1059,31 +1144,12 @@ def load_registered_dish_masks_from_recording_folder(
             message="Recording folder lacks recording_snapshot.json.",
         )
     try:
-        snapshot = _strict_json_loads(snapshot_path.read_bytes(), label="recording_snapshot.json")
-        contract_path, expected_sha, _ = _snapshot_contract_pointer(
-            snapshot,
-            root=source_root,
-            required=True,
+        snapshot, contract, _contract_path, contract_sha = _verified_snapshot_contract(
+            source_root, snapshot_path
         )
-        assert contract_path is not None and expected_sha is not None
-        contract_bytes = contract_path.read_bytes()
-        contract_sha = _sha256_bytes(contract_bytes)
-        if contract_sha != expected_sha:
-            raise RecordingGeometryError("Recording geometry contract checksum mismatch.")
-        contract = _strict_json_loads(contract_bytes, label="recording geometry contract")
-        _require_geometry_contract(contract, label="recording geometry contract")
-        daily = _required_mapping(contract.get("daily_registration_geometry"), label="daily_registration_geometry")
-        daily_status = str(daily.get("status") or "missing")
-        daily_selected = daily.get("mode") == "selected_daily_registration" and daily_status in {
-            "selected_resolved",
-            "selected_partial",
-        }
-        physical_cameras = _physical_cameras(contract)
-        physical_chosen = {
-            serial: camera
-            for serial, camera in physical_cameras.items()
-            if camera.get("status") == "selected_resolved"
-        }
+        daily, daily_status, daily_selected, physical_cameras, physical_chosen = (
+            _registration_selection(contract)
+        )
         if not daily_selected and not physical_chosen:
             return _collection_failure(
                 policy=policy,
@@ -1277,6 +1343,79 @@ def load_registered_dish_masks_from_recording_folder(
             ),
             message=str(exc),
         )
+
+
+def load_recording_arena_identity(
+    recording_root: str | Path,
+    *,
+    camera_serial: str,
+) -> RecordingArenaIdentity:
+    """Read one camera's arena identity and registered-dish state.
+
+    The contract is found only through the checksummed snapshot pointer of the
+    organized ``raw/recording_geometry_bundle``. A missing, legacy (root-level),
+    ambiguous or unverifiable contract refuses; so does a camera the contract
+    does not resolve. ``registered_dish_status`` is ``absent`` only when daily
+    registration is not selected for the recording and Orange's physical
+    registration is not selected_resolved for this camera.
+    """
+
+    root = Path(recording_root).expanduser().resolve()
+    serial = _required_text(camera_serial, label="camera_serial")
+    bundle = root / RECORDING_GEOMETRY_BUNDLE_RELATIVE_PATH
+    snapshot_path = bundle / RECORDING_SNAPSHOT_NAME
+    if (root / RECORDING_SNAPSHOT_NAME).exists():
+        raise RecordingGeometryError(
+            "Recording geometry is legacy or ambiguous: the recording root itself "
+            "holds recording_snapshot.json."
+        )
+    if not snapshot_path.is_file():
+        raise RecordingGeometryError(
+            f"Recording folder lacks {RECORDING_GEOMETRY_BUNDLE_RELATIVE_PATH / RECORDING_SNAPSHOT_NAME}."
+        )
+    try:
+        _snapshot, contract, contract_path, contract_sha = _verified_snapshot_contract(
+            bundle.resolve(), snapshot_path
+        )
+    except OSError as exc:
+        raise RecordingGeometryError(f"Recording geometry contract is unreadable: {exc}") from exc
+    daily, daily_status, daily_selected, physical_cameras, physical_chosen = (
+        _registration_selection(contract)
+    )
+    selection = _required_mapping(contract.get("selection"), label="recording geometry selection")
+    cameras = _required_mapping(contract.get("cameras"), label="recording geometry cameras")
+    camera = _required_mapping(cameras.get(serial), label=f"cameras[{serial}]")
+    if str(camera.get("camera_serial")) != serial:
+        raise RecordingGeometryError(f"cameras[{serial}].camera_serial does not match its key.")
+    if camera.get("status") != "resolved":
+        raise RecordingGeometryError(f"cameras[{serial}] is not resolved in the recording contract.")
+    if serial in physical_chosen:
+        status = REGISTERED_DISH_PHYSICAL_SELECTED
+    elif daily_selected:
+        status = REGISTERED_DISH_DAILY_SELECTED
+    else:
+        status = REGISTERED_DISH_ABSENT
+    physical_camera = physical_cameras.get(serial)
+    daily_mode = daily.get("mode")
+    return RecordingArenaIdentity(
+        recording_root=root,
+        contract_path=contract_path,
+        contract_sha256=contract_sha,
+        contract_schema_version=int(contract["schema_version"]),
+        rig_id=_required_text(selection.get("rig_id"), label="selection.rig_id"),
+        canvas_name=_required_text(
+            selection.get("selected_canvas_name"),
+            label="selection.selected_canvas_name",
+        ),
+        arena_id=_required_text(camera.get("arena_id"), label=f"cameras[{serial}].arena_id"),
+        camera_serial=serial,
+        registered_dish_status=status,
+        daily_registration_mode=None if daily_mode is None else str(daily_mode),
+        daily_registration_status=daily_status,
+        physical_registration_status=(
+            None if physical_camera is None else str(physical_camera.get("status"))
+        ),
+    )
 
 
 def _exact_h5_scalar_bytes(dataset: h5py.Dataset, *, label: str) -> bytes:
@@ -1797,12 +1936,17 @@ __all__ = [
     "MaskGeometryStatus",
     "MaterializedAssetStatus",
     "RECORDING_GEOMETRY_BUNDLE_RELATIVE_PATH",
+    "REGISTERED_DISH_ABSENT",
+    "REGISTERED_DISH_DAILY_SELECTED",
+    "REGISTERED_DISH_PHYSICAL_SELECTED",
+    "RecordingArenaIdentity",
     "RecordingGeometryBundleVerification",
     "RecordingGeometryError",
     "RegisteredDishMask",
     "RegisteredDishMaskCollection",
     "RegisteredDishMaskKey",
     "bind_registered_dish_mask_to_source_camera_frame",
+    "load_recording_arena_identity",
     "load_registered_dish_masks_from_citrus_h5",
     "load_registered_dish_masks_from_recording_folder",
     "verify_recording_geometry_bundle",

@@ -10,7 +10,11 @@ from typing import Optional, Dict, Any
 
 import zarr
 
-from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES, write_keypoint_review_status
+from fisheye.shared.keypoint_review_state import (
+    KEYPOINT_REVIEW_STATES,
+    record_keypoint_review_status_latest,
+    write_keypoint_review_status,
+)
 from fisheye.shared.zarr_io import open_zarr_root
 
 
@@ -145,8 +149,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if not args.no_latest:
         parent_attrs = dict(refined_parent.attrs)
-        parent_attrs["keypoint_review_status_latest"] = refined_run_name
-        refined_parent.attrs.put(parent_attrs)
+        if record_keypoint_review_status_latest(
+            parent_attrs, refined_run_name, root=root, zarr_path=args.zarr_path
+        ):
+            refined_parent.attrs.put(parent_attrs)
 
     print(f"Set keypoint_review_status on refined_keypoints_runs/{refined_run_name}")
     print(payload)

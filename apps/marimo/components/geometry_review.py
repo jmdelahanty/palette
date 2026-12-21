@@ -127,6 +127,274 @@ class GeometryApprovalDetectionOption:
     binding_sha256: str
 
 
+ONE_CLICK_GATE_LABELS = {
+    "acquisition": "the rig's dish",
+    "palette": "Palette's fit",
+}
+ONE_CLICK_DEFAULT_GATE = "acquisition"
+ONE_CLICK_DEFAULT_EDGE_RELATIONSHIP = "projected_edges_unresolved"
+
+
+@dataclass(frozen=True)
+class OneClickApprovalDefaults:
+    """The decision one press of Accept records, fixed when the app starts."""
+
+    selected_candidate_kind: str
+    semantic_compatibility: str
+    gate_margin_mm: float | None
+    decision_reason: str
+    registry_update: str
+
+    @property
+    def gate_description(self) -> str:
+        text = ONE_CLICK_GATE_LABELS[self.selected_candidate_kind]
+        if self.gate_margin_mm is not None:
+            text += f" plus {self.gate_margin_mm:g} mm"
+        return text
+
+    def margin_for(self, selected_candidate_kind: str) -> float | None:
+        """A millimetre margin exists only on the rig's dish."""
+
+        return self.gate_margin_mm if selected_candidate_kind == "acquisition" else None
+
+
+def one_click_approval_defaults(
+    cli_args: Mapping[str, Any],
+) -> OneClickApprovalDefaults:
+    """Read the Accept button's decision from the app's launch arguments."""
+
+    from fisheye.analysis_workflows.materializers.arena_geometry_comparison import (
+        SEMANTIC_COMPATIBILITY_STATES,
+    )
+    from fisheye.analysis_workflows.materializers.registered_detection_gate_margin import (
+        normalize_margin_mm,
+    )
+    from fisheye.cluster.registry_update_policy import REGISTRY_UPDATE_CHOICES
+
+    def text(name: str, default: str) -> str:
+        return str(cli_args.get(name) or default).strip()
+
+    kind = text("accept-gate", ONE_CLICK_DEFAULT_GATE).lower()
+    if kind not in ONE_CLICK_GATE_LABELS:
+        raise GeometryEvidenceError("--accept-gate must be acquisition or palette.")
+    semantic = text("accept-edge-relationship", ONE_CLICK_DEFAULT_EDGE_RELATIONSHIP)
+    if semantic not in SEMANTIC_COMPATIBILITY_STATES:
+        raise GeometryEvidenceError(
+            f"Unsupported --accept-edge-relationship: {semantic!r}."
+        )
+    margin_raw = cli_args.get("gate-margin-mm")
+    margin = None
+    if margin_raw is not None and str(margin_raw).strip() != "":
+        try:
+            margin = normalize_margin_mm(float(str(margin_raw).strip()))
+        except ValueError as exc:
+            raise GeometryEvidenceError(f"--gate-margin-mm: {exc}") from exc
+        if kind != "acquisition":
+            raise GeometryEvidenceError(
+                "--gate-margin-mm applies only with --accept-gate acquisition."
+            )
+    registry_update = text("registry-update", "job")
+    if registry_update not in REGISTRY_UPDATE_CHOICES:
+        raise GeometryEvidenceError(
+            f"--registry-update must be one of {sorted(REGISTRY_UPDATE_CHOICES)}."
+        )
+    defaults = OneClickApprovalDefaults(
+        selected_candidate_kind=kind,
+        semantic_compatibility=semantic,
+        gate_margin_mm=margin,
+        decision_reason="",
+        registry_update=registry_update,
+    )
+    reason = text(
+        "accept-reason",
+        "Accepted in the geometry review app after viewing the fit evidence: "
+        f"{defaults.gate_description} as the centroid gate.",
+    )
+    return OneClickApprovalDefaults(
+        selected_candidate_kind=kind,
+        semantic_compatibility=semantic,
+        gate_margin_mm=margin,
+        decision_reason=reason,
+        registry_update=registry_update,
+    )
+
+
+def one_click_approval_values(
+    defaults: OneClickApprovalDefaults,
+    *,
+    candidates: Sequence[GeometryApprovalCandidateOption],
+    detections: Sequence[GeometryApprovalDetectionOption],
+    reviewer: str,
+    reviewed_at_utc: str,
+) -> dict[str, Any]:
+    """Return the full decision one press of Accept submits.
+
+    Accept never guesses between sources: with more than one acquisition
+    candidate or raw detection run the operator picks in the detailed form.
+    """
+
+    if len(candidates) != 1:
+        raise GeometryEvidenceError(
+            f"Accept needs exactly one acquisition candidate; found {len(candidates)}."
+        )
+    if len(detections) != 1:
+        raise GeometryEvidenceError(
+            f"Accept needs exactly one raw detection run; found {len(detections)}."
+        )
+    reviewer_text = str(reviewer or "").strip()
+    if not reviewer_text:
+        raise GeometryEvidenceError("Accept needs a reviewer identity.")
+    return {
+        "selected_candidate_kind": defaults.selected_candidate_kind,
+        "semantic_compatibility": defaults.semantic_compatibility,
+        "acquisition_candidate_run": candidates[0].run_id,
+        "source_detection_group_path": detections[0].group_path,
+        "reviewer": reviewer_text,
+        "reviewed_at_utc": reviewed_at_utc,
+        "decision_reason": defaults.decision_reason,
+    }
+
+
+@dataclass(frozen=True)
+class GeometryApprovalProgress:
+    """Where one recording's approval stands, read from the approval root."""
+
+    request_id: str
+    reviewed_at_utc: str
+    selected_candidate_kind: str
+    gate_margin_mm: float | None
+    submitted: bool
+    jobs_expected: int
+    jobs_succeeded: int
+    jobs_failed: int
+
+    @property
+    def state(self) -> str:
+        if not self.submitted:
+            return "planned"
+        if self.jobs_failed:
+            return "failed"
+        if self.jobs_expected and self.jobs_succeeded >= self.jobs_expected:
+            return "done"
+        return "running"
+
+    @property
+    def summary(self) -> str:
+        when = self.reviewed_at_utc[11:16] + "Z" if len(self.reviewed_at_utc) >= 16 else ""
+        if self.state == "planned":
+            return f"dry-run plan {when}, not submitted"
+        progress = f"{self.jobs_succeeded}/{self.jobs_expected} jobs done"
+        if self.state == "failed":
+            return f"accepted {when} · A JOB FAILED ({progress})"
+        if self.state == "done":
+            return f"accepted {when} · {progress}"
+        return f"accepted {when} · {progress}, running"
+
+
+APPROVAL_STATE_MARKERS = {
+    "waiting": "○",
+    "planned": "·",
+    "running": "…",
+    "done": "✓",
+    "failed": "✗",
+}
+_APPROVAL_REQUEST_CACHE: dict[str, tuple[int, tuple[str, str, str, float | None] | None]] = {}
+
+
+def _approval_request_summary(path: Path) -> tuple[str, str, str, float | None] | None:
+    """Return (dataset id, review time, selected kind, margin) of one request file."""
+
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    cached = _APPROVAL_REQUEST_CACHE.get(str(path))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    summary: tuple[str, str, str, float | None] | None = None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        identity = document["identity"]
+        margin = document.get("pipeline", {}).get("registered_gate_margin_mm")
+        summary = (
+            str(identity["dataset"]["dataset_id"]),
+            str(identity["decision"]["reviewed_at_utc"]),
+            str(identity["decision"]["selected_candidate_kind"]),
+            float(margin) if margin is not None else None,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        summary = None
+    _APPROVAL_REQUEST_CACHE[str(path)] = (stamp, summary)
+    return summary
+
+
+def approval_progress_by_dataset(
+    approval_root: Path | str | None,
+) -> dict[str, GeometryApprovalProgress]:
+    """Read each dataset's latest approval request and the state of its jobs.
+
+    Read-only. A job that was resubmitted has more than one status file; the
+    newest one per job key counts. Unreadable files are skipped: this is a
+    display aid, not an authority.
+    """
+
+    if approval_root is None:
+        return {}
+    root = Path(approval_root)
+    latest: dict[str, tuple[str, Path, str, float | None]] = {}
+    for path in sorted((root / "requests").glob("*.json")):
+        summary = _approval_request_summary(path)
+        if summary is None:
+            continue
+        dataset_id, reviewed_at, kind, margin = summary
+        if dataset_id not in latest or reviewed_at > latest[dataset_id][0]:
+            latest[dataset_id] = (reviewed_at, path, kind, margin)
+    progress: dict[str, GeometryApprovalProgress] = {}
+    for dataset_id, (reviewed_at, path, kind, margin) in latest.items():
+        request_id = path.stem
+        run_root = root / "runs" / request_id
+        expected = 0
+        submitted = False
+        try:
+            submission = json.loads(
+                (run_root / "lsf_submission.json").read_text(encoding="utf-8")
+            )
+            expected = len(submission.get("jobs") or ())
+            submitted = True
+        except (OSError, ValueError):
+            pass
+        newest: dict[str, tuple[int, str]] = {}
+        for status_path in (run_root / "status").glob("*.json"):
+            try:
+                stamp = status_path.stat().st_mtime_ns
+                record = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            key = str(record.get("job_key") or status_path.name)
+            if key not in newest or stamp > newest[key][0]:
+                newest[key] = (stamp, str(record.get("status") or ""))
+        states = [state for _, state in newest.values()]
+        progress[dataset_id] = GeometryApprovalProgress(
+            request_id=request_id,
+            reviewed_at_utc=reviewed_at,
+            selected_candidate_kind=kind,
+            gate_margin_mm=margin,
+            submitted=submitted,
+            jobs_expected=max(expected, len(states)),
+            jobs_succeeded=states.count("succeeded"),
+            jobs_failed=states.count("failed"),
+        )
+    return progress
+
+
+def approval_status_text(progress: GeometryApprovalProgress | None) -> str:
+    """One marker-led phrase for a recording's place in the review list."""
+
+    if progress is None:
+        return f"{APPROVAL_STATE_MARKERS['waiting']} waiting for review"
+    return f"{APPROVAL_STATE_MARKERS[progress.state]} {progress.summary}"
+
+
 def dropdown_label_for_value(
     options: Mapping[str, str],
     *,
@@ -810,16 +1078,22 @@ __all__ = [
     "GeometryEvidenceError",
     "GeometryApprovalCandidateOption",
     "GeometryApprovalDetectionOption",
+    "GeometryApprovalProgress",
     "GeometryLifecycleEvidence",
     "GeometryReviewEvidence",
     "GeometryRunSelectionRequired",
+    "OneClickApprovalDefaults",
     "VerifiedEvidenceArtifact",
+    "approval_progress_by_dataset",
+    "approval_status_text",
     "discover_fit_review_runs",
     "discover_geometry_approval_inputs",
     "dropdown_label_for_value",
     "load_geometry_lifecycle",
     "load_geometry_review_evidence",
     "numerical_fit_rows",
+    "one_click_approval_defaults",
+    "one_click_approval_values",
     "open_published_geometry_workspace",
     "resolve_fit_review_run",
 ]

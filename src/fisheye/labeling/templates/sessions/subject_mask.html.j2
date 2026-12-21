@@ -45,6 +45,16 @@
         <button id="undo-bulk-button" type="button" class="btn" onclick="undoBulkEdit()" disabled>Undo</button>
       </section>
 
+      <section class="side-section" aria-labelledby="image-display-heading">
+        <h2 id="image-display-heading">Image display</h2>
+        <label for="image-contrast">Contrast <span id="image-contrast-label">1.00&times;</span></label>
+        <input id="image-contrast" type="range" min="0.5" max="4" step="0.05" value="1">
+        <label for="image-brightness">Brightness <span id="image-brightness-label">0</span></label>
+        <input id="image-brightness" type="range" min="-100" max="100" step="1" value="0">
+        <button id="image-display-reset" type="button" class="btn">Reset display</button>
+        <p class="meta">Changes only how the image looks on your screen. Labels and saved data are not affected.</p>
+      </section>
+
       <section class="side-section" aria-labelledby="check-heading">
         <h2 id="check-heading">Mask check</h2>
         <p id="mask-pieces" class="mask-check" aria-live="polite"></p>

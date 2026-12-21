@@ -47,10 +47,12 @@ from .recording_fish_resolutions import (
     RegistryRecordingFishResolutionsMixin,
     extract_recording_fish_resolution_rows,
 )
+from .recording_discovery import RegistryProtocolAssayAssignmentsMixin
 from .extractors.acquisition_video_streams import (
     _extract_acquisition_video_stream_rows,
     collection_video_facts,
 )
+from .session_named_recording import named_by_session_only, resolve_dataset_recording_id
 from .extractors.realtime_products import extract_realtime_product_rows
 from .extractors.orientation_status import extract_recording_orientation_status
 from .extractors.snapshot_camera import camera_provenance_fields, snapshot_camera_metadata
@@ -91,7 +93,7 @@ from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
-from . import identity as registry_identity, training_set_counts
+from . import identity as registry_identity, run_inventory, training_set_counts
 from .stimulus_protocol_storage import (
     RECORDING_STIMULUS_RUN_INSERT_SQL,
     RECORDING_STIMULUS_RUN_SEMANTIC_COLUMNS,
@@ -1226,7 +1228,7 @@ class Registry(
     RegistryRealtimeProductsMixin,
     RegistryOrientationStatusMixin,
     RegistryAcquisitionVideoStreamEncodersMixin,
-    RegistryRecordingFishResolutionsMixin,
+    RegistryRecordingFishResolutionsMixin, RegistryProtocolAssayAssignmentsMixin, run_inventory.RegistryRunInventoryMixin,
     RegistryRecordingIdentityMixin,
     RegistryMigrationMixin,
 ):
@@ -2476,11 +2478,7 @@ class Registry(
         source_frame_index_schema: Optional[str] = None,
     ) -> None:
         now = _utc_now()
-        resolved_recording_id = recording_id
-        if resolved_recording_id is None and session_uuid:
-            path_text = str(zarr_path).replace("\\", "/").lower()
-            if "/recordings/" in path_text:
-                resolved_recording_id = session_uuid
+        resolved_recording_id = resolve_dataset_recording_id(self.conn, recording_id, session_uuid, zarr_path)
         resolved_artifact_kind = artifact_kind or _infer_dataset_artifact_kind(
             zarr_path=zarr_path,
             dataset_id=dataset_id,
@@ -6611,7 +6609,8 @@ class Registry(
             )
             is not None
         )
-        if recording_context and not derived_of_verified_source:
+        if recording_context and not derived_of_verified_source and not named_by_session_only(
+                metadata.recording_id, recording_id, authoritative_current_source):
             if authoritative_current_source:
                 if (
                     recording_id is None

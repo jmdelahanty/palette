@@ -96,6 +96,15 @@ EYE_ANGLE_ZERO_FILL_PATHS = frozenset(
     }
 )
 
+# eye_angle_analysis.v6 (array schema version 2) median-filtered arrays.
+EYE_ANGLE_MEDIAN_NAN_FILL_PATHS = frozenset({"roi_angles_median", "frame_angles_median"})
+EYE_ANGLE_MEDIAN_FALSE_FILL_PATHS = frozenset(
+    {"median_channel_index/roi_available", "median_channel_index/frame_available"}
+)
+EYE_ANGLE_MEDIAN_ZERO_FILL_PATHS = frozenset(
+    {"median_channel_index/name", "median_channel_index/source_channel"}
+)
+
 
 # This profile is intentionally local to the eye-angle writer.  It is not a
 # registered or promoted production profile.  Complete logical rows remain
@@ -142,26 +151,22 @@ def _resolved_shape(
 def build_eye_angle_candidate_storage_plan(
     dimensions: EyeAngleDimensions,
 ) -> AnalysisStoragePlanReceipt:
-    """Derive the exact 41-array candidate plan from bytes, not row literals."""
+    """Derive the exact 41-array (47 for v6) candidate plan from bytes."""
 
-    declarations = build_eye_angle_array_declarations(byte_planner_adopted=True)
-    declared_paths = {declaration.path for declaration in declarations}
-    fill_paths = (
-        EYE_ANGLE_NAN_FILL_PATHS
-        | EYE_ANGLE_FALSE_FILL_PATHS
-        | EYE_ANGLE_ZERO_FILL_PATHS
+    declarations = build_eye_angle_array_declarations(
+        byte_planner_adopted=True,
+        median_filtered=dimensions.median_filtered,
     )
+    declared_paths = {declaration.path for declaration in declarations}
+    nan_paths, false_paths, zero_paths = _fill_path_classes(dimensions.median_filtered)
+    fill_paths = nan_paths | false_paths | zero_paths
     if fill_paths != declared_paths:
         raise RuntimeError(
             "Eye-angle physical fill inventory differs from the exact 41-array "
             f"schema: missing={sorted(declared_paths - fill_paths)!r}, "
             f"unexpected={sorted(fill_paths - declared_paths)!r}."
         )
-    if (
-        EYE_ANGLE_NAN_FILL_PATHS & EYE_ANGLE_FALSE_FILL_PATHS
-        or EYE_ANGLE_NAN_FILL_PATHS & EYE_ANGLE_ZERO_FILL_PATHS
-        or EYE_ANGLE_FALSE_FILL_PATHS & EYE_ANGLE_ZERO_FILL_PATHS
-    ):
+    if nan_paths & false_paths or nan_paths & zero_paths or false_paths & zero_paths:
         raise RuntimeError("Eye-angle physical fill classes overlap.")
     resolved = dimensions.contract_dimensions
     facts = {
@@ -184,6 +189,18 @@ def build_eye_angle_candidate_storage_plan(
     )
 
 
+def _fill_path_classes(
+    median_filtered: bool,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    if not median_filtered:
+        return EYE_ANGLE_NAN_FILL_PATHS, EYE_ANGLE_FALSE_FILL_PATHS, EYE_ANGLE_ZERO_FILL_PATHS
+    return (
+        EYE_ANGLE_NAN_FILL_PATHS | EYE_ANGLE_MEDIAN_NAN_FILL_PATHS,
+        EYE_ANGLE_FALSE_FILL_PATHS | EYE_ANGLE_MEDIAN_FALSE_FILL_PATHS,
+        EYE_ANGLE_ZERO_FILL_PATHS | EYE_ANGLE_MEDIAN_ZERO_FILL_PATHS,
+    )
+
+
 def eye_angle_storage_entries_by_path(
     receipt: AnalysisStoragePlanReceipt | None,
 ) -> dict[str, AnalysisArrayStoragePlanReceipt]:
@@ -197,15 +214,16 @@ def eye_angle_planned_fill_value(entry: AnalysisArrayStoragePlanReceipt) -> Any:
 
     path = entry.declaration.path
     dtype = np.dtype(entry.facts.dtype)
-    if path in EYE_ANGLE_NAN_FILL_PATHS:
+    nan_paths, false_paths, zero_paths = _fill_path_classes(True)
+    if path in nan_paths:
         if dtype.kind != "f":
             raise ValueError(f"{path}: NaN fill requires a floating dtype.")
         return float("nan")
-    if path in EYE_ANGLE_FALSE_FILL_PATHS:
+    if path in false_paths:
         if dtype != np.dtype(bool):
             raise ValueError(f"{path}: false fill requires the bool dtype.")
         return False
-    if path in EYE_ANGLE_ZERO_FILL_PATHS:
+    if path in zero_paths:
         if dtype == np.dtype(bool):
             raise ValueError(f"{path}: bool arrays must use the false fill class.")
         return 0
@@ -226,7 +244,7 @@ def _normalize_nan_fill_for_comparison(
     path: str,
 ) -> dict[str, Any]:
     normalized = dict(declaration)
-    if path in EYE_ANGLE_NAN_FILL_PATHS and _is_zarr_v3_nan_fill(
+    if path in EYE_ANGLE_NAN_FILL_PATHS | EYE_ANGLE_MEDIAN_NAN_FILL_PATHS and _is_zarr_v3_nan_fill(
         normalized.get("fill_value")
     ):
         normalized["fill_value"] = "NaN"
@@ -288,7 +306,7 @@ def validate_eye_angle_candidate_storage(
             EyeAngleStorageIssue(
                 "storage_plan_receipt_mismatch",
                 EYE_ANGLE_STORAGE_PLAN_ATTR,
-                "Persisted receipt must exactly equal the recomputed 41-array plan.",
+                "Persisted receipt must exactly equal the recomputed array plan.",
             )
         )
 
@@ -320,7 +338,7 @@ def validate_eye_angle_candidate_storage(
         expected_fill = eye_angle_planned_fill_value(entry)
         declaration_for_plan = dict(declaration)
         validation_fill = expected_fill
-        if path in EYE_ANGLE_NAN_FILL_PATHS:
+        if path in EYE_ANGLE_NAN_FILL_PATHS | EYE_ANGLE_MEDIAN_NAN_FILL_PATHS:
             if not _is_zarr_v3_nan_fill(declaration.get("fill_value")):
                 issues.append(
                     EyeAngleStorageIssue(

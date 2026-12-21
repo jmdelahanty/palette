@@ -454,7 +454,10 @@ def copy_row_lineage_arrays_from_sources(
     total_rois: Optional[int] = None,
     overwrite: bool = True,
     use_geometry_preload_profile: bool = False,
+    whole_array_shards: bool = False,
 ) -> RowLineageCopyResult:
+    """Copy lineage arrays; ``whole_array_shards`` stores each as one shard."""
+
     copied = []
     missing = []
     for name in names:
@@ -472,6 +475,9 @@ def copy_row_lineage_arrays_from_sources(
             overwrite=overwrite,
             geometry_preload_names=(
                 CRIMSON_LINEAGE_PRELOAD_ARRAYS if use_geometry_preload_profile else None
+            ),
+            shard_rows=(
+                max(1, int(data.shape[0])) if whole_array_shards and data.ndim else None
             ),
         )
         copied.append(str(name))

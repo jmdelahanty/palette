@@ -54,10 +54,10 @@ the composed path requires sampled full/downsampled frames plus complete
 canonical and refined detection-review runs, with refined review approved for
 training, before it accepts crop enrichment.
 Every crop row must match refined detection review by `instance_key`, original
-frame, and normalized box. New artifacts are copied from a sampled
-detection-review base, built on node-local scratch, and published as a checked
-atomic directory; existing sampled training Zarrs retain the direct-video path
-and may receive an atomic materialized crop run. See
+frame, and normalized box. Crops are added to the training store itself: the
+crop run is built on node-local scratch and imported atomically into the
+reviewed `<recording>_training.zarr`. A recording has one training store; the
+separate-copy mode (`--create-artifact`) is not used for it. See
 `docs/training_crop_materialization_providers_20260805.md` for the shared
 output contract and current activation gates.
 
@@ -73,6 +73,60 @@ Generated detection-review tasks continue to queue missing or non-accepted
 frames by default. Use `generate-detect-training-tasks --include-all` when the
 assignment must inspect every sampled frame, including accepted frames where a
 second observation may need to be added.
+
+### Building a recording's training store on the cluster
+
+For a unified recording (one video per camera), the whole store is built by
+one chain on the Snakemake runner, `training_store`
+(`workflows/chains/training_store.json`). There is one store per recording,
+`<recording>/zarr/<recording>_training.zarr`, and every step writes into it:
+
+| Step | What runs | Done when |
+|---|---|---|
+| `publish_base` | `publish_sampled_training_base` with the sealed frame list | the store is a valid published base holding exactly those frames |
+| `detect` | `run_sampled_training_detection_canary --model-spec` (no registry) | the detector run binds to the store and was made by the sealed model |
+| `review_seed` | `refine_detect --per-frame-top-k 1 --selector-ineligible --config configs/fisheye/training_review_seed_refine.yaml` | the review run is valid and names that detector run |
+| (a person) | box review in the labeling app, then `accept_detect_review --selector-ineligible-candidate` | |
+| `publish_crops` | `publish_training_crop_materialization --acquisition-crop-video` into the store | the crops bind to the accepted review |
+
+`publish_crops` is gated on the accepted review. The runner never waits on a
+person: a recording whose review is not accepted is listed as awaiting review
+and picked up by a later run.
+
+Operator steps, all on the workstation:
+
+```bash
+# 1. Resolve the registered detector once (reads the registry read-only).
+scripts/py -m fisheye.utils.resolve_detection_model_spec \
+  --registry "$PALETTE_REGISTRY_PATH" --model-run-id <registered detect run> \
+  --output "$CAMPAIGN/detector.model_spec.json"
+
+# 2. Seal one task per camera stream (reads each recording's analysis Zarr).
+scripts/py -m fisheye.utils.seal_training_store_tasks \
+  --campaign-dir "$CAMPAIGN" \
+  --analysis-zarr /path/to/<recording>/zarr/<recording>_analysis.zarr \
+  --detector-model-spec "$CAMPAIGN/detector.model_spec.json" \
+  --import-config configs/fisheye/import_batman_training_canary.yaml \
+  --run-tag <tag>
+
+# 3. Look, then run. The campaign config gives each step its cluster resources.
+scripts/palette_flow.sh dry-run chain --config "$CAMPAIGN/campaign.json"
+scripts/palette_flow.sh run chain --config "$CAMPAIGN/campaign.json"
+scripts/palette_flow.sh status chain --config "$CAMPAIGN/campaign.json"
+```
+
+Sealing decides everything scientific and freezes it: the frames (the
+motion-weighted selector), the model, every run name and every path. A sealed
+task or frame list is never rewritten; a changed decision needs a new campaign
+folder or run tag. A recording that already has a training store is refused at
+sealing: the chain builds a store from nothing and does not add a base to one.
+
+Every step that writes the store's own metadata holds the store's writer lock
+(`archive_metadata_publication_lock`, the lock the labeling server's Apply
+takes), and each run is imported whole by the atomic run publisher. A retried
+`detect` job binds the artifact an earlier attempt published, after the same
+seal, completion and frame checks; it never binds an unfinished one. The stored image must be a plain resize with no padding for
+the detector step, so square cameras use a 640x640 import config.
 
 ### 1) Sampled import for training frames (full + downsampled)
 Use the batch wrapper for new sampled training Zarrs. PyNvVC luma is the only
@@ -96,6 +150,114 @@ Notes:
 - Historical Decord-authored archives remain readable but cannot be produced by
   current Palette import commands. Regenerate pixels through PyNvVC when a new
   canonical training artifact is required.
+
+#### Chosen frames instead of a fixed step
+
+When the frames were chosen some other way (picked for review, or ranked by a
+labeling-priority signal), the publisher takes them as a list. Everything else
+is the same as a fixed-step base: the decoder, the arrays, the recorded image
+transform, the frame clock, and the validation.
+
+```bash
+scripts/py -m fisheye.utils.publish_sampled_training_base \
+  --destination /path/to/<recording>_training.zarr \
+  --scratch-root /scratch/$USER/job \
+  --video-path /path/to/camera.mp4 \
+  --source-frame-count 140000 \
+  --frame-list /path/to/frames.json \
+  --recording-dir /path/to/recording
+```
+
+`--frame-list` and `--frame-step` are alternatives; give exactly one. The list
+is a JSON document:
+
+```json
+{
+  "schema_id": "palette.sampled_training_frame_list",
+  "schema_version": 1,
+  "source_frame_indices": [0, 25, 75, 1000]
+}
+```
+
+- The indices are frames of that video, counted from 0, strictly increasing
+  with no repeats, and no later than `source_frame_count - skip_tail_frames - 1`.
+  A bad list is refused before any decode starts.
+- The base stores the list as `raw_video/original_frame_indices`, as a
+  fixed-step base stores its sampled frames. It declares
+  `raw_video.attrs["frame_selection"] = "explicit_frame_list"` and has no
+  `frame_step`. A fixed-step base is written exactly as before and has no
+  `frame_selection` attribute.
+- The publication record names the list file and its SHA-256 under
+  `input_artifacts` (role `frame_list`), and records
+  `frame_selection` and `selected_frame_count` in place of `frame_step`.
+
+A list written by a tool is version 2. It adds a `selection` block that says
+how the frames were chosen:
+
+```json
+{
+  "schema_id": "palette.sampled_training_frame_list",
+  "schema_version": 2,
+  "source_frame_indices": [1302, 2232, 2594],
+  "selection": {
+    "method_id": "palette.motion_weighted_crop_detection_frames",
+    "method_version": 1
+  }
+}
+```
+
+- `selection` must name a `method_id` and a `method_version`. The rest of the
+  block belongs to the method.
+- The publisher copies the block into the publication record as
+  `run_provenance.params["frame_list_selection"]`, so the base itself says how
+  its frames were chosen. A version 1 list has no such entry, and its record is
+  written exactly as before.
+
+#### Frames that favour a moving fish
+
+A fixed step mostly lands on a resting larva. For a recording with an
+acquisition crop video, this tool writes a version 2 list that takes a stated
+number of frames where the fish is moving and a stated number where it is
+still, both spread through the recording:
+
+```bash
+scripts/py -m fisheye.utils.select_motion_weighted_training_frames \
+  --crop-meta /path/to/recording/cams/acquisition/Cam<serial>_crop_meta.csv \
+  --source-frame-count 182099 \
+  --output /path/to/frames.json
+```
+
+It reads the realtime detection the crop recorder logged for every frame.
+Nothing is decoded.
+
+- **Motion score.** For frame `f`, the distance in full-frame pixels between
+  the detection centres at `f - 5` and `f + 5`. Above 12 px the frame is
+  `moving`; otherwise `still`. The defaults ask for 140 moving and 60 still.
+- **Jumps are never chosen.** The realtime detection sometimes leaves the fish
+  for something else in the dish: its centre moves hundreds of pixels in one
+  frame and later moves back. The recording is cut into segments at every
+  single-frame step above 100 px, every frame that is blank or has no
+  detection, and every gap in the frame numbering. A frame can be chosen only
+  from a segment of at least 2000 frames whose median detection confidence is
+  at least 0.6, and only if it is at least 16 frames from both ends of that
+  segment. So the 16 frames on each side of a chosen frame hold no jump, and
+  the short visits to another object are left out whole.
+- **Spread and spacing.** Each class is taken one frame per equal stretch of
+  the recording first, and stretches with none are made up from the rest.
+  Chosen frames are at least 33 frames apart. Which eligible frame is taken is
+  fixed by `--seed`.
+- **What the list records.** The parameters, the crop metadata path and its
+  SHA-256, the counts (jumps found, segments used, candidates and frames
+  chosen per class), and for every chosen frame its class and score. If the
+  fish moves too little to give the moving frames asked for, the list holds
+  fewer and the counts say so.
+- **Limit.** Only segment length and confidence separate the fish from
+  another object. A detection that stayed on something else for more than
+  2000 frames with confident detections would be taken as the fish. Look at
+  the crops of a new rig or detector before trusting the defaults.
+
+Every parameter has a flag of the same name (`--moving-count`,
+`--max-step-px`, ...). The tool does not replace an existing list.
 
 ### Batch import from `recordings/` layout (camera videos)
 If recordings are organized as:
@@ -328,6 +490,61 @@ Training zarr review surfaces intentionally use dense `uint8` mask arrays. The
 compact `mask_bitpacked` and `mask_rle` storage modes are analysis-zarr
 production options; web/manual training review should consume dense
 `masks_roi` surfaces.
+
+### Boxes that exist only as a table
+
+A box normally reaches a training base from a registered detector run, from
+`seed_refined_detect_from_blob_artifact` (blob-detector boxes already in the
+archive), or from a person drawing it in the labeling web app. Boxes that
+exist only outside the archive come in through one declared tool:
+
+```bash
+scripts/py -m fisheye.utils.import_refined_detect_boxes \
+  "$TRAINING_ZARR" boxes.json --run-name refined_box_import_YYYYMMDD
+```
+
+It is a dry run unless `--apply` is given. The table is a JSON document:
+
+```json
+{
+  "schema_id": "palette.refined_detect_box_table",
+  "schema_version": 1,
+  "recording_id": "<the base's recording id>",
+  "source_frame_shape_hw": [1792, 4512],
+  "bbox_format": "cxcywh_normalized_to_source_frame",
+  "origin": {
+    "method": "background_subtraction_head_proposal",
+    "description": "what made the boxes, in a sentence",
+    "produced_at_utc": "2026-12-06T23:10:00+00:00",
+    "produced_by": "the script or person",
+    "inputs": [{"path": "/path/to/positions.csv", "sha256": "..."}]
+  },
+  "prior_review": {
+    "reviewer": "...", "reviewed_at_utc": "...", "evidence": "where it is recorded"
+  },
+  "boxes": [
+    {"source_frame_index": 25, "bbox_norm": [0.41, 0.52, 0.03125, 0.0787], "class_id": 0}
+  ]
+}
+```
+
+- Boxes are `[cx, cy, w, h]` normalised to the camera's **full frame**, never
+  to a downsampled or padded training image. They are written unchanged.
+- `source_frame_index` is the frame of the source video; every one must be a
+  frame the base holds (`raw_video/original_frame_indices`).
+- `origin` is required. `prior_review` is optional.
+- The archive must be a published sampled training base that has not been
+  accepted yet, for the same recording and camera frame size.
+
+The result is a new `refined_detect_runs/<run>` written by the curation
+writer, one row per box with a minted `instance_key`, reason
+`box_table_import_unreviewed`, and a `source_box_table` record (the table's
+path, SHA-256 and origin). **The boxes are unreviewed candidates.** The run is
+selector-ineligible and carries no review status, no frame-review contract and
+no frame decisions. A `prior_review` note is copied into the record for the
+reviewer to cite; it is not a review. Training export still needs the run
+reviewed in the labeling web app and accepted with
+`accept_detect_review --selector-ineligible-candidate`.
 
 ### Detection boxes vs acquisition crop-video review
 

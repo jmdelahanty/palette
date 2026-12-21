@@ -41,11 +41,22 @@
         <div id="points"></div>
       </section>
 
+      <section class="side-section" aria-labelledby="image-display-heading">
+        <h2 id="image-display-heading">Image display</h2>
+        <label for="image-contrast">Contrast <span id="image-contrast-label">1.00&times;</span></label>
+        <input id="image-contrast" type="range" min="0.5" max="4" step="0.05" value="1">
+        <label for="image-brightness">Brightness <span id="image-brightness-label">0</span></label>
+        <input id="image-brightness" type="range" min="-100" max="100" step="1" value="0">
+        <button id="image-display-reset" type="button" class="btn">Reset display</button>
+        <p class="meta">Changes only how the image looks on your screen. Labels and saved data are not affected.</p>
+      </section>
+
       <section class="side-section" aria-labelledby="row-heading">
         <h2 id="row-heading">This row</h2>
         <div class="side-grid">
           <button id="no-keypoints-button" type="button" class="btn" data-key="X" onclick="action('mark_no_keypoints')">No keypoints</button>
           <button id="detection-issue-button" type="button" class="btn" onclick="action('mark_detection_issue')">Detection issue</button>
+          <button id="not-visible-button" type="button" class="btn" data-key="V" hidden onclick="toggleNotVisible()">Point not visible</button>
         </div>
         <div id="summary" class="meta"></div>
       </section>
@@ -81,7 +92,7 @@
 
       <details class="side-section">
         <summary class="side-heading">Keyboard shortcuts</summary>
-        <p class="meta">Wheel zooms, middle-drag pans, <kbd>F</kbd> fits. <kbd>N</kbd>/<kbd>P</kbd> move ROI, <kbd>S</kbd> saves, <kbd>⇧ S</kbd> saves + next, <kbd>T</kbd> toggles text, <kbd>[</kbd>/<kbd>]</kbd> cycle points, <kbd>1</kbd>–<kbd>9</kbd> select keypoints 1–9, <kbd>0</kbd> selects keypoint 10, <kbd>R</kbd> resets, <kbd>X</kbd> marks no keypoints.</p>
+        <p class="meta">Wheel zooms, middle-drag pans, <kbd>F</kbd> fits. <kbd>N</kbd>/<kbd>P</kbd> move ROI, <kbd>S</kbd> saves, <kbd>⇧ S</kbd> saves + next, <kbd>T</kbd> toggles text, <kbd>[</kbd>/<kbd>]</kbd> cycle points, <kbd>1</kbd>–<kbd>9</kbd> select keypoints 1–9, <kbd>0</kbd> selects keypoint 10, <kbd>R</kbd> resets, <kbd>X</kbd> marks no keypoints, <kbd>V</kbd> marks the selected point not visible (where the run allows it).</p>
       </details>
 
       <details class="side-section">

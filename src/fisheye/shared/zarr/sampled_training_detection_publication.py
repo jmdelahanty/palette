@@ -26,8 +26,16 @@ from fisheye.shared.atomic_run_publisher import (
 from fisheye.shared.detection_producer_lifecycle import (
     ARTIFACT_PAYLOAD_INVENTORY_SEAL_ATTR,
     DETECTION_ARTIFACT_RUN_FAMILY,
+    UNBOUND_PRODUCER_MANIFESTS,
     require_detection_artifact_parent,
     validate_artifact_payload_inventory_seal,
+)
+from fisheye.shared.zarr.training_detection_producer_artifact import (
+    MANIFEST_ID_BY_PRODUCER_KIND,
+    SCORE_SEMANTICS_DETECTOR_CONFIDENCE,
+    TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID,
+    TRAINING_STORE_REFERENCE_NODE_PATH,
+    array_payload_sha256,
 )
 from fisheye.shared.instance_keys import mint_detection_instance_keys
 from fisheye.shared.run_provenance import build_writer_run_provenance
@@ -170,6 +178,10 @@ class SampledTrainingDetectionCandidate:
         return self.output_path / "detect_runs" / self.run_id
 
 
+# Shared filesystems: never a node-local scratch root.
+_SHARED_STORAGE_PREFIXES = ("/groups/", "/nrs/")
+
+
 def _strict_json(path: Path) -> dict[str, Any]:
     def reject(token: str) -> None:
         raise ValueError(f"Non-finite JSON token is forbidden: {token}")
@@ -290,14 +302,30 @@ def _artifact_evidence(
     artifact_run_id: str,
     raw: Any,
     dimensions: SampledTrainingDetectionDimensions,
+    recording_identity: str,
 ) -> tuple[Any, dict[str, Any]]:
     path = _artifact_path(archive, artifact_run_id)
     if not path.is_dir():
         raise FileNotFoundError(f"Detection artifact run not found: {path}")
     artifact = zarr.open_group(str(path), mode="r", use_consolidated=False)
     seal = validate_artifact_payload_inventory_seal(artifact)
+    if artifact.attrs.get("schema_id") == TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID:
+        return artifact, _producer_artifact_evidence(
+            artifact,
+            artifact_run_id=artifact_run_id,
+            seal=seal,
+            raw=raw,
+            dimensions=dimensions,
+            recording_identity=recording_identity,
+        )
     if artifact.attrs.get("schema_id") != "palette.training_detection_artifact.v1":
         raise ValueError("Artifact is not a sampled-training detector output.")
+    if seal.get("unbound_numeric_manifest_id") != _MODEL_OUTPUT_MANIFEST_ID:
+        # A second training manifest exists now; a v1 label must mean the model family.
+        raise ValueError(
+            "A v1 sampled-training detector output must be the registered "
+            f"model family's ({_MODEL_OUTPUT_MANIFEST_ID!r})."
+        )
     if artifact.attrs.get("stage_selector_eligible") is not False:
         raise ValueError("Detection artifact must remain selector-ineligible.")
     if artifact.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
@@ -331,6 +359,108 @@ def _artifact_evidence(
         "model_registry_run_id": str(artifact.attrs.get("model_registry_run_id")),
         "model_registry_set_id": artifact.attrs.get("model_registry_set_id"),
         "model_path": str(artifact.attrs.get("model_path")),
+    }
+
+
+_MODEL_OUTPUT_MANIFEST_ID = "training_detection_with_source_mapping.v1"
+
+
+def _producer_artifact_evidence(
+    artifact: Any,
+    *,
+    artifact_run_id: str,
+    seal: Mapping[str, Any],
+    raw: Any,
+    dimensions: SampledTrainingDetectionDimensions,
+    recording_identity: str,
+) -> dict[str, Any]:
+    """Evidence for a detector output whose boxes no model run on the store made.
+
+    The payload seal has already validated the output's registered manifest,
+    its source evidence digest and that evidence against the run binding.
+    What is checked here is that the evidence is about THIS store as it is
+    now: the same recording, the same frame axis, the same frame mapping, the
+    same camera extent. Instance keys are minted under the store's recording
+    identity, so an output made for another recording must never bind here.
+    """
+
+    manifest_id = str(seal.get("unbound_numeric_manifest_id") or "")
+    if manifest_id not in MANIFEST_ID_BY_PRODUCER_KIND.values():
+        raise ValueError(
+            "Detector output declares a manifest that is not a registered "
+            f"training-store producer: {manifest_id!r}."
+        )
+    manifest = UNBOUND_PRODUCER_MANIFESTS[manifest_id]
+    if artifact.attrs.get("stage_selector_eligible") is not False:
+        raise ValueError("Detection artifact must remain selector-ineligible.")
+    if artifact.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+        raise ValueError("Detection artifact is not complete.")
+    evidence = artifact.attrs.get(manifest.source_evidence_attr)
+    evidence_sha256 = str(
+        artifact.attrs.get(f"{manifest.source_evidence_attr}_sha256") or ""
+    )
+    if not isinstance(evidence, Mapping) or evidence_sha256 != canonical_json_sha256(
+        dict(evidence)
+    ):
+        raise ValueError("Detector output source evidence is absent or stale.")
+    producer = evidence.get("producer")
+    if (
+        not isinstance(producer, Mapping)
+        or MANIFEST_ID_BY_PRODUCER_KIND.get(str(producer.get("kind") or "")) != manifest_id
+        or artifact.attrs.get("producer_kind") != producer.get("kind")
+    ):
+        raise ValueError("Detector output producer declaration is inconsistent.")
+    if not recording_identity or evidence.get("recording_id") != recording_identity:
+        raise ValueError(
+            "Detector output was made for another recording "
+            f"({evidence.get('recording_id')!r}) than this store's "
+            f"({recording_identity!r})."
+        )
+    if producer.get("recording_id") != recording_identity:
+        raise ValueError("Detector output's producer read another recording.")
+    classes = np.asarray(artifact["class_ids"][:])
+    if classes.size and np.any(classes != producer.get("class_id")):
+        raise ValueError("Detector output rows differ from the producer's declared class.")
+    extent = evidence.get("source_camera_extent")
+    mapping_evidence = evidence.get("original_frame_mapping")
+    if (
+        evidence.get("reference_node_path") != TRAINING_STORE_REFERENCE_NODE_PATH
+        or evidence.get("frame_row_count") != dimensions.n_frames
+        or not isinstance(extent, Mapping)
+        or extent.get("width") != dimensions.source_width
+        or extent.get("height") != dimensions.source_height
+    ):
+        raise ValueError(
+            "Detector output was made for another frame axis or camera extent."
+        )
+    if not isinstance(mapping_evidence, Mapping) or mapping_evidence.get(
+        "source_payload_sha256"
+    ) != array_payload_sha256(np.asarray(raw["original_frame_indices"][:])):
+        raise ValueError(
+            "Detector output was made for another frame mapping than the store's."
+        )
+    if producer.get("score_semantics") != SCORE_SEMANTICS_DETECTOR_CONFIDENCE:
+        raise ValueError("Detector output does not declare its score semantics.")
+    return {
+        "artifact_path": f"{DETECTION_ARTIFACT_RUN_FAMILY}/{artifact_run_id}",
+        "artifact_schema_id": TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID,
+        "artifact_payload_inventory_seal_sha256": str(
+            artifact.attrs.get(f"{ARTIFACT_PAYLOAD_INVENTORY_SEAL_ATTR}_sha256")
+        ),
+        "artifact_payload_inventory": seal,
+        "unbound_numeric_manifest_id": manifest_id,
+        "producer_family_id": manifest.producer_family_id,
+        "producer": dict(producer),
+        "source_evidence_sha256": evidence_sha256,
+        "frame_source_binding": {
+            "schema_id": _FRAME_SOURCE_BINDING_SCHEMA_ID,
+            "artifact_frame_source_path": None,
+            "coordinate_mapping": "source_camera_normalized_identity_declared_by_producer",
+            "source_shape_hw": [dimensions.source_height, dimensions.source_width],
+            "stored_shape_hw": None,
+            "downsample_transform": None,
+            "downsample_transform_sha256": None,
+        },
     }
 
 
@@ -545,6 +675,7 @@ def _expected_arrays(
         artifact_run_id=artifact_run_id,
         raw=raw,
         dimensions=base_dimensions,
+        recording_identity=str(root.attrs.get("recording_id") or ""),
     )
     local_frames = np.asarray(artifact["frame_indices"][:], dtype=np.int32)
     bbox_norm = np.asarray(artifact["bbox_norm_coords"][:], dtype=np.float32)
@@ -844,8 +975,16 @@ def build_sampled_training_detection_candidate(
     destination: str | Path,
     run_id: str,
     profile: StorageProfile = DETECTION_PUBLISHED_ACCESS_AWARE_V1,
+    node_local_scratch_root: str | Path | None = None,
 ) -> SampledTrainingDetectionCandidate:
-    """Build and deeply validate one node-local immutable review seed."""
+    """Build and deeply validate one node-local immutable review seed.
+
+    The candidate is a transient build product, so its destination must be
+    below ``/tmp``, a ``.palette_benchmarks`` folder, or
+    ``node_local_scratch_root``: a scratch folder the caller has already
+    established as local to this machine (a cluster node's ``/scratch`` is
+    not below ``/tmp``). Shared storage is never accepted as that root.
+    """
 
     if profile.profile_id != DETECTION_PUBLISHED_ACCESS_AWARE_V1.profile_id:
         raise ValueError(
@@ -856,12 +995,21 @@ def build_sampled_training_detection_candidate(
     output = Path(destination).expanduser().resolve()
     if output.exists():
         raise FileExistsError(f"Sampled detection candidate exists: {output}")
+    scratch_root: Path | None = None
+    if node_local_scratch_root is not None:
+        scratch_root = Path(node_local_scratch_root).expanduser().resolve()
+        if not scratch_root.is_dir() or str(scratch_root).startswith(_SHARED_STORAGE_PREFIXES):
+            raise ValueError(
+                "node_local_scratch_root must be an existing directory that is not on shared storage."
+            )
     if not (
         output.is_relative_to(Path("/tmp").resolve())
         or ".palette_benchmarks" in output.parts
+        or (scratch_root is not None and output != scratch_root and output.is_relative_to(scratch_root))
     ):
         raise ValueError(
-            "Candidate destination must be below /tmp or .palette_benchmarks."
+            "Candidate destination must be below /tmp, .palette_benchmarks, "
+            "or the caller's node-local scratch root."
         )
     name = str(run_id).strip()
     if not name or "/" in name or name in {".", ".."}:
@@ -1293,7 +1441,7 @@ def build_and_publish_sampled_training_detection(
     """Materialize locally, publish atomically, and remove transient storage."""
 
     scratch = Path(scratch_root).expanduser().resolve()
-    if not scratch.is_dir() or str(scratch).startswith(("/groups/", "/nrs/")):
+    if not scratch.is_dir() or str(scratch).startswith(_SHARED_STORAGE_PREFIXES):
         raise ValueError("scratch_root must be an existing node-local directory.")
     with tempfile.TemporaryDirectory(
         prefix="palette-sampled-detection-binding-",
@@ -1305,6 +1453,7 @@ def build_and_publish_sampled_training_detection(
             artifact_run_id=artifact_run_id,
             destination=destination,
             run_id=run_id,
+            node_local_scratch_root=scratch,
         )
         return publish_sampled_training_detection_candidate(
             candidate,

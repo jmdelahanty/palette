@@ -73,9 +73,16 @@ def test_nested_phase_telemetry_counts_only_top_level_wall_time() -> None:
 
 def test_legacy_flat_runtime_is_auditable_but_timing_ineligible() -> None:
     telemetry = PhaseTelemetry(materializer="unit_test")
+    # Version 1 had no nesting: every phase is top-level and the validator adds
+    # all of them up. Two phases run one after the other always fit inside the
+    # execution wall time. A nested pair does not: its inner time is counted
+    # twice, and the sum passes only while the inner phase happens to be
+    # shorter than the time spent outside the outer one, which a loaded CI
+    # runner does not guarantee.
     with telemetry.phase("publication"):
-        with telemetry.phase("validation"):
-            pass
+        pass
+    with telemetry.phase("validation"):
+        pass
     legacy = telemetry.to_json()
     legacy["schema_version"] = 1
     legacy.pop("phase_parent_by_name")

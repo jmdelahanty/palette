@@ -17,6 +17,7 @@ import numpy as np
 
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
+from .partial_task_review import runtime_task_review_scope
 from .web_responses import _decode_uint8_payload, _raw_array_payload
 from .web_subject_mask_apply_effects import apply_effects_status
 from .web_subject_mask_apply_state import pending_mask_run_effects, tail_successor_offer
@@ -684,6 +685,7 @@ def _keypoint_runtime_state(
         from .web_keypoint_checkpoints import keypoint_checkpoint_state
 
         state.update(keypoint_checkpoint_state(store, runtime))
+        state["task_review_scope"] = runtime_task_review_scope(store, runtime, workflow_kind="keypoints")
     return dict(_redact_labeler_runtime_payload(state))
 
 def _refresh_keypoint_queue(runtime: KeypointRuntimeSession, backend_module: Any) -> None:
@@ -1040,6 +1042,11 @@ def _subject_mask_component_completion_guard(
     store: LabelingStore | None = None,
 ) -> dict[str, object]:
     review_state = _subject_mask_component_review_state(runtime)
+    # A task covering only some rows completes on its own recorded state; the
+    # run's state may come from another task's rows.
+    scoped = runtime_task_review_scope(store, runtime, workflow_kind="subject_mask_component")
+    if scoped is not None:
+        review_state = str(scoped.get("state") or "pending")
     pending_effect_count = len(pending_mask_run_effects(store, runtime))
     # With background Apply effects, completion may outrun owed effects;
     # approval stays gated on them.  A deferred review request recorded
@@ -1127,6 +1134,7 @@ def _subject_mask_runtime_state(
         "current": current,
         "component_review_status": component_review,
         "run_review_status": dict(run_review) if isinstance(run_review, Mapping) else None,
+        "task_review_scope": runtime_task_review_scope(store, runtime, workflow_kind="subject_mask_component"),
         "auto_advance_on_save": bool(runtime.auto_advance_on_save),
         "edit_revision": edit_revision,
         "target_run_path": _subject_mask_target_run_path(runtime),

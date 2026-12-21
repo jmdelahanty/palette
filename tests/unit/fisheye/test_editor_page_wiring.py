@@ -24,6 +24,9 @@ EDITORS = {
     "detect_training": ("_detect_session_html", "detect_editor.js"),
     "detect_analysis": ("_video_detect_session_html", "video_detect_editor.js"),
 }
+# The video detect page draws a <video>, not an image canvas, and does not load
+# the shared canvas viewport script.
+PAGE_WITHOUT_SHARED = {"detect_analysis": ("image_canvas_viewport.js",)}
 SESSION = {
     "session_id": "sess-1",
     "task_id": "task-1",
@@ -43,7 +46,8 @@ def _page(kind: str) -> str:
 def test_every_element_the_scripts_look_up_exists(kind):
     html = _page(kind)
     _, editor_js = EDITORS[kind]
-    source = "".join((JS_ROOT / name).read_text() for name in [editor_js, *SHARED_JS])
+    shared = [name for name in SHARED_JS if name not in PAGE_WITHOUT_SHARED.get(kind, ())]
+    source = "".join((JS_ROOT / name).read_text() for name in [editor_js, *shared])
     used = set(re.findall(r'getElementById\("([^"]+)"\)', source))
     ids = re.findall(r'\bid="([^"]+)"', html)
     assert used - set(ids) == set(), kind

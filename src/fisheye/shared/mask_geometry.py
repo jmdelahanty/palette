@@ -19,6 +19,7 @@ _COORD_GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 # scientific producers can stamp the exact estimator they used.
 DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS = 13
 MASK_ELLIPSE_METHOD = "cv2.fitEllipse_component_contour_min_13_foreground_pixels_v2"
+MASK_ELLIPSE_MOMENTS_METHOD = "second_moments_all_mask_pixels_min_13_foreground_pixels_v1"
 
 
 def fill_holes(mask: np.ndarray) -> np.ndarray:
@@ -317,3 +318,101 @@ def measure_mask_ellipse(
     )
 
     return True, ellipse, centroid, contour, None
+
+
+def _failed_ellipse(
+    reason: str, centroid: np.ndarray | None = None
+) -> tuple[bool, np.ndarray, np.ndarray, None, str]:
+    """Return a failed measurement with NaN ellipse and the given reason."""
+
+    ellipse = np.full(5, np.nan, dtype=np.float32)
+    if centroid is None:
+        centroid = np.full(2, np.nan, dtype=np.float32)
+    return False, ellipse, centroid, None, reason
+
+
+def measure_mask_ellipse_moments(
+    mask: np.ndarray,
+    weights: np.ndarray | None = None,
+    min_foreground_pixels: int = DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS,
+    min_axis_length_px: float = 1.0,
+) -> tuple[bool, np.ndarray, np.ndarray, None, str | None]:
+    """Fit an ellipse to a mask from the weighted second moments of its pixels.
+
+    Returns the 5-tuple of ``measure_mask_ellipse`` with the contour always
+    ``None``.  ``weights`` has the shape of ``mask``, is read on mask pixels
+    only, and ``None`` weights each pixel 1.  Axis lengths are
+    ``4 * sqrt(eigenvalue)`` of the weighted covariance, the full-length
+    convention of ``cv2.fitEllipse``, and theta is the major-axis angle in
+    ``[0, 180)`` degrees.  Every mask pixel is used, not only the largest
+    component or its outer contour.
+
+    Failure reasons: ``empty_mask``, ``ellipse_insufficient_foreground_support``,
+    ``weights_zero`` and ``ellipse_invalid_params``.  ``ValueError`` is raised
+    for a non-2D mask, weights of another shape or negative or non-finite on
+    the mask, and an invalid ``min_foreground_pixels`` or ``min_axis_length_px``.
+    """
+
+    try:
+        minimum_foreground = operator.index(min_foreground_pixels)
+    except TypeError as exc:
+        raise ValueError(
+            "min_foreground_pixels must be an integer, "
+            f"got {min_foreground_pixels!r}."
+        ) from exc
+    if isinstance(min_foreground_pixels, (bool, np.bool_)) or minimum_foreground < 1:
+        raise ValueError(
+            "min_foreground_pixels must be a positive integer, "
+            f"got {min_foreground_pixels!r}."
+        )
+    minimum_axis = float(min_axis_length_px)
+    if not np.isfinite(minimum_axis) or minimum_axis < 0.0:
+        raise ValueError(f"min_axis_length_px must be finite and nonnegative, got {min_axis_length_px!r}.")
+    mask_bool = np.asarray(mask) > 0
+    if mask_bool.ndim != 2:
+        raise ValueError(f"Expected a 2D mask, got shape {mask_bool.shape!r}.")
+    if weights is None:
+        mask_weights = None
+    else:
+        weights = np.asarray(weights, dtype=np.float64)
+        if weights.shape != mask_bool.shape:
+            raise ValueError(
+                f"weights shape {weights.shape!r} does not match mask shape {mask_bool.shape!r}."
+            )
+        mask_weights = weights[mask_bool]
+        if not np.all(np.isfinite(mask_weights)) or np.any(mask_weights < 0.0):
+            raise ValueError("weights must be finite and nonnegative on mask pixels.")
+
+    ys, xs = np.nonzero(mask_bool)
+    if xs.size == 0:
+        return _failed_ellipse("empty_mask")
+    if xs.size < minimum_foreground:
+        return _failed_ellipse(
+            "ellipse_insufficient_foreground_support", mask_pixel_centroid(mask_bool)
+        )
+    if mask_weights is None:
+        mask_weights = np.ones(xs.size, dtype=np.float64)
+    total = float(mask_weights.sum())
+    if total <= 0.0:
+        return _failed_ellipse("weights_zero", mask_pixel_centroid(mask_bool))
+
+    coords = np.stack([xs, ys]).astype(np.float64)
+    center = (coords * mask_weights).sum(axis=1) / total
+    offsets = coords - center[:, None]
+    covariance = (offsets * mask_weights) @ offsets.T / total
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    minor = 4.0 * float(np.sqrt(max(eigenvalues[0], 0.0)))
+    major = 4.0 * float(np.sqrt(max(eigenvalues[1], 0.0)))
+    theta = float(np.degrees(np.arctan2(eigenvectors[1, 1], eigenvectors[0, 1])) % 180.0)
+
+    centroid = center.astype(np.float32)
+    if (
+        not all(np.isfinite([major, minor, theta]))
+        or major <= 0.0
+        or minor <= 0.0
+        or major < minimum_axis
+        or minor < minimum_axis
+    ):
+        return _failed_ellipse("ellipse_invalid_params", centroid)
+    ellipse = np.array([center[0], center[1], major, minor, theta], dtype=np.float32)
+    return True, ellipse, centroid, None, None

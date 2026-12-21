@@ -1,0 +1,190 @@
+{
+  "digest_algorithm": "sha256_canonical_json_v1",
+  "payload": {
+    "evidence": {
+      "training_args": {
+        "relative_path": "args.yaml",
+        "sha256": "c927a1d85593ca785e46ebca892c148e84615e5bc0a378fd65db53262387513d"
+      },
+      "training_manifest": {
+        "relative_path": "inputs/training.manifest.json",
+        "sha256": "5f5813aaea28e6e7c2e3baa9388e753d552c18443f7fcb0a680a7b84c71a04af"
+      },
+      "training_report": {
+        "relative_path": "training_report.yaml",
+        "sha256": "ca959b57b2faef8c02f10b008177d6eab13fc1101124a3086b5147ac161dd607"
+      }
+    },
+    "model": {
+      "run_id": "pose_run_v1",
+      "set_id": "pose_training_v1",
+      "weights": {
+        "relative_path": "weights/best.pt",
+        "sha256": "f8ee3ff497d6e851aaaf1be3c1b7013665dc4ff1288dfb04bda5ce98645d4043"
+      }
+    },
+    "runtime_profiles": [
+      {
+        "classification": "empirically_rejected_scale_matched_resize",
+        "evidence": {
+          "artifact_path": "/groups/johnson/johnsonlab/jeremy/recordings/.palette_benchmarks/training/batman_training_canary_20260806_v1/2026-07-21T19-38-32Z_arena_2_Batman_reviewed_inference_candidates_v2.zarr",
+          "decision": "rejected_for_candidate_inference",
+          "evidence_id": "batman_reviewed_input_comparison_v1",
+          "receipt_sha256": "c900247af3e2cc92be8a1c7367d30ffda8b0448b0dcad5ba1db79c8d909c54e4",
+          "successful_rows": 0,
+          "total_rows": 181
+        },
+        "input_mode": "numpy-list",
+        "model_stride": 32,
+        "native_shape_hw": [
+          348,
+          348
+        ],
+        "native_to_submitted": {
+          "padding_mode": "constant",
+          "padding_value_uint8": 0,
+          "policy": "center_pad_to_submitted_shape"
+        },
+        "network_shape_hw": [
+          256,
+          256
+        ],
+        "profile_id": "batman_348_numpy_512_to_256_v1",
+        "result_coordinates": "ultralytics_results_original_submitted_pixel_coordinates",
+        "status": "rejected",
+        "submitted_shape_hw": [
+          512,
+          512
+        ],
+        "submitted_to_network": {
+          "adapter": "ultralytics_numpy_list_predict_v1",
+          "imgsz_hw": [
+            256,
+            256
+          ],
+          "letterbox_interpolation": "opencv_inter_linear",
+          "letterbox_padding_value_uint8": 114,
+          "luma_channel_policy": "uint8_luma_repeated_bgr_then_equivalent_rgb",
+          "normalization": "uint8_divide_255_to_float",
+          "preprocessing_probe": {
+            "input_pattern": "uint8_luma_mod_251_x3_y5_repeated_three_channels",
+            "model_stride": 32,
+            "network_shape_hw": [
+              256,
+              256
+            ],
+            "output_dtype": "float32_little_endian",
+            "output_sha256": "d141f8e12a791d6b4b0c99ae3dfc24c6d6c11b63f9739df755d1d7bbe4b1d35a",
+            "output_shape_nchw": [
+              1,
+              3,
+              256,
+              256
+            ],
+            "schema_id": "palette.pose_preprocessing_probe",
+            "schema_version": 1,
+            "source_shape_hw": [
+              512,
+              512
+            ]
+          },
+          "rect": false,
+          "runtime_ultralytics_versions": [
+            "8.3.169",
+            "8.3.214"
+          ]
+        }
+      },
+      {
+        "classification": "empirically_accepted_native_scale_stride_pad",
+        "evidence": {
+          "artifact_path": "/groups/johnson/johnsonlab/jeremy/recordings/.palette_benchmarks/training/batman_training_canary_20260806_v1/2026-07-21T19-38-32Z_arena_2_Batman_reviewed_inference_candidates_v2.zarr",
+          "decision": "accepted_for_selector_ineligible_candidate_inference",
+          "evidence_id": "batman_reviewed_input_comparison_v1",
+          "receipt_sha256": "c900247af3e2cc92be8a1c7367d30ffda8b0448b0dcad5ba1db79c8d909c54e4",
+          "successful_rows": 136,
+          "total_rows": 181
+        },
+        "input_mode": "tensor",
+        "model_stride": 32,
+        "native_shape_hw": [
+          348,
+          348
+        ],
+        "native_to_submitted": {
+          "padding_mode": "constant",
+          "padding_value_uint8": 0,
+          "policy": "center_pad_to_submitted_shape"
+        },
+        "network_shape_hw": [
+          352,
+          352
+        ],
+        "profile_id": "batman_348_tensor_pad_352_v1",
+        "result_coordinates": "ultralytics_results_original_submitted_pixel_coordinates",
+        "status": "accepted",
+        "submitted_shape_hw": [
+          352,
+          352
+        ],
+        "submitted_to_network": {
+          "adapter": "palette_prepared_tensor_predict_v1",
+          "imgsz_hw": [
+            352,
+            352
+          ],
+          "luma_channel_policy": "uint8_luma_repeated_three_channels",
+          "normalization": "uint8_divide_255_to_float32",
+          "preprocessing_probe": {
+            "input_pattern": "uint8_luma_mod_251_x3_y5_repeated_three_channels",
+            "model_stride": 32,
+            "native_shape_hw": [
+              348,
+              348
+            ],
+            "output_dtype": "float32_little_endian",
+            "output_sha256": "fa4e596f0ff6d32280cc33f3a9a9b5f3811275de949a75bc25f9daa227b96dd4",
+            "output_shape_nchw": [
+              1,
+              3,
+              352,
+              352
+            ],
+            "schema_id": "palette.pose_tensor_preprocessing_probe",
+            "schema_version": 1,
+            "submitted_shape_hw": [
+              352,
+              352
+            ]
+          },
+          "runtime_ultralytics_versions": [
+            "8.3.169",
+            "8.3.214"
+          ],
+          "ultralytics_spatial_preprocessing": "bypassed_prepared_tensor"
+        }
+      }
+    ],
+    "status": "complete",
+    "training_input": {
+      "input_format": "gray",
+      "model_stride": 32,
+      "network_shape_hw": [
+        256,
+        256
+      ],
+      "roi_pixel_contract_name": "mono_luma_v1",
+      "source_roi_shape_hw": [
+        512,
+        512
+      ],
+      "training_multi_scale": false,
+      "training_rect": false,
+      "training_semantics": "augmented_training_pipeline_with_deterministic_validation_imgsz_reference",
+      "ultralytics_version": "8.3.214"
+    }
+  },
+  "payload_digest": "7cae436272843496fcf44f7c46d14bd23a9c02f014d77bc45b1d838378b44802",
+  "schema_id": "palette.pose_model_input_contract",
+  "schema_version": 2
+}

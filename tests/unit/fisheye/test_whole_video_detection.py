@@ -442,8 +442,16 @@ def test_registry_video_query_filters_current_authority(tmp_path: Path) -> None:
 # 82e692ab, before registry clip-collection targets existed. Legacy role plus
 # video_path streams must keep producing byte-identical plans.
 LEGACY_PLAN_GOLDEN_SHA256 = {
-    "raw": "007b885f5d219235419ee03d37a2109d366a63c16bac2dd996b2c0e0d2be975d",
-    "geometry_required": "8109f456ae16dd413501fe72f4da19028d0de4377d7f612c2811eb4fe45d7462",
+    # 2026-12-19: detect array resources changed from 8 cores / 120 GB to
+    # 2 cores / 30 GB (measured use). Only the resource request in the LSF
+    # plan differs from the previous golden bytes.
+    "raw": "3093b18f5a6004592b82c2b5c2ccc1a4ae1fbc6479c941c2d1a148d3882de537",
+    # 2026-12-19: with a required exact gate the detect-quality command now
+    # carries "--registered-gate-run gate_v1" so rows outside the gate are
+    # excluded before per-frame counting. That argument is the only change;
+    # the ungated "raw" variant is byte-identical. Previous digest:
+    # a7afc1bcb2b07d99576ff2d86faaaa7d788836a3bb5d63ddcb6d62ce893d8691
+    "geometry_required": "7ca80a1a297ae4b3e60471b2ec21624ef51268c793932bc23aaacdf3856c75af",
 }
 
 
@@ -452,6 +460,8 @@ def _legacy_plan_bundle_digest(
     monkeypatch: pytest.MonkeyPatch,
     *,
     variant: str,
+    max_detections_per_frame: int | None = None,
+    registry_update: str | None = None,
 ) -> str:
     import hashlib
 
@@ -504,6 +514,12 @@ def _legacy_plan_bundle_digest(
         path_contains="goodbatbadbat",
         max_concurrent=4,
         **gate,
+        **(
+            {"max_detections_per_frame": max_detections_per_frame}
+            if max_detections_per_frame is not None
+            else {}
+        ),
+        **({"registry_update": registry_update} if registry_update is not None else {}),
     )
     materialize_plan_bundle(plan)
     digest = hashlib.sha256()
@@ -523,3 +539,117 @@ def test_legacy_whole_video_plan_bundle_bytes_are_preserved(
         _legacy_plan_bundle_digest(tmp_path, monkeypatch, variant=variant)
         == LEGACY_PLAN_GOLDEN_SHA256[variant]
     )
+
+
+def test_max_detections_per_frame_changes_only_the_detect_work_units(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    default_root = tmp_path / "default"
+    several_root = tmp_path / "several"
+    default_root.mkdir()
+    several_root.mkdir()
+    _legacy_plan_bundle_digest(default_root, monkeypatch, variant="raw")
+    _legacy_plan_bundle_digest(
+        several_root, monkeypatch, variant="raw", max_detections_per_frame=3
+    )
+
+    def load(root: Path, name: str) -> object:
+        text = (root / "run" / name).read_text(encoding="utf-8")
+        return json.loads(text.replace(str(root.resolve()), "<TMP>"))
+
+    plan = load(several_root, "plan.json")
+    assert plan.pop("max_detections_per_frame") == 3
+    commands = [
+        task["command"]
+        for job in plan["lsf_workflow"]["jobs"]
+        for task in (job.get("execution_group") or {}).get("tasks", [])
+    ]
+    assert commands and all(
+        command[command.index("--max-det") + 1] == "3" for command in commands
+    )
+
+    def strip(value: object) -> object:
+        if isinstance(value, dict):
+            return {
+                key: strip(item)
+                for key, item in value.items()
+                if key != "max_detections_per_frame"
+            }
+        if isinstance(value, list):
+            out = []
+            skip = False
+            for item in value:
+                if skip:
+                    skip = False
+                    continue
+                if item == "--max-det":
+                    skip = True
+                    continue
+                out.append(strip(item))
+            return out
+        if isinstance(value, str) and " --max-det 3" in value:
+            return value.replace(" --max-det 3", "")
+        return value
+
+    assert strip(plan) == load(default_root, "plan.json")
+    assert strip(load(several_root, "lsf_plan.json")) == load(
+        default_root, "lsf_plan.json"
+    )
+    with pytest.raises(ValueError, match="max_detections_per_frame"):
+        _legacy_plan_bundle_digest(
+            tmp_path / "bad", monkeypatch, variant="raw", max_detections_per_frame=0
+        )
+
+
+@pytest.mark.parametrize("variant", ["raw", "geometry_required"])
+def test_registry_update_none_drops_only_the_registry_reconcile_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    import json
+
+    roots = {name: tmp_path / name for name in ("default", "job", "none")}
+    for root in roots.values():
+        root.mkdir()
+    digests = {
+        "default": _legacy_plan_bundle_digest(
+            roots["default"], monkeypatch, variant=variant
+        ),
+        "job": _legacy_plan_bundle_digest(
+            roots["job"], monkeypatch, variant=variant, registry_update="job"
+        ),
+    }
+    assert digests["default"] == digests["job"] == LEGACY_PLAN_GOLDEN_SHA256[variant]
+    _legacy_plan_bundle_digest(
+        roots["none"], monkeypatch, variant=variant, registry_update="none"
+    )
+
+    def load(root: Path, name: str) -> dict:
+        text = (root / "run" / name).read_text(encoding="utf-8")
+        return json.loads(text.replace(str(root.resolve()), "<TMP>"))
+
+    default_plan = load(roots["default"], "plan.json")
+    deferred_plan = load(roots["none"], "plan.json")
+    record = deferred_plan.pop("deferred_registry_update")
+    registry_key = f"registry_reconcile:{default_plan['workflow_id']}"
+    assert record["omitted_registry_job_keys"] == [registry_key]
+    assert record["analysis_zarrs"] == [
+        target["analysis_zarr"] for target in default_plan["targets"]
+    ]
+    assert record["registry"] == "<TMP>/registry.sqlite"
+    default_lsf = default_plan.pop("lsf_workflow")
+    deferred_lsf = deferred_plan.pop("lsf_workflow")
+    assert deferred_plan == default_plan
+    assert [job["job_key"] for job in default_lsf["jobs"]][-1] == registry_key
+    assert deferred_lsf["jobs"] == [
+        job for job in default_lsf["jobs"] if job["job_key"] != registry_key
+    ]
+    assert load(roots["none"], "lsf_plan.json") == deferred_lsf
+    with pytest.raises(ValueError, match="registry_update"):
+        _legacy_plan_bundle_digest(
+            tmp_path / "bad", monkeypatch, variant=variant, registry_update="skip"
+        )

@@ -24,6 +24,7 @@ from fisheye.analysis_workflows.core_behavior_cohort_adapter import (
     CORE_BEHAVIOR_EXPORT_PROFILE_ID,
     BOUT_KINEMATICS_EXPORT_PROFILE_ID,
     FRAME_CLOCK_EXPORT_PROFILE_ID,
+    EYE_MEDIAN_EXPORT_PROFILE_ID,
     build_bundle_set_from_core_behavior_execution_reports,
     validate_core_behavior_bundle_set_current_sources,
 )
@@ -359,6 +360,7 @@ def _parser() -> argparse.ArgumentParser:
             CORE_BEHAVIOR_EXPORT_PROFILE_ID,
             BOUT_KINEMATICS_EXPORT_PROFILE_ID,
             FRAME_CLOCK_EXPORT_PROFILE_ID,
+            EYE_MEDIAN_EXPORT_PROFILE_ID,
         ),
         help="Core-behavior export profile; omitted for the existing default.",
     )

@@ -14,7 +14,17 @@ from fisheye.cluster.recording_detection_postprocess import (
     build_recording_detection_postprocess_fragment,
 )
 from fisheye.cluster.recording_layout import whole_video_recording_target
-from fisheye.registry.geometry_review_approval import GeometryReviewApprovalRequest
+from fisheye.cluster.registry_update_policy import (
+    DEFERRED_REGISTRY_UPDATE_KEY,
+    REGISTRY_UPDATE_JOB,
+    deferred_registry_update_record,
+    normalize_registry_update,
+)
+from fisheye.registry.geometry_review_approval import (
+    ACQUISITION_BASIS_PALETTE_FIT_ONLY,
+    GeometryReviewApprovalRequest,
+    request_acquisition_basis,
+)
 
 FAMILY = "geometry_review_approval"
 
@@ -30,9 +40,10 @@ class GeometryReviewApprovalWorkflowPlan:
     registry_result_path: Path
     registry_backup_path: Path
     workflow: LsfWorkflow
+    deferred_registry_update: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_id": "palette.geometry_review_approval_workflow_plan",
             "schema_version": 1,
             "request_id": self.request_id,
@@ -45,6 +56,11 @@ class GeometryReviewApprovalWorkflowPlan:
             "registry_backup_path": str(self.registry_backup_path),
             "workflow": self.workflow.to_json(),
         }
+        if self.deferred_registry_update is not None:
+            # No job writes registry_result_path/registry_backup_path; they
+            # stay as the names a workstation rescan may choose to use.
+            payload[DEFERRED_REGISTRY_UPDATE_KEY] = dict(self.deferred_registry_update)
+        return payload
 
 
 def build_geometry_review_approval_workflow(
@@ -53,14 +69,24 @@ def build_geometry_review_approval_workflow(
     request_path: str | Path,
     palette_repo: str | Path,
     run_root: str | Path,
+    registry_update: str = REGISTRY_UPDATE_JOB,
 ) -> GeometryReviewApprovalWorkflowPlan:
-    """Build publication -> quality -> refinement -> registry dependencies."""
+    """Build publication -> quality -> refinement -> registry dependencies.
+
+    ``registry_update="none"`` leaves out the registry refresh job and records
+    the analysis Zarr for one workstation-side rescan instead.
+    """
 
     identity = request.payload["identity"]
     dataset = identity["dataset"]
     processing = identity["recording_processing"]
     detection = identity["detection_source"]
     pipeline = request.payload["pipeline"]
+    registry_mode = normalize_registry_update(registry_update)
+    # Fit-only uses the same job list: the publication job publishes the
+    # candidate, selection and gate (no comparison) and the postprocess
+    # fragment consumes the gate exactly as for a compared approval.
+    fit_only = request_acquisition_basis(request) == ACQUISITION_BASIS_PALETTE_FIT_ONLY
     repo = Path(palette_repo).expanduser().resolve()
     root = Path(run_root).expanduser().resolve()
     frozen_request = Path(request_path).expanduser().resolve()
@@ -177,7 +203,7 @@ def build_geometry_review_approval_workflow(
         jobs=(
             publication,
             *postprocess.fragment.jobs,
-            registry_job,
+            *((registry_job,) if registry_mode == REGISTRY_UPDATE_JOB else ()),
         ),
         metadata={
             "request_id": request.request_id,
@@ -187,8 +213,18 @@ def build_geometry_review_approval_workflow(
             "recording_id": dataset["recording_id"],
             "analysis_zarr": dataset["analysis_zarr"],
             "selected_candidate_kind": identity["decision"]["selected_candidate_kind"],
+            **(
+                {"approval_basis": ACQUISITION_BASIS_PALETTE_FIT_ONLY}
+                if fit_only
+                else {}
+            ),
             "source_detection_group_path": detection["group_path"],
             "registered_gate_run": pipeline["gate_run"],
+            **(
+                {"registered_gate_margin_mm": pipeline["registered_gate_margin_mm"]}
+                if "registered_gate_margin_mm" in pipeline
+                else {}
+            ),
             "processing_scope": "geometry_quality_refinement",
             "crop_submission": "deferred",
             "raw_detections_preserved": True,
@@ -206,6 +242,15 @@ def build_geometry_review_approval_workflow(
         registry_result_path=registry_result,
         registry_backup_path=registry_backup,
         workflow=workflow,
+        deferred_registry_update=(
+            None
+            if registry_mode == REGISTRY_UPDATE_JOB
+            else deferred_registry_update_record(
+                registry_path=dataset["registry_path"],
+                analysis_zarrs=(target.analysis_zarr,),
+                omitted_job_keys=(registry_key,),
+            )
+        ),
     )
 
 

@@ -1244,7 +1244,11 @@ def test_refined_source_path_and_digest_are_normalized_in_provenance() -> None:
     attrs = mod._track_kinematics_contract_attrs(
         run_type="online",
         method="track_kinematics_online_refined",
-        parameters={"coordinate_space": descriptor.space_id},
+        parameters={
+            "coordinate_space": descriptor.space_id,
+            "hysteresis_gap_policy": "reset",
+            "transition_sample_validity_policy": "require_linear_sample_valid",
+        },
         inputs={
             "refined_online_run": "refined_a",
             "stimulus_run": "stimulus_a",

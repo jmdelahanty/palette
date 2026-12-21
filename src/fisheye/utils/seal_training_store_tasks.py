@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Seal one training-store task per camera stream for the runner's chain.
+
+The ``training_store`` chain (``workflows/chains/training_store.json``) builds
+a recording's ``<recording>_training.zarr``: sampled base, registered detector
+run, review run, and, once a person has accepted the boxes, crops. The runner
+chooses nothing: this command decides everything for a stream and freezes it
+in a sealed task under ``<campaign-dir>/tasks/``.
+
+For each stream it reads the recording's analysis Zarr (read-only) for the
+recording's folder, camera, full video, frame count, crop video and crop
+metadata; chooses frames with the motion-weighted selector; and names every
+run from ``--run-tag``. The store is always
+``<recording>/zarr/<recording name>_training.zarr``: one store per recording,
+beside the recording.
+
+It writes only inside ``--campaign-dir``. An existing frame list or task is
+kept if it is byte for byte what this command would write, and refused
+otherwise: a changed decision needs a new campaign folder or run tag. A
+recording that already has a training store, and no task of this campaign
+that made it, is refused here and not after a wait in the cluster queue.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import fields
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any, Optional, Sequence
+
+from fisheye.flow.chain import seal_task
+from fisheye.shared.acquisition_crop_stream_ledger import (
+    ACQUISITION_CROP_LEDGER_RUNS_GROUP,
+    validate_current_acquisition_crop_stream_ledger,
+)
+from fisheye.shared.zarr_helpers import open_zarr_group_direct
+from fisheye.training.motion_weighted_frame_selection import (
+    MotionWeightedSelectionParameters,
+)
+from fisheye.utils.predict_training_detections import read_model_spec_document
+from fisheye.utils.select_motion_weighted_training_frames import (
+    build_motion_weighted_frame_list,
+)
+
+CHAIN_ID = "training_store"
+DEFAULT_REFINE_CONFIG = "configs/fisheye/training_review_seed_refine.yaml"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+CROP_STREAM_PATH = "analysis/acquisition_video_streams/streams/crop"
+_RUN_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]{0,47}")
+
+
+def _one_member(members: Any, *, what: str) -> dict[str, Any]:
+    if not isinstance(members, list) or len(members) != 1 or not isinstance(members[0], dict):
+        count = len(members) if isinstance(members, list) else 0
+        raise ValueError(
+            f"{what} has {count} video members; this chain builds a store from "
+            "a recording whose video is one file."
+        )
+    return members[0]
+
+
+def _existing_file(path: Path, *, what: str) -> Path:
+    if not path.is_file():
+        raise FileNotFoundError(f"{what} not found: {path}")
+    return path
+
+
+def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
+    """What the recording's own Zarr says about one camera stream. Reads only."""
+
+    root = open_zarr_group_direct(analysis_zarr, mode="r")
+    attrs = dict(root.attrs)
+    recording_dir = Path(str(attrs.get("recording_path") or "")).expanduser()
+    camera_id = str(attrs.get("camera_id") or "")
+    if not recording_dir.is_dir() or not camera_id:
+        raise ValueError(f"{analysis_zarr} does not name its recording folder and camera.")
+    if analysis_zarr.resolve().parent != (recording_dir / "zarr").resolve():
+        raise ValueError(f"{analysis_zarr} is not in its recording's zarr folder.")
+    video = attrs.get("source_video_metadata")
+    if not isinstance(video, dict) or not isinstance(video.get("collection"), dict):
+        raise ValueError(f"{analysis_zarr} records no full-frame video collection.")
+    full = _one_member(video["collection"].get("members"), what="The full-frame video")
+    publication = validate_current_acquisition_crop_stream_ledger(root)
+    ledger = root[CROP_STREAM_PATH][ACQUISITION_CROP_LEDGER_RUNS_GROUP][publication.run_name]
+    crop = _one_member(ledger.attrs.get("source_media_members"), what="The crop video")
+    if int(crop.get("frame_count", -1)) != int(video["total_frames"]):
+        raise ValueError("The crop video and the full-frame video disagree on the frame count.")
+    crop_video = _existing_file(Path(crop["crop_video"]["resolved_path"]), what="Crop video")
+    return {
+        "recording_name": recording_dir.name,
+        "recording_dir": recording_dir,
+        "camera_id": camera_id,
+        "video_path": _existing_file(recording_dir / full["relative_path"], what="Full-frame video"),
+        "source_frame_count": int(video["total_frames"]),
+        "crop_video_path": crop_video,
+        "crop_metadata_path": _existing_file(Path(crop["crop_metadata_path"]), what="Crop metadata"),
+        # The recorder writes its encoder summary beside the crop video.
+        "crop_summary_path": _existing_file(
+            crop_video.with_name(f"{crop_video.stem}_summary.json"), what="Crop video summary"
+        ),
+        "ledger_record_sha256": publication.record_sha256,
+    }
+
+
+def _write_once(path: Path, text: str, *, what: str) -> str:
+    """Write ``text`` unless the file already holds exactly it; return its sha256."""
+
+    data = text.encode("utf-8")
+    if path.exists():
+        if path.read_bytes() != data:
+            raise FileExistsError(
+                f"{what} already exists with different content: {path}. "
+                "Use a new campaign folder or run tag."
+            )
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def seal_stream(
+    analysis_zarr: Path,
+    *,
+    campaign_dir: Path,
+    detector_model_spec: Path,
+    import_config: str,
+    run_tag: str,
+    refine_config: str = DEFAULT_REFINE_CONFIG,
+    parameters: MotionWeightedSelectionParameters | None = None,
+) -> dict[str, Any]:
+    facts = stream_facts(Path(analysis_zarr).expanduser().resolve())
+    name = facts["recording_name"]
+    store = facts["recording_dir"] / "zarr" / f"{name}_training.zarr"
+    frame_list = campaign_dir / "frame_lists" / f"{name}.frames.json"
+    task_path = campaign_dir / "tasks" / f"{name}.json"
+    if store.exists() and not task_path.exists():
+        raise FileExistsError(
+            f"{name} already has a training store that no task of this campaign "
+            f"made: {store}. This chain builds a recording's store from nothing; "
+            "it does not add a base to an existing one."
+        )
+    document = build_motion_weighted_frame_list(
+        facts["crop_metadata_path"],
+        source_frame_count=facts["source_frame_count"],
+        parameters=parameters,
+    )
+    frame_list_sha256 = _write_once(
+        frame_list, json.dumps(document, sort_keys=True, allow_nan=False) + "\n", what="Frame list"
+    )
+    detect_run = f"detect_{run_tag}"
+    refined_run = f"refined_detect_review_{run_tag}"
+    crop_run = f"crop_acquisition_384_{run_tag}"
+    task = seal_task(CHAIN_ID, name, {
+        "recording_dir": str(facts["recording_dir"]),
+        "camera_id": facts["camera_id"],
+        "training_zarr": str(store),
+        "video_path": str(facts["video_path"]),
+        "source_frame_count": str(facts["source_frame_count"]),
+        "import_config": import_config,
+        "refine_config": refine_config,
+        "frame_list": str(frame_list),
+        "frame_list_sha256": frame_list_sha256,
+        "detector_model_spec": str(detector_model_spec),
+        "detect_artifact_run": f"detect_artifact_{run_tag}",
+        "detect_run": detect_run,
+        "detect_run_path": str(store / "detect_runs" / detect_run),
+        "refined_run": refined_run,
+        "refined_run_path": str(store / "refined_detect_runs" / refined_run),
+        "crop_run": crop_run,
+        "crop_run_path": str(store / "crop_runs" / crop_run),
+        "crop_video_path": str(facts["crop_video_path"]),
+        "crop_metadata_path": str(facts["crop_metadata_path"]),
+        "crop_summary_path": str(facts["crop_summary_path"]),
+    })
+    _write_once(task_path, json.dumps(task, indent=2, sort_keys=True) + "\n", what="Task")
+    counts = document["selection"]["counts"]
+    return {
+        "recording": name,
+        "task": str(task_path),
+        "task_sha256": task["task_sha256"],
+        "training_zarr": str(store),
+        "frames": len(document["source_frame_indices"]),
+        "moving_frames": counts["moving_selected"],
+        "still_frames": counts["still_selected"],
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    defaults = MotionWeightedSelectionParameters()
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--campaign-dir", type=Path, required=True,
+                        help="Campaign folder; tasks/ and frame_lists/ are written inside it.")
+    parser.add_argument("--analysis-zarr", type=Path, action="append", required=True,
+                        help="A camera stream's analysis Zarr; repeat for each stream.")
+    parser.add_argument("--detector-model-spec", type=Path, required=True,
+                        help="Document from fisheye.utils.resolve_detection_model_spec.")
+    parser.add_argument("--import-config", required=True,
+                        help="Import config path as the job will see it (relative to the deployment).")
+    parser.add_argument("--refine-config", default=DEFAULT_REFINE_CONFIG,
+                        help=f"Review-seed config, relative to the deployment (default: {DEFAULT_REFINE_CONFIG}).")
+    parser.add_argument("--run-tag", required=True, help="Suffix for every run name of this campaign.")
+    for field in fields(MotionWeightedSelectionParameters):
+        default = getattr(defaults, field.name)
+        parser.add_argument(f"--{field.name.replace('_', '-')}", type=type(default), default=default,
+                            help=f"frame selector; default {default}")
+    args = parser.parse_args(argv)
+    if not _RUN_TAG.fullmatch(args.run_tag):
+        parser.error(f"--run-tag must match {_RUN_TAG.pattern}")
+    # The jobs run from a deployment at this same commit, so a config missing
+    # here is missing there.
+    for option, value in (("--import-config", args.import_config), ("--refine-config", args.refine_config)):
+        if not (_REPO_ROOT / value).is_file():
+            parser.error(f"{option} {value} is not a file in this deployment ({_REPO_ROOT})")
+    campaign_dir = args.campaign_dir.expanduser().resolve()
+    spec_path = args.detector_model_spec.expanduser().resolve()
+    # Refuses a spec whose model artifact is missing or changed.
+    read_model_spec_document(spec_path)
+    parameters = MotionWeightedSelectionParameters(
+        **{field.name: getattr(args, field.name) for field in fields(MotionWeightedSelectionParameters)}
+    )
+    sealed = [
+        seal_stream(path, campaign_dir=campaign_dir, detector_model_spec=spec_path,
+                    import_config=args.import_config, refine_config=args.refine_config,
+                    run_tag=args.run_tag, parameters=parameters)
+        for path in args.analysis_zarr
+    ]
+    json.dump({"chain_id": CHAIN_ID, "campaign_dir": str(campaign_dir), "sealed": sealed},
+              sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
