@@ -30,6 +30,7 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     quality_profile_for_policy,
 )
 from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
+    RAW_EYES_UNION_CHANNEL,
     RAW_EYES_UNION_FOREGROUND_INPUT,
     SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID,
     SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_VERSION,
@@ -152,6 +153,27 @@ def default_subject_mask_quality_recipe() -> SubjectMaskQualityRecipe:
 SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS = frozenset(
     {RAW_EYES_UNION_FOREGROUND_INPUT}
 )
+# The raw member channel each persisted raw extra input reads.  A persisted
+# raw-source binding is valid only for the channel its recipe's input names.
+SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS: Mapping[str, str] = MappingProxyType(
+    {RAW_EYES_UNION_FOREGROUND_INPUT: RAW_EYES_UNION_CHANNEL}
+)
+
+
+def subject_mask_quality_recipe_raw_channel(recipe: SubjectMaskQualityRecipe) -> str:
+    """Return the one raw member channel a raw-reading recipe requires."""
+
+    channels = {
+        SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS[name]
+        for name in recipe.required_extra_inputs
+        if name in SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS
+    }
+    if len(channels) != 1:
+        raise ValueError(
+            f"Subject-mask quality recipe {recipe.profile_id!r} version "
+            f"{recipe.profile_version} does not read exactly one raw channel."
+        )
+    return next(iter(channels))
 
 
 def require_persisted_quality_recipe(
@@ -219,8 +241,25 @@ def subject_mask_quality_recipe_by_name(name: object) -> SubjectMaskQualityRecip
     return matches[0]
 
 
+def selected_subject_mask_quality_recipe_name(name: object) -> str | None:
+    """Validate an optional recipe name; the default recipe means "not given".
+
+    Naming the default recipe explicitly must behave exactly like omitting
+    the option, so it normalises to ``None``; any other registered name is
+    returned as its canonical profile id.  Unknown names are refused.
+    """
+
+    if name is None:
+        return None
+    recipe = subject_mask_quality_recipe_by_name(name)
+    if recipe is default_subject_mask_quality_recipe():
+        return None
+    return recipe.profile_id
+
+
 __all__ = [
     "SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY",
+    "SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS",
     "SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS",
     "SUBJECT_MASK_QUALITY_RECIPES",
     "SUBJECT_V1_LR_QUALITY_RECIPE",
@@ -230,7 +269,9 @@ __all__ = [
     "default_subject_mask_quality_recipe",
     "require_persisted_quality_recipe",
     "resolve_subject_mask_quality_recipe",
+    "selected_subject_mask_quality_recipe_name",
     "subject_mask_quality_recipe_by_name",
     "subject_mask_quality_recipe_for_policy",
     "subject_mask_quality_recipe_names",
+    "subject_mask_quality_recipe_raw_channel",
 ]

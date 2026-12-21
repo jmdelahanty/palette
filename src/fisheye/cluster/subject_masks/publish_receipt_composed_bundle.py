@@ -22,7 +22,7 @@ from uuid import uuid4
 import zarr
 
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
-    subject_mask_quality_recipe_by_name,
+    selected_subject_mask_quality_recipe_name,
     subject_mask_quality_recipe_names,
 )
 from fisheye.cluster.subject_masks.publish_recording_bundle import (
@@ -272,8 +272,8 @@ def publish_receipt_composed_bundle(
     exact existing publisher call.
     """
 
-    if quality_recipe is not None:
-        subject_mask_quality_recipe_by_name(quality_recipe)
+    # Naming the default recipe is the same as omitting it.
+    quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
     if not raw_draft_runs or len(raw_draft_runs) != len(refined_package_paths):
         raise ValueError("Raw runs and refined clip packages must have 1:1 coverage.")
     if type(package_extract_workers) is not int or package_extract_workers <= 0:

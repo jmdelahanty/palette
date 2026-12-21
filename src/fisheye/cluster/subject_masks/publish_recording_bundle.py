@@ -73,6 +73,7 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    selected_subject_mask_quality_recipe_name,
     subject_mask_quality_recipe_by_name,
     subject_mask_quality_recipe_names,
 )
@@ -796,8 +797,9 @@ def publish_recording_subject_mask_bundle(
     copy_backend: str = "python",
     quality_recipe: str | None = None,
 ) -> dict[str, object]:
-    # Resolve the opt-in quality recipe before any work.  ``None`` keeps the
-    # default recipe and every existing call and byte unchanged.
+    # Resolve the opt-in quality recipe before any work.  ``None`` (or the
+    # default recipe named explicitly) keeps every existing call and byte.
+    quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
     selected_quality_recipe = (
         subject_mask_quality_recipe_by_name(quality_recipe)
         if quality_recipe is not None

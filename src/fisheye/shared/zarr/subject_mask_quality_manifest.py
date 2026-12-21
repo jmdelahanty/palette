@@ -38,6 +38,7 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
     require_persisted_quality_recipe,
     subject_mask_quality_recipe_for_policy,
+    subject_mask_quality_recipe_raw_channel,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -684,13 +685,17 @@ def build_subject_mask_quality_run_manifest(
         assert raw_source_manifest is not None
         if (
             build_subject_mask_quality_raw_source_reference(
-                raw_source_manifest, raw_channel=raw_source.raw_channel
+                raw_source_manifest,
+                raw_channel=subject_mask_quality_recipe_raw_channel(recipe),
             )
             != raw_source
         ):
             raise ValueError("Raw source manifest differs from the bound raw source.")
         require_raw_source_row_identity(
-            raw_source, refined_source=source, dimensions=dimensions
+            raw_source,
+            refined_source=source,
+            dimensions=dimensions,
+            refined_source_manifest=source_manifest,
         )
     if profile.as_manifest() != recipe.profile(policy).as_manifest():
         raise ValueError("Quality profile differs from the frozen policy builder.")
@@ -966,6 +971,15 @@ def _parse_manifest_components(
             expected_profile = recipe.profile(policy).as_manifest()
         except ValueError:
             expected_profile = None
+        else:
+            if (
+                raw_source is not None
+                and raw_source.raw_channel
+                != subject_mask_quality_recipe_raw_channel(recipe)
+            ):
+                errors.append(
+                    "subject-mask quality raw channel differs from the recipe's raw input"
+                )
         if profile.as_manifest() != expected_profile:
             errors.append("subject-mask quality profile differs from policy builder")
     if components is not None and source is not None:
@@ -1201,11 +1215,41 @@ def subject_mask_quality_assembly_raw_binding_errors(
     return errors
 
 
+def subject_mask_quality_assembly_policy_errors(
+    assembly: Mapping[str, Any],
+    *,
+    policy: Any,
+) -> list[str]:
+    """Require an adopted assembly's quality policy to be the run's policy.
+
+    Applied to raw-bound (raw-agreement recipe) runs only; the existing
+    recipe's adoption path is unchanged.
+    """
+
+    payload = assembly.get("payload") if isinstance(assembly, Mapping) else None
+    assembly_policy = payload.get("quality_policy") if isinstance(payload, Mapping) else None
+    if policy is None or not isinstance(assembly_policy, Mapping):
+        return ["subject-mask quality worker assembly policy is absent"]
+    try:
+        equal = canonical_json_sha256(assembly_policy) == canonical_json_sha256(
+            policy.as_manifest()
+        )
+    except (TypeError, ValueError):
+        equal = False
+    if not equal:
+        return [
+            "subject-mask quality worker assembly policy differs from the "
+            "publication policy"
+        ]
+    return []
+
+
 def _raw_source_manifest_errors(
     manifest: Mapping[str, Any],
     *,
     raw_source: SubjectMaskQualityRawSourceReference | None,
     raw_source_manifest: Mapping[str, Any] | None,
+    policy: Any = None,
 ) -> list[str]:
     raw_bound = (
         manifest.get("schema_version")
@@ -1220,10 +1264,17 @@ def _raw_source_manifest_errors(
     if raw_source is None:
         return ["subject-mask quality raw source could not be reconstructed"]
     try:
+        # The channel comes from the run's recipe, never from the snapshot.
+        required_channel = subject_mask_quality_recipe_raw_channel(
+            subject_mask_quality_recipe_for_policy(policy)
+        )
+    except ValueError:
+        return ["subject-mask quality raw-bound run's recipe reads no raw channel"]
+    try:
         if canonical_json_sha256(raw_source_manifest) != raw_source.manifest_digest:
             return ["subject-mask quality raw source manifest digest mismatch"]
         rebuilt = build_subject_mask_quality_raw_source_reference(
-            raw_source_manifest, raw_channel=raw_source.raw_channel
+            raw_source_manifest, raw_channel=required_channel
         )
     except (KeyError, TypeError, ValueError) as exc:
         return [f"subject-mask quality raw source manifest is invalid: {exc}"]
@@ -1402,6 +1453,12 @@ def validate_subject_mask_quality_run_manifest(
                         assembly, raw_bound=raw_bound, raw_source=raw_source
                     )
                 )
+                if raw_bound:
+                    errors.extend(
+                        subject_mask_quality_assembly_policy_errors(
+                            assembly, policy=policy
+                        )
+                    )
         compute_fields = (
             "source_compute_block_rows",
             "source_compute_block_bytes_budget",
@@ -1523,14 +1580,17 @@ def _validate_subject_mask_quality_publication(
         components,
         profile,
         source,
-        _,
+        policy,
         raw_source,
     ) = _parse_manifest_components(manifest)
     if any(item is None for item in (payload, dimensions, components, profile, source)):
         return (*errors, "subject-mask quality manifest components are invalid")
     errors.extend(
         _raw_source_manifest_errors(
-            manifest, raw_source=raw_source, raw_source_manifest=raw_source_manifest
+            manifest,
+            raw_source=raw_source,
+            raw_source_manifest=raw_source_manifest,
+            policy=policy,
         )
     )
     try:
@@ -1540,6 +1600,19 @@ def _validate_subject_mask_quality_publication(
     else:
         if source_manifest_digest != source.manifest_digest:
             errors.append("subject-mask quality source manifest digest mismatch")
+        elif raw_source is not None:
+            # The raw crop boxes must be the refined member's pixel grid.
+            try:
+                require_raw_source_row_identity(
+                    raw_source,
+                    refined_source=source,
+                    dimensions=dimensions,
+                    refined_source_manifest=source_manifest,
+                )
+            except ValueError as exc:
+                errors.append(
+                    f"subject-mask quality raw/refined binding differs: {exc}"
+                )
     if recompute_decoded_content:
         try:
             content = subject_mask_quality_logical_content_document(
@@ -1682,6 +1755,7 @@ __all__ = [
     "raw_agreement_quality_policy_from_manifest",
     "quality_source_from_manifest",
     "streaming_array_sha256",
+    "subject_mask_quality_assembly_policy_errors",
     "subject_mask_quality_assembly_raw_binding_errors",
     "subject_mask_quality_logical_content_document",
     "subject_mask_quality_metadata_declarations_digest",

@@ -52,6 +52,7 @@ from fisheye.shared.zarr.subject_mask_cache_publication import (
 from fisheye.shared.zarr.subject_mask_quality_manifest import (
     SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
+    quality_policy_from_manifest,
     validate_receipt_bound_subject_mask_quality_publication,
     validate_subject_mask_quality_publication,
     validate_subject_mask_quality_run_manifest,
@@ -62,6 +63,10 @@ from fisheye.shared.zarr.subject_mask_quality_publication import (
 from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     build_subject_mask_quality_raw_source_reference,
     quality_raw_source_from_manifest,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    subject_mask_quality_recipe_for_policy,
+    subject_mask_quality_recipe_raw_channel,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -181,7 +186,23 @@ def _quality_raw_cross_binding(
     )
     if not isinstance(snapshot_value, Mapping):
         raise ValueError("Raw-bound quality member lacks its raw-source binding.")
+    policy_value = (
+        quality_payload.get("policy") if isinstance(quality_payload, Mapping) else None
+    )
+    if not isinstance(policy_value, Mapping):
+        raise ValueError("Raw-bound quality member lacks its quality policy.")
+    # The channel is the one the quality run's recipe reads, never the
+    # snapshot's own declaration.
+    required_channel = subject_mask_quality_recipe_raw_channel(
+        subject_mask_quality_recipe_for_policy(
+            quality_policy_from_manifest(policy_value)
+        )
+    )
     snapshot = quality_raw_source_from_manifest(snapshot_value)
+    if snapshot.raw_channel != required_channel:
+        raise ValueError(
+            "Quality raw-source channel differs from the channel its recipe reads."
+        )
     raw_payload = raw_manifest.get("payload")
     if (
         not isinstance(raw_payload, Mapping)
@@ -192,11 +213,22 @@ def _quality_raw_cross_binding(
         raise ValueError("Quality member binds another raw run than the bundle's.")
     if (
         build_subject_mask_quality_raw_source_reference(
-            raw_manifest, raw_channel=snapshot.raw_channel
+            raw_manifest, raw_channel=required_channel
         )
         != snapshot
     ):
         raise ValueError("Quality raw-source binding differs from the raw member.")
+    refined_crop_boxes = _manifest_array_document(refined_manifest).get(
+        "source_crop_xywh"
+    )
+    raw_crop_boxes = snapshot.source_array_identities["source_crop_xywh"]
+    if not isinstance(refined_crop_boxes, Mapping) or any(
+        refined_crop_boxes.get(name) != raw_crop_boxes[name]
+        for name in ("shape", "dtype", "sha256")
+    ):
+        raise ValueError(
+            "Quality raw-source crop boxes differ from the refined member's."
+        )
     refined_payload = refined_manifest.get("payload")
     dependencies = (
         refined_payload.get("coordinate_dependencies")
@@ -421,10 +453,15 @@ def _bundle_cross_binding(
     raw_bound_bundle = (
         version == SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION
     )
-    if _quality_is_raw_bound(quality_manifest) != raw_bound_bundle:
+    quality_raw_bound = _quality_is_raw_bound(quality_manifest)
+    if quality_raw_bound and not raw_bound_bundle:
         raise ValueError(
-            "A raw-bound quality member requires bundle v5, and bundle v5 requires "
-            "a raw-bound quality member."
+            f"A raw-bound quality member requires bundle v5, not bundle v{version}."
+        )
+    if raw_bound_bundle and not quality_raw_bound:
+        raise ValueError(
+            "Bundle v5 requires a raw-bound quality member; this quality member "
+            "binds no raw source."
         )
     raw_dimensions = dict(_manifest_dimensions(raw_manifest))
     refined_dimensions = dict(_manifest_dimensions(refined_manifest))
@@ -896,6 +933,23 @@ def validate_subject_mask_bundle_manifest(
     receipts = payload.get("import_receipt_digests")
     if not isinstance(receipts, Mapping) or set(receipts) != set(member_specs):
         errors.append("subject-mask bundle import receipt digests are not exact")
+    # Only bundle v5 binds the quality member's raw source; every earlier
+    # version must not carry it.
+    cross_binding = payload.get("cross_binding")
+    carries_raw_source = (
+        isinstance(cross_binding, Mapping) and "quality_raw_source" in cross_binding
+    )
+    if raw_version == SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION:
+        if not carries_raw_source or not isinstance(
+            cross_binding.get("quality_raw_source"), Mapping
+        ):
+            errors.append(
+                "subject-mask bundle v5 cross_binding lacks quality_raw_source"
+            )
+    elif carries_raw_source:
+        errors.append(
+            "subject-mask bundle version before v5 cannot carry quality_raw_source"
+        )
     return tuple(errors)
 
 

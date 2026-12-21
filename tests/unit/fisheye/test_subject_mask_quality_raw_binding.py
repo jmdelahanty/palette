@@ -9,6 +9,7 @@ design.  Real Zarr stores under ``tmp_path`` only.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -397,9 +398,19 @@ def test_partition_refuses_a_raw_worker_receipt_from_another_run(
     with pytest.raises(ValueError, match="raw worker binding"):
         _partition(fixture, tmp_path / "a", raw_worker_receipt=other["raw_receipt"])
     _partition(fixture, tmp_path / "b")
-    with pytest.raises(ValueError):
+    # A receipt of another raw run cannot even form a binding for this path.
+    with pytest.raises(ValueError, match="lacks a valid raw worker binding"):
         validate_subject_mask_quality_partition(
             tmp_path / "b", raw_worker_receipt=other["raw_receipt"]
+        )
+    # A valid receipt of the same raw run path with other probabilities forms
+    # a binding, but not the one the partition sealed.
+    _, probabilities = _surfaces()
+    probabilities[0, 1, 0, 0] = 17
+    same_path = _worker_fixture(raw_probabilities=probabilities)
+    with pytest.raises(ValueError, match="^Quality partition binds another raw worker"):
+        validate_subject_mask_quality_partition(
+            tmp_path / "b", raw_worker_receipt=same_path["raw_receipt"]
         )
 
 
@@ -1022,7 +1033,13 @@ def test_raw_bound_quality_needs_bundle_v5_and_v5_needs_raw_bound_quality(
         )
     }
     for version in (1, 2, 3, 4):
-        with pytest.raises(ValueError, match="requires bundle v5"):
+        with pytest.raises(
+            ValueError,
+            match=(
+                "^A raw-bound quality member requires bundle v5, "
+                f"not bundle v{version}"
+            ),
+        ):
             bundle_mod._bundle_cross_binding(  # noqa: SLF001
                 raw_manifest=manifests["raw"],
                 refined_manifest=manifests["refined"],
@@ -1046,7 +1063,9 @@ def test_raw_bound_quality_needs_bundle_v5_and_v5_needs_raw_bound_quality(
         created_by="pytest",
     )
     assert default_quality.manifest["schema_version"] == 2
-    with pytest.raises(ValueError, match="bundle v5 requires"):
+    with pytest.raises(
+        ValueError, match="^Bundle v5 requires a raw-bound quality member"
+    ):
         bundle_mod._bundle_cross_binding(  # noqa: SLF001
             raw_manifest=manifests["raw"],
             refined_manifest=manifests["refined"],
@@ -1304,6 +1323,25 @@ def test_recording_publisher_opt_in_recipe_binds_raw_through_bundle_v5(
     assert snapshot["run_name"] == "raw_v5"
     assert snapshot["producer_evidence_digest"] == (
         assembly["payload"]["raw_source_producer_evidence_digest"]
+    )
+    assert validate_subject_mask_quality_run_manifest(manifest) == ()
+    # The adopted partitions were made with the default raw-agreement policy;
+    # a manifest declaring any other policy is refused by the validator.
+    changed = dataclasses.replace(
+        SubjectV1LrRawAgreementQualityPolicy(), shaved_eye_unusable_kept_fraction=0.8
+    )
+    forged = copy.deepcopy(dict(manifest))
+    forged["payload"]["policy"] = changed.as_manifest()
+    changed_profile = raw_agreement_quality_profile_for_policy(changed)
+    forged["payload"]["logical_schema"]["profile"] = changed_profile.as_manifest()
+    document = forged["payload"]["logical_content"]["document"]
+    document["profile_digest"] = changed_profile.profile_digest
+    document["policy_digest"] = changed_profile.policy_digest
+    forged["payload"]["logical_content"]["digest"] = canonical_json_sha256(document)
+    forged["payload_digest"] = canonical_json_sha256(forged["payload"])
+    assert validate_subject_mask_quality_run_manifest(forged) == (
+        "subject-mask quality worker assembly policy differs from the publication "
+        "policy",
     )
     flags = np.asarray(quality["observation_quality_flags"][...])
     usable = np.asarray(quality["proposed_observation_usable"][...])

@@ -33,7 +33,6 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SubjectMaskQualityPayload,
 )
 from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
-    RAW_EYES_UNION_CHANNEL,
     RAW_EYES_UNION_FOREGROUND_INPUT,
     raw_eyes_union_foreground_from_probabilities,
 )
@@ -43,6 +42,7 @@ from fisheye.shared.zarr.subject_mask_quality_recipes import (
     require_persisted_quality_recipe,
     resolve_subject_mask_quality_recipe,
     subject_mask_quality_recipe_by_name,
+    subject_mask_quality_recipe_raw_channel,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -253,7 +253,11 @@ def _raw_binding_verifier(binding: Mapping[str, Any]) -> "_DenseWorkerValueVerif
     )
 
 
-def _require_raw_worker_binding_shape(binding: Any, *, rows: int) -> None:
+def _require_raw_worker_binding_shape(
+    binding: Any, *, rows: int, raw_channel: str
+) -> None:
+    """Exact raw-worker binding grammar; ``raw_channel`` is the recipe's."""
+
     if (
         not isinstance(binding, Mapping)
         or set(binding) != _RAW_WORKER_BINDING_FIELDS
@@ -267,6 +271,7 @@ def _require_raw_worker_binding_shape(binding: Any, *, rows: int) -> None:
         or binding["probability_array_shape"][0] != rows
         or not isinstance(binding.get("component_labels"), list)
         or binding["probability_array_shape"][1] != len(binding["component_labels"])
+        or binding.get("raw_channel") != raw_channel
         or binding.get("raw_channel") not in binding["component_labels"]
         or binding.get("raw_channel_index")
         != binding["component_labels"].index(binding.get("raw_channel"))
@@ -553,6 +558,17 @@ def compute_subject_mask_quality_partition(
             np.asarray(raw_run["instance_key"][:], dtype=np.uint64), keys
         ):
             raise ValueError("Raw and refined worker instance keys differ.")
+        # Crop boxes fix the pixel grid each ROI was cut from; compared
+        # wherever both workers carry them.
+        if (
+            "source_crop_xywh" in raw_run
+            and "source_crop_xywh" in run
+            and not np.array_equal(
+                np.asarray(raw_run["source_crop_xywh"][:]),
+                np.asarray(run["source_crop_xywh"][:]),
+            )
+        ):
+            raise ValueError("Raw and refined worker crop boxes differ.")
         raw_probabilities = raw_run["mask_probs_roi"]
         if tuple(int(value) for value in raw_probabilities.shape) != (
             rows,
@@ -561,16 +577,17 @@ def compute_subject_mask_quality_partition(
         ):
             raise ValueError("Raw and refined worker ROI shapes differ.")
         raw_available_all = np.asarray(raw_run["available_channels"][:], dtype=bool)
+        raw_channel = subject_mask_quality_recipe_raw_channel(recipe)
         raw_binding = _raw_worker_binding(
             raw_worker_receipt,
             run_path=_safe_run_path(raw_run.path),
             row_count=rows,
             scientific_identity_digest=str(raw_scientific_identity.get("digest")),
             component_labels=raw_labels,
-            raw_channel=RAW_EYES_UNION_CHANNEL,
+            raw_channel=raw_channel,
             raw_channel_available=bool(
-                raw_available_all[raw_labels.index(RAW_EYES_UNION_CHANNEL)]
-                if RAW_EYES_UNION_CHANNEL in raw_labels
+                raw_available_all[raw_labels.index(raw_channel)]
+                if raw_channel in raw_labels
                 else False
             ),
             probability_encoding=encoding,
@@ -890,7 +907,10 @@ def validate_subject_mask_quality_partition(
     profile = recipe.profile(policy)
     if raw_bound:
         raw_binding = payload.get("source_raw_worker")
-        _require_raw_worker_binding_shape(raw_binding, rows=payload["local_row_count"])
+        required_channel = subject_mask_quality_recipe_raw_channel(recipe)
+        _require_raw_worker_binding_shape(
+            raw_binding, rows=payload["local_row_count"], raw_channel=required_channel
+        )
         if payload.get("source_raw_verification") != _RAW_SOURCE_VERIFICATION:
             raise ValueError("Quality partition lacks verified raw-source evidence.")
         if raw_worker_receipt is not None:
@@ -902,7 +922,7 @@ def validate_subject_mask_quality_partition(
                     raw_binding["scientific_identity_digest"]
                 ),
                 component_labels=tuple(raw_binding["component_labels"]),
-                raw_channel=str(raw_binding["raw_channel"]),
+                raw_channel=required_channel,
                 raw_channel_available=bool(raw_binding["raw_channel_available"]),
                 probability_encoding=str(raw_binding["probability_encoding"]),
                 threshold=float(raw_binding["threshold"]),
@@ -1088,6 +1108,15 @@ def build_subject_mask_quality_partition_assembly(
             raise ValueError("Quality assembly raw worker identities are not unique.")
     observed_raw_digests: set[str] = set()
     raw_contract: dict[str, object] | None = None
+    required_channel: str | None = None
+    if raw_bound:
+        required_channel = subject_mask_quality_recipe_raw_channel(
+            _persisted_recipe_for_profile_manifest(
+                (ordered[0].get("payload") or {}).get("quality_profile"),
+                error="Quality partition contracts or producer commits differ.",
+                bound_extra_inputs=(RAW_EYES_UNION_FOREGROUND_INPUT,),
+            )
+        )
     cursor = 0
     first = ordered[0]["payload"]
     evidence = _strict_copy(
@@ -1156,8 +1185,11 @@ def build_subject_mask_quality_partition_assembly(
         observed_worker_digests.add(str(worker_digest))
         if raw_bound:
             raw_binding = payload["source_raw_worker"]
+            assert required_channel is not None
             _require_raw_worker_binding_shape(
-                raw_binding, rows=int(payload["local_row_count"])
+                raw_binding,
+                rows=int(payload["local_row_count"]),
+                raw_channel=required_channel,
             )
             if payload.get("source_raw_verification") != _RAW_SOURCE_VERIFICATION:
                 raise ValueError(
@@ -1401,7 +1433,11 @@ def validate_subject_mask_quality_partition_assembly(
                 and type(interval.get("stop_row")) is int
                 else -1
             )
-            _require_raw_worker_binding_shape(raw_binding, rows=rows)
+            _require_raw_worker_binding_shape(
+                raw_binding,
+                rows=rows,
+                raw_channel=subject_mask_quality_recipe_raw_channel(recipe),
+            )
             assert isinstance(raw_binding, Mapping) and isinstance(
                 raw_contract, Mapping
             )

@@ -5,9 +5,20 @@ second immutable source beside its refined dense-mask source: the raw member
 (``subject_mask_runs/<run>``) of the same recording.  The binding records the
 raw manifest digests, the sealed probability encoding and threshold the raw
 member declares, the raw channel the recipe reads, and the raw member's exact
-row-identity and probability-array identities.  Row identity between raw and
-refined is verified (equal identity-array digests and ROI geometry), never
-assumed from run names or row counts.
+row-identity, crop-box and probability-array identities.
+
+The raw channel is not a free choice: it is the channel the recipe's declared
+extra input reads (``raw_eyes_union_foreground`` reads ``eyes_union``), and a
+binding naming any other channel is refused.
+
+Row identity between raw and refined is verified, never assumed from run
+names or row counts: the instance keys, crop row ids, acquisition frames and
+frame offsets must have digests equal to the refined quality source's, the
+crop boxes (``source_crop_xywh``, the pixel grid each ROI was cut from) must
+equal the refined source manifest's crop-box identity wherever that manifest
+is supplied (publication, manifest build, publication validation and bundle
+cross-binding; a manifest-only check has no refined manifest to compare), and
+the ROI geometry and frame domain must agree.
 
 Nothing here changes the existing quality grammar: a run whose recipe needs no
 extra input never carries this snapshot (see the version dispatch in
@@ -35,8 +46,11 @@ from fisheye.shared.zarr.subject_mask_final_layout_units import (
     SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
 )
 from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
-    RAW_EYES_UNION_CHANNEL,
+    RAW_EYES_UNION_FOREGROUND_INPUT,
     raw_eyes_union_foreground_from_probabilities,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SubjectMaskQualityAnySourceReference,
@@ -52,6 +66,12 @@ SUBJECT_MASK_QUALITY_RAW_SOURCE_SNAPSHOT_SCHEMA_ID = (
     "palette.subject_mask_quality.raw_source_snapshot"
 )
 SUBJECT_MASK_QUALITY_RAW_SOURCE_SNAPSHOT_SCHEMA_VERSION = 1
+# The one extra input this snapshot grammar binds, and the raw channel that
+# input reads.  No other channel can be recorded or admitted.
+SUBJECT_MASK_QUALITY_RAW_SOURCE_INPUT = RAW_EYES_UNION_FOREGROUND_INPUT
+SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL = SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS[
+    SUBJECT_MASK_QUALITY_RAW_SOURCE_INPUT
+]
 SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS = (
     "mask_probs_roi",
     "instance_key",
@@ -59,17 +79,29 @@ SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS = (
     "source_acquisition_frame_index",
     "frame_row_offsets",
     "available_channels",
+    "source_crop_xywh",
 )
 # Arrays whose exact values must be identical in the raw and refined members:
-# together they fix which detection instance every row is, in which order.
+# together they fix which detection instance every row is, in which order, and
+# the pixel grid (crop box) each row's ROI was cut from.
 SUBJECT_MASK_QUALITY_RAW_ROW_IDENTITY_PATHS = (
     "instance_key",
     "source_crop_row_ids",
     "source_acquisition_frame_index",
     "frame_row_offsets",
+    "source_crop_xywh",
 )
+# Row-identity arrays the refined quality source itself binds, and those
+# compared with the refined source manifest's logical array identities.
+_REFINED_QUALITY_SOURCE_ROW_IDENTITY_PATHS = (
+    "instance_key",
+    "source_crop_row_ids",
+    "source_acquisition_frame_index",
+    "frame_row_offsets",
+)
+_REFINED_MANIFEST_ROW_IDENTITY_PATHS = ("source_crop_xywh",)
 RAW_SOURCE_ROW_IDENTITY_POLICY = (
-    "raw_identity_array_digests_equal_refined_quality_source_v1"
+    "raw_identity_and_crop_box_digests_equal_refined_source_v2"
 )
 RAW_SOURCE_VALUE_VERIFICATION = (
     "every_raw_probability_row_read_and_compared_to_bound_identity_v1"
@@ -164,6 +196,12 @@ class SubjectMaskQualityRawSourceReference:
         labels = tuple(str(label) for label in self.component_labels)
         SubjectMaskComponentRegistry(labels)
         object.__setattr__(self, "component_labels", labels)
+        if self.raw_channel != SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL:
+            raise ValueError(
+                f"Raw source channel {self.raw_channel!r} is not the channel the "
+                f"recipe's {SUBJECT_MASK_QUALITY_RAW_SOURCE_INPUT!r} input reads "
+                f"({SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL!r})."
+            )
         if self.raw_channel not in labels:
             raise ValueError(
                 f"Raw source component registry lacks {self.raw_channel!r}."
@@ -201,6 +239,8 @@ class SubjectMaskQualityRawSourceReference:
         for path in ("instance_key", "source_crop_row_ids"):
             if identities[path]["shape"] != [shape[0]]:
                 raise ValueError(f"Raw source {path} row count differs.")
+        if identities["source_crop_xywh"]["shape"] != [shape[0], 4]:
+            raise ValueError("Raw source source_crop_xywh must be [N,4].")
         object.__setattr__(
             self,
             "source_array_identities",
@@ -262,9 +302,20 @@ class SubjectMaskQualityRawSourceReference:
 def build_subject_mask_quality_raw_source_reference(
     raw_manifest: Mapping[str, Any],
     *,
-    raw_channel: str = RAW_EYES_UNION_CHANNEL,
+    raw_channel: str = SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL,
 ) -> SubjectMaskQualityRawSourceReference:
-    """Bind one validated raw core manifest, reading only its sealed metadata."""
+    """Bind one validated raw core manifest, reading only its sealed metadata.
+
+    ``raw_channel`` must be the channel the recipe requires (see
+    ``subject_mask_quality_recipe_raw_channel``); any other is refused.
+    """
+
+    if raw_channel != SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL:
+        raise ValueError(
+            f"Raw source channel {raw_channel!r} is not the channel the recipe's "
+            f"{SUBJECT_MASK_QUALITY_RAW_SOURCE_INPUT!r} input reads "
+            f"({SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL!r})."
+        )
 
     errors = validate_subject_mask_core_run_manifest(raw_manifest)
     if errors:
@@ -396,20 +447,60 @@ def refined_source_narrow_digests(
     }
 
 
+def refined_manifest_array_identity(
+    refined_manifest: Mapping[str, Any], path: str
+) -> Mapping[str, Any]:
+    """One exact logical array identity a refined core manifest declares."""
+
+    payload = refined_manifest.get("payload")
+    logical = payload.get("logical_content") if isinstance(payload, Mapping) else None
+    document = logical.get("document") if isinstance(logical, Mapping) else None
+    arrays = document.get("arrays") if isinstance(document, Mapping) else None
+    record = arrays.get(path) if isinstance(arrays, Mapping) else None
+    if not isinstance(record, Mapping):
+        raise ValueError(f"Refined source manifest lacks the {path!r} identity.")
+    return record
+
+
 def require_raw_source_row_identity(
     raw_source: SubjectMaskQualityRawSourceReference,
     *,
     refined_source: SubjectMaskQualityAnySourceReference,
     dimensions: SubjectMaskQualityDimensions | None = None,
+    refined_source_manifest: Mapping[str, Any] | None = None,
 ) -> None:
-    """Refuse unless raw and refined bind the same rows in the same order."""
+    """Refuse unless raw and refined bind the same rows in the same order.
+
+    With ``refined_source_manifest`` (which must be the manifest the refined
+    source binds) the raw crop boxes are also compared with the refined
+    member's, so both members index the same pixel grid.
+    """
 
     refined = refined_source_narrow_digests(refined_source)
-    for path in SUBJECT_MASK_QUALITY_RAW_ROW_IDENTITY_PATHS:
+    for path in _REFINED_QUALITY_SOURCE_ROW_IDENTITY_PATHS:
         if raw_source.source_array_identities[path]["sha256"] != refined.get(path):
             raise ValueError(
                 f"Raw and refined quality sources differ in row identity at {path!r}."
             )
+    if refined_source_manifest is not None:
+        if canonical_json_sha256(refined_source_manifest) != (
+            refined_source.manifest_digest
+        ):
+            raise ValueError(
+                "Refined source manifest differs from the refined quality source."
+            )
+        for path in _REFINED_MANIFEST_ROW_IDENTITY_PATHS:
+            record = refined_manifest_array_identity(refined_source_manifest, path)
+            raw_record = raw_source.source_array_identities[path]
+            if (
+                record.get("sha256") != raw_record["sha256"]
+                or record.get("shape") != raw_record["shape"]
+                or record.get("dtype") != raw_record["dtype"]
+            ):
+                raise ValueError(
+                    "Raw and refined quality sources differ in row identity at "
+                    f"{path!r}."
+                )
     if dimensions is not None:
         if raw_source.n_rois != dimensions.n_rois:
             raise ValueError("Raw and refined quality sources differ in row count.")
@@ -537,12 +628,15 @@ __all__ = [
     "RawProbabilityIdentityVerifier",
     "SUBJECT_MASK_QUALITY_RAW_ROW_IDENTITY_PATHS",
     "SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS",
+    "SUBJECT_MASK_QUALITY_RAW_SOURCE_CHANNEL",
+    "SUBJECT_MASK_QUALITY_RAW_SOURCE_INPUT",
     "SUBJECT_MASK_QUALITY_RAW_SOURCE_SNAPSHOT_SCHEMA_ID",
     "SUBJECT_MASK_QUALITY_RAW_SOURCE_SNAPSHOT_SCHEMA_VERSION",
     "SubjectMaskQualityRawSourceReference",
     "build_subject_mask_quality_raw_source_reference",
     "quality_raw_source_from_manifest",
     "raw_eyes_union_block_foreground",
+    "refined_manifest_array_identity",
     "refined_source_narrow_digests",
     "require_raw_narrow_arrays_match",
     "require_raw_source_row_identity",

@@ -53,6 +53,7 @@ from fisheye.shared.zarr.subject_mask_quality_partition import (
     compute_subject_mask_quality_partition,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    selected_subject_mask_quality_recipe_name,
     subject_mask_quality_recipe_by_name,
     subject_mask_quality_recipe_names,
 )
@@ -530,9 +531,10 @@ def finalize_subject_mask_clip_package(
     quality_recipe: str | None = None,
 ) -> dict[str, Any]:
     source_zarr = source_zarr.expanduser().resolve()
+    # Refuse an unknown recipe before any staging work.  Naming the default
+    # recipe is the same as omitting it: every output stays byte-identical.
+    quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
     if quality_recipe is not None:
-        # Refuse an unknown recipe before any staging work.
-        subject_mask_quality_recipe_by_name(quality_recipe)
         if publication_evidence_producer_commit is None:
             raise ValueError(
                 "quality_recipe applies only to receipt-composed publication "

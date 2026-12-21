@@ -24,6 +24,7 @@ from fisheye.shared.zarr.storage_intent import StoragePlan
 from fisheye.shared.zarr.storage_profiles import PUBLISHED_HTTP_V1, StorageProfile
 from fisheye.shared.zarr.subject_mask_quality_manifest import (
     SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
+    subject_mask_quality_assembly_policy_errors,
     subject_mask_quality_assembly_raw_binding_errors,
     build_subject_mask_quality_run_manifest,
     subject_mask_quality_output_write_units,
@@ -50,6 +51,7 @@ from fisheye.shared.zarr.subject_mask_quality_recipes import (
     default_subject_mask_quality_recipe,
     require_persisted_quality_recipe,
     subject_mask_quality_recipe_for_policy,
+    subject_mask_quality_recipe_raw_channel,
 )
 from fisheye.shared.zarr.subject_mask_quality_partition import (
     validate_subject_mask_quality_partition_assembly,
@@ -775,7 +777,8 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     if raw_source_manifest is not None:
         assert raw_source_arrays is not None
         raw_source = build_subject_mask_quality_raw_source_reference(
-            raw_source_manifest
+            raw_source_manifest,
+            raw_channel=subject_mask_quality_recipe_raw_channel(recipe),
         )
         require_raw_source_row_identity(
             raw_source,
@@ -785,6 +788,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                 else source
             ),
             dimensions=dimensions,
+            refined_source_manifest=source_manifest,
         )
         raw_available = require_raw_narrow_arrays_match(raw_source, raw_source_arrays)
     if worker_assembly is not None:
@@ -797,6 +801,14 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             raw_source=raw_source,
         )
         if raw_source is not None:
+            # Raw-agreement recipe only: adopted partitions must have been made
+            # with this publication's policy.  The existing recipe's adoption
+            # path is deliberately unchanged.
+            raw_assembly_errors.extend(
+                subject_mask_quality_assembly_policy_errors(
+                    worker_assembly, policy=policy
+                )
+            )
             assert raw_available is not None
             contract = worker_assembly["payload"].get("raw_source_contract")
             if not isinstance(contract, Mapping) or contract.get(
