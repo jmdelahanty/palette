@@ -79,12 +79,35 @@ def apply_review_status_locked(
     """Write one component review status; the caller holds the refined run lock.
 
     Returns the component payload, run payload, and the recorded audit event.
+    For an approval from a task covering only some rows that the run cannot
+    take yet, the payloads are the run's current ones and the event is the
+    task's recorded review state.
     """
 
     from fisheye.tune import refined_subject_mask_review as review_mod
 
+    from .partial_task_review import gate_review_request
+
     before_component_reviews = runtime.refined.group.attrs.get("component_review_statuses")
     before_run_review = runtime.refined.group.attrs.get("refined_subject_mask_review_status")
+    # A task covering only some rows records its state first; approval reaches
+    # the run only once every row's task is approved.
+    scoped, notes = gate_review_request(
+        store,
+        runtime,
+        workflow_kind="subject_mask_component",
+        user=user,
+        state=str(request["state"]),
+        notes=str(request.get("notes") or runtime.review_notes or "").strip() or None,
+    )
+    if scoped is not None and not scoped.write_run_status:
+        component_reviews = dict(before_component_reviews) if isinstance(before_component_reviews, Mapping) else {}
+        held = component_reviews.get(runtime.component_name)
+        return (
+            dict(held) if isinstance(held, Mapping) else None,
+            dict(before_run_review) if isinstance(before_run_review, Mapping) else None,
+            dict(scoped.event or {}),
+        )
     component_payload, run_payload = review_mod.apply_component_review_status(
         runtime.refined.parent,
         str(runtime.refined.run_name),
@@ -94,7 +117,7 @@ def apply_review_status_locked(
         method=str(request.get("method") or runtime.review_method or "manual"),
         intended_use=str(request.get("intended_use") or runtime.review_intended_use or "training"),
         reviewer=user,
-        notes=str(request.get("notes") or runtime.review_notes or "").strip() or None,
+        notes=notes,
         zarr_path=runtime.zarr_path,
     )
     event = store.record_event(

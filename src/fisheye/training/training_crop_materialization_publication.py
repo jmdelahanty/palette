@@ -112,6 +112,66 @@ def _validate_materialized_run(path: Path) -> dict[str, Any]:
         return {"valid": False, "error": str(exc)}
 
 
+def _publish_crop_run_into_store(
+    archive: Path,
+    *,
+    local_run: Path,
+    run_id: str,
+    copy_backend: str,
+    payload_metadata: Mapping[str, Any],
+) -> Any:
+    """Atomically import one locally built crop run; it stays unselected."""
+
+    def prepare_parents(current_root: zarr.Group) -> tuple[zarr.Group, ...]:
+        parent = require_runs_parent(
+            current_root,
+            "crop_runs",
+            completion_epoch=COMPLETION_EPOCH_STRICT,
+        )
+        return (current_root, parent)
+
+    def complete_run(
+        _current_root: zarr.Group,
+        parent: zarr.Group,
+        run: zarr.Group,
+    ) -> None:
+        run.attrs["stage_selector_eligible"] = False
+        mark_run_complete(
+            run,
+            parent_group=parent,
+            run_name=run_id,
+            run_provenance=run.attrs.get("run_provenance"),
+        )
+
+    def verify_unselected(current_root: zarr.Group) -> None:
+        parent = current_root["crop_runs"]
+        for attr in ("latest", "latest_complete", "authoritative_run"):
+            if parent.attrs.get(attr) == run_id:
+                raise RuntimeError(
+                    f"Selector-ineligible training crop became {attr}."
+                )
+
+    return atomic_publish_run_group(
+        AtomicRunPublishSpec(
+            source_zarr=archive,
+            local_run_path=local_run,
+            target_run_path=archive / "crop_runs" / run_id,
+            run_name=run_id,
+            lock_suffix="training_crop_materialization_publication",
+            publish_schema_id=TRAINING_CROP_PUBLICATION_SCHEMA_ID,
+            policy=TRAINING_CROP_PUBLICATION_POLICY,
+            rollback_policy=TRAINING_CROP_PUBLICATION_ROLLBACK_POLICY,
+            content_checksum=True,
+        ),
+        copy_backend=copy_backend,
+        validate_run=_validate_materialized_run,
+        prepare_parents=prepare_parents,
+        complete_run=complete_run,
+        verify_pointers=verify_unselected,
+        payload_metadata=dict(payload_metadata),
+    )
+
+
 def publish_training_crop_materialization(
     *,
     destination: str | Path,
@@ -195,52 +255,11 @@ def publish_training_crop_materialization(
         )
         consolidate_metadata_capture_expected_warnings(local_archive)
 
-        def prepare_parents(current_root: zarr.Group) -> tuple[zarr.Group, ...]:
-            parent = require_runs_parent(
-                current_root,
-                "crop_runs",
-                completion_epoch=COMPLETION_EPOCH_STRICT,
-            )
-            return (current_root, parent)
-
-        def complete_run(
-            _current_root: zarr.Group,
-            parent: zarr.Group,
-            run: zarr.Group,
-        ) -> None:
-            run.attrs["stage_selector_eligible"] = False
-            mark_run_complete(
-                run,
-                parent_group=parent,
-                run_name=candidate,
-                run_provenance=run.attrs.get("run_provenance"),
-            )
-
-        def verify_unselected(current_root: zarr.Group) -> None:
-            parent = current_root["crop_runs"]
-            for attr in ("latest", "latest_complete", "authoritative_run"):
-                if parent.attrs.get(attr) == candidate:
-                    raise RuntimeError(
-                        f"Selector-ineligible training crop became {attr}."
-                    )
-
-        publication = atomic_publish_run_group(
-            AtomicRunPublishSpec(
-                source_zarr=archive,
-                local_run_path=local_run,
-                target_run_path=target_path,
-                run_name=candidate,
-                lock_suffix="training_crop_materialization_publication",
-                publish_schema_id=TRAINING_CROP_PUBLICATION_SCHEMA_ID,
-                policy=TRAINING_CROP_PUBLICATION_POLICY,
-                rollback_policy=TRAINING_CROP_PUBLICATION_ROLLBACK_POLICY,
-                content_checksum=True,
-            ),
+        publication = _publish_crop_run_into_store(
+            archive,
+            local_run=local_run,
+            run_id=candidate,
             copy_backend=copy_backend,
-            validate_run=_validate_materialized_run,
-            prepare_parents=prepare_parents,
-            complete_run=complete_run,
-            verify_pointers=verify_unselected,
             payload_metadata={
                 "source_zarr": str(source),
                 "source_crop_run": str(source_crop_run),
@@ -527,6 +546,242 @@ def create_training_crop_artifact(
     }
 
 
+def _validated_review_base(base_archive: Path, source_refined: str) -> Any:
+    """The approved detection review a reviewed-row crop provider cuts from."""
+
+    base_root = open_zarr_group_direct(base_archive, mode="r")
+    if str(base_root.attrs.get("zarr_purpose") or "").strip().lower() != "training":
+        raise ValueError("Base sampled artifact must be a training-purpose Zarr.")
+    refined_parent = base_root.get("refined_detect_runs")
+    if refined_parent is None or source_refined not in refined_parent:
+        raise ValueError(
+            f"Base sampled artifact lacks refined detection run {source_refined!r}."
+        )
+    source_detect = str(
+        refined_parent[source_refined].attrs.get("source_detect_run") or ""
+    ).strip()
+    if not source_detect:
+        raise ValueError(
+            "Sampled refined detection run must bind one source_detect_run."
+        )
+    return validate_training_detection_review_base(
+        base_archive,
+        detect_run_id=source_detect,
+        refined_run_id=source_refined,
+    )
+
+
+def _add_reviewed_crops_to_training_store(
+    *,
+    training_zarr: str | Path,
+    run_id: str,
+    refined_run_id: str,
+    scratch_root: str | Path,
+    copy_backend: str,
+    materialization_provider: str,
+    materialize: Callable[[Path, Path], dict[str, Any]],
+    publication_inputs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Add one reviewed-row crop run to the training store itself.
+
+    The store is the reviewed base: nothing is published as a second store.
+    The crops are built on node-local scratch against a copy of the store,
+    and only the finished ``crop_runs/<run>`` group is imported, atomically.
+    Every other part of the store is left byte for byte as it was, apart from
+    the root composition record and the consolidated metadata.
+    """
+
+    archive = Path(training_zarr).expanduser().resolve()
+    scratch = _require_node_local_scratch(Path(scratch_root))
+    candidate = str(run_id).strip()
+    source_refined = str(refined_run_id).strip()
+    if copy_backend != "python":
+        raise ValueError(
+            "Reviewed-row crop publication currently supports copy_backend='python' only."
+        )
+    if not archive.is_dir() or archive.suffix != ".zarr":
+        raise FileNotFoundError(f"Training Zarr not found: {archive}")
+    if not candidate or "/" in candidate or candidate.startswith("."):
+        raise ValueError("run_id must be one safe non-hidden child-group name.")
+    if not source_refined or "/" in source_refined or source_refined.startswith("."):
+        raise ValueError("refined_run_id must be one safe non-hidden child-group name.")
+    if (archive / "crop_runs" / candidate).exists():
+        raise FileExistsError(
+            f"Training crop run already exists: {archive / 'crop_runs' / candidate}"
+        )
+    base = _validated_review_base(archive, source_refined)
+
+    with tempfile.TemporaryDirectory(
+        prefix=f"palette-training-store-crops-{candidate}-",
+        dir=str(scratch),
+    ) as temporary:
+        local_archive = Path(temporary) / archive.name
+        shutil.copytree(archive, local_archive)
+        local_root = open_zarr_group_direct(local_archive, mode="a")
+        require_runs_parent(local_root, "crop_runs")
+        materialization = materialize(local_archive, archive)
+        # The crops were cut from the review as it was when the copy was made.
+        # If the store's review moved meanwhile, they are not its crops.
+        current = _validated_review_base(archive, source_refined)
+        if (
+            current.detect_run_id != base.detect_run_id
+            or current.refined_review_status_digest != base.refined_review_status_digest
+            or current.refined_bbox_source_digest != base.refined_bbox_source_digest
+        ):
+            raise RuntimeError(
+                "The store's detection review changed while its crops were being "
+                "built; nothing was published."
+            )
+        publication = _publish_crop_run_into_store(
+            archive,
+            local_run=local_archive / "crop_runs" / candidate,
+            run_id=candidate,
+            copy_backend=copy_backend,
+            payload_metadata={
+                "materialization_provider": materialization_provider,
+                "source_refined_detect_run": source_refined,
+                "source_detect_run": base.detect_run_id,
+                "source_detect_review_status_digest": base.refined_review_status_digest,
+                "selector_activation": "deferred",
+                **dict(publication_inputs),
+            },
+        )
+
+    _base, _crop, composition = build_training_dataset_composition(
+        archive,
+        crop_run_id=candidate,
+        detect_run_id=base.detect_run_id,
+        refined_run_id=base.refined_run_id,
+        require_consolidated_crop=False,
+    )
+    # The store may be open in a labeling server. Its root metadata is read,
+    # changed and written only while holding the store's one writer lock.
+    with archive_metadata_publication_lock(archive):
+        root = open_zarr_group_direct(archive, mode="a")
+        root.attrs[TRAINING_DATASET_COMPOSITION_ATTRIBUTE] = composition
+        consolidate_metadata_capture_expected_warnings(archive)
+    bound = bind_training_dataset_composition(
+        archive,
+        crop_run_id=candidate,
+        detect_run_id=base.detect_run_id,
+        refined_run_id=base.refined_run_id,
+    )
+    if bound.crop.binding["payload_digest"] != materialization["binding_digest"]:
+        raise RuntimeError("Published crop binding differs from the writer receipt.")
+    return {
+        "schema_id": TRAINING_DATASET_ENRICHMENT_SCHEMA_ID,
+        "schema_version": TRAINING_DATASET_ENRICHMENT_SCHEMA_VERSION,
+        "status": "complete",
+        "destination": str(archive),
+        "run_id": candidate,
+        "run_path": bound.crop.run_path,
+        "row_count": bound.crop.row_count,
+        "roi_shape": list(bound.crop.roi_shape),
+        "binding_digest": bound.crop.binding["payload_digest"],
+        "composition_digest": bound.binding["payload_digest"],
+        "detect_run": bound.base.detect_run_id,
+        "refined_detect_run": bound.base.refined_run_id,
+        "source_detect_review_status_digest": base.refined_review_status_digest,
+        "crop_run": candidate,
+        "materialization_provider": materialization_provider,
+        "materialization": materialization,
+        "atomic_publication": publication,
+        "stage_selector_eligible": False,
+        "registry_activation": "deferred",
+    }
+
+
+def add_sampled_images_full_crops_to_training_store(
+    *,
+    training_zarr: str | Path,
+    run_id: str,
+    refined_run_id: str,
+    scratch_root: str | Path,
+    roi_size_wh: tuple[int, int] = (348, 348),
+    copy_backend: str = "python",
+) -> dict[str, Any]:
+    """Crop the reviewed rows from the store's own full frames, into the store."""
+
+    def materialize(local_archive: Path, target: Path) -> dict[str, Any]:
+        return write_sampled_training_crops_from_images_full(
+            local_archive,
+            run_id=run_id,
+            refined_run_id=refined_run_id,
+            roi_size_wh=roi_size_wh,
+            published_archive_path=target,
+        )
+
+    return _add_reviewed_crops_to_training_store(
+        training_zarr=training_zarr,
+        run_id=run_id,
+        refined_run_id=refined_run_id,
+        scratch_root=scratch_root,
+        copy_backend=copy_backend,
+        materialization_provider="sampled_training_images_full",
+        materialize=materialize,
+        publication_inputs={"source_images_path": "raw_video/images_full"},
+    )
+
+
+def add_sampled_acquisition_crops_to_training_store(
+    *,
+    training_zarr: str | Path,
+    run_id: str,
+    refined_run_id: str,
+    scratch_root: str | Path,
+    recording_dir: str | Path,
+    crop_video_path: str | Path | None = None,
+    crop_metadata_path: str | Path | None = None,
+    crop_summary_path: str | Path | None = None,
+    gpu_id: int = 0,
+    allow_full_frame_fallback: bool = True,
+    copy_backend: str = "python",
+    decoder: Callable[..., tuple[dict[int, Any], dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Add lossless acquisition crops, with explicit fallback rows, to the store."""
+
+    source = resolve_acquisition_crop_source(
+        recording_dir,
+        video_path=crop_video_path,
+        metadata_path=crop_metadata_path,
+        summary_path=crop_summary_path,
+    )
+
+    def materialize(local_archive: Path, target: Path) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if decoder is not None:
+            kwargs["decoder"] = decoder
+        return write_sampled_acquisition_crop_hybrid(
+            local_archive,
+            run_id=run_id,
+            refined_run_id=refined_run_id,
+            source=source,
+            published_archive_path=target,
+            gpu_id=gpu_id,
+            allow_full_frame_fallback=allow_full_frame_fallback,
+            **kwargs,
+        )
+
+    return _add_reviewed_crops_to_training_store(
+        training_zarr=training_zarr,
+        run_id=run_id,
+        refined_run_id=refined_run_id,
+        scratch_root=scratch_root,
+        copy_backend=copy_backend,
+        materialization_provider="sampled_acquisition_crop_video_hybrid",
+        materialize=materialize,
+        publication_inputs={
+            "recording_dir": str(source.recording_dir),
+            "acquisition_crop_video_path": str(source.video_path),
+            "acquisition_crop_meta_path": str(source.metadata_path),
+            "acquisition_crop_meta_sha256": source.metadata_sha256,
+            "acquisition_crop_summary_path": str(source.summary_path),
+            "acquisition_crop_summary_sha256": source.summary_sha256,
+            "allow_full_frame_fallback": bool(allow_full_frame_fallback),
+        },
+    )
+
+
 def _create_reviewed_training_crop_artifact(
     *,
     destination: str | Path,
@@ -561,26 +816,7 @@ def _create_reviewed_training_crop_artifact(
         raise ValueError("run_id must be one safe non-hidden child-group name.")
     if not source_refined or "/" in source_refined or source_refined.startswith("."):
         raise ValueError("refined_run_id must be one safe non-hidden child-group name.")
-    base_root = open_zarr_group_direct(base_archive, mode="r")
-    if str(base_root.attrs.get("zarr_purpose") or "").strip().lower() != "training":
-        raise ValueError("Base sampled artifact must be a training-purpose Zarr.")
-    refined_parent = base_root.get("refined_detect_runs")
-    if refined_parent is None or source_refined not in refined_parent:
-        raise ValueError(
-            f"Base sampled artifact lacks refined detection run {source_refined!r}."
-        )
-    source_detect = str(
-        refined_parent[source_refined].attrs.get("source_detect_run") or ""
-    ).strip()
-    if not source_detect:
-        raise ValueError(
-            "Sampled refined detection run must bind one source_detect_run."
-        )
-    base = validate_training_detection_review_base(
-        base_archive,
-        detect_run_id=source_detect,
-        refined_run_id=source_refined,
-    )
+    base = _validated_review_base(base_archive, source_refined)
 
     with tempfile.TemporaryDirectory(
         prefix=f"palette-sampled-training-artifact-{candidate}-",
@@ -841,6 +1077,8 @@ __all__ = [
     "create_training_crop_artifact",
     "create_sampled_images_full_training_crop_artifact",
     "create_sampled_acquisition_crop_training_artifact",
+    "add_sampled_acquisition_crops_to_training_store",
+    "add_sampled_images_full_crops_to_training_store",
     "enrich_sampled_training_dataset",
     "publish_training_crop_materialization",
 ]

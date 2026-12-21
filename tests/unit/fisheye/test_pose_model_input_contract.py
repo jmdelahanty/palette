@@ -11,8 +11,6 @@ from fisheye.shared import pose_model_input_contract as mod
 from fisheye.shared.pose_model_input_contract import (
     PoseModelInputContractError,
     build_empirical_pose_runtime_profile,
-    build_historical_pose_model_input_contract,
-    build_pose_model_input_contract_v2,
     build_runtime_receipt_pose_model_input_contract,
     load_pose_model_input_contract,
     validate_pose_runtime_compatibility,
@@ -68,65 +66,21 @@ training_history:
     return root, weights
 
 
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "pose_model_input_contract"
+
+
 def _document(root: Path) -> dict[str, object]:
-    # Reconstruct the immutable historical artifact under its recorded builder
-    # version. Runtime equivalence for the maintained 8.3.169 environment is
-    # tested separately below against the artifact's exact probe.
-    with patch.object(mod.importlib.metadata, "version", return_value="8.3.214"):
-        return build_historical_pose_model_input_contract(
-            set_id=SET_ID,
-            run_id=RUN_ID,
-            model_package_root=root,
-            weights_relative_path=Path("weights/best.pt"),
-            training_manifest_relative_path=Path("inputs/training.manifest.json"),
-            training_report_relative_path=Path("training_report.yaml"),
-            training_args_relative_path=Path("args.yaml"),
-            model_stride=32,
-        )
+    # Schema v1 can no longer be built.  This frozen document was produced by
+    # the removed historical builder for the exact package bytes in
+    # ``_package``; loading it guards compatibility for existing contracts.
+    del root
+    return json.loads((FIXTURES / "historical_v1.json").read_text(encoding="utf-8"))
 
 
 def _v2_document(root: Path) -> dict[str, object]:
-    historical = _document(root)
-    common = {
-        "native_shape_hw": (348, 348),
-        "model_stride": 32,
-        "runtime_ultralytics_versions": ("8.3.169", "8.3.214"),
-        "evidence_id": "batman_reviewed_input_comparison_v1",
-        "evidence_artifact_path": (
-            "/groups/johnson/johnsonlab/jeremy/recordings/.palette_benchmarks/"
-            "training/batman_training_canary_20260806_v1/"
-            "2026-07-21T19-38-32Z_arena_2_Batman_reviewed_"
-            "inference_candidates_v2.zarr"
-        ),
-        "evidence_receipt_sha256": (
-            "c900247af3e2cc92be8a1c7367d30ffda8b0448b0dcad5ba1db79c8d909c54e4"
-        ),
-        "evidence_total_rows": 181,
-    }
-    rejected = build_empirical_pose_runtime_profile(
-        profile_id="batman_348_numpy_512_to_256_v1",
-        status="rejected",
-        classification="empirically_rejected_scale_matched_resize",
-        submitted_shape_hw=(512, 512),
-        network_shape_hw=(256, 256),
-        input_mode="numpy-list",
-        evidence_successful_rows=0,
-        **common,
-    )
-    accepted = build_empirical_pose_runtime_profile(
-        profile_id="batman_348_tensor_pad_352_v1",
-        status="accepted",
-        classification="empirically_accepted_native_scale_stride_pad",
-        submitted_shape_hw=(352, 352),
-        network_shape_hw=(352, 352),
-        input_mode="tensor",
-        evidence_successful_rows=136,
-        **common,
-    )
-    return build_pose_model_input_contract_v2(
-        historical_contract=historical,
-        runtime_profiles=(rejected, accepted),
-    )
+    # Frozen output of the removed v2 upgrade builder over ``_document``.
+    del root
+    return json.loads((FIXTURES / "empirical_v2.json").read_text(encoding="utf-8"))
 
 
 def _runtime_receipt_package(tmp_path: Path) -> tuple[Path, Path]:
@@ -374,18 +328,7 @@ def test_runtime_requires_approved_version_and_exact_preprocessing_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root, weights = _package(tmp_path)
-    with patch.object(mod.importlib.metadata, "version", return_value="8.3.214"):
-        document = build_historical_pose_model_input_contract(
-            set_id=SET_ID,
-            run_id=RUN_ID,
-            model_package_root=root,
-            weights_relative_path=Path("weights/best.pt"),
-            training_manifest_relative_path=Path("inputs/training.manifest.json"),
-            training_report_relative_path=Path("training_report.yaml"),
-            training_args_relative_path=Path("args.yaml"),
-            model_stride=32,
-            runtime_ultralytics_versions=("8.3.169",),
-        )
+    document = _document(root)
     contract = tmp_path / "contract.json"
     contract.write_text(json.dumps(document), encoding="utf-8")
     binding = load_pose_model_input_contract(
@@ -395,13 +338,32 @@ def test_runtime_requires_approved_version_and_exact_preprocessing_probe(
         expected_run_id=RUN_ID,
         expected_model_sha256=document["payload"]["model"]["weights"]["sha256"],
     )
-    assert binding.runtime_ultralytics_versions == ("8.3.169", "8.3.214")
+    assert binding.runtime_ultralytics_versions == ("8.3.214",)
+
+    # Pin only the reported version string, so the test does not depend on the
+    # installed Ultralytics release. The preprocessing probe still runs against
+    # the installed library, and 8.3.169 and 8.3.214 both reproduce the frozen
+    # probe digest.
+    monkeypatch.setattr(mod.importlib.metadata, "version", lambda _name: "8.3.214")
     assert validate_pose_runtime_compatibility(binding)[
         "runtime_ultralytics_version"
-    ] == mod.importlib.metadata.version("ultralytics")
+    ] == "8.3.214"
 
     monkeypatch.setattr(mod.importlib.metadata, "version", lambda _name: "8.3.168")
     with pytest.raises(PoseModelInputContractError, match="not an approved runtime"):
+        validate_pose_runtime_compatibility(binding)
+
+    # An approved version string is not enough: the probe must still match.
+    monkeypatch.setattr(mod.importlib.metadata, "version", lambda _name: "8.3.214")
+    real_probe = mod.build_pose_preprocessing_equivalence_probe
+
+    def drifted_probe(**kwargs):
+        probe = dict(real_probe(**kwargs))
+        probe["output_sha256"] = "0" * 64
+        return probe
+
+    monkeypatch.setattr(mod, "build_pose_preprocessing_equivalence_probe", drifted_probe)
+    with pytest.raises(PoseModelInputContractError, match="equivalence probe"):
         validate_pose_runtime_compatibility(binding)
 
 
@@ -481,74 +443,33 @@ def test_v2_contract_rejects_recomputed_digest_profile_tampering(
         )
 
 
-def test_checked_in_batman_v2_contract_is_reproducible() -> None:
+def test_checked_in_batman_contracts_keep_valid_digests() -> None:
+    # The v1/v2 builders are removed; the checked-in historical documents stay
+    # loadable evidence, so their digests must still verify.
     repository = Path(__file__).resolve().parents[3]
     directory = (
         repository / "docs" / "diagnostics" / "batman_keypoint_v2_candidate_20260805"
     )
-    historical = json.loads(
-        (directory / "pose_model_input_contract.json").read_text(encoding="utf-8")
-    )
-    current = json.loads(
-        (directory / "pose_model_input_contract_v2.json").read_text(encoding="utf-8")
-    )
-
-    rebuilt = build_pose_model_input_contract_v2(
-        historical_contract=historical,
-        runtime_profiles=tuple(current["payload"]["runtime_profiles"]),
-    )
-
-    assert rebuilt == current
-
-
-def test_checked_in_goodbatbadbat_384_successor_is_reproducible() -> None:
-    repository = Path(__file__).resolve().parents[3]
-    directory = (
-        repository / "docs" / "diagnostics" / "batman_keypoint_v2_candidate_20260805"
-    )
-    historical = json.loads(
-        (directory / "pose_model_input_contract.json").read_text(encoding="utf-8")
-    )
-    current = json.loads(
-        (directory / "pose_model_input_contract_v2.json").read_text(encoding="utf-8")
-    )
+    for name, version in (
+        ("pose_model_input_contract.json", 1),
+        ("pose_model_input_contract_v2.json", 2),
+        ("pose_model_input_contract_v2_goodbatbadbat_384_v1.json", 2),
+    ):
+        document = json.loads((directory / name).read_text(encoding="utf-8"))
+        assert document["schema_version"] == version
+        assert document["payload_digest"] == mod.canonical_json_sha256(
+            document["payload"]
+        )
     successor = json.loads(
         (
-            directory
-            / "pose_model_input_contract_v2_goodbatbadbat_384_v1.json"
+            directory / "pose_model_input_contract_v2_goodbatbadbat_384_v1.json"
         ).read_text(encoding="utf-8")
     )
-    profile = build_empirical_pose_runtime_profile(
-        profile_id="goodbatbadbat_384_tensor_identity_v1",
-        status="accepted",
-        classification="empirically_accepted_native_identity_stride_aligned",
-        native_shape_hw=(384, 384),
-        submitted_shape_hw=(384, 384),
-        network_shape_hw=(384, 384),
-        model_stride=32,
-        input_mode="tensor",
-        runtime_ultralytics_versions=("8.3.169",),
-        evidence_id="goodbatbadbat_hybrid_crop_pose_384_visual_review_v1",
-        evidence_artifact_path=(
-            "/groups/johnson/johnsonlab/jeremy/recordings/.palette_benchmarks/"
-            "training/goodbatbadbat_hybrid_pose_384_canary_20260815_v1"
-        ),
-        evidence_receipt_sha256=(
-            "fbfd4020e8cd4bb75818e63698b4cbd4cca4a8a51d3c2eea373cac5c95a9f27e"
-        ),
-        evidence_total_rows=256,
-        evidence_successful_rows=253,
-    )
-    rebuilt = build_pose_model_input_contract_v2(
-        historical_contract=historical,
-        runtime_profiles=tuple(current["payload"]["runtime_profiles"])
-        + (profile,),
-    )
-
-    assert rebuilt == successor
     assert successor["payload_digest"] == (
         "cd2b6050ef24cbcaf70cb5c73a4812225077739c5639ba202d701d6e4ca568ef"
     )
-    assert successor["payload"]["runtime_profiles"][-1]["native_to_submitted"][
-        "policy"
-    ] == "identity"
+
+
+def test_historical_builders_are_removed() -> None:
+    assert not hasattr(mod, "build_historical_pose_model_input_contract")
+    assert not hasattr(mod, "build_pose_model_input_contract_v2")
