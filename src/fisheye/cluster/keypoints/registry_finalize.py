@@ -15,10 +15,15 @@ from typing import Any, Callable, Mapping, Sequence
 
 import zarr
 
-from fisheye.cluster.keypoints.whole_recording import PLAN_SCHEMA
+from fisheye.cluster.keypoints.tailcyclenet import KEYPOINT_PRODUCER_TAILCYCLENET
+from fisheye.cluster.keypoints.whole_recording import (
+    PLAN_SCHEMA,
+    PRODUCER_PLAN_SCHEMA,
+)
 from fisheye.cluster.lsf import write_json_snapshot
 from fisheye.registry.db import Registry
 from fisheye.shared.batch_logging import utc_now
+from fisheye.shared.pose_model_schema_binding import EXPLICIT_DIGEST_BOUND_AUTHORITY
 from fisheye.shared.zarr.body_frame_manifest import (
     BODY_FRAME_RUN_MANIFEST_ATTRIBUTE,
     validate_body_frame_run_manifest,
@@ -72,6 +77,72 @@ def _check_registry_integrity(registry_path: Path) -> str:
         registry.close()
 
 
+def _planned_model_fields(
+    plan: Mapping[str, Any], planned: Mapping[str, Any], *, index: int
+) -> dict[str, str]:
+    """Return the model identity a planned target expects its raw run to bind.
+
+    A v5 plan names a registered model by set, run and digest.  A producer plan
+    names its producer; TailCycleNet's model is not registered, so it is bound
+    by digest and by the digest of the exact model-schema assertion.
+    """
+
+    if plan.get("schema") != PRODUCER_PLAN_SCHEMA:
+        model = _mapping(planned.get("model"), field=f"targets[{index}].model")
+        return {
+            "model_set_id": str(model.get("set_id") or ""),
+            "model_run_id": str(model.get("run_id") or ""),
+            "model_sha256": str(model.get("model_sha256") or ""),
+        }
+    producer = _mapping(
+        planned.get("keypoint_producer"),
+        field=f"targets[{index}].keypoint_producer",
+    )
+    if producer.get("producer") != KEYPOINT_PRODUCER_TAILCYCLENET:
+        raise ValueError(
+            f"Whole-recording plan target {index} names an unsupported keypoint "
+            f"producer: {producer.get('producer')!r}."
+        )
+    model = _mapping(
+        producer.get("model"), field=f"targets[{index}].keypoint_producer.model"
+    )
+    return {
+        "keypoint_producer": KEYPOINT_PRODUCER_TAILCYCLENET,
+        "model_sha256": str(model.get("sha256") or ""),
+        "pose_model_schema_binding_sha256": str(
+            producer.get("pose_model_schema_binding_sha256") or ""
+        ),
+    }
+
+
+def _require_planned_model(
+    pose: Mapping[str, Any], target: Mapping[str, str]
+) -> None:
+    """Refuse a raw run whose model binding is not the one the plan named."""
+
+    model = pose["model"]
+    if target.get("keypoint_producer") == KEYPOINT_PRODUCER_TAILCYCLENET:
+        if (
+            pose.get("binding_kind") != EXPLICIT_DIGEST_BOUND_AUTHORITY
+            or model.get("registry_set_id") is not None
+            or model.get("registry_run_id") is not None
+            or model.get("sha256") != target["model_sha256"]
+            or pose.get("binding_sha256")
+            != target["pose_model_schema_binding_sha256"]
+        ):
+            raise RuntimeError(
+                "Raw keypoint manifest binds a different TailCycleNet model or "
+                "model-schema assertion."
+            )
+        return
+    if (
+        model.get("registry_set_id") != target["model_set_id"]
+        or model.get("registry_run_id") != target["model_run_id"]
+        or model.get("sha256") != target["model_sha256"]
+    ):
+        raise RuntimeError("Raw keypoint manifest binds a different exact model.")
+
+
 def _target_rows(plan: Mapping[str, Any]) -> list[dict[str, str]]:
     raw_targets = plan.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
@@ -83,16 +154,14 @@ def _target_rows(plan: Mapping[str, Any]) -> list[dict[str, str]]:
         run_names = _mapping(
             planned.get("run_names"), field=f"targets[{index}].run_names"
         )
-        model = _mapping(planned.get("model"), field=f"targets[{index}].model")
+        model_fields = _planned_model_fields(plan, planned, index=index)
         cache = _mapping(planned.get("cache"), field=f"targets[{index}].cache")
         row = {
             "target_id": str(target.get("target_id") or ""),
             "recording_id": str(target.get("recording_id") or ""),
             "analysis_zarr": str(target.get("analysis_zarr") or ""),
             "crop_run": str(cache.get("crop_run") or ""),
-            "model_set_id": str(model.get("set_id") or ""),
-            "model_run_id": str(model.get("run_id") or ""),
-            "model_sha256": str(model.get("model_sha256") or ""),
+            **model_fields,
             "raw_run": str(run_names.get("keypoint_run") or ""),
             "quality_run": str(run_names.get("keypoint_quality_run") or ""),
             "refined_run": str(run_names.get("refined_keypoint_run") or ""),
@@ -237,14 +306,7 @@ def _validate_target(target: Mapping[str, str]) -> dict[str, Any]:
     quality_payload = quality["payload"]
     refined_payload = refined["payload"]
     body_payload = body["payload"]
-    pose = raw_payload["pose_model_schema_binding"]
-    model = pose["model"]
-    if (
-        model.get("registry_set_id") != target["model_set_id"]
-        or model.get("registry_run_id") != target["model_run_id"]
-        or model.get("sha256") != target["model_sha256"]
-    ):
-        raise RuntimeError("Raw keypoint manifest binds a different exact model.")
+    _require_planned_model(raw_payload["pose_model_schema_binding"], target)
     crop_source = raw_payload["source_crop_snapshot"]
     if crop_source.get("run_id") != target["crop_run"]:
         raise RuntimeError("Raw keypoint manifest binds a different crop run.")
@@ -310,7 +372,10 @@ def finalize_registry(
     resolved_registry = registry_path.expanduser().resolve()
     plan_path = resolved_run_root / "plan.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    if not isinstance(plan, Mapping) or plan.get("schema") != PLAN_SCHEMA:
+    if not isinstance(plan, Mapping) or plan.get("schema") not in {
+        PLAN_SCHEMA,
+        PRODUCER_PLAN_SCHEMA,
+    }:
         raise ValueError(f"Unsupported whole-recording plan schema in {plan_path}.")
     targets = _target_rows(plan)
     integrity_before = _check_registry_integrity(resolved_registry)

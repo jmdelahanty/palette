@@ -42,7 +42,12 @@ GOLDEN = (
 )
 PLACEHOLDER = "<TMP>"
 RUN_LABEL = "goodcopbadcop_20260710"
-BUNDLE_FILES = ("plan.json", "lsf_plan.json", "targets.normalized.json", "zarr_paths.txt")
+BUNDLE_FILES = (
+    "plan.json",
+    "lsf_plan.json",
+    "targets.normalized.json",
+    "zarr_paths.txt",
+)
 
 
 def _normalize(text: str, root: Path, fixture: Path) -> str:
@@ -241,7 +246,10 @@ def test_golden_fixtures_cover_what_the_plan_can_render() -> None:
         "extra_lsf_args": [],
     }
     assert json.loads(golden["cli/bundle/plan.json"]) == cli_plan
-    assert "bsub -J kp_goodcopbadcop_20260710_target_0" in golden["cli/dry_run_text.stdout"]
+    assert (
+        "bsub -J kp_goodcopbadcop_20260710_target_0"
+        in golden["cli/dry_run_text.stdout"]
+    )
     assert "cache_bundle:000" in golden["planned_shared_cache/plan"]
     provider = golden["provider_and_assertions/plan"]
     assert "--roi-provider-record-sha256 " + "e" * 64 in provider
