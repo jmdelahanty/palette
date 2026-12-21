@@ -131,6 +131,22 @@ def _point_payload(points: object) -> list[list[float | None]]:
 
 
 _RECOVERED_ROW_ARRAYS = ("keypoint_origin", "keypoint_manual_edit", "training_eligible")
+_POINT_ORIGIN_ROW_ARRAYS = ("keypoint_origin", "keypoint_manual_edit")
+
+
+def _refined_row_array_names(session: object) -> tuple[str, ...]:
+    """Refined-run row arrays a save couples beyond the standard fields.
+
+    Recovered sessions couple origin, manual-edit and training eligibility.
+    Anchored sessions that record per-point origin couple only origin and
+    manual-edit; they have no training eligibility of their own.
+    """
+
+    if bool(getattr(session, "recovered_roi_only", False)):
+        return _RECOVERED_ROW_ARRAYS
+    if bool(getattr(session, "records_point_origin", False)):
+        return _POINT_ORIGIN_ROW_ARRAYS
+    return ()
 _DERIVED_ROW_ARRAYS = ("values", "values_norm", "valid")
 
 
@@ -231,9 +247,10 @@ def _coupled_row_arrays(session: object) -> dict[str, object | None]:
         for name, attribute in _ROW_ARRAY_FIELDS.items()
     }
     arrays["reason"] = getattr(session, "reason_arr", None)
-    if bool(getattr(session, "recovered_roi_only", False)):
+    names = _refined_row_array_names(session)
+    if names:
         getter = getattr(getattr(session, "refined"), "get", None)
-        for name in _RECOVERED_ROW_ARRAYS:
+        for name in names:
             arrays[name] = getter(name) if callable(getter) else None
     derived = getattr(session, "derived_metric_storage", None)
     if derived is not None:
@@ -1255,9 +1272,10 @@ def _intended_row_state(
         dry.reason_arr = wrapped_reason
         overrides["reason"] = wrapped_reason
     refined = getattr(session, "refined")
-    if bool(getattr(session, "recovered_roi_only", False)):
+    names = _refined_row_array_names(session)
+    if names:
         getter = getattr(refined, "get", None)
-        for name in ("keypoint_origin", "keypoint_manual_edit", "training_eligible"):
+        for name in names:
             source = getter(name) if callable(getter) else None
             if source is not None:
                 overrides[name] = _DryRunRowArray(

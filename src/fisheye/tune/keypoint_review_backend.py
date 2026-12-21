@@ -71,6 +71,7 @@ from .keypoint_failure_review import (
 )
 from .keypoint_review import _update_postprocess_summary
 from .recovered_keypoint_review import (
+    anchored_point_origin_gaps,
     is_recovered_roi_review,
     record_point_edits,
     validate_points_inside_crop,
@@ -184,6 +185,15 @@ class ReviewSession:
     instance_keys: Optional[np.ndarray] = None
     delta_overlay: Optional[ResolvedKeypointDeltaOverlay] = None
     recovered_roi_only: bool = False
+    # Anchored runs that carry per-point origin arrays record manual edits the
+    # same way recovered runs do (recovered runs always record them).
+    records_point_origin: bool = False
+
+
+def _records_point_origin(session: ReviewSession) -> bool:
+    """Whether saves on this session record per-point manual origin."""
+
+    return bool(session.recovered_roi_only or session.records_point_origin)
 
 
 def _coerce_ints(values: Optional[Sequence[object]]) -> list[int]:
@@ -760,6 +770,16 @@ def resolve_review_session(
 
     if "keypoints_roi" not in refined:
         raise RuntimeError("Refined run is missing keypoints_roi.")
+    records_point_origin = False
+    if not recovered_roi_only:
+        origin_gaps = anchored_point_origin_gaps(refined)
+        if origin_gaps:
+            raise RuntimeError(
+                "Refined run cannot record per-point origin: "
+                + "; ".join(origin_gaps)
+                + "."
+            )
+        records_point_origin = origin_gaps is not None
 
     frame_indices = np.asarray(crop["frame_indices"][:], dtype=np.int64)
     roi_images = crop["roi_images"]
@@ -787,6 +807,12 @@ def resolve_review_session(
     delta_overlay: Optional[ResolvedKeypointDeltaOverlay] = None
     instance_keys: Optional[np.ndarray] = None
     keypoint_count = int(refined["keypoints_roi"].shape[1])
+    if immutable_base and records_point_origin:
+        # Edits to an immutable base go to its delta run; recording origin
+        # would write the base's own arrays in place.
+        raise RuntimeError(
+            "Immutable refined-keypoint base cannot record per-point origin."
+        )
     if immutable_base:
         manifest = refined.attrs.get(REFINED_KEYPOINT_RUN_MANIFEST_ATTRIBUTE)
         if not isinstance(manifest, Mapping):
@@ -999,6 +1025,7 @@ def resolve_review_session(
         instance_keys=instance_keys,
         delta_overlay=delta_overlay,
         recovered_roi_only=recovered_roi_only,
+        records_point_origin=records_point_origin,
     )
 
 
@@ -1194,6 +1221,7 @@ def save_roi_correction(
         # Fail closed if an interrupted save leaves only some fields written.
         session.refined["training_eligible"][roi_idx] = False
         _set_roi_value_if_changed(session.usable_arr, roi_idx, False)
+    if _records_point_origin(session):
         record_point_edits(
             session.refined, roi_idx, np.asarray(session.kp_roi_arr[roi_idx]), points_arr
         )
@@ -1428,6 +1456,7 @@ def _clear_keypoint_solution(
     changed = False
     if session.recovered_roi_only:
         session.refined["training_eligible"][idx] = False
+    if _records_point_origin(session):
         record_point_edits(
             session.refined, idx, np.asarray(session.kp_roi_arr[idx]),
             _nan_like_row(session.kp_roi_arr, idx),
