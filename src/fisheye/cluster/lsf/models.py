@@ -8,6 +8,28 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+# Hard run limits of queues whose limit Palette's planners must respect, in
+# minutes. A bsub that asks for more is refused by the scheduler ("RUNLIMIT:
+# Cannot exceed queue's hard limit(s)"), which stops a workflow submission part
+# way through. LsfWorkflow checks this, so a plan fails before any job is
+# submitted.
+# Janelia's ``short`` queue: default 60 min, hard limit 61 min (bqueues -l
+# short, read 2026-12-19). Queues not listed are not checked.
+LSF_QUEUE_RUN_LIMIT_MINUTES: Mapping[str, int] = {"short": 60}
+
+
+def lsf_walltime_minutes(walltime: str) -> int:
+    """Return the minutes in an LSF ``-W`` value written as ``[H:]MM``."""
+
+    parts = str(walltime).strip().split(":")
+    if len(parts) not in (1, 2) or not all(part.isdigit() for part in parts):
+        raise ValueError(f"LSF walltime must be [H:]MM, got {walltime!r}.")
+    minutes = int(parts[-1])
+    if len(parts) == 2:
+        minutes += 60 * int(parts[0])
+    return minutes
+
+
 class LsfDependencyCondition(str, Enum):
     """Supported LSF dependency conditions.
 
@@ -79,6 +101,24 @@ class LsfResources:
             raise ValueError("LSF walltime cannot be empty when provided.")
         if self.span_hosts is not None and self.span_hosts <= 0:
             raise ValueError("LSF span_hosts must be positive when provided.")
+
+    def run_limit_violation(self) -> str | None:
+        """Say why the scheduler would refuse this walltime, or return None.
+
+        This is checked when a workflow is built, not when resources are
+        constructed, so the resources of an already-recorded job (which may
+        carry a value the queue refused) can still be read back.
+        """
+
+        queue_limit = LSF_QUEUE_RUN_LIMIT_MINUTES.get(self.queue)
+        if queue_limit is None or self.walltime is None:
+            return None
+        if lsf_walltime_minutes(self.walltime) <= queue_limit:
+            return None
+        return (
+            f"walltime {self.walltime} exceeds the {queue_limit}-minute run "
+            f"limit of queue {self.queue!r}; the scheduler would refuse the job"
+        )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -317,6 +357,13 @@ class LsfWorkflow:
                         f"{upstream_key!r}."
                     )
         self.topological_jobs()
+        for job in jobs:
+            violation = job.resources.run_limit_violation()
+            if violation is not None:
+                raise ValueError(
+                    f"LSF job {job.job_key!r} cannot be submitted: {violation}. "
+                    "Use a shorter limit or another queue."
+                )
 
     def topological_jobs(self) -> tuple[LsfJob, ...]:
         """Return a stable dependency order or raise when the graph is cyclic."""

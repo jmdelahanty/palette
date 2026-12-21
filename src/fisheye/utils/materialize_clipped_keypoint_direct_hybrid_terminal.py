@@ -31,6 +31,7 @@ from fisheye.shared.pose_inference_failure import (
     validate_pose_inference_failure_codes,
 )
 from fisheye.shared.pose_model_schema_binding import (
+    load_pose_model_schema_binding,
     validate_pose_model_schema_binding,
 )
 from fisheye.shared.run_provenance import build_writer_run_provenance
@@ -58,6 +59,7 @@ from fisheye.shared.zarr_run_completion import (
 from fisheye.utils.audit_clipped_keypoint_direct_hybrid import (
     REPORT_SCHEMA_ID,
     REPORT_SCHEMA_VERSION,
+    admit_planned_direct_hybrid_target,
 )
 from fisheye.utils.finalize_whole_recording_keypoint_v2 import (
     DIRECT_HYBRID_TERMINAL_RECEIPT_SCHEMA_VERSION,
@@ -170,6 +172,32 @@ def materialize_direct_hybrid_terminal(
         raise ValueError("target_id and terminal_run_id must be path-safe components.")
     report, target_proof = _require_proof_report(proof_report, target_id=target_id)
     target = _target_manifest_entry(report, target_id=target_id)
+    return _materialize_admitted_terminal(
+        target=target,
+        target_proof=target_proof,
+        target_id=target_id,
+        terminal_run_id=terminal_run_id,
+        terminal_output=terminal_output,
+        admission_input_run_ids={"proof_report_digest": report["payload_digest"]},
+    )
+
+
+def _materialize_admitted_terminal(
+    *,
+    target: Mapping[str, Any],
+    target_proof: Mapping[str, Any],
+    target_id: str,
+    terminal_run_id: str,
+    terminal_output: Path,
+    admission_input_run_ids: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Publish one terminal artifact from an admitted direct-hybrid target.
+
+    ``target`` names the archive, geometry crop and shard roster;
+    ``target_proof`` is the admission result for exactly that roster, from the
+    recovery proof report or from a planned admission in the same job.
+    """
+
     archive = Path(str(target["analysis_zarr"])).expanduser().resolve()
     crop_run = str(target["target_geometry_crop_run"])
     shard_runs = [str(value) for value in target["source_keypoint_shards"]]
@@ -325,7 +353,7 @@ def materialize_direct_hybrid_terminal(
                 "geometry_crop": crop_run,
                 "hybrid_provider": provider_run,
                 "keypoint_shards": shard_runs,
-                "proof_report_digest": report["payload_digest"],
+                **dict(admission_input_run_ids),
             },
             cwd=Path.cwd(),
         )
@@ -402,20 +430,138 @@ def materialize_direct_hybrid_terminal(
             shutil.rmtree(temporary)
 
 
+PLANNED_ADMISSION_SCHEMA_ID = "palette.keypoint.planned_direct_hybrid_admission"
+PLANNED_ADMISSION_SCHEMA_VERSION = 1
+
+
+def materialize_planned_direct_hybrid_terminal(
+    *,
+    analysis_zarr: Path,
+    geometry_crop_run: str,
+    source_shard_runs: Sequence[str],
+    pose_binding_path: Path,
+    target_id: str,
+    terminal_run_id: str,
+    terminal_output: Path,
+    admission_json: Path,
+    plan_id: str,
+    expected_native_roi_shape_hw: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Admit planned shards and publish their terminal in one job.
+
+    Same admission and same terminal profile as the recovery route, but the
+    roster, geometry crop and pose binding come from the plan, so no recovery
+    manifest, proof report or registry is involved.  The sealed admission is
+    written beside the terminal as evidence; production state is unchanged.
+    """
+
+    if not target_id or "/" in target_id or not terminal_run_id or "/" in terminal_run_id:
+        raise ValueError("target_id and terminal_run_id must be path-safe components.")
+    if not str(plan_id).strip():
+        raise ValueError("A planned direct-hybrid terminal must name its plan id.")
+    binding = load_pose_model_schema_binding(pose_binding_path)
+    admission = admit_planned_direct_hybrid_target(
+        target_id=target_id,
+        analysis_zarr=analysis_zarr,
+        geometry_crop_run=geometry_crop_run,
+        source_shard_runs=source_shard_runs,
+        pose_binding=binding,
+        expected_native_roi_shape_hw=expected_native_roi_shape_hw,
+    )
+    admission_payload = {
+        "plan_id": str(plan_id),
+        "pose_binding_path": str(Path(pose_binding_path).expanduser().resolve()),
+        "pose_binding_digest": canonical_json_sha256(binding),
+        "expected_native_roi_shape_hw": (
+            [int(value) for value in expected_native_roi_shape_hw]
+            if expected_native_roi_shape_hw is not None
+            else None
+        ),
+        "target": admission,
+        "production_state_changes": [],
+    }
+    sealed = {
+        "schema_id": PLANNED_ADMISSION_SCHEMA_ID,
+        "schema_version": PLANNED_ADMISSION_SCHEMA_VERSION,
+        "payload_digest": canonical_json_sha256(admission_payload),
+        "payload": admission_payload,
+    }
+    write_json_atomic(Path(admission_json).expanduser().resolve(), sealed)
+    if admission.get("status") != "migratable":
+        raise ValueError(
+            "Planned direct-hybrid admission refused the shard roster; see "
+            f"{admission_json}."
+        )
+    return _materialize_admitted_terminal(
+        target={
+            "analysis_zarr": admission["analysis_zarr"],
+            "target_geometry_crop_run": str(geometry_crop_run),
+            "source_keypoint_shards": [str(value) for value in source_shard_runs],
+        },
+        target_proof=admission,
+        target_id=target_id,
+        terminal_run_id=terminal_run_id,
+        terminal_output=terminal_output,
+        admission_input_run_ids={
+            "planned_admission_digest": sealed["payload_digest"],
+            "plan_id": str(plan_id),
+        },
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--proof-report", type=Path, required=True)
+    parser.add_argument("--proof-report", type=Path)
     parser.add_argument("--target-id", required=True)
     parser.add_argument("--terminal-run-id", required=True)
     parser.add_argument("--terminal-output", type=Path, required=True)
     parser.add_argument("--result-json", type=Path)
-    args = parser.parse_args(argv)
-    result = materialize_direct_hybrid_terminal(
-        proof_report=args.proof_report,
-        target_id=args.target_id,
-        terminal_run_id=args.terminal_run_id,
-        terminal_output=args.terminal_output,
+    planned = parser.add_argument_group("planned admission (no recovery manifest)")
+    planned.add_argument("--analysis-zarr", type=Path)
+    planned.add_argument("--geometry-crop-run")
+    planned.add_argument("--source-shard-run", action="append", default=[])
+    planned.add_argument("--pose-binding", type=Path)
+    planned.add_argument("--admission-json", type=Path)
+    planned.add_argument("--plan-id")
+    planned.add_argument(
+        "--expected-native-roi-shape", type=int, nargs=2, metavar=("H", "W")
     )
+    args = parser.parse_args(argv)
+    planned_values = (
+        args.analysis_zarr,
+        args.geometry_crop_run,
+        args.pose_binding,
+        args.admission_json,
+        args.plan_id,
+    )
+    if args.proof_report is not None:
+        if any(value is not None for value in planned_values) or args.source_shard_run:
+            parser.error("--proof-report excludes the planned-admission options.")
+        result = materialize_direct_hybrid_terminal(
+            proof_report=args.proof_report,
+            target_id=args.target_id,
+            terminal_run_id=args.terminal_run_id,
+            terminal_output=args.terminal_output,
+        )
+    else:
+        if any(value is None for value in planned_values) or not args.source_shard_run:
+            parser.error(
+                "Without --proof-report, --analysis-zarr, --geometry-crop-run, "
+                "--source-shard-run, --pose-binding, --admission-json and "
+                "--plan-id are required."
+            )
+        result = materialize_planned_direct_hybrid_terminal(
+            analysis_zarr=args.analysis_zarr,
+            geometry_crop_run=args.geometry_crop_run,
+            source_shard_runs=args.source_shard_run,
+            pose_binding_path=args.pose_binding,
+            target_id=args.target_id,
+            terminal_run_id=args.terminal_run_id,
+            terminal_output=args.terminal_output,
+            admission_json=args.admission_json,
+            plan_id=args.plan_id,
+            expected_native_roi_shape_hw=args.expected_native_roi_shape,
+        )
     if args.result_json is not None:
         write_json_atomic(args.result_json.expanduser().resolve(), result)
     print(json.dumps(result, indent=2, sort_keys=True))

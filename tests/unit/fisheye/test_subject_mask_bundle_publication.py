@@ -174,6 +174,52 @@ def _publish_bundle(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     return archive, receipt
 
 
+def test_first_publication_into_post_cutover_store_stamps_family_parents(
+    tmp_path: Path,
+) -> None:
+    """A store that never held mask runs must stay readable after publication.
+
+    A post-cutover store refuses any runs-parent without a completion epoch,
+    so the publisher has to stamp the family parents it creates.
+    """
+
+    from fisheye.shared.zarr_run_completion import (
+        COMPLETION_EPOCH_ATTR,
+        COMPLETION_EPOCH_STRICT,
+        PALETTE_STORE_EPOCH_ATTR,
+        PALETTE_STORE_EPOCH_FAIL_CLOSED_COMPLETION,
+        effective_legacy_default,
+    )
+
+    raw, refined, quality = _publish_members(tmp_path)
+    archive = _analysis_archive(tmp_path)
+    writable = zarr.open_group(str(archive), mode="a", use_consolidated=False)
+    writable.attrs[PALETTE_STORE_EPOCH_ATTR] = PALETTE_STORE_EPOCH_FAIL_CLOSED_COMPLETION
+
+    publish_subject_mask_bundle_candidate(
+        analysis_zarr=archive,
+        recording_identity="recording_001",
+        raw_snapshot_root=raw.output_path,
+        raw_run_id=raw.run_id,
+        refined_snapshot_root=refined.output_path,
+        refined_run_id=refined.run_id,
+        quality_snapshot_root=quality.output_path,
+        quality_run_id=quality.run_id,
+        bundle_id="bundle_001",
+    )
+
+    root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
+    for family in (
+        "subject_mask_runs",
+        "refined_subject_masks_runs",
+        "subject_mask_quality_runs",
+        SUBJECT_MASK_BUNDLE_FAMILY,
+    ):
+        parent = root[family]
+        assert parent.attrs.get(COMPLETION_EPOCH_ATTR) == COMPLETION_EPOCH_STRICT
+        assert effective_legacy_default(parent) is False
+
+
 def test_bundle_candidate_is_complete_but_not_authoritative(tmp_path: Path) -> None:
     archive, receipt = _publish_bundle(tmp_path)
 

@@ -208,9 +208,33 @@ KINEMATICS_SAMPLES = _contract(
     schema_version=2,
 )
 
+# Eye-trace export version 2 added these columns.  Every installed
+# validated-behaviour profile keeps the exact pre-median eye-trace roster
+# (``EYE_TRACE_SAMPLES``), so exports already published under those profile
+# IDs keep validating; carrying the medians in a cohort export needs a new
+# profile ID.
+EYE_TRACE_MEDIAN_FIELDS = frozenset(
+    {
+        "source_eye_angle_median_filter_sha256",
+        "source_eye_angle_median_window_ms",
+        "source_eye_angle_median_window_frames",
+        "left_eye_angle_deg_median",
+        "right_eye_angle_deg_median",
+        "vergence_eye_angle_deg_median",
+        "left_gaze_signed_deg_median",
+        "right_gaze_signed_deg_median",
+        "mean_eye_vergence_gaze_deg_median",
+    }
+)
+
 EYE_TRACE_SAMPLES = _contract(
     EYE_TRACE_SAMPLES_TABLE,
-    _BUNDLE_PROVENANCE + _standalone_projection_fields(EYE_TRACE_SAMPLES_TABLE),
+    _BUNDLE_PROVENANCE
+    + tuple(
+        item
+        for item in _standalone_projection_fields(EYE_TRACE_SAMPLES_TABLE)
+        if item.name not in EYE_TRACE_MEDIAN_FIELDS
+    ),
     primary_key=(
         "export_run_id",
         "recording_id",
@@ -339,6 +363,7 @@ __all__ = [
     "CORE_BEHAVIOR_TABLE_SPECS",
     "CORE_BEHAVIOR_TABLE_SPECS_V1",
     "CORE_MOTION_KINEMATICS_PROJECTION_FIELDS",
+    "EYE_TRACE_MEDIAN_FIELDS",
     "EYE_TRACE_SAMPLES",
     "EYE_TRACE_CAPABILITY",
     "KINEMATICS_SAMPLES_CAPABILITY",

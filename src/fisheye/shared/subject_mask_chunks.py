@@ -9,11 +9,42 @@ from __future__ import annotations
 
 SUBJECT_MASK_STORAGE_ROW_CHUNK = 16
 DEFAULT_MASK_PROBS_SHARD_ROIS = 2048
+# Raw probability layout policies accepted by inference and its launchers.
+# ``published_core_layout_v1`` (owned by fisheye.shared.zarr.subject_mask_storage)
+# takes no chunk/shard numbers; the explicit policy keeps the row arguments.
+MASK_PROBS_LAYOUT_EXPLICIT = "explicit_chunk_shard_rows_v1"
+MASK_PROBS_LAYOUT_PUBLISHED = "published_core_layout_v1"
+# Refined dense-mask (finalizer) layout policies. The explicit policy keeps the
+# --dense-mask-row-chunk argument (historical drafts); the published policy
+# takes every chunk/shard number of the publishable refined arrays from
+# fisheye.shared.zarr.subject_mask_storage and divides workers on its shards.
+REFINED_MASKS_LAYOUT_EXPLICIT = "explicit_dense_row_chunk_v1"
+REFINED_MASKS_LAYOUT_PUBLISHED = "published_core_layout_v1"
 REFINED_SUBJECT_MASK_STORAGE_ROW_CHUNK = 128
 REFINED_SUBJECT_MASK_BITPACKED_ROW_CHUNK = 512
 REFINED_SUBJECT_MASK_BITPACKED_COMPONENT_CHUNK = 4
 SUBJECT_MASK_METRIC_ROW_CHUNK = 256
 REFINED_SUBJECT_MASK_DASK_CHUNK_ALIGNMENT = "refined_subject_mask_metric_row_chunk"
+
+
+def whole_array_row_shards(
+    chunks: tuple[int, ...] | list[int], total_rows: int
+) -> tuple[int, ...]:
+    """Return a shard shape that holds every row of a row-chunked array.
+
+    The inner chunks (the read and edit unit) are unchanged; the array is
+    stored as one shard object instead of one file per row chunk. A
+    whole-array write encodes it once. A later row edit re-encodes the touched
+    inner chunk and rewrites that one object, so concurrent writers must not
+    share such an array.
+    """
+
+    inner = tuple(int(value) for value in chunks)
+    if not inner or inner[0] <= 0:
+        raise ValueError(f"chunks must have a positive row chunk; got {chunks!r}.")
+    rows = max(1, int(total_rows))
+    outer_rows = ((rows + inner[0] - 1) // inner[0]) * inner[0]
+    return (int(outer_rows), *inner[1:])
 
 
 def _clamp_positive_chunk(preferred: int, total: int) -> int:

@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
+import multiprocessing
 import os
 import sys
 import time
@@ -16,19 +17,32 @@ from dataclasses import field
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 from uuid import uuid4
 
 import cv2
 import numpy as np
 import zarr
 
+from ..shared.subject_mask_worker_pool import (
+    SUBJECT_MASK_WORKER_START_METHOD,
+    initialize_subject_mask_worker,
+    subject_mask_worker_process_context,
+)
 from ..shared.crop_row_rebase import (
     DIRECT_SAME_CROP_MAPPING_MODE,
     CropRowSelection,
     resolve_crop_row_rebase,
 )
 from ..shared.detect_reason_codec import read_reason_labels, write_reason_columns
+from ..shared.zarr.refined_keypoint_manifest import (
+    refined_keypoint_source_bindings_from_manifest,
+)
+from ..pose.schema import (
+    canonicalize_keypoint_label,
+    resolve_keypoint_labels_from_attrs,
+    resolve_required_keypoint_indices,
+)
 from ..shared.json_safety import json_attr_safe
 from ..shared.keypoint_success_authority import (
     resolve_keypoint_success_array,
@@ -62,8 +76,10 @@ from ..shared.proof_verification import (
     restart_proof_verification,
 )
 from ..shared.row_lineage import (
+    ROW_LINEAGE_ARRAYS,
     copy_row_lineage_arrays_from_sources,
     stamp_row_identity_mode,
+    validate_row_lineage_array,
 )
 from ..shared.refined_subject_mask_mutation import (
     resolve_mutable_refined_subject_mask_run,
@@ -83,10 +99,13 @@ from ..shared.mask_store import (
 )
 from ..shared.mask_fingerprint import mask_row_fingerprint
 from ..shared.subject_mask_chunks import (
+    REFINED_MASKS_LAYOUT_EXPLICIT,
+    REFINED_MASKS_LAYOUT_PUBLISHED,
     refined_subject_mask_bitpacked_chunks,
     refined_subject_mask_metric_row_chunk,
     refined_subject_mask_storage_row_chunk,
     refined_subject_mask_storage_chunks,
+    whole_array_row_shards,
 )
 from ..shared.subject_mask_component_support import (
     COMPONENT_AREA_SUPPORT_DERIVATION_METHOD,
@@ -114,6 +133,10 @@ from ..shared.subject_mask_attempt import (
     validate_subject_mask_scientific_identity,
 )
 from ..shared.zarr.manifest_digest import canonical_json_bytes, canonical_json_sha256
+from ..shared.zarr.subject_mask_storage import (
+    create_published_layout_subject_mask_array,
+    published_subject_mask_array_layout,
+)
 from ..shared.zarr.subject_mask_validation_receipt import (
     SUBJECT_MASK_ARRAY_UNIT_DIGEST_ALGORITHM,
     subject_mask_array_unit_document,
@@ -196,7 +219,10 @@ from ..shared.zarr.subject_mask_schema import (
 )
 from .subject_eye_assignment import (
     EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+    EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
     EyesUnionAssignmentResult,
+    assign_eyes_union_components_to_lr,
     assign_eyes_union_to_lr,
     reconcile_keypoint_mask_row_identity,
 )
@@ -867,6 +893,9 @@ class _EyeAssignmentContext:
     keypoint_source_kind: str
     row_identity_summary: Mapping[str, object]
     canonical_coordinate_surfaces: BoundKeypointCoordinateSurfaces | None = None
+    assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
+    swim_bladder_keypoint_index: int | None = None
+    swim_bladder_keypoint_unavailable_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1771,9 +1800,25 @@ class _TimingRecorder:
 
 
 def _initialize_subject_mask_cpu_worker() -> None:
-    """Keep each process worker from creating its own OpenCV thread pool."""
+    """Keep each process worker to one OpenCV and one Zarr thread."""
 
-    cv2.setNumThreads(1)
+    initialize_subject_mask_worker()
+
+
+_SUBJECT_MASK_WORKER_START_METHOD = SUBJECT_MASK_WORKER_START_METHOD
+
+
+def _subject_mask_worker_process_context() -> multiprocessing.context.BaseContext:
+    """Start shard workers as fresh interpreters, never by forking the driver.
+
+    The driver has already opened Zarr stores (an event-loop thread plus codec
+    and OpenCV thread pools) by the time it creates the pool. A forked child
+    inherits whatever locks those threads held at the instant of the fork and
+    no thread to release them, so it can block forever on its first Zarr read.
+    Observed 2026-12-19: 16 forked workers idle in a futex wait for an hour.
+    """
+
+    return subject_mask_worker_process_context()
 
 
 @contextmanager
@@ -2277,7 +2322,9 @@ def _source_payload_for_assigned_eye_component(
         "source_crop_run": source.crop_run,
         "derived_component": str(component_name),
         "derived_from_component": _RAW_EYE_UNION_COMPONENT,
-        "assignment_method": EYES_UNION_ASSIGNMENT_METHOD,
+        "assignment_method": str(
+            assignment_summary.get("assignment_method") or EYES_UNION_ASSIGNMENT_METHOD
+        ),
         "assignment_summary": dict(_json_safe(dict(assignment_summary))),
         "assignment_keypoint_run": str(keypoint_run_name),
         "assignment_keypoint_group": str(keypoint_group_name),
@@ -2289,6 +2336,14 @@ def _source_payload_for_assigned_eye_component(
         "source_surface_kind": union_batch.source_surface_kind,
         **source.source_crop_snapshot,
     }
+    # Only non-default assignment methods record parameters, so default
+    # payloads (and the scientific-identity digest built from them) are
+    # unchanged.
+    assignment_parameters = assignment_summary.get("assignment_parameters")
+    if assignment_parameters is not None:
+        payload["assignment_parameters"] = dict(
+            _json_safe(dict(assignment_parameters))
+        )
     label_schema_id = source.group.attrs.get("label_schema_id")
     if label_schema_id is not None:
         payload["source_label_schema_id"] = str(label_schema_id)
@@ -2536,7 +2591,96 @@ def _require_exact_canonical_assignment_compatibility(
         )
 
 
+def _normalize_eye_assignment_method(value: object) -> str:
+    method = str(value or EYES_UNION_ASSIGNMENT_METHOD)
+    if method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            f"eye_assignment_method must be one of {EYES_UNION_ASSIGNMENT_METHODS}; "
+            f"got {value!r}."
+        )
+    return method
+
+
+def _resolve_optional_swim_bladder_keypoint_index(
+    kp_group: Any, keypoint_run_name: str
+) -> tuple[int | None, str | None]:
+    """Resolve the swim-bladder keypoint label for the midline axis fallback.
+
+    Used only by the component eye-assignment method, as the second midline
+    axis source for rows whose union is one merged blob and whose finalized
+    swim-bladder mask is empty.  Returns ``(index, None)`` or, when the
+    keypoint run has no usable swim-bladder label, ``(None, reason)``; the
+    reason is recorded in the assignment summary and the affected rows carry
+    the ``midline_axis_eye_keypoint_pair`` tag.  Only an absent run, an absent
+    ``keypoints_roi``, absent labels or an absent ``swim_bladder`` label falls
+    back; parsing errors propagate.
+    """
+
+    if kp_group is None:
+        return None, "assignment_keypoint_run_unavailable"
+    keypoints_roi = kp_group.get("keypoints_roi")
+    if keypoints_roi is None or len(getattr(keypoints_roi, "shape", ())) < 2:
+        return None, "keypoints_roi_unavailable"
+    keypoint_count = int(keypoints_roi.shape[1])
+    source_bindings = kp_group.attrs.get("source_bindings")
+    # Parsing errors (a malformed digest-bound manifest, a label/count
+    # mismatch) propagate; only an absent swim_bladder label falls back.
+    labels = (
+        refined_keypoint_source_bindings_from_manifest(source_bindings).skeleton_semantics[
+            "keypoint_labels"
+        ]
+        if isinstance(source_bindings, Mapping)
+        else resolve_keypoint_labels_from_attrs(
+            kp_group.attrs, keypoint_count=keypoint_count
+        )
+    )
+    if not labels:
+        return None, "keypoint_labels_unavailable"
+    if "swim_bladder" not in {canonicalize_keypoint_label(label) for label in labels}:
+        return None, "swim_bladder_keypoint_label_absent"
+    resolved = resolve_required_keypoint_indices(
+        labels, ("swim_bladder",), keypoint_count=keypoint_count
+    )
+    return int(resolved["swim_bladder"]), None
+
+
 def _resolve_eye_assignment_context(
+    root: zarr.Group,
+    source: SourceSubjectMaskRun,
+    *,
+    assignment_keypoint_group: Optional[str] = None,
+    assignment_keypoints_run: Optional[str] = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+) -> _EyeAssignmentContext:
+    context = _resolve_eye_assignment_keypoint_context(
+        root,
+        source,
+        assignment_keypoint_group=assignment_keypoint_group,
+        assignment_keypoints_run=assignment_keypoints_run,
+    )
+    method = _normalize_eye_assignment_method(eye_assignment_method)
+    if method == EYES_UNION_ASSIGNMENT_METHOD:
+        return context
+    try:
+        kp_group = (
+            context.canonical_coordinate_surfaces.context._run_group
+            if context.canonical_coordinate_surfaces is not None
+            else root[context.keypoint_group_name][context.keypoint_run_name]
+        )
+    except KeyError:
+        kp_group = None
+    bladder_index, unavailable_reason = _resolve_optional_swim_bladder_keypoint_index(
+        kp_group, context.keypoint_run_name
+    )
+    return replace(
+        context,
+        assignment_method=method,
+        swim_bladder_keypoint_index=bladder_index,
+        swim_bladder_keypoint_unavailable_reason=unavailable_reason,
+    )
+
+
+def _resolve_eye_assignment_keypoint_context(
     root: zarr.Group,
     source: SourceSubjectMaskRun,
     *,
@@ -2653,6 +2797,7 @@ def _assign_finalized_eyes_union_rows(
     component_area_support_profile: (
         SubjectMaskComponentAreaSupportProfile | None
     ) = None,
+    swim_bladder_batch: _FinalizedComponentBatch | None = None,
 ) -> _EyeAssignmentChunk:
     minimum_area_by_name = (
         {
@@ -2665,17 +2810,39 @@ def _assign_finalized_eyes_union_rows(
         if component_area_support_profile is not None
         else None
     )
-    assignment = assign_eyes_union_to_lr(
-        np.asarray(union_batch.masks, dtype=np.uint8),
-        keypoints_roi=np.asarray(
-            context.keypoints_roi[int(start_row) : int(stop_row)], dtype=np.float32
-        ),
-        keypoint_success=np.asarray(
-            context.keypoint_success[int(start_row) : int(stop_row)], dtype=bool
-        ),
-        eye_keypoint_indices=context.eye_keypoint_indices,
-        minimum_component_area_px_by_name=minimum_area_by_name,
-    )
+    if context.assignment_method == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD:
+        # The finalized swim-bladder rows of this same chunk (when the run
+        # outputs swim_bladder) give the keypoint-free midline axis.
+        assignment = assign_eyes_union_components_to_lr(
+            np.asarray(union_batch.masks, dtype=np.uint8),
+            keypoints_roi=np.asarray(
+                context.keypoints_roi[int(start_row) : int(stop_row)],
+                dtype=np.float32,
+            ),
+            keypoint_success=np.asarray(
+                context.keypoint_success[int(start_row) : int(stop_row)], dtype=bool
+            ),
+            eye_keypoint_indices=context.eye_keypoint_indices,
+            swim_bladder_masks=(
+                np.asarray(swim_bladder_batch.masks, dtype=np.uint8)
+                if swim_bladder_batch is not None
+                else None
+            ),
+            swim_bladder_keypoint_index=context.swim_bladder_keypoint_index,
+            minimum_component_area_px_by_name=minimum_area_by_name,
+        )
+    else:
+        assignment = assign_eyes_union_to_lr(
+            np.asarray(union_batch.masks, dtype=np.uint8),
+            keypoints_roi=np.asarray(
+                context.keypoints_roi[int(start_row) : int(stop_row)], dtype=np.float32
+            ),
+            keypoint_success=np.asarray(
+                context.keypoint_success[int(start_row) : int(stop_row)], dtype=bool
+            ),
+            eye_keypoint_indices=context.eye_keypoint_indices,
+            minimum_component_area_px_by_name=minimum_area_by_name,
+        )
     summary = dict(assignment.summary)
     summary["keypoint_run"] = context.keypoint_run_name
     summary["keypoint_group"] = context.keypoint_group_name
@@ -2686,6 +2853,10 @@ def _assign_finalized_eyes_union_rows(
         context.row_identity_summary.get("row_identity_check", "unknown")
     )
     summary["assignment_keypoint_contract"] = ASSIGNMENT_KEYPOINT_CONTRACT_VALUE
+    if context.assignment_method == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD:
+        summary["swim_bladder_keypoint_unavailable_reason"] = (
+            context.swim_bladder_keypoint_unavailable_reason
+        )
 
     reason_labels_by_component: dict[str, np.ndarray] = {}
     masks: dict[str, np.ndarray] = {}
@@ -2726,10 +2897,18 @@ def _assign_finalized_eyes_union_rows(
 def _merge_assignment_summary(
     target: dict[str, object], chunk_summary: Mapping[str, object]
 ) -> dict[str, object]:
+    chunk_method = str(
+        chunk_summary.get("assignment_method") or EYES_UNION_ASSIGNMENT_METHOD
+    )
+    if target and str(target.get("assignment_method")) != chunk_method:
+        raise RuntimeError(
+            "Eye-assignment chunks disagree on assignment_method: "
+            f"{target.get('assignment_method')!r} != {chunk_method!r}."
+        )
     if not target:
         target.update(
             {
-                "assignment_method": EYES_UNION_ASSIGNMENT_METHOD,
+                "assignment_method": chunk_method,
                 "total_rows": 0,
                 "assigned_rows": 0,
                 "assigned_needs_review_rows": 0,
@@ -2776,6 +2955,36 @@ def _merge_assignment_summary(
     target["below_model_supported_area_rows_by_component"] = (
         component_support_counts
     )
+    # Keys emitted only by the component assignment method; absent for the
+    # keypoint-distance method, so its merged summary is unchanged.
+    if "assignment_parameters" in chunk_summary:
+        parameters = dict(_json_safe(dict(chunk_summary["assignment_parameters"])))
+        existing = target.setdefault("assignment_parameters", parameters)
+        if existing != parameters:
+            raise RuntimeError("Eye-assignment chunks disagree on assignment_parameters.")
+        for key in (
+            "swim_bladder_masks_supplied",
+            "swim_bladder_keypoint_index",
+            "swim_bladder_keypoint_unavailable_reason",
+        ):
+            value = chunk_summary.get(key)
+            if key in target and target[key] != value:
+                raise RuntimeError(f"Eye-assignment chunks disagree on {key}.")
+            target[key] = value
+    for key in ("split_mode_rows", "midline_axis_source_rows"):
+        if key not in chunk_summary:
+            continue
+        merged = dict(target.get(key) or {})
+        for item_key, item_value in dict(chunk_summary.get(key) or {}).items():
+            merged[str(item_key)] = int(merged.get(str(item_key), 0)) + int(item_value)
+        target[key] = merged
+    for key in (
+        "label_geometry_disagree_rows",
+        "small_component_kept_whole_rows",
+        "ambiguous_component_naming_rows",
+    ):
+        if key in chunk_summary:
+            target[key] = int(target.get(key) or 0) + int(chunk_summary.get(key) or 0)
     return target
 
 
@@ -2952,6 +3161,275 @@ def _row_chunk_shards(
     return shards
 
 
+_REFINED_PUBLISHABLE_KIND = "refined_dense_core"
+_DENSE_MASK_LAYOUTS = (REFINED_MASKS_LAYOUT_EXPLICIT, REFINED_MASKS_LAYOUT_PUBLISHED)
+_PUBLISHED_BAND_CHUNK_ALIGNMENT = "published_masks_roi_shard_band"
+# Row-lineage arrays that are also publishable refined core arrays. Under the
+# published layout they are created by the layout owner, never by the generic
+# lineage copy (which inherits the source's chunking).
+_PUBLISHABLE_REFINED_LINEAGE_ARRAYS = ("source_crop_row_ids", "instance_key")
+
+
+def _normalize_dense_mask_layout(value: object) -> str:
+    layout = str(value or REFINED_MASKS_LAYOUT_EXPLICIT).strip()
+    if layout not in _DENSE_MASK_LAYOUTS:
+        raise ValueError(
+            f"dense_mask_layout must be one of {_DENSE_MASK_LAYOUTS}; got {layout!r}."
+        )
+    return layout
+
+
+def _published_refined_array_plan(
+    path: str,
+    *,
+    total_rows: int,
+    component_count: int,
+    height: int,
+    width: int,
+) -> Any:
+    _contract, plan = published_subject_mask_array_layout(
+        _REFINED_PUBLISHABLE_KIND,
+        path,
+        n_rois=int(total_rows),
+        n_channels=int(component_count),
+        roi_height=int(height),
+        roi_width=int(width),
+    )
+    return plan
+
+
+def _published_dense_mask_band_rows(
+    *,
+    total_rows: int,
+    component_count: int,
+    height: int,
+    width: int,
+) -> int:
+    """Rows of one published ``masks_roi`` shard: the unit a worker owns."""
+
+    plan = _published_refined_array_plan(
+        "masks_roi",
+        total_rows=total_rows,
+        component_count=component_count,
+        height=height,
+        width=width,
+    )
+    unit = plan.shard_shape or plan.chunk_shape
+    if unit is None:
+        raise ValueError("Published masks_roi layout has no row unit.")
+    return int(unit[0])
+
+
+def _create_published_refined_array(
+    group: zarr.Group,
+    name: str,
+    *,
+    path: str,
+    total_rows: int,
+    component_count: int,
+    height: int,
+    width: int,
+    data: np.ndarray | None = None,
+) -> Any:
+    """Create one publishable refined array from the layout owner's definition."""
+
+    array = create_published_layout_subject_mask_array(
+        group,
+        name,
+        kind=_REFINED_PUBLISHABLE_KIND,
+        path=path,
+        n_rois=int(total_rows),
+        n_channels=int(component_count),
+        roi_height=int(height),
+        roi_width=int(width),
+        overwrite=True,
+    )
+    if data is not None:
+        values = np.asarray(data)
+        if tuple(values.shape) != tuple(int(v) for v in array.shape):
+            raise ValueError(
+                f"{path} values have shape {values.shape}, expected {array.shape}."
+            )
+        array[...] = values.astype(array.dtype, copy=False)
+    return array
+
+
+def _band_aligned_row_chunks(
+    total_rows: int, band_rows: int, sub_rows: int
+) -> list[tuple[int, int]]:
+    """Compute chunks that never cross a published shard band boundary."""
+
+    total = max(0, int(total_rows))
+    band = max(1, int(band_rows))
+    size = max(1, int(sub_rows))
+    chunks: list[tuple[int, int]] = []
+    for band_start in range(0, total, band):
+        band_stop = min(total, band_start + band)
+        for start in range(band_start, band_stop, size):
+            chunks.append((start, min(band_stop, start + size)))
+    return chunks
+
+
+def _band_aligned_chunk_shards(
+    chunk_ranges: Sequence[tuple[int, int]],
+    *,
+    band_rows: int,
+    num_workers: Optional[int],
+) -> list[list[tuple[int, int, int]]]:
+    """Give each worker whole, contiguous shard bands (and all their chunks)."""
+
+    band = max(1, int(band_rows))
+    bands: list[list[tuple[int, int, int]]] = []
+    for chunk_index, (start_row, stop_row) in enumerate(chunk_ranges):
+        start, stop = int(start_row), int(stop_row)
+        band_index = start // band
+        if stop <= start or (stop - 1) // band != band_index:
+            raise ValueError(
+                f"Finalizer chunk {start}:{stop} crosses a {band}-row shard band."
+            )
+        if not bands or int(bands[-1][0][1]) // band != band_index:
+            bands.append([])
+        bands[-1].append((int(chunk_index), start, stop))
+    if not bands:
+        return []
+    requested = int(num_workers) if num_workers is not None else (os.cpu_count() or 1)
+    worker_count = max(1, min(int(requested), len(bands)))
+    shards: list[list[tuple[int, int, int]]] = []
+    for shard_index in range(worker_count):
+        lo = (len(bands) * shard_index) // worker_count
+        hi = (len(bands) * (shard_index + 1)) // worker_count
+        shard = [spec for band_specs in bands[lo:hi] for spec in band_specs]
+        if shard:
+            shards.append(shard)
+    return shards
+
+
+def _published_worker_partition_summary(
+    chunk_ranges: Sequence[tuple[int, int]],
+    *,
+    band_rows: int,
+    requested_workers: Optional[int],
+    execution_backend: str,
+) -> dict[str, object]:
+    """Requested and effective worker partitioning (Dask/Zarr write rule)."""
+
+    if execution_backend == _PROCESS_SHARD_EXECUTION_BACKEND:
+        shards = _band_aligned_chunk_shards(
+            chunk_ranges, band_rows=band_rows, num_workers=requested_workers
+        )
+    else:
+        shards = [
+            [(index, int(start), int(stop)) for index, (start, stop) in enumerate(chunk_ranges)]
+        ] if chunk_ranges else []
+    band_count = len({int(start) // int(band_rows) for start, _stop in chunk_ranges})
+    return {
+        "write_unit": "whole_masks_roi_shard_band",
+        "band_rows": int(band_rows),
+        "band_count": int(band_count),
+        "requested_worker_count": (
+            int(requested_workers) if requested_workers is not None else None
+        ),
+        "effective_worker_count": int(len(shards)),
+        "worker_row_ranges": [
+            [int(shard[0][1]), int(shard[-1][2])] for shard in shards
+        ],
+        "worker_band_counts": [
+            len({int(spec[1]) // int(band_rows) for spec in shard}) for shard in shards
+        ],
+    }
+
+
+class _DenseMaskShardBand:
+    """One whole ``masks_roi`` shard band, buffered and written by one writer.
+
+    Compute chunks inside the band fill the buffer; the band is written once,
+    as whole shards, when its last chunk has finished, so the files a worker
+    writes are final files and no two workers ever touch the same shard.
+    """
+
+    def __init__(
+        self,
+        *,
+        start_row: int,
+        stop_row: int,
+        component_count: int,
+        height: int,
+        width: int,
+    ) -> None:
+        self.start_row = int(start_row)
+        self.stop_row = int(stop_row)
+        rows = self.stop_row - self.start_row
+        if rows <= 0:
+            raise ValueError("A dense-mask shard band must contain rows.")
+        self.values = np.zeros(
+            (rows, int(component_count), int(height), int(width)), dtype=np.uint8
+        )
+        self._written = np.zeros((rows, int(component_count)), dtype=bool)
+        self.chunk_results: list[dict[str, object]] = []
+
+    def put(self, row_slice: slice, component_idx: int, masks: np.ndarray) -> None:
+        lo = int(row_slice.start) - self.start_row
+        hi = int(row_slice.stop) - self.start_row
+        if lo < 0 or hi > self.values.shape[0] or hi <= lo:
+            raise ValueError(
+                f"Rows {row_slice.start}:{row_slice.stop} are outside the shard band "
+                f"{self.start_row}:{self.stop_row}."
+            )
+        self.values[lo:hi, int(component_idx)] = masks
+        self._written[lo:hi, int(component_idx)] = True
+
+    def flush(
+        self,
+        masks_array: Any,
+        *,
+        component_names: Sequence[str],
+    ) -> dict[str, dict[str, object]]:
+        """Write the band's whole shards and return its semantic receipt units."""
+
+        if not bool(np.all(self._written)):
+            missing = int(np.count_nonzero(~self._written))
+            raise RuntimeError(
+                f"Dense-mask shard band {self.start_row}:{self.stop_row} has "
+                f"{missing} unwritten row/component cells."
+            )
+        masks_array[self.start_row : self.stop_row] = self.values
+        common_metrics = _concatenate_common_metric_payloads(
+            [
+                dict(result.get("common_metrics_by_component") or {})
+                for result in self.chunk_results
+            ],
+            component_names=component_names,
+        )
+        return _refined_chunk_semantic_array_units(
+            component_names=component_names,
+            stacked_masks=self.values,
+            common_metrics_by_component=common_metrics,
+            start_row=self.start_row,
+            stop_row=self.stop_row,
+        )
+
+
+def _concatenate_common_metric_payloads(
+    payloads: Sequence[Mapping[str, Mapping[str, object]]],
+    *,
+    component_names: Sequence[str],
+) -> dict[str, dict[str, object]]:
+    merged: dict[str, dict[str, object]] = {}
+    for name in component_names:
+        per_chunk = [dict(dict(payload[str(name)])["spatial_metrics"]) for payload in payloads]
+        if not per_chunk:
+            raise RuntimeError(f"Shard band lacks common metrics for {name!r}.")
+        merged[str(name)] = {
+            "spatial_metrics": {
+                metric: np.concatenate(
+                    [np.asarray(chunk[metric]) for chunk in per_chunk], axis=0
+                )
+                for metric in per_chunk[0]
+            }
+        }
+    return merged
+
+
 def _create_filled_array(
     group: zarr.Group,
     name: str,
@@ -2960,15 +3438,57 @@ def _create_filled_array(
     dtype: object,
     chunks: Sequence[int],
     fill_value: object = 0,
+    shards: Sequence[int] | None = None,
 ) -> Any:
+    layout: dict[str, object] = {"chunks": tuple(int(dim) for dim in chunks)}
+    if shards is not None:
+        layout["shards"] = tuple(int(dim) for dim in shards)
     return group.create_array(
         name,
         shape=tuple(int(dim) for dim in shape),
         dtype=np.dtype(dtype),
-        chunks=tuple(int(dim) for dim in chunks),
         fill_value=fill_value,
         overwrite=True,
+        **layout,
     )
+
+
+def _published_draft_layout(run_group: zarr.Group) -> bool:
+    """Whether this refined draft declares the published layout.
+
+    The run shell stamps ``dense_mask_layout`` before any array is written, so
+    the driver and the postcompute entry (which reopens the run) agree.
+    """
+
+    return str(run_group.attrs.get("dense_mask_layout") or "") == (
+        REFINED_MASKS_LAYOUT_PUBLISHED
+    )
+
+
+def _draft_row_shards(
+    run_group: zarr.Group, chunks: Sequence[int], total_rows: int
+) -> tuple[int, ...] | None:
+    """One shard per non-publishable draft array under the published layout.
+
+    These arrays are written once, whole, by the driver; the inner chunk (the
+    edit unit) is the historical chunk. Explicit-layout drafts are unchanged.
+    """
+
+    if not _published_draft_layout(run_group):
+        return None
+    return whole_array_row_shards(tuple(int(dim) for dim in chunks), total_rows)
+
+
+def _draft_array_layout(
+    run_group: zarr.Group, chunks: Sequence[int], total_rows: int
+) -> dict[str, object]:
+    """``create_array`` chunk (and, when published, shard) keyword arguments."""
+
+    layout: dict[str, object] = {"chunks": tuple(int(dim) for dim in chunks)}
+    shards = _draft_row_shards(run_group, chunks, total_rows)
+    if shards is not None:
+        layout["shards"] = shards
+    return layout
 
 
 def _common_derived_metric_row_chunk(total_rows: int) -> int:
@@ -3016,8 +3536,14 @@ def _source_lineage_map(source: SourceSubjectMaskRun) -> dict[str, object | None
 def _copy_exact_canonical_source_arrays(
     run_group: zarr.Group,
     source: SourceSubjectMaskRun,
+    *,
+    published_array: Callable[..., Any] | None = None,
 ) -> None:
-    """Copy the exact canonical raw selection without introducing legacy aliases."""
+    """Copy the exact canonical raw selection without introducing legacy aliases.
+
+    ``published_array(group, name, path, values)`` creates the publishable
+    arrays in the published layout (every path but the derived frame offsets).
+    """
 
     for name in _CANONICAL_REFINED_SOURCE_ARRAYS:
         source_array = source.group.get(name)
@@ -3026,6 +3552,9 @@ def _copy_exact_canonical_source_arrays(
                 f"subject_mask_runs/{source.run_name} is canonical but lacks required {name}."
             )
         values = np.asarray(source_array[:])
+        if published_array is not None and name != "frame_row_offsets":
+            published_array(run_group, name, name, values)
+            continue
         chunks = getattr(source_array, "chunks", None)
         kwargs: dict[str, object] = {}
         if chunks and values.ndim:
@@ -3068,12 +3597,17 @@ def _create_component_shell(
     )
     derived_metric_chunks = (_common_derived_metric_row_chunk(total_rows),)
     live_metric_chunks = (refined_subject_mask_metric_row_chunk(total_rows),)
+    # Driver-written derived arrays; the live edit/audit arrays keep chunks.
+    derived_metric_shards = _draft_row_shards(
+        run_group, derived_metric_chunks, total_rows
+    )
     _create_filled_array(
         component_group,
         "mask_present",
         shape=(total_rows,),
         dtype=bool,
         chunks=derived_metric_chunks,
+        shards=derived_metric_shards,
     )
     _create_filled_array(
         component_group,
@@ -3081,6 +3615,7 @@ def _create_component_shell(
         shape=(total_rows,),
         dtype=np.float32,
         chunks=derived_metric_chunks,
+        shards=derived_metric_shards,
     )
     _create_filled_array(
         component_group,
@@ -3098,6 +3633,7 @@ def _create_component_shell(
         shape=(total_rows,),
         dtype=np.uint64,
         chunks=derived_metric_chunks,
+        shards=derived_metric_shards,
     )
     _create_filled_array(
         component_group,
@@ -3170,6 +3706,7 @@ def _create_component_shell(
             shape=(total_rows,),
             dtype=dtype,
             chunks=derived_metric_chunks,
+            shards=derived_metric_shards,
         )
     for metric_name, dtype, fill_value in (
         ("sigma_noise", np.float32, np.nan),
@@ -3184,6 +3721,7 @@ def _create_component_shell(
             dtype=dtype,
             chunks=derived_metric_chunks,
             fill_value=fill_value,
+            shards=derived_metric_shards,
         )
     return component_group
 
@@ -3195,9 +3733,15 @@ def _create_finalization_metric_shell(
     metric_names: Sequence[str] = (),
     total_rows: int,
     write_policy: str = FINALIZATION_METRIC_WRITE_POLICY,
+    whole_array_shards: bool = False,
 ) -> None:
     metrics_group = component_group.require_group("finalization_metrics")
     metric_chunks = (max(1, min(int(FINALIZATION_METRIC_ROW_CHUNK), int(total_rows))),)
+    metric_shards = (
+        whole_array_row_shards(metric_chunks, total_rows)
+        if whole_array_shards
+        else None
+    )
     names_source = metric_names or (batch.metrics if batch is not None else ())
     names = sorted(str(name) for name in names_source)
     for metric_name in names:
@@ -3208,6 +3752,7 @@ def _create_finalization_metric_shell(
                 shape=(total_rows,),
                 dtype=np.float32,
                 chunks=metric_chunks,
+                shards=metric_shards,
             )
     if "quality_code" not in metrics_group:
         _create_filled_array(
@@ -3216,6 +3761,7 @@ def _create_finalization_metric_shell(
             shape=(total_rows,),
             dtype=np.int16,
             chunks=metric_chunks,
+            shards=metric_shards,
         )
     if "quality_score" not in metrics_group:
         _create_filled_array(
@@ -3224,6 +3770,7 @@ def _create_finalization_metric_shell(
             shape=(total_rows,),
             dtype=np.float32,
             chunks=metric_chunks,
+            shards=metric_shards,
         )
     metrics_group.attrs["schema_id"] = (
         "refined_subject_component_finalization_metrics_v1"
@@ -3310,6 +3857,7 @@ def _create_refined_run_shell(
     publication_owner: str | None = None,
     selector_eligible: bool = True,
     editable_draft: bool = False,
+    dense_mask_layout: str = REFINED_MASKS_LAYOUT_EXPLICIT,
 ) -> zarr.Group:
     total_rows = int(source.masks_roi.shape[0])
     height = int(source.masks_roi.shape[2])
@@ -3321,10 +3869,35 @@ def _create_refined_run_shell(
         dense_mask_row_chunk,
     )
     component_names = tuple(str(name) for name in component_names)
+    published_layout = (
+        _normalize_dense_mask_layout(dense_mask_layout)
+        == REFINED_MASKS_LAYOUT_PUBLISHED
+    )
+    if published_layout and (create_bitpacked_masks or not create_dense_masks):
+        raise ValueError("The published refined layout requires dense masks_roi.")
+
+    def _published(
+        group: zarr.Group, name: str, path: str, data: np.ndarray | None = None
+    ) -> Any:
+        return _create_published_refined_array(
+            group,
+            name,
+            path=path,
+            total_rows=total_rows,
+            component_count=len(component_names),
+            height=height,
+            width=width,
+            data=data,
+        )
+
     created = _utc_now()
     future_canonical = bool(source.canonical_coordinates)
 
     run_group = refined_parent.create_group(target_run)
+    if published_layout:
+        # Declared before any array is written; every draft writer (including
+        # the postcompute entry that reopens the run) reads it.
+        run_group.attrs["dense_mask_layout"] = REFINED_MASKS_LAYOUT_PUBLISHED
     # Production-proof worker outputs are immutable drafts.  They cannot be
     # selected independently of the recording-level raw/refined/quality
     # bundle that later validates their cross-stage bindings.
@@ -3346,13 +3919,22 @@ def _create_refined_run_shell(
     if not future_canonical:
         if source.detection_source is None:
             raise ValueError("Legacy refined output requires source detection_source.")
+        detection_chunks = (refined_subject_mask_metric_row_chunk(total_rows),)
+        detection_shards = (
+            whole_array_row_shards(detection_chunks, total_rows)
+            if published_layout
+            else None
+        )
         run_group.create_array(
             "detection_source",
             data=np.asarray(source.detection_source[:], dtype=np.int8),
-            chunks=(refined_subject_mask_metric_row_chunk(total_rows),),
+            chunks=detection_chunks,
             overwrite=True,
+            **({"shards": detection_shards} if detection_shards else {}),
         )
-    if create_dense_masks:
+    if create_dense_masks and published_layout:
+        _published(run_group, "masks_roi", "masks_roi")
+    elif create_dense_masks:
         _create_filled_array(
             run_group,
             "masks_roi",
@@ -3373,11 +3955,19 @@ def _create_refined_run_shell(
                 "source_array": "chunk_finalizer_binary_masks",
             },
         )
-    run_group.create_array(
-        "available_channels",
-        data=np.ones((len(component_names),), dtype=bool),
-        overwrite=True,
-    )
+    if published_layout:
+        _published(
+            run_group,
+            "available_channels",
+            "available_channels",
+            np.ones((len(component_names),), dtype=bool),
+        )
+    else:
+        run_group.create_array(
+            "available_channels",
+            data=np.ones((len(component_names),), dtype=bool),
+            overwrite=True,
+        )
     _create_filled_array(
         run_group,
         "edit_applied",
@@ -3386,7 +3976,31 @@ def _create_refined_run_shell(
         chunks=_live_metric_chunks_2d(total_rows),
     )
     if future_canonical:
-        _copy_exact_canonical_source_arrays(run_group, source)
+        _copy_exact_canonical_source_arrays(
+            run_group,
+            source,
+            published_array=_published if published_layout else None,
+        )
+    elif published_layout:
+        lineage = _source_lineage_map(source)
+        copy_row_lineage_arrays_from_sources(
+            run_group,
+            lineage,
+            names=tuple(
+                name
+                for name in ROW_LINEAGE_ARRAYS
+                if name not in _PUBLISHABLE_REFINED_LINEAGE_ARRAYS
+            ),
+            total_rois=total_rows,
+            whole_array_shards=True,
+        )
+        for name in _PUBLISHABLE_REFINED_LINEAGE_ARRAYS:
+            source_array = lineage.get(name)
+            if source_array is None:
+                continue
+            values = np.asarray(source_array[:])  # type: ignore[index]
+            validate_row_lineage_array(name, values, total_rois=total_rows)
+            _published(run_group, name, name, values)
     else:
         copy_row_lineage_arrays_from_sources(
             run_group,
@@ -3395,53 +4009,69 @@ def _create_refined_run_shell(
         )
 
     metrics_group = run_group.require_group("metrics")
-    _create_filled_array(
-        metrics_group,
-        "mask_present",
-        shape=(total_rows, len(component_names)),
-        dtype=bool,
-        chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
-    )
-    _create_filled_array(
-        metrics_group,
-        "area_px",
-        shape=(total_rows, len(component_names)),
-        dtype=np.float32,
-        chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
-    )
-    _create_filled_array(
-        metrics_group,
-        "centroid_xy",
-        shape=(total_rows, len(component_names), 2),
-        dtype=np.float32,
-        chunks=_derived_metric_chunks_lastdim(total_rows, len(component_names), 2),
-        fill_value=np.nan,
-    )
-    _create_filled_array(
-        metrics_group,
-        "centroid_valid",
-        shape=(total_rows, len(component_names)),
-        dtype=bool,
-        chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
-    )
-    _create_filled_array(
-        metrics_group,
-        "bbox_xyxy",
-        shape=(total_rows, len(component_names), 4),
-        dtype=np.float32,
-        chunks=_derived_metric_chunks_lastdim(total_rows, len(component_names), 4),
-    )
-    _create_filled_array(
-        metrics_group,
-        "bbox_valid",
-        shape=(total_rows, len(component_names)),
-        dtype=bool,
-        chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
-    )
-    metrics_group.attrs["surface_role"] = "sealed_derived_analysis"
-    metrics_group.attrs["row_chunk"] = int(_common_derived_metric_row_chunk(total_rows))
-    metrics_group.attrs["component_chunk"] = int(len(component_names))
-    metrics_group.attrs["write_policy"] = COMMON_DERIVED_METRIC_WRITE_POLICY
+    if published_layout:
+        for metric_name in (
+            "mask_present",
+            "area_px",
+            "centroid_xy",
+            "centroid_valid",
+            "bbox_xyxy",
+            "bbox_valid",
+        ):
+            # The driver writes each complete metric array once; the layout
+            # owner's fill value replaces the historical NaN centroid fill.
+            _published(metrics_group, metric_name, f"metrics/{metric_name}")
+        metrics_group.attrs["surface_role"] = "sealed_derived_analysis"
+        metrics_group.attrs["layout_policy"] = REFINED_MASKS_LAYOUT_PUBLISHED
+        metrics_group.attrs["write_policy"] = COMMON_DERIVED_METRIC_WRITE_POLICY
+    else:
+        _create_filled_array(
+            metrics_group,
+            "mask_present",
+            shape=(total_rows, len(component_names)),
+            dtype=bool,
+            chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
+        )
+        _create_filled_array(
+            metrics_group,
+            "area_px",
+            shape=(total_rows, len(component_names)),
+            dtype=np.float32,
+            chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
+        )
+        _create_filled_array(
+            metrics_group,
+            "centroid_xy",
+            shape=(total_rows, len(component_names), 2),
+            dtype=np.float32,
+            chunks=_derived_metric_chunks_lastdim(total_rows, len(component_names), 2),
+            fill_value=np.nan,
+        )
+        _create_filled_array(
+            metrics_group,
+            "centroid_valid",
+            shape=(total_rows, len(component_names)),
+            dtype=bool,
+            chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
+        )
+        _create_filled_array(
+            metrics_group,
+            "bbox_xyxy",
+            shape=(total_rows, len(component_names), 4),
+            dtype=np.float32,
+            chunks=_derived_metric_chunks_lastdim(total_rows, len(component_names), 4),
+        )
+        _create_filled_array(
+            metrics_group,
+            "bbox_valid",
+            shape=(total_rows, len(component_names)),
+            dtype=bool,
+            chunks=_derived_metric_chunks_2d(total_rows, len(component_names)),
+        )
+        metrics_group.attrs["surface_role"] = "sealed_derived_analysis"
+        metrics_group.attrs["row_chunk"] = int(_common_derived_metric_row_chunk(total_rows))
+        metrics_group.attrs["component_chunk"] = int(len(component_names))
+        metrics_group.attrs["write_policy"] = COMMON_DERIVED_METRIC_WRITE_POLICY
 
     for component_name in component_names:
         _create_component_shell(
@@ -3608,6 +4238,15 @@ def _create_refined_run_shell(
             "collection_worker_index_plan": provenance_inputs.get(
                 "collection_worker_index_plan"
             ),
+            **{
+                key: provenance_inputs[key]
+                for key in (
+                    "dense_mask_layout",
+                    "dense_mask_storage_shards",
+                    "dense_mask_worker_partition",
+                )
+                if key in provenance_inputs
+            },
         },
         inputs=stage_inputs_payload,
     )
@@ -4117,10 +4756,17 @@ def _write_canonical_component_chunk(
     retain_source_seeds: bool = False,
     timing: Optional[_TimingRecorder] = None,
     chunk_timing: Optional[dict[str, object]] = None,
+    dense_mask_band: _DenseMaskShardBand | None = None,
 ) -> _CanonicalComponentChunkResult:
     masks_u8 = np.asarray(masks, dtype=np.uint8)
     source_u8 = np.asarray(source_masks, dtype=np.uint8)
-    if "masks_roi" in run_group:
+    if dense_mask_band is not None:
+        # Published layout: the band owner writes whole shards once.
+        with _timed_chunk_phase(
+            timing, chunk_timing, f"buffer_masks_roi_{component_name}"
+        ):
+            dense_mask_band.put(row_slice, int(component_idx), masks_u8)
+    elif "masks_roi" in run_group:
         with _timed_chunk_phase(
             timing, chunk_timing, f"write_masks_roi_{component_name}"
         ):
@@ -4612,14 +5258,14 @@ def _write_sharded_eye_geometry(
         geometry_group.create_array(
             "ellipse_params",
             data=ellipse_params[:, eye_idx, :],
-            chunks=(max(1, int(chunk_rois)), 5),
             overwrite=True,
+            **_draft_array_layout(run_group, (max(1, int(chunk_rois)), 5), total_rois),
         )
         geometry_group.create_array(
             "ellipse_success",
             data=ellipse_success[:, eye_idx],
-            chunks=(max(1, int(chunk_rois)),),
             overwrite=True,
+            **_draft_array_layout(run_group, (max(1, int(chunk_rois)),), total_rois),
         )
         if write_component_contours:
             pack = _merge_contour_packs(
@@ -4650,14 +5296,14 @@ def _write_sharded_eye_geometry(
     relation_metrics.create_array(
         "separation_px",
         data=separation_px,
-        chunks=(max(1, int(chunk_rois)),),
         overwrite=True,
+        **_draft_array_layout(run_group, (max(1, int(chunk_rois)),), total_rois),
     )
     relation_metrics.create_array(
         "separation_valid",
         data=separation_valid,
-        chunks=(max(1, int(chunk_rois)),),
         overwrite=True,
+        **_draft_array_layout(run_group, (max(1, int(chunk_rois)),), total_rois),
     )
 
     run_group.attrs["eye_geometry_schema_id"] = EYE_GEOMETRY_SCHEMA_ID
@@ -4775,6 +5421,7 @@ def _write_sharded_sampled_component_contours(
             source_mask_run=refined_run,
             source_mask_label_schema_id=source_label_schema,
             min_points=2,
+            whole_array_shard=_published_draft_layout(run_group),
         )
         payload = asdict(summary)
         payload["postcompute_backend"] = str(postcompute_backend)
@@ -4867,6 +5514,7 @@ def _write_sampled_component_contours_from_raw_shards(
             source_mask_run=refined_run,
             source_mask_label_schema_id=source_label_schema,
             min_points=2,
+            whole_array_shard=_published_draft_layout(run_group),
         )
         payload = asdict(summary)
         payload["postcompute_backend"] = str(postcompute_backend)
@@ -4926,6 +5574,7 @@ def _run_sharded_refined_subject_postcompute(
     else:
         with ProcessPoolExecutor(
             max_workers=worker_count,
+            mp_context=_subject_mask_worker_process_context(),
             initializer=_initialize_subject_mask_cpu_worker,
         ) as pool:
             futures = [
@@ -5752,6 +6401,7 @@ def _write_finalization_metrics_component(
         batch=source_batch,
         metric_names=tuple(str(name) for name in metric_arrays),
         total_rows=total_rows,
+        whole_array_shards=_published_draft_layout(run_group),
     )
     metrics_group = component_group["finalization_metrics"]
     for metric_name, values in metric_arrays.items():
@@ -5767,20 +6417,35 @@ def _write_finalization_metrics_component(
 def _refined_chunk_semantic_array_units(
     *,
     component_names: Sequence[str],
-    masks_by_component: Mapping[str, np.ndarray],
+    masks_by_component: Mapping[str, np.ndarray] | None = None,
     common_metrics_by_component: Mapping[str, Mapping[str, object]],
     start_row: int,
     stop_row: int,
+    stacked_masks: np.ndarray | None = None,
 ) -> dict[str, dict[str, object]]:
-    """Hash exact refined core rows while every component remains resident."""
+    """Hash exact refined core rows while every component remains resident.
+
+    ``stacked_masks`` (rows, components, H, W) may replace ``masks_by_component``
+    when the rows are already resident in ``masks_roi`` order (a shard band).
+    """
 
     names = tuple(str(name) for name in component_names)
-    if set(masks_by_component) != set(names) or set(common_metrics_by_component) != set(
-        names
+    if (masks_by_component is None) == (stacked_masks is None):
+        raise ValueError("Pass exactly one of masks_by_component or stacked_masks.")
+    if set(common_metrics_by_component) != set(names) or (
+        masks_by_component is not None and set(masks_by_component) != set(names)
     ):
         raise ValueError("Refined semantic evidence lacks one or more components.")
-    arrays: dict[str, np.ndarray] = {
-        "masks_roi": np.ascontiguousarray(
+    if stacked_masks is not None:
+        stacked = np.asarray(stacked_masks)
+        if stacked.dtype != np.dtype(np.uint8) or stacked.ndim != 4 or int(
+            stacked.shape[1]
+        ) != len(names):
+            raise ValueError("Stacked refined masks must be uint8 (R,C,H,W).")
+        masks_values = np.ascontiguousarray(stacked)
+    else:
+        assert masks_by_component is not None
+        masks_values = np.ascontiguousarray(
             np.stack(
                 [
                     np.asarray(masks_by_component[name], dtype=np.uint8)
@@ -5789,7 +6454,7 @@ def _refined_chunk_semantic_array_units(
                 axis=1,
             )
         )
-    }
+    arrays: dict[str, np.ndarray] = {"masks_roi": masks_values}
     for metric_name, dtype in (
         ("mask_present", np.dtype(bool)),
         ("area_px", np.dtype(np.float32)),
@@ -6142,6 +6807,7 @@ def _process_and_write_finalizer_chunk_open(
     component_area_support_profile: SubjectMaskComponentAreaSupportProfile | None,
     retain_source_seeds: bool,
     execution_backend: str = _PROCESS_SHARD_EXECUTION_BACKEND,
+    dense_mask_band: _DenseMaskShardBand | None = None,
 ) -> dict[str, object]:
     component_names = tuple(str(name) for name in component_names)
     component_to_index = {name: idx for idx, name in enumerate(component_names)}
@@ -6203,6 +6869,7 @@ def _process_and_write_finalizer_chunk_open(
             retain_source_seeds=retain_source_seeds,
             timing=timing,
             chunk_timing=chunk_timing,
+            dense_mask_band=dense_mask_band,
         )
         common_metrics_by_component[raw_component] = _common_metric_chunk_payload(
             write_result
@@ -6236,6 +6903,7 @@ def _process_and_write_finalizer_chunk_open(
             start_row=start_row,
             stop_row=stop_row,
             component_area_support_profile=component_area_support_profile,
+            swim_bladder_batch=chunk_batches.get("swim_bladder"),
         )
         elapsed = timing.add("eye_assignment", time.perf_counter() - phase_start)
         chunk_timing["eye_assignment_seconds"] = elapsed
@@ -6266,6 +6934,7 @@ def _process_and_write_finalizer_chunk_open(
                 retain_source_seeds=retain_source_seeds,
                 timing=timing,
                 chunk_timing=chunk_timing,
+                dense_mask_band=dense_mask_band,
             )
             common_metrics_by_component[component_name] = _common_metric_chunk_payload(
                 write_result
@@ -6286,14 +6955,20 @@ def _process_and_write_finalizer_chunk_open(
             _add_review_counts(review_counts, component_name, labels)
 
     chunk_timing["total_seconds"] = float(time.perf_counter() - chunk_start)
-    worker_semantic_array_units = _refined_chunk_semantic_array_units(
-        component_names=component_names,
-        masks_by_component=semantic_masks_by_component,
-        common_metrics_by_component=common_metrics_by_component,
-        start_row=int(start_row),
-        stop_row=int(stop_row),
+    # Under the published layout the receipt unit is the whole shard band; the
+    # band owner hashes it once the band is complete (see _DenseMaskShardBand).
+    worker_semantic_array_units = (
+        _refined_chunk_semantic_array_units(
+            component_names=component_names,
+            masks_by_component=semantic_masks_by_component,
+            common_metrics_by_component=common_metrics_by_component,
+            start_row=int(start_row),
+            stop_row=int(stop_row),
+        )
+        if dense_mask_band is None
+        else None
     )
-    return {
+    result: dict[str, object] = {
         "chunk_timing": chunk_timing,
         "phase_seconds": dict(timing.phase_seconds),
         "phase_counts": dict(timing.phase_counts),
@@ -6306,8 +6981,10 @@ def _process_and_write_finalizer_chunk_open(
             _json_safe(eyes_union_assignment_summary)
         ),
         "eye_geometry": eye_geometry_payload,
-        "worker_semantic_array_units": worker_semantic_array_units,
     }
+    if worker_semantic_array_units is not None:
+        result["worker_semantic_array_units"] = worker_semantic_array_units
+    return result
 
 
 def _process_and_write_finalizer_shard(
@@ -6334,6 +7011,8 @@ def _process_and_write_finalizer_shard(
     worker_count: int,
     progress_jsonl: Optional[str],
     progress_start_time: Optional[float],
+    published_band_rows: int | None = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> list[dict[str, object]]:
     root = open_zarr_root(zarr_path, mode="a")
     source, _collection = _load_subject_mask_source(
@@ -6391,9 +7070,12 @@ def _process_and_write_finalizer_shard(
             source,
             assignment_keypoint_group=assignment_keypoint_group,
             assignment_keypoints_run=assignment_keypoints_run,
+            eye_assignment_method=eye_assignment_method,
         )
 
     results: list[dict[str, object]] = []
+    masks_array = run_group["masks_roi"] if published_band_rows else None
+    band: _DenseMaskShardBand | None = None
     rows_completed_in_shard = 0
     shard_start = int(chunk_specs[0][1]) if chunk_specs else 0
     shard_stop = int(chunk_specs[-1][2]) if chunk_specs else 0
@@ -6402,6 +7084,15 @@ def _process_and_write_finalizer_shard(
     ):
         chunk_start = int(start_row)
         chunk_stop = int(stop_row)
+        if masks_array is not None:
+            band = _open_dense_mask_band(
+                band,
+                masks_array,
+                band_rows=int(published_band_rows or 0),
+                start_row=chunk_start,
+                stop_row=chunk_stop,
+                component_count=len(component_names),
+            )
         try:
             chunk_result = _process_and_write_finalizer_chunk_open(
                 source=source,
@@ -6416,7 +7107,16 @@ def _process_and_write_finalizer_shard(
                 component_area_support_profile=component_area_support_profile,
                 retain_source_seeds=retain_source_seeds,
                 execution_backend=_PROCESS_SHARD_EXECUTION_BACKEND,
+                dense_mask_band=band,
             )
+            if band is not None:
+                band = _close_dense_mask_band_if_complete(
+                    band,
+                    masks_array,
+                    chunk_result=chunk_result,
+                    stop_row=chunk_stop,
+                    component_names=component_names,
+                )
         except Exception as exc:
             progress.emit(
                 "process_shard_chunk_failed",
@@ -6452,7 +7152,73 @@ def _process_and_write_finalizer_shard(
             shard_rows_total=int(shard_stop - shard_start),
             duration_seconds=float(chunk_timing.get("total_seconds") or 0.0),
         )
+    if band is not None:
+        raise RuntimeError(
+            f"Worker shard ended inside dense-mask band {band.start_row}:{band.stop_row}."
+        )
     return results
+
+
+def _open_dense_mask_band(
+    band: _DenseMaskShardBand | None,
+    masks_array: Any,
+    *,
+    band_rows: int,
+    start_row: int,
+    stop_row: int,
+    component_count: int,
+) -> _DenseMaskShardBand:
+    """Return the band that owns rows ``start_row:stop_row`` (open it if new)."""
+
+    total_rows = int(masks_array.shape[0])
+    band_start = (int(start_row) // int(band_rows)) * int(band_rows)
+    band_stop = min(total_rows, band_start + int(band_rows))
+    if int(stop_row) > band_stop:
+        raise RuntimeError(f"Chunk {start_row}:{stop_row} crosses a shard band.")
+    if band is not None:
+        if band.start_row != band_start:
+            raise RuntimeError(
+                f"Dense-mask band {band.start_row}:{band.stop_row} was left incomplete."
+            )
+        return band
+    if int(start_row) != band_start:
+        raise RuntimeError(
+            f"Chunk {start_row}:{stop_row} does not start its shard band {band_start}."
+        )
+    return _DenseMaskShardBand(
+        start_row=band_start,
+        stop_row=band_stop,
+        component_count=int(component_count),
+        height=int(masks_array.shape[2]),
+        width=int(masks_array.shape[3]),
+    )
+
+
+def _close_dense_mask_band_if_complete(
+    band: _DenseMaskShardBand,
+    masks_array: Any,
+    *,
+    chunk_result: dict[str, object],
+    stop_row: int,
+    component_names: Sequence[str],
+) -> _DenseMaskShardBand | None:
+    """Record one chunk; on the band's last chunk write it and attach its units."""
+
+    band.chunk_results.append(chunk_result)
+    if int(stop_row) != band.stop_row:
+        return band
+    flush_start = time.perf_counter()
+    chunk_result["worker_semantic_array_units"] = band.flush(
+        masks_array, component_names=component_names
+    )
+    chunk_timing = chunk_result.get("chunk_timing")
+    if isinstance(chunk_timing, dict):
+        chunk_timing["write_masks_roi_shard_band_seconds"] = float(
+            time.perf_counter() - flush_start
+        )
+        chunk_timing["shard_band_start_row"] = int(band.start_row)
+        chunk_timing["shard_band_stop_row"] = int(band.stop_row)
+    return None
 
 
 def _compute_finalizer_process_shards(
@@ -6474,8 +7240,16 @@ def _compute_finalizer_process_shards(
     retain_source_seeds: bool,
     num_workers: Optional[int],
     progress: Optional[_ProgressJsonlReporter] = None,
+    published_band_rows: int | None = None,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> list[dict[str, object]]:
-    shards = _row_chunk_shards(chunk_ranges, num_workers=num_workers)
+    shards = (
+        _band_aligned_chunk_shards(
+            chunk_ranges, band_rows=int(published_band_rows), num_workers=num_workers
+        )
+        if published_band_rows
+        else _row_chunk_shards(chunk_ranges, num_workers=num_workers)
+    )
     if not shards:
         return []
     worker_count = len(shards)
@@ -6490,6 +7264,7 @@ def _compute_finalizer_process_shards(
     results: list[dict[str, object]] = []
     with ProcessPoolExecutor(
         max_workers=worker_count,
+        mp_context=_subject_mask_worker_process_context(),
         initializer=_initialize_subject_mask_cpu_worker,
     ) as executor:
         future_to_shard = {}
@@ -6543,6 +7318,8 @@ def _compute_finalizer_process_shards(
                     str(progress.path) if progress.path is not None else None
                 ),
                 progress_start_time=float(progress.start_time),
+                published_band_rows=published_band_rows,
+                eye_assignment_method=eye_assignment_method,
             )
             future_to_shard[future] = shard_payload
         completed = 0
@@ -6605,8 +7382,24 @@ def finalize_subject_mask_run(
     require_production_proof: bool = False,
     review_draft: bool = False,
     progress_jsonl: str | Path | None = None,
+    dense_mask_layout: str = REFINED_MASKS_LAYOUT_EXPLICIT,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> dict[str, object]:
-    """Finalize one subject-mask run into a canonical refined-subject run."""
+    """Finalize one subject-mask run into a canonical refined-subject run.
+
+    ``dense_mask_layout=published_core_layout_v1`` writes every publishable
+    refined core array (masks_roi, available_channels, the row-identity
+    lineage and metrics/*) in the published physical layout owned by
+    :mod:`fisheye.shared.zarr.subject_mask_storage`, and makes each worker own
+    whole masks_roi shard bands, so publication can copy the stored shards.
+
+    ``eye_assignment_method`` selects how ``eyes_union`` becomes eye_left /
+    eye_right: the default keypoint-distance split
+    (``subject_eyes_union_keypoint_assignment_v1``) or the component method
+    (``subject_eyes_union_component_assignment_v1``).  The selected method and
+    its parameters are recorded in the eye components' source payloads (part
+    of the scientific identity) and in ``eyes_union_assignment_summary``.
+    """
 
     if bool(assignment_keypoint_group) != bool(assignment_keypoints_run):
         raise ValueError(
@@ -6629,6 +7422,22 @@ def finalize_subject_mask_run(
             "dense_bitpacked_and_rle so masks_roi remains the authoritative edit surface."
         )
     direct_bitpacked_output = mask_storage in _MASK_STORAGES_DIRECT_BITPACKED
+    dense_mask_layout = _normalize_dense_mask_layout(dense_mask_layout)
+    if dense_mask_layout == REFINED_MASKS_LAYOUT_PUBLISHED:
+        if dense_mask_row_chunk is not None:
+            raise ValueError(
+                "dense_mask_layout=published_core_layout_v1 takes its chunk and shard "
+                "rows from the published layout; do not pass dense_mask_row_chunk."
+            )
+        if direct_bitpacked_output or mask_storage in _MASK_STORAGES_REMOVE_DENSE:
+            raise ValueError(
+                "The published refined layout requires dense masks_roi output."
+            )
+        if retain_source_seeds:
+            raise ValueError(
+                "The published refined layout does not cover source_seed_masks_roi; "
+                "omit retain_source_seeds."
+            )
     mask_rle_validation_mode = str(mask_rle_validation_mode).strip().lower()
     if mask_rle_validation_mode not in _MASK_RLE_VALIDATION_MODES:
         raise ValueError(
@@ -6728,9 +7537,38 @@ def finalize_subject_mask_run(
             f"{source_parent}/{source.run_name} cannot be finalized without source_crop_row_ids; "
             "write or backfill explicit crop-row lineage first."
         )
-    effective_dense_mask_row_chunk = refined_subject_mask_storage_row_chunk(
-        total_rows, dense_mask_row_chunk
-    )
+    component_names = _requested_output_components(source, components)
+    if not component_names:
+        raise ValueError(
+            f"subject_mask_runs/{source.run_name} has no finalizable subject-mask components."
+        )
+    published_layout = dense_mask_layout == REFINED_MASKS_LAYOUT_PUBLISHED
+    published_band_rows: int | None = None
+    dense_mask_storage_shards: tuple[int, ...] | None = None
+    if published_layout:
+        masks_plan = _published_refined_array_plan(
+            "masks_roi",
+            total_rows=total_rows,
+            component_count=len(component_names),
+            height=height,
+            width=width,
+        )
+        assert masks_plan.chunk_shape is not None
+        published_band_rows = _published_dense_mask_band_rows(
+            total_rows=total_rows,
+            component_count=len(component_names),
+            height=height,
+            width=width,
+        )
+        dense_mask_storage_shards = tuple(
+            int(value) for value in (masks_plan.shard_shape or masks_plan.chunk_shape)
+        )
+        # Recorded truthfully: the inner (read/edit) chunk of the published layout.
+        effective_dense_mask_row_chunk = int(masks_plan.chunk_shape[0])
+    else:
+        effective_dense_mask_row_chunk = refined_subject_mask_storage_row_chunk(
+            total_rows, dense_mask_row_chunk
+        )
     finalization_metric_row_chunk = max(
         1,
         min(int(FINALIZATION_METRIC_ROW_CHUNK), int(total_rows)),
@@ -6744,13 +7582,21 @@ def finalize_subject_mask_run(
         effective_dense_mask_row_chunk,
     )
     requested_chunk_size = max(1, int(chunk_size))
-    worker_chunk_size = _worker_chunk_size_for_backend(
-        total_rows,
-        requested_chunk_size,
-        execution_backend,
-        dense_mask_row_chunk=effective_dense_mask_row_chunk,
-    )
-    chunk_ranges = _row_chunks(total_rows, worker_chunk_size)
+    if published_band_rows is not None:
+        # Compute chunks nest inside whole published masks_roi shard bands; a
+        # worker owns whole bands and writes each band's shards exactly once.
+        worker_chunk_size = int(min(requested_chunk_size, published_band_rows))
+        chunk_ranges = _band_aligned_row_chunks(
+            total_rows, published_band_rows, worker_chunk_size
+        )
+    else:
+        worker_chunk_size = _worker_chunk_size_for_backend(
+            total_rows,
+            requested_chunk_size,
+            execution_backend,
+            dense_mask_row_chunk=effective_dense_mask_row_chunk,
+        )
+        chunk_ranges = _row_chunks(total_rows, worker_chunk_size)
     execution_metadata: dict[str, object] = {
         "execution_backend": execution_backend,
         "process_shard_execution_enabled": execution_backend
@@ -6768,10 +7614,20 @@ def finalize_subject_mask_run(
         ),
         "collection_worker_index_plan": collection_worker_plan_summary,
     }
-    component_names = _requested_output_components(source, components)
-    if not component_names:
-        raise ValueError(
-            f"subject_mask_runs/{source.run_name} has no finalizable subject-mask components."
+    if published_band_rows is not None:
+        assert dense_mask_storage_shards is not None
+        execution_metadata.update(
+            {
+                "chunk_alignment": _PUBLISHED_BAND_CHUNK_ALIGNMENT,
+                "dense_mask_layout": REFINED_MASKS_LAYOUT_PUBLISHED,
+                "dense_mask_storage_shards": list(dense_mask_storage_shards),
+                "dense_mask_worker_partition": _published_worker_partition_summary(
+                    chunk_ranges,
+                    band_rows=published_band_rows,
+                    requested_workers=normalized_num_workers,
+                    execution_backend=execution_backend,
+                ),
+            }
         )
     required_raw_components = []
     if "subject_body" in component_names:
@@ -6784,6 +7640,14 @@ def finalize_subject_mask_run(
         if raw_component not in _FINALIZABLE_RAW_COMPONENTS:
             raise ValueError(f"Unsupported raw component {raw_component!r}.")
         _require_available_component(source, raw_component, "subject_mask_runs")
+    eye_assignment_method = _normalize_eye_assignment_method(eye_assignment_method)
+    if eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD and not set(
+        _EYE_COMPONENTS
+    ).issubset(component_names):
+        raise ValueError(
+            f"eye_assignment_method={eye_assignment_method!r} requires both eye "
+            "components in the refined output."
+        )
 
     component_area_support_binding = _component_area_support_publication_binding(
         component_area_support_profile,
@@ -6845,6 +7709,8 @@ def finalize_subject_mask_run(
         "review_draft": bool(review_draft),
         "component_area_support_profile": component_area_support_binding,
     }
+    if eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD:
+        summary["eye_assignment_method"] = eye_assignment_method
     if shard_collection is not None:
         summary.update(
             {
@@ -6949,6 +7815,7 @@ def finalize_subject_mask_run(
             source,
             assignment_keypoint_group=assignment_keypoint_group,
             assignment_keypoints_run=assignment_keypoints_run,
+            eye_assignment_method=eye_assignment_method,
         )
         assignment_keypoint_attrs = build_assignment_keypoint_attrs(
             eye_assignment_context.keypoint_run_name,
@@ -7164,6 +8031,7 @@ def finalize_subject_mask_run(
                 publication_owner=canonical_publication_owner,
                 selector_eligible=not bool(require_production_proof or review_draft),
                 editable_draft=bool(review_draft),
+                dense_mask_layout=dense_mask_layout,
             )
 
     if execution_backend == _PROCESS_SHARD_EXECUTION_BACKEND:
@@ -7215,6 +8083,8 @@ def finalize_subject_mask_run(
                     retain_source_seeds=bool(retain_source_seeds),
                     num_workers=normalized_num_workers,
                     progress=progress,
+                    published_band_rows=published_band_rows,
+                    eye_assignment_method=eye_assignment_method,
                 )
 
         for result in sorted(
@@ -7271,6 +8141,10 @@ def finalize_subject_mask_run(
                     }
                 )
             semantic_units = result.get("worker_semantic_array_units")
+            if semantic_units is None and published_band_rows is not None:
+                # Only the last chunk of each shard band carries the band's
+                # units; coverage is re-checked when the receipt is sealed.
+                continue
             if not isinstance(semantic_units, Mapping) or set(semantic_units) != set(
                 refined_semantic_units_by_path
             ):
@@ -7290,8 +8164,21 @@ def finalize_subject_mask_run(
                 metric_level=metric_level,
             )
     else:
+        serial_masks_array = (
+            run_group["masks_roi"] if published_band_rows is not None else None
+        )
+        serial_band: _DenseMaskShardBand | None = None
         for chunk_index, (start_row, stop_row) in enumerate(chunk_ranges):
             chunk_start = time.perf_counter()
+            if serial_masks_array is not None:
+                serial_band = _open_dense_mask_band(
+                    serial_band,
+                    serial_masks_array,
+                    band_rows=int(published_band_rows or 0),
+                    start_row=int(start_row),
+                    stop_row=int(stop_row),
+                    component_count=len(component_names),
+                )
             progress.emit(
                 "serial_chunk_start",
                 chunk_index=int(chunk_index),
@@ -7346,6 +8233,7 @@ def finalize_subject_mask_run(
                     retain_source_seeds=bool(retain_source_seeds),
                     timing=timing,
                     chunk_timing=chunk_timing,
+                    dense_mask_band=serial_band,
                 )
                 _merge_common_metric_chunk_payload(
                     common_metrics_by_component,
@@ -7396,6 +8284,7 @@ def finalize_subject_mask_run(
                     start_row=start_row,
                     stop_row=stop_row,
                     component_area_support_profile=(component_area_support_profile),
+                    swim_bladder_batch=chunk_batches.get("swim_bladder"),
                 )
                 elapsed = timing.add(
                     "eye_assignment", time.perf_counter() - phase_start
@@ -7436,6 +8325,7 @@ def finalize_subject_mask_run(
                         retain_source_seeds=bool(retain_source_seeds),
                         timing=timing,
                         chunk_timing=chunk_timing,
+                        dense_mask_band=serial_band,
                     )
                     _merge_common_metric_chunk_payload(
                         common_metrics_by_component,
@@ -7460,17 +8350,36 @@ def finalize_subject_mask_run(
                     reason_labels_by_component[component_name][row_slice] = labels
                     _add_review_counts(review_counts, component_name, labels)
 
-            chunk_semantic_units = _refined_chunk_semantic_array_units(
-                component_names=component_names,
-                masks_by_component=semantic_masks_by_component,
-                common_metrics_by_component=semantic_common_metrics_by_component,
-                start_row=int(start_row),
-                stop_row=int(stop_row),
-            )
-            for path in refined_semantic_units_by_path:
-                refined_semantic_units_by_path[path].append(
-                    dict(chunk_semantic_units[path])
+            if serial_band is not None:
+                assert serial_masks_array is not None
+                band_chunk_result: dict[str, object] = {
+                    "chunk_timing": chunk_timing,
+                    "common_metrics_by_component": semantic_common_metrics_by_component,
+                }
+                serial_band = _close_dense_mask_band_if_complete(
+                    serial_band,
+                    serial_masks_array,
+                    chunk_result=band_chunk_result,
+                    stop_row=int(stop_row),
+                    component_names=component_names,
                 )
+                band_units = band_chunk_result.get("worker_semantic_array_units")
+                chunk_semantic_units = (
+                    dict(band_units) if isinstance(band_units, Mapping) else None
+                )
+            else:
+                chunk_semantic_units = _refined_chunk_semantic_array_units(
+                    component_names=component_names,
+                    masks_by_component=semantic_masks_by_component,
+                    common_metrics_by_component=semantic_common_metrics_by_component,
+                    start_row=int(start_row),
+                    stop_row=int(stop_row),
+                )
+            if chunk_semantic_units is not None:
+                for path in refined_semantic_units_by_path:
+                    refined_semantic_units_by_path[path].append(
+                        dict(chunk_semantic_units[path])
+                    )
 
             rows_with_nonempty_masks += int(np.count_nonzero(chunk_any))
             chunk_timing["total_seconds"] = float(time.perf_counter() - chunk_start)
@@ -7484,6 +8393,11 @@ def finalize_subject_mask_run(
                 rows_completed=int(stop_row),
                 rows_total=int(total_rows),
                 total_seconds=float(chunk_timing["total_seconds"]),
+            )
+        if serial_band is not None:
+            raise RuntimeError(
+                "Serial finalization ended inside dense-mask band "
+                f"{serial_band.start_row}:{serial_band.stop_row}."
             )
 
     missing_common_metric_components = sorted(
@@ -7599,6 +8513,7 @@ def finalize_subject_mask_run(
                     reason_labels_by_component[component_name],
                     chunk_size=max(1, min(256, total_rows)),
                     overwrite=True,
+                    whole_array_shard=_published_draft_layout(run_group),
                 )
         phase_name = f"write_component_provenance_{component_name}"
         with progress.phase(phase_name, component=component_name):
@@ -7855,6 +8770,7 @@ def finalize_subject_mask_run(
                         source_mask_run=target_run,
                         row_chunk=normalized_sampled_contour_row_chunk,
                         read_chunk_size=max(1, min(256, total_rows)),
+                        whole_array_shard=_published_draft_layout(run_group),
                     )
                 )
                 sampled_contour_summaries.extend(serial_sampled_summaries)
@@ -8406,6 +9322,8 @@ def finalize_subject_masks(
     defer_registry_status: bool = False,
     progress_jsonl: str | Path | None = None,
     console: Any = None,
+    dense_mask_layout: str = REFINED_MASKS_LAYOUT_EXPLICIT,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> dict[str, object]:
     root = open_zarr_root(zarr_path, mode="r" if dry_run else "a")
     summary = finalize_subject_mask_run(
@@ -8442,6 +9360,8 @@ def finalize_subject_masks(
         require_production_proof=bool(require_production_proof),
         review_draft=bool(review_draft),
         progress_jsonl=progress_jsonl,
+        dense_mask_layout=dense_mask_layout,
+        eye_assignment_method=eye_assignment_method,
     )
     if not dry_run and not defer_registry_status:
         run_name = str(summary["refined_run"])
@@ -8622,7 +9542,21 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help=(
             "Rows per physical Zarr chunk for dense refined masks_roi and retained "
-            "source_seed_masks_roi arrays. Defaults to the current contract policy."
+            "source_seed_masks_roi arrays under the explicit layout. Defaults to the "
+            "current contract policy. Refused with --dense-mask-layout "
+            f"{REFINED_MASKS_LAYOUT_PUBLISHED}."
+        ),
+    )
+    parser.add_argument(
+        "--dense-mask-layout",
+        choices=_DENSE_MASK_LAYOUTS,
+        default=REFINED_MASKS_LAYOUT_EXPLICIT,
+        help=(
+            f"{REFINED_MASKS_LAYOUT_PUBLISHED!r} writes masks_roi, available_channels, "
+            "the row-identity lineage and metrics/* in the published core layout "
+            "(fisheye.shared.zarr.subject_mask_storage) and gives each worker whole "
+            f"masks_roi shards. {REFINED_MASKS_LAYOUT_EXPLICIT!r} (default) keeps "
+            "--dense-mask-row-chunk."
         ),
     )
     parser.add_argument(
@@ -8683,6 +9617,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--assignment-keypoints-run",
         help="Explicit keypoint run to use for eyes_union -> eye_left/eye_right assignment.",
+    )
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "How eyes_union becomes eye_left/eye_right. The default splits the "
+            "union at the eye-keypoint bisector; "
+            f"{EYES_UNION_COMPONENT_ASSIGNMENT_METHOD} keeps connected components "
+            "whole, splits a merged blob along the body midline, and uses the eye "
+            "keypoints only to label left/right. Recorded in run provenance."
+        ),
     )
     parser.add_argument(
         "--attempt-id",
@@ -8767,6 +9713,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mask_storage=args.mask_storage,
         mask_rle_validation_mode=args.mask_rle_validation_mode,
         dense_mask_row_chunk=args.dense_mask_row_chunk,
+        dense_mask_layout=args.dense_mask_layout,
         postcompute_backend=args.postcompute_backend,
         postcompute_chunk_size=args.postcompute_chunk_size,
         postcompute_num_workers=args.postcompute_num_workers,
@@ -8784,6 +9731,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         registry=args.registry,
         defer_registry_status=bool(args.defer_registry_status),
         progress_jsonl=args.progress_jsonl,
+        eye_assignment_method=args.eye_assignment_method,
     )
     print(json.dumps(summary, indent=None if args.json else 2, sort_keys=True))
     return 0

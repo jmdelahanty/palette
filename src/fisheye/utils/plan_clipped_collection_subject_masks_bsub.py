@@ -12,6 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.shared.run_provenance import json_ready
 from fisheye.shared.subject_mask_chunks import DEFAULT_MASK_PROBS_SHARD_ROIS
 from fisheye.utils.plan_clipped_collection_keypoints_bsub import (
@@ -154,8 +158,16 @@ class SubjectMaskWorkflowPlan:
     collection_import_job_name: str | None
     collection_import_command: list[str]
     collection_import_bsub_command: list[str]
+    # Serialized only when non-default (default plans stay byte-identical).
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD
 
     def to_json(self) -> dict[str, Any]:
+        payload = self._to_json_without_eye_assignment()
+        if self.eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD:
+            payload["eye_assignment_method"] = self.eye_assignment_method
+        return payload
+
+    def _to_json_without_eye_assignment(self) -> dict[str, Any]:
         return {
             "schema": "palette.clipped_collection_subject_mask_bsub_plan.v1",
             "zarr_path": str(self.zarr_path),
@@ -245,7 +257,19 @@ def build_plan(
     import_array_copy_workers: int = 1,
     write_sampled_component_contours: bool = True,
     mask_probs_shard_rois: int | None = DEFAULT_MASK_PROBS_SHARD_ROIS,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> SubjectMaskWorkflowPlan:
+    eye_assignment_method = str(eye_assignment_method)
+    if eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            f"eye_assignment_method must be one of {EYES_UNION_ASSIGNMENT_METHODS!r}; "
+            f"got {eye_assignment_method!r}."
+        )
+    eye_assignment_args = (
+        []
+        if eye_assignment_method == EYES_UNION_ASSIGNMENT_METHOD
+        else ["--eye-assignment-method", eye_assignment_method]
+    )
     zarr_path = zarr_path.expanduser().resolve()
     cache_dir_root = cache_dir_root.expanduser().resolve()
     root = _open_root(zarr_path, mode="r")
@@ -497,6 +521,7 @@ def build_plan(
         finalize_command.extend(["--write-sampled-component-contours", "--sampled-contour-row-chunk", "1024"])
     if retain_source_seeds:
         finalize_command.append("--retain-source-seeds")
+    finalize_command.extend(eye_assignment_args)
     if defer_registry_status:
         finalize_command.append("--defer-registry-status")
     else:
@@ -597,6 +622,7 @@ def build_plan(
                 clip_finalize_command.append("--no-write-sampled-component-contours")
             if retain_source_seeds:
                 clip_finalize_command.append("--retain-source-seeds")
+            clip_finalize_command.extend(eye_assignment_args)
             if overwrite_final_outputs:
                 clip_finalize_command.append("--overwrite")
 
@@ -701,6 +727,7 @@ def build_plan(
         collection_import_job_name=collection_import_job_name,
         collection_import_command=collection_import_command,
         collection_import_bsub_command=collection_import_bsub_command,
+        eye_assignment_method=eye_assignment_method,
     )
 
 
@@ -1074,6 +1101,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--assignment-keypoint-group", default=DEFAULT_ASSIGNMENT_KEYPOINT_GROUP)
     parser.add_argument("--assignment-keypoints-run", help="Collection keypoint/refined-keypoint run for eyes_union assignment.")
+    parser.add_argument(
+        "--eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union assignment method rendered into the finalizer commands and "
+            f"recorded in the plan when non-default (default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
     parser.add_argument("--no-write-eye-geometry", action="store_true")
     parser.add_argument(
         "--write-component-contours",
@@ -1212,6 +1248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         finalization_mode=args.finalization_mode,
         clip_finalizer_package_dir=args.clip_finalizer_package_dir,
         import_array_copy_workers=max(1, int(args.import_array_copy_workers)),
+        eye_assignment_method=args.eye_assignment_method,
         write_sampled_component_contours=bool(args.write_sampled_component_contours)
         and not bool(args.no_write_sampled_component_contours),
     )

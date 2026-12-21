@@ -26,6 +26,14 @@ from fisheye.cluster.arena_geometry_review import (
     validate_recording_level_probe_source,
 )
 from fisheye.cluster.clipped_inference import DEFAULT_REGISTRY
+from fisheye.cluster.registry_update_policy import (
+    DEFERRED_REGISTRY_UPDATE_KEY,
+    REGISTRY_UPDATE_JOB,
+    REGISTRY_UPDATE_NONE,
+    add_registry_update_argument,
+    deferred_registry_update_record,
+    normalize_registry_update,
+)
 from fisheye.cluster.keypoints.common import (
     safe_component,
     validate_registered_analysis_zarr,
@@ -313,9 +321,10 @@ class ArenaGeometryCampaignPlan:
     targets: tuple[ArenaGeometryTarget, ...]
     module: ArenaGeometryReviewArrayWorkflowModule
     workflow: LsfWorkflow
+    registry_update: str = REGISTRY_UPDATE_JOB
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": PLAN_SCHEMA,
             "run_label": self.run_label,
             "workflow_id": self.workflow_id,
@@ -337,9 +346,16 @@ class ArenaGeometryCampaignPlan:
             "candidate_comparison": "not_scheduled",
             "operational_selection": "not_scheduled",
             "detection_gating": "not_scheduled",
-            "registry_update": True,
+            "registry_update": self.registry_update == REGISTRY_UPDATE_JOB,
             "lsf_workflow": self.workflow.to_json(),
         }
+        if self.registry_update == REGISTRY_UPDATE_NONE:
+            payload[DEFERRED_REGISTRY_UPDATE_KEY] = deferred_registry_update_record(
+                registry_path=self.registry,
+                analysis_zarrs=[target.analysis_zarr for target in self.targets],
+                omitted_job_keys=("arena_geometry_registry_refresh",),
+            )
+        return payload
 
 
 def build_plan(
@@ -352,6 +368,7 @@ def build_plan(
     acquisition_array_concurrency: int = 8,
     probe_array_concurrency: int = 4,
     probe_queue: str = "gpu_l4",
+    registry_update: str = REGISTRY_UPDATE_JOB,
 ) -> ArenaGeometryCampaignPlan:
     if not targets:
         raise ValueError("Arena-geometry campaign requires at least one target.")
@@ -363,6 +380,7 @@ def build_plan(
     queue = str(probe_queue).strip()
     if queue not in {"gpu_l4", "gpu_t4"}:
         raise ValueError("Geometry probe queue must be gpu_l4 or gpu_t4.")
+    registry_mode = normalize_registry_update(registry_update)
     commit = _repo_commit(resolved_repo)
     fragment_inputs: list[ArenaGeometryReviewFragmentInputs] = []
     for target in targets:
@@ -385,11 +403,19 @@ def build_plan(
                 source=target.probe_source(),
                 repo=resolved_repo,
                 run_root=resolved_run_root,
-                registry_path=resolved_registry,
+                # The registry path only drives the registry refresh job; the
+                # targets above are still validated against the registry.
+                registry_path=(
+                    resolved_registry
+                    if registry_mode == REGISTRY_UPDATE_JOB
+                    else None
+                ),
+                # Sized from a measured fit (2026-12-19): about one core and
+                # 0.9 GB for 76 s. Two slots leave headroom.
                 probe_resources=LsfResources(
                     queue=queue,
-                    ncores=8,
-                    mem_gb=32,
+                    ncores=2,
+                    mem_gb=30,
                     gpus=1,
                     walltime="1:00",
                     span_hosts=1,
@@ -416,6 +442,7 @@ def build_plan(
         targets=tuple(targets),
         module=module,
         workflow=workflow,
+        registry_update=registry_mode,
     )
 
 
@@ -472,6 +499,7 @@ def _parser() -> argparse.ArgumentParser:
         choices=("gpu_l4", "gpu_t4"),
         default="gpu_l4",
     )
+    add_registry_update_argument(parser)
     parser.add_argument(
         "--submit-host",
         default=os.environ.get("PALETTE_LSF_SUBMIT_HOST", DEFAULT_SUBMIT_HOST),
@@ -495,6 +523,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         acquisition_array_concurrency=args.acquisition_array_concurrency,
         probe_array_concurrency=args.probe_array_concurrency,
         probe_queue=args.probe_queue,
+        registry_update=args.registry_update,
     )
     result = (
         apply_plan(plan, runner=build_ssh_bsub_runner(args.submit_host))
@@ -516,7 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "post_review_publication": "not_scheduled",
         "operational_selection": "not_scheduled",
         "detection_gating": "not_scheduled",
-        "registry_update": True,
+        "registry_update": plan.registry_update == REGISTRY_UPDATE_JOB,
         "result": result if args.apply else None,
     }
     if args.json:

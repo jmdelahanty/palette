@@ -8,6 +8,7 @@ and support tables for hierarchical-v1 runs and compact-dense-v2 runs.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
@@ -1317,6 +1318,123 @@ def load_eye_angle_series_rows(
     )
 
 
+@dataclass(frozen=True)
+class EyeAngleMedianWindow:
+    """Bounded frame-row median-filtered channels of one eye-angle run.
+
+    ``available`` is False for runs that store no median-filtered arrays
+    (every eye_angle_analysis.v5 run); then ``values`` is empty and
+    ``procedure`` is None.  ``procedure`` is the run's recorded
+    ``eye_angle_median_filter`` block (window in ms and frames, fps, rules).
+    """
+
+    available: bool
+    procedure: Optional[Mapping[str, Any]]
+    values: Mapping[str, np.ndarray]
+    source_paths: Mapping[str, str]
+
+
+def _resolve_run_for_profile_id(
+    root: zarr.Group, run_name: str, authority_profile_id: str
+) -> tuple[zarr.Group, str, str]:
+    if authority_profile_id == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1:
+        return resolve_completed_ineligible_eye_angle_run(root, run_name)
+    if authority_profile_id == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1:
+        return resolve_eye_angle_run(root, run_name, legacy_compatibility=False)
+    raise EyeAngleIOError(f"Unsupported eye-angle authority profile {authority_profile_id!r}.")
+
+
+def eye_angle_median_procedure(
+    root: zarr.Group,
+    *,
+    run_name: str,
+    authority_profile_id: str = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+) -> Optional[dict[str, Any]]:
+    """Return the run's recorded median-filter procedure, or None when absent."""
+
+    run_group, _resolved, _path = _resolve_run_for_profile_id(
+        root, run_name, authority_profile_id
+    )
+    return _median_procedure(run_group)
+
+
+def _median_procedure(run_group: Any) -> Optional[dict[str, Any]]:
+    has_arrays = "frame_angles_median" in run_group
+    procedure = run_group.attrs.get("eye_angle_median_filter")
+    if not has_arrays and procedure is None:
+        return None
+    if not has_arrays or not isinstance(procedure, Mapping):
+        raise EyeAngleIOError(
+            "Eye-angle run stores median-filtered arrays and its procedure only "
+            "together; one of them is missing."
+        )
+    return json.loads(json.dumps(dict(procedure)))
+
+
+def load_eye_angle_median_rows(
+    root: zarr.Group,
+    *,
+    run_name: str,
+    start_row: int,
+    stop_row: int,
+    median_channels: Sequence[str],
+    authority_profile_id: str = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+) -> EyeAngleMedianWindow:
+    """Read median-filtered frame-row channels through ``median_channel_index``.
+
+    Bounds are the same half-open frame rows as ``load_eye_angle_series_rows``.
+    A run without median arrays returns ``available=False`` (not an error); a
+    run with them must expose every requested channel on the frame axis.
+    """
+
+    if type(start_row) is not int or type(stop_row) is not int:
+        raise EyeAngleIOError("Eye-angle row bounds must be exact integers.")
+    if start_row < 0 or stop_row < start_row:
+        raise EyeAngleIOError("Eye-angle row bounds must form a nonnegative half-open interval.")
+    requested = tuple(dict.fromkeys(str(name) for name in median_channels))
+    if not requested:
+        raise EyeAngleIOError("At least one median channel must be requested.")
+    run_group, _resolved, run_path = _resolve_run_for_profile_id(
+        root, run_name, authority_profile_id
+    )
+    procedure = _median_procedure(run_group)
+    if procedure is None:
+        return EyeAngleMedianWindow(
+            available=False, procedure=None, values={}, source_paths={}
+        )
+    data = run_group["frame_angles_median"]
+    if stop_row > int(data.shape[0]):
+        raise EyeAngleIOError(
+            f"Median row stop {stop_row:,} exceeds frame count {int(data.shape[0]):,}."
+        )
+    index = _child_group(run_group, "median_channel_index")
+    names = _channel_names(index, expected_count=int(data.shape[1]))
+    frame_available = np.asarray(index["frame_available"][:], dtype=bool)
+    missing = [name for name in requested if name not in names]
+    unavailable = [
+        name for name in requested if name in names and not frame_available[names.index(name)]
+    ]
+    if missing or unavailable:
+        raise EyeAngleIOError(
+            "Median channels are not stored on the frame axis: "
+            f"missing={missing}, unavailable={unavailable}."
+        )
+    indexes = [names.index(name) for name in requested]
+    columns = _dense_columns(data, row_slice=slice(start_row, stop_row), indexes=indexes)
+    return EyeAngleMedianWindow(
+        available=True,
+        procedure=procedure,
+        values={
+            name: np.asarray(columns[:, position])
+            for position, name in enumerate(requested)
+        },
+        source_paths={
+            name: f"{run_path}/frame_angles_median[:,{column}]"
+            for name, column in zip(requested, indexes, strict=True)
+        },
+    )
+
+
 def load_eye_angle_series_window(
     root: zarr.Group,
     *,
@@ -1566,6 +1684,7 @@ __all__ = [
     "EYE_ANGLE_ROW_COUNT_COLUMNS",
     "EYE_ANGLE_TIMESERIES_COLUMNS",
     "EyeAngleIOError",
+    "EyeAngleMedianWindow",
     "EyeAngleRunOption",
     "EyeAngleRunTables",
     "EyeAngleSeriesCatalog",
@@ -1573,8 +1692,10 @@ __all__ = [
     "aligned_frame_values",
     "catalog_eye_angle_series",
     "discover_eye_angle_run_options",
+    "eye_angle_median_procedure",
     "first_array_length",
     "frame_time_seconds",
+    "load_eye_angle_median_rows",
     "load_eye_angle_run_tables",
     "load_eye_angle_series_rows",
     "load_eye_angle_series_window",

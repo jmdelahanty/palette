@@ -14,15 +14,21 @@ import copy
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
+import itertools
 import json
+import os
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Mapping
 
 import numpy as np
 import zarr
 
-from fisheye.shared.zarr.array_factory import create_array_from_plan
+from fisheye.shared.zarr.array_factory import (
+    create_array_from_plan,
+    validate_array_metadata_declaration_from_plan,
+)
 from fisheye.shared.zarr.benchmark_runtime import utc_now
 from fisheye.shared.subject_mask_worker_receipt import (
     SUBJECT_MASK_ASSIGNMENT_KEYPOINT_COLLECTION_SCHEMA_ID,
@@ -145,6 +151,9 @@ class SubjectMaskCorePublication:
     manifest: Mapping[str, Any]
     phase_seconds: Mapping[str, float]
     elapsed_seconds: float
+    # Execution telemetry only (not persisted): row bands per array whose
+    # stored objects were copied from a same-layout source without re-encode.
+    same_layout_stored_unit_copies: Mapping[str, int] | None = None
 
 
 def _core_coordinate_catalog(
@@ -913,6 +922,65 @@ def build_subject_mask_coordinate_successor_manifest(
     return successor
 
 
+def read_persisted_subject_mask_core_source_receipt(
+    archive: Path,
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read one core run's source-validation sidecar through its manifest binding.
+
+    The sidecar is read once.  Its bytes must match the bound
+    ``document_sha256``, its payload must match the bound ``payload_digest``,
+    and its summary counts must match the binding.  Returns the verified
+    receipt document.  The caller remains responsible for validating the
+    manifest itself and for any producer-identity join it relies on.
+    """
+
+    payload = manifest.get("payload")
+    source = payload.get("source") if isinstance(payload, Mapping) else None
+    binding = source.get("validation_receipt") if isinstance(source, Mapping) else None
+    if not isinstance(binding, Mapping) or set(binding) != {
+        "schema_id",
+        "schema_version",
+        "payload_digest",
+        "relative_path",
+        "document_sha256",
+        "storage",
+        "semantic_unit_count",
+        "array_count",
+    }:
+        raise ValueError("Coordinate core source-receipt binding is invalid.")
+    relative = str(binding.get("relative_path") or "")
+    relative_path = Path(relative)
+    if (
+        binding.get("storage") != "strict_json_sidecar_v1"
+        or relative_path.is_absolute()
+        or ".." in relative_path.parts
+    ):
+        raise ValueError("Coordinate core source-receipt path is unsafe.")
+    receipt_bytes = (Path(archive) / relative_path).read_bytes()
+    if hashlib.sha256(receipt_bytes).hexdigest() != binding.get("document_sha256"):
+        raise ValueError("Coordinate core source-receipt document changed.")
+    receipt = json.loads(receipt_bytes)
+    del receipt_bytes
+    receipt_payload = receipt.get("payload") if isinstance(receipt, Mapping) else None
+    if (
+        not isinstance(receipt_payload, Mapping)
+        or receipt.get("payload_digest") != binding.get("payload_digest")
+        or receipt.get("payload_digest") != canonical_json_sha256(receipt_payload)
+    ):
+        raise ValueError("Coordinate core source-receipt payload changed.")
+    semantic_coverage = receipt_payload.get("semantic_coverage")
+    arrays = receipt_payload.get("arrays")
+    if (
+        not isinstance(semantic_coverage, Mapping)
+        or binding.get("semantic_unit_count") != semantic_coverage.get("unit_count")
+        or not isinstance(arrays, Mapping)
+        or binding.get("array_count") != len(arrays)
+    ):
+        raise ValueError("Coordinate core source-receipt summary changed.")
+    return receipt
+
+
 def _validate_persisted_subject_mask_core_publication(
     output_path: Path,
     *,
@@ -1213,6 +1281,107 @@ def _composable_identity_units(
     return result
 
 
+_MAX_PENDING_DIGEST_BANDS = 2
+
+
+_FICLONE = 0x40049409
+
+
+def _local_array_directory(array: Any) -> Path | None:
+    """Filesystem directory of one Zarr v3 array on a LocalStore, else None."""
+
+    store = getattr(array, "store", None)
+    root = getattr(store, "root", None)
+    array_path = getattr(array, "path", None)
+    if root is None or array_path is None or not isinstance(array, zarr.Array):
+        return None
+    if getattr(getattr(array, "metadata", None), "zarr_format", None) != 3:
+        return None
+    return Path(str(root)).joinpath(*str(array_path).strip("/").split("/"))
+
+
+def _same_layout_stored_source(
+    source: Any,
+    destination: Any,
+    plan: Any,
+    contract: Any | None,
+) -> tuple[Path, Path] | None:
+    """Return (source_dir, destination_dir) when stored units can be copied.
+
+    Copying is allowed only when the source is a local Zarr v3 array whose
+    persisted ``zarr.json`` declares exactly the destination's published
+    physical layout (shape, dtype, chunk grid, shard grid, codecs, shard index,
+    fill value, chunk-key encoding and reserved storage attributes).  Anything
+    else (in-memory canonicalized values, another layout, remote stores) uses
+    the decode-and-encode path.
+    """
+
+    if contract is None:
+        return None
+    source_dir = _local_array_directory(source)
+    destination_dir = _local_array_directory(destination)
+    if source_dir is None or destination_dir is None:
+        return None
+    try:
+        declaration = _strict_json(source_dir / "zarr.json")
+    except (OSError, ValueError):
+        return None
+    if declaration.get("zarr_format") != 3 or declaration.get("node_type") != "array":
+        return None
+    if validate_array_metadata_declaration_from_plan(
+        declaration, contract=contract, plan=plan, fill_value=0
+    ):
+        return None
+    return source_dir, destination_dir
+
+
+def _stored_unit_keys(
+    shape: tuple[int, ...], unit: tuple[int, ...], row_index: int
+) -> list[str]:
+    trailing_counts = [
+        max(1, -(-int(extent) // max(1, int(step))))
+        for extent, step in zip(shape[1:], unit[1:])
+    ]
+    return [
+        "/".join(("c", str(int(row_index)), *(str(value) for value in tail)))
+        for tail in itertools.product(*(range(count) for count in trailing_counts))
+    ]
+
+
+def _copy_stored_row_band(
+    source_dir: Path, destination_dir: Path, keys: list[str]
+) -> int:
+    """Copy one row band's stored objects; absent objects stay absent."""
+
+    copied = 0
+    for key in keys:
+        source_file = source_dir.joinpath(*key.split("/"))
+        if not source_file.is_file():
+            continue
+        target = destination_dir.joinpath(*key.split("/"))
+        if target.exists():
+            raise FileExistsError(f"Stored destination object already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cloned = False
+        try:
+            import fcntl
+
+            with source_file.open("rb") as source_handle, target.open(
+                "xb"
+            ) as target_handle:
+                fcntl.ioctl(target_handle.fileno(), _FICLONE, source_handle.fileno())
+            cloned = True
+        except (ImportError, OSError):
+            if target.exists():
+                target.unlink()
+        if not cloned:
+            shutil.copyfile(source_file, target)
+        if os.stat(target).st_size != os.stat(source_file).st_size:
+            raise RuntimeError(f"Copied stored subject-mask object differs: {target}")
+        copied += 1
+    return copied
+
+
 def _write_physical_units(
     destination: Any,
     source: Any,
@@ -1223,8 +1392,15 @@ def _write_physical_units(
     final_layout_adoption: FinalLayoutUnitAdoption | None = None,
     destination_array_path: Path | None = None,
     use_composable_identity: bool = False,
+    contract: Any | None = None,
 ) -> dict[str, object]:
     """Write whole physical row bands and hash exact source bytes once.
+
+    When the source array is already stored in exactly the published layout
+    (see :func:`_same_layout_stored_source`), each band's stored shard or chunk
+    objects are copied unchanged and the band is decoded once *from the
+    destination copy*; every digest and receipt check below then covers the
+    exact published bytes, and nothing is re-encoded.
 
     The driver reads and hashes first-axis bands in canonical order.  Optional
     worker threads receive only bands aligned to the outer-shard grid, or to
@@ -1273,6 +1449,13 @@ def _write_physical_units(
         elif algorithm != SUBJECT_MASK_ARRAY_DIGEST_ALGORITHM:
             raise ValueError("Source-validation array digest algorithm is unsupported.")
     starts = tuple(range(0, shape[0], max(1, int(unit[0]))))
+    stored_copy = (
+        _same_layout_stored_source(source, destination, plan, contract)
+        if final_layout_adoption is None and not use_composable_identity
+        else None
+    )
+    stored_unit_copies = 0
+    stored_objects_copied = 0
     effective_workers = min(int(physical_unit_workers), len(starts))
     executor = (
         ThreadPoolExecutor(
@@ -1283,6 +1466,71 @@ def _write_physical_units(
         else None
     )
     pending: deque[Future[None]] = deque()
+
+    def verify_expected_units(
+        start: int, stop: int, values: np.ndarray[Any, Any]
+    ) -> None:
+        nonlocal expected_unit_index, expected_unit_digest
+        assert expected_units is not None
+        cursor = int(start)
+        while cursor < int(stop):
+            if expected_unit_index >= len(expected_units):
+                raise RuntimeError(
+                    "Bytes streamed into the subject-mask publication differ "
+                    "from the validated source receipt."
+                )
+            expected = expected_units[expected_unit_index]
+            expected_start = int(expected["start_row"])
+            expected_stop = int(expected["stop_row"])
+            if not (expected_start <= cursor < expected_stop):
+                raise RuntimeError(
+                    "Bytes streamed into the subject-mask publication differ "
+                    "from the validated source receipt."
+                )
+            segment_stop = min(int(stop), expected_stop)
+            local_start = cursor - int(start)
+            local_stop = segment_stop - int(start)
+            segment = np.ascontiguousarray(values[local_start:local_stop])
+            expected_unit_digest.update(segment.view(np.uint8))
+            if segment_stop == expected_stop:
+                if expected_unit_digest.hexdigest() != expected.get("sha256"):
+                    raise RuntimeError(
+                        "Bytes streamed into the subject-mask publication "
+                        "differ from the validated source receipt."
+                    )
+                expected_unit_index += 1
+                expected_unit_digest = hashlib.sha256()
+            cursor = segment_stop
+
+    # The two streaming digests (whole-array logical digest and the worker
+    # receipt-unit check) are order-dependent, so each runs on its own single
+    # FIFO thread. hashlib releases the GIL, so both overlap the decode and
+    # encode on the driver and writer threads. At most
+    # _MAX_PENDING_DIGEST_BANDS decoded bands wait for their digests.
+    logical_digest_executor = (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="subject-mask-logical-digest"
+        )
+        if not use_composable_identity
+        else None
+    )
+    receipt_digest_executor = (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="subject-mask-receipt-digest"
+        )
+        if expected_units is not None
+        else None
+    )
+    pending_digests: deque[tuple[Future[Any], ...]] = deque()
+
+    def drain_digests(*, keep: int) -> None:
+        while pending_digests and (
+            len(pending_digests) > keep
+            or all(future.done() for future in pending_digests[0])
+        ):
+            for future in pending_digests.popleft():
+                future.result()
+
     try:
         for index, start in enumerate(starts):
             stop = min(shape[0], start + max(1, int(unit[0])))
@@ -1293,47 +1541,55 @@ def _write_physical_units(
                 else None
             )
             values: np.ndarray[Any, Any] | None = None
+            if stored_copy is not None:
+                # Copy first, then decode the published copy: the digests
+                # below verify exactly the bytes that are published.
+                stored_objects_copied += _copy_stored_row_band(
+                    stored_copy[0],
+                    stored_copy[1],
+                    _stored_unit_keys(
+                        tuple(int(v) for v in shape),
+                        tuple(int(v) for v in unit),
+                        index,
+                    ),
+                )
+                stored_unit_copies += 1
+            # A per-band digest is consumed only by the bounded reopen samples
+            # (first and last band) and by the encoded-unit equality check.
+            # Every other band contributes only to the streaming digests.
+            is_reopen_sample = index == 0 or index == len(starts) - 1
+            unit_sha256: str | None = None
             if not (use_composable_identity and encoded_unit is not None):
-                values = np.ascontiguousarray(np.asarray(source[selection]))
+                values = np.ascontiguousarray(
+                    np.asarray(
+                        (destination if stored_copy is not None else source)[
+                            selection
+                        ]
+                    )
+                )
                 if values.dtype.hasobject:
                     raise TypeError("Subject-mask core arrays cannot use object dtype.")
                 unit_bytes = values.view(np.uint8)
-                if not use_composable_identity:
-                    logical_digest.update(unit_bytes)
-                unit_sha256 = hashlib.sha256(unit_bytes).hexdigest()
+                band_digests: list[Future[Any]] = []
+                if logical_digest_executor is not None:
+                    band_digests.append(
+                        logical_digest_executor.submit(
+                            logical_digest.update, unit_bytes
+                        )
+                    )
+                if receipt_digest_executor is not None:
+                    band_digests.append(
+                        receipt_digest_executor.submit(
+                            verify_expected_units, int(start), int(stop), values
+                        )
+                    )
+                if band_digests:
+                    pending_digests.append(tuple(band_digests))
+                if is_reopen_sample or encoded_unit is not None:
+                    unit_sha256 = hashlib.sha256(unit_bytes).hexdigest()
+                drain_digests(keep=_MAX_PENDING_DIGEST_BANDS)
             else:
                 unit_sha256 = str(encoded_unit.logical_sha256)
-            if expected_units is not None:
-                assert values is not None
-                cursor = int(start)
-                while cursor < int(stop):
-                    if expected_unit_index >= len(expected_units):
-                        raise RuntimeError(
-                            "Bytes streamed into the subject-mask publication differ "
-                            "from the validated source receipt."
-                        )
-                    expected = expected_units[expected_unit_index]
-                    expected_start = int(expected["start_row"])
-                    expected_stop = int(expected["stop_row"])
-                    if not (expected_start <= cursor < expected_stop):
-                        raise RuntimeError(
-                            "Bytes streamed into the subject-mask publication differ "
-                            "from the validated source receipt."
-                        )
-                    segment_stop = min(int(stop), expected_stop)
-                    local_start = cursor - int(start)
-                    local_stop = segment_stop - int(start)
-                    segment = np.ascontiguousarray(values[local_start:local_stop])
-                    expected_unit_digest.update(segment.view(np.uint8))
-                    if segment_stop == expected_stop:
-                        if expected_unit_digest.hexdigest() != expected.get("sha256"):
-                            raise RuntimeError(
-                                "Bytes streamed into the subject-mask publication "
-                                "differ from the validated source receipt."
-                            )
-                        expected_unit_index += 1
-                        expected_unit_digest = hashlib.sha256()
-                    cursor = segment_stop
             if encoded_unit is not None:
                 if encoded_unit.stop_row != int(stop) or (
                     not use_composable_identity
@@ -1345,9 +1601,11 @@ def _write_physical_units(
                     )
                 assert destination_array_path is not None
                 encoded_unit_copies += 1
-            else:
+            elif stored_copy is None:
                 boundary_reencodes += 1
-            if executor is None:
+            if stored_copy is not None:
+                pass
+            elif executor is None:
                 if encoded_unit is not None:
                     copy_encoded_physical_unit(
                         encoded_unit,
@@ -1378,7 +1636,8 @@ def _write_physical_units(
                 )
                 if len(pending) >= effective_workers:
                     pending.popleft().result()
-            if index == 0 or index == len(starts) - 1:
+            if is_reopen_sample:
+                assert unit_sha256 is not None
                 samples.append(
                     {
                         "start_row": int(start),
@@ -1387,11 +1646,15 @@ def _write_physical_units(
                     }
                 )
             writes += 1
+        drain_digests(keep=0)
         for future in pending:
             future.result()
     finally:
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
+        for digest_executor in (logical_digest_executor, receipt_digest_executor):
+            if digest_executor is not None:
+                digest_executor.shutdown(wait=True, cancel_futures=True)
     logical_sha256 = logical_digest.hexdigest()
     if source_validation_record is not None and not use_composable_identity:
         if expected_units is not None:
@@ -1411,6 +1674,8 @@ def _write_physical_units(
         "physical_write_count": writes,
         "encoded_physical_unit_copy_count": encoded_unit_copies,
         "boundary_reencode_count": boundary_reencodes,
+        "same_layout_stored_unit_copy_count": stored_unit_copies,
+        "same_layout_stored_object_copy_count": stored_objects_copied,
         "encoded_object_copy_count": (
             sum(len(unit.objects) for unit in final_layout_adoption.units.values())
             if final_layout_adoption is not None
@@ -2449,6 +2714,7 @@ def publish_selector_ineligible_subject_mask_core_snapshot(
                     is SubjectMaskCoreValidationMode.PRODUCTION_COMPOSABLE
                     and path == payload_path
                 ),
+                contract=contract,
             )
         except Exception as exc:
             run.attrs["status"] = "failed"
@@ -2734,6 +3000,10 @@ def publish_selector_ineligible_subject_mask_core_snapshot(
         manifest=manifest,
         phase_seconds=phases,
         elapsed_seconds=time.perf_counter() - started,
+        same_layout_stored_unit_copies={
+            path: int(write_receipts[path]["same_layout_stored_unit_copy_count"])
+            for path in paths
+        },
     )
 
 
@@ -2755,6 +3025,7 @@ __all__ = [
     "build_subject_mask_core_coordinate_dependencies",
     "build_subject_mask_coordinate_successor_manifest",
     "publish_selector_ineligible_subject_mask_core_snapshot",
+    "read_persisted_subject_mask_core_source_receipt",
     "subject_mask_core_metadata_declaration_maps",
     "validate_receipt_bound_persisted_subject_mask_core_publication",
     "validate_persisted_subject_mask_core_publication",

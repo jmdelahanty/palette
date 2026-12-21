@@ -13,6 +13,7 @@ from fisheye.refinement.refine_detect import (
     _require_quality_matches_active_canonical_manifest,
     _reject_deprecated_interpolation_overrides,
     _resolve_detection_quality_labels,
+    _resolve_refinement_frame_count,
     _select_per_frame_top_k_raw_indices,
     create_refined_run,
     get_refinement_parameters,
@@ -716,3 +717,30 @@ def test_dish_mask_gate_marks_clean_outside_candidates_before_top_k() -> None:
         "clean",
         "clean",
     ]
+
+
+def test_frame_count_comes_from_the_per_frame_index_when_metadata_has_none() -> None:
+    """A recording may end with frames that hold no detection.
+
+    The last detection is in frame 2 of 5, so inferring from detections
+    gives 3 and the per-frame index (6 entries) gives the true 5.
+    """
+
+    table = {"frame_row_offsets": np.asarray([0, 1, 1, 2, 2, 2], dtype=np.int64)}
+    frame_indices = np.asarray([0, 2], dtype=np.int32)
+
+    assert _resolve_refinement_frame_count(
+        None, detect_table=table, frame_indices=frame_indices
+    ) == (5, "frame_row_offsets")
+    assert _resolve_refinement_frame_count(
+        7, detect_table=table, frame_indices=frame_indices
+    ) == (7, "metadata")
+    assert _resolve_refinement_frame_count(
+        None, detect_table={}, frame_indices=frame_indices
+    ) == (3, "inferred_from_detections")
+    with pytest.raises(ValueError, match="frame_row_offsets is empty"):
+        _resolve_refinement_frame_count(
+            None,
+            detect_table={"frame_row_offsets": np.zeros((0,), dtype=np.int64)},
+            frame_indices=frame_indices,
+        )
