@@ -29,7 +29,10 @@ EYE_ANGLE_ARRAY_SCHEMA_VERSION = 1
 # Version 2 is the version-1 inventory plus the stored median-filtered angle
 # arrays.  It is written by, and required for, the method versions below.
 EYE_ANGLE_MEDIAN_FILTERED_ARRAY_SCHEMA_VERSION = 2
-EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS = frozenset({"eye_angle_analysis.v6"})
+# eye_angle_analysis.v7 is v6 with eye-geometry-run ellipses: same outputs.
+EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS = frozenset(
+    {"eye_angle_analysis.v6", "eye_angle_analysis.v7"}
+)
 EYE_ANGLE_MEDIAN_SUFFIX = "_median"
 EYE_ANGLE_RUN_PARENT = "analysis/eye_angle_runs"
 EYE_ANGLE_RUN_SCHEMA_ID = "analysis.eye_angle_runs"

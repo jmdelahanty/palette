@@ -68,8 +68,17 @@ from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGE_REFINED_SUBJECT,
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
     EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_MODE,
+    EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN,
+    resolve_eye_geometry_run_ellipse_source,
     resolve_eye_geometry_source,
     resolve_subject_shape_assignment_keypoint_authority_pointer,
+)
+from fisheye.shared.eye_geometry_run_contract import (
+    validate_eye_geometry_run_authority,
+)
+from fisheye.shared.subject_shape_coordinate_publication import (
+    SUBJECT_SHAPE_SOURCE_BINDING_ATTR,
+    SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR,
 )
 from fisheye.shared.keypoint_coordinate_publication import (
     KEYPOINT_LABEL_AUTHORITY_ATTR,
@@ -221,8 +230,30 @@ EYE_ANGLE_METHOD_VERSION_V5 = "eye_angle_analysis.v5"
 # the keypoint body frame as a flagged per-row fallback.  Explicitly selected;
 # v5 stays the default and the value of EYE_ANGLE_METHOD_VERSION.
 EYE_ANGLE_METHOD_VERSION_V6 = "eye_angle_analysis.v6"
+# v7: exactly v6 (subject-shape body frame with keypoint fallback, stored
+# median arrays), except that the per-eye ellipse inputs are read from an
+# explicitly named analysis/eye_geometry_runs/<run> (darkness-weighted second
+# moments inside the refined eye masks).  Always a selector-ineligible
+# candidate: the eye-geometry family is candidate-only.
+EYE_ANGLE_METHOD_VERSION_V7 = "eye_angle_analysis.v7"
 EYE_ANGLE_METHOD_VERSION = EYE_ANGLE_METHOD_VERSION_V5
-EYE_ANGLE_METHOD_VERSIONS = (EYE_ANGLE_METHOD_VERSION_V5, EYE_ANGLE_METHOD_VERSION_V6)
+EYE_ANGLE_METHOD_VERSIONS = (
+    EYE_ANGLE_METHOD_VERSION_V5,
+    EYE_ANGLE_METHOD_VERSION_V6,
+    EYE_ANGLE_METHOD_VERSION_V7,
+)
+# Method versions that read the subject-shape body frame (v6 grammar).
+EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS = frozenset(
+    {EYE_ANGLE_METHOD_VERSION_V6, EYE_ANGLE_METHOD_VERSION_V7}
+)
+# Closed set of eye-geometry recipes whose ellipses v7 admits.  A recipe
+# parameter change is a new recipe digest (a new eye-geometry run identity and
+# therefore a new eye-angle source contract), never a new method version.
+EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS = frozenset(
+    {"darkness_weighted_second_moments_in_refined_mask_v1"}
+)
+EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_ID = "palette.eye_angle_ellipse_source"
+EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_VERSION = 1
 EYE_ANGLE_V6_BODY_FRAME_RECIPE = "subject_shape_body_frame_with_keypoint_fallback_v1"
 EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR = (
     "subject_shape_mask_centroid_axis_with_keypoint_head_axis_fallback"
@@ -265,9 +296,19 @@ _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6 = (
 )
 # Staged-input receipt/chunk schema version -> closed logical input inventory.
 EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6 = 2
+# Version 3 (eye_angle_analysis.v7) has the v6 logical inventory; its
+# ellipse_params/ellipse_success are read from the eye-geometry run, and the
+# receipt additionally seals that run's detached authority.  The version is
+# therefore bound to the method, never inferred from the inventory.
+EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7 = 3
 _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION = {
     1: _EYE_ANGLE_WORKER_LOGICAL_INPUTS,
     2: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6,
+    3: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6,
+}
+_EYE_ANGLE_RECEIPT_VERSION_METHOD = {
+    EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6: EYE_ANGLE_METHOD_VERSION_V6,
+    EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7: EYE_ANGLE_METHOD_VERSION_V7,
 }
 EYE_ANGLE_WORKER_INPUT_ATTESTATION_SCHEMA_ID = (
     "palette.eye_angle_worker_input_attestation"
@@ -853,6 +894,10 @@ class EyeAngleInputContext:
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5
     # v6 only: verified description of the subject-shape body-frame supplier.
     body_frame_supplier: Optional[Mapping[str, Any]] = None
+    # v7 only: the eye-geometry run supplying the per-eye ellipses and the
+    # admitted source-contract block describing it.
+    ellipse_source: Any = None
+    ellipse_source_contract: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -1135,7 +1180,30 @@ def _eye_angle_source_contracts(context: EyeAngleInputContext) -> Dict[str, obje
         contracts["body_frame"] = _canonical_json_copy(
             dict(context.body_frame_supplier or {})
         )
+    # v7 only; v5/v6 source contracts keep their exact historical key sets.
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        if not isinstance(context.ellipse_source_contract, Mapping):
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} context lacks its admitted "
+                "eye-geometry ellipse source."
+            )
+        contracts["ellipse_source"] = _canonical_json_copy(
+            dict(context.ellipse_source_contract)
+        )
     return contracts
+
+
+def _ellipse_component_sources(context: EyeAngleInputContext) -> list[Dict[str, object]]:
+    """The per-eye arrays the kernel's ellipse inputs are read from."""
+
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        if not isinstance(context.ellipse_source_contract, Mapping):
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} context lacks its admitted "
+                "eye-geometry ellipse source."
+            )
+        return _canonical_json_copy(list(context.ellipse_source_contract["components"]))
+    return _eye_geometry_component_contracts(context)
 
 
 def _build_eye_angle_algorithm_contract(
@@ -1240,7 +1308,60 @@ def _build_eye_angle_algorithm_contract(
         fps=float(fps),
         fps_source=fps_source,
     )
+    if method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        contract["ellipse_input"] = _v7_ellipse_input_contract(contract["ellipse_input"])
     return contract
+
+
+def _v7_ellipse_input_contract(v6_ellipse_input: Mapping[str, Any]) -> Dict[str, object]:
+    """eye_angle_analysis.v7 ellipse inputs: the v6 block, with its estimator
+    restated for the eye-geometry run's weighted second-moment ellipses.
+
+    The circularity gate is deliberately unchanged (recorded, not retuned).
+    """
+
+    ellipse_input = dict(v6_ellipse_input)
+    ellipse_input.update(
+        {
+            "source": (
+                "eye_angle_source_contracts.ellipse_source "
+                f"({EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/<run>, a selector-ineligible "
+                "candidate bound by its detached authority record)"
+            ),
+            "estimator": (
+                "darkness-weighted second moments of the pixels inside the refined "
+                "eye mask, with the eye-geometry run's registered recipe "
+                "(eye_angle_source_contracts.ellipse_source.recipe_id and "
+                "recipe_sha256); not cv2.fitEllipse"
+            ),
+            "parameter_normalization": (
+                "weighted second-moment ellipse: full axis lengths are "
+                "4 * sqrt(eigenvalue) of the weighted pixel-centre covariance, "
+                "reordered so major >= minor; major-axis angle normalized to "
+                "[0, 180) degrees, y-down"
+            ),
+            "axis_length_definition": "4 * sqrt(eigenvalue) of the weighted covariance",
+            "failed_row_rule": (
+                "ellipse_success false (NaN params) rows are ellipse-invalid with the "
+                "same reason bits as v6; there is no contour-fit fallback"
+            ),
+            "circularity_gate_statement": (
+                f"ellipse_ratio > {ELLIPSE_CIRCULARITY_THRESHOLD} is rejected exactly as "
+                "in v6; the threshold was set for cv2.fitEllipse contour axes and is "
+                "applied unchanged (not retuned) to weighted second-moment axes"
+            ),
+            "recipe_change_rule": (
+                "a recipe parameter change is a new eye-geometry recipe digest and run "
+                "identity, so it changes eye_angle_source_contracts.ellipse_source, "
+                "not the eye-angle method version"
+            ),
+            "unread_subject_shape_ellipses": (
+                "eye_angle_source_contracts.eye_geometry.components stay bound by the "
+                "subject-shape authority (body frame and row source) but are not read"
+            ),
+        }
+    )
+    return ellipse_input
 
 
 def _build_eye_angle_algorithm_contract_v5_body(
@@ -1418,7 +1539,7 @@ def _eye_angle_algorithm_contract(
     """Describe the exact scientific transformations used for eye-angle outputs."""
 
     return _build_eye_angle_algorithm_contract(
-        component_sources=_eye_geometry_component_contracts(context),
+        component_sources=_ellipse_component_sources(context),
         keypoint_indices=context.keypoint_indices,
         fps=fps,
         fps_source=fps_source,
@@ -1442,15 +1563,35 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
     if type(source_contracts) is not dict:
         raise ValueError("eye_angle_source_contracts must be one exact JSON object.")
     has_body_frame_supplier = "body_frame" in source_contracts
-    if has_body_frame_supplier != (method_version == EYE_ANGLE_METHOD_VERSION_V6):
+    if has_body_frame_supplier != (
+        method_version in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+    ):
         raise ValueError(
             "eye_angle_source_contracts.body_frame must be present exactly for "
-            f"{EYE_ANGLE_METHOD_VERSION_V6}."
+            + (
+                f"{EYE_ANGLE_METHOD_VERSION_V6}."
+                if method_version != EYE_ANGLE_METHOD_VERSION_V7
+                else f"{EYE_ANGLE_METHOD_VERSION_V6} and {EYE_ANGLE_METHOD_VERSION_V7}."
+            )
+        )
+    has_ellipse_source = "ellipse_source" in source_contracts
+    if has_ellipse_source != (method_version == EYE_ANGLE_METHOD_VERSION_V7):
+        raise ValueError(
+            "eye_angle_source_contracts.ellipse_source must be present exactly for "
+            f"{EYE_ANGLE_METHOD_VERSION_V7}."
         )
     eye_geometry = source_contracts.get("eye_geometry")
     if type(eye_geometry) is not dict:
         raise ValueError("eye_angle_source_contracts.eye_geometry must be an object.")
-    component_sources = eye_geometry.get("components")
+    if has_ellipse_source:
+        ellipse_source = source_contracts.get("ellipse_source")
+        if type(ellipse_source) is not dict:
+            raise ValueError(
+                "eye_angle_source_contracts.ellipse_source must be an object."
+            )
+        component_sources = ellipse_source.get("components")
+    else:
+        component_sources = eye_geometry.get("components")
     if type(component_sources) is not list or any(
         type(component) is not dict for component in component_sources
     ):
@@ -1578,7 +1719,7 @@ def validate_eye_angle_persisted_contract_manifests(
     ):
         # Same message as before v6 existed (v5 is the default method).
         errors.append(f"method_version must be exact string {EYE_ANGLE_METHOD_VERSION!r}")
-    elif observed_method_version == EYE_ANGLE_METHOD_VERSION_V6:
+    elif observed_method_version in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
         algorithm = attrs.get("eye_angle_algorithm_contract")
         expected_median = (
             algorithm.get("median_filter") if isinstance(algorithm, Mapping) else None
@@ -2540,7 +2681,19 @@ def build_parser() -> argparse.ArgumentParser:
             f"{EYE_ANGLE_METHOD_VERSION_V6} uses the subject-shape body frame "
             f"({EYE_ANGLE_V6_BODY_FRAME_RECIPE}) and requires refined eye masks "
             f"made with {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD}; its runs "
-            "are selector-eligible under the same rules as v5."
+            "are selector-eligible under the same rules as v5. "
+            f"{EYE_ANGLE_METHOD_VERSION_V7} is v6 with the per-eye ellipses read "
+            "from --eye-geometry-run; its runs are always selector-ineligible "
+            "candidates."
+        ),
+    )
+    parser.add_argument(
+        "--eye-geometry-run",
+        default=None,
+        help=(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} only (required there, refused otherwise): "
+            "the exact analysis/eye_geometry_runs/<run> whose ellipses are read. "
+            "It must derive from the subject-shape run's refined mask run and rows."
         ),
     )
     parser.add_argument(
@@ -3746,6 +3899,232 @@ def _resolve_v6_body_frame_supplier(
     }
 
 
+def _subject_shape_row_identity_sha256(eye_geometry: Any) -> Optional[str]:
+    """Row-identity contract digest the subject-shape side binds, if any."""
+
+    authority = getattr(eye_geometry, "source_authority", None)
+    if isinstance(authority, Mapping):
+        publication = authority.get("canonical_publication")
+        if isinstance(publication, Mapping):
+            value = publication.get("row_identity_sha256")
+            return str(value) if _is_sha256(value) else None
+        return None
+    publication = getattr(eye_geometry, "subject_shape_coordinate_publication", None)
+    row_identity = getattr(publication, "row_identity", None)
+    value = getattr(row_identity, "record_sha256", None)
+    return str(value) if _is_sha256(value) else None
+
+
+def _subject_shape_bundle_refined_binding(group: Any) -> Optional[dict[str, Any]]:
+    """Refined run path and run-manifest payload digest sealed by a
+    bundle-sourced subject-shape run at derivation time (None otherwise)."""
+
+    record = group.attrs.get(SUBJECT_SHAPE_SOURCE_BINDING_ATTR)
+    if record is None:
+        return None
+    if (
+        not isinstance(record, Mapping)
+        or group.attrs.get(SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR)
+        != _canonical_json_sha256(record)
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses the subject-shape run: its "
+            f"{SUBJECT_SHAPE_SOURCE_BINDING_ATTR} record does not reproduce its digest."
+        )
+    authorities = record.get("authorities")
+    if not isinstance(authorities, Mapping):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses the subject-shape run: its source "
+            "binding names no refined-run authority."
+        )
+    return {
+        "refined_run_path": authorities.get("refined_run_path"),
+        "refined_manifest_payload_digest": authorities.get(
+            "refined_manifest_payload_digest"
+        ),
+    }
+
+
+def _admit_v7_ellipse_source(
+    *,
+    eye_geometry: Any,
+    body_frame_supplier: Mapping[str, Any],
+    ellipse_source: Any,
+    row_count: int,
+) -> dict[str, Any]:
+    """Admit one eye-geometry run as the v7 ellipse source, or refuse.
+
+    The subject-shape side (body frame and row source) and the eye-geometry
+    run must derive from the same refined subject-mask run and the same rows:
+    equal refined run path, equal refined core run-manifest payload digest
+    (compared with the digest the subject-shape side's refined eye-assignment
+    evidence reads from that run's core run_manifest and, for a bundle-sourced
+    subject shape, with the digest it sealed at derivation), equal
+    row-identity contract digest and equal row count.  The recipe must be in
+    the closed admitted set.  ``pixels_verified`` false is admitted and
+    recorded (unverified candidates are allowed, labelled).
+    """
+
+    authority = getattr(ellipse_source, "source_authority", None)
+    if not isinstance(authority, Mapping):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} requires a detached eye-geometry run authority."
+        )
+    run_ref = str(authority.get("source_eye_geometry_run_ref"))
+    recipe = authority["recipe"]
+    if recipe.get("recipe_id") not in EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} does not admit eye-geometry recipe "
+            f"{recipe.get('recipe_id')!r} ({run_ref}); admitted recipes: "
+            f"{sorted(EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS)}."
+        )
+
+    # Same rows: count and row-identity contract digest.
+    geometry_rows = int(authority.get("row_count", -1))
+    if (
+        geometry_rows != int(row_count)
+        or int(ellipse_source.ellipse_params.shape[0]) != int(row_count)
+        or int(ellipse_source.ellipse_success.shape[0]) != int(row_count)
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: it has {geometry_rows} "
+            f"rows but the subject-shape run {eye_geometry.group_path} has {row_count}."
+        )
+    subject_row_identity = _subject_shape_row_identity_sha256(eye_geometry)
+    geometry_row_identity = authority["row_identity"].get("record_sha256")
+    if subject_row_identity is None:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {eye_geometry.group_path}: it binds "
+            "no row-identity contract digest to compare with the eye-geometry run."
+        )
+    if subject_row_identity != geometry_row_identity:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: its row-identity digest "
+            f"{geometry_row_identity} differs from the subject-shape run's "
+            f"{subject_row_identity} ({eye_geometry.group_path}); they do not "
+            "describe the same rows."
+        )
+
+    # Same refined subject-mask run, compared like with like.
+    refined = authority["refined_source"]
+    geometry_refined_path = str(refined.get("run_path"))
+    geometry_refined_digest = refined.get("run_manifest_payload_digest")
+    subject_refined_name = getattr(eye_geometry, "source_refined_subject_run", None)
+    subject_refined_path = (
+        f"{EYE_GEOMETRY_STAGE_REFINED_SUBJECT}/{subject_refined_name}"
+        if subject_refined_name
+        else None
+    )
+    evidence = body_frame_supplier.get("source_eye_assignment")
+    evidence = evidence if isinstance(evidence, Mapping) else {}
+    evidence_path = str(evidence.get("refined_subject_masks_run_ref") or "").lstrip("/")
+    evidence_digest = evidence.get("run_manifest_payload_digest")
+    bundle_binding = _subject_shape_bundle_refined_binding(eye_geometry.group)
+    mismatches: list[str] = []
+    if geometry_refined_path != subject_refined_path or evidence_path != subject_refined_path:
+        mismatches.append(
+            f"refined run {geometry_refined_path!r} (eye geometry) vs "
+            f"{subject_refined_path!r} (subject shape)"
+        )
+    if (
+        evidence.get("schema_version")
+        != REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SCHEMA_VERSION
+        or not _is_sha256(evidence_digest)
+    ):
+        mismatches.append(
+            "the subject-shape side's refined eye-assignment evidence records no "
+            "refined core run-manifest payload digest"
+        )
+    elif evidence_digest != geometry_refined_digest:
+        mismatches.append(
+            f"refined run-manifest payload digest {geometry_refined_digest} (eye "
+            f"geometry) vs {evidence_digest} (subject-shape refined evidence)"
+        )
+    if bundle_binding is not None and (
+        str(bundle_binding["refined_run_path"]).lstrip("/") != geometry_refined_path
+        or bundle_binding["refined_manifest_payload_digest"] != geometry_refined_digest
+    ):
+        mismatches.append(
+            "refined run or run-manifest payload digest sealed by the bundle-sourced "
+            f"subject-shape run ({bundle_binding}) differs from the eye-geometry run's"
+        )
+    if mismatches:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: it and the subject-shape "
+            f"run {eye_geometry.group_path} do not derive from the same refined mask "
+            "run: " + "; ".join(mismatches) + "."
+        )
+
+    components: list[Dict[str, object]] = []
+    for component in ("eye_left", "eye_right"):
+        group_path = f"{ellipse_source.group_path}/components/{component}"
+        node = ellipse_source.group.get(f"components/{component}")
+        attrs = dict(node.attrs) if isinstance(node, zarr.Group) else {}
+        components.append(
+            {
+                "component": component,
+                "group_path": group_path,
+                "ellipse_params_path": f"{group_path}/ellipse_params",
+                "ellipse_success_path": f"{group_path}/ellipse_success",
+                "ellipse_source_contract": {
+                    key: _canonical_json_copy(attrs[key])
+                    for key in (
+                        "ellipse_method",
+                        "ellipse_recipe_sha256",
+                        "geometry_schema_id",
+                        "geometry_method",
+                        "source_mask_component",
+                        "ellipse_descriptor",
+                    )
+                    if key in attrs
+                },
+            }
+        )
+    return _canonical_json_copy(
+        {
+            "schema_id": EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_ID,
+            "schema_version": EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_VERSION,
+            "stage_group": EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN,
+            "run_name": ellipse_source.run_name,
+            "path": ellipse_source.group_path,
+            "recipe_id": recipe["recipe_id"],
+            "recipe_sha256": recipe["recipe_sha256"],
+            "pixels_verified": bool(authority["pixels_verified"]),
+            "candidate_status": authority["candidate_status"],
+            "selector_eligible": False,
+            "ellipse_descriptor": authority["ellipse_descriptor"],
+            "ellipse_axis_definition": (
+                "weighted second-moment axes: full axis length = 4 * sqrt(eigenvalue) "
+                "of the darkness-weighted covariance inside the refined eye mask"
+            ),
+            "circularity_gate": {
+                "threshold": float(ELLIPSE_CIRCULARITY_THRESHOLD),
+                "reject_condition": "minor / major > threshold",
+                "status": "unchanged_from_v6_not_retuned_for_weighted_axes",
+            },
+            "source_authority": authority,
+            "admission": {
+                "admitted_recipe_ids": sorted(EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS),
+                "subject_shape_run_path": eye_geometry.group_path,
+                "refined_run_path": geometry_refined_path,
+                "refined_run_manifest_payload_digest": geometry_refined_digest,
+                "refined_digest_compared_with": [
+                    "subject_shape.refined_eye_assignment_evidence.run_manifest_payload_digest",
+                    *(
+                        ["subject_shape.subject_shape_source_binding.authorities"]
+                        if bundle_binding is not None
+                        else []
+                    ),
+                ],
+                "row_identity_sha256": geometry_row_identity,
+                "row_count": int(row_count),
+                "pixels_verified_required": False,
+            },
+            "components": components,
+        }
+    )
+
+
 def _resolve_eye_angle_inputs(
     root: zarr.Group,
     *,
@@ -3760,13 +4139,33 @@ def _resolve_eye_angle_inputs(
     ] = None,
     _verify_staged_payload: bool = True,
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
+    eye_geometry_run: Optional[str] = None,
+    _staged_eye_geometry_run_authority: Optional[Mapping[str, Any]] = None,
 ) -> EyeAngleInputContext:
     method_version = _require_eye_angle_method_version(method_version)
+    if method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        if eye_geometry_run is None:
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} requires an explicit eye-geometry run "
+                "(--eye-geometry-run analysis/eye_geometry_runs/<run>)."
+            )
+        if (_staged_subject_shape_authority is None) != (
+            _staged_eye_geometry_run_authority is None
+        ):
+            raise ValueError(
+                f"Staged {EYE_ANGLE_METHOD_VERSION_V7} resolution needs both the staged "
+                "subject-shape and the staged eye-geometry run authorities."
+            )
+    elif eye_geometry_run is not None or _staged_eye_geometry_run_authority is not None:
+        raise ValueError(
+            f"An eye-geometry run applies only to {EYE_ANGLE_METHOD_VERSION_V7}; "
+            f"{method_version} reads subject-shape ellipses."
+        )
     if method_version != EYE_ANGLE_METHOD_VERSION_V5 and (
         diagnostic_refined_keypoint_run is not None
     ):
         raise ValueError(
-            "eye_angle_analysis.v6 cannot use refined-keypoint diagnostics."
+            f"{method_version} cannot use refined-keypoint diagnostics."
         )
     expected_keypoint_run = _exact_child_run_name(
         keypoint_run,
@@ -3799,7 +4198,9 @@ def _resolve_eye_angle_inputs(
             _completed_ineligible_subject_shape_candidate
         ),
         _verify_staged_payload=_verify_staged_payload,
-        _include_body_frame_authority=(method_version == EYE_ANGLE_METHOD_VERSION_V6),
+        _include_body_frame_authority=(
+            method_version in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+        ),
     )
     if diagnostic_run is None:
         (
@@ -3880,9 +4281,34 @@ def _resolve_eye_angle_inputs(
 
     body_frame_supplier = (
         _resolve_v6_body_frame_supplier(root, eye_geometry, row_count=row_count)
-        if method_version == EYE_ANGLE_METHOD_VERSION_V6
+        if method_version in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
         else None
     )
+    ellipse_source = None
+    ellipse_source_contract = None
+    if method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        if eye_geometry.stage_group != EYE_GEOMETRY_STAGE_SUBJECT_SHAPE:
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} requires a subject-shape body frame and "
+                f"row source; the resolved source is {eye_geometry.stage_group!r}."
+            )
+        ellipse_source = resolve_eye_geometry_run_ellipse_source(
+            root,
+            eye_geometry_run=eye_geometry_run,
+            _staged_eye_geometry_run_authority=_staged_eye_geometry_run_authority,
+            _verify_staged_payload=(
+                _verify_staged_payload
+                if _staged_eye_geometry_run_authority is not None
+                else True
+            ),
+        )
+        assert body_frame_supplier is not None
+        ellipse_source_contract = _admit_v7_ellipse_source(
+            eye_geometry=eye_geometry,
+            body_frame_supplier=body_frame_supplier,
+            ellipse_source=ellipse_source,
+            row_count=row_count,
+        )
     return EyeAngleInputContext(
         eye_geometry=eye_geometry,
         kp_group=kp_group,
@@ -3911,6 +4337,8 @@ def _resolve_eye_angle_inputs(
         canonical_keypoint_authority=canonical_authority,
         method_version=method_version,
         body_frame_supplier=body_frame_supplier,
+        ellipse_source=ellipse_source,
+        ellipse_source_contract=ellipse_source_contract,
     )
 
 
@@ -3973,11 +4401,28 @@ def _context_worker_logical_inputs(context: EyeAngleInputContext) -> tuple[str, 
 
 
 def _context_receipt_schema_version(context: EyeAngleInputContext) -> int:
-    return (
-        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
-        if context.method_version == EYE_ANGLE_METHOD_VERSION_V5
-        else EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
-    )
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V5:
+        return EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        return EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7
+    return EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
+
+
+def _ellipse_geometry(context: EyeAngleInputContext) -> Any:
+    """The source whose ``components/<eye>/ellipse_*`` arrays the kernel reads.
+
+    The subject-shape run for v5/v6; the admitted eye-geometry run for v7.
+    Both expose ``group``, ``group_path``, ``ellipse_params``,
+    ``ellipse_success`` and ``source_authority`` with the same relative paths.
+    """
+
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        if context.ellipse_source is None:
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} context lacks its eye-geometry ellipse source."
+            )
+        return context.ellipse_source
+    return context.eye_geometry
 
 
 def _v6_body_frame_authority_entries(
@@ -4047,7 +4492,7 @@ def _v6_body_frame_sources(
 def _logical_input_source_specs(
     context: EyeAngleInputContext,
 ) -> dict[str, dict[str, Any]]:
-    geometry = context.eye_geometry
+    geometry = _ellipse_geometry(context)
     geometry_path = str(geometry.group_path)
     ellipse_param_nodes = (
         geometry.group["components/eye_left/ellipse_params"],
@@ -4162,12 +4607,13 @@ def _load_eye_angle_chunk_input_snapshot(
     ):
         raise ValueError("Eye-angle input snapshot row bounds are invalid.")
     row_slice = slice(start_row, stop_row)
+    ellipse_geometry = _ellipse_geometry(context)
     return _EyeAngleChunkInputSnapshot(
         ellipse_params=_owned_c_array(
-            context.eye_geometry.ellipse_params[row_slice]
+            ellipse_geometry.ellipse_params[row_slice]
         ),
         ellipse_success=_owned_c_array(
-            context.eye_geometry.ellipse_success[row_slice]
+            ellipse_geometry.ellipse_success[row_slice]
         ),
         keypoints_roi=_owned_c_array(context.kp_group["keypoints_roi"][row_slice]),
         detection_success=_owned_c_array(
@@ -4540,14 +4986,22 @@ def _scan_stacked_receipt_input(
 
 def _receipt_chunk_records(
     accumulators: Mapping[str, _LogicalInputReceiptAccumulator],
+    *,
+    schema_version: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     try:
-        chunk_schema_version = _receipt_version_for_inventory(accumulators)
-    except ValueError as exc:
+        chunk_schema_version = (
+            _receipt_version_for_inventory(accumulators)
+            if schema_version is None
+            else int(schema_version)
+        )
+        inventory = _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION[chunk_schema_version]
+        if set(accumulators) != set(inventory):
+            raise ValueError
+    except (KeyError, ValueError) as exc:
         raise ValueError(
             "Receipt accumulators do not cover the worker input closure."
         ) from exc
-    inventory = _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION[chunk_schema_version]
     ranges = accumulators[inventory[0]].ranges
     if any(accumulator.ranges != ranges for accumulator in accumulators.values()):
         raise ValueError("Receipt accumulator chunk boundaries differ.")
@@ -4609,11 +5063,14 @@ def _verify_receipt_geometry_payloads(
     context: EyeAngleInputContext,
     parts: Mapping[str, Sequence[np.ndarray]],
 ) -> None:
-    authority = getattr(context.eye_geometry, "source_authority", None)
+    ellipse_geometry = _ellipse_geometry(context)
+    v7 = context.method_version == EYE_ANGLE_METHOD_VERSION_V7
+    authority_label = "eye-geometry run" if v7 else "subject-shape"
+    authority = getattr(ellipse_geometry, "source_authority", None)
     allowed = authority.get("allowed_arrays") if isinstance(authority, Mapping) else None
     if not isinstance(allowed, Mapping):
         raise ValueError(
-            "Staged eye-angle integrity lacks verified subject-shape payload authority."
+            f"Staged eye-angle integrity lacks verified {authority_label} payload authority."
         )
     relative_paths = {
         "left_params": "components/eye_left/ellipse_params",
@@ -4622,7 +5079,7 @@ def _verify_receipt_geometry_payloads(
         "right_success": "components/eye_right/ellipse_success",
     }
     for key, relative_path in relative_paths.items():
-        node = context.eye_geometry.group[relative_path]
+        node = ellipse_geometry.group[relative_path]
         values = (
             np.concatenate(tuple(parts[key]), axis=0)
             if parts[key]
@@ -4635,7 +5092,7 @@ def _verify_receipt_geometry_payloads(
         ):
             raise ValueError(
                 f"Staged eye-angle snapshot for {relative_path!r} differs from "
-                "verified subject-shape payload authority."
+                f"verified {authority_label} payload authority."
             )
 
 
@@ -4714,6 +5171,20 @@ def _build_staged_eye_angle_input_integrity_receipt(
     logical_input_specs = _logical_input_source_specs(context)
     logical_input_names = _context_worker_logical_inputs(context)
     receipt_schema_version = _context_receipt_schema_version(context)
+    # v5/v6: the subject-shape run and its authority; v7: the eye-geometry run
+    # and its detached authority (the subject-shape authority still binds the
+    # body frame and is sealed below as before).
+    ellipse_geometry = _ellipse_geometry(context)
+    ellipse_authority = getattr(ellipse_geometry, "source_authority", None)
+    v7_receipt = receipt_schema_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7
+    ellipse_authority_label = "eye-geometry run" if v7_receipt else "canonical subject-shape"
+    if not isinstance(ellipse_authority, Mapping) or not _is_sha256(
+        ellipse_authority.get("record_sha256")
+    ):
+        raise ValueError(
+            f"Staged eye-angle input integrity requires the {ellipse_authority_label} "
+            "authority of the ellipse arrays."
+        )
     keypoint_input_names = (
         "keypoints_roi",
         "detection_success",
@@ -4736,8 +5207,8 @@ def _build_staged_eye_angle_input_integrity_receipt(
     }
     geometry_hashes = {
         name: _StreamingArrayValuesSha256(
-            dtype=geometry.group[relative_path].dtype,
-            shape=geometry.group[relative_path].shape,
+            dtype=ellipse_geometry.group[relative_path].dtype,
+            shape=ellipse_geometry.group[relative_path].shape,
         )
         for name, relative_path in geometry_paths.items()
     }
@@ -4745,6 +5216,7 @@ def _build_staged_eye_angle_input_integrity_receipt(
         {} if _capture_telemetry is not None else None
     )
     geometry_path = str(geometry.group_path)
+    ellipse_path = str(ellipse_geometry.group_path)
     direct_sources = {
         "keypoints_roi": (
             context.kp_group["keypoints_roi"],
@@ -4771,12 +5243,12 @@ def _build_staged_eye_angle_input_integrity_receipt(
         (
             _scan_stacked_receipt_input,
             (
-                geometry.group[geometry_paths["left_params"]],
-                geometry.group[geometry_paths["right_params"]],
+                ellipse_geometry.group[geometry_paths["left_params"]],
+                ellipse_geometry.group[geometry_paths["right_params"]],
             ),
             {
-                "left_ref": f"{geometry_path}/{geometry_paths['left_params']}",
-                "right_ref": f"{geometry_path}/{geometry_paths['right_params']}",
+                "left_ref": f"{ellipse_path}/{geometry_paths['left_params']}",
+                "right_ref": f"{ellipse_path}/{geometry_paths['right_params']}",
                 "accumulator": accumulators["ellipse_params"],
                 "left_authority_hash": geometry_hashes["left_params"],
                 "right_authority_hash": geometry_hashes["right_params"],
@@ -4786,12 +5258,12 @@ def _build_staged_eye_angle_input_integrity_receipt(
         (
             _scan_stacked_receipt_input,
             (
-                geometry.group[geometry_paths["left_success"]],
-                geometry.group[geometry_paths["right_success"]],
+                ellipse_geometry.group[geometry_paths["left_success"]],
+                ellipse_geometry.group[geometry_paths["right_success"]],
             ),
             {
-                "left_ref": f"{geometry_path}/{geometry_paths['left_success']}",
-                "right_ref": f"{geometry_path}/{geometry_paths['right_success']}",
+                "left_ref": f"{ellipse_path}/{geometry_paths['left_success']}",
+                "right_ref": f"{ellipse_path}/{geometry_paths['right_success']}",
                 "accumulator": accumulators["ellipse_success"],
                 "left_authority_hash": geometry_hashes["left_success"],
                 "right_authority_hash": geometry_hashes["right_success"],
@@ -4853,7 +5325,9 @@ def _build_staged_eye_angle_input_integrity_receipt(
                     f"Receipt scan did not read {array_ref!r} exactly once per "
                     "independently decoded storage unit."
                 )
-    chunk_records = _receipt_chunk_records(accumulators)
+    chunk_records = _receipt_chunk_records(
+        accumulators, schema_version=receipt_schema_version
+    )
 
     keypoint_arrays = keypoint_authority.get("arrays")
     if not isinstance(keypoint_arrays, Mapping):
@@ -4871,10 +5345,11 @@ def _build_staged_eye_angle_input_integrity_receipt(
                 f"Eye-angle receipt snapshot for {name!r} differs from its "
                 "canonical keypoint authority."
             )
-    allowed_geometry = authority.get("allowed_arrays")
+    allowed_geometry = ellipse_authority.get("allowed_arrays")
     if not isinstance(allowed_geometry, Mapping):
         raise ValueError(
-            "Canonical subject-shape authority lacks its closed eye-array inventory."
+            f"{ellipse_authority_label[0].upper()}{ellipse_authority_label[1:]} "
+            "authority lacks its closed eye-array inventory."
         )
     for name, relative_path in geometry_paths.items():
         declared = allowed_geometry.get(relative_path)
@@ -4884,7 +5359,7 @@ def _build_staged_eye_angle_input_integrity_receipt(
         ):
             raise ValueError(
                 f"Eye-angle receipt snapshot for {relative_path!r} differs from "
-                "its canonical subject-shape authority."
+                f"its {ellipse_authority_label} authority."
             )
     if receipt_schema_version != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION:
         for name, declared in _v6_body_frame_authority_entries(context).items():
@@ -4915,6 +5390,16 @@ def _build_staged_eye_angle_input_integrity_receipt(
         ),
         "canonical_keypoint_authority": _canonical_json_copy(
             keypoint_authority
+        ),
+        **(
+            {
+                "eye_geometry_run_authority_sha256": str(
+                    ellipse_authority["record_sha256"]
+                ),
+                "eye_geometry_run_authority": _canonical_json_copy(ellipse_authority),
+            }
+            if v7_receipt
+            else {}
         ),
         "keypoint_axis": _keypoint_axis_receipt(context),
         "scientific_parameters": {
@@ -5088,6 +5573,19 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
             raise ValueError(
                 "Staged eye-angle v2 receipt must name eye_angle_analysis.v6."
             )
+    if (
+        type(receipt_version) is int
+        and receipt_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7
+    ):
+        expected_fields = expected_fields | {
+            "eye_angle_method_version",
+            "eye_geometry_run_authority_sha256",
+            "eye_geometry_run_authority",
+        }
+        if canonical.get("eye_angle_method_version") != EYE_ANGLE_METHOD_VERSION_V7:
+            raise ValueError(
+                "Staged eye-angle v3 receipt must name eye_angle_analysis.v7."
+            )
     if set(canonical) != expected_fields:
         raise ValueError("Staged eye-angle input integrity receipt fields are not exact.")
     if (
@@ -5150,6 +5648,17 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
     ):
         raise ValueError("Nested canonical keypoint authority is missing or stale.")
     canonical["canonical_keypoint_authority"] = keypoint_authority
+    if receipt_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7:
+        geometry_run_authority = canonical.get("eye_geometry_run_authority")
+        issues = validate_eye_geometry_run_authority(geometry_run_authority)
+        if issues or canonical.get("eye_geometry_run_authority_sha256") != (
+            geometry_run_authority.get("record_sha256")
+        ):
+            raise ValueError(
+                "Nested eye-geometry run authority is invalid, tampered or unbound: "
+                + ", ".join(sorted({issue.code for issue in issues}) or ["digest_unbound"])
+                + "."
+            )
 
     row_count = canonical.get("row_count")
     chunk_rows = canonical.get("requested_chunk_rows")
@@ -5277,6 +5786,17 @@ def _staged_subject_shape_authority_from_input_receipt(
 
     canonical = _canonical_staged_input_integrity_receipt(receipt)
     return _canonical_json_copy(canonical["subject_shape_authority"])
+
+
+def _staged_eye_geometry_run_authority_from_input_receipt(
+    receipt: Mapping[str, Any],
+) -> Optional[dict[str, Any]]:
+    """The sealed eye-geometry run authority of a v3 (v7) receipt, else None."""
+
+    canonical = _canonical_staged_input_integrity_receipt(receipt)
+    if canonical["schema_version"] != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7:
+        return None
+    return _canonical_json_copy(canonical["eye_geometry_run_authority"])
 
 
 def _staged_keypoint_authority_from_input_receipt(
@@ -5470,6 +5990,19 @@ def _validate_staged_eye_angle_input_integrity_receipt(
             "Staged eye-angle integrity receipt is not bound to this exact "
             "canonical keypoint source authority."
         )
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        geometry_run_authority = getattr(
+            context.ellipse_source, "source_authority", None
+        )
+        if (
+            not isinstance(geometry_run_authority, Mapping)
+            or _canonical_json_copy(geometry_run_authority)
+            != canonical["eye_geometry_run_authority"]
+        ):
+            raise ValueError(
+                "Staged eye-angle integrity receipt is not bound to this exact "
+                "eye-geometry run authority."
+            )
     if canonical["source_identity"] != _staged_input_source_identity(context):
         raise ValueError("Staged eye-angle receipt names different source runs or paths.")
     if canonical["source_contract_sha256"] != _canonical_json_sha256(
@@ -5797,7 +6330,15 @@ def _process_and_write_eye_angle_chunk(
     fps: Optional[float],
     _staged_input_integrity_receipt: Optional[Mapping[str, Any]] = None,
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
+    eye_geometry_run: Optional[str] = None,
 ) -> dict[str, object]:
+    staged_eye_geometry_run_authority = (
+        _staged_eye_geometry_run_authority_from_input_receipt(
+            _staged_input_integrity_receipt
+        )
+        if _staged_input_integrity_receipt is not None
+        else None
+    )
     staged_subject_shape_authority = (
         _staged_subject_shape_authority_from_input_receipt(
             _staged_input_integrity_receipt
@@ -5823,6 +6364,8 @@ def _process_and_write_eye_angle_chunk(
         _staged_keypoint_authority=staged_keypoint_authority,
         _verify_staged_payload=(staged_subject_shape_authority is None),
         method_version=method_version,
+        eye_geometry_run=eye_geometry_run,
+        _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
     )
     staged_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -5899,12 +6442,15 @@ def _is_selector_eligible_eye_angle_output(
 ) -> bool:
     """Allow canonical activation only for the maintained compact-v7 layout.
 
-    Both installed method versions (eye_angle_analysis.v5, the default, and
+    Both accepted method versions (eye_angle_analysis.v5, the default, and
     eye_angle_analysis.v6, accepted after its one-recording canary) follow the
-    same rule.  An unknown method version is refused.
+    same rule.  eye_angle_analysis.v7 reads a selector-ineligible eye-geometry
+    candidate and is therefore never selector eligible.  An unknown method
+    version is refused.
     """
 
-    _require_eye_angle_method_version(method_version)
+    if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V7:
+        return False
     return (
         not diagnostic_output
         and staged_input_integrity_receipt is None
@@ -5940,6 +6486,14 @@ def run(
         if _staged_input_integrity_receipt is not None
         else None
     )
+    staged_eye_geometry_run_authority = (
+        _staged_eye_geometry_run_authority_from_input_receipt(
+            _staged_input_integrity_receipt
+        )
+        if _staged_input_integrity_receipt is not None
+        else None
+    )
+    eye_geometry_run = getattr(args, "eye_geometry_run", None)
     context = _resolve_eye_angle_inputs(
         root,
         subject_shape_run=args.subject_shape_run,
@@ -5954,6 +6508,8 @@ def run(
         # historical full resolver validation.
         _verify_staged_payload=(_staged_input_integrity_receipt is None),
         method_version=method_version,
+        eye_geometry_run=eye_geometry_run,
+        _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
     )
     staged_input_integrity_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -6244,6 +6800,11 @@ def run(
                     worker_staged_input_integrity_receipt
                 ),
                 method_version=method_version,
+                **(
+                    {"eye_geometry_run": context.ellipse_source.run_name}
+                    if method_version == EYE_ANGLE_METHOD_VERSION_V7
+                    else {}
+                ),
             )
             for chunk_index, (start_row, stop_row) in enumerate(chunks)
         ]
@@ -7355,6 +7916,12 @@ def run(
         ),
         _verify_staged_payload=(staged_input_integrity_receipt is None),
         method_version=method_version,
+        eye_geometry_run=eye_geometry_run,
+        _staged_eye_geometry_run_authority=(
+            _canonical_json_copy(staged_eye_geometry_run_authority)
+            if staged_eye_geometry_run_authority is not None
+            else None
+        ),
     )
     if staged_input_integrity_receipt is not None:
         verified_staged_receipt = (
@@ -7596,6 +8163,11 @@ def run(
                 key: int(value) for key, value in context.keypoint_indices.items()
             },
             "run_name": args.run_name,
+            **(
+                {"ellipse_eye_geometry_run": context.ellipse_source.run_name}
+                if context.method_version == EYE_ANGLE_METHOD_VERSION_V7
+                else {}
+            ),
             "chunk_size": chunk_size,
             "execution_backend": backend,
             "dask_scheduler": scheduler_key,
@@ -7903,6 +8475,11 @@ def run(
                     else context.source_kp_run_name
                 ),
                 "eye_geometry_path": eye_geometry.group_path,
+                **(
+                    {"ellipse_eye_geometry_run": context.ellipse_source.run_name}
+                    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7
+                    else {}
+                ),
                 "keypoints_path": context.kp_group_path,
                 "detection_success_path": context.detection_success_path,
                 "instance_key_path": context.instance_key_path,

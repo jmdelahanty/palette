@@ -124,7 +124,9 @@ def test_writer_eligibility_refuses_unknown_method_version() -> None:
             diagnostic_output=False,
             staged_input_integrity_receipt=None,
             output_layout=LAYOUT,
-            method_version="eye_angle_analysis.v7",
+            # eye_angle_analysis.v7 now exists (always ineligible, see
+            # test_eye_angle_method_v7); v8 is still unknown.
+            method_version="eye_angle_analysis.v8",
         )
 
 
