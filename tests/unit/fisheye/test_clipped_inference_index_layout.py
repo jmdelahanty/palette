@@ -428,7 +428,15 @@ GOLDEN_SCOPES = (workflow.WORKFLOW_SCOPE_DOWNSTREAM, workflow.WORKFLOW_SCOPE_KEY
 def test_legacy_layout_plan_is_byte_identical_to_pre_change_golden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
 ) -> None:
-    plan = build_fixture_plan(tmp_path, monkeypatch, layout=LEGACY, scope=scope)
+    # The downstream scope now ends with a package cleanup job by default. The
+    # opt-out must reproduce the pre-change plan byte for byte.
+    plan = build_fixture_plan(
+        tmp_path,
+        monkeypatch,
+        layout=LEGACY,
+        scope=scope,
+        cleanup_nrs_after_success=False,
+    )
 
     assert normalized_plan_text(plan, tmp_path) == read_golden(scope)
 
