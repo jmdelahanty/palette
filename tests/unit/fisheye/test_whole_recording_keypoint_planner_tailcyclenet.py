@@ -30,7 +30,9 @@ from fisheye.cluster.keypoints.tailcyclenet import (
     DEFAULT_TAILCYCLENET_PREDICTION_RESOURCES,
     TailCycleNetProducerRequest,
 )
-from fisheye.cluster.lsf import LsfResources, build_bsub_command
+from fisheye.cluster import flat_roi_cache as cache_planner
+from fisheye.cluster.keypoints.common import FlatRoiCacheBinding
+from fisheye.cluster.lsf import LsfJob, LsfResources, build_bsub_command
 from fisheye.shared.pose_schema import schema_from_package
 from fisheye.shared.tailcyclenet_terminal_adapter import (
     build_tailcyclenet_pose_model_binding,
@@ -742,7 +744,10 @@ def test_tailcyclenet_cache_check_reads_the_pixel_type_from_the_manifest(
         tailcyclenet_mod.require_tailcyclenet_cache(
             _cache_binding(tmp_path, shape=(2, 350, 350)), target_id="target_0"
         )
-    with pytest.raises(ValueError, match="already exists"):
+    # A cache still to be built has no manifest to read.  Without the plan's
+    # own publisher job nothing states its pixel type, so it is refused; the
+    # accepted case is in test_whole_recording_keypoint_planner_roi_cache.py.
+    with pytest.raises(ValueError, match="cannot rely on the pixel type"):
         tailcyclenet_mod.require_tailcyclenet_cache(
             _cache_binding(
                 tmp_path,
@@ -759,6 +764,142 @@ def test_tailcyclenet_cache_check_reads_the_pixel_type_from_the_manifest(
         tailcyclenet_mod.require_tailcyclenet_cache(
             _cache_binding(tmp_path), target_id="target_0"
         )
+
+
+# --- a cache still to be built ------------------------------------------------
+
+
+def _planned_cache_paths(tmp_path: Path) -> tuple[Path, Path]:
+    manifest = (tmp_path / "caches" / "target_0.flat_roi_cache.json").resolve()
+    return manifest, manifest.with_suffix(".bin")
+
+
+def _planned_binding(tmp_path: Path, **overrides) -> FlatRoiCacheBinding:
+    manifest, payload = _planned_cache_paths(tmp_path)
+    values = {
+        "manifest_path": manifest,
+        "manifest_sha256": None,
+        "payload_path": payload,
+        "crop_run": "crop_001",
+        "cache_key": None,
+        "crop_signature": "signature-target_0",
+        "crop_revision": "revision-001",
+        "shape": (2, 348, 348),
+        "total_bytes": 2 * 348 * 348,
+        "payload_sha256": None,
+        "availability": "planned",
+        "producer_job_key": "cache_bundle:000",
+    }
+    values.update(overrides)
+    return FlatRoiCacheBinding(**values)
+
+
+def _publisher_job(tmp_path: Path, binding: FlatRoiCacheBinding) -> LsfJob:
+    (bundle,) = cache_planner.plan_flat_roi_cache_bundles(
+        [
+            cache_planner.PlannedFlatRoiCacheTarget(
+                target_id="target_0",
+                analysis_zarr=tmp_path / "target_0_analysis.zarr",
+                cache=binding,
+            )
+        ]
+    )
+    return cache_planner.build_flat_roi_cache_bundle_job(
+        workflow_id=RUN_LABEL,
+        bundle=bundle,
+        repo=tmp_path / "repo",
+        run_root=tmp_path / "run",
+        resources=LsfResources(queue="gpu_l4", ncores=8, mem_gb=64, gpus=1),
+    )
+
+
+def test_tailcyclenet_accepts_a_planned_cache_the_plan_itself_guarantees(
+    tmp_path: Path,
+) -> None:
+    require = tailcyclenet_mod.require_tailcyclenet_cache
+    binding = _planned_binding(tmp_path)
+
+    # A bundle task and a single cache job both run the shared publisher.
+    require(
+        binding, target_id="target_0", producer_job=_publisher_job(tmp_path, binding)
+    )
+    single = cache_planner.build_flat_roi_cache_job(
+        workflow_id=RUN_LABEL,
+        target_id="target_0",
+        analysis_zarr=tmp_path / "target_0_analysis.zarr",
+        cache=binding,
+        repo=tmp_path / "repo",
+        run_root=tmp_path / "run",
+        resources=LsfResources(queue="gpu_l4", ncores=8, mem_gb=64, gpus=1),
+    )
+    require(binding, target_id="target_0", producer_job=single)
+
+
+def test_tailcyclenet_refuses_a_planned_cache_nothing_guarantees(
+    tmp_path: Path,
+) -> None:
+    require = tailcyclenet_mod.require_tailcyclenet_cache
+    binding = _planned_binding(tmp_path)
+    publisher = _publisher_job(tmp_path, binding)
+    resources = LsfResources(queue="gpu_l4", ncores=8, mem_gb=64, gpus=1)
+
+    def job(command: tuple[str, ...], key: str = "cache_bundle:000") -> LsfJob:
+        return LsfJob(
+            job_key=key,
+            job_name="cache",
+            command=command,
+            resources=resources,
+            stdout_path=tmp_path / "cache.out",
+            stderr_path=tmp_path / "cache.err",
+        )
+
+    worker = ("scripts/py", "-m", "fisheye.cluster.flat_roi_cache")
+    elsewhere = str(tmp_path / "caches" / "other.flat_roi_cache.json")
+    not_guaranteed = {
+        "no producer job": None,
+        "another job's key": job(publisher.command, key="cache_bundle:001"),
+        "not the publisher": job(("true",)),
+        "another module": job(
+            (
+                "scripts/py",
+                "-m",
+                "some.other.builder",
+                "--manifest-path",
+                str(binding.manifest_path),
+                "--expected-contract-json-file",
+                "contract.json",
+            )
+        ),
+        "another manifest": job(
+            (
+                *worker,
+                "--manifest-path",
+                elsewhere,
+                "--expected-contract-json-file",
+                "contract.json",
+            )
+        ),
+        "no planned contract": job(
+            (*worker, "--manifest-path", str(binding.manifest_path))
+        ),
+    }
+    for reason, producer_job in not_guaranteed.items():
+        with pytest.raises(ValueError, match="cannot rely on the pixel type"):
+            require(binding, target_id="target_0", producer_job=producer_job)
+            pytest.fail(reason)
+
+    two_bytes_per_pixel = _planned_binding(tmp_path, total_bytes=2 * 2 * 348 * 348)
+    with pytest.raises(
+        ValueError, match="requires a uint8 flat ROI cache, but its planned"
+    ):
+        require(
+            two_bytes_per_pixel,
+            target_id="target_0",
+            producer_job=_publisher_job(tmp_path, two_bytes_per_pixel),
+        )
+    odd = _planned_binding(tmp_path, shape=(2, 349, 350), total_bytes=2 * 349 * 350)
+    with pytest.raises(ValueError, match="requires even crop dimensions, not 350x349"):
+        require(odd, target_id="target_0", producer_job=_publisher_job(tmp_path, odd))
 
 
 @pytest.mark.parametrize(

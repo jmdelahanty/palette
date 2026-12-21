@@ -741,7 +741,14 @@ def build_plan(
                     f"requested={model_input_stride}, contract={model_input_runtime.model_stride}."
                 )
         else:
-            require_tailcyclenet_cache(cache, target_id=target.target_id)
+            require_tailcyclenet_cache(
+                cache,
+                target_id=target.target_id,
+                producer_job=next(
+                    (job for job in jobs if job.job_key == cache.producer_job_key),
+                    None,
+                ),
+            )
         (
             expected_keypoint,
             expected_quality,

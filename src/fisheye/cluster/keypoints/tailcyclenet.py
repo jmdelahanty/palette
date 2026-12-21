@@ -38,6 +38,7 @@ from fisheye.shared.zarr.benchmark_runtime import sha256_file
 
 KEYPOINT_PRODUCER_TAILCYCLENET = "tailcyclenet"
 TAILCYCLENET_TERMINAL_MODULE = "fisheye.utils.run_whole_recording_tailcyclenet_terminal"
+FLAT_ROI_CACHE_PUBLISHER_MODULE = "fisheye.cluster.flat_roi_cache"
 DEFAULT_TAILCYCLENET_MAX_RAM_GB = 48
 DEFAULT_TAILCYCLENET_FRAME_CHECK_COUNT = 16
 # One L4, 8 slots, 64 GB and about 2.5 h for a 543,596-frame stream in the
@@ -150,33 +151,91 @@ def resolve_tailcyclenet_producer_binding(
     )
 
 
-def require_tailcyclenet_cache(cache: FlatRoiCacheBinding, *, target_id: str) -> None:
+def _publishes_flat_roi_cache(job: LsfJob, manifest_path: Path) -> bool:
+    """Whether ``job`` runs the shared flat-cache publisher for this manifest.
+
+    A cache build is either the job's own command or one task of a bundle.  The
+    publisher must be given the planned contract, which is what makes it refuse
+    a cache whose shape or byte count differs from the plan.
+    """
+
+    commands = [tuple(job.command)]
+    if job.execution_group is not None:
+        commands.extend(tuple(task.command) for task in job.execution_group.tasks)
+    for command in commands:
+        runs_publisher = any(
+            flag == "-m" and module == FLAT_ROI_CACHE_PUBLISHER_MODULE
+            for flag, module in zip(command, command[1:])
+        )
+        publishes_manifest = any(
+            flag == "--manifest-path" and value == str(manifest_path)
+            for flag, value in zip(command, command[1:])
+        )
+        if (
+            runs_publisher
+            and publishes_manifest
+            and "--expected-contract-json-file" in command
+        ):
+            return True
+    return False
+
+
+def require_tailcyclenet_cache(
+    cache: FlatRoiCacheBinding,
+    *,
+    target_id: str,
+    producer_job: LsfJob | None = None,
+) -> None:
     """Refuse a flat ROI cache the lossless staging encode cannot take.
 
     The job stages cache rows as one gray video without padding or resizing, so
     the rows must be uint8 with an even height and width.
+
+    A cache that exists states its pixel type in its manifest.  A cache still
+    to be built has no manifest, so it is accepted only when the plan itself
+    guarantees uint8: ``producer_job`` is the plan's job that publishes this
+    manifest through ``fisheye.cluster.flat_roi_cache`` with the planned
+    contract, and the planned binding states one byte per pixel.  The flat cache
+    format is uint8 by construction: the builder writes no other pixel type and
+    the publisher validates what it built (uint8, planned shape and byte count)
+    before it publishes.  The terminal job checks pixel type and dimensions
+    again on the node.
     """
 
-    if cache.availability != "existing":
-        raise ValueError(
-            f"TailCycleNet planning for {target_id!r} needs a flat ROI cache that "
-            "already exists: the pixel type of a cache still to be built cannot "
-            "be checked."
-        )
-    array = load_flat_roi_cache_manifest(cache.manifest_path).get("array")
-    if not isinstance(array, Mapping):
-        raise ValueError("Flat ROI cache manifest lacks array metadata.")
-    dtype_name = str(array.get("dtype") or "")
-    if dtype_name != "uint8":
-        raise ValueError(
-            f"TailCycleNet staging for {target_id!r} requires a uint8 flat ROI "
-            f"cache, not {dtype_name!r}."
-        )
-    _rows, height, width = (int(value) for value in cache.shape)
-    if list(array.get("shape") or ()) != [_rows, height, width]:
-        raise ValueError(
-            f"Flat ROI cache manifest shape for {target_id!r} differs from its binding."
-        )
+    rows, height, width = (int(value) for value in cache.shape)
+    if cache.availability == "existing":
+        array = load_flat_roi_cache_manifest(cache.manifest_path).get("array")
+        if not isinstance(array, Mapping):
+            raise ValueError("Flat ROI cache manifest lacks array metadata.")
+        dtype_name = str(array.get("dtype") or "")
+        if dtype_name != "uint8":
+            raise ValueError(
+                f"TailCycleNet staging for {target_id!r} requires a uint8 flat ROI "
+                f"cache, not {dtype_name!r}."
+            )
+        if list(array.get("shape") or ()) != [rows, height, width]:
+            raise ValueError(
+                f"Flat ROI cache manifest shape for {target_id!r} differs from its "
+                "binding."
+            )
+    else:
+        if (
+            producer_job is None
+            or producer_job.job_key != cache.producer_job_key
+            or not _publishes_flat_roi_cache(producer_job, cache.manifest_path)
+        ):
+            raise ValueError(
+                f"TailCycleNet planning for {target_id!r} cannot rely on the pixel "
+                "type of its planned flat ROI cache: no job of this plan publishes "
+                f"{cache.manifest_path} through {FLAT_ROI_CACHE_PUBLISHER_MODULE} "
+                "with the planned contract."
+            )
+        if int(cache.total_bytes) != rows * height * width:
+            raise ValueError(
+                f"TailCycleNet staging for {target_id!r} requires a uint8 flat ROI "
+                f"cache, but its planned cache states {cache.total_bytes} bytes for "
+                f"{rows}x{height}x{width} pixels."
+            )
     if height % 2 or width % 2:
         raise ValueError(
             f"TailCycleNet staging for {target_id!r} requires even crop dimensions, "
