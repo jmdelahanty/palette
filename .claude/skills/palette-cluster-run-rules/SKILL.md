@@ -10,8 +10,8 @@ exists, because a rule without its reason gets worked around.
 
 Written 2026-12-21 from the records of the first run of the pipeline on
 current-layout ("unified") recordings, 19 to 21 December 2026, and from the
-code at `fb8620266` (head of pull request #557, not on main when this was
-written). The author of this skill ran nothing except `--help` and read-only
+code at `fb8620266` (head of pull request #557, which merged to main
+as `f3e253a63` on 2026-12-21). The author of this skill ran nothing except `--help` and read-only
 file reads. Every command below is copied from a record of a command that ran
 in that run, and says which record: a file in the operations folder, or the
 run's session transcript together with the result file that shows it ran.
@@ -107,7 +107,9 @@ git -C /groups/johnson/johnsonlab/jeremy/gitrepos/palette rev-parse --short HEAD
 - Pass the deployment to planners as `--palette-repo` (or `--repo`) with the
   full 40-character commit as `--palette-commit` where the planner takes one.
 - State on 2026-12-21: the newest deployment whose commit was CI green is
-  `…-53f6284c`. `fb8620266` had no deployment and its CI was still running.
+  `…-53f6284c`. Pull request #557 merged to main as `f3e253a63` the same day;
+  no deployment of main had been made from it when this was written. Make one
+  from current main rather than reuse `…-53f6284c`.
 
 ## 2. Check the registry schema before using a deployment
 

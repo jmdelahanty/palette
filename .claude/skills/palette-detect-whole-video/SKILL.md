@@ -21,7 +21,8 @@ submitted a run with it.
 
 Updated 2026-12-21 from the records of the planner's first runs on
 current-layout ("unified") recordings, 2026-12-19, and the code at `fb8620266`
-(head of pull request #557, not on main when written). The author of the
+(head of pull request #557, which merged to main
+as `f3e253a63` on 2026-12-21). The author of the
 update ran nothing but `--help`. Changed: the "Unified recordings" section,
 the resources in Step 5, and the notes marked 2026-12-21. This planner is now
 one of two ways to get a detect run; `palette-run-recording-to-crops` has the

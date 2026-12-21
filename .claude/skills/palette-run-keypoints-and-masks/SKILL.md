@@ -29,8 +29,8 @@ and are selected as one. **Activation** writes into the store's root which
 bundle is the one to use (its authority). The **ROI cache** is one large
 temporary file per recording on `/nrs` holding every crop, decoded once.
 
-Written 2026-12-21 from the code at `fb8620266` (head of pull request #557,
-not on main when written) and from the records of 19 to 21 December 2026.
+Written 2026-12-21 from the code at `fb8620266` (head of pull request #557, which merged to main
+as `f3e253a63` on 2026-12-21) and from the records of 19 to 21 December 2026.
 What ran, and the author of this skill ran none of it:
 
 - The plan order above ran once, on one recording

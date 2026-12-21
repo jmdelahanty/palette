@@ -17,8 +17,8 @@ them.
 3. **Eye angles.** Left and right eye angles and their medians. Two cluster
    jobs: a plan that writes a receipt, then an apply.
 
-Written 2026-12-21 from the code at `fb8620266` (head of pull request #557,
-not on main when written) and from the one time this ran: recording
+Written 2026-12-21 from the code at `fb8620266` (head of pull request #557, which merged to main
+as `f3e253a63` on 2026-12-21) and from the one time this ran: recording
 `2026_10_17_12_06_15` Cam2010093 (a non-pigmented fish, 543,571 frames at 100
 frames per second), 2026-12-21 03:09Z to 03:23Z, deployment `a15b81cc`. The
 author of this skill ran none of it. The session that ran it did not check the

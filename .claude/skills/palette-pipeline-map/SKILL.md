@@ -8,8 +8,8 @@ description: Map of Palette's pipeline from rig recording to eye angles and expo
 Reference only. This skill runs nothing. First assembled 2026-11-17 from code
 at main `8d5d7809`. The route for current-layout recordings was rewritten on
 2026-12-21 from the records of the first run of that route (19 to 21 December
-2026) and the code at `fb8620266` (head of pull request #557, not on main when
-written). Automation state changes; re-check an edge before relying on it.
+2026) and the code at `fb8620266` (head of pull request #557, which merged to main
+as `f3e253a63` on 2026-12-21). Automation state changes; re-check an edge before relying on it.
 
 A **current-layout** recording, also called "unified" or "v2", is anything
 recorded since October 2026. Its recording id starts `source_recording_`. A

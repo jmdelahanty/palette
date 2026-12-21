@@ -24,8 +24,8 @@ named output group in it, such as `detect_runs/<name>`. A run is
 **selector-ineligible** when it is complete but is only ever used by name.
 The **gate** is the circle a detection's centre must fall inside to be kept.
 
-Written 2026-12-21 from the code at `fb8620266` (head of pull request #557,
-not on main when written) and from the records of 19 to 21 December 2026,
+Written 2026-12-21 from the code at `fb8620266` (head of pull request #557, which merged to main
+as `f3e253a63` on 2026-12-21) and from the records of 19 to 21 December 2026,
 when these steps ran for the first time on current-layout recordings: 43
 recordings by the offline route, one by the live route. The author of this
 skill ran no step of it; the author ran each module's `--help` and read files
@@ -499,8 +499,13 @@ In the batch that was 0 to 3,323 rows per recording.
   but not published this way, the live record has 5 frames with no crop and
   44 jumps of 3,200 to 3,600 px. The dish gate and the jump filter are meant
   to drop those; that was not run.
-- Keypoints and masks have not been run on a crop run made from a live detect
-  run.
+- On a crop run made from a live detect run, only TailCycleNet keypoints have
+  been run (2026-12-21, `2026_11_05_17_58_18` Cam2010094, by the
+  `palette-tailcycle` agent with its keypoints-only planner branch, not on main
+  when written; its report: cache build 202 s for 26.9 GB, prediction 2,409 s,
+  all 182,185 rows successful; run root
+  `/groups/johnson/johnsonlab/jeremy/operations/tailcyclenet_kp_seed_20261221_v1`).
+  The 5-point pose model and masks have not been run on such a crop run.
 - A recording stored as several clips stops at arena geometry. The fit, the
   candidate builder and the approval request each accept one video only.
 - Approval from Palette's fit alone, for a recording with no rig-registered
