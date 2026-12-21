@@ -32,6 +32,7 @@ from fisheye.cluster.clipped_detection import (
 from fisheye.cluster.clipped_inference_cleanup import cleanup
 from fisheye.cluster.clipped_inference import assignment_keypoint_binding
 from fisheye.cluster.clipped_inference_validate import (
+    REPORT_SCHEMA as VALIDATION_REPORT_SCHEMA,
     _cache_manifest_report,
     _cache_validation_mode,
     _instance_keys,
@@ -374,6 +375,7 @@ def _build_fixture_plan(
     keypoint_publication_profile: str = (
         workflow.COMPATIBILITY_KEYPOINT_SHARD_AGGREGATE_PROFILE
     ),
+    cleanup_nrs_after_success: bool = True,
 ) -> workflow.ClippedInferencePlan:
     indexed_work_unit_count = (
         work_unit_count
@@ -601,6 +603,7 @@ def _build_fixture_plan(
         keypoint_publication_profile=keypoint_publication_profile,
         registered_gate_requirement=registered_gate_requirement,
         registered_gate_run=registered_gate_run,
+        cleanup_nrs_after_success=cleanup_nrs_after_success,
     )
 
 
@@ -641,6 +644,8 @@ def test_canonical_keypoint_scope_uses_strict_v2_without_ordinary_finalizer(
     rendered_commands = "\n".join(" ".join(job.command) for job in jobs.values())
 
     assert plan.workflow_scope == workflow.WORKFLOW_SCOPE_KEYPOINTS
+    assert plan.cleanup_nrs_after_success is False
+    assert "nrs_cleanup" not in jobs
     assert plan.keypoint_publication_profile == (
         workflow.STRICT_V2_KEYPOINT_PUBLICATION_PROFILE
     )
@@ -898,6 +903,19 @@ def test_build_plan_has_parallel_keypoint_mask_branch_and_join(
     clip_id = "clip_000000"
 
     assert len(plan.lsf_workflow.jobs) == 20
+    assert plan.cleanup_nrs_after_success is True
+    full_cleanup = jobs["nrs_cleanup"]
+    assert full_cleanup.dependency.upstream_job_keys == ("registry_finalize",)
+    assert jobs["registry_finalize"].dependency.upstream_job_keys == (
+        f"validate:{target_safe}",
+    )
+    assert (
+        "-- scripts/py -m fisheye.cluster.clipped_inference_cleanup "
+        f"--plan {tmp_path / 'run' / 'plan.json'} "
+        f"--cache-root {tmp_path / 'cache_root'} "
+        f"--package-root {tmp_path / 'package_root'} "
+        f"--apply --output-json {tmp_path / 'run' / 'cleanup' / 'nrs_cleanup.json'}"
+    ) in " ".join(full_cleanup.command)
     keypoint_array = jobs[f"keypoints_array:{target_safe}"]
     subject_mask_array = jobs[f"subject_masks_array:{target_safe}"]
     package_array = jobs[f"mask_package_array:{target_safe}"]
@@ -1614,6 +1632,7 @@ def test_detection_scope_converges_on_canonical_recording_snapshots(
     assert plan.lsf_workflow.metadata["workflow_scope"] == "detection_only"
     assert len(jobs) == 8
     assert "registry_finalize" not in jobs
+    assert "nrs_cleanup" not in jobs
     assert not any(key.startswith("cache_array:") for key in jobs)
     assert not any(key.startswith("keypoints_array:") for key in jobs)
     assert not any(key.startswith("subject_masks_array:") for key in jobs)
@@ -1769,7 +1788,8 @@ def test_downstream_scope_uses_one_recording_crop_provider_and_clip_row_arrays(
     assert plan.palette_commit == "c" * 40
     assert plan.to_json()["palette_commit"] == "c" * 40
     assert set(plan.model_bindings) == {"pose", "subject_masks"}
-    assert plan.cleanup_nrs_after_success is False
+    assert plan.cleanup_nrs_after_success is True
+    assert plan.to_json()["cleanup_nrs_after_success"] is True
     assert plan.lsf_workflow.metadata["workflow_scope"] == (
         "downstream_from_finalized_detection"
     )
@@ -1785,7 +1805,39 @@ def test_downstream_scope_uses_one_recording_crop_provider_and_clip_row_arrays(
         f"mask_package_array:{target_safe}",
         f"mask_publish:{target_safe}",
         f"validate:{target_safe}",
+        "nrs_cleanup",
     }
+    # The downstream scope has no registry finalizer: its cleanup waits for the
+    # target's terminal validation job and names only the package root.
+    cleanup_job = jobs["nrs_cleanup"]
+    assert plan.lsf_workflow.jobs[-1] is cleanup_job
+    assert cleanup_job.dependency.upstream_job_keys == (f"validate:{target_safe}",)
+    cleanup_command = " ".join(cleanup_job.command)
+    assert (
+        "-- scripts/py -m fisheye.cluster.clipped_inference_cleanup "
+        f"--plan {tmp_path / 'run' / 'plan.json'} "
+        f"--package-root {tmp_path / 'package_root'} "
+        f"--apply --output-json {tmp_path / 'run' / 'cleanup' / 'nrs_cleanup.json'}"
+    ) in cleanup_command
+    assert "--cache-root" not in cleanup_job.command
+    assert (
+        f"--expected-output {tmp_path / 'run' / 'cleanup' / 'nrs_cleanup.json'}"
+        in cleanup_command
+    )
+    assert plan.lsf_workflow.metadata["scheduler_submission_count"] == len(jobs)
+    # No downstream job builds or reads a flat ROI cache, so the cache root is
+    # not this plan's to clean.
+    cache_dir = str(target["cache_dir"])
+    for job in jobs.values():
+        commands = [job.command]
+        if job.execution_group is not None:
+            commands.extend(task.command for task in job.execution_group.tasks)
+        assert not any(cache_dir in str(arg) for cmd in commands for arg in cmd)
+    cleanup_fragment = plan.lsf_workflow.to_json()["metadata"]["fragments"][-1]
+    assert cleanup_fragment["fragment_id"] == "nrs_package_cleanup"
+    assert cleanup_fragment["requires"] == [f"validated_analysis:{target_safe}"]
+    assert cleanup_fragment["job_keys"] == ["nrs_cleanup"]
+    assert cleanup_fragment["provides"] == ["nrs_packages_cleaned"]
     assert not any("detect_artifact" in key for key in jobs)
     assert not any(key.startswith("cache_array:") for key in jobs)
     assert not any(key.startswith("proxy:") for key in jobs)
@@ -1879,6 +1931,65 @@ def test_downstream_scope_uses_one_recording_crop_provider_and_clip_row_arrays(
     )
 
 
+def test_downstream_scope_cleanup_waits_for_every_target_terminal_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _build_fixture_plan(
+        tmp_path,
+        monkeypatch,
+        target_count=4,
+        max_active_targets=2,
+        work_unit_count=2,
+        workflow_scope=workflow.WORKFLOW_SCOPE_DOWNSTREAM,
+    )
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    validation_keys = tuple(
+        "validate:"
+        + workflow.safe_component(
+            str(target["target_id"]), default="target", max_length=56
+        )
+        for target in plan.target_plans
+    )
+
+    assert len(validation_keys) == 4
+    assert set(validation_keys) <= set(jobs)
+    assert [key for key in jobs if key == "nrs_cleanup"] == ["nrs_cleanup"]
+    assert jobs["nrs_cleanup"].dependency.upstream_job_keys == validation_keys
+    cleanup_fragment = plan.lsf_workflow.to_json()["metadata"]["fragments"][-1]
+    assert cleanup_fragment["requires"] == [
+        key.replace("validate:", "validated_analysis:", 1) for key in validation_keys
+    ]
+    assert cleanup_fragment["metadata"]["target_count"] == 4
+
+
+def test_downstream_scope_cleanup_opt_out_plans_the_pre_cleanup_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _build_fixture_plan(
+        tmp_path,
+        monkeypatch,
+        work_unit_count=2,
+        workflow_scope=workflow.WORKFLOW_SCOPE_DOWNSTREAM,
+        cleanup_nrs_after_success=False,
+    )
+    target_safe = workflow.safe_component(
+        str(plan.target_plans[0]["target_id"]), default="target", max_length=56
+    )
+    jobs = [job.job_key for job in plan.lsf_workflow.jobs]
+
+    assert plan.cleanup_nrs_after_success is False
+    assert plan.to_json()["cleanup_nrs_after_success"] is False
+    assert "nrs_cleanup" not in jobs
+    assert jobs[-1] == f"validate:{target_safe}"
+    assert len(jobs) == 10
+    assert not any(
+        fragment["fragment_id"] == "nrs_package_cleanup"
+        for fragment in plan.lsf_workflow.to_json()["metadata"]["fragments"]
+    )
+
+
 def test_downstream_crop_row_partition_rejects_gap_before_job_planning() -> None:
     with pytest.raises(ValueError, match="starts at 101, expected 100"):
         workflow._planned_crop_row_count(
@@ -1944,6 +2055,53 @@ def test_downstream_scope_cli_does_not_require_detection_model_arguments() -> No
     assert args.workflow_scope == workflow.WORKFLOW_SCOPE_DOWNSTREAM
     assert args.detection_set_id is None
     assert args.detection_run_id is None
+    assert args.no_cleanup_nrs_after_success is False
+
+
+@pytest.mark.parametrize("opt_out", (False, True))
+def test_downstream_scope_cli_passes_the_cleanup_opt_out_to_the_planner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    opt_out: bool,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class _Planned(Exception):
+        pass
+
+    def fake_build_plan(**kwargs: object) -> None:
+        captured.update(kwargs)
+        raise _Planned
+
+    monkeypatch.setattr(workflow, "load_target_manifest", lambda _path: ("target",))
+    monkeypatch.setattr(workflow, "build_plan", fake_build_plan)
+    argv = [
+        "--workflow-scope",
+        "downstream",
+        "--manifest",
+        str(tmp_path / "targets.json"),
+        "--run-label",
+        "downstream_only",
+        "--run-root",
+        str(tmp_path / "run"),
+        "--pose-set-id",
+        "pose_set",
+        "--pose-run-id",
+        "pose_run",
+        "--subject-mask-set-id",
+        "mask_set",
+        "--subject-mask-run-id",
+        "mask_run",
+        "--dry-run",
+    ]
+    if opt_out:
+        argv.append("--no-cleanup-nrs-after-success")
+
+    with pytest.raises(_Planned):
+        workflow.main(argv)
+
+    assert captured["workflow_scope"] == workflow.WORKFLOW_SCOPE_DOWNSTREAM
+    assert captured["cleanup_nrs_after_success"] is (not opt_out)
 
 
 def test_keypoint_recovery_reuses_cache_and_raw_masks(
@@ -2191,15 +2349,18 @@ def test_keypoint_recovery_republishes_receipt_composed_mask_packages(
     )
 
 
+@pytest.mark.parametrize("source_cleanup", (False, True))
 def test_keypoint_recovery_supports_downstream_plan_and_repo_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    source_cleanup: bool,
 ) -> None:
     source = _build_fixture_plan(
         tmp_path,
         monkeypatch,
         work_unit_count=2,
         workflow_scope=workflow.WORKFLOW_SCOPE_DOWNSTREAM,
+        cleanup_nrs_after_success=source_cleanup,
     )
     source_plan = tmp_path / "source_downstream_plan.json"
     _write_json(source_plan, source.to_json())
@@ -2230,9 +2391,28 @@ def test_keypoint_recovery_supports_downstream_plan_and_repo_override(
     )
     jobs = {job.job_key: job for job in plan.workflow.jobs}
 
-    assert len(jobs) == 6
+    target_safe = workflow.safe_component(
+        str(source.target_plans[0]["target_id"]), default="target", max_length=56
+    )
     assert "registry_finalize" not in jobs
-    assert "nrs_cleanup" not in jobs
+    assert plan.payload["cleanup_nrs_after_success"] is source_cleanup
+    if source_cleanup:
+        # The recovery rebuilds and republishes the source plan's packages, so
+        # it inherits their cleanup, gated on its own validation reports.
+        assert len(jobs) == 7
+        recovery_root = tmp_path / "downstream_recovery"
+        assert jobs["nrs_cleanup"].dependency.upstream_job_keys == (
+            f"validate:{target_safe}",
+        )
+        assert (
+            "-- scripts/py -m fisheye.cluster.clipped_inference_cleanup "
+            f"--plan {recovery_root / 'plan.json'} "
+            f"--package-root {tmp_path / 'package_root'} "
+            f"--apply --output-json {recovery_root / 'cleanup' / 'nrs_cleanup.json'}"
+        ) in " ".join(jobs["nrs_cleanup"].command)
+    else:
+        assert len(jobs) == 6
+        assert "nrs_cleanup" not in jobs
     assert plan.repo == deployment.resolve()
     assert plan.payload["repo"] == str(deployment.resolve())
     assert plan.payload["palette_commit"] == deployment_commit
@@ -2699,6 +2879,20 @@ def test_cleanup_is_confined_and_requires_registry_success(
     assert report["removed_count"] == 2
     assert not cache_dir.exists()
     assert not package_dir.exists()
+    assert list(report) == [
+        "schema",
+        "status",
+        "apply",
+        "plan_path",
+        "registry_report",
+        "planned_count",
+        "removed_count",
+        "planned",
+        "removed",
+        "finished_at_utc",
+    ]
+    assert report["registry_report"] == str(run_root / "registry" / "reconcile.json")
+    assert [item["kind"] for item in report["removed"]] == ["cache_dir", "package_dir"]
 
 
 def test_cleanup_refuses_allowed_root_itself(tmp_path: Path) -> None:
@@ -2733,6 +2927,326 @@ def test_cleanup_refuses_allowed_root_itself(tmp_path: Path) -> None:
             cache_root=cache_root,
             package_root=package_root,
         )
+
+
+def _downstream_cleanup_fixture(
+    tmp_path: Path,
+    *,
+    target_ids: tuple[str, ...] = ("target_a", "target_b"),
+) -> dict[str, object]:
+    """A materialized downstream plan whose targets all validated."""
+
+    cache_root = tmp_path / "cache"
+    package_root = tmp_path / "packages"
+    run_root = tmp_path / "run"
+    plan_path = run_root / "plan.json"
+    targets = []
+    for target_id in target_ids:
+        package_dir = package_root / "campaign" / target_id
+        package_dir.mkdir(parents=True)
+        (package_dir / "clip_000000.tar.gz").write_bytes(b"package")
+        targets.append(
+            {
+                "target_id": target_id,
+                "cache_dir": str(cache_root / "campaign" / target_id),
+                "package_dir": str(package_dir),
+                "subject_mask_bundle_id": f"bundle_{target_id}",
+            }
+        )
+        _write_json(
+            run_root / "validation" / f"{target_id}.json",
+            {
+                "schema": VALIDATION_REPORT_SCHEMA,
+                "status": "ok",
+                "plan_path": str(plan_path.resolve()),
+                "target_id": target_id,
+                "subject_mask_bundle_id": f"bundle_{target_id}",
+            },
+        )
+    plan = {
+        "schema": workflow.PLAN_SCHEMA,
+        "workflow_scope": workflow.WORKFLOW_SCOPE_DOWNSTREAM,
+        "run_root": str(run_root),
+        "target_count": len(targets),
+        "targets": targets,
+    }
+    _write_json(plan_path, plan)
+    return {
+        "plan": plan,
+        "plan_path": plan_path,
+        "run_root": run_root,
+        "cache_root": cache_root,
+        "package_root": package_root,
+        "package_dirs": [Path(str(target["package_dir"])) for target in targets],
+    }
+
+
+def _rewrite_validation(fixture: dict[str, object], report_name: str, /, **changes) -> None:
+    path = Path(str(fixture["run_root"])) / "validation" / f"{report_name}.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.update(changes)
+    _write_json(path, payload)
+
+
+def test_downstream_cleanup_removes_exactly_the_plans_package_directories(
+    tmp_path: Path,
+) -> None:
+    fixture = _downstream_cleanup_fixture(tmp_path)
+    plan_path = Path(str(fixture["plan_path"]))
+    cache_root = Path(str(fixture["cache_root"]))
+    package_root = Path(str(fixture["package_root"]))
+    package_dirs = list(fixture["package_dirs"])
+    # The plan names a cache directory per target but the downstream scope
+    # builds none; an existing one is not this plan's and must survive, as
+    # must other campaigns' packages and stray files beside the targets.
+    foreign_cache = cache_root / "campaign" / "target_a"
+    foreign_cache.mkdir(parents=True)
+    (foreign_cache / "rows.parquet").write_bytes(b"cache")
+    other_campaign = package_root / "other_campaign" / "target_a"
+    other_campaign.mkdir(parents=True)
+    (other_campaign / "clip_000000.tar.gz").write_bytes(b"other")
+    sibling = package_root / "campaign" / "target_c"
+    sibling.mkdir()
+    assert not (Path(str(fixture["run_root"])) / "registry").exists()
+
+    dry_run = cleanup(
+        plan_path, apply=False, cache_root=cache_root, package_root=package_root
+    )
+    assert dry_run["planned_count"] == 2
+    assert dry_run["removed_count"] == 0
+    assert all(path.is_dir() for path in package_dirs)
+
+    report = cleanup(
+        plan_path, apply=True, cache_root=cache_root, package_root=package_root
+    )
+
+    assert report["status"] == "ok"
+    assert report["removed"] == [
+        {"target_id": "target_a", "kind": "package_dir", "path": str(package_dirs[0])},
+        {"target_id": "target_b", "kind": "package_dir", "path": str(package_dirs[1])},
+    ]
+    assert report["success_evidence"] == "target_validation_reports"
+    assert report["validation_reports"] == [
+        str(Path(str(fixture["run_root"])) / "validation" / f"{target_id}.json")
+        for target_id in ("target_a", "target_b")
+    ]
+    assert "registry_report" not in report
+    assert not any(path.exists() for path in package_dirs)
+    assert (foreign_cache / "rows.parquet").read_bytes() == b"cache"
+    assert (other_campaign / "clip_000000.tar.gz").read_bytes() == b"other"
+    assert sibling.is_dir()
+    assert (package_root / "campaign").is_dir()
+
+
+@pytest.mark.parametrize(
+    ("case", "error", "match"),
+    (
+        ("missing_report", FileNotFoundError, "validation report is missing"),
+        ("status_failed", RuntimeError, "not an exact success"),
+        ("status_absent", RuntimeError, "not an exact success"),
+        ("other_target", RuntimeError, "not an exact success"),
+        ("other_plan", RuntimeError, "not an exact success"),
+        ("other_bundle", RuntimeError, "not an exact success"),
+        ("plan_without_bundle", RuntimeError, "not an exact success"),
+        ("older_schema", RuntimeError, "not an exact success"),
+        ("report_not_object", RuntimeError, "not an exact success"),
+        ("target_count_mismatch", RuntimeError, "target_count"),
+        ("target_count_absent", RuntimeError, "target_count"),
+        ("duplicate_target", ValueError, "Duplicate or empty target id"),
+        ("missing_package_dir", FileNotFoundError, "cleanup directory is missing"),
+    ),
+)
+def test_downstream_cleanup_refuses_without_exact_validation_of_every_target(
+    tmp_path: Path,
+    case: str,
+    error: type[Exception],
+    match: str,
+) -> None:
+    fixture = _downstream_cleanup_fixture(tmp_path)
+    plan_path = Path(str(fixture["plan_path"]))
+    run_root = Path(str(fixture["run_root"]))
+    plan = copy.deepcopy(fixture["plan"])
+    survivors = list(fixture["package_dirs"])
+    if case == "missing_report":
+        (run_root / "validation" / "target_b.json").unlink()
+    elif case == "status_failed":
+        _rewrite_validation(fixture, "target_b", status="failed")
+    elif case == "status_absent":
+        path = run_root / "validation" / "target_b.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        del payload["status"]
+        _write_json(path, payload)
+    elif case == "other_target":
+        _rewrite_validation(fixture, "target_b", target_id="target_a")
+    elif case == "other_plan":
+        _rewrite_validation(
+            fixture, "target_b", plan_path=str(tmp_path / "earlier_run" / "plan.json")
+        )
+    elif case == "other_bundle":
+        _rewrite_validation(fixture, "target_b", subject_mask_bundle_id="bundle_other")
+    elif case == "plan_without_bundle":
+        del plan["targets"][1]["subject_mask_bundle_id"]
+        _rewrite_validation(fixture, "target_b", subject_mask_bundle_id=None)
+    elif case == "older_schema":
+        _rewrite_validation(
+            fixture,
+            "target_b",
+            schema="palette.clipped_inference_target_validation.v1",
+        )
+    elif case == "report_not_object":
+        _write_json(run_root / "validation" / "target_b.json", ["ok"])
+    elif case == "target_count_mismatch":
+        plan["target_count"] = 3
+    elif case == "target_count_absent":
+        del plan["target_count"]
+    elif case == "duplicate_target":
+        plan["targets"].append(copy.deepcopy(plan["targets"][0]))
+        plan["target_count"] = 3
+    elif case == "missing_package_dir":
+        (survivors.pop() / "clip_000000.tar.gz").unlink()
+        Path(str(plan["targets"][1]["package_dir"])).rmdir()
+    _write_json(plan_path, plan)
+    # A registry success report is not this scope's evidence and must not
+    # stand in for a missing or failed target validation.
+    _write_json(
+        run_root / "registry" / "reconcile.json",
+        {"status": "ok", "registry_integrity": "ok", "target_count": 2},
+    )
+
+    with pytest.raises(error, match=match):
+        cleanup(
+            plan_path,
+            apply=True,
+            cache_root=Path(str(fixture["cache_root"])),
+            package_root=Path(str(fixture["package_root"])),
+        )
+
+    assert survivors
+    assert all((path / "clip_000000.tar.gz").is_file() for path in survivors)
+
+
+@pytest.mark.parametrize(
+    "workflow_scope",
+    (
+        workflow.WORKFLOW_SCOPE_FULL,
+        workflow.WORKFLOW_SCOPE_KEYPOINTS,
+        workflow.WORKFLOW_SCOPE_DETECTION,
+        None,
+    ),
+)
+def test_validation_reports_are_cleanup_evidence_only_for_the_downstream_scope(
+    tmp_path: Path,
+    workflow_scope: str | None,
+) -> None:
+    fixture = _downstream_cleanup_fixture(tmp_path)
+    plan_path = Path(str(fixture["plan_path"]))
+    plan = copy.deepcopy(fixture["plan"])
+    if workflow_scope is None:
+        del plan["workflow_scope"]
+    else:
+        plan["workflow_scope"] = workflow_scope
+    for target in plan["targets"]:
+        Path(str(target["cache_dir"])).mkdir(parents=True)
+    _write_json(plan_path, plan)
+
+    with pytest.raises(FileNotFoundError, match="Registry success report is missing"):
+        cleanup(
+            plan_path,
+            apply=True,
+            cache_root=Path(str(fixture["cache_root"])),
+            package_root=Path(str(fixture["package_root"])),
+        )
+
+    assert all(path.is_dir() for path in fixture["package_dirs"])
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    (
+        ("outside_root", "Refusing package_dir cleanup outside"),
+        ("root_itself", "Refusing package_dir cleanup outside"),
+        ("symlink_within_root", "Refusing symlink cleanup for package_dir"),
+        ("symlink_out_of_root", "Refusing package_dir cleanup outside"),
+    ),
+)
+def test_downstream_cleanup_is_confined_to_the_package_root(
+    tmp_path: Path,
+    case: str,
+    match: str,
+) -> None:
+    fixture = _downstream_cleanup_fixture(tmp_path)
+    plan_path = Path(str(fixture["plan_path"]))
+    package_root = Path(str(fixture["package_root"]))
+    plan = copy.deepcopy(fixture["plan"])
+    outside = tmp_path / "elsewhere" / "target_b"
+    outside.mkdir(parents=True)
+    (outside / "keep.bin").write_bytes(b"keep")
+    if case == "outside_root":
+        plan["targets"][1]["package_dir"] = str(outside)
+    elif case == "root_itself":
+        plan["targets"][1]["package_dir"] = str(package_root)
+    else:
+        link = package_root / "campaign" / "linked_target"
+        link.symlink_to(
+            fixture["package_dirs"][1] if case == "symlink_within_root" else outside,
+            target_is_directory=True,
+        )
+        plan["targets"][1]["package_dir"] = str(link)
+    _write_json(plan_path, plan)
+
+    with pytest.raises(ValueError, match=match):
+        cleanup(
+            plan_path,
+            apply=True,
+            cache_root=Path(str(fixture["cache_root"])),
+            package_root=package_root,
+        )
+
+    assert (outside / "keep.bin").read_bytes() == b"keep"
+    assert all(
+        (path / "clip_000000.tar.gz").is_file() for path in fixture["package_dirs"]
+    )
+
+
+def test_full_scope_cleanup_refuses_a_symlinked_cache_directory(tmp_path: Path) -> None:
+    cache_root = tmp_path / "cache"
+    package_root = tmp_path / "packages"
+    real_cache = cache_root / "other_campaign" / "target"
+    real_cache.mkdir(parents=True)
+    (real_cache / "rows.parquet").write_bytes(b"cache")
+    (cache_root / "campaign").mkdir()
+    (cache_root / "campaign" / "target").symlink_to(real_cache, target_is_directory=True)
+    package_dir = package_root / "campaign" / "target"
+    package_dir.mkdir(parents=True)
+    run_root = tmp_path / "run"
+    plan_path = run_root / "plan.json"
+    _write_json(
+        plan_path,
+        {
+            "schema": workflow.PLAN_SCHEMA,
+            "workflow_scope": workflow.WORKFLOW_SCOPE_FULL,
+            "run_root": str(run_root),
+            "targets": [
+                {
+                    "target_id": "target",
+                    "cache_dir": str(cache_root / "campaign" / "target"),
+                    "package_dir": str(package_dir),
+                }
+            ],
+        },
+    )
+    _write_json(
+        run_root / "registry" / "reconcile.json",
+        {"status": "ok", "registry_integrity": "ok", "target_count": 1},
+    )
+
+    with pytest.raises(ValueError, match="Refusing symlink cleanup for cache_dir"):
+        cleanup(
+            plan_path, apply=True, cache_root=cache_root, package_root=package_root
+        )
+
+    assert (real_cache / "rows.parquet").read_bytes() == b"cache"
+    assert package_dir.is_dir()
 
 
 def test_ssh_runner_uses_poller_only_for_bsub(monkeypatch: pytest.MonkeyPatch) -> None:
