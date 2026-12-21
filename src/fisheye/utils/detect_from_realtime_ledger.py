@@ -17,10 +17,26 @@ It reads the recording's Zarr only. No CSV or JSON beside it is read. Each box
 keeps the detector's own confidence. A frame gets no box when the ledger has no
 row for it, when the detector found nothing, or when the box leaves the camera
 frame; those frames are counted in the output's record and left for the
-reviewer to draw. Nothing is clipped.
+reviewer to draw. Nothing is clipped. The count named
+``box_leaves_camera_frame`` also holds a box that ends exactly on the frame
+edge when its stored form (normalized centre and size) rounds to just past the
+edge; the writer refuses such a box, so it is left for the reviewer too.
 
 The output is written on node-local scratch and imported whole, as the model
 step's output is. Without ``--apply`` the command reports what it would do.
+
+If the job stops partway, what a second attempt needs depends on where:
+
+- Before anything landed in the store: run the same command again.
+- After the output landed and before the detector run was made from it: run
+  the same command with ``--reuse-artifact-if-present``.
+- While a folder was being finished in the store (the import's last step): the
+  folder stays, marked failed. It is never bound, never reused and never
+  removed by this command, and its name is taken. Run again under a new name:
+  a new ``--artifact-run-id`` if the output is the failed one, or a new
+  ``--detect-run-id`` with ``--reuse-artifact-if-present`` if the output is
+  complete and the detector run is the failed one. Do not delete the failed
+  folder by hand.
 """
 
 from __future__ import annotations
@@ -80,6 +96,20 @@ _SKELETON_FILES = (
     "raw_video/images_full/zarr.json",
 )
 _SKELETON_TREES = ("raw_video/original_frame_indices",)
+# Shown under --help; the module docstring says the same in full.
+_RECOVERY_HELP = """\
+if the job stops partway:
+  nothing landed in the store   run the same command again
+  the output landed, no         run the same command with
+  detector run yet              --reuse-artifact-if-present
+  a folder in the store is      its name is taken and it is never reused or
+  marked failed (the import     removed here. Run again under a new name:
+  stopped at its last step)     a new --artifact-run-id if the output failed;
+                                a new --detect-run-id with
+                                --reuse-artifact-if-present if the output is
+                                complete and the detector run failed.
+                                Do not delete the failed folder by hand.
+"""
 
 
 def _safe_run_id(value: str, *, option: str) -> str:
@@ -450,7 +480,11 @@ def detect_from_realtime_ledger(
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        epilog=_RECOVERY_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("archive", type=Path, help="The recording's <recording>_training.zarr.")
     parser.add_argument(
         "--analysis-zarr",
@@ -465,7 +499,9 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "For a retried job: bind the named output if an earlier attempt "
-            "published it and it is this request's output; otherwise write it."
+            "published it complete and it is this request's output; otherwise "
+            "write it. An output marked failed is refused; use a new "
+            "--artifact-run-id."
         ),
     )
     parser.add_argument("--apply", action="store_true")
