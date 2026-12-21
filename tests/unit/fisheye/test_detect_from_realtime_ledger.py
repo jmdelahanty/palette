@@ -14,6 +14,7 @@ import zarr
 
 from fisheye.refinement import refine_detect
 from fisheye.shared import acquisition_realtime_products as realtime_products
+from fisheye.shared import atomic_run_publisher
 from fisheye.shared.acquisition_video_streams import write_acquisition_video_stream_inventory
 from fisheye.shared.zarr.sampled_training_detection_publication import (
     SAMPLED_TRAINING_DETECTION_RUN_MANIFEST_ATTR,
@@ -412,7 +413,7 @@ def test_a_retry_refuses_an_output_whose_rows_differ_although_its_source_record_
 
 
 @pytest.mark.parametrize("failing", ["write_training_store_detection_artifact", "publish_detection_artifact_run"])
-def test_a_failure_while_writing_or_importing_the_output_leaves_the_store_as_it_was(
+def test_a_failure_before_the_output_lands_leaves_the_store_as_it_was(
     tmp_path: Path, monkeypatch, scratch, failing: str
 ) -> None:
     store, recording = _pair(tmp_path, monkeypatch)
@@ -558,3 +559,92 @@ def test_the_command_is_a_dry_run_unless_apply_is_given(
     assert tool.main([*base, "--apply"]) == 0
     assert "2 realtime boxes on 4 frames" in capsys.readouterr().out
     assert (store / "detect_runs" / DETECT_RUN).is_dir()
+
+
+def _fail_after_the_rename_into(monkeypatch, family: str) -> None:
+    """The node is lost just after a run folder lands in the store.
+
+    The atomic publisher renames a hidden copy into place and then finishes the
+    run. This stops it between the two, for run folders below ``family`` only.
+    """
+
+    real_replace = atomic_run_publisher.os.replace
+
+    def replace_then_fail(source, destination, *args, **kwargs):
+        real_replace(source, destination, *args, **kwargs)
+        if Path(destination).parent.name == family and Path(destination).is_dir():
+            raise OSError("node lost after the rename")
+
+    monkeypatch.setattr(atomic_run_publisher.os, "replace", replace_then_fail)
+
+
+def test_an_output_import_that_fails_partway_is_recovered_under_a_new_output_name(
+    tmp_path: Path, monkeypatch, scratch
+) -> None:
+    store, _recording = _pair(tmp_path, monkeypatch)
+    _fail_after_the_rename_into(monkeypatch, "detection_artifact_runs")
+    with pytest.raises(OSError, match="node lost after the rename"):
+        _run(store, scratch)
+    monkeypatch.undo()
+
+    # The output folder is in the store, marked failed, and is never bound.
+    left = zarr.open_group(
+        str(store / "detection_artifact_runs" / ARTIFACT), mode="r", use_consolidated=False
+    )
+    assert left.attrs["palette_run_completion_status"] == "failed"
+    assert left.attrs["stage_selector_eligible"] is False
+    assert not (store / "detect_runs" / DETECT_RUN).exists()
+    assert list(scratch.iterdir()) == []
+
+    # Neither a plain retry nor the retry option gets past it.
+    with pytest.raises(FileExistsError, match="artifact run already exists"):
+        _run(store, scratch)
+    with pytest.raises(ValueError, match="not complete"):
+        _run(store, scratch, reuse_artifact_if_present=True)
+    assert not (store / "detect_runs" / DETECT_RUN).exists()
+
+    # Recovery: the same request under a new output name.
+    result = _run(store, scratch, artifact_run_id=f"{ARTIFACT}_retry1")
+    assert result["status"] == "complete"
+    assert validate_sampled_training_detection_run(
+        store / "detect_runs" / DETECT_RUN, archive=store
+    )["valid"]
+
+
+def test_a_detector_run_import_that_fails_partway_is_recovered_under_a_new_run_name(
+    tmp_path: Path, monkeypatch, scratch
+) -> None:
+    store, _recording = _pair(tmp_path, monkeypatch)
+    _fail_after_the_rename_into(monkeypatch, "detect_runs")
+    with pytest.raises(OSError, match="node lost after the rename"):
+        _run(store, scratch)
+    monkeypatch.undo()
+
+    # The output is complete; the detector run made from it is marked failed.
+    left = zarr.open_group(
+        str(store / "detect_runs" / DETECT_RUN), mode="r", use_consolidated=False
+    )
+    assert left.attrs["palette_run_completion_status"] == "failed"
+    assert left.attrs["stage_selector_eligible"] is False
+    assert not validate_sampled_training_detection_run(
+        store / "detect_runs" / DETECT_RUN, archive=store
+    )["valid"]
+
+    with pytest.raises(FileExistsError, match="detect run already exists"):
+        _run(store, scratch)
+    with pytest.raises(FileExistsError, match="detect run already exists"):
+        _run(store, scratch, reuse_artifact_if_present=True)
+
+    # Recovery: bind the output that did land, under a new detector run name.
+    retried = f"{DETECT_RUN}_retry1"
+    result = _run(store, scratch, detect_run_id=retried, reuse_artifact_if_present=True)
+    assert result["artifact_publication"] == {"status": "reused_existing_immutable_artifact"}
+    assert validate_sampled_training_detection_run(
+        store / "detect_runs" / retried, archive=store
+    )["valid"]
+
+
+def test_the_help_says_how_to_recover_from_a_failed_folder() -> None:
+    text = tool._parser().format_help()
+    assert "marked failed" in text
+    assert "new --artifact-run-id" in text and "new --detect-run-id" in text
