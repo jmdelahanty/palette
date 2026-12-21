@@ -23,7 +23,10 @@ import zarr
 from fisheye.shared.artifact_fingerprint import CONTENT_FINGERPRINT_SCHEME
 from fisheye.shared.json_safety import json_attr_safe
 from fisheye.shared.keypoint_preprocessing_runtime import (
-    resolve_keypoint_preprocessing_runtime,
+    ExternalProgramStagedFrameStatement,
+    KeypointModelPreprocessingStatement,
+    UltralyticsSubmittedInputStatement,
+    resolve_keypoint_model_preprocessing,
 )
 from fisheye.shared.keypoint_coordinate_publication import (
     KEYPOINT_COORDINATE_CONTEXT_ATTR,
@@ -522,6 +525,23 @@ def _plan_keypoint_auxiliaries(
     )
 
 
+def _preprocessing_inspection_fields(
+    statement: KeypointModelPreprocessingStatement,
+) -> dict[str, Any]:
+    """Return the dry-run plan fields that pin the model-preprocessing statement.
+
+    Ultralytics plans keep their historical ``preprocessing_input_mode`` field
+    unchanged.  External-program plans pin the full statement instead; they
+    have no submitted input mode.
+    """
+
+    if type(statement) is UltralyticsSubmittedInputStatement:
+        return {"preprocessing_input_mode": statement.submitted_input_mode}
+    if type(statement) is ExternalProgramStagedFrameStatement:
+        return {"model_preprocessing_statement": statement.statement_fields()}
+    raise ValueError("An exact keypoint model-preprocessing statement is required.")
+
+
 def inspect_keypoint_coordinate_successor_source(
     *,
     analysis_zarr: Path,
@@ -590,7 +610,7 @@ def inspect_keypoint_coordinate_successor_source(
             "Raw keypoint source publication is invalid: " + "; ".join(source_errors)
         )
     preprocessing = keypoint_preprocessing_from_manifest(payload["preprocessing"])
-    transform, preprocessing_input_mode = resolve_keypoint_preprocessing_runtime(
+    transform, model_preprocessing = resolve_keypoint_model_preprocessing(
         preprocessing
     )
     sealed_crop = bind_sealed_geometry_crop_successor_source(
@@ -636,7 +656,7 @@ def inspect_keypoint_coordinate_successor_source(
             "source_crop_path": crop["run_path"],
             "historical_crop_adapter": sealed_crop.as_record(),
             "auxiliary_materialization": auxiliary_plan.as_record(),
-            "preprocessing_input_mode": preprocessing_input_mode,
+            **_preprocessing_inspection_fields(model_preprocessing),
             "model_input_transform": transform.to_attrs(),
             "model_artifact": artifact,
             "keypoint_semantic_attrs": semantic_attrs,
@@ -800,12 +820,14 @@ def publish_keypoint_coordinate_successor(
         )
         payload = source_manifest["payload"]
         preprocessing = keypoint_preprocessing_from_manifest(payload["preprocessing"])
-        transform, preprocessing_input_mode = resolve_keypoint_preprocessing_runtime(
+        transform, model_preprocessing = resolve_keypoint_model_preprocessing(
             preprocessing
         )
-        if (
-            transform.to_attrs() != checked["model_input_transform"]
-            or preprocessing_input_mode != checked["preprocessing_input_mode"]
+        if transform.to_attrs() != checked["model_input_transform"] or any(
+            checked.get(name) != value
+            for name, value in _preprocessing_inspection_fields(
+                model_preprocessing
+            ).items()
         ):
             raise RuntimeError(
                 "Keypoint preprocessing runtime changed between dry-run and apply."
@@ -921,7 +943,7 @@ def publish_keypoint_coordinate_successor(
             preprocessing = keypoint_preprocessing_from_manifest(
                 payload["preprocessing"]
             )
-            transform, preprocessing_input_mode = resolve_keypoint_preprocessing_runtime(
+            transform, model_preprocessing = resolve_keypoint_model_preprocessing(
                 preprocessing
             )
             prepare_keypoint_coordinate_context(
@@ -929,7 +951,7 @@ def publish_keypoint_coordinate_successor(
                 f"keypoints_runs/{successor_id}",
                 crop_path=str(payload["source_crop_snapshot"]["run_path"]),
                 model_input_transform=transform,
-                preprocessing_input_mode=preprocessing_input_mode,
+                model_preprocessing=model_preprocessing,
                 model_artifact=artifact,
                 _resolved_crop_source=publication_crop.source,
             )
