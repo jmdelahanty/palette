@@ -1,0 +1,422 @@
+"""Contract tests for ``analysis/eye_geometry_runs`` (schema, validator, authority)."""
+
+from __future__ import annotations
+
+import copy
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.shared.coordinate_identity import (
+    OBSERVATION_INSTANCE_DOMAIN,
+    build_row_identity_contract,
+)
+from fisheye.shared.eye_geometry_run_contract import (
+    EYE_GEOMETRY_ARRAY_PATHS,
+    EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS,
+    EYE_GEOMETRY_CANDIDATE_STATUS_ATTR,
+    EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
+    EYE_GEOMETRY_MANIFEST_ATTR,
+    EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE,
+    EYE_GEOMETRY_PIXELS_VERIFIED_CANDIDATE,
+    EYE_GEOMETRY_ROWS_PER_SHARD,
+    EYE_GEOMETRY_RUNS_PARENT,
+    EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
+    EyeGeometryRunContractError,
+    build_eye_geometry_run_authority,
+    build_pixel_source_binding,
+    encode_eye_geometry_reasons,
+    eye_geometry_array_layout,
+    eye_geometry_write_row_block,
+    validate_eye_geometry_run,
+    validate_eye_geometry_run_authority,
+)
+from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
+from fisheye.shared.zarr_run_completion import RUN_COMPLETION_STATUS_ATTR
+from tests.unit.fisheye import eye_geometry_run_fixture as fixture_module
+from tests.unit.fisheye.eye_geometry_run_fixture import (
+    reseal_manifest,
+    restamp_record,
+    write_eye_geometry_run_fixture,
+)
+
+
+@pytest.fixture
+def fx(tmp_path):
+    return write_eye_geometry_run_fixture(tmp_path / "archive.zarr")
+
+
+def _codes(fx) -> set[str]:
+    return {issue.code for issue in validate_eye_geometry_run(fx.root, fx.run_name)}
+
+
+def _identity(fx) -> dict:
+    return copy.deepcopy(dict(fx.run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR]))
+
+
+def _restamp_identity(fx, identity: dict) -> None:
+    restamp_record(fx.run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, identity)
+    reseal_manifest(fx)
+
+
+# ---------------------------------------------------------------- valid runs
+
+
+def test_fixture_validates_clean_and_is_selector_ineligible(fx) -> None:
+    assert validate_eye_geometry_run(fx.root, fx.run_name) == ()
+    attrs = fx.run.attrs
+    assert attrs["stage_selector_eligible"] is False
+    assert attrs[RUN_COMPLETION_STATUS_ATTR] == "complete"
+    assert attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] == EYE_GEOMETRY_PIXELS_VERIFIED_CANDIDATE
+    parent = dict(fx.root[EYE_GEOMETRY_RUNS_PARENT].attrs)
+    assert "latest" not in parent and "latest_complete" not in parent
+    assert set(fx.run["components"].group_keys()) == {"eye_left", "eye_right"}
+
+
+def test_unverified_pixel_fixture_is_a_valid_labelled_candidate(tmp_path) -> None:
+    fx = write_eye_geometry_run_fixture(tmp_path / "a.zarr", record_pixel_digest=False)
+    assert validate_eye_geometry_run(fx.root, fx.run_name) == ()
+    assert fx.run.attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] == EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE
+    pixel = fx.run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR]["pixel_source"]
+    assert pixel["pixels_verified"] is False
+    assert pixel["unverified_reason"] == "mask_run_records_no_pixel_digest"
+
+
+def test_sharded_fixture_uses_owner_layout(tmp_path) -> None:
+    rows = 300
+    fx = write_eye_geometry_run_fixture(tmp_path / "a.zarr", row_count=rows)
+    assert validate_eye_geometry_run(fx.root, fx.run_name) == ()
+    for path in EYE_GEOMETRY_ARRAY_PATHS:
+        chunks, shards = eye_geometry_array_layout(path, rows)
+        node = fx.run[path]
+        assert tuple(node.chunks) == chunks and tuple(node.shards) == shards
+    assert eye_geometry_array_layout("instance_key", 10) == ((10,), None)
+    assert eye_geometry_array_layout("components/eye_left/ellipse_params", 10**6) == (
+        (256, 5),
+        (EYE_GEOMETRY_ROWS_PER_SHARD, 5),
+    )
+    assert eye_geometry_write_row_block(10**6) == EYE_GEOMETRY_ROWS_PER_SHARD
+
+
+def test_written_values_round_trip(fx) -> None:
+    for path, values in fx.arrays.items():
+        np.testing.assert_array_equal(np.asarray(fx.run[path][...]), values)
+    success = np.asarray(fx.run["components/eye_left/ellipse_success"][...])
+    params = np.asarray(fx.run["components/eye_left/ellipse_params"][...])
+    assert np.isnan(params[~success]).all() and np.isfinite(params[success]).all()
+
+
+# ------------------------------------------------- grammar shared with others
+
+
+def test_descriptor_matches_subject_shape_ellipse_descriptor(tmp_path) -> None:
+    from fisheye.shared.subject_shape_coordinate_publication import _geometry_specs
+
+    run = zarr.open_group(str(tmp_path / "s.zarr"), mode="w")
+    run.require_group("components/eye_left").create_array("ellipse_params", shape=(1, 5), dtype="float32")
+    spec = _geometry_specs(run, ("eye_left",))["components/eye_left/ellipse_params"]
+    assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["geometry_type"] == spec["geometry_type"]
+    assert tuple(EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["components"]) == spec["components"]
+    assert tuple(EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["units"]) == spec["units"]
+    assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["pixel_convention"] == spec["pixel_convention"]
+
+
+def test_reason_codec_is_byte_identical_to_subject_shape() -> None:
+    from fisheye.analysis.subject_shape_runs import _encode_reasons
+
+    reasons = ["empty_mask", None, "insufficient_weighted_support", "pixels_unavailable"]
+    expected = _encode_reasons([r or "" for r in reasons])
+    np.testing.assert_array_equal(encode_eye_geometry_reasons(reasons), expected)
+    with pytest.raises(ValueError):
+        encode_eye_geometry_reasons(["contour_fallback"])
+
+
+def test_row_identity_digest_equals_observation_instance_contract(fx) -> None:
+    keys = np.asarray(fx.run["instance_key"][...])
+    expected = build_row_identity_contract(domain=OBSERVATION_INSTANCE_DOMAIN, values=keys).digest()
+    assert fx.run.attrs["row_identity_contract_sha256"] == expected
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    assert authority["row_identity"]["record_sha256"] == expected
+
+
+# -------------------------------------------------------------- violations
+
+
+def test_missing_array(fx) -> None:
+    del fx.run["components/eye_left"]["weight_sum"]
+    assert "array_missing" in _codes(fx)
+
+
+def test_extra_array(fx) -> None:
+    fx.run["components/eye_right"].create_array("contour_ellipse", shape=(fx.row_count,), dtype="float32")
+    assert "array_unexpected" in _codes(fx)
+
+
+def test_extra_group(fx) -> None:
+    fx.run.require_group("debug")
+    assert "group_unexpected" in _codes(fx)
+
+
+def test_wrong_dtype(fx) -> None:
+    group = fx.run["components/eye_left"]
+    del group["reference_level"]
+    group.create_array("reference_level", shape=(fx.row_count,), dtype="float64", fill_value=np.nan)
+    assert "array_dtype" in _codes(fx)
+
+
+def test_wrong_shape(fx) -> None:
+    group = fx.run["components/eye_right"]
+    del group["weight_sum"]
+    group.create_array("weight_sum", shape=(fx.row_count + 1,), dtype="float32", fill_value=np.nan)
+    assert "array_shape" in _codes(fx)
+
+
+def test_wrong_layout(fx) -> None:
+    group = fx.run["components/eye_right"]
+    values = np.asarray(group["weight_sum"][...])
+    del group["weight_sum"]
+    group.create_array("weight_sum", data=values, chunks=(1,), fill_value=np.nan)
+    assert "array_layout" in _codes(fx)
+
+
+def _successful_row(fx, component: str) -> int:
+    success = np.asarray(fx.run[f"components/{component}/ellipse_success"][...])
+    return int(np.flatnonzero(success)[0])
+
+
+def _failed_row(fx, component: str) -> int:
+    success = np.asarray(fx.run[f"components/{component}/ellipse_success"][...])
+    return int(np.flatnonzero(~success)[0])
+
+
+def test_success_with_nan_params(fx) -> None:
+    row = _successful_row(fx, "eye_left")
+    fx.run["components/eye_left/ellipse_params"][row, 4] = np.nan
+    assert "success_with_nonfinite_params" in _codes(fx)
+
+
+def test_failure_with_finite_params(fx) -> None:
+    row = _failed_row(fx, "eye_right")
+    fx.run["components/eye_right/ellipse_params"][row] = np.asarray([1, 2, 5, 3, 10], np.float32)
+    assert "failure_with_finite_params" in _codes(fx)
+
+
+def test_failure_reason_must_be_registered(fx) -> None:
+    row = _failed_row(fx, "eye_left")
+    raw = np.zeros(64, np.uint8)
+    raw[: len(b"contour_fallback")] = np.frombuffer(b"contour_fallback", np.uint8)
+    fx.run["components/eye_left/failure_reason_bytes"][row] = raw
+    assert "failure_reason_unregistered" in _codes(fx)
+
+
+def test_success_row_must_have_no_reason(fx) -> None:
+    row = _successful_row(fx, "eye_left")
+    fx.run["components/eye_left/failure_reason_bytes"][row] = encode_eye_geometry_reasons(["empty_mask"])[0]
+    assert "success_with_reason" in _codes(fx)
+
+
+def test_tampered_recipe_digest(fx) -> None:
+    identity = _identity(fx)
+    identity["recipe"]["recipe_sha256"] = "0" * 64
+    _restamp_identity(fx, identity)
+    assert "recipe_digest_mismatch" in _codes(fx)
+
+
+def test_unregistered_recipe_id(fx) -> None:
+    identity = _identity(fx)
+    identity["recipe"]["recipe_id"] = "darkness_weighted_second_moments_in_refined_mask_v0"
+    _restamp_identity(fx, identity)
+    assert "recipe_unregistered" in _codes(fx)
+
+
+def test_wrong_refined_binding(fx) -> None:
+    identity = _identity(fx)
+    identity["refined_source"]["run_manifest"]["payload_digest"] = "0" * 64
+    _restamp_identity(fx, identity)
+    assert "refined_binding_mismatch" in _codes(fx)
+
+
+def test_missing_refined_run(fx) -> None:
+    identity = _identity(fx)
+    identity["refined_source"]["run_name"] = "elsewhere"
+    identity["refined_source"]["run_path"] = "refined_subject_masks_runs/elsewhere"
+    _restamp_identity(fx, identity)
+    codes = _codes(fx)
+    assert "refined_run_missing" in codes and "refined_binding_mismatch" in codes
+
+
+def test_tampered_manifest_digest(fx) -> None:
+    manifest = copy.deepcopy(dict(fx.run.attrs[EYE_GEOMETRY_MANIFEST_ATTR]))
+    manifest["owner_uuid"] = "f" * 32
+    fx.run.attrs[EYE_GEOMETRY_MANIFEST_ATTR] = manifest
+    assert "manifest_digest_mismatch" in _codes(fx)
+
+
+def test_restamped_manifest_that_misstates_the_run(fx) -> None:
+    manifest = copy.deepcopy(dict(fx.run.attrs[EYE_GEOMETRY_MANIFEST_ATTR]))
+    manifest["arrays"]["components/eye_left/ellipse_params"]["content_sha256"] = "0" * 64
+    restamp_record(fx.run, EYE_GEOMETRY_MANIFEST_ATTR, manifest)
+    assert "manifest_stale" in _codes(fx)
+
+
+def test_array_change_without_reseal_is_stale(fx) -> None:
+    row = _successful_row(fx, "eye_right")
+    fx.run["components/eye_right/ellipse_params"][row, 4] = 17.0
+    assert _codes(fx) == {"manifest_stale"}
+
+
+def test_pixels_verified_without_digests(fx) -> None:
+    identity = _identity(fx)
+    identity["pixel_source"]["comparisons"][0]["mask_run_recorded_pixels_sha256"] = None
+    _restamp_identity(fx, identity)
+    assert "pixels_verified_without_digests" in _codes(fx)
+
+
+def test_pixel_digest_mismatch(fx) -> None:
+    identity = _identity(fx)
+    identity["pixel_source"]["comparisons"][0]["consumed_pixels_sha256"] = "1" * 64
+    _restamp_identity(fx, identity)
+    assert "pixel_digest_mismatch" in _codes(fx)
+
+
+def test_unverified_label_cannot_hide_a_recorded_digest(fx) -> None:
+    identity = _identity(fx)
+    pixel = identity["pixel_source"]
+    pixel["comparisons"][0]["mask_run_recorded_pixels_sha256"] = None
+    pixel["pixels_verified"] = False
+    pixel["unverified_reason"] = "mask_run_records_no_pixel_digest"
+    _restamp_identity(fx, identity)
+    fx.run.attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] = EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE
+    reseal_manifest(fx)
+    assert "pixel_mask_digest_mismatch" in _codes(fx)
+
+
+def test_untraced_digest_scope_is_a_valid_unverified_label(fx) -> None:
+    identity = _identity(fx)
+    pixel = identity["pixel_source"]
+    pixel["comparisons"][0]["mask_run_recorded_pixels_sha256"] = None
+    pixel["pixels_verified"] = False
+    pixel["unverified_reason"] = "mask_run_pixel_digest_scope_not_traced"
+    _restamp_identity(fx, identity)
+    fx.run.attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] = EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE
+    reseal_manifest(fx)
+    assert _codes(fx) == set()
+
+
+def test_candidate_status_must_match_pixel_binding(fx) -> None:
+    fx.run.attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] = EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE
+    assert "candidate_status_mismatch" in _codes(fx)
+
+
+def test_pixel_binding_builder_refuses_mismatch() -> None:
+    with pytest.raises(ValueError, match="refusing"):
+        build_pixel_source_binding(
+            pixel_contract_name="orange_mono_pynvvc_luma_uint8_v1",
+            crop_run_reference={},
+            comparisons=[
+                {
+                    "row_start": 0,
+                    "row_stop": 1,
+                    "mask_run_path": "subject_mask_runs/x",
+                    "mask_run_recorded_pixels_sha256": "a" * 64,
+                    "consumed_pixels_sha256": "b" * 64,
+                }
+            ],
+        )
+
+
+def test_selector_eligibility_is_forbidden(fx) -> None:
+    fx.run.attrs["stage_selector_eligible"] = True
+    assert "selector_eligible_forbidden" in _codes(fx)
+    fx.root[EYE_GEOMETRY_RUNS_PARENT].attrs["latest"] = fx.run_name
+    assert "selector_points_at_candidate" in _codes(fx)
+
+
+def test_incomplete_run_and_extra_attr(fx) -> None:
+    fx.run.attrs[RUN_COMPLETION_STATUS_ATTR] = "running"
+    fx.run.attrs["note"] = "x"
+    codes = _codes(fx)
+    assert {"run_incomplete", "run_attr_unexpected"} <= codes
+
+
+def test_component_attr_tamper(fx) -> None:
+    fx.run["components/eye_left"].attrs["ellipse_method"] = "cv2.fitEllipse_component_contour_min_13_foreground_pixels_v2"
+    assert "component_attr_value" in _codes(fx)
+
+
+def test_row_identity_change_is_refused(fx) -> None:
+    keys = np.asarray(fx.run["instance_key"][...])
+    keys[0] = keys[0] + np.uint64(99)
+    fx.run["instance_key"][...] = keys
+    codes = _codes(fx)
+    assert "row_identity_invalid" in codes
+    with pytest.raises(EyeGeometryRunContractError):
+        build_eye_geometry_run_authority(fx.root, fx.run_name)
+
+
+def test_seal_refuses_invalid_run_and_leaves_it_running(tmp_path, monkeypatch) -> None:
+    original = fixture_module._synthetic_eye_rows
+
+    def corrupted(row_count, component):
+        values = original(row_count, component)
+        values["ellipse_params"][0, 2] = np.nan  # a success row with NaN params
+        return values
+
+    monkeypatch.setattr(fixture_module, "_synthetic_eye_rows", corrupted)
+    with pytest.raises(EyeGeometryRunContractError) as raised:
+        write_eye_geometry_run_fixture(tmp_path / "a.zarr")
+    assert "success_with_nonfinite_params" in {i.code for i in raised.value.issues}
+    root = zarr.open_group(str(tmp_path / "a.zarr"), mode="r", use_consolidated=False)
+    run = root[f"{EYE_GEOMETRY_RUNS_PARENT}/{fixture_module.FIXTURE_RUN_NAME}"]
+    assert run.attrs[RUN_COMPLETION_STATUS_ATTR] == "running"
+
+
+def test_run_name_rule(fx) -> None:
+    assert validate_eye_geometry_run(fx.root, "latest")[0].code == "run_name_invalid"
+    assert validate_eye_geometry_run(fx.root, "eye_geometry_2026-12-21_00-00-01")[0].code == "run_missing"
+
+
+# ---------------------------------------------------------------- authority
+
+
+def test_authority_builds_and_validates(fx) -> None:
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    assert validate_eye_geometry_run_authority(authority) == ()
+    assert validate_eye_geometry_run_authority(authority, root=fx.root) == ()
+    assert set(authority["allowed_arrays"]) == set(EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS)
+    assert authority["recipe"] == {
+        "recipe_id": DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.recipe_id,
+        "recipe_sha256": DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.digest,
+    }
+    assert authority["pixels_verified"] is True
+    assert authority["normal_reader_authority"] is False
+    tampered = dict(authority, pixels_verified=False)
+    assert "authority_digest_mismatch" in {i.code for i in validate_eye_geometry_run_authority(tampered)}
+
+
+@pytest.mark.parametrize("component", ["eye_left", "eye_right"])
+@pytest.mark.parametrize("array", ["ellipse_params", "ellipse_success"])
+def test_authority_digest_changes_when_a_bound_array_changes(fx, component, array) -> None:
+    before = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    base = f"components/{component}"
+    row = _successful_row(fx, component)
+    if array == "ellipse_params":
+        fx.run[f"{base}/ellipse_params"][row, 4] = (float(fx.run[f"{base}/ellipse_params"][row, 4]) + 1.0) % 180.0
+    else:  # turn a success row into a stored failure
+        fx.run[f"{base}/ellipse_success"][row] = False
+        fx.run[f"{base}/ellipse_params"][row] = np.nan
+        fx.run[f"{base}/failure_reason_bytes"][row] = encode_eye_geometry_reasons(["empty_mask"])[0]
+    assert "manifest_stale" in _codes(fx)
+    assert "authority_stale" in {
+        i.code for i in validate_eye_geometry_run_authority(before, root=fx.root)
+    } or "authority_source_invalid" in {
+        i.code for i in validate_eye_geometry_run_authority(before, root=fx.root)
+    }
+    reseal_manifest(fx)
+    assert validate_eye_geometry_run(fx.root, fx.run_name) == ()
+    after = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    assert after["record_sha256"] != before["record_sha256"]
+    path = f"{base}/{array}"
+    assert after["allowed_arrays"][path]["content_sha256"] != before["allowed_arrays"][path]["content_sha256"]
+    assert "authority_stale" in {i.code for i in validate_eye_geometry_run_authority(before, root=fx.root)}
