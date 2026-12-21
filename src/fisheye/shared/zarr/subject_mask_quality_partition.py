@@ -31,9 +31,12 @@ from fisheye.shared.zarr.manifest_digest import (
 from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_V1_LR_COMPONENTS,
     SubjectMaskQualityPayload,
-    SubjectV1LrObservationQualityPolicy,
-    compute_subject_mask_quality_block,
-    quality_profile_for_policy,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SubjectMaskQualityRecipe,
+    default_subject_mask_quality_recipe,
+    require_persisted_quality_recipe,
+    resolve_subject_mask_quality_recipe,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -83,6 +86,24 @@ def _safe_run_path(value: Any) -> str:
     if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
         raise ValueError("Quality partition source_run_path is unsafe.")
     return path
+
+
+def _persisted_recipe_for_profile_manifest(
+    profile_manifest: Any, *, error: str
+) -> SubjectMaskQualityRecipe:
+    """Resolve the recipe a persisted quality payload declares, or refuse."""
+
+    if not isinstance(profile_manifest, Mapping):
+        raise ValueError(error)
+    try:
+        return require_persisted_quality_recipe(
+            resolve_subject_mask_quality_recipe(
+                profile_manifest.get("profile_id"),
+                profile_manifest.get("profile_version"),
+            )
+        )
+    except ValueError as exc:
+        raise ValueError(error) from exc
 
 
 def _dense_worker_binding(
@@ -293,8 +314,11 @@ def compute_subject_mask_quality_partition(
         source_worker_receipt, run_path=run_path, row_count=rows
     )
     dense_verifier = _DenseWorkerValueVerifier(dense_binding)
-    policy = SubjectV1LrObservationQualityPolicy()
-    profile = quality_profile_for_policy(policy)
+    recipe = require_persisted_quality_recipe(default_subject_mask_quality_recipe())
+    policy = recipe.default_policy()
+    profile = recipe.profile(policy)
+    compute_block = recipe.compute_block
+    n_channels = len(components.labels)
     block_rows = _effective_block_rows(run, int(source_compute_block_bytes))
     block_count = max(1, math.ceil(rows / block_rows))
     effective_workers = min(int(compute_workers), block_count)
@@ -310,13 +334,21 @@ def compute_subject_mask_quality_partition(
             "instance_key": keys,
             "source_mask_row_ids": np.arange(start, start + rows, dtype=np.int64),
             "source_acquisition_frame_index": frames,
-            "component_metric_values": np.empty((rows, 4, 8), dtype=np.float32),
-            "component_metric_valid": np.empty((rows, 4, 8), dtype=bool),
-            "observation_metric_values": np.empty((rows, 7), dtype=np.float32),
-            "observation_metric_valid": np.empty((rows, 7), dtype=bool),
-            "component_quality_flags": np.empty((rows, 4), dtype=np.uint16),
+            "component_metric_values": np.empty(
+                (rows, n_channels, len(profile.component_metrics)), dtype=np.float32
+            ),
+            "component_metric_valid": np.empty(
+                (rows, n_channels, len(profile.component_metrics)), dtype=bool
+            ),
+            "observation_metric_values": np.empty(
+                (rows, len(profile.observation_metrics)), dtype=np.float32
+            ),
+            "observation_metric_valid": np.empty(
+                (rows, len(profile.observation_metrics)), dtype=bool
+            ),
+            "component_quality_flags": np.empty((rows, n_channels), dtype=np.uint16),
             "observation_quality_flags": np.empty((rows,), dtype=np.uint16),
-            "proposed_component_usable": np.empty((rows, 4), dtype=bool),
+            "proposed_component_usable": np.empty((rows, n_channels), dtype=bool),
             "proposed_observation_usable": np.empty((rows,), dtype=bool),
         }
 
@@ -344,7 +376,7 @@ def compute_subject_mask_quality_partition(
                     store(
                         block_start,
                         block_stop,
-                        compute_subject_mask_quality_block(
+                        compute_block(
                             block,
                             available_channels=available,
                             components=components,
@@ -357,7 +389,7 @@ def compute_subject_mask_quality_partition(
                             block_start,
                             block_stop,
                             executor.submit(
-                                compute_subject_mask_quality_block,
+                                compute_block,
                                 block,
                                 available_channels=available,
                                 components=components,
@@ -541,8 +573,12 @@ def validate_subject_mask_quality_partition(
         or not str(payload.get("producer_commit") or "").strip()
     ):
         raise ValueError("Quality partition work-unit identity differs.")
-    policy = SubjectV1LrObservationQualityPolicy()
-    profile = quality_profile_for_policy(policy)
+    recipe = _persisted_recipe_for_profile_manifest(
+        payload.get("quality_profile"),
+        error="Quality partition component or quality contract differs.",
+    )
+    policy = recipe.default_policy()
+    profile = recipe.profile(policy)
     component_registry = payload.get("component_registry")
     if (
         component_registry
@@ -816,8 +852,12 @@ def validate_subject_mask_quality_partition_assembly(
     ):
         raise ValueError("Quality partition assembly differs.")
     workers = payload["workers"]
-    policy = SubjectV1LrObservationQualityPolicy()
-    profile = quality_profile_for_policy(policy)
+    recipe = _persisted_recipe_for_profile_manifest(
+        payload.get("quality_profile"),
+        error="Quality partition assembly is incomplete.",
+    )
+    policy = recipe.default_policy()
+    profile = recipe.profile(policy)
     component_registry = payload.get("component_registry")
     if (
         not workers

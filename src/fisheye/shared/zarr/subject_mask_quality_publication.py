@@ -32,8 +32,11 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_V1_LR_COMPONENTS,
     SubjectMaskQualityPayload,
     SubjectV1LrObservationQualityPolicy,
-    compute_subject_mask_quality_block,
-    quality_profile_for_policy,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    default_subject_mask_quality_recipe,
+    require_persisted_quality_recipe,
+    subject_mask_quality_recipe_for_policy,
 )
 from fisheye.shared.zarr.subject_mask_quality_partition import (
     validate_subject_mask_quality_partition_assembly,
@@ -529,7 +532,8 @@ def _validate_source_surface(
         components.as_manifest()
     ):
         raise ValueError("Source component registry digest mismatch.")
-    profile = quality_profile_for_policy(SubjectV1LrObservationQualityPolicy())
+    default_recipe = default_subject_mask_quality_recipe()
+    profile = default_recipe.profile(default_recipe.default_policy())
     dimensions = SubjectMaskQualityDimensions(
         n_frames=int(n_frames),
         n_rois=n_rois,
@@ -694,6 +698,13 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         raise ValueError("created_by cannot be empty.")
     if type(compute_workers) is not int or compute_workers <= 0:
         raise ValueError("compute_workers must be a positive integer.")
+    # Resolve the recipe before reading any source array: a recipe the
+    # persisted grammar cannot record is refused before any work or store.
+    recipe = require_persisted_quality_recipe(
+        subject_mask_quality_recipe_for_policy(policy)
+    )
+    profile = recipe.profile(policy)
+    compute_block = recipe.compute_block
     adopting_partitions = precomputed_arrays is not None or worker_assembly is not None
     if (precomputed_arrays is None) != (worker_assembly is None):
         raise ValueError(
@@ -716,7 +727,6 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         if isinstance(source, SubjectMaskQualityComposableSourceExpectation)
         else None
     )
-    profile = quality_profile_for_policy(policy)
     dimensions = SubjectMaskQualityDimensions(
         n_frames=base_dimensions.n_frames,
         n_rois=base_dimensions.n_rois,
@@ -895,7 +905,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                 if adopting_partitions:
                     continue
                 if executor is None:
-                    payload = compute_subject_mask_quality_block(
+                    payload = compute_block(
                         masks,
                         available_channels=available,
                         components=components,
@@ -904,7 +914,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                     write_payload(start, stop, keys, frames, payload)
                     continue
                 future = executor.submit(
-                    compute_subject_mask_quality_block,
+                    compute_block,
                     masks,
                     available_channels=available,
                     components=components,

@@ -23,7 +23,10 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION,
     SUBJECT_V1_LR_QUALITY_PROFILE_ID,
     SubjectV1LrObservationQualityPolicy,
-    quality_profile_for_policy,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    require_persisted_quality_recipe,
+    subject_mask_quality_recipe_for_policy,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
@@ -544,7 +547,10 @@ def build_subject_mask_quality_run_manifest(
         raise ValueError("Source mask manifest differs from the bound digest.")
     if profile.policy_digest != policy.policy_digest:
         raise ValueError("Quality profile and policy digests differ.")
-    if profile.as_manifest() != quality_profile_for_policy(policy).as_manifest():
+    recipe = require_persisted_quality_recipe(
+        subject_mask_quality_recipe_for_policy(policy)
+    )
+    if profile.as_manifest() != recipe.profile(policy).as_manifest():
         raise ValueError("Quality profile differs from the frozen policy builder.")
     if storage_plan.dimensions != dimensions:
         raise ValueError("Quality storage-plan dimensions differ.")
@@ -771,7 +777,14 @@ def _parse_manifest_components(
     if policy is not None and profile is not None:
         if policy.policy_digest != profile.policy_digest:
             errors.append("subject-mask quality policy/profile digests differ")
-        if profile.as_manifest() != quality_profile_for_policy(policy).as_manifest():
+        try:
+            recipe = require_persisted_quality_recipe(
+                subject_mask_quality_recipe_for_policy(policy)
+            )
+            expected_profile = recipe.profile(policy).as_manifest()
+        except ValueError:
+            expected_profile = None
+        if profile.as_manifest() != expected_profile:
             errors.append("subject-mask quality profile differs from policy builder")
     if components is not None and source is not None:
         if source.component_registry_digest != canonical_json_sha256(
