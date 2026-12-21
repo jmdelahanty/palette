@@ -26,6 +26,7 @@ MASK_DERIVED = "mask_derived"
 MANUAL = "manual"
 EXISTING_KEYPOINT = "existing_keypoint"
 MODEL_PREDICTION = "model_prediction"
+MANUAL_NOT_VISIBLE = "manual_not_visible"
 
 KEYPOINT_ORIGIN_CODES: Mapping[str, int] = MappingProxyType(
     {
@@ -42,12 +43,15 @@ KEYPOINT_ORIGIN_CODES: Mapping[str, int] = MappingProxyType(
         EXISTING_KEYPOINT: 4,
         # Predicted by a keypoint model and not changed by a person.
         MODEL_PREDICTION: 5,
+        # A person marked this point not visible (occluded or outside the crop). The point is NaN; this is a label, not a gap.
+        MANUAL_NOT_VISIBLE: 6,
     }
 )
 
 MANUAL_CODE = KEYPOINT_ORIGIN_CODES[MANUAL]
 EXISTING_KEYPOINT_CODE = KEYPOINT_ORIGIN_CODES[EXISTING_KEYPOINT]
 MODEL_PREDICTION_CODE = KEYPOINT_ORIGIN_CODES[MODEL_PREDICTION]
+MANUAL_NOT_VISIBLE_CODE = KEYPOINT_ORIGIN_CODES[MANUAL_NOT_VISIBLE]
 
 
 def keypoint_origin_codebook(*names: str) -> dict[str, int]:
