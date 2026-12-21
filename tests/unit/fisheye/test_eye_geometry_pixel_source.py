@@ -1,9 +1,15 @@
-"""Verified CPU pixel reader for the eye-geometry stage.
+"""Verified pixel reader for the eye-geometry stage.
 
-Every store here is a small real Zarr archive with real lossless videos
-(FFV1, yuv420p, so the decoded luma plane equals the written bytes) and real
-flat ROI caches.  Pixels go through ``CropImageSource`` exactly as in
-production; only the decoder is the CPU ``PyAvLumaFrameReader``.
+Every store here is a small real Zarr archive with real flat ROI caches.  The
+acquisition crop "videos" are synthetic (``.npy`` luma frames at the recorded
+member paths, stat identity checked by ``CropImageSource`` as for real media)
+and are read by ``SyntheticLumaFrameReader`` injected through
+``acquisition_crop_reader_factory``; it declares the injected-reader decode
+backend.  Pixels otherwise go through ``CropImageSource`` exactly as in
+production.  The production decoder (``CropImageSource``'s PyNvVC reader) is
+exercised here only with ``PynvvcLumaRgbReader`` replaced by an in-memory fake
+(no GPU); the real decode has one ``gpu``-marked test in
+``test_eye_geometry_parallel_apply.py``.
 """
 
 from __future__ import annotations
@@ -21,7 +27,7 @@ import zarr
 import fisheye.shared.crop_image_source as crop_mod
 import fisheye.shared.eye_geometry_pixel_source as pix_mod
 from fisheye.shared.eye_geometry_pixel_source import (
-    PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU,
+    PIXEL_SOURCE_ACQUISITION_CROP_VIDEO,
     PIXEL_SOURCE_FLAT_ROI_CACHE,
     TRACE_RAW_RECEIPT_WORKERS,
     TRACE_REFINED_IDENTITY,
@@ -31,11 +37,12 @@ from fisheye.shared.eye_geometry_pixel_source import (
     EyeGeometryPixelReader,
     EyeGeometryPixelSourceError,
     EyeGeometryPixelVerificationError,
-    PyAvLumaFrameReader,
     resolve_refined_run_from_bundle,
     roi_in_frame_mask,
 )
 from fisheye.shared.eye_geometry_run_contract import (
+    DECODE_BACKEND_INJECTED_FRAME_READER,
+    DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA,
     UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED,
     UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
 )
@@ -50,6 +57,11 @@ from fisheye.shared.roi_pixel_contract import (
 from fisheye.shared.subject_mask_attempt import build_subject_mask_scientific_identity
 from fisheye.shared.zarr.crop_consumer import build_crop_run_reference
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from tests.unit.fisheye.eye_geometry_synthetic_frames import (
+    SyntheticLumaFrameReader,
+    UndeclaredLumaFrameReader,
+    write_synthetic_video,
+)
 
 ROI_H, ROI_W = 8, 12
 FRAME_H, FRAME_W = 20, 30
@@ -60,22 +72,6 @@ FRAMES_PER_MEMBER = 20
 
 def _sha(array: np.ndarray) -> str:
     return hashlib.sha256(np.ascontiguousarray(array, dtype=np.uint8).tobytes()).hexdigest()
-
-
-def _write_ffv1(path: Path, frames: list[np.ndarray]) -> None:
-    import av
-
-    container = av.open(str(path), "w")
-    stream = container.add_stream("ffv1", rate=30)
-    stream.width, stream.height, stream.pix_fmt = ROI_W, ROI_H, "yuv420p"
-    chroma = np.full((ROI_H // 2, ROI_W), 128, np.uint8)
-    for luma in frames:
-        frame = av.VideoFrame.from_ndarray(np.concatenate([luma, chroma]), format="yuv420p")
-        for packet in stream.encode(frame):
-            container.mux(packet)
-    for packet in stream.encode():
-        container.mux(packet)
-    container.close()
 
 
 def _write_flat_cache(
@@ -136,6 +132,7 @@ class Store:
 
     def open(self, **kwargs: Any) -> EyeGeometryPixelReader:
         kwargs.setdefault("refined_run_name", REFINED)
+        kwargs.setdefault("acquisition_crop_reader_factory", SyntheticLumaFrameReader)
         return EyeGeometryPixelReader.open(self.root, archive_path=self.path, **kwargs)
 
 
@@ -186,8 +183,8 @@ def build_store(
         counters[m] += 2  # skip a frame: crop-video frames need not be consecutive
     members = []
     for m in range(2):
-        video = tmp_path / f"clip_{m}_crop.mkv"
-        _write_ffv1(video, list(frames[m]))
+        video = tmp_path / f"clip_{m}_crop.synthetic.npy"
+        write_synthetic_video(video, frames[m])
         members.append(
             {
                 "member_index": m,
@@ -362,7 +359,8 @@ def _serve_all(reader: EyeGeometryPixelReader, block: int = 5) -> np.ndarray:
 def test_whole_recording_unit_reproduces_recorded_digest(tmp_path: Path) -> None:
     store = build_store(tmp_path, multi_shard=False)
     with store.open() as reader:
-        assert reader.pixel_source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU
+        assert reader.pixel_source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO
+        assert reader.decode_backend == DECODE_BACKEND_INJECTED_FRAME_READER
         assert [s.trace for s in reader.scopes] == [TRACE_REFINED_IDENTITY]
         served = _serve_all(reader, block=4)
         np.testing.assert_array_equal(served, store.pixels)
@@ -673,7 +671,7 @@ def test_bundle_resolves_its_refined_member(tmp_path: Path, monkeypatch) -> None
 
 
 # ---------------------------------------------------------------------------
-# in_frame and the CPU luma reader
+# in_frame, the default PyNvVC reader and injected readers
 # ---------------------------------------------------------------------------
 
 
@@ -699,30 +697,125 @@ def test_in_frame_explicit_edges() -> None:
     )
 
 
-def test_pyav_luma_reader_returns_stored_luma_and_rewinds(tmp_path: Path) -> None:
-    rng = np.random.default_rng(3)
-    frames = [rng.integers(0, 256, (ROI_H, ROI_W), dtype=np.uint8) for _ in range(5)]
-    video = tmp_path / "luma.mkv"
-    _write_ffv1(video, frames)
-    reader = PyAvLumaFrameReader(video)
-    np.testing.assert_array_equal(reader.read_frame(3), frames[3])
-    np.testing.assert_array_equal(reader.read_frame(4), frames[4])
-    np.testing.assert_array_equal(reader.read_frame(1), frames[1])  # rewinds
-    assert reader.frames_decoded == 4 + 1 + 2
-    with pytest.raises(RuntimeError, match="ended before frame 9"):
-        reader.read_frame(9)
-    reader.close()
+class _FakePynvvcLumaReader:
+    """In-memory stand-in for ``PynvvcLumaRgbReader`` (no GPU): NV12-shaped frames."""
+
+    opened: list[Path] = []
+
+    def __init__(self, video_path: Path, *, start_frame: int = 0, gpu_id: int = 0) -> None:
+        assert start_frame == 0 and gpu_id == 0
+        self.frames = np.load(video_path, allow_pickle=False)
+        self.source_height, self.source_width = (int(v) for v in self.frames.shape[1:])
+        type(self).opened.append(Path(video_path))
+
+    def iter_frames(self):
+        chroma = np.full((self.source_height // 2, self.source_width), 128, np.uint8)
+        for frame in self.frames:
+            yield np.concatenate([frame, chroma])
+
+    def close(self) -> None:
+        return None
 
 
-def test_reader_never_opens_a_gpu_decoder(tmp_path: Path, monkeypatch) -> None:
+def test_default_reader_is_the_pipeline_pynvvc_reader_and_opens_no_decoder(tmp_path: Path, monkeypatch) -> None:
     def refuse(*_args, **_kwargs):
-        raise AssertionError("GPU decoder constructed")
+        raise AssertionError("PyNvVC decoder constructed")
+
+    monkeypatch.setattr(crop_mod, "PynvvcLumaRgbReader", refuse)
+    store = build_store(tmp_path)
+    # Opening (what plan does) resolves scopes and the source and decodes nothing.
+    with store.open(acquisition_crop_reader_factory=None) as reader:
+        assert reader.pixel_source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO
+        assert reader.decode_backend == DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
+        assert reader.describe()["decode_backend"] == DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
+        assert reader.row_availability(0, reader.row_count).all()
+        # The members are CropImageSource's own sequential PyNvVC readers.
+        members = reader._crop.source._acquisition_crop_readers
+        assert {type(member).__name__ for member in members.values()} == {"_AcquisitionCropVideoFrameReader"}
+
+
+def test_default_reader_serves_stored_luma_through_pynvvc_and_verifies(tmp_path: Path, monkeypatch) -> None:
+    _FakePynvvcLumaReader.opened = []
+    monkeypatch.setattr(crop_mod, "PynvvcLumaRgbReader", _FakePynvvcLumaReader)
+    store = build_store(tmp_path)
+    with store.open(acquisition_crop_reader_factory=None) as reader:
+        np.testing.assert_array_equal(_serve_all(reader, block=4), store.pixels)
+        binding = reader.pixel_source_binding()
+    assert binding["decode_backend"] == DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
+    assert binding["pixels_verified"] is True
+    assert sorted(path.name for path in _FakePynvvcLumaReader.opened) == [
+        "clip_0_crop.synthetic.npy",
+        "clip_1_crop.synthetic.npy",
+    ]
+
+
+def test_injected_reader_is_recorded_as_injected_and_never_opens_pynvvc(tmp_path: Path, monkeypatch) -> None:
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("PyNvVC decoder constructed")
 
     monkeypatch.setattr(crop_mod, "PynvvcLumaRgbReader", refuse)
     store = build_store(tmp_path)
     with store.open() as reader:
         _serve_all(reader)
-        assert reader.result().unverified_reason is None
+        result = reader.result()
+    assert result.unverified_reason is None
+    assert result.decode_backend == DECODE_BACKEND_INJECTED_FRAME_READER
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [None, DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA, "flat_roi_cache_stored_uint8_bytes_v1", "made_up_v1"],
+)
+def test_injected_reader_must_declare_an_injected_backend(tmp_path: Path, declared: Any) -> None:
+    store = build_store(tmp_path)
+
+    class Declared(SyntheticLumaFrameReader):
+        decode_backend = declared  # type: ignore[assignment]
+
+    for factory in (Declared, UndeclaredLumaFrameReader, lambda path: SyntheticLumaFrameReader(path)):
+        if factory is UndeclaredLumaFrameReader and declared is not None:
+            continue
+        with pytest.raises(EyeGeometryPixelSourceError, match="must declare decode_backend"):
+            store.open(acquisition_crop_reader_factory=factory)
+
+
+def test_a_second_reader_per_scope_merges_into_the_same_binding(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    with store.open() as single:
+        _serve_all(single, block=4)
+        expected = single.pixel_source_binding()
+    with store.open() as driver:
+        for index, scope in enumerate(driver.scopes):
+            with store.open() as worker:
+                for start in range(scope.row_start, scope.row_stop, 4):
+                    worker.read_rows(start, min(scope.row_stop, start + 4))
+                outcome = worker.scope_outcome(index)
+            driver.adopt_scope_outcome(outcome)
+            with pytest.raises(EyeGeometryPixelVerificationError, match="already served or adopted"):
+                driver.adopt_scope_outcome(outcome)
+        assert driver.pixel_source_binding() == expected
+    # A partial scope, another scope's outcome and another source are refused.
+    with store.open() as driver, store.open() as worker:
+        worker.read_rows(0, 3)
+        with pytest.raises(EyeGeometryPixelVerificationError, match="only 3/7 rows"):
+            driver.adopt_scope_outcome(worker.scope_outcome(0))
+        with pytest.raises(EyeGeometryPixelVerificationError, match="traced another scope"):
+            driver.adopt_scope_outcome({**worker.scope_outcome(1), "index": 2})
+        other_identity = {**worker.scope_outcome(1), "source_identity": {"pixel_crop_run": "other"}}
+        with pytest.raises(EyeGeometryPixelVerificationError, match="another pixel source"):
+            driver.adopt_scope_outcome(other_identity)
+
+
+def test_an_adopted_scope_with_another_digest_raises_mismatch(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    with store.open() as driver, store.open() as worker:
+        for start in range(0, 7, 4):
+            worker.read_rows(start, min(7, start + 4))
+        outcome = {**worker.scope_outcome(0), "consumed_pixels_sha256": "0" * 64}
+        with pytest.raises(EyeGeometryPixelDigestMismatchError):
+            driver.adopt_scope_outcome(outcome)
+        with pytest.raises(EyeGeometryPixelVerificationError, match="digest mismatch"):
+            driver.result()
 
 
 # ---------------------------------------------------------------------------
@@ -890,10 +983,10 @@ def _context(store: Store):
 def test_reader_provider_serves_scopes_and_binding_inputs(tmp_path: Path) -> None:
     from fisheye.shared.eye_geometry_pixel_provider import EyeGeometryPixelProvider
     from fisheye.shared.eye_geometry_pixel_source import eye_geometry_pixel_reader_provider_factory
-    from fisheye.shared.eye_geometry_run_contract import DECODE_BACKEND_PYAV_CPU_LUMA
-
     store = build_store(tmp_path, shard_sizes=(7, 6, 5))
-    provider = eye_geometry_pixel_reader_provider_factory(max_block_rows=4)(_context(store))
+    provider = eye_geometry_pixel_reader_provider_factory(
+        max_block_rows=4, acquisition_crop_reader_factory=SyntheticLumaFrameReader
+    )(_context(store))
     try:
         assert isinstance(provider, EyeGeometryPixelProvider)
         assert provider.comparison_row_ranges() == tuple(store.shard_bounds)
@@ -903,7 +996,7 @@ def test_reader_provider_serves_scopes_and_binding_inputs(tmp_path: Path) -> Non
         inputs = provider.pixel_binding_inputs()
     finally:
         provider.close()
-    assert inputs.decode_backend == DECODE_BACKEND_PYAV_CPU_LUMA
+    assert inputs.decode_backend == DECODE_BACKEND_INJECTED_FRAME_READER
     assert inputs.unverified_reason is None
     assert [c["consumed_pixels_sha256"] for c in inputs.comparisons] == [
         _sha(store.pixels[lo:hi]) for lo, hi in store.shard_bounds

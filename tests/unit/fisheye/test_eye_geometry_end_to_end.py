@@ -9,33 +9,37 @@ plans, stages and publishes from the archive as it stands.
 What is real and what is a fixture
 ----------------------------------
 Real (production code, unpatched): the hybrid crop run read through
-``CropImageSource`` (FFV1 acquisition crop videos decoded on the CPU by
-``PyAvLumaFrameReader``, supplemental rows from a payload-verified flat ROI
-cache, or every row from an explicit flat ROI cache), the contract's digest
+``CropImageSource`` (acquisition crop-video members with stat identity,
+supplemental rows from a payload-verified flat ROI cache, or every row from
+an explicit flat ROI cache), the contract's digest
 trace, ``EyeGeometryPixelReader`` behind ``EyeGeometryPixelReaderProvider``
 (the command line's default provider), the producer's write path
 (``write_eye_geometry_run``: recipe C, whole-shard writes, sealing), the
 contract validator and authority, and the eye-angle materializer's v7
 plan/stage/apply/publish path.
 
-Fixtures: the recording store is synthetic (written here); the producer's
+Fixtures: the recording store is synthetic (written here), and so are the
+crop "videos": ``.npy`` luma frames read by ``SyntheticLumaFrameReader``,
+injected through ``acquisition_crop_reader_factory`` (it declares the
+injected-reader decode backend, which the run records).  The production
+decoder (``CropImageSource``'s PyNvVC reader) is not exercised here and is
+refused by an autouse fixture.  The producer's
 source resolution is replaced by a hand-built ``ResolvedEyeGeometrySource``
 (offsets from the refined run's ``source_crop_xywh``), because the real
 resolver needs a published refined core manifest and coordinate surfaces.
 In the main chain the raw mask run's recorded pixel digest is computed by the
 real inference hashing path (``infer_unet_subject_masks._write_subject_mask_outputs``
-over ``CropImageSource`` on the CPU, with a stand-in model): the digest grammar,
-row order and dtype are inference's own.  Inference decodes acquisition crop
-video with PyNvVC on the GPU; here both sides decode on the CPU, so GPU/CPU
-decode equality is not covered (that is what ``verify-pixels`` checks on a
-real recording).
+over ``CropImageSource`` with the same injected reader and a stand-in model):
+the digest grammar, row order and dtype are inference's own.  Real decode is
+not covered here (``verify-pixels`` checks it on a real recording).
 The subject-shape run is the v6 materializer test fixture (body frame plus a
 synthetic coordinate publication accepted by ``accept_v6_publication``), not
 a run of the subject-shape producer.  v6's version-2 refined eye-assignment
 evidence comes from the v7 tests' seam on
 ``eye_geometry_source._published_refined_eye_assignment``: building a really
 published refined run (bundle publication) would bring a strict crop whose
-pixels are GPU-only, so the pixel chain here could not be served on the CPU.
+pixels come from full-frame camera video, which the eye-geometry reader
+refuses to serve.
 """
 
 from __future__ import annotations
@@ -55,14 +59,14 @@ from fisheye.analysis_workflows.materializers import eye_angles as mod
 from fisheye.shared.eye_geometry_pixel_provider import EyeGeometryPixelSourceContext
 from fisheye.shared.eye_geometry_pixel_source import (
     EyeGeometryPixelDigestMismatchError,
-    PyAvLumaFrameReader,
     eye_geometry_pixel_reader_provider_factory,
     roi_in_frame_mask,
 )
+import fisheye.shared.crop_image_source as crop_mod
 from fisheye.shared.crop_image_source import CropImageSource
 from fisheye.shared.eye_geometry_run_contract import (
     DECODE_BACKEND_FLAT_ROI_CACHE,
-    DECODE_BACKEND_PYAV_CPU_LUMA,
+    DECODE_BACKEND_INJECTED_FRAME_READER,
     EYE_GEOMETRY_COMPONENT_ORDER,
     build_refined_source_binding,
     encode_eye_geometry_reasons,
@@ -92,6 +96,7 @@ from fisheye.shared.zarr.subject_mask_core_publication import (
 from tests.unit.fisheye import test_eye_angle_materializer as tm
 from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 from tests.unit.fisheye import test_eye_angle_method_v7 as tv7
+from tests.unit.fisheye.eye_geometry_synthetic_frames import SyntheticLumaFrameReader, write_synthetic_video
 from tests.unit.fisheye.test_eye_geometry_pixel_source import (
     CROP,
     _reseal_flat_cache,
@@ -124,6 +129,21 @@ def _no_registry(monkeypatch):
     # chain does not depend on this checkout's state (the dirty case has its
     # own test).
     _producer_identity(monkeypatch, dirty=False)
+    # No GPU decoder in these tests: every default-reader path (verify-pixels
+    # and the command line) gets the synthetic reader injected.
+    monkeypatch.setattr(crop_mod, "PynvvcLumaRgbReader", _refuse_pynvvc)
+    original_options = producer.default_pixel_reader_options
+    monkeypatch.setattr(
+        producer,
+        "default_pixel_reader_options",
+        lambda **kwargs: original_options(
+            **{"acquisition_crop_reader_factory": SyntheticLumaFrameReader, **kwargs}
+        ),
+    )
+
+
+def _refuse_pynvvc(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("A PyNvVC decoder was constructed in a non-GPU test.")
 
 
 def _producer_identity(monkeypatch, *, dirty: bool) -> None:
@@ -135,7 +155,7 @@ def _producer_identity(monkeypatch, *, dirty: bool) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Synthetic recording: crop run with CPU-readable pixels, raw and refined runs
+# Synthetic recording: crop run with synthetic crop videos, raw and refined runs
 # ---------------------------------------------------------------------------
 
 
@@ -166,28 +186,12 @@ def _scene(seed: int = 3) -> dict[str, np.ndarray]:
     return {"origins": origins, "in_frame": in_frame, "pixels": pixels, "masks": masks}
 
 
-def _write_ffv1(path: Path, frames: list[np.ndarray]) -> None:
-    import av
-
-    container = av.open(str(path), "w")
-    stream = container.add_stream("ffv1", rate=30)
-    stream.width, stream.height, stream.pix_fmt = ROI_W, ROI_H, "yuv420p"
-    chroma = np.full((ROI_H // 2, ROI_W), 128, np.uint8)
-    for luma in frames:
-        frame = av.VideoFrame.from_ndarray(np.concatenate([luma, chroma]), format="yuv420p")
-        for packet in stream.encode(frame):
-            container.mux(packet)
-    for packet in stream.encode():
-        container.mux(packet)
-    container.close()
-
-
 def _sha(array: np.ndarray) -> str:
     return hashlib.sha256(np.ascontiguousarray(array, dtype=np.uint8).tobytes()).hexdigest()
 
 
 def _write_crop_run(root: Any, archive: Path, scene: dict[str, np.ndarray], keys: np.ndarray) -> None:
-    """Hybrid crop: two FFV1 crop-video members plus one supplemental flat-cache row."""
+    """Hybrid crop: two synthetic crop-video members plus one supplemental flat-cache row."""
 
     kind = np.zeros(ROWS, np.int8)
     kind[SUPPLEMENTAL_ROW] = 1
@@ -204,8 +208,8 @@ def _write_crop_run(root: Any, archive: Path, scene: dict[str, np.ndarray], keys
         frames[m].append(scene["pixels"][row])
     members = []
     for m in range(2):
-        video = archive.parent / f"e2e_clip_{m}_crop.mkv"
-        _write_ffv1(video, frames[m])
+        video = archive.parent / f"e2e_clip_{m}_crop.synthetic.npy"
+        write_synthetic_video(video, frames[m])
         members.append(
             {
                 "member_index": m,
@@ -285,7 +289,7 @@ def inference_pixel_digest(root: Any, archive: Path) -> str:
         crop_run=CROP,
         zarr_path=archive,
         roi_cache_policy="never",
-        acquisition_crop_reader_factory=PyAvLumaFrameReader,
+        acquisition_crop_reader_factory=SyntheticLumaFrameReader,
     )
     digest = hashlib.sha256()
     try:
@@ -452,6 +456,7 @@ def _produce(source: Path, output_root: Any, source_root: Any, **reader_options:
         row_count=resolved.row_count,
         roi_shape_hw=resolved.roi_shape_hw,
     )
+    reader_options.setdefault("acquisition_crop_reader_factory", SyntheticLumaFrameReader)
     provider = eye_geometry_pixel_reader_provider_factory(max_block_rows=3, **reader_options)(context)
     try:
         return producer.write_eye_geometry_run(
@@ -568,7 +573,7 @@ def test_verified_pixels_through_producer_import_and_v7(tmp_path: Path, monkeypa
     summary = _produce(source, out_root, source_root)
     assert summary["candidate_status"] == "pixels_verified_candidate"
     assert summary["pixels_verified"] is True
-    assert summary["decode_backend"] == DECODE_BACKEND_PYAV_CPU_LUMA
+    assert summary["decode_backend"] == DECODE_BACKEND_INJECTED_FRAME_READER
     assert summary["output_mode"] == "standalone_output_store"
     assert _archive_state(source) == archive_before
     assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
@@ -736,7 +741,7 @@ def test_mask_run_without_digest_seals_unverified_and_v7_records_it(tmp_path: Pa
     assert summary["candidate_status"] == "pixels_unverified_candidate"
     identity = dict(out_root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_scientific_identity"]
     assert identity["pixel_source"]["unverified_reason"] == "mask_run_records_no_pixel_digest"
-    assert identity["pixel_source"]["decode_backend"] == DECODE_BACKEND_PYAV_CPU_LUMA
+    assert identity["pixel_source"]["decode_backend"] == DECODE_BACKEND_INJECTED_FRAME_READER
     assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
     assert _import(source, output)["pixels_verified"] is False
     result = _apply_v7(source, tmp_path)
@@ -946,7 +951,7 @@ def test_verify_pixels_serves_every_row_and_writes_only_its_report(tmp_path: Pat
     assert scope["rows_served"] == ROWS and scope["matches"] is True
     assert scope["recorded_pixels_sha256"] == scope["consumed_pixels_sha256"] == _sha(scene["pixels"])
     assert scope["seconds"] >= 0 and scope["error"] is None
-    assert result["pixel_source"]["decode_backend"] == DECODE_BACKEND_PYAV_CPU_LUMA
+    assert result["pixel_source"]["decode_backend"] == DECODE_BACKEND_INJECTED_FRAME_READER
     assert _archive_state(source) == before
     assert sorted(path.name for path in report.parent.iterdir()) == ["verify.json"]
 

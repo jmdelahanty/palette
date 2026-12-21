@@ -44,20 +44,40 @@ Execution model
 * The driver resolves the refined run (through a named subject-mask
   bundle) read-only, creates the run, and walks rows in write blocks of
   ``eye_geometry_write_row_block(N)`` rows: one whole shard of every array.
-* Each write block is split into compute blocks of at most ``compute_rows``
-  rows.  The driver reads each compute block's pixels from the pixel provider
-  in ascending row order (and hashes them), then measures it in-process
-  (``workers == 1``) or in a spawned worker process.  A worker reads only that
-  block's two eye-mask channels from the read-only source archive and returns
-  small per-row results; workers never write.
-* The driver assembles one write block's results in memory (about 200 bytes per
-  row) and writes every array of that block in one whole-shard write.  Memory
-  is bounded by ``(in-flight blocks) x compute_rows x H x W`` plus one write
-  block of results, independent of the total row count, except for the
-  ``[N, 2]`` float64 offsets and the three ``[N]`` row-identity arrays the
-  contract's writer and coordinate binding take whole (24-40 bytes per row).
-* Rows are pure functions of their inputs, so arrays are byte-identical for
-  any ``compute_rows`` and worker count.
+* ``workers == 1`` (``pixel_read_mode`` ``serial``): each write block is split
+  into compute blocks of at most ``compute_rows`` rows; the driver reads each
+  compute block's pixels from the pixel provider in ascending row order (and
+  hashes them) and measures it in-process.
+* ``workers > 1`` with the verified pixel reader and more than one digest
+  scope (``digest_scope_workers``; a clipped recording has one scope per
+  clip): the unit of parallel work is one digest scope.  Each scope is read
+  by exactly one spawned worker process, which opens its own reader for that
+  scope (``open_scope_reader``: its own decoder, archive read-only), serves
+  and hashes the scope's rows in order, reads their two eye-mask channels,
+  measures them in compute blocks and returns only the small per-row results
+  and the scope's verification outcome.  At most ``workers`` scopes run at
+  once.  The driver merges outcomes in scope (row) order into its own reader
+  (``adopt_scope_outcome``: same digest rule, same binding) and is the only
+  writer: it writes whole write blocks in row order, because scope
+  boundaries do not align with write blocks (``docs/dask_zarr_write_safety.md``).
+* ``workers > 1`` otherwise (``driver_reads_workers_measure``: a custom
+  provider, or a single digest scope): the driver reads and hashes pixels
+  serially as in ``serial`` and spawned workers only measure.  A single
+  digest scope is never split (no seek-based splitting inside a scope), so
+  its decode stays serial; ``plan`` reports the scope count and the effective
+  parallelism.
+* Workers never write.  The driver assembles one write block's results in
+  memory (about 200 bytes per row) and writes every array of that block in one
+  whole-shard write.  Memory is bounded by ``(in-flight blocks) x compute_rows
+  x H x W`` plus one write block of results (serial and driver-read modes) or
+  by ``2 x workers`` scopes of per-row results plus each worker's
+  ``compute_rows x H x W`` pixels (scope mode), independent of the total row
+  count, except for the ``[N, 2]`` float64 offsets and the three ``[N]``
+  row-identity arrays the contract's writer and coordinate binding take whole
+  (24-40 bytes per row).
+* Rows are pure functions of their inputs, so arrays, the scientific identity
+  and the candidate status are identical for any ``compute_rows``, worker
+  count and mode; only execution records (workers, mode, timings) differ.
 
 Standalone output
 -----------------
@@ -73,9 +93,13 @@ source_root=recording_root)``; see :func:`validate_standalone_eye_geometry_run`.
 
 Pixels
 ------
-By default pixels come from the verified CPU reader
-(:func:`fisheye.shared.eye_geometry_pixel_source.eye_geometry_pixel_reader_provider_factory`),
-optionally from explicit flat ROI cache manifests.  Policy for this version:
+By default pixels come from the verified pixel reader
+(:func:`fisheye.shared.eye_geometry_pixel_source.eye_geometry_pixel_reader_provider_factory`):
+a flat ROI cache bound to the pixel crop run (optionally explicit
+manifests), else the acquisition crop video decoded by ``CropImageSource``'s
+own sequential PyNvVideoCodec luma reader on the GPU (the decoder mask
+inference uses; ``decode_backend`` ``pynvvc_luma_sequential_v1``).  ``plan``
+creates no decoder.  Policy for this version:
 if any row's pixels cannot be served (``row_availability`` from metadata), the
 run is refused at plan time and nothing is written.  The producer's
 ``available=False`` path (``pixels_unavailable`` rows) stays for in-memory
@@ -88,9 +112,11 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 import hashlib
+from concurrent.futures.process import BrokenProcessPool
 import importlib
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import sys
 import time
@@ -115,9 +141,11 @@ from ..shared.atomic_run_publisher import (
 from ..shared.eye_geometry_pixel_source import (
     DEFAULT_MAX_BLOCK_ROWS,
     PIXELS_UNAVAILABLE_POLICY,
+    EyeGeometryPixelReaderProvider,
     EyeGeometryPixelVerificationError,
     eye_geometry_pixel_reader_provider_factory,
     open_eye_geometry_pixel_reader,
+    open_scope_reader,
     require_all_rows_servable,
 )
 from ..shared.eye_geometry_run_contract import (
@@ -473,6 +501,167 @@ def _measure_in_worker(
     return start, stop, measure_eye_geometry_block(pixels, in_frame, available, masks, _WORKER["recipe"])
 
 
+def _init_scope_worker(
+    source_zarr_path: str,
+    refined_run_path: str,
+    channels: tuple[int, int],
+    expected_shape: tuple[int, int, int],
+    mask_encoding: str,
+    recipe_id: str,
+    native_threads: int,
+    reader_spec: Mapping[str, Any],
+    compute_rows: int,
+) -> None:
+    _init_worker(
+        source_zarr_path, refined_run_path, channels, expected_shape, mask_encoding, recipe_id, native_threads
+    )
+    _WORKER.update(
+        {
+            "reader_spec": dict(reader_spec),
+            "compute_rows": int(compute_rows),
+            "row_count": int(expected_shape[0]),
+            "roi_shape_hw": (int(expected_shape[1]), int(expected_shape[2])),
+        }
+    )
+
+
+def _concat_results(parts: Sequence[Mapping[str, Mapping[str, np.ndarray]]]) -> dict[str, dict[str, np.ndarray]]:
+    return {
+        component: {
+            name: np.concatenate([part[component][name] for part in parts]) for name in _COMPONENT_ARRAY_NAMES
+        }
+        for component in EYE_GEOMETRY_COMPONENT_ORDER
+    }
+
+
+def _slice_results(
+    values: Mapping[str, Mapping[str, np.ndarray]], lo: int, hi: int
+) -> dict[str, dict[str, np.ndarray]]:
+    return {component: {name: arrays[name][lo:hi] for name in arrays} for component, arrays in values.items()}
+
+
+def _measure_scope_in_worker(index: int) -> dict[str, Any]:
+    """Read, hash and measure every row of digest scope ``index``; write nothing.
+
+    Opens its own reader (``open_scope_reader``: same pixel source and scopes
+    as the driver's, else refused), serves the scope's rows once in order in
+    compute blocks, and returns the per-row results, the SHA-256 of the
+    pixels it measured, and the reader's scope outcome.  A digest mismatch,
+    unservable rows or any other error raises here and is re-raised by the
+    driver.
+    """
+
+    spec = _WORKER["reader_spec"]
+    scope = spec["scopes"][int(index)]
+    compute_rows = int(_WORKER["compute_rows"])
+    timings = {"pixel_read_seconds": 0.0, "measure_seconds": 0.0}
+    reader = open_scope_reader(spec)
+    try:
+        provider = EyeGeometryPixelReaderProvider(
+            reader, row_count=_WORKER["row_count"], roi_shape_hw=_WORKER["roi_shape_hw"]
+        )
+        hasher = hashlib.sha256()
+        parts: list[dict[str, dict[str, np.ndarray]]] = []
+        for start in range(scope.row_start, scope.row_stop, compute_rows):
+            stop = min(scope.row_stop, start + compute_rows)
+            read_start = time.perf_counter()
+            pixels, in_frame, available = require_pixel_block(
+                provider.read_rows(start, stop), row_count=stop - start, shape_hw=_WORKER["roi_shape_hw"]
+            )
+            hasher.update(np.ascontiguousarray(pixels).data)
+            timings["pixel_read_seconds"] += time.perf_counter() - read_start
+            measure_start = time.perf_counter()
+            masks = _read_eye_masks(_WORKER["store"], _WORKER["channels"], start, stop)
+            parts.append(measure_eye_geometry_block(pixels, in_frame, available, masks, _WORKER["recipe"]))
+            timings["measure_seconds"] += time.perf_counter() - measure_start
+        outcome = reader.scope_outcome(int(index))
+    finally:
+        reader.close()
+    return {
+        "index": int(index),
+        "row_start": int(scope.row_start),
+        "row_stop": int(scope.row_stop),
+        "values": _concat_results(parts),
+        "received_pixels_sha256": hasher.hexdigest(),
+        "reader_outcome": outcome,
+        "timings": timings,
+        "pid": os.getpid(),
+    }
+
+
+PIXEL_READ_MODE_SERIAL = "serial"
+PIXEL_READ_MODE_DRIVER_READS = "driver_reads_workers_measure"
+PIXEL_READ_MODE_DIGEST_SCOPE_WORKERS = "digest_scope_workers"
+
+
+def _pixel_read_parallelism(workers: int, scope_count: int | None, scope_workers_supported: bool) -> dict[str, Any]:
+    """How apply will read pixels for ``workers`` and ``scope_count`` digest scopes."""
+
+    if workers > 1 and scope_workers_supported and scope_count is not None and scope_count > 1:
+        mode = PIXEL_READ_MODE_DIGEST_SCOPE_WORKERS
+        processes = min(int(workers), int(scope_count))
+        note = (
+            f"{processes} worker processes each read whole digest scopes (one decoder each); "
+            "the driver writes."
+        )
+    elif workers > 1:
+        mode = PIXEL_READ_MODE_DRIVER_READS
+        processes = 1
+        note = (
+            "The driver reads all pixels serially and workers only measure: "
+            + (
+                "a single digest scope is never split (no seek-based splitting inside a scope)."
+                if scope_count == 1
+                else "the pixel provider cannot be reopened per digest scope."
+            )
+        )
+    else:
+        mode = PIXEL_READ_MODE_SERIAL
+        processes = 1
+        note = "One process reads and measures every row in order."
+    return {
+        "unit": "digest_scope",
+        "workers": int(workers),
+        "digest_scope_count": scope_count,
+        "pixel_read_mode": mode,
+        "effective_pixel_read_processes": processes,
+        "note": note,
+    }
+
+
+class _OrderedBlockWriter:
+    """Driver-side writer of contiguous row results in whole write blocks, in row order."""
+
+    def __init__(self, row_count: int, write_rows: int, on_write: Any) -> None:
+        self._row_count = int(row_count)
+        self._write_rows = int(write_rows)
+        self._on_write = on_write
+        self.next_row = 0
+        self._block: _WriteBlock | None = None
+
+    def add(self, start: int, stop: int, values: Mapping[str, Mapping[str, np.ndarray]]) -> None:
+        if int(start) != self.next_row or not int(start) < int(stop) <= self._row_count:
+            raise EyeGeometryProducerError(
+                f"Internal error: results for rows [{start}, {stop}) arrived out of row order "
+                f"(next row {self.next_row})."
+            )
+        position = int(start)
+        while position < stop:
+            if self._block is None:
+                self._block = _WriteBlock(position, min(self._row_count, position + self._write_rows))
+            take = min(int(stop), self._block.stop)
+            self._block.fill(position, take, _slice_results(values, position - start, take - start))
+            position = take
+            if take == self._block.stop:
+                self._on_write(self._block)
+                self._block = None
+        self.next_row = int(stop)
+
+    def finish(self) -> None:
+        if self.next_row != self._row_count or self._block is not None:
+            raise EyeGeometryProducerError("Internal error: some write blocks were never written.")
+
+
 # ---------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------
@@ -648,9 +837,13 @@ def write_eye_geometry_run(
 
     ``output_root`` is a standalone output store, never the recording archive
     (publish into the recording with :func:`import_eye_geometry_run`).
-    ``workers > 1`` needs a filesystem source archive.  On any failure after
-    the run group exists the run is marked ``failed`` (never sealed) and the
-    error is re-raised.
+    ``workers > 1`` needs a filesystem source archive.  With a provider that
+    offers ``scope_worker_spec`` (the verified pixel reader) and more than one
+    digest scope, ``workers > 1`` reads each digest scope in its own worker
+    process (see the module docstring); otherwise the driver reads pixels and
+    workers only measure.  On any failure after the run group exists,
+    including a digest mismatch in any scope or a worker process that dies,
+    the run is marked ``failed`` (never sealed) and the error is re-raised.
     """
 
     recipe = registered_eye_geometry_recipe(recipe_id)
@@ -676,6 +869,13 @@ def write_eye_geometry_run(
     }
     producing_commit, producing_dirty = _producing_code_identity()
     write_rows = eye_geometry_write_row_block(row_count)
+    scope_worker_spec = getattr(provider, "scope_worker_spec", None)
+    parallelism = _pixel_read_parallelism(
+        workers,
+        len(ranges),
+        callable(scope_worker_spec) and callable(getattr(provider, "adopt_scope_outcome", None)),
+    )
+    mode = parallelism["pixel_read_mode"]
 
     owner = uuid.uuid4().hex
     run = create_eye_geometry_run_group(
@@ -694,12 +894,15 @@ def write_eye_geometry_run(
         blocks: dict[int, _WriteBlock] = {}
         written_blocks: list[tuple[int, int]] = []
 
+        def _record_write(block: _WriteBlock) -> None:
+            write_start = time.perf_counter()
+            _write_block(run, block, offsets)
+            timings["write_seconds"] += time.perf_counter() - write_start
+            written_blocks.append((block.start, block.stop))
+
         def finish(block: _WriteBlock) -> None:
             if block.submitted_all and block.pending == 0:
-                write_start = time.perf_counter()
-                _write_block(run, block, offsets)
-                timings["write_seconds"] += time.perf_counter() - write_start
-                written_blocks.append((block.start, block.stop))
+                _record_write(block)
                 del blocks[block.start]
 
         def compute_blocks():
@@ -722,7 +925,20 @@ def write_eye_geometry_run(
                         block.submitted_all = True
                     yield block, start, stop, pixels, in_frame, available
 
-        if workers == 1:
+        received_digests: list[str] | None = None
+        if mode == PIXEL_READ_MODE_DIGEST_SCOPE_WORKERS:
+            received_digests = _write_scope_parallel(
+                provider,
+                source,
+                ranges=ranges,
+                processes=int(parallelism["effective_pixel_read_processes"]),
+                recipe_id=recipe.recipe_id,
+                compute_rows=compute_rows,
+                native_threads=native_threads,
+                writer=_OrderedBlockWriter(row_count, write_rows, _record_write),
+                timings=timings,
+            )
+        elif workers == 1:
             previous_threads = int(cv2.getNumThreads())
             cv2.setNumThreads(max(1, int(native_threads)))
             try:
@@ -776,7 +992,7 @@ def write_eye_geometry_run(
             raise EyeGeometryProducerError("Internal error: some write blocks were never written.")
 
         inputs = provider.pixel_binding_inputs()
-        _check_consumed_digests(inputs, ranges, hasher.digests)
+        _check_consumed_digests(inputs, ranges, hasher.digests if received_digests is None else received_digests)
         try:
             pixel_source = build_pixel_source_binding(
                 pixel_contract_name=inputs.pixel_contract_name,
@@ -810,6 +1026,8 @@ def write_eye_geometry_run(
             "compute_rows": int(compute_rows),
             "write_row_block": int(write_rows),
             "workers": int(workers),
+            "pixel_read_mode": mode,
+            "pixel_read_processes": int(parallelism["effective_pixel_read_processes"]),
             "native_threads": int(native_threads),
             "mask_encoding": source.mask_encoding,
             "decode_backend": pixel_source["decode_backend"],
@@ -874,6 +1092,92 @@ def write_eye_geometry_run(
         "timings": timings,
         **params,
     }
+
+
+def _write_scope_parallel(
+    provider: Any,
+    source: ResolvedEyeGeometrySource,
+    *,
+    ranges: Sequence[tuple[int, int]],
+    processes: int,
+    recipe_id: str,
+    compute_rows: int,
+    native_threads: int,
+    writer: _OrderedBlockWriter,
+    timings: dict[str, float],
+) -> list[str]:
+    """Read and measure each digest scope in its own worker; write in row order.
+
+    Returns the per-scope SHA-256 of the pixels the workers measured, in
+    scope order, for ``_check_consumed_digests``.  Scopes are submitted in
+    row order and at most ``2 x processes`` are submitted or held unmerged
+    at once; outcomes are merged (``adopt_scope_outcome``) and written in
+    scope order.  The first failure raises; scopes not yet started are
+    cancelled.
+    """
+
+    spec = provider.scope_worker_spec()
+    scopes = tuple(spec["scopes"])
+    if [(int(scope.row_start), int(scope.row_stop)) for scope in scopes] != [tuple(r) for r in ranges]:
+        raise EyeGeometryProducerError("The provider's worker scopes differ from its comparison ranges.")
+    window = 2 * int(processes)
+    received: list[str] = []
+    started = time.perf_counter()
+    pool = ProcessPoolExecutor(
+        max_workers=int(processes),
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_scope_worker,
+        initargs=(
+            str(source.source_zarr_path),
+            source.refined_run_path,
+            tuple(source.eye_channel_indices),
+            (int(source.row_count), *source.roi_shape_hw),
+            source.mask_encoding,
+            recipe_id,
+            int(native_threads),
+            spec,
+            int(compute_rows),
+        ),
+    )
+    try:
+        submitted: dict[int, Future] = {}
+        ready: dict[int, dict[str, Any]] = {}
+        next_submit = next_merge = 0
+        while next_merge < len(scopes):
+            while next_submit < len(scopes) and next_submit - next_merge < window:
+                submitted[next_submit] = pool.submit(_measure_scope_in_worker, next_submit)
+                next_submit += 1
+            done, _ = wait(tuple(submitted.values()), return_when=FIRST_COMPLETED)
+            for index in [index for index, future in submitted.items() if future in done]:
+                try:
+                    ready[index] = submitted.pop(index).result()
+                except BrokenProcessPool as exc:
+                    raise EyeGeometryProducerError(
+                        f"A pixel worker process died while digest scope {index} was in flight; "
+                        "no scope it held was verified."
+                    ) from exc
+            while next_merge in ready:
+                outcome = ready.pop(next_merge)
+                scope = scopes[next_merge]
+                if (outcome["index"], outcome["row_start"], outcome["row_stop"]) != (
+                    next_merge,
+                    int(scope.row_start),
+                    int(scope.row_stop),
+                ):
+                    raise EyeGeometryProducerError(f"Worker returned another scope for scope {next_merge}.")
+                provider.adopt_scope_outcome(outcome["reader_outcome"])
+                received.append(str(outcome["received_pixels_sha256"]))
+                for key in ("pixel_read_seconds", "measure_seconds"):
+                    timings[key] += float(outcome["timings"][key])
+                writer.add(outcome["row_start"], outcome["row_stop"], outcome["values"])
+                next_merge += 1
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    writer.finish()
+    timings["scope_workers_wall_seconds"] = time.perf_counter() - started
+    return received
 
 
 # ---------------------------------------------------------------------------
@@ -982,9 +1286,17 @@ def _plan(
         "pixel_bytes_to_read": int(rows * height * width),
         "eye_mask_bytes_to_read_dense": int(rows * height * width * len(EYE_GEOMETRY_COMPONENT_ORDER)),
         "refined_binding": dict(source.refined_binding),
-        "pixel_provider": "custom" if pixel_reader_options is None else "verified_cpu_pixel_reader",
+        "pixel_provider": "custom" if pixel_reader_options is None else "verified_pixel_reader",
         "pixels_unavailable_policy": PIXELS_UNAVAILABLE_POLICY,
     }
+    if pixel_reader_options is None:
+        plan["parallelism"] = {
+            **_pixel_read_parallelism(int(workers), None, False),
+            "note": (
+                "Custom pixel provider: apply reads per digest scope only if the provider offers "
+                "scope_worker_spec; otherwise the driver reads and workers only measure."
+            ),
+        }
     if pixel_reader_options is not None:
         reader = open_eye_geometry_pixel_reader(
             _provider_context(source),
@@ -1015,6 +1327,10 @@ def _plan(
                 }
                 for scope in description["scopes"]
             ]
+            plan["pixel_source"]["largest_digest_scope_rows"] = max(
+                int(scope["row_stop"]) - int(scope["row_start"]) for scope in description["scopes"]
+            )
+            plan["parallelism"] = _pixel_read_parallelism(int(workers), len(description["scopes"]), True)
             plan["pixels_verifiable"] = description["unverified_reason"] is None
             if reader.row_count != source.row_count or tuple(reader.roi_shape) != tuple(source.roi_shape_hw):
                 raise EyeGeometryProducerError("The pixel reader's rows or ROI shape differ from the refined run's.")
@@ -1049,15 +1365,21 @@ def default_pixel_reader_options(
     *,
     flat_roi_cache_manifests: Sequence[str | Path] = (),
     discover_inference_caches: bool = True,
-    decoder_threads: int = 2,
+    acquisition_crop_reader_factory: Any = None,
     max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
 ) -> dict[str, Any]:
-    """Options of the verified CPU pixel reader used when no provider is given."""
+    """Options of the verified pixel reader used when no provider is given.
+
+    ``acquisition_crop_reader_factory`` None is ``CropImageSource``'s own
+    PyNvVC reader (production).  An injected factory (tests) must declare its
+    ``decode_backend`` and, for ``workers > 1``, be importable by name so
+    spawned workers can open it.
+    """
 
     return {
         "flat_roi_cache_manifests": tuple(Path(p).expanduser().resolve() for p in flat_roi_cache_manifests),
         "discover_inference_caches": bool(discover_inference_caches),
-        "decoder_threads": int(decoder_threads),
+        "acquisition_crop_reader_factory": acquisition_crop_reader_factory,
         "max_block_rows": int(max_block_rows),
     }
 
@@ -1080,7 +1402,7 @@ def apply_eye_geometry_run(
 ) -> dict[str, Any]:
     """Plan, then write the run into a standalone output store.
 
-    Without ``pixel_provider_factory`` the verified CPU pixel reader is used
+    Without ``pixel_provider_factory`` the verified pixel reader is used
     (``pixel_reader_options``, see :func:`default_pixel_reader_options`), and a
     run with any unservable row is refused at plan time.  The provider is
     built before the output store is opened, so a refusal writes nothing.
@@ -1664,7 +1986,6 @@ def _build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Do not use flat ROI caches recorded on the mask runs (default reader only).",
         )
-        sub.add_argument("--decoder-threads", type=int, default=2, help="PyAV decoder threads (default reader only).")
 
     def common(sub: argparse.ArgumentParser) -> None:
         selection(sub)
@@ -1677,12 +1998,22 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Standalone output store (created if absent; never the recording archive).",
         )
         sub.add_argument("--compute-rows", type=int, default=DEFAULT_COMPUTE_ROWS)
-        sub.add_argument("--workers", type=int, default=1)
+        sub.add_argument(
+            "--workers",
+            type=int,
+            default=1,
+            help=(
+                "Worker processes.  With the default reader and several digest scopes (one per "
+                "clip) each worker reads whole scopes with its own GPU decoder; a single scope "
+                "is read serially by the driver and workers only measure."
+            ),
+        )
         sub.add_argument(
             "--pixel-provider",
             help=(
-                "module:factory returning a pixel provider.  Default: the verified CPU "
-                "pixel reader (flat ROI cache, else the acquisition crop video via PyAV)."
+                "module:factory returning a pixel provider.  Default: the verified pixel reader "
+                "(flat ROI cache, else the acquisition crop video decoded by CropImageSource's "
+                "PyNvVideoCodec luma reader)."
             ),
         )
         reader(sub)
@@ -1724,7 +2055,6 @@ def _reader_options(args: argparse.Namespace) -> dict[str, Any]:
     return default_pixel_reader_options(
         flat_roi_cache_manifests=args.flat_roi_cache_manifest,
         discover_inference_caches=not args.no_discover_inference_caches,
-        decoder_threads=int(args.decoder_threads),
     )
 
 

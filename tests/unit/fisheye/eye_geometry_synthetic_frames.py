@@ -1,0 +1,99 @@
+"""Test helper: deterministic synthetic "crop videos" for the eye-geometry reader.
+
+The eye-geometry pixel reader decodes acquisition crop videos with
+``CropImageSource``'s PyNvVC reader in production.  Tests never decode: a
+"video" here is a ``.npy`` file of ``uint8 [frames, H, W]`` luma frames at the
+path the crop run records, and :class:`SyntheticLumaFrameReader` is injected
+through ``acquisition_crop_reader_factory``.  Everything else (crop-run
+member stat identity, frame indices, hybrid supplemental rows, padding,
+digest scopes) goes through the production code.
+
+The reader declares ``decode_backend`` (the injected-reader backend), so a
+run read through it is never recorded as PyNvVC.  It is importable by name,
+so spawned eye-geometry workers can open it.  :class:`CrashingLumaFrameReader`
+kills (``os._exit``) or raises in a worker process at a frame named by
+environment variables, to exercise worker failure.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+
+from fisheye.shared.eye_geometry_run_contract import DECODE_BACKEND_INJECTED_FRAME_READER
+
+CRASH_FRAME_ENV = "PALETTE_TEST_EYE_GEOMETRY_CRASH_FRAME"
+CRASH_VIDEO_ENV = "PALETTE_TEST_EYE_GEOMETRY_CRASH_VIDEO"
+CRASH_MODE_ENV = "PALETTE_TEST_EYE_GEOMETRY_CRASH_MODE"
+DRIVER_PID_ENV = "PALETTE_TEST_EYE_GEOMETRY_DRIVER_PID"
+READ_LOG_ENV = "PALETTE_TEST_EYE_GEOMETRY_READ_LOG"
+
+
+def write_synthetic_video(path: Path, frames: np.ndarray | list[np.ndarray]) -> Path:
+    """Write ``frames`` (uint8 ``[n, H, W]``) as a synthetic crop video at ``path``."""
+
+    array = np.ascontiguousarray(np.stack(list(frames)) if isinstance(frames, list) else frames, dtype=np.uint8)
+    if array.ndim != 3:
+        raise ValueError("Synthetic video frames must be [n, H, W].")
+    with Path(path).open("wb") as handle:
+        np.save(handle, array, allow_pickle=False)
+    return Path(path)
+
+
+class SyntheticLumaFrameReader:
+    """Sequential reader over a synthetic video: frame ``i`` is ``frames[i]`` as stored."""
+
+    decode_backend = DECODE_BACKEND_INJECTED_FRAME_READER
+
+    def __init__(self, video_path: str | Path) -> None:
+        self.video_path = Path(video_path)
+        self._frames: np.ndarray | None = None
+        self.frames_decoded = 0
+
+    def read_frame(self, frame_idx: int) -> np.ndarray:
+        target = int(frame_idx)
+        if target < 0:
+            raise IndexError(f"Negative acquisition crop-video frame index: {target}")
+        if self._frames is None:
+            if not self.video_path.is_file():
+                raise FileNotFoundError(f"Acquisition crop video not found: {self.video_path}")
+            self._frames = np.load(self.video_path, mmap_mode="r", allow_pickle=False)
+        if target >= self._frames.shape[0]:
+            raise RuntimeError(f"Acquisition crop video ended before frame {target}: {self.video_path}")
+        self.frames_decoded += 1
+        log = os.environ.get(READ_LOG_ENV)
+        if log:
+            with open(log, "a", encoding="utf-8") as handle:
+                handle.write(f"{os.getpid()} {self.video_path.name} {target}\n")
+        return np.array(self._frames[target], dtype=np.uint8, copy=True)
+
+    def close(self) -> None:
+        self._frames = None
+
+
+class CrashingLumaFrameReader(SyntheticLumaFrameReader):
+    """Like :class:`SyntheticLumaFrameReader`, but fails in a worker process.
+
+    At frame ``$CRASH_FRAME`` of the video named ``$CRASH_VIDEO``, in any
+    process other than ``$DRIVER_PID``: ``$CRASH_MODE`` ``exit`` kills the
+    process (``os._exit``), ``raise`` raises ``RuntimeError``.
+    """
+
+    def read_frame(self, frame_idx: int) -> np.ndarray:
+        if (
+            str(os.getpid()) != os.environ.get(DRIVER_PID_ENV)
+            and self.video_path.name == os.environ.get(CRASH_VIDEO_ENV)
+            and str(int(frame_idx)) == os.environ.get(CRASH_FRAME_ENV)
+        ):
+            if os.environ.get(CRASH_MODE_ENV) == "exit":
+                os._exit(17)
+            raise RuntimeError(f"injected worker read failure at frame {frame_idx}")
+        return super().read_frame(frame_idx)
+
+
+class UndeclaredLumaFrameReader(SyntheticLumaFrameReader):
+    """A factory that does not declare a decode backend (refused)."""
+
+    decode_backend = None  # type: ignore[assignment]

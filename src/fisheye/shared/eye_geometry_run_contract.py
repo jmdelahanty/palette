@@ -156,24 +156,36 @@ PIXELS_UNVERIFIED_REASONS = frozenset(
     }
 )
 # Closed v1 vocabulary: how the consumed uint8 rows were obtained.  The pixel
-# provider supplies it.  Equality with the decoder mask inference used (PyNvVC
-# on the GPU) is proven only where a recorded digest matches; an unverified
-# run records which decoder produced its pixels.
+# provider supplies it, and it must name what actually produced the bytes.
+# Equality with the pixels mask inference consumed is proven only where a
+# recorded digest matches; an unverified run records which decoder produced
+# its pixels.
 DECODE_BACKEND_FLAT_ROI_CACHE = "flat_roi_cache_stored_uint8_bytes_v1"
-DECODE_BACKEND_PYAV_CPU_LUMA = "pyav_cpu_luma_plane_copy_v1"
+DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA = "pynvvc_luma_sequential_v1"
+DECODE_BACKEND_INJECTED_FRAME_READER = "caller_injected_crop_video_frame_reader_v1"
 DECODE_BACKEND_CALLER_ARRAYS = "caller_supplied_uint8_arrays_v1"
 PIXEL_DECODE_BACKENDS = frozenset(
     {
         # Every row from one verified flat ROI cache bound to the pixel crop run.
         DECODE_BACKEND_FLAT_ROI_CACHE,
-        # The acquisition crop video decoded on the CPU by PyAV, luma plane
-        # copied as stored; hybrid supplemental rows come from the crop run's
-        # own payload-verified supplemental flat ROI cache.
-        DECODE_BACKEND_PYAV_CPU_LUMA,
+        # The acquisition crop video decoded by CropImageSource's own
+        # sequential PyNvVideoCodec luma reader (``pynvvc_luma``, the decoder
+        # mask inference uses), luma plane copied as stored; hybrid
+        # supplemental rows come from the crop run's own payload-verified
+        # supplemental flat ROI cache.
+        DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA,
+        # The acquisition crop video read by a frame reader the caller injected
+        # through CropImageSource's ``acquisition_crop_reader_factory`` hook
+        # (tests): never the production decoder.
+        DECODE_BACKEND_INJECTED_FRAME_READER,
         # Arrays handed over by the caller (tests, in-memory providers).
         DECODE_BACKEND_CALLER_ARRAYS,
     }
 )
+# Backends an injected acquisition crop frame-reader factory may declare (its
+# ``decode_backend`` attribute).  The PyNvVC and flat-cache names are never
+# declarable: they are recorded only for the paths that really produce them.
+INJECTED_FRAME_READER_DECODE_BACKENDS = frozenset({DECODE_BACKEND_INJECTED_FRAME_READER})
 
 # Coordinates: identical descriptor id/units to subject shape's ellipse arrays.
 ELLIPSE_CENTER_COORDINATE_SPACE = "source_camera_image_px"

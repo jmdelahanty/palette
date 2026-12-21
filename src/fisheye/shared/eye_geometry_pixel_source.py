@@ -1,4 +1,4 @@
-"""Verified CPU pixel reader for ``analysis/eye_geometry_runs``.
+"""Verified pixel reader for ``analysis/eye_geometry_runs``.
 
 The eye-geometry stage weights refined eye-mask pixels by image darkness, so
 it needs, for every row of a refined subject-mask run, the exact uint8 ROI the
@@ -18,17 +18,34 @@ shard of a clipped recording.  This reader:
   validator agree on what counts as proof;
 * serves pixels only through Palette's sanctioned ``CropImageSource`` paths:
   a flat ROI cache bound to the pixel crop run (manifest, crop-run reference
-  and payload SHA-256 verified), or the acquisition crop video read on CPU
-  through ``acquisition_crop_reader_factory`` with hybrid supplemental rows
-  served from the crop run's own contract-checked supplemental flat cache.
-  Full-frame camera video (GPU decode) is never used: such rows are reported
-  unavailable, never substituted.  A cache manifest without a payload SHA-256
-  is accepted: its rows are proven by their digest scope when that scope has
-  a recorded digest and are recorded as unproven otherwise
-  (``cache_payload_authentication``);
+  and payload SHA-256 verified), or the acquisition crop video decoded by
+  ``CropImageSource``'s own sequential PyNvVideoCodec luma reader (the
+  decoder mask inference uses under the ``orange_mono_pynvvc_luma*`` pixel
+  contracts), with hybrid supplemental rows served from the crop run's own
+  contract-checked supplemental flat cache.  Full-frame camera video is never
+  used: such rows are reported unavailable, never substituted.  A cache
+  manifest without a payload SHA-256 is accepted: its rows are proven by
+  their digest scope when that scope has a recorded digest and are recorded
+  as unproven otherwise (``cache_payload_authentication``);
 * re-hashes served rows per scope in the inference grammar and compares with
   the recorded digest at the end of each scope.  A mismatch raises.  Rows
   served out of order, twice, or with a gap inside a scope raise.
+
+Decode backend.  The recorded ``decode_backend`` always names what produced
+the bytes.  Without an ``acquisition_crop_reader_factory`` the reader uses
+``CropImageSource``'s default reader and records
+:data:`~fisheye.shared.eye_geometry_run_contract.DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA`.
+An injected factory (tests) must carry a ``decode_backend`` attribute from
+:data:`~fisheye.shared.eye_geometry_run_contract.INJECTED_FRAME_READER_DECODE_BACKENDS`;
+an undeclared factory, or one claiming the PyNvVC or flat-cache name, is
+refused.  Opening the reader (and so ``plan``) creates no decoder: the
+default reader opens its PyNvVC decoder on the first frame read.
+
+Each digest scope can be read by its own reader (:meth:`EyeGeometryPixelReader.open`
+in another process with the same options, rows of that scope only); the
+driver then merges each scope's outcome into its own reader with
+:meth:`EyeGeometryPixelReader.adopt_scope_outcome`, which applies the same
+digest rule, so the binding is the one a single reader would build.
 
 The luma plane is read as stored (full-range mono8), never range-stretched.
 Nothing here writes to any store.
@@ -51,7 +68,8 @@ from fisheye.shared.eye_geometry_pixel_provider import (
 )
 from fisheye.shared.eye_geometry_run_contract import (
     DECODE_BACKEND_FLAT_ROI_CACHE,
-    DECODE_BACKEND_PYAV_CPU_LUMA,
+    DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA,
+    INJECTED_FRAME_READER_DECODE_BACKENDS,
     TRACE_RAW_RECEIPT_WORKERS,
     TRACE_REFINED_IDENTITY,
     TRACE_REFINED_RAW_CORE_MEMBER,
@@ -86,7 +104,7 @@ SUBJECT_MASK_BUNDLE_RUNS_PARENT = "subject_mask_bundle_runs"
 
 # Pixel source actually used for one pixel crop run.
 PIXEL_SOURCE_FLAT_ROI_CACHE = "flat_roi_cache"
-PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU = "acquisition_crop_video_cpu_luma"
+PIXEL_SOURCE_ACQUISITION_CROP_VIDEO = "acquisition_crop_video"
 PIXEL_SOURCE_UNAVAILABLE = "unavailable"
 
 UNAVAILABLE_FULL_FRAME_GPU_ONLY = "pixel_source_requires_full_frame_gpu_decode"
@@ -115,24 +133,6 @@ CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN = "payload_sha256_absent_rows_unproven_scop
 DEFAULT_MAX_BLOCK_ROWS = 4096
 
 _CACHE_PATH_ATTRS = ("source_roi_cache_canonical_path", "source_roi_cache_alias_manifest")
-# 8-bit planar/semi-planar layouts whose plane 0 is the luma (Y) plane.
-_LUMA_PLANE_FORMATS = frozenset(
-    {
-        "gray",
-        "nv12",
-        "nv21",
-        "yuv410p",
-        "yuv411p",
-        "yuv420p",
-        "yuv422p",
-        "yuv440p",
-        "yuv444p",
-        "yuvj420p",
-        "yuvj422p",
-        "yuvj440p",
-        "yuvj444p",
-    }
-)
 
 
 class EyeGeometryPixelSourceError(ValueError):
@@ -145,84 +145,6 @@ class EyeGeometryPixelVerificationError(RuntimeError):
 
 class EyeGeometryPixelDigestMismatchError(EyeGeometryPixelVerificationError):
     """Served pixels differ from the digest mask inference recorded.  Never 'unverified'."""
-
-
-# ---------------------------------------------------------------------------
-# CPU luma decode (the only new decode site; used through the sanctioned
-# CropImageSource ``acquisition_crop_reader_factory`` hook)
-# ---------------------------------------------------------------------------
-
-
-class PyAvLumaFrameReader:
-    """Sequential CPU reader returning plane 0 (luma) of each decoded frame.
-
-    Frames are counted in decode-output order from 0, as the PyNvVC reader
-    counts them.  Plane bytes are copied as stored: no colour conversion and no
-    limited/full range remap, so 'tv'-tagged streams are not stretched.  A
-    request behind the current position reopens the file and decodes forward.
-    """
-
-    def __init__(self, video_path: str | Path, *, thread_count: int = 2) -> None:
-        self.video_path = Path(video_path)
-        self.thread_count = int(thread_count)
-        self._container: Any = None
-        self._frames: Iterator[Any] | None = None
-        self._next_frame_index = 0
-        self.frames_decoded = 0
-
-    def _open(self) -> None:
-        import av
-
-        if not self.video_path.is_file():
-            raise FileNotFoundError(f"Acquisition crop video not found: {self.video_path}")
-        self._container = av.open(str(self.video_path))
-        stream = self._container.streams.video[0]
-        stream.thread_type = "AUTO"
-        stream.thread_count = max(0, self.thread_count)
-        self._frames = iter(self._container.decode(stream))
-        self._next_frame_index = 0
-
-    def read_frame(self, frame_idx: int) -> np.ndarray:
-        target = int(frame_idx)
-        if target < 0:
-            raise IndexError(f"Negative acquisition crop-video frame index: {target}")
-        if self._frames is None or target < self._next_frame_index:
-            self.close()
-            self._open()
-        assert self._frames is not None
-        while True:
-            try:
-                frame = next(self._frames)
-            except StopIteration as exc:
-                raise RuntimeError(
-                    f"Acquisition crop video ended before frame {target}: {self.video_path}"
-                ) from exc
-            current = self._next_frame_index
-            self._next_frame_index += 1
-            self.frames_decoded += 1
-            if current == target:
-                return _luma_plane_copy(frame)
-
-    def close(self) -> None:
-        if self._container is not None:
-            self._container.close()
-        self._container = None
-        self._frames = None
-        self._next_frame_index = 0
-
-
-def _luma_plane_copy(frame: Any) -> np.ndarray:
-    name = str(frame.format.name)
-    if name not in _LUMA_PLANE_FORMATS:
-        raise ValueError(
-            f"Decoded pixel format {name!r} has no 8-bit luma plane 0; refusing to convert."
-        )
-    plane = frame.planes[0]
-    height, width, stride = int(plane.height), int(plane.width), int(plane.line_size)
-    if (height, width) != (int(frame.height), int(frame.width)):
-        raise ValueError("Luma plane dimensions differ from the frame dimensions.")
-    rows = np.frombuffer(plane, dtype=np.uint8, count=height * stride).reshape(height, stride)
-    return np.ascontiguousarray(rows[:, :width]).copy()
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +202,9 @@ class _PixelCrop:
     supplemental_manifest_path: str | None = None
     supplemental_payload_sha256_recorded: bool | None = None
     supplemental_payload_verification: dict[str, Any] | None = None
+    # The decode backend of the acquisition crop video reader (declared rule
+    # in resolve_acquisition_decode_backend).
+    acquisition_decode_backend: str = DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
 
 
 @dataclass
@@ -312,6 +237,28 @@ class EyeGeometryPixelReaderResult:
     comparisons: tuple[dict[str, Any], ...]
     unverified_reason: str | None
     decode_backend: str
+
+
+def resolve_acquisition_decode_backend(factory: Callable[[Path], Any] | None) -> str:
+    """The decode backend a run records for acquisition crop video rows.
+
+    ``None`` is ``CropImageSource``'s own sequential PyNvVC luma reader.  An
+    injected factory must declare its backend in a ``decode_backend``
+    attribute, one of ``INJECTED_FRAME_READER_DECODE_BACKENDS``; an
+    undeclared factory or one naming any other backend is refused, so a run
+    read by an injected reader can never be recorded as PyNvVC.
+    """
+
+    if factory is None:
+        return DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
+    declared = getattr(factory, "decode_backend", None)
+    if declared not in INJECTED_FRAME_READER_DECODE_BACKENDS:
+        raise EyeGeometryPixelSourceError(
+            f"An injected acquisition_crop_reader_factory must declare decode_backend as one of "
+            f"{sorted(INJECTED_FRAME_READER_DECODE_BACKENDS)}; {factory!r} declares {declared!r}. "
+            "Omit the factory to use CropImageSource's PyNvVC reader."
+        )
+    return str(declared)
 
 
 def _get(root: Any, path: str) -> Any:
@@ -375,6 +322,7 @@ class EyeGeometryPixelReader:
         unverified_reason: str | None,
         max_block_rows: int,
         cache_payload_authentication: Sequence[Mapping[str, Any]] = (),
+        open_options: Mapping[str, Any] | None = None,
     ) -> None:
         self.refined_run_name = refined_run_name
         self.cache_payload_authentication = tuple(dict(item) for item in cache_payload_authentication)
@@ -391,6 +339,9 @@ class EyeGeometryPixelReader:
         self._states = [_ScopeState(scope) for scope in self.scopes]
         self._scope_starts = np.asarray([scope.row_start for scope in self.scopes], dtype=np.int64)
         self.padding_nonzero_rows = 0
+        # The keyword arguments of ``open`` (besides ``root``), so a worker
+        # process can open an equal reader for one digest scope.
+        self.open_options = dict(open_options or {})
 
     # -- construction -------------------------------------------------------
 
@@ -405,10 +356,15 @@ class EyeGeometryPixelReader:
         flat_roi_cache_manifests: Sequence[str | Path] = (),
         discover_inference_caches: bool = True,
         verify_cache_payload: bool = True,
-        acquisition_crop_reader_factory: Callable[[Path], Any] = PyAvLumaFrameReader,
+        acquisition_crop_reader_factory: Callable[[Path], Any] | None = None,
         max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
     ) -> "EyeGeometryPixelReader":
-        """Resolve digest scopes and open the CPU pixel source; reads no pixels.
+        """Resolve digest scopes and open the pixel source; reads no pixels.
+
+        ``acquisition_crop_reader_factory`` None (the default) is
+        ``CropImageSource``'s own PyNvVC reader, which opens its decoder only
+        when the first frame is read; an injected factory must declare its
+        ``decode_backend`` (see :func:`resolve_acquisition_decode_backend`).
 
         ``verify_cache_payload`` hashes the payload of every flat ROI cache
         whose manifest records ``array.sha256`` (a mismatch raises).  Whether a
@@ -419,6 +375,7 @@ class EyeGeometryPixelReader:
 
         if (refined_run_name is None) == (bundle_id is None):
             raise ValueError("Pass exactly one of refined_run_name or bundle_id.")
+        acquisition_decode_backend = resolve_acquisition_decode_backend(acquisition_crop_reader_factory)
         if refined_run_name is None:
             refined_run_name = resolve_refined_run_from_bundle(root, str(bundle_id))
         if not refined_run_name or "/" in refined_run_name:
@@ -438,6 +395,7 @@ class EyeGeometryPixelReader:
             trace.pixel_crop_run,
             sorted({scope.geometry_crop_run for scope in trace.scopes if scope.geometry_crop_run}),
         )
+        crop.acquisition_decode_backend = acquisition_decode_backend
         if roi_shape_masks is not None and roi_shape_masks != crop.roi_shape:
             raise EyeGeometryPixelSourceError("Refined mask ROI shape differs from the pixel crop ROI shape.")
         # (path, explicit): an explicit cache of another crop run is refused;
@@ -471,6 +429,15 @@ class EyeGeometryPixelReader:
             unverified_reason=trace.unverified_reason,
             max_block_rows=max_block_rows,
             cache_payload_authentication=authentication,
+            open_options={
+                "archive_path": archive,
+                "refined_run_name": refined_run_name,
+                "flat_roi_cache_manifests": tuple(Path(path) for path in flat_roi_cache_manifests),
+                "discover_inference_caches": bool(discover_inference_caches),
+                "verify_cache_payload": bool(verify_cache_payload),
+                "acquisition_crop_reader_factory": acquisition_crop_reader_factory,
+                "max_block_rows": int(max_block_rows),
+            },
         )
 
     # -- introspection ------------------------------------------------------
@@ -497,7 +464,7 @@ class EyeGeometryPixelReader:
 
         return {
             PIXEL_SOURCE_FLAT_ROI_CACHE: DECODE_BACKEND_FLAT_ROI_CACHE,
-            PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU: DECODE_BACKEND_PYAV_CPU_LUMA,
+            PIXEL_SOURCE_ACQUISITION_CROP_VIDEO: self._crop.acquisition_decode_backend,
         }.get(self._crop.source_kind)
 
     def describe(self) -> dict[str, Any]:
@@ -516,6 +483,7 @@ class EyeGeometryPixelReader:
             "unavailable_reason": self._crop.unavailable_reason,
             "unverified_reason": self._unverified_reason,
             "flat_roi_cache_manifest": self._crop.cache_manifest_path,
+            "supplemental_flat_roi_cache_manifest": self._crop.supplemental_manifest_path,
             "flat_roi_cache_payload_verification": self._crop.cache_payload_verification,
             "supplemental_cache_payload_verification": self._crop.supplemental_payload_verification,
             "cache_payload_authentication": [dict(item) for item in self.cache_payload_authentication],
@@ -537,7 +505,7 @@ class EyeGeometryPixelReader:
         }
 
     def row_availability(self, row_start: int, row_stop: int) -> np.ndarray:
-        """``bool [n]``: which rows the CPU source can serve (without reading pixels)."""
+        """``bool [n]``: which rows the open source can serve (without reading pixels)."""
 
         self._check_interval(row_start, row_stop, bounded=False)
         return np.full(row_stop - row_start, self._crop.source is not None, dtype=bool)
@@ -704,6 +672,85 @@ class EyeGeometryPixelReader:
             )
         return report
 
+    # -- one digest scope read by another reader (per-scope workers) ---------
+
+    def source_identity(self) -> dict[str, Any]:
+        """What a second reader of this run must resolve identically (JSON-ready)."""
+
+        return {
+            "refined_run": self.refined_run_name,
+            "row_count": self.row_count,
+            "pixel_crop_run": self._crop.name,
+            "pixel_contract_name": self.pixel_contract_name,
+            "crop_run_reference": dict(self.crop_run_reference),
+            "pixel_source_kind": self._crop.source_kind,
+            "decode_backend": self.decode_backend,
+            "flat_roi_cache_manifest": self._crop.cache_manifest_path,
+            "supplemental_flat_roi_cache_manifest": self._crop.supplemental_manifest_path,
+            "unverified_reason": self._unverified_reason,
+        }
+
+    def scope_outcome(self, index: int) -> dict[str, Any]:
+        """The verification outcome of digest scope ``index`` (picklable, small).
+
+        Taken by a reader that served exactly that scope's rows; merged into
+        the driver's reader with :meth:`adopt_scope_outcome`.
+        """
+
+        state = self._states[int(index)]
+        return {
+            "index": int(index),
+            "scope": state.scope,
+            "rows_served": int(state.cursor),
+            "consumed_pixels_sha256": state.consumed,
+            "failure": state.failure,
+            "padding_nonzero_rows": int(self.padding_nonzero_rows),
+            "source_identity": self.source_identity(),
+        }
+
+    def adopt_scope_outcome(self, outcome: Mapping[str, Any]) -> None:
+        """Record a digest scope that another reader of the same run served.
+
+        Refused unless that reader resolved the same pixel source and the
+        same scope, served every row of it exactly once, and this reader has
+        not served any row of it.  The recorded-digest rule is the one
+        :meth:`read_rows` applies: a mismatch raises
+        :class:`EyeGeometryPixelDigestMismatchError`.  After every scope is
+        adopted (or served), :meth:`result` returns the binding a single
+        reader would have built.
+        """
+
+        index = int(outcome["index"])
+        if not 0 <= index < len(self._states):
+            raise EyeGeometryPixelVerificationError(f"No digest scope {index}.")
+        state = self._states[index]
+        scope = state.scope
+        where = f"Digest scope {scope.mask_run_path} [{scope.row_start}, {scope.row_stop})"
+        if outcome.get("source_identity") != self.source_identity():
+            raise EyeGeometryPixelVerificationError(f"{where}: the worker's reader resolved another pixel source.")
+        if outcome.get("scope") != scope:
+            raise EyeGeometryPixelVerificationError(f"{where}: the worker's reader traced another scope.")
+        if state.cursor or state.consumed is not None or state.failure is not None:
+            raise EyeGeometryPixelVerificationError(f"{where}: rows were already served or adopted.")
+        if outcome.get("failure") is not None:
+            state.failure = str(outcome["failure"])
+            raise EyeGeometryPixelVerificationError(f"{where}: {state.failure}.")
+        consumed = outcome.get("consumed_pixels_sha256")
+        if int(outcome.get("rows_served", -1)) != scope.row_count or not isinstance(consumed, str):
+            raise EyeGeometryPixelVerificationError(
+                f"{where}: only {outcome.get('rows_served')}/{scope.row_count} rows served."
+            )
+        state.cursor = scope.row_count
+        state.consumed = consumed
+        self.padding_nonzero_rows += int(outcome.get("padding_nonzero_rows", 0))
+        recorded = scope.recorded_pixels_sha256
+        if recorded is not None and consumed != recorded:
+            state.failure = "digest mismatch"
+            raise EyeGeometryPixelDigestMismatchError(
+                f"Rows [{scope.row_start}, {scope.row_stop}) hash to {consumed}; "
+                f"{scope.mask_run_path} recorded {recorded}."
+            )
+
     def pixel_source_binding(self) -> dict[str, Any]:
         result = self.result()
         return build_pixel_source_binding(
@@ -774,9 +821,12 @@ def _open_pixel_source(
     *,
     cache_paths: Sequence[tuple[Path, bool]],
     verify_cache_payload: bool,
-    reader_factory: Callable[[Path], Any],
+    reader_factory: Callable[[Path], Any] | None,
 ) -> None:
-    """Priority: (a) a bound flat ROI cache; (b) the acquisition crop video on CPU."""
+    """Priority: (a) a bound flat ROI cache; (b) the acquisition crop video.
+
+    ``reader_factory`` None leaves ``CropImageSource`` its own PyNvVC reader.
+    """
 
     reference = build_crop_run_reference(crop.group, run_id=crop.name)
     seen: set[Path] = set()
@@ -854,7 +904,7 @@ def _open_pixel_source(
         crop.source = None
         crop.unavailable_reason = UNAVAILABLE_FULL_FRAME_GPU_ONLY
         return
-    crop.source_kind = PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU
+    crop.source_kind = PIXEL_SOURCE_ACQUISITION_CROP_VIDEO
 
 
 def _flat_cache_payload_sha256(manifest_path: Path) -> str | None:
@@ -897,7 +947,7 @@ def _cache_payload_authentication(crop: _PixelCrop, trace: Any) -> list[dict[str
         recorded = crop.cache_payload_sha256_recorded
         verification = crop.cache_payload_verification
         served = np.ones(int(trace.row_count), dtype=bool)
-    elif crop.source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU and crop.supplemental_manifest_path:
+    elif crop.source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO and crop.supplemental_manifest_path:
         role = CACHE_ROLE_HYBRID_SUPPLEMENT
         path = crop.supplemental_manifest_path
         recorded = crop.supplemental_payload_sha256_recorded
@@ -958,7 +1008,7 @@ def require_all_rows_servable(reader: "EyeGeometryPixelReader") -> None:
     if missing:
         raise EyeGeometryPixelsUnavailableError(
             f"{missing} of {reader.row_count} rows of {reader.refined_run_name!r} cannot be "
-            f"served on the CPU ({reader.unavailable_reason}); policy "
+            f"served ({reader.unavailable_reason}); policy "
             f"{PIXELS_UNAVAILABLE_POLICY}: no eye-geometry run is produced."
         )
 
@@ -1013,6 +1063,24 @@ class EyeGeometryPixelReaderProvider:
     def describe(self) -> dict[str, Any]:
         return {**self.reader.describe(), "pixels_unavailable_policy": PIXELS_UNAVAILABLE_POLICY}
 
+    # -- per-scope workers --------------------------------------------------
+
+    def scope_worker_spec(self) -> dict[str, Any]:
+        """Picklable description from which a worker opens an equal reader.
+
+        See :func:`open_scope_reader`.  The worker serves one digest scope;
+        the driver merges its outcome with :meth:`adopt_scope_outcome`.
+        """
+
+        return {
+            "open_options": dict(self.reader.open_options),
+            "source_identity": self.reader.source_identity(),
+            "scopes": tuple(self.reader.scopes),
+        }
+
+    def adopt_scope_outcome(self, outcome: Mapping[str, Any]) -> None:
+        self.reader.adopt_scope_outcome(outcome)
+
     def close(self) -> None:
         self.reader.close()
 
@@ -1023,18 +1091,18 @@ def open_eye_geometry_pixel_reader(
     flat_roi_cache_manifests: Sequence[str | Path] = (),
     discover_inference_caches: bool = True,
     verify_cache_payload: bool = True,
-    decoder_threads: int = 2,
+    acquisition_crop_reader_factory: Callable[[Path], Any] | None = None,
     max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
 ) -> "EyeGeometryPixelReader":
-    """Open the reader for the producer's refined run, read-only."""
+    """Open the reader for the producer's refined run, read-only.
+
+    ``acquisition_crop_reader_factory`` None is ``CropImageSource``'s own
+    PyNvVC reader; no decoder is created until a frame is read.
+    """
 
     if context.source_zarr_path is None:
         raise EyeGeometryPixelSourceError("The verified pixel reader needs a filesystem source archive.")
     root = open_zarr_root(context.source_zarr_path, mode="r")
-
-    def reader_factory(video_path: Path) -> PyAvLumaFrameReader:
-        return PyAvLumaFrameReader(video_path, thread_count=int(decoder_threads))
-
     return EyeGeometryPixelReader.open(
         root,
         archive_path=context.source_zarr_path,
@@ -1042,9 +1110,35 @@ def open_eye_geometry_pixel_reader(
         flat_roi_cache_manifests=tuple(flat_roi_cache_manifests),
         discover_inference_caches=discover_inference_caches,
         verify_cache_payload=verify_cache_payload,
-        acquisition_crop_reader_factory=reader_factory,
+        acquisition_crop_reader_factory=acquisition_crop_reader_factory,
         max_block_rows=max_block_rows,
     )
+
+
+def open_scope_reader(spec: Mapping[str, Any]) -> "EyeGeometryPixelReader":
+    """Open, in a worker process, a reader equal to the one ``spec`` describes.
+
+    ``spec`` is :meth:`EyeGeometryPixelReaderProvider.scope_worker_spec`.  The
+    archive is opened read-only.  Flat ROI cache payloads are not hashed again
+    (the driver verified them when it opened its reader; a cache without a
+    recorded payload SHA-256 is proven by the scope digest as before).  The
+    reader is refused unless it resolves the same pixel source and the same
+    digest scopes as the driver's.
+    """
+
+    options = dict(spec["open_options"])
+    options["verify_cache_payload"] = False
+    archive = Path(options.pop("archive_path"))
+    reader = EyeGeometryPixelReader.open(open_zarr_root(archive, mode="r"), archive_path=archive, **options)
+    try:
+        if reader.source_identity() != spec["source_identity"] or tuple(reader.scopes) != tuple(spec["scopes"]):
+            raise EyeGeometryPixelVerificationError(
+                "A worker's pixel reader resolved another pixel source or other digest scopes than the driver's."
+            )
+    except BaseException:
+        reader.close()
+        raise
+    return reader
 
 
 def eye_geometry_pixel_reader_provider_factory(
@@ -1052,7 +1146,7 @@ def eye_geometry_pixel_reader_provider_factory(
     flat_roi_cache_manifests: Sequence[str | Path] = (),
     discover_inference_caches: bool = True,
     verify_cache_payload: bool = True,
-    decoder_threads: int = 2,
+    acquisition_crop_reader_factory: Callable[[Path], Any] | None = None,
     max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
 ) -> Callable[[EyeGeometryPixelSourceContext], EyeGeometryPixelReaderProvider]:
     """Producer pixel-provider factory backed by :class:`EyeGeometryPixelReader`."""
@@ -1063,7 +1157,7 @@ def eye_geometry_pixel_reader_provider_factory(
             flat_roi_cache_manifests=flat_roi_cache_manifests,
             discover_inference_caches=discover_inference_caches,
             verify_cache_payload=verify_cache_payload,
-            decoder_threads=decoder_threads,
+            acquisition_crop_reader_factory=acquisition_crop_reader_factory,
             max_block_rows=max_block_rows,
         )
         try:
@@ -1094,12 +1188,11 @@ __all__ = [
     "EyeGeometryPixelReaderResult",
     "EyeGeometryPixelSourceError",
     "EyeGeometryPixelVerificationError",
-    "PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU",
+    "PIXEL_SOURCE_ACQUISITION_CROP_VIDEO",
     "PIXEL_SOURCE_FLAT_ROI_CACHE",
     "PIXEL_SOURCE_UNAVAILABLE",
     "PixelDigestScope",
     "PixelRows",
-    "PyAvLumaFrameReader",
     "TRACE_RAW_RECEIPT_WORKERS",
     "TRACE_REFINED_IDENTITY",
     "TRACE_REFINED_RAW_CORE_MEMBER",
@@ -1110,6 +1203,8 @@ __all__ = [
     "UNAVAILABLE_SOURCE_OPEN_FAILED",
     "eye_geometry_pixel_reader_provider_factory",
     "open_eye_geometry_pixel_reader",
+    "open_scope_reader",
+    "resolve_acquisition_decode_backend",
     "require_all_rows_servable",
     "resolve_refined_run_from_bundle",
     "roi_in_frame_mask",
