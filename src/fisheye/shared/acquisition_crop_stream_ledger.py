@@ -138,6 +138,16 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def acquisition_crop_ledger_record_sha256(record: Mapping[str, Any]) -> str:
+    """Recompute a ledger run's ``record_sha256`` from its sealed ``record``.
+
+    The persisted grammar is SHA-256 of sorted, compact, ASCII-escaped JSON
+    (the same bytes both ledger publishers hash).
+    """
+
+    return hashlib.sha256(_canonical_json(dict(record)).encode("utf-8")).hexdigest()
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -1540,6 +1550,7 @@ __all__ = [
     "ACQUISITION_CROP_SOURCE_PROFILE_COLLECTION",
     "ACQUISITION_CROP_SOURCE_PROFILE_SINGLE",
     "AcquisitionCropLedgerPublication",
+    "acquisition_crop_ledger_record_sha256",
     "publish_acquisition_crop_stream_collection_ledger",
     "publish_acquisition_crop_stream_ledger",
     "validate_current_acquisition_crop_stream_ledger",

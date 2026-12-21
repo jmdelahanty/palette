@@ -78,7 +78,9 @@ DETECTION_POSITION_SOURCE_SCHEMA_ID = (
 )
 DETECTION_POSITION_SOURCE_SCHEMA_VERSION = 1
 DETECTION_POSITION_SOURCE_KIND_VALUES = frozenset(
-    {"legacy_conversion", "native_detection"}
+    # The live acquisition kind carries the same canonical-v1 arrays and the
+    # same source-camera frame pointers as a native run (decided 2026-12-21).
+    {"legacy_conversion", "native_detection", "acquisition_live_detection"}
 )
 DETECTION_POSITION_VALIDITY_POLICY_ID = (
     "canonical_detection_schema_v1_all_rows_valid.v1"
