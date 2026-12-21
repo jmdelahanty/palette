@@ -42,6 +42,24 @@ definitions, so that no module re-derives them privately:
     is no exact mapping from a published Palette heading to a Megabouts head
     yaw or back, and this module deliberately provides none.
 
+``MEGABOUTS_TRAJECTORY_YAW`` (external tool)
+    The yaw channel Palette hands Megabouts next to track positions
+    (``fisheye.analysis.megabouts_classifier_inputs``): the Palette heading in
+    radians, negated. Megabouts reads the yaw in the frame of the ``x, y`` it
+    is given: its speed projection uses ``(cos yaw, sin yaw)`` as the body
+    vector and its bout alignment rotates positions by ``-yaw``. Track
+    positions are source-camera millimetres with **y down**; a fish whose
+    Palette heading is ``h`` faces ``(cos h, -sin h)`` there, which is
+    ``(cos(-h), sin(-h))``. So the yaw that shares a frame with the positions
+    is ``-h`` (positive = clockwise on screen), the same handedness as
+    ``MEGABOUTS_HEAD_YAW`` and as the posture view's tail angles. Passing ``h``
+    itself pairs a y-up angle with y-down positions: forward motion ``d`` then
+    aligns to ``(d cos 2h, -d sin 2h)`` instead of ``(d, 0)``.
+
+    This is the Palette forward axis (swim bladder -> eye midpoint) expressed
+    in the y-down frame. It is not ``MEGABOUTS_HEAD_YAW``, which is a different
+    anatomical axis.
+
 ``CHASER_CENTRED_BEARING`` (Palette-local)
     The bearing ``fisheye.analysis.chaser_escape_freeze_summary`` reports in
     the chaser-centred frame: millimetres, x right / **y up**, rotated so the
@@ -93,6 +111,7 @@ STIMULUS_ANGLE_CONVENTION = ANGLE_CONVENTION
 LEGACY_CANVAS_ANGLE = "canvas_y_down_clockwise_legacy"
 
 MEGABOUTS_HEAD_YAW = "megabouts_head_yaw_atan2_tail_base_to_head_no_y_flip_radians"
+MEGABOUTS_TRAJECTORY_YAW = "megabouts_trajectory_yaw_negated_palette_heading_y_down_radians"
 CHASER_CENTRED_BEARING = "chaser_centred_clockwise_from_chaser_heading_y_up_mm_degrees"
 
 
@@ -165,6 +184,12 @@ def megabouts_head_yaw_radians(head_to_tail_base_x, head_to_tail_base_y) -> np.n
     return np.arctan2(-v_y, -v_x)
 
 
+def megabouts_trajectory_yaw_radians(heading_radians, *, dtype=np.float64) -> np.ndarray:
+    """``MEGABOUTS_TRAJECTORY_YAW`` of a Palette heading given in radians."""
+
+    return -np.asarray(heading_radians, dtype=dtype)
+
+
 def chaser_centred_bearing_degrees(x_mm, y_mm) -> np.ndarray:
     """``CHASER_CENTRED_BEARING`` of a point or displacement (float64 degrees)."""
 
@@ -177,6 +202,7 @@ __all__ = [
     "HANDEDNESS",
     "LEGACY_CANVAS_ANGLE",
     "MEGABOUTS_HEAD_YAW",
+    "MEGABOUTS_TRAJECTORY_YAW",
     "STIMULUS_ANGLE_CONVENTION",
     "chaser_centred_bearing_degrees",
     "heading_degrees",
@@ -184,6 +210,7 @@ __all__ = [
     "left_axis",
     "legacy_canvas_angle_to_degrees",
     "megabouts_head_yaw_radians",
+    "megabouts_trajectory_yaw_radians",
     "stimulus_angle_vector",
     "wrap_delta_degrees",
     "wrap_delta_radians",
