@@ -1,4 +1,4 @@
-"""Write one selector-ineligible native canonical detection candidate locally."""
+"""Write one selector-ineligible canonical detection candidate locally."""
 
 from __future__ import annotations
 
@@ -28,7 +28,10 @@ from fisheye.shared.zarr.canonical_detection_manifest import (
 from fisheye.shared.zarr.canonical_detection_shadow import (
     canonical_detection_metadata_declaration_maps,
 )
-from fisheye.shared.zarr.detection_schema import CANONICAL_DETECTION_SCHEMA_V1
+from fisheye.shared.zarr.detection_schema import (
+    CANONICAL_DETECTION_SCHEMA_V1,
+    CanonicalDetectionDimensions,
+)
 from fisheye.shared.zarr.detection_storage import (
     CanonicalDetectionStoragePlanSet,
     plan_canonical_detection_storage,
@@ -219,10 +222,113 @@ def write_native_clipped_detection_candidate(
         model_artifact_sha256=model_artifact_sha256,
         run_provenance=provenance,
     )
-    plans = plan_canonical_detection_storage(bound.dimensions, profile=profile)
+    return _write_canonical_detection_candidate(
+        output_path=output_path,
+        run_id=normalized_run_id,
+        recording_identity=str(recording_identity),
+        dimensions=bound.dimensions,
+        arrays=bound.arrays,
+        source_evidence=source_evidence,
+        source_evidence_kind="native_detection",
+        receipt_binding={"clipped_binding_digest": bound.binding_evidence["digest"]},
+        profile=profile,
+        coordinate_catalog=coordinate_catalog,
+        publication_selector_eligible=publication_selector_eligible,
+    )
+
+
+def write_canonical_detection_candidate(
+    *,
+    destination: Path,
+    run_id: str,
+    recording_identity: str,
+    dimensions: CanonicalDetectionDimensions,
+    arrays: Mapping[str, Any],
+    source_evidence: Mapping[str, Any],
+    source_evidence_kind: str,
+    receipt_binding: Mapping[str, object],
+    profile: StorageProfile = DETECTION_PUBLISHED_ACCESS_AWARE_V1,
+    publication_selector_eligible: bool = False,
+) -> NativeCanonicalDetectionCandidate:
+    """Materialize one complete canonical-v3 candidate from sealed evidence.
+
+    This is the shared writer for producers other than the clipped detector
+    binding (which keeps its own wrapper above).  The candidate always carries
+    run-manifest v3 with the explicit ``source_evidence_kind``; the manifest
+    builder validates the evidence for that kind.  ``receipt_binding`` names
+    the producer's binding digest in the candidate receipt.
+    """
+
+    output_path = _require_node_local_destination(destination)
+    normalized_run_id = _require_run_id(run_id)
+    if type(publication_selector_eligible) is not bool:
+        raise TypeError("publication_selector_eligible must be an exact bool.")
+    if str(recording_identity).strip() != str(
+        source_evidence.get("recording_identity") or ""
+    ):
+        raise ValueError("recording_identity differs from the source evidence.")
+    return _write_canonical_detection_candidate(
+        output_path=output_path,
+        run_id=normalized_run_id,
+        recording_identity=str(recording_identity).strip(),
+        dimensions=dimensions,
+        arrays=arrays,
+        source_evidence=source_evidence,
+        source_evidence_kind=source_evidence_kind,
+        receipt_binding=receipt_binding,
+        profile=profile,
+        coordinate_catalog=True,
+        publication_selector_eligible=publication_selector_eligible,
+    )
+
+
+def _write_canonical_detection_candidate(
+    *,
+    output_path: Path,
+    run_id: str,
+    recording_identity: str,
+    dimensions: CanonicalDetectionDimensions,
+    arrays: Mapping[str, Any],
+    source_evidence: Mapping[str, Any],
+    source_evidence_kind: str,
+    receipt_binding: Mapping[str, object],
+    profile: StorageProfile,
+    coordinate_catalog: bool,
+    publication_selector_eligible: bool,
+) -> NativeCanonicalDetectionCandidate:
+    normalized_run_id = run_id
+    if not coordinate_catalog and source_evidence_kind != "native_detection":
+        raise ValueError("Only native detection candidates may use manifest v2.")
+    reserved = {
+        "schema_id",
+        "schema_version",
+        "status",
+        "stage_selector_eligible",
+        "registry_registered",
+        "output_path",
+        "run_id",
+        "native_run_manifest_schema_version",
+        "coordinate_catalog",
+        "publication_selector_eligible",
+        "logical_schema_version",
+        "storage_profile_id",
+        "run_manifest_digest",
+        "logical_hashes",
+        "writes",
+        "consolidation",
+        "publication_seconds",
+        "production_state_changes",
+    }
+    if not receipt_binding or reserved & set(receipt_binding):
+        raise ValueError("receipt_binding must name only producer binding fields.")
+    canonical_json_bytes(dict(receipt_binding))
+
+    plans = plan_canonical_detection_storage(dimensions, profile=profile)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    root = zarr.open_group(str(output_path), mode="w-", zarr_format=3)
+    root = zarr.open_group(
+        str(output_path), mode="w-", zarr_format=3, use_consolidated=False
+    )
     root.attrs.update(
         {
             "schema_id": NATIVE_CANONICAL_DETECTION_CANDIDATE_SCHEMA_ID,
@@ -252,7 +358,7 @@ def write_native_clipped_detection_candidate(
             "immutable_snapshot": True,
             "native_production_candidate": True,
             "logical_schema": CANONICAL_DETECTION_SCHEMA_V1.as_manifest(
-                dimensions=bound.dimensions
+                dimensions=dimensions
             ),
             "storage_plan": plans.as_manifest(),
             "source_evidence": source_evidence,
@@ -267,7 +373,7 @@ def write_native_clipped_detection_candidate(
         }
         for entry in plans.entries:
             path = entry.rule.path
-            values = np.asarray(bound.arrays[path])
+            values = np.asarray(arrays[path])
             binding = binding_by_path[path]
             contract = CANONICAL_DETECTION_SCHEMA_V1.contracts.resolve(
                 binding.contract_id,
@@ -303,11 +409,11 @@ def write_native_clipped_detection_candidate(
 
         CANONICAL_DETECTION_SCHEMA_V1.require(
             destination_arrays,
-            dimensions=bound.dimensions,
+            dimensions=dimensions,
         )
         source_hashes = {
             path: sha256_array(np.asarray(values))
-            for path, values in bound.arrays.items()
+            for path, values in arrays.items()
         }
         destination_hashes = {
             path: sha256_array(np.asarray(array[...]))
@@ -327,13 +433,13 @@ def write_native_clipped_detection_candidate(
         if coordinate_catalog:
             manifest = build_coordinate_canonical_detection_run_manifest(
                 run_id=normalized_run_id,
-                dimensions=bound.dimensions,
+                dimensions=dimensions,
                 storage_plan=plans,
                 arrays=destination_arrays,
                 source_evidence=source_evidence,
                 direct_metadata_declarations=direct,
                 consolidated_metadata_declarations=consolidated,
-                source_evidence_kind="native_detection",
+                source_evidence_kind=source_evidence_kind,
                 selector_eligible=publication_selector_eligible,
             )
             expected_manifest_version = (
@@ -342,7 +448,7 @@ def write_native_clipped_detection_candidate(
         else:
             manifest = build_native_canonical_detection_run_manifest(
                 run_id=normalized_run_id,
-                dimensions=bound.dimensions,
+                dimensions=dimensions,
                 storage_plan=plans,
                 arrays=destination_arrays,
                 source_evidence=source_evidence,
@@ -388,7 +494,7 @@ def write_native_clipped_detection_candidate(
             "logical_schema_version": CANONICAL_DETECTION_SCHEMA_V1.schema_version,
             "storage_profile_id": plans.profile.profile_id,
             "run_manifest_digest": manifest["payload_digest"],
-            "clipped_binding_digest": bound.binding_evidence["digest"],
+            **dict(receipt_binding),
             "logical_hashes": destination_hashes,
             "writes": writes,
             "consolidation": {
@@ -430,5 +536,6 @@ __all__ = [
     "NATIVE_CANONICAL_DETECTION_CANDIDATE_SCHEMA_VERSION",
     "NativeCanonicalDetectionCandidate",
     "validate_native_canonical_detection_candidate",
+    "write_canonical_detection_candidate",
     "write_native_clipped_detection_candidate",
 ]

@@ -1,5 +1,5 @@
 {
-  "bare_call_count": 212,
+  "bare_call_count": 211,
   "entries": {
     "src/fisheye/analysis/analyze_goodcopbadcop_approach_avoidance.py::roles::735bd058ae5cee80f754": 1,
     "src/fisheye/analysis/analyze_goodcopbadcop_bout_kinematics_distance.py::load::d1aedb517384921480ea": 1,
@@ -42,7 +42,6 @@
     "src/fisheye/core/pipeline.py::Pipeline._run_refined_subject_masks::7aed01b994b7ad29cdf0": 1,
     "src/fisheye/detection/detect_traditional.py::detect_fish::a25b3aabcee91128c32a": 1,
     "src/fisheye/detection/detect_yolo.py::detect_yolo::b4bf6f11b718e08931b6": 1,
-    "src/fisheye/detection/native_canonical_candidate.py::write_native_clipped_detection_candidate::077add9c25f89424b245": 1,
     "src/fisheye/diagnostics/benchmark_columnar_zarr_sharding.py::_create_candidate::1981f87f47e7d60522a2": 1,
     "src/fisheye/diagnostics/benchmark_eye_angle_column_layout.py::_write_candidate::a128557035a6b2d1f470": 1,
     "src/fisheye/diagnostics/benchmark_keypoint_sharding.py::run_canary::1981f87f47e7d60522a2": 1,

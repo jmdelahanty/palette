@@ -497,3 +497,102 @@ def test_kind_switching_readers_have_a_decided_answer_for_live_runs(
     # The crimson benchmark companion stays native-only.
     with pytest.raises(ValueError, match="native detection evidence"):
         _require_equal_contract({**manifest, "schema_version": 2}, manifest)
+
+
+def test_activation_guard_also_holds_under_the_publication_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    assert _plan(store, tmp_path, extra=["--apply", "--activate"])[0] == 0
+    # Simulate a race: the plan saw no active family, but one exists at publish.
+    monkeypatch.setattr(
+        live,
+        "inspect_detect_family",
+        lambda _root: {"present": True, "runs": [RUN_ID], "active_attrs": {}, "active": False},
+    )
+    code, result = _plan(
+        store,
+        tmp_path,
+        run_id="detect_acquisition_live_race",
+        extra=["--apply", "--activate"],
+    )
+    assert code == 2
+    assert [item["code"] for item in result["refusals"]] == ["active_detection_family"]
+    root = zarr.open_group(str(store["archive"]), mode="r", use_consolidated=False)
+    assert "detect_acquisition_live_race" not in root["detect_runs"]
+    assert root["detect_runs"].attrs["latest"] == RUN_ID
+
+
+def test_unpatched_downstream_chain_consumes_the_live_run(tmp_path: Path) -> None:
+    """Publish + activate, then detect quality, refinement and finalization."""
+
+    from fisheye.refinement.detect_quality_collection import (
+        run_collection_detect_quality,
+    )
+    from fisheye.refinement.refine_detect import create_refined_run
+    from fisheye.utils.finalize_recording_refined_detection_v1 import (
+        finalize_recording_refined_detection_v1,
+    )
+
+    store = _store(tmp_path)
+    root = zarr.open_group(str(store["archive"]), mode="a", use_consolidated=False)
+    root.attrs["experiment_setup"] = {"setup_type": "single_dish", "total_expected_fish": 1}
+    # Real intake stores carry the source-video extent on the root.
+    root.attrs["source_video_metadata"] = {"width": WIDTH, "height": HEIGHT}
+    code, result = _plan(store, tmp_path, extra=["--apply", "--activate"])
+    assert code == 0, result
+    digest = result["publication"]["run_manifest_digest"]
+    archive = Path(store["archive"])
+    source = f"detect_runs/{RUN_ID}"
+
+    run_collection_detect_quality(
+        zarr_path=archive,
+        source_group_path=source,
+        output_run="quality_live",
+        jump_threshold=100,
+        threshold_mode="pixels",
+        shard_rows=4,
+        row_chunk_rows=2,
+        frame_chunk_rows=2,
+        work_dir=tmp_path / "quality_traces",
+        apply=True,
+        require_active_canonical_source=True,
+        expected_source_manifest_digest=digest,
+    )
+    quality = zarr.open_group(str(archive), mode="r", use_consolidated=False)[
+        "detect_quality_runs/quality_live"
+    ]
+    np.testing.assert_array_equal(
+        quality["instance_key"][:],
+        zarr.open_group(str(archive), mode="r", use_consolidated=False)[
+            f"{source}/instances/instance_key"
+        ][:],
+    )
+
+    create_refined_run(
+        str(archive),
+        detect_run=RUN_ID,
+        quality_group_path="detect_quality_runs/quality_live",
+        refined_run_name="refined_working",
+        registered_gate_requirement="off",
+        require_active_canonical_source=True,
+        expected_source_manifest_digest=digest,
+        stage_selector_eligible=False,
+    )
+    scratch = tmp_path / "finalize_scratch"
+    scratch.mkdir()
+    final = finalize_recording_refined_detection_v1(
+        analysis_zarr=archive,
+        canonical_detect_run=RUN_ID,
+        working_refined_run="refined_working",
+        output_run="refined_final",
+        recording_identity=RECORDING,
+        registered_gate_requirement="off",
+        registered_gate_run=None,
+        selection_policy_id="manual_review_only_v1",
+        scratch_root=scratch,
+        require_active_canonical_source=True,
+        expected_source_manifest_digest=digest,
+    )
+    assert final["status"] == "complete"
+    assert final["raw_detection_unchanged"] is True
