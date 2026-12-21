@@ -459,6 +459,7 @@ def test_the_candidate_is_complete_unselected_unreviewed_and_traceable(
         "missing": 0,
         "manual": 3,
         "model_prediction": 5,
+        "manual_not_visible": 6,
     }
     # No row is a label until a person saves it.
     for flag in ("usable_keypoints", "refined_success", "edit_applied"):

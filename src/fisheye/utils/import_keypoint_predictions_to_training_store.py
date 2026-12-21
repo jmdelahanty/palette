@@ -53,6 +53,7 @@ from fisheye.shared.keypoint_motion_authority import (
 from fisheye.shared.keypoint_origin import (
     KEYPOINT_ORIGIN_CODES,
     MANUAL,
+    MANUAL_NOT_VISIBLE,
     MISSING,
     MODEL_PREDICTION,
     MODEL_PREDICTION_CODE,
@@ -107,7 +108,12 @@ REVIEW_STATE = "unreviewed_candidate"
 # Says where the row's points came from; it stays on the row after a person saves it.
 REASON_SEEDED = "model_prediction_seed"
 REASON_NOT_SEEDED = "no_model_prediction"
-CANDIDATE_ORIGIN_CODES = keypoint_origin_codebook(MISSING, MANUAL, MODEL_PREDICTION)
+# A run never gains a code after creation, so a candidate declares every code a
+# reviewer may write on it: the import itself writes only missing and
+# model_prediction; the editor writes manual and manual_not_visible.
+CANDIDATE_ORIGIN_CODES = keypoint_origin_codebook(
+    MISSING, MANUAL, MODEL_PREDICTION, MANUAL_NOT_VISIBLE
+)
 # The acquisition frame of a training crop row, most specific name first. A
 # crop's ``frame_indices`` is not used: in a store built by the training-store
 # chain it is the row of the sampled base, not a frame of the video.
