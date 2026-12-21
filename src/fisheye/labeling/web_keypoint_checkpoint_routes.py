@@ -80,6 +80,7 @@ def save_keypoint_request(
                     user=user,
                     operation="replace_points",
                     points=body.get("points"),
+                    not_visible=body.get("not_visible"),
                 )
                 before = {"target_edit_revision": result.get("target_edit_revision")}
                 event_type = "checkpoint_keypoints"
@@ -93,6 +94,10 @@ def save_keypoint_request(
                     str(runtime.review_session.zarr_path)
                 ):
                     _require_browser_mutation_target_token(runtime, body)
+                    if body.get("not_visible"):
+                        raise ValueError(
+                            "Cannot mark a point not visible: this run is immutable."
+                        )
                     direct_result = backend_module.save_roi_correction(
                         runtime.review_session,
                         position=runtime.position,
