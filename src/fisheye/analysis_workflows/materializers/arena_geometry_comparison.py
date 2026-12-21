@@ -34,6 +34,10 @@ from fisheye.shared.detection_tables import (
     resolve_detection_source_pixel_authority,
 )
 from fisheye.shared.json_safety import json_attr_safe, strict_json_dumps
+from fisheye.shared.pixel_frame_authority import (
+    load_persisted_acquisition_camera_authority,
+    load_source_camera_pixel_frame_authority,
+)
 from fisheye.shared.run_provenance import (
     build_writer_run_provenance,
     validate_run_provenance,
@@ -239,6 +243,67 @@ def _array_digest(values: np.ndarray) -> str:
     return digest.hexdigest()
 
 
+def acquisition_frame_behind_source_camera_frame(
+    root: Any,
+    candidate_authority: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """The acquisition camera frame a candidate's source-camera frame is built on.
+
+    Geometry candidates bind the continuous source-camera pixel frame
+    ``/analysis/coordinate_frames/source_camera/<camera>/continuous``. Detection
+    runs assembled from a clip collection bind the acquisition camera frame
+    record itself. The continuous frame names that acquisition record, by
+    reference and digest, as its reference extent, so both describe one pixel
+    grid. Return the acquisition pointer only when the persisted continuous
+    frame verifies against the persisted acquisition frame and is exactly the
+    record the candidates bound; otherwise return ``None``.
+    """
+
+    record_ref = str(candidate_authority.get("record_ref") or "")
+    path, separator, selector = record_ref.partition("@")
+    parts = [part for part in path.split("/") if part]
+    if (
+        separator != "@"
+        or selector != "pixel_frame_authority"
+        or len(parts) != 5
+        or parts[:3] != ["analysis", "coordinate_frames", "source_camera"]
+        or parts[4] != "continuous"
+    ):
+        return None
+    try:
+        _ownership, acquisition = load_persisted_acquisition_camera_authority(
+            root,
+            expected_camera_id=parts[3],
+        )
+        source_frame = load_source_camera_pixel_frame_authority(
+            root["/".join(parts)],
+            acquisition_frame=acquisition,
+        )
+        source_frame.assert_verified()
+    except (KeyError, TypeError, ValueError):
+        return None
+    endpoint = source_frame.endpoint
+    try:
+        candidate_digest = _sha256_hex(
+            candidate_authority.get("record_sha256"),
+            label="candidate source-camera pixel frame digest",
+        )
+    except (TypeError, ValueError):
+        return None
+    if endpoint.record_ref != record_ref or _sha256_hex(
+        endpoint.record_sha256,
+        label="source-camera pixel frame digest",
+    ) != candidate_digest:
+        return None
+    return {
+        "record_ref": str(acquisition.record_ref),
+        "record_sha256": _sha256_hex(
+            acquisition.record_sha256,
+            label="acquisition camera frame digest",
+        ),
+    }
+
+
 def _detection_snapshot(
     root: Any,
     *,
@@ -328,7 +393,11 @@ def _detection_snapshot(
             label="geometry source-camera pixel authority digest",
         ),
     }
-    if pixel_authority != expected_authority:
+    if pixel_authority != expected_authority and (
+        pixel_authority is None
+        or pixel_authority
+        != acquisition_frame_behind_source_camera_frame(root, expected_authority)
+    ):
         raise ValueError(
             "Detection source and comparison candidates do not share the exact "
             "persisted source-camera pixel authority."

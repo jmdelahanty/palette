@@ -131,9 +131,16 @@ def build_plan(
     clip_ids: Optional[Sequence[str]] = None,
     camera_serials: Optional[Sequence[str]] = None,
     limit: int | None = None,
+    clip_index_path: str | Path | None = None,
 ) -> dict[str, Any]:
     recording_path = Path(recording_dir).expanduser().resolve()
-    clip_index_path = recording_path / "recording_clip_index.json"
+    # Callers that resolved the clip index layout-neutrally pass it; the
+    # standalone CLI keeps its historical recording-root location.
+    clip_index_path = (
+        Path(clip_index_path).expanduser().resolve()
+        if clip_index_path is not None
+        else recording_path / "recording_clip_index.json"
+    )
     if not clip_index_path.exists():
         raise FileNotFoundError(f"recording_clip_index.json not found: {clip_index_path}")
 

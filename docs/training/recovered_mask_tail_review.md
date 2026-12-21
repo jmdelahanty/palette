@@ -59,8 +59,13 @@ immutable seed retains the prior values and derivation lineage.
 
 Origin codes come from the one codebook in `fisheye.shared.keypoint_origin`
 (missing 0, recovered_head 1, mask_derived 2, manual 3, existing_keypoint 4,
-model_prediction 5). Each run declares the codes it uses in
-`keypoint_origin_codes`. Codes are append-only and never renumbered.
+model_prediction 5, manual_not_visible 6). Each run declares the codes it uses
+in `keypoint_origin_codes`. Codes are append-only and never renumbered.
+`manual_not_visible` means a person marked the point not visible (occluded or
+outside the crop): the point is NaN, and it is a label, not a gap. The editor
+offers the mark (key V) only on runs that carry both origin arrays and already
+declare the code; recovered runs never get it, and no run's codebook is
+extended when the mark is first used.
 
 Surviving source paths, run attrs, source ROI/detection identifiers, supervision
 codes, array digests, producing-code/environment provenance, and row joins are

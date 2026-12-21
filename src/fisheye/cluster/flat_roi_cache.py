@@ -218,11 +218,18 @@ def _crop_shape_and_identity(
         crop_group.attrs.get("source_video_path")
         or crop_group.attrs.get("video_source_path")
     )
-    source_video_path = str(
-        crop_source_video_path
-        or get_video_source_path(root, zarr_path=analysis_zarr)
-        or ""
-    ).strip()
+
+    def _external_source_video_path() -> str:
+        # Resolved only for crop runs whose pixels come from the full-frame
+        # video. A crop run backed by stored ROI images or by the acquisition
+        # crop video never uses it, and a recording stored as a video
+        # collection has no single source video to resolve.
+        return str(
+            crop_source_video_path
+            or get_video_source_path(root, zarr_path=analysis_zarr)
+            or ""
+        ).strip()
+
     frame_width = (
         root.attrs.get("video_width")
         or root.attrs.get("width")
@@ -253,7 +260,7 @@ def _crop_shape_and_identity(
         source_kind = "raw_video/images_full"
         eligible = False
         reason = "zarr_pixel_array_does_not_use_nvdec"
-    elif not source_video_path:
+    elif not _external_source_video_path():
         source_kind = "unknown"
         eligible = False
         reason = "external_source_video_path_missing"

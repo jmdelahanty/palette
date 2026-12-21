@@ -268,6 +268,15 @@ def build_recording_detection_postprocess_fragment(
         jobs.append(canonicalize)
         quality_upstream = (canonical_key,)
 
+    # A required exact gate is applied before quality counts rows, so a
+    # rejected bubble beside the fish cannot make the fish over-expected.
+    # Plans without a required gate keep their historical quality command.
+    quality_gate_args: tuple[str, ...] = ()
+    if (
+        inputs.registered_gate_requirement == "required"
+        and inputs.registered_gate_run is not None
+    ):
+        quality_gate_args = ("--registered-gate-run", inputs.registered_gate_run)
     quality_key = f"recording_detect_quality:{safe}"
     quality = build_job(
         workflow_id=inputs.workflow_id,
@@ -313,6 +322,7 @@ def build_recording_detection_postprocess_fragment(
                 else ()
             ),
             *source_expectation_args,
+            *quality_gate_args,
         ),
         resources=LsfResources(queue="short", ncores=4, mem_gb=32, walltime="1:00"),
         upstream=quality_upstream,

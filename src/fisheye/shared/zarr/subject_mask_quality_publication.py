@@ -13,6 +13,7 @@ import tempfile
 import time
 from typing import Any, Mapping
 
+import cv2
 import numpy as np
 import zarr
 
@@ -87,6 +88,7 @@ DEFAULT_SUBJECT_MASK_QUALITY_SHADOW_ROOT = Path(
     "subject_mask_quality"
 )
 DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES = 64 * 1024 * 1024
+_MAX_PENDING_SOURCE_DIGEST_BLOCKS = 2
 _SELECTOR_ATTRIBUTES = (
     "latest",
     "latest_complete",
@@ -835,13 +837,44 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             for path, values in payload.as_arrays().items():
                 scratch_arrays[path][start:stop] = values
 
+        # The ordered dense-source digest runs on one FIFO thread (hashlib
+        # releases the GIL) so it overlaps decode and QC compute. At most
+        # _MAX_PENDING_SOURCE_DIGEST_BLOCKS decoded blocks wait for it.
+        pending_source_digests: deque[Future[None]] = deque()
+
+        def drain_source_digests(*, keep: int) -> None:
+            while pending_source_digests and (
+                len(pending_source_digests) > keep
+                or pending_source_digests[0].done()
+            ):
+                pending_source_digests.popleft().result()
+
         def process_blocks(executor: ThreadPoolExecutor | None) -> None:
+            with ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="subject-mask-quality-digest"
+            ) as digest_executor:
+                try:
+                    process_blocks_with_digest(executor, digest_executor)
+                    drain_source_digests(keep=0)
+                finally:
+                    for future in pending_source_digests:
+                        future.cancel()
+
+        def process_blocks_with_digest(
+            executor: ThreadPoolExecutor | None,
+            digest_executor: ThreadPoolExecutor,
+        ) -> None:
             for start in range(0, dimensions.n_rois, block_rows):
                 stop = min(start + block_rows, dimensions.n_rois)
                 masks = np.ascontiguousarray(
                     _read_rows(source_mask_arrays["masks_roi"], start, stop)
                 )
-                source_digest.update(masks.view(np.uint8))
+                pending_source_digests.append(
+                    digest_executor.submit(
+                        source_digest.update, masks.view(np.uint8)
+                    )
+                )
+                drain_source_digests(keep=_MAX_PENDING_SOURCE_DIGEST_BLOCKS)
                 if composable_mask_verifier is not None:
                     composable_mask_verifier.append(start, masks)
                 keys = _read_rows(source_mask_arrays["instance_key"], start, stop)
@@ -911,14 +944,23 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
 
         if receipt_bound_composable:
             assert precomputed_arrays is not None
-        elif effective_compute_workers == 1:
-            process_blocks(None)
         else:
-            with ThreadPoolExecutor(
-                max_workers=effective_compute_workers,
-                thread_name_prefix="subject-mask-quality",
-            ) as compute_executor:
-                process_blocks(compute_executor)
+            # QC parallelism is the bounded block pool below. OpenCV's own
+            # host-sized pool would otherwise run inside every QC thread and
+            # oversubscribe the job's slots; QC values do not depend on it.
+            previous_cv2_threads = cv2.getNumThreads()
+            cv2.setNumThreads(1)
+            try:
+                if effective_compute_workers == 1:
+                    process_blocks(None)
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=effective_compute_workers,
+                        thread_name_prefix="subject-mask-quality",
+                    ) as compute_executor:
+                        process_blocks(compute_executor)
+            finally:
+                cv2.setNumThreads(previous_cv2_threads)
         if receipt_bound_composable:
             for path in identity_digests:
                 values = np.ascontiguousarray(source_mask_arrays[path][...])
