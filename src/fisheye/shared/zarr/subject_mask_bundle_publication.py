@@ -67,6 +67,7 @@ from fisheye.shared.zarr_helpers import (
 )
 from fisheye.shared.zarr_io import open_zarr_root
 from fisheye.shared.zarr_run_completion import (
+    COMPLETION_EPOCH_STRICT,
     RUN_COMPLETED_AT_ATTR,
     RUN_COMPLETION_CONTRACT,
     RUN_COMPLETION_STATUS_ATTR,
@@ -74,6 +75,7 @@ from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
     mark_run_failed,
     mark_run_started,
+    require_runs_parent,
 )
 
 SUBJECT_MASK_BUNDLE_FAMILY = "subject_mask_bundle_runs"
@@ -813,6 +815,21 @@ def _require_unselected(root: Any, *, family: str, run_id: str) -> None:
         raise RuntimeError(f"Subject-mask run {run_id!r} became selector-eligible.")
 
 
+def _require_family_parent(root: Any, family: str) -> Any:
+    """Return a subject-mask family parent, stamping one this call creates.
+
+    A post-cutover store refuses any runs-parent without a completion epoch.
+    The first publication into a store that never held mask runs creates the
+    family parents, so they are stamped here; members are imported already
+    marked complete, which is what the strict epoch requires. An existing
+    parent is returned unchanged.
+    """
+
+    return require_runs_parent(
+        root, family, completion_epoch=COMPLETION_EPOCH_STRICT
+    )
+
+
 def _atomic_import_member(
     *,
     archive: Path,
@@ -840,7 +857,7 @@ def _atomic_import_member(
         )
 
     def prepare(root: Any) -> Sequence[Any]:
-        return (root.require_group(family),)
+        return (_require_family_parent(root, family),)
 
     def complete(_root: Any, _parent: Any, run: Any) -> None:
         if (
@@ -1407,7 +1424,7 @@ def publish_subject_mask_bundle_candidate(
         time.perf_counter() - phase_started
     )
 
-    family = root.require_group(SUBJECT_MASK_BUNDLE_FAMILY)
+    family = _require_family_parent(root, SUBJECT_MASK_BUNDLE_FAMILY)
     if resolved_bundle in family:
         raise FileExistsError(
             f"Immutable subject-mask bundle exists: {resolved_bundle}"

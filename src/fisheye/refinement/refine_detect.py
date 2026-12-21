@@ -1347,6 +1347,32 @@ def get_refinement_parameters(
     return refine_params, 'config'
 
 
+def _resolve_refinement_frame_count(
+    metadata_frame_count: Optional[int],
+    *,
+    detect_table: Any,
+    frame_indices: np.ndarray,
+) -> tuple[int, str]:
+    """Return the detection run's frame count and where it came from.
+
+    Metadata wins when present. Otherwise the run's per-frame index
+    (``frame_row_offsets``, one entry per frame plus one) states the count
+    exactly. The last detection's frame index does not: a recording can end
+    with frames that hold no detection, and the inferred count then
+    disagrees with the index and refinement refuses the run. Inference stays
+    only for tables that have no per-frame index.
+    """
+
+    if metadata_frame_count is not None:
+        return int(metadata_frame_count), "metadata"
+    if "frame_row_offsets" in detect_table:
+        offsets_length = int(detect_table["frame_row_offsets"].shape[0])
+        if offsets_length < 1:
+            raise ValueError("Detection frame_row_offsets is empty.")
+        return offsets_length - 1, "frame_row_offsets"
+    return int(np.asarray(frame_indices).max() + 1), "inferred_from_detections"
+
+
 def create_refined_run(
     zarr_path: str,
     detect_run: Optional[str] = None,
@@ -1656,14 +1682,19 @@ def create_refined_run(
             num_frames = sampled_frames
             coverage_frame_source = "sampled"
 
-    if num_frames is None:
-        # Infer from detections as last resort
-        num_frames = int(frame_indices.max() + 1)
+    num_frames, frame_count_source = _resolve_refinement_frame_count(
+        num_frames, detect_table=detect_table, frame_indices=frame_indices
+    )
+    if frame_count_source == "inferred_from_detections":
         console.print(f"[yellow]⚠ No 'total_frames' in metadata, inferred {num_frames} from detections[/yellow]")
-        
+
         # Log detection method for context
         detect_method = get_detection_method(detect_group)
         console.print(f"[yellow]  Detection method: {detect_method}[/yellow]")
+    elif frame_count_source == "frame_row_offsets":
+        console.print(
+            f"Using {num_frames} frames from the detection run's frame_row_offsets"
+        )
     else:
         console.print(f"Using {num_frames} frames from metadata")
     

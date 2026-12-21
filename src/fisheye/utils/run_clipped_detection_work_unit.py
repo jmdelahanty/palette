@@ -63,13 +63,23 @@ def run_work_unit(
     batch_size: int = 16,
     decode_backend: str = "pynvvc_luma_rgb",
     reuse_existing: bool = False,
+    max_det: int | None = None,
 ) -> dict[str, Any]:
-    """Build and import a detection, or revalidate an already imported run."""
+    """Build and import a detection, or revalidate an already imported run.
+
+    ``max_det`` overrides the config's detections-per-frame cap for this
+    artifact; the effective value is recorded in the artifact's provenance.
+    ``None`` keeps the config value and the historical command.
+    """
 
     if frame_mapping_mode not in FRAME_MAPPING_MODE_CHOICES:
         raise ValueError(
             f"frame_mapping_mode must be one of {FRAME_MAPPING_MODE_CHOICES}."
         )
+    if max_det is not None and (type(max_det) is not int or max_det <= 0):
+        raise ValueError("max_det must be a positive exact integer.")
+    if max_det is not None and reuse_existing:
+        raise ValueError("max_det cannot be applied when reusing an existing artifact.")
     if frame_mapping_mode == FRAME_MAPPING_MODE_INDEXED:
         if recording_frame_index is None:
             raise ValueError(
@@ -103,6 +113,7 @@ def run_work_unit(
             model_registry_set_id=model_registry_set_id,
             model_registry_run_id=model_registry_run_id,
             config_path=config_path,
+            max_det=max_det,
             batch_size=int(batch_size),
             decode_backend=decode_backend,
             latest_policy="do_not_set_latest",
@@ -159,6 +170,8 @@ def run_work_unit(
         "import": imported,
         "validation": validation,
     }
+    if max_det is not None:
+        report["detection_overrides"] = {"max_det": int(max_det)}
     report_path.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(report_path, report)
     return report
@@ -189,6 +202,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--decode-backend", default="pynvvc_luma_rgb")
+    parser.add_argument(
+        "--max-det",
+        type=int,
+        default=None,
+        help="Override the config's maximum detections per frame.",
+    )
     parser.add_argument(
         "--reuse-existing",
         action="store_true",
@@ -224,6 +243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         decode_backend=args.decode_backend,
         reuse_existing=args.reuse_existing,
+        max_det=args.max_det,
     )
     print(json.dumps(report, indent=2, sort_keys=True, default=str))
     return 0

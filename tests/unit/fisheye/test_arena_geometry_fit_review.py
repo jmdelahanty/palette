@@ -282,3 +282,29 @@ def test_registry_projection_keeps_comparison_review_orthogonal_to_stage_status(
         "state": "review_required",
         "reason": "comparison_review_required",
     }
+
+
+def test_single_video_fit_review_run_name_is_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preservation golden frozen 2026-12-20 at d84b4c353."""
+
+    from fisheye.diagnostics import probe_recording_dish_rim_fit
+
+    # The review-package receipt records its creation time; pin it.
+    monkeypatch.setattr(
+        probe_recording_dish_rim_fit, "_utc_now", lambda: "2026-12-20T12:00:00Z"
+    )
+    source_zarr = tmp_path / "recording_analysis.zarr"
+    zarr.open_group(str(source_zarr), mode="w", zarr_format=3).require_group("analysis")
+    package = _review_package(tmp_path / "review_package")
+
+    plan = fit_review.build_arena_geometry_fit_review_plan(
+        source_zarr,
+        review_package_dir=package,
+    )
+
+    assert plan.review_record["source"]["video_path"] == (
+        "/recording/cams/Cam2010093_test.mp4"
+    )
+    assert plan.run_name == "arena-geometry-fit-review-e278b3fa8ca3c64d57e5ff77"

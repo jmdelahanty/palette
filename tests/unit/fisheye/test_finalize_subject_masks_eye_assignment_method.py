@@ -329,3 +329,113 @@ def test_component_eye_assignment_passes_strict_canonical_publication(
             ],
         )
     assert pending is not None
+
+
+def test_component_eye_assignment_published_layout_process_shards_match_serial(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Shard-band workers of the published layout select and record the method.
+
+    Each process-shard worker owns whole ``masks_roi`` shard bands and starts
+    as a fresh interpreter; every one must split eyes with the component method
+    the run records, exactly like the serial driver.
+    """
+
+    from fisheye.shared.subject_mask_chunks import (
+        REFINED_MASKS_LAYOUT_EXPLICIT,
+        REFINED_MASKS_LAYOUT_PUBLISHED,
+    )
+    from tests.unit.fisheye.test_refined_subject_mask_published_layout import (
+        _SMALL_SHARD_ROWS,
+        _build_root,
+        _patch_provenance,
+        _small_shard_layout,
+    )
+
+    _patch_provenance(monkeypatch)
+    _small_shard_layout(monkeypatch)
+    n_rows = 37  # two whole shard bands plus a partial one
+    zarr_path = tmp_path / "published.zarr"
+    root = _build_root(zarr_path, n_rows)
+    probs = np.asarray(root["subject_mask_runs/subject_probs_001/mask_probs_roi"][:])
+    probs[7, 1] = 0
+    probs[7, 1, 2:5, 2:8] = 255  # one merged blob: split along the body midline
+    probs[23, 1] = 0
+    probs[23, 1, 2:5, 2:8] = 255
+    root["subject_mask_runs/subject_probs_001/mask_probs_roi"][:] = probs
+
+    runs = {}
+    for name, backend, layout in (
+        ("published_shards", "process_shards", REFINED_MASKS_LAYOUT_PUBLISHED),
+        ("serial", "serial_driver", REFINED_MASKS_LAYOUT_EXPLICIT),
+    ):
+        mod.finalize_subject_mask_run(
+            root,
+            zarr_path=zarr_path,
+            subject_run="subject_probs_001",
+            refined_run=name,
+            components=("subject_body", "eye_left", "eye_right", "swim_bladder"),
+            chunk_size=5,
+            write_component_contours=False,
+            write_sampled_component_contours=False,
+            execution_backend=backend,
+            num_workers=3 if backend == "process_shards" else None,
+            dense_mask_layout=layout,
+            eye_assignment_method=EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
+        )
+        runs[name] = root[f"refined_subject_masks_runs/{name}"]
+    published = runs["published_shards"]
+    serial = runs["serial"]
+
+    # The published run really used several shard-band workers.
+    partition = published.attrs["dense_mask_worker_partition"]
+    assert partition["band_rows"] == _SMALL_SHARD_ROWS
+    assert len(partition["worker_row_ranges"]) > 1
+
+    np.testing.assert_array_equal(published["masks_roi"][:], serial["masks_roi"][:])
+    published_summary = dict(published.attrs["eyes_union_assignment_summary"])
+    assert published_summary == dict(serial.attrs["eyes_union_assignment_summary"])
+    assert published_summary["assignment_method"] == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD
+    assert published_summary["split_mode_rows"]["body_midline"] == 2
+    assert (
+        published.attrs["provenance"]["inputs"]["eyes_union_assignment_summary"][
+            "assignment_method"
+        ]
+        == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD
+    )
+    attr = mod.REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR
+    assert published.attrs[attr]["digest"] == serial.attrs[attr]["digest"]
+    expected_parameters = eye_assignment_method_parameters(
+        EYES_UNION_COMPONENT_ASSIGNMENT_METHOD
+    )
+    for payload in _eye_source_payloads(published).values():
+        assert payload["assignment_method"] == EYES_UNION_COMPONENT_ASSIGNMENT_METHOD
+        assert payload["assignment_parameters"] == expected_parameters
+    receipt = json.loads(
+        (
+            zarr_path
+            / "refined_subject_masks_runs"
+            / "published_shards"
+            / mod.REFINED_SUBJECT_MASK_WORKER_SEMANTIC_RECEIPT_SIDECAR
+        ).read_text()
+    )
+    assert receipt["payload"]["scientific_identity_digest"] == published.attrs[attr][
+        "digest"
+    ]
+
+    for component in ("eye_left", "eye_right"):
+        published_labels = [
+            str(label) for label in read_reason_labels(published["components"][component])
+        ]
+        serial_labels = [
+            str(label) for label in read_reason_labels(serial["components"][component])
+        ]
+        assert published_labels == serial_labels
+        for row, label in enumerate(published_labels):
+            tags = label.split("|")
+            # No worker fell back to the keypoint-distance split.
+            assert "split_by_keypoint" not in tags, (component, row, tags)
+            if row in (7, 23):
+                assert "split_by_body_midline" in tags, (component, row, tags)
+            elif row % 5:
+                assert "split_by_eye_components" in tags, (component, row, tags)

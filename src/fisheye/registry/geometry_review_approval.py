@@ -22,6 +22,7 @@ from fisheye.analysis_workflows.materializers.arena_geometry_candidates import (
     ArenaGeometryCandidatePlan,
     CANDIDATE_RUNS_PARENT,
     PALETTE_CANDIDATE_KIND,
+    complete_acquisition_candidate_runs,
     plan_reviewed_palette_geometry_candidate,
     validate_arena_geometry_candidate_record,
 )
@@ -34,6 +35,11 @@ from fisheye.analysis_workflows.materializers.arena_geometry_fit_review import (
     FIT_REVIEW_RUN_SCHEMA_ID,
     FIT_REVIEW_RUNS_PARENT,
 )
+from fisheye.analysis_workflows.materializers.registered_detection_gate_margin import (
+    CAMERA_SCALE_SOURCE,
+    MARGIN_BASE_CIRCLE,
+    normalize_margin_mm,
+)
 from fisheye.shared.coordinate_frame_record import array_values_sha256
 from fisheye.shared.crop_defaults import DEFAULT_ZEBRAFISH_CROP_SIZE_PX
 from fisheye.shared.detection_tables import (
@@ -41,6 +47,14 @@ from fisheye.shared.detection_tables import (
     resolve_detection_source_pixel_authority,
 )
 from fisheye.shared.json_safety import strict_json_dumps, write_json_atomic
+from fisheye.shared.recording_geometry import (
+    REGISTERED_DISH_ABSENT,
+    RecordingGeometryError,
+    load_recording_arena_identity,
+)
+from fisheye.shared.zarr.arena_geometry_selection import (
+    ACQUISITION_CANDIDATE_ABSENCE_STATUS,
+)
 from fisheye.shared.zarr.canonical_detection_manifest import (
     CANONICAL_DETECTION_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     canonical_detection_dimensions_from_manifest,
@@ -53,7 +67,31 @@ from .geometry_review import GeometryReviewRegistryError, load_geometry_review_q
 
 APPROVAL_REQUEST_SCHEMA_ID = "palette.geometry_review_approval_request"
 APPROVAL_REQUEST_SCHEMA_VERSION = 1
+# Version 2 is written only when the request carries a millimetre gate margin;
+# requests without one keep version-1 bytes and identities.
+APPROVAL_REQUEST_MARGIN_SCHEMA_VERSION = 2
 APPROVAL_CHOICES = frozenset({"palette", "acquisition"})
+# Version 3 is written only when a request uses a new variant; it names both
+# variant axes explicitly in ``identity.variant``. The compared single-video
+# variant keeps writing version 1 or 2, so it is refused under version 3.
+APPROVAL_REQUEST_VARIANT_SCHEMA_VERSION = 3
+ACQUISITION_BASIS_COMPARED = "compared"
+ACQUISITION_BASIS_PALETTE_FIT_ONLY = "palette_fit_only"
+ACQUISITION_BASES = frozenset(
+    {ACQUISITION_BASIS_COMPARED, ACQUISITION_BASIS_PALETTE_FIT_ONLY}
+)
+SOURCE_LAYOUT_SINGLE_VIDEO = "single_video"
+SOURCE_LAYOUT_CLIPPED_VIDEO_COLLECTION = "clipped_video_collection"
+SOURCE_LAYOUTS = frozenset(
+    {SOURCE_LAYOUT_SINGLE_VIDEO, SOURCE_LAYOUT_CLIPPED_VIDEO_COLLECTION}
+)
+# Builder input for approving the Palette fit alone; the frozen decision still
+# selects the ``palette`` candidate and the variant block records the basis.
+FIT_ONLY_CHOICE = "palette_fit_only"
+ACQUISITION_ABSENCE_PROOF_SCHEMA_ID = (
+    "palette.geometry_review_acquisition_candidate_absence"
+)
+ACQUISITION_ABSENCE_PROOF_SCHEMA_VERSION = 1
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -522,25 +560,50 @@ def build_geometry_review_approval_request(
     recording_id: str,
     analysis_zarr: str | Path,
     fit_review_run: str,
-    acquisition_candidate_run: str,
+    acquisition_candidate_run: str | None,
     source_detection_group_path: str,
     selected_candidate_kind: str,
-    semantic_compatibility: str,
+    semantic_compatibility: str | None,
     reviewer: str,
     reviewed_at_utc: str,
     decision_reason: str,
     palette_commit: str,
     crop_roi_width: int = DEFAULT_ZEBRAFISH_CROP_SIZE_PX,
     crop_roi_height: int = DEFAULT_ZEBRAFISH_CROP_SIZE_PX,
+    registered_gate_margin_mm: float | None = None,
 ) -> GeometryReviewApprovalRequest:
-    """Build one exact request without writing the registry or analysis Zarr."""
+    """Build one exact request without writing the registry or analysis Zarr.
+
+    ``selected_candidate_kind="palette_fit_only"`` approves the Palette fit
+    alone for a recording with no rig-registered dish (request version 3);
+    it takes no acquisition candidate and no semantic compatibility state.
+    """
 
     choice = _required_text(
         selected_candidate_kind, label="selected_candidate_kind"
     ).lower()
+    if choice == FIT_ONLY_CHOICE:
+        return _build_palette_fit_only_request(
+            registry_path=registry_path,
+            dataset_id=dataset_id,
+            recording_id=recording_id,
+            analysis_zarr=analysis_zarr,
+            fit_review_run=fit_review_run,
+            acquisition_candidate_run=acquisition_candidate_run,
+            source_detection_group_path=source_detection_group_path,
+            semantic_compatibility=semantic_compatibility,
+            reviewer=reviewer,
+            reviewed_at_utc=reviewed_at_utc,
+            decision_reason=decision_reason,
+            palette_commit=palette_commit,
+            crop_roi_width=crop_roi_width,
+            crop_roi_height=crop_roi_height,
+            registered_gate_margin_mm=registered_gate_margin_mm,
+        )
     if choice not in APPROVAL_CHOICES:
         raise GeometryReviewApprovalError(
-            "selected_candidate_kind must be palette or acquisition."
+            "selected_candidate_kind must be palette, acquisition, or "
+            "palette_fit_only."
         )
     semantic = _required_text(semantic_compatibility, label="semantic_compatibility")
     if semantic not in SEMANTIC_COMPATIBILITY_STATES:
@@ -643,21 +706,30 @@ def build_geometry_review_approval_request(
     }
     if int(crop_roi_width) <= 0 or int(crop_roi_height) <= 0:
         raise GeometryReviewApprovalError("Crop ROI dimensions must be positive.")
+    margin_mm: float | None = None
+    if registered_gate_margin_mm is not None:
+        try:
+            margin_mm = normalize_margin_mm(registered_gate_margin_mm)
+        except ValueError as exc:
+            raise GeometryReviewApprovalError(str(exc)) from exc
+        if choice != "acquisition":
+            raise GeometryReviewApprovalError(
+                "A millimetre gate margin needs the acquisition candidate: only it "
+                "carries the physical inner rim and the rig camera scale."
+            )
+        identity["registered_gate"] = _registered_gate_identity(margin_mm)
     identity_digest = _sha256(identity)
     request_id = f"geometry_review_approval_{identity_digest[:24]}"
     suffix = identity_digest[:20]
-    pipeline = {
-        "gate_run": f"registered_detection_gate_review_{suffix}",
-        "quality_run": f"detect_quality_geometry_review_{suffix}",
-        "refined_run": f"refined_detect_geometry_review_{suffix}",
-        "crop_run": f"crop_geometry_review_{suffix}",
-        "registered_gate_requirement": "required",
-        "selection_policy_id": MANUAL_REVIEW_POLICY_ID,
-    }
+    pipeline = _expected_pipeline(suffix, margin_mm)
     payload = _canonical(
         {
             "schema_id": APPROVAL_REQUEST_SCHEMA_ID,
-            "schema_version": APPROVAL_REQUEST_SCHEMA_VERSION,
+            "schema_version": (
+                APPROVAL_REQUEST_SCHEMA_VERSION
+                if margin_mm is None
+                else APPROVAL_REQUEST_MARGIN_SCHEMA_VERSION
+            ),
             "request_id": request_id,
             "identity": identity,
             "pipeline": pipeline,
@@ -670,6 +742,307 @@ def build_geometry_review_approval_request(
     )
 
 
+def acquisition_candidate_absence_proof(
+    analysis_zarr: str | Path,
+    *,
+    recording_dir: str | Path,
+    camera_serial: str,
+) -> dict[str, Any]:
+    """Prove that one camera has no rig-registered dish, or refuse.
+
+    Absence means: the recording's own geometry contract selects no
+    registration for the camera (daily not selected, physical not
+    selected_resolved) and the analysis Zarr, read without consolidated
+    metadata, holds no complete acquisition candidate for it. The contract's
+    arena identity must agree with every non-null root attribute.
+    """
+
+    zarr_path = Path(analysis_zarr).expanduser().resolve()
+    serial = _required_text(camera_serial, label="camera_serial")
+    try:
+        identity = load_recording_arena_identity(recording_dir, camera_serial=serial)
+    except RecordingGeometryError as exc:
+        raise GeometryReviewApprovalError(
+            "Fit-only approval needs the recording's own verifiable geometry "
+            f"contract: {exc}"
+        ) from exc
+    if identity.registered_dish_status != REGISTERED_DISH_ABSENT:
+        raise GeometryReviewApprovalError(
+            f"The recording geometry contract selects a registered dish for camera "
+            f"{serial} ({identity.registered_dish_status}); fit-only approval is "
+            "refused. Compare the Palette fit with the acquisition candidate and "
+            "approve it with --select palette instead."
+        )
+    live = open_zarr_root(zarr_path, mode="r", use_consolidated=False)
+    present = complete_acquisition_candidate_runs(live, camera_serial=serial)
+    if present:
+        raise GeometryReviewApprovalError(
+            f"A complete acquisition candidate exists for camera {serial} "
+            f"({', '.join(present)}); fit-only approval is refused. Compare the "
+            "Palette fit with it and approve with --select palette instead."
+        )
+    attrs = dict(live.attrs)
+    if str(attrs.get("camera_id") or "") != serial:
+        raise GeometryReviewApprovalError(
+            "Analysis Zarr camera_id does not match the fit-review camera."
+        )
+    arena = {
+        "rig_id": identity.rig_id,
+        "canvas_name": identity.canvas_name,
+        "arena_id": identity.arena_id,
+        "camera_serial": serial,
+    }
+    for name in ("rig_id", "canvas_name", "arena_id"):
+        root_value = attrs.get(name)
+        if root_value is not None and str(root_value) != arena[name]:
+            raise GeometryReviewApprovalError(
+                f"Recording geometry contract {name} {arena[name]!r} disagrees with "
+                f"the analysis Zarr root attribute {root_value!r}."
+            )
+    return _canonical(
+        {
+            "schema_id": ACQUISITION_ABSENCE_PROOF_SCHEMA_ID,
+            "schema_version": ACQUISITION_ABSENCE_PROOF_SCHEMA_VERSION,
+            "status": ACQUISITION_CANDIDATE_ABSENCE_STATUS,
+            "camera_serial": serial,
+            "recording_geometry_contract": {
+                "path": str(identity.contract_path),
+                "sha256": _required_sha256(
+                    identity.contract_sha256, label="recording geometry contract"
+                ),
+                "schema_version": identity.contract_schema_version,
+            },
+            "registration_selection": {
+                "registered_dish_status": identity.registered_dish_status,
+                "daily_registration_mode": identity.daily_registration_mode,
+                "daily_registration_status": identity.daily_registration_status,
+                "physical_registration_status": (
+                    identity.physical_registration_status
+                ),
+            },
+            "arena_identity": arena,
+            "complete_acquisition_candidate_runs": [],
+        }
+    )
+
+
+def _fit_only_recording_dir(attrs: Mapping[str, Any], zarr_path: Path) -> Path:
+    recording_dir = (
+        Path(_required_text(attrs.get("recording_path"), label="recording_path"))
+        .expanduser()
+        .resolve()
+    )
+    if recording_dir != zarr_path.parent.parent:
+        raise GeometryReviewApprovalError(
+            "Fit-only approval needs the analysis Zarr inside its recording folder "
+            "(<recording>/<dir>/<archive>.zarr) so the contract and archive agree."
+        )
+    return recording_dir
+
+
+def _require_fit_only_palette_plan(
+    palette_plan: ArenaGeometryCandidatePlan,
+    *,
+    arena: Mapping[str, Any],
+    fit: Mapping[str, Any],
+    detection: Mapping[str, Any],
+) -> None:
+    record = palette_plan.candidate_record
+    if dict(record["arena_binding"]) != dict(arena):
+        raise GeometryReviewApprovalError(
+            "Planned Palette candidate arena binding differs from the recording "
+            "geometry contract."
+        )
+    fit_source = record["palette_fit_source"]
+    if fit_source.get("source_mode") is not None:
+        raise GeometryReviewApprovalError(
+            "Fit-only approval of a clipped-video-collection fit is not implemented "
+            "yet; only a single-video fit is supported."
+        )
+    if fit_source.get("acquisition_reveal_binding") is not None:
+        raise GeometryReviewApprovalError(
+            "The fit review binds an acquisition reveal, so acquisition geometry "
+            "existed for it; fit-only approval is refused."
+        )
+    coordinate = record["coordinate_binding"]
+    if (
+        int(detection.get("frame_count") or -1) != int(fit["frame_count"])
+        or int(detection.get("source_video_width") or -1)
+        != int(coordinate.get("native_width_px") or -2)
+        or int(detection.get("source_video_height") or -1)
+        != int(coordinate.get("native_height_px") or -2)
+    ):
+        raise GeometryReviewApprovalError(
+            "Detection source dimensions or frame count disagree with the planned "
+            "Palette candidate's coordinate binding."
+        )
+
+
+def _build_palette_fit_only_request(
+    *,
+    registry_path: str | Path,
+    dataset_id: str,
+    recording_id: str,
+    analysis_zarr: str | Path,
+    fit_review_run: str,
+    acquisition_candidate_run: str | None,
+    source_detection_group_path: str,
+    semantic_compatibility: str | None,
+    reviewer: str,
+    reviewed_at_utc: str,
+    decision_reason: str,
+    palette_commit: str,
+    crop_roi_width: int,
+    crop_roi_height: int,
+    registered_gate_margin_mm: float | None,
+) -> GeometryReviewApprovalRequest:
+    if acquisition_candidate_run is not None:
+        raise GeometryReviewApprovalError(
+            "A fit-only approval cannot name an acquisition candidate: it is for a "
+            "recording with no rig-registered dish."
+        )
+    if semantic_compatibility is not None:
+        raise GeometryReviewApprovalError(
+            "A fit-only approval has no comparison, so it takes no semantic "
+            "compatibility (edge) state."
+        )
+    if registered_gate_margin_mm is not None:
+        # Reserved v3 margin block (later stage): identity.registered_gate with
+        # margin_mm, unit "mm", base_circle "selected_candidate.observed_boundary"
+        # and camera_scale_source
+        # "palette_fit_radius_px_per_tank_design_inner_radius_mm".
+        raise GeometryReviewApprovalError(
+            "A millimetre gate margin for a fit-only approval is not implemented "
+            "yet; approve without --gate-margin-mm (the gate is the fit circle)."
+        )
+    commit = _required_git_commit(palette_commit, label="palette_commit")
+    zarr_path = Path(analysis_zarr).expanduser().resolve()
+    root = open_zarr_root(zarr_path, mode="r", use_consolidated=True)
+    attrs = dict(root.attrs)
+    canonical_recording_id = _required_text(
+        attrs.get("recording_id"), label="canonical recording_id"
+    )
+    expected_recording_id = _required_text(recording_id, label="recording_id")
+    if canonical_recording_id != expected_recording_id:
+        raise GeometryReviewApprovalError(
+            "Request recording_id does not match the canonical Zarr."
+        )
+    fit = _fit_review_binding(root, fit_review_run)
+    recording_dir = _fit_only_recording_dir(attrs, zarr_path)
+    absence = acquisition_candidate_absence_proof(
+        zarr_path,
+        recording_dir=recording_dir,
+        camera_serial=fit["camera_serial"],
+    )
+    arena = absence["arena_identity"]
+    detection = detection_source_binding(root, source_detection_group_path)
+    reviewer_text = _required_text(reviewer, label="reviewer")
+    reviewed_at = _required_utc_timestamp(reviewed_at_utc, label="reviewed_at_utc")
+    reason = _required_text(decision_reason, label="decision_reason")
+    palette_plan = plan_reviewed_palette_geometry_candidate(
+        source_zarr=zarr_path,
+        fit_review_run=fit["run_name"],
+        reviewer=reviewer_text,
+        reviewed_at_utc=reviewed_at,
+        arena_binding=arena,
+    )
+    _require_fit_only_palette_plan(
+        palette_plan, arena=arena, fit=fit, detection=detection
+    )
+    if int(crop_roi_width) <= 0 or int(crop_roi_height) <= 0:
+        raise GeometryReviewApprovalError("Crop ROI dimensions must be positive.")
+    identity = {
+        "variant": {
+            "acquisition_basis": ACQUISITION_BASIS_PALETTE_FIT_ONLY,
+            "source_layout": SOURCE_LAYOUT_SINGLE_VIDEO,
+        },
+        "dataset": {
+            "registry_path": str(Path(registry_path).expanduser().resolve()),
+            "dataset_id": _required_text(dataset_id, label="dataset_id"),
+            "recording_id": expected_recording_id,
+            "analysis_zarr": str(zarr_path),
+            "recording_dir": str(recording_dir),
+            "camera_serial": fit["camera_serial"],
+            "arena_id": arena["arena_id"],
+        },
+        "evidence": {
+            "fit_review": fit,
+            "acquisition_candidate_absence": absence,
+            "planned_palette_candidate": {
+                "run_name": palette_plan.candidate_id,
+                "candidate_kind": PALETTE_CANDIDATE_KIND,
+                "candidate_record_sha256": palette_plan.candidate_record_sha256,
+            },
+        },
+        "detection_source": detection,
+        "decision": {
+            "selected_candidate_kind": "palette",
+            "reviewer": reviewer_text,
+            "reviewed_at_utc": reviewed_at,
+            "decision_reason": reason,
+            "decision_source": "manual_review",
+        },
+        "recording_processing": {
+            "video_path": fit["video_path"],
+            "frame_count": fit["frame_count"],
+            "expected_subject_count": _expected_subject_count(root),
+            "crop_roi_width": int(crop_roi_width),
+            "crop_roi_height": int(crop_roi_height),
+            "crop_purpose": "zebrafish_keypoints_and_subject_masks",
+        },
+        "execution": {
+            "palette_commit": commit,
+            "required_ci_state": "success_before_submission",
+        },
+    }
+    identity_digest = _sha256(identity)
+    request_id = f"geometry_review_approval_{identity_digest[:24]}"
+    payload = _canonical(
+        {
+            "schema_id": APPROVAL_REQUEST_SCHEMA_ID,
+            "schema_version": APPROVAL_REQUEST_VARIANT_SCHEMA_VERSION,
+            "request_id": request_id,
+            "identity": identity,
+            "pipeline": _expected_pipeline(identity_digest[:20], None),
+        }
+    )
+    return GeometryReviewApprovalRequest(
+        request_id=request_id,
+        request_sha256=_sha256(payload),
+        payload=payload,
+    )
+
+
+def _registered_gate_identity(margin_mm: float) -> dict[str, Any]:
+    return {
+        "margin_mm": float(margin_mm),
+        "unit": "mm",
+        "base_circle": MARGIN_BASE_CIRCLE,
+        "camera_scale_source": CAMERA_SCALE_SOURCE,
+    }
+
+
+def _expected_pipeline(suffix: str, margin_mm: float | None) -> dict[str, Any]:
+    pipeline: dict[str, Any] = {
+        "gate_run": f"registered_detection_gate_review_{suffix}",
+        "quality_run": f"detect_quality_geometry_review_{suffix}",
+        "refined_run": f"refined_detect_geometry_review_{suffix}",
+        "crop_run": f"crop_geometry_review_{suffix}",
+        "registered_gate_requirement": "required",
+        "selection_policy_id": MANUAL_REVIEW_POLICY_ID,
+    }
+    if margin_mm is not None:
+        pipeline["registered_gate_margin_mm"] = float(margin_mm)
+    return pipeline
+
+
+def request_gate_margin_mm(request: GeometryReviewApprovalRequest) -> float | None:
+    """Return the frozen gate margin in millimetres, or None for version 1."""
+
+    value = request.payload["pipeline"].get("registered_gate_margin_mm")
+    return None if value is None else float(value)
+
+
 def validate_geometry_review_approval_request(
     payload: Mapping[str, Any],
 ) -> GeometryReviewApprovalRequest:
@@ -678,10 +1051,12 @@ def validate_geometry_review_approval_request(
         raise GeometryReviewApprovalError(
             "Approval request is not canonical JSON data."
         )
-    if (
-        payload.get("schema_id") != APPROVAL_REQUEST_SCHEMA_ID
-        or payload.get("schema_version") != APPROVAL_REQUEST_SCHEMA_VERSION
-    ):
+    schema_version = payload.get("schema_version")
+    if payload.get("schema_id") != APPROVAL_REQUEST_SCHEMA_ID or schema_version not in {
+        APPROVAL_REQUEST_SCHEMA_VERSION,
+        APPROVAL_REQUEST_MARGIN_SCHEMA_VERSION,
+        APPROVAL_REQUEST_VARIANT_SCHEMA_VERSION,
+    }:
         raise GeometryReviewApprovalError("Unsupported approval request schema.")
     identity = payload.get("identity")
     pipeline = payload.get("pipeline")
@@ -698,8 +1073,25 @@ def validate_geometry_review_approval_request(
         raise GeometryReviewApprovalError("Approval request lacks decision.")
     if decision.get("selected_candidate_kind") not in APPROVAL_CHOICES:
         raise GeometryReviewApprovalError("Approval candidate choice is unsupported.")
-    if decision.get("semantic_compatibility") not in SEMANTIC_COMPATIBILITY_STATES:
-        raise GeometryReviewApprovalError("Approval semantic state is unsupported.")
+    if schema_version == APPROVAL_REQUEST_VARIANT_SCHEMA_VERSION:
+        _validate_request_variant(identity)
+    else:
+        if "variant" in identity:
+            raise GeometryReviewApprovalError(
+                "Only a version-3 approval request carries a variant block."
+            )
+        evidence = identity.get("evidence")
+        if (
+            not isinstance(evidence, Mapping)
+            or "acquisition_candidate" not in evidence
+            or "acquisition_candidate_absence" in evidence
+        ):
+            raise GeometryReviewApprovalError(
+                "A version-1 or version-2 approval request compares an acquisition "
+                "candidate and cannot claim its absence."
+            )
+        if decision.get("semantic_compatibility") not in SEMANTIC_COMPATIBILITY_STATES:
+            raise GeometryReviewApprovalError("Approval semantic state is unsupported.")
     for name in ("reviewer", "decision_reason"):
         _required_text(decision.get(name), label=f"decision.{name}")
     if _required_utc_timestamp(
@@ -709,14 +1101,35 @@ def validate_geometry_review_approval_request(
             "decision.reviewed_at_utc is not canonical UTC."
         )
     suffix = identity_digest[:20]
-    expected_pipeline = {
-        "gate_run": f"registered_detection_gate_review_{suffix}",
-        "quality_run": f"detect_quality_geometry_review_{suffix}",
-        "refined_run": f"refined_detect_geometry_review_{suffix}",
-        "crop_run": f"crop_geometry_review_{suffix}",
-        "registered_gate_requirement": "required",
-        "selection_policy_id": MANUAL_REVIEW_POLICY_ID,
-    }
+    registered_gate = identity.get("registered_gate")
+    margin_mm: float | None = None
+    if schema_version == APPROVAL_REQUEST_SCHEMA_VERSION:
+        if registered_gate is not None:
+            raise GeometryReviewApprovalError(
+                "A version-1 approval request cannot carry a gate margin."
+            )
+    elif schema_version == APPROVAL_REQUEST_VARIANT_SCHEMA_VERSION:
+        if "registered_gate" in identity:
+            raise GeometryReviewApprovalError(
+                "A gate margin on a fit-only approval request is not implemented yet."
+            )
+        _validate_palette_fit_only_identity(identity)
+    else:
+        if not isinstance(registered_gate, Mapping):
+            raise GeometryReviewApprovalError(
+                "A version-2 approval request requires its gate margin."
+            )
+        try:
+            margin_mm = normalize_margin_mm(registered_gate.get("margin_mm"))
+        except ValueError as exc:
+            raise GeometryReviewApprovalError(str(exc)) from exc
+        if dict(registered_gate) != _registered_gate_identity(margin_mm):
+            raise GeometryReviewApprovalError("Approval gate margin identity disagrees.")
+        if decision.get("selected_candidate_kind") != "acquisition":
+            raise GeometryReviewApprovalError(
+                "A gate margin is only valid with the acquisition candidate."
+            )
+    expected_pipeline = _expected_pipeline(suffix, margin_mm)
     if dict(pipeline) != expected_pipeline:
         raise GeometryReviewApprovalError("Approval pipeline identity disagrees.")
     return GeometryReviewApprovalRequest(
@@ -724,6 +1137,148 @@ def validate_geometry_review_approval_request(
         request_sha256=_sha256(payload),
         payload=normalized,
     )
+
+
+def _validate_request_variant(identity: Mapping[str, Any]) -> dict[str, str]:
+    variant = identity.get("variant")
+    if not isinstance(variant, Mapping) or set(variant) != {
+        "acquisition_basis",
+        "source_layout",
+    }:
+        raise GeometryReviewApprovalError(
+            "A version-3 approval request needs exactly variant.acquisition_basis "
+            "and variant.source_layout."
+        )
+    basis = variant.get("acquisition_basis")
+    layout = variant.get("source_layout")
+    if basis not in ACQUISITION_BASES or layout not in SOURCE_LAYOUTS:
+        raise GeometryReviewApprovalError("Approval request variant is unsupported.")
+    if layout == SOURCE_LAYOUT_CLIPPED_VIDEO_COLLECTION:
+        raise GeometryReviewApprovalError(
+            "Approval of a clipped-video-collection source is not implemented yet."
+        )
+    if basis == ACQUISITION_BASIS_COMPARED:
+        raise GeometryReviewApprovalError(
+            "A compared single-video approval is written as version 1 or 2, never 3."
+        )
+    return {"acquisition_basis": basis, "source_layout": layout}
+
+
+def _validate_absence_proof(
+    proof: object,
+    *,
+    dataset: Mapping[str, Any],
+) -> None:
+    if not isinstance(proof, Mapping) or set(proof) != {
+        "schema_id",
+        "schema_version",
+        "status",
+        "camera_serial",
+        "recording_geometry_contract",
+        "registration_selection",
+        "arena_identity",
+        "complete_acquisition_candidate_runs",
+    }:
+        raise GeometryReviewApprovalError(
+            "Fit-only approval lacks its exact acquisition-candidate absence proof."
+        )
+    contract = proof.get("recording_geometry_contract")
+    selection = proof.get("registration_selection")
+    arena = proof.get("arena_identity")
+    if (
+        proof.get("schema_id") != ACQUISITION_ABSENCE_PROOF_SCHEMA_ID
+        or proof.get("schema_version") != ACQUISITION_ABSENCE_PROOF_SCHEMA_VERSION
+        or proof.get("status") != ACQUISITION_CANDIDATE_ABSENCE_STATUS
+        or proof.get("complete_acquisition_candidate_runs") != []
+        or not isinstance(contract, Mapping)
+        or set(contract) != {"path", "sha256", "schema_version"}
+        or not isinstance(selection, Mapping)
+        or selection.get("registered_dish_status") != REGISTERED_DISH_ABSENT
+        or not isinstance(arena, Mapping)
+        or set(arena) != {"rig_id", "canvas_name", "arena_id", "camera_serial"}
+    ):
+        raise GeometryReviewApprovalError(
+            "Fit-only acquisition-candidate absence proof is invalid."
+        )
+    if _required_sha256(contract.get("sha256"), label="contract sha256") != contract.get(
+        "sha256"
+    ) or type(contract.get("schema_version")) is not int:
+        raise GeometryReviewApprovalError(
+            "Fit-only absence proof does not bind one exact contract digest."
+        )
+    _required_text(contract.get("path"), label="recording geometry contract path")
+    for name in ("rig_id", "canvas_name", "arena_id"):
+        _required_text(arena.get(name), label=f"arena_identity.{name}")
+    if (
+        proof.get("camera_serial") != dataset.get("camera_serial")
+        or arena.get("camera_serial") != dataset.get("camera_serial")
+        or arena.get("arena_id") != dataset.get("arena_id")
+    ):
+        raise GeometryReviewApprovalError(
+            "Fit-only absence proof binds a different camera or arena."
+        )
+
+
+def _validate_palette_fit_only_identity(identity: Mapping[str, Any]) -> None:
+    if set(identity) != {
+        "variant",
+        "dataset",
+        "evidence",
+        "detection_source",
+        "decision",
+        "recording_processing",
+        "execution",
+    }:
+        raise GeometryReviewApprovalError(
+            "Fit-only approval identity has unexpected or missing sections."
+        )
+    decision = identity["decision"]
+    if set(decision) != {
+        "selected_candidate_kind",
+        "reviewer",
+        "reviewed_at_utc",
+        "decision_reason",
+        "decision_source",
+    } or (
+        decision.get("selected_candidate_kind") != "palette"
+        or decision.get("decision_source") != "manual_review"
+    ):
+        raise GeometryReviewApprovalError(
+            "Fit-only approval must be a manual Palette decision with no "
+            "comparison or semantic state."
+        )
+    evidence = identity["evidence"]
+    dataset = identity["dataset"]
+    if (
+        not isinstance(evidence, Mapping)
+        or set(evidence)
+        != {"fit_review", "acquisition_candidate_absence", "planned_palette_candidate"}
+        or not isinstance(dataset, Mapping)
+    ):
+        raise GeometryReviewApprovalError(
+            "Fit-only approval evidence must be the fit review, the absence proof "
+            "and the planned Palette candidate only."
+        )
+    planned = evidence["planned_palette_candidate"]
+    if (
+        not isinstance(planned, Mapping)
+        or planned.get("candidate_kind") != PALETTE_CANDIDATE_KIND
+    ):
+        raise GeometryReviewApprovalError(
+            "Fit-only approval must plan a Palette candidate."
+        )
+    _validate_absence_proof(
+        evidence["acquisition_candidate_absence"], dataset=dataset
+    )
+
+
+def request_acquisition_basis(request: GeometryReviewApprovalRequest) -> str:
+    """``compared`` for version 1 and 2; the variant's basis for version 3."""
+
+    variant = request.payload["identity"].get("variant")
+    if not isinstance(variant, Mapping):
+        return ACQUISITION_BASIS_COMPARED
+    return str(variant["acquisition_basis"])
 
 
 def load_geometry_review_approval_request(
@@ -813,6 +1368,8 @@ def revalidate_geometry_review_approval_sources(
 ) -> ArenaGeometryCandidatePlan:
     """Recheck all immutable scientific inputs immediately before publication."""
 
+    if request_acquisition_basis(request) == ACQUISITION_BASIS_PALETTE_FIT_ONLY:
+        return _revalidate_palette_fit_only_sources(request)
     identity = request.payload["identity"]
     dataset = identity["dataset"]
     evidence = identity["evidence"]
@@ -865,15 +1422,94 @@ def revalidate_geometry_review_approval_sources(
     return palette_plan
 
 
+def _revalidate_palette_fit_only_sources(
+    request: GeometryReviewApprovalRequest,
+) -> ArenaGeometryCandidatePlan:
+    identity = request.payload["identity"]
+    dataset = identity["dataset"]
+    evidence = identity["evidence"]
+    zarr_path = Path(dataset["analysis_zarr"]).expanduser().resolve()
+    root = open_zarr_root(zarr_path, mode="r", use_consolidated=False)
+    attrs = dict(root.attrs)
+    if (
+        attrs.get("recording_id") != dataset["recording_id"]
+        or attrs.get("camera_id") != dataset["camera_serial"]
+        or attrs.get("arena_id") not in (None, dataset["arena_id"])
+        or str(_fit_only_recording_dir(attrs, zarr_path)) != dataset["recording_dir"]
+    ):
+        raise GeometryReviewApprovalError(
+            "Canonical dataset identity changed after approval was frozen."
+        )
+    fit = _fit_review_binding(root, evidence["fit_review"]["run_name"])
+    if fit != evidence["fit_review"]:
+        raise GeometryReviewApprovalError(
+            "Fit-review evidence changed after approval was frozen."
+        )
+    try:
+        absence = acquisition_candidate_absence_proof(
+            zarr_path,
+            recording_dir=dataset["recording_dir"],
+            camera_serial=dataset["camera_serial"],
+        )
+    except GeometryReviewApprovalError as exc:
+        raise GeometryReviewApprovalError(
+            f"Rig-dish absence is no longer proven: {exc}"
+        ) from exc
+    if absence != evidence["acquisition_candidate_absence"]:
+        raise GeometryReviewApprovalError(
+            "Rig-dish absence proof changed after approval was frozen."
+        )
+    detection = detection_source_binding(
+        root, identity["detection_source"]["group_path"]
+    )
+    if detection != identity["detection_source"]:
+        raise GeometryReviewApprovalError(
+            "Detection source changed after approval was frozen."
+        )
+    decision = identity["decision"]
+    arena = absence["arena_identity"]
+    palette_plan = plan_reviewed_palette_geometry_candidate(
+        source_zarr=zarr_path,
+        fit_review_run=fit["run_name"],
+        reviewer=decision["reviewer"],
+        reviewed_at_utc=decision["reviewed_at_utc"],
+        arena_binding=arena,
+    )
+    _require_fit_only_palette_plan(
+        palette_plan, arena=arena, fit=fit, detection=detection
+    )
+    planned = {
+        "run_name": palette_plan.candidate_id,
+        "candidate_kind": PALETTE_CANDIDATE_KIND,
+        "candidate_record_sha256": palette_plan.candidate_record_sha256,
+    }
+    if planned != evidence["planned_palette_candidate"]:
+        raise GeometryReviewApprovalError(
+            "Planned Palette candidate changed after approval was frozen."
+        )
+    return palette_plan
+
+
 __all__ = [
+    "ACQUISITION_BASES",
+    "ACQUISITION_BASIS_COMPARED",
+    "ACQUISITION_BASIS_PALETTE_FIT_ONLY",
     "APPROVAL_CHOICES",
+    "APPROVAL_REQUEST_VARIANT_SCHEMA_VERSION",
     "APPROVAL_REQUEST_SCHEMA_ID",
+    "FIT_ONLY_CHOICE",
     "GeometryReviewApprovalError",
     "GeometryReviewApprovalRequest",
+    "SOURCE_LAYOUTS",
+    "SOURCE_LAYOUT_CLIPPED_VIDEO_COLLECTION",
+    "SOURCE_LAYOUT_SINGLE_VIDEO",
+    "acquisition_candidate_absence_proof",
     "build_geometry_review_approval_request",
     "detection_source_binding",
     "load_geometry_review_approval_request",
     "persist_geometry_review_approval_request",
+    "request_acquisition_basis",
+    "request_gate_margin_mm",
     "revalidate_geometry_review_approval_sources",
     "validate_geometry_review_approval_request",
     "verify_geometry_review_registry_precondition",

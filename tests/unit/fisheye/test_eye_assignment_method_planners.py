@@ -143,12 +143,23 @@ from fisheye.cluster.subject_masks import recording as recording_mod  # noqa: E4
 from fisheye.utils import plan_clipped_collection_subject_masks_bsub as collection_mod  # noqa: E402
 from fisheye.utils import run_subject_mask_batch_pipeline as pipeline_mod  # noqa: E402
 
-CLIPPED_FULL_GOLDEN = "269afc7cedf2f955cfb28bb9f4a577c9ee56a986b6c54c34610613409de2a243"
+# Baseline is the walkthrough branch at 6a7c62cf7 (no eye option), captured with
+# the same fingerprint function; it replaced the main-based value because that
+# branch's approved default-plan changes moved the baseline when the eye option
+# was merged onto it.
+CLIPPED_FULL_GOLDEN = "ee78b66c5511519ebd22c5518b7579ad846703be731e77ceb93ed6e7d41187c2"
 CLIPPED_DOWNSTREAM_GOLDEN = "baa0c7fc1ebf808cb6ee1c1830407f9487cdca3ec7f93943843e7235af46b00f"
 COLLECTION_PACKAGES_GOLDEN = "52c3ad551f25c90c7d77b98ea8e3446accce93b94d7fd6f96920edf1fd976e58"
 COLLECTION_DIRECT_GOLDEN = "c3c1ce321736e7af68867e35eacaa3f5cc82636a012ed6982b7429c7a9db1e98"
 PIPELINE_FINALIZE_GOLDEN = "4f11d6ec6672742260db0071b89d85df684faf75849aa2d678a22d63af9d355b"
-RECORDING_FINALIZATION_GOLDEN = "85125c81b3d831db884af2961ca77372af8daa456d2f1b60256d01b1b2ff5b99"
+# Baseline is the walkthrough branch at 6a7c62cf7 (no eye option), captured with
+# the same fingerprint function; it replaced the main-based value because that
+# branch's approved default-plan changes moved the baseline when the eye option
+# was merged onto it.  Re-captured at 3f94346e5 + successor-assignment change
+# (was ce1a1bcc...): the only argv difference is the assignment binding,
+# ``--assignment-keypoint-group refined_keypoints_runs --assignment-keypoints-run
+# refined_keypoints_exact`` -> ``keypoints_runs keypoints_coordinate_successor_exact``.
+RECORDING_FINALIZATION_GOLDEN = "b73561ffb04fe9e1438ef9c68343984d29949bbb9273e7861591403e321e513b"
 
 
 def _normalized(payload: object, tmp_path: Path) -> str:
@@ -279,7 +290,20 @@ def test_default_planner_outputs_are_unchanged(tmp_path, monkeypatch) -> None:
     }
 
 
-WHOLE_RECORDING_GOLDEN = "efad5a2de7e3cd91620bd84d373091b7b39734a2b53f44b97f610bea392b730d"
+# Baseline is the walkthrough branch at 6a7c62cf7 (no eye option), captured with
+# the same fingerprint function; it replaced the main-based value because that
+# branch's approved default-plan changes moved the baseline when the eye option
+# was merged onto it.  Re-captured at 3f94346e5 + successor-assignment change
+# (was b1f984a2...).  Structural diff, verified before updating: two added jobs
+# (keypoint_bundle_activation:target_0 after refine+mask_infer,
+# keypoint_coordinate_successor:target_0 after activation); mask_finalize's
+# upstream refine -> successor; its ``--refined-keypoint-run`` argv replaced by
+# ``--assignment-keypoint-group keypoints_runs --assignment-keypoints-run
+# keypoints_coordinate_successor_<label>`` and its assignment metadata to match;
+# the target's new ``keypoint_successor_run``/``keypoint_authority`` records and
+# job keys; the workflow's fragment list, submission order, fork/join contract
+# and new ``assignment_keypoint_source`` metadata.  Nothing else changed.
+WHOLE_RECORDING_GOLDEN = "3725eb50bcbb251d074e7088bdcd444aca1fd03bf9b1e16b7c6b37c97c2bb9b8"
 
 
 def _whole_recording_plan(tmp_path: Path, monkeypatch, **kwargs):
@@ -472,3 +496,95 @@ def test_batch_pipeline_recording_and_whole_recording_render_method(tmp_path, mo
     assert finalize.metadata["eye_assignment_method"] == COMPONENT_METHOD
     with pytest.raises(ValueError, match="mask_eye_assignment_method must be one of"):
         _whole_recording_plan(tmp_path / "w2", monkeypatch, mask_eye_assignment_method="nope")
+
+
+def _recording_finalization_argv(job) -> list[str]:
+    command = list(job.command)
+    module_index = command.index("fisheye.cluster.subject_masks.recording")
+    return command[module_index + 1 :]
+
+
+@pytest.mark.parametrize("method", [None, KEYPOINT_METHOD, COMPONENT_METHOD])
+def test_whole_recording_option_reaches_the_finalizer_through_recording_finalization(
+    tmp_path, monkeypatch, method
+) -> None:
+    """The planner renders the option into ``recording finalization`` only when
+    non-default, and that argv carries it through the batch pipeline to the
+    finalizer command; the default renders nothing at any hop."""
+
+    kwargs = {} if method is None else {"mask_eye_assignment_method": method}
+    whole = _whole_recording_plan(tmp_path, monkeypatch, **kwargs)
+    jobs = {job.job_key: job for job in whole.lsf_workflow.jobs}
+    finalize = jobs["mask_finalize:target_0"]
+    argv = _recording_finalization_argv(finalize)
+    assert argv[0] == "finalization"
+    expected = [COMPONENT_METHOD] if method == COMPONENT_METHOD else []
+    assert _method_args(argv) == expected
+    assert ("eye_assignment_method" in finalize.metadata) is bool(expected)
+    if expected:
+        assert finalize.metadata["eye_assignment_method"] == COMPONENT_METHOD
+
+    recording_args = recording_mod.build_parser().parse_args(argv)
+    assert recording_args.eye_assignment_method == (method or KEYPOINT_METHOD)
+    pipeline_argv = recording_mod._pipeline_args(recording_args, cache_manifest=None)
+    assert _method_args(pipeline_argv) == expected
+    pipeline_args = pipeline_mod._build_parser().parse_args(pipeline_argv)
+    assert pipeline_args.eye_assignment_method == (method or KEYPOINT_METHOD)
+    finalizer_cmd = pipeline_mod._finalization_command(
+        pipeline_args, _pipeline_plan(tmp_path / "pipeline")
+    )
+    assert "fisheye.refinement.finalize_subject_masks" in finalizer_cmd
+    assert _method_args(finalizer_cmd) == expected
+    from fisheye.refinement import finalize_subject_masks as finalizer_mod
+
+    module_index = finalizer_cmd.index("fisheye.refinement.finalize_subject_masks")
+    finalizer_args = finalizer_mod._build_parser().parse_args(
+        finalizer_cmd[module_index + 1 :]
+    )
+    assert finalizer_args.eye_assignment_method == (method or KEYPOINT_METHOD)
+
+
+@pytest.mark.parametrize("method", [None, COMPONENT_METHOD])
+def test_clipped_hybrid_keypoint_option_carries_eye_method_to_every_clip_package(
+    tmp_path, monkeypatch, method
+) -> None:
+    """Under --canonical-keypoints-from-hybrid-provider (with bundle activation)
+    every per-clip package finalizer gets the non-default method; the default
+    renders nothing; the hybrid and activation records stay intact."""
+
+    from tests.unit.fisheye.test_planned_direct_hybrid_terminal import _hybrid_plan
+
+    options = dict(
+        canonical_keypoints_from_hybrid_provider=True,
+        hybrid_crop_native_shape_hw=(384, 384),
+        activate_subject_mask_bundle=True,
+    )
+    if method is not None:
+        options["eye_assignment_method"] = method
+    _layout, plan = _hybrid_plan(tmp_path, monkeypatch, **options)
+    payload = plan.to_json()
+    package_commands: list[list[str]] = []
+
+    def collect(node) -> None:
+        if isinstance(node, list):
+            if node and all(isinstance(item, str) for item in node) and (
+                "fisheye.utils.finalize_subject_mask_clip_package" in node
+            ):
+                package_commands.append(node)
+                return
+            for item in node:
+                collect(item)
+        elif isinstance(node, dict):
+            for item in node.values():
+                collect(item)
+
+    collect(json.loads(json.dumps(plan.lsf_workflow.to_json(), default=str)))
+    assert package_commands
+    expected = [] if method is None else [COMPONENT_METHOD]
+    for command in package_commands:
+        assert _method_args(command) == expected
+    assert payload.get("eye_assignment_method") == method
+    hybrid = payload["canonical_keypoints_from_hybrid_provider"]
+    assert hybrid["enabled"] is True
+    assert hybrid["hybrid_crop_native_shape_hw"] == [384, 384]
+    assert payload["subject_mask_bundle_activation"]["enabled"] is True
