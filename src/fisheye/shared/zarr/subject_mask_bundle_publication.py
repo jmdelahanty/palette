@@ -1576,15 +1576,19 @@ def publish_subject_mask_bundle_candidate(
     }
 
 
-def _validate_live_bundle_envelope(archive: Path, *, bundle_id: str) -> tuple[
+def _validate_bundle_envelope_from_root(root: Any, *, bundle_id: str) -> tuple[
     dict[str, Any],
     dict[str, Mapping[str, Any]],
     dict[str, str],
     Mapping[str, Any],
-    Mapping[str, Any],
 ]:
-    archive_root_metadata = _strict_json(archive / "zarr.json")
-    root = open_zarr_root(archive, mode="r")
+    """Validate one bundle's manifest against its members on an open root.
+
+    Metadata only: the bundle manifest, its lifecycle attributes, and the
+    members' own run manifests.  Shared by the path-based validators below
+    and by the open-root authority resolver.
+    """
+
     bundle = root[f"{SUBJECT_MASK_BUNDLE_FAMILY}/{bundle_id}"]
     manifest = bundle.attrs.get(SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE)
     if not isinstance(manifest, Mapping):
@@ -1628,7 +1632,152 @@ def _validate_live_bundle_envelope(archive: Path, *, bundle_id: str) -> tuple[
         )
         if expected != members[role]:
             raise RuntimeError(f"Subject-mask bundle member changed for {role}.")
-    return dict(manifest), manifests, member_ids, members, archive_root_metadata
+    return dict(manifest), manifests, member_ids, members
+
+
+def _validate_live_bundle_envelope(archive: Path, *, bundle_id: str) -> tuple[
+    dict[str, Any],
+    dict[str, Mapping[str, Any]],
+    dict[str, str],
+    Mapping[str, Any],
+    Mapping[str, Any],
+]:
+    archive_root_metadata = _strict_json(archive / "zarr.json")
+    root = open_zarr_root(archive, mode="r")
+    manifest, manifests, member_ids, members = _validate_bundle_envelope_from_root(
+        root, bundle_id=bundle_id
+    )
+    return manifest, manifests, member_ids, members, archive_root_metadata
+
+
+_AUTHORITY_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "generation",
+        "bundle_id",
+        "bundle_path",
+        "bundle_manifest_digest",
+        "members",
+        "activated_at_utc",
+        "activation_owner_uuid",
+        "activation_policy",
+    }
+)
+
+
+class SubjectMaskBundleAuthorityError(ValueError):
+    """The root ``subject_mask_authority`` does not select one valid bundle."""
+
+
+def resolve_active_subject_mask_bundle_from_root(
+    root: Any,
+) -> dict[str, Any] | None:
+    """Resolve the committed root ``subject_mask_authority`` of an open root.
+
+    Registry reconciliation receives an already-open root, so this resolver
+    reads that group (members are indexed by ``family/run`` path, as on a
+    ``zarr.Group``) instead of reopening an archive path.  It
+    returns ``None`` when the root carries no authority and raises
+    :class:`SubjectMaskBundleAuthorityError` for any authority that is
+    present but does not validate; it never chooses another bundle.
+
+    The check is metadata-only and is the open-root part of the gates in this
+    module: the exact envelope :func:`activate_subject_mask_bundle` commits,
+    its generation, no activation lease, the bundle manifest and member
+    manifests through the same envelope validation as the path-based
+    validators, the envelope bound to that manifest, and the readiness flag
+    activation sets on the bundle and each member.  It does not replace
+    :func:`validate_subject_mask_bundle_admission`, which additionally proves
+    the members' sealed receipts and direct/consolidated declarations from the
+    archive path and remains the gate for consumers that read member arrays.
+    """
+
+    attrs = getattr(root, "attrs", {})
+    authority = attrs.get(SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR)
+    if authority is None:
+        return None
+    if SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR in attrs:
+        raise SubjectMaskBundleAuthorityError(
+            "A subject-mask bundle activation lease is present; a committed "
+            "authority generation is required."
+        )
+    if not isinstance(authority, Mapping) or set(authority) != _AUTHORITY_FIELDS:
+        raise SubjectMaskBundleAuthorityError(
+            "Subject-mask bundle authority fields are not exact."
+        )
+    generation = attrs.get(SUBJECT_MASK_BUNDLE_AUTHORITY_GENERATION_ATTR)
+    if (
+        authority.get("schema_id") != "palette.subject_mask.bundle_authority"
+        or authority.get("schema_version") != 1
+        or authority.get("activation_policy") != SUBJECT_MASK_BUNDLE_ACTIVATION_POLICY
+        or type(generation) is not int
+        or generation <= 0
+        or authority.get("generation") != generation
+    ):
+        raise SubjectMaskBundleAuthorityError(
+            "Subject-mask bundle authority schema or generation is invalid."
+        )
+    try:
+        bundle_id = _require_run_id(
+            str(authority.get("bundle_id") or ""), name="bundle_id"
+        )
+    except ValueError as exc:
+        raise SubjectMaskBundleAuthorityError(str(exc)) from exc
+    bundle_path = f"{SUBJECT_MASK_BUNDLE_FAMILY}/{bundle_id}"
+    if authority.get("bundle_path") != bundle_path:
+        raise SubjectMaskBundleAuthorityError(
+            "Subject-mask bundle authority path does not bind its bundle ID."
+        )
+    try:
+        manifest, _manifests, _member_ids, members = (
+            _validate_bundle_envelope_from_root(root, bundle_id=bundle_id)
+        )
+        bundle = root[bundle_path]
+        member_groups = {
+            role: root[str(member["run_path"])] for role, member in members.items()
+        }
+    except Exception as exc:
+        raise SubjectMaskBundleAuthorityError(
+            f"Active subject-mask bundle {bundle_id!r} does not validate: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if authority.get("bundle_manifest_digest") != manifest["payload_digest"]:
+        raise SubjectMaskBundleAuthorityError(
+            "Subject-mask bundle authority binds another bundle manifest."
+        )
+    declared = authority.get("members")
+    if not isinstance(declared, Mapping) or {
+        role: dict(member) if isinstance(member, Mapping) else member
+        for role, member in declared.items()
+    } != {role: dict(member) for role, member in members.items()}:
+        raise SubjectMaskBundleAuthorityError(
+            "Subject-mask bundle authority members differ from the bundle manifest."
+        )
+    for path, group in (
+        (bundle_path, bundle),
+        *((str(members[role]["run_path"]), member_groups[role]) for role in members),
+    ):
+        if group.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR) is not True:
+            raise SubjectMaskBundleAuthorityError(
+                f"Active subject-mask bundle readiness is incomplete for {path}."
+            )
+    return {
+        "authority": dict(authority),
+        "generation": generation,
+        "bundle_id": bundle_id,
+        "bundle_path": bundle_path,
+        "bundle_manifest_digest": str(manifest["payload_digest"]),
+        "bundle": bundle,
+        "members": {
+            role: {
+                "run_id": str(members[role]["run_id"]),
+                "run_path": str(members[role]["run_path"]),
+                "group": member_groups[role],
+            }
+            for role in members
+        },
+    }
 
 
 def _validate_live_bundle(
@@ -2013,9 +2162,11 @@ __all__ = [
     "SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_VERSION",
     "SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS",
     "SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR",
+    "SubjectMaskBundleAuthorityError",
     "activate_subject_mask_bundle",
     "build_subject_mask_bundle_manifest",
     "publish_subject_mask_bundle_candidate",
+    "resolve_active_subject_mask_bundle_from_root",
     "validate_subject_mask_bundle_admission",
     "validate_subject_mask_bundle_candidate",
     "validate_subject_mask_bundle_manifest",
