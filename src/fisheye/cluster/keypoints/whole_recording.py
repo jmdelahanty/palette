@@ -33,6 +33,20 @@ from fisheye.cluster.keypoints.common import (
     validate_registered_analysis_zarr,
     validate_registered_recording_dir,
 )
+from fisheye.cluster.keypoints.roi_cache import (
+    DEFAULT_ROI_CACHE_CLEANUP_RESOURCES,
+    DEFAULT_ROI_CACHE_CLEANUP_ROOT,
+    ROI_CACHE_BUILD_RECORD_KEY,
+    ROI_CACHE_POLICIES,
+    ROI_CACHE_POLICY_BUILD_MISSING,
+    ROI_CACHE_POLICY_EXISTING,
+    RoiCacheBuildOptions,
+    RoiCacheBuildPlan,
+    build_roi_cache_cleanup_job,
+    plan_missing_roi_cache_builds,
+    roi_cache_build_record,
+    write_roi_cache_contracts,
+)
 from fisheye.cluster.keypoints.tailcyclenet import (
     DEFAULT_TAILCYCLENET_FRAME_CHECK_COUNT,
     DEFAULT_TAILCYCLENET_MAX_RAM_GB,
@@ -239,6 +253,9 @@ class WholeRecordingWorkflowPlan:
     lsf_workflow: LsfWorkflow
     keypoint_producer: TailCycleNetProducerBinding | None = None
     deferred_registry_update: Mapping[str, Any] | None = None
+    # Present only under the ``build_missing`` cache policy: which caches this
+    # plan builds, which it found, and what its cleanup job (if any) may delete.
+    roi_cache_build: Mapping[str, Any] | None = None
 
     @property
     def candidate_validation_job_key(self) -> str:
@@ -304,6 +321,11 @@ class WholeRecordingWorkflowPlan:
             **(
                 {DEFERRED_REGISTRY_UPDATE_KEY: dict(self.deferred_registry_update)}
                 if self.deferred_registry_update is not None
+                else {}
+            ),
+            **(
+                {ROI_CACHE_BUILD_RECORD_KEY: dict(self.roi_cache_build)}
+                if self.roi_cache_build is not None
                 else {}
             ),
         }
@@ -486,6 +508,11 @@ def build_plan(
     registered_gate_requirement: str = "off",
     registered_gate_run: str | None = None,
     tailcyclenet: TailCycleNetProducerRequest | None = None,
+    roi_cache_policy: str = ROI_CACHE_POLICY_EXISTING,
+    roi_cache_build_options: RoiCacheBuildOptions | None = None,
+    cleanup_roi_caches: bool = False,
+    roi_cache_cleanup_allowed_root: Path = DEFAULT_ROI_CACHE_CLEANUP_ROOT,
+    roi_cache_cleanup_resources: LsfResources = DEFAULT_ROI_CACHE_CLEANUP_RESOURCES,
 ) -> WholeRecordingWorkflowPlan:
     """Plan prediction, finalization and candidate validation for each target.
 
@@ -494,7 +521,39 @@ def build_plan(
     ``progress_every_batches`` (except ``pose_schema`` and ``min_roi_size``)
     describe only the Ultralytics producer: all but the optional stride
     assertion are required for it and refused with ``tailcyclenet``.
+
+    Every target's flat ROI cache must exist unless ``roi_cache_policy`` is
+    ``build_missing``.  Then a cache build is planned, as the plan's first
+    job(s), for each target whose cache is missing; a cache that exists is used
+    as it is.  ``cleanup_roi_caches`` adds a last job, after the candidate
+    validation, that deletes the caches this plan built and no other.  A caller
+    that supplies its own ``cache_bindings`` and ``upstream_jobs`` owns those
+    caches and their cleanup.
     """
+
+    if roi_cache_policy not in ROI_CACHE_POLICIES:
+        raise ValueError(
+            f"roi_cache_policy must be one of {ROI_CACHE_POLICIES}; "
+            f"got {roi_cache_policy!r}."
+        )
+    if roi_cache_policy == ROI_CACHE_POLICY_EXISTING:
+        if cleanup_roi_caches:
+            raise ValueError(
+                "ROI-cache cleanup deletes only caches this plan builds; it needs "
+                f"roi_cache_policy={ROI_CACHE_POLICY_BUILD_MISSING!r}. A cache that "
+                "already exists is never deleted by this planner."
+            )
+        if roi_cache_build_options is not None:
+            raise ValueError(
+                "Cache build options were given, but the cache policy is "
+                f"{ROI_CACHE_POLICY_EXISTING!r}: no cache is built."
+            )
+    elif cache_bindings is not None or tuple(upstream_jobs):
+        raise ValueError(
+            f"roi_cache_policy={ROI_CACHE_POLICY_BUILD_MISSING!r} plans this "
+            "plan's own cache builds; it cannot be combined with caller-supplied "
+            "cache_bindings or upstream_jobs."
+        )
 
     ultralytics_only = {
         "model_set_id": model_set_id,
@@ -616,6 +675,22 @@ def build_plan(
     manifest_bytes = resolved_manifest.read_bytes()
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     targets = load_target_manifest(resolved_manifest)
+    cache_build: RoiCacheBuildPlan | None = None
+    if roi_cache_policy == ROI_CACHE_POLICY_BUILD_MISSING:
+        for target in targets:
+            _require_target_paths(target, require_cache_manifest=False)
+        cache_build = plan_missing_roi_cache_builds(
+            targets,
+            workflow_id=resolved_run_label,
+            repo=resolved_repo,
+            run_root=resolved_run_root,
+            min_roi_size=int(min_roi_size),
+            options=roi_cache_build_options or RoiCacheBuildOptions(),
+        )
+        # Only the caches this plan builds are supplied; a target whose cache
+        # exists is validated from its manifest below, as under ``existing``.
+        cache_bindings = dict(cache_build.built)
+        upstream_jobs = cache_build.jobs
     run_names = build_keypoint_run_names(resolved_run_label)
     jobs: list[LsfJob] = list(upstream_jobs)
     planned_targets: list[PlannedWholeRecordingTarget] = []
@@ -868,17 +943,16 @@ def build_plan(
         default="keypoint_registry_finalize",
         max_length=120,
     )
+    validation_report = (
+        resolved_run_root / "registry" / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
+    )
     finalizer_worker = (
         str(resolved_repo / "scripts" / "py"),
         "-m",
         "fisheye.cluster.keypoints.registry_finalize",
         str(resolved_run_root),
         "--output-json",
-        str(
-            resolved_run_root
-            / "registry"
-            / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
-        ),
+        str(validation_report),
     )
     finalizer_command = build_runtime_command(
         finalizer_worker,
@@ -897,13 +971,7 @@ def build_plan(
             "PALETTE_REPO": str(resolved_repo),
             "PALETTE_COMMIT": normalized_palette_commit,
         },
-        expected_output_templates=(
-            str(
-                resolved_run_root
-                / "registry"
-                / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
-            ),
-        ),
+        expected_output_templates=(str(validation_report),),
         python_launcher=(str(resolved_repo / "scripts" / "py"),),
     )
     refinement_job_keys = tuple(
@@ -929,6 +997,30 @@ def build_plan(
             },
         )
     )
+    roi_cache_build: dict[str, Any] | None = None
+    if cache_build is not None:
+        cleanup_job: LsfJob | None = None
+        if cleanup_roi_caches and cache_build.built:
+            # The deletion waits on the candidate validation, the plan's last
+            # check of its outputs, and lists only the caches built above.
+            cleanup_job = build_roi_cache_cleanup_job(
+                workflow_id=resolved_run_label,
+                repo=resolved_repo,
+                palette_commit=normalized_palette_commit,
+                run_root=resolved_run_root,
+                built=cache_build.built,
+                jobs=jobs,
+                gate_job_key=finalizer_job_key,
+                allowed_root=roi_cache_cleanup_allowed_root,
+                resources=roi_cache_cleanup_resources,
+            )
+            jobs.append(cleanup_job)
+        roi_cache_build = roi_cache_build_record(
+            cache_build,
+            cleanup_requested=bool(cleanup_roi_caches),
+            cleanup_job=cleanup_job,
+            validation_report_template=validation_report,
+        )
     workflow = LsfWorkflow(
         workflow_id=resolved_run_label,
         family="keypoints.whole_recording",
@@ -988,6 +1080,7 @@ def build_plan(
             ],
             omitted_job_keys=(),
         ),
+        roi_cache_build=roi_cache_build,
     )
 
 
@@ -1017,6 +1110,12 @@ def materialize_plan_bundle(plan: WholeRecordingWorkflowPlan) -> dict[str, Any]:
     plan.run_root.mkdir(parents=True, exist_ok=True)
     for name in ("logs", "progress", "status", "registry"):
         (plan.run_root / name).mkdir(parents=True, exist_ok=True)
+    if plan.roi_cache_build is not None:
+        names = ["cache", "cache_contracts"]
+        if plan.roi_cache_build["cleanup"] is not None:
+            names.append("cleanup")
+        for name in names:
+            (plan.run_root / name).mkdir(parents=True, exist_ok=True)
     plan_path = plan.run_root / "plan.json"
     payload = plan.to_json()
     if plan_path.exists():
@@ -1027,6 +1126,17 @@ def materialize_plan_bundle(plan: WholeRecordingWorkflowPlan) -> dict[str, Any]:
             )
     write_json_snapshot(plan_path, payload)
     write_json_snapshot(plan.run_root / "lsf_plan.json", plan.lsf_workflow.to_json())
+    if plan.roi_cache_build is not None:
+        # Each cache build job checks what it built against this contract.
+        built_target_ids = set(plan.roi_cache_build["built_target_ids"])
+        write_roi_cache_contracts(
+            plan.run_root,
+            {
+                target.target.target_id: target.cache
+                for target in plan.targets
+                if target.target.target_id in built_target_ids
+            },
+        )
     write_json_snapshot(
         plan.run_root / "targets.normalized.json",
         {
@@ -1101,8 +1211,35 @@ def _print_plan(plan: WholeRecordingWorkflowPlan) -> None:
             "  registry_rescan (workstation, after the run): "
             f"{shell_join(plan.deferred_registry_update['rescan_argv'])}"
         )
+    cache_record = plan.roi_cache_build
+    if cache_record is not None:
+        cleanup = cache_record["cleanup"]
+        print(
+            f"  roi_cache_policy: {cache_record['policy']} "
+            f"({len(cache_record['built_target_ids'])} to build, "
+            f"{len(cache_record['existing_target_ids'])} existing)"
+        )
+        print(
+            "  roi_cache_cleanup: "
+            + (
+                f"{cleanup['job_key']} deletes {len(cleanup['target_ids'])} built "
+                f"cache(s) under {cleanup['allowed_root']}"
+                if cleanup is not None
+                else "none"
+            )
+        )
     print()
     print("DAG")
+    if cache_record is not None:
+        for job_key in cache_record["build_job_keys"]:
+            print(
+                f"  {job_key} -> "
+                + ", ".join(
+                    target.prediction_job_key
+                    for target in plan.targets
+                    if target.cache.producer_job_key == job_key
+                )
+            )
     for target in plan.targets:
         print(
             f"  {target.prediction_job_key} -> {target.refinement_job_key} "
@@ -1113,6 +1250,11 @@ def _print_plan(plan: WholeRecordingWorkflowPlan) -> None:
         + ", ".join(target.refinement_job_key for target in plan.targets)
         + f" -> {plan.registry_finalizer_job_key}"
     )
+    if cache_record is not None and cache_record["cleanup"] is not None:
+        print(
+            f"  {cache_record['cleanup']['gated_on_job_key']} -> "
+            f"{cache_record['cleanup']['job_key']}"
+        )
     print()
     print("bsub command templates (no jobs submitted)")
     for job in plan.lsf_workflow.topological_jobs():
@@ -1318,6 +1460,86 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--finalizer-ncores", type=int, default=1)
     parser.add_argument("--finalizer-mem-gb", type=int, default=8)
     parser.add_argument("--finalizer-walltime", default="1:00")
+
+    # The cache options carry the combined planner's names and defaults.
+    cache_defaults = RoiCacheBuildOptions()
+    parser.add_argument(
+        "--roi-cache-policy",
+        choices=ROI_CACHE_POLICIES,
+        default=ROI_CACHE_POLICY_EXISTING,
+        help=(
+            "existing (default): every target's flat ROI cache must exist. "
+            "build_missing: prepend a cache build to the same DAG for each target "
+            "whose cache is missing; a cache that exists is used as it is. (The "
+            "combined planner's 'build' refuses a cache that exists; this does not.)"
+        ),
+    )
+    parser.add_argument(
+        "--cache-batch-size", type=int, default=cache_defaults.batch_size
+    )
+    parser.add_argument(
+        "--cache-decode-backend",
+        default=cache_defaults.decode_backend,
+        help=(
+            "Flat-cache pixel reader (default: auto). External full-frame videos "
+            "still fail closed unless the production PyNv decoder is available."
+        ),
+    )
+    parser.add_argument(
+        "--cache-roi-live-acceleration", default=cache_defaults.roi_live_acceleration
+    )
+    parser.add_argument(
+        "--cache-roi-live-gpu-chunk-frames",
+        type=int,
+        default=cache_defaults.roi_live_gpu_chunk_frames,
+    )
+    parser.add_argument("--cache-queue", default=cache_defaults.queue)
+    parser.add_argument("--cache-ncores", type=int, default=cache_defaults.ncores)
+    parser.add_argument("--cache-mem-gb", type=int, default=cache_defaults.mem_gb)
+    parser.add_argument("--cache-gpus", type=int, default=cache_defaults.gpus)
+    parser.add_argument("--cache-walltime", default=cache_defaults.walltime)
+    parser.add_argument(
+        "--cache-bundle-size",
+        type=int,
+        default=cache_defaults.bundle_size,
+        help=(
+            "Maximum independent external-video decoders sharing one L4 "
+            f"(default: {cache_defaults.bundle_size})."
+        ),
+    )
+    parser.add_argument(
+        "--cache-bundle-max-payload-gib",
+        type=float,
+        default=cache_defaults.bundle_max_payload_gib,
+        help=(
+            "Maximum expected flat-cache payload packed into one multi-recording "
+            "bundle; an individually larger recording remains a marked singleton "
+            "(default: 128 GiB)."
+        ),
+    )
+    parser.add_argument(
+        "--cache-gpu-resource",
+        default=cache_defaults.gpu_resource,
+        help=(
+            "Raw LSF GPU resource used by multi-decoder bundles. The default permits "
+            "the independent CUDA decoder processes validated on L4."
+        ),
+    )
+    parser.add_argument(
+        "--cleanup-roi-caches-after-success",
+        action="store_true",
+        help=(
+            "Submit a separate last job that removes the flat ROI caches this "
+            "plan built, after the candidate validation succeeds. Needs "
+            "--roi-cache-policy build_missing; a cache that already existed is "
+            "never removed."
+        ),
+    )
+    parser.add_argument(
+        "--roi-cache-cleanup-allowed-root",
+        type=Path,
+        default=DEFAULT_ROI_CACHE_CLEANUP_ROOT,
+    )
     parser.add_argument("--json", action="store_true")
     parser.add_argument(
         "--submit-host",
@@ -1483,6 +1705,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         registered_gate_requirement=args.registered_gate_requirement,
         registered_gate_run=args.registered_gate_run,
+        roi_cache_policy=args.roi_cache_policy,
+        roi_cache_build_options=(
+            RoiCacheBuildOptions(
+                batch_size=int(args.cache_batch_size),
+                decode_backend=args.cache_decode_backend,
+                roi_live_acceleration=args.cache_roi_live_acceleration,
+                roi_live_gpu_chunk_frames=int(args.cache_roi_live_gpu_chunk_frames),
+                queue=args.cache_queue,
+                ncores=int(args.cache_ncores),
+                mem_gb=int(args.cache_mem_gb),
+                gpus=int(args.cache_gpus),
+                walltime=args.cache_walltime,
+                bundle_size=int(args.cache_bundle_size),
+                bundle_max_payload_gib=float(args.cache_bundle_max_payload_gib),
+                gpu_resource=args.cache_gpu_resource,
+            )
+            if args.roi_cache_policy == ROI_CACHE_POLICY_BUILD_MISSING
+            else None
+        ),
+        cleanup_roi_caches=bool(args.cleanup_roi_caches_after_success),
+        roi_cache_cleanup_allowed_root=args.roi_cache_cleanup_allowed_root,
     )
     if args.apply:
         submit_host = str(args.submit_host or "").strip()
