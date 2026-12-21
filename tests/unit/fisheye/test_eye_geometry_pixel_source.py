@@ -1,0 +1,725 @@
+"""Verified CPU pixel reader for the eye-geometry stage.
+
+Every store here is a small real Zarr archive with real lossless videos
+(FFV1, yuv420p, so the decoded luma plane equals the written bytes) and real
+flat ROI caches.  Pixels go through ``CropImageSource`` exactly as in
+production; only the decoder is the CPU ``PyAvLumaFrameReader``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import zarr
+
+import fisheye.shared.crop_image_source as crop_mod
+import fisheye.shared.eye_geometry_pixel_source as pix_mod
+from fisheye.shared.eye_geometry_pixel_source import (
+    PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU,
+    PIXEL_SOURCE_FLAT_ROI_CACHE,
+    TRACE_RAW_RECEIPT_WORKERS,
+    TRACE_REFINED_IDENTITY,
+    TRACE_REFINED_RECEIPT_WORKERS,
+    TRACE_SHARD_RUN_PATHS_ATTR,
+    EyeGeometryPixelDigestMismatchError,
+    EyeGeometryPixelReader,
+    EyeGeometryPixelSourceError,
+    EyeGeometryPixelVerificationError,
+    PyAvLumaFrameReader,
+    resolve_refined_run_from_bundle,
+    roi_in_frame_mask,
+)
+from fisheye.shared.eye_geometry_run_contract import (
+    UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED,
+    UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
+)
+from fisheye.shared.flat_roi_cache import FlatRoiCacheArray
+from fisheye.shared.hybrid_crop_provider import HYBRID_CROP_RUN_SCHEMA_ID
+from fisheye.shared.roi_pixel_contract import (
+    SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
+    SOURCE_PIXELS_RAW_CAMERA_VIDEO,
+    orange_mono_pynvvc_luma_hybrid_pixel_contract,
+    orange_mono_pynvvc_luma_pixel_contract,
+)
+from fisheye.shared.subject_mask_attempt import build_subject_mask_scientific_identity
+from fisheye.shared.zarr.crop_consumer import build_crop_run_reference
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+ROI_H, ROI_W = 8, 12
+FRAME_H, FRAME_W = 20, 30
+CROP = "crop_hybrid_fixture"
+REFINED = "refined_fixture"
+FRAMES_PER_MEMBER = 20
+
+
+def _sha(array: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(array, dtype=np.uint8).tobytes()).hexdigest()
+
+
+def _write_ffv1(path: Path, frames: list[np.ndarray]) -> None:
+    import av
+
+    container = av.open(str(path), "w")
+    stream = container.add_stream("ffv1", rate=30)
+    stream.width, stream.height, stream.pix_fmt = ROI_W, ROI_H, "yuv420p"
+    chroma = np.full((ROI_H // 2, ROI_W), 128, np.uint8)
+    for luma in frames:
+        frame = av.VideoFrame.from_ndarray(np.concatenate([luma, chroma]), format="yuv420p")
+        for packet in stream.encode(frame):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+
+
+def _write_flat_cache(
+    directory: Path,
+    stem: str,
+    *,
+    pixels: np.ndarray,
+    archive: Path,
+    crop_group: Any,
+    contract: dict[str, Any],
+    reference: dict[str, Any] | None = None,
+) -> Path:
+    bin_path = directory / f"{stem}.flat_roi_cache.bin"
+    bin_path.write_bytes(np.ascontiguousarray(pixels, dtype=np.uint8).tobytes())
+    manifest_path = directory / f"{stem}.flat_roi_cache.json"
+    manifest = {
+        "schema": "palette_roi_cache_flat_bin_v1",
+        "layout": "flat_bin_v1",
+        "cache_complete": True,
+        "cache_key": stem,
+        "manifest_path": str(manifest_path),
+        "source": {
+            "archive_path": str(archive),
+            "crop_run_name": CROP,
+            "crop_run_reference": reference or build_crop_run_reference(crop_group, run_id=CROP),
+        },
+        "array": {
+            "bin_path": bin_path.name,
+            "dtype": "uint8",
+            "shape": list(pixels.shape),
+            "order": "C",
+            "total_bytes": int(pixels.size),
+            "sha256": _sha(pixels),
+        },
+        "builder": {"pixel_contract": contract, "pixel_contract_name": contract["name"]},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest_path
+
+
+def _reseal_flat_cache(manifest_path: Path, pixels: np.ndarray) -> None:
+    manifest = json.loads(manifest_path.read_text())
+    (manifest_path.parent / manifest["array"]["bin_path"]).write_bytes(pixels.tobytes())
+    manifest["array"]["sha256"] = _sha(pixels)
+    manifest_path.write_text(json.dumps(manifest))
+
+
+@dataclass
+class Store:
+    path: Path
+    root: Any
+    pixels: np.ndarray  # expected ROI pixels in crop-row order
+    origins: np.ndarray
+    keys: np.ndarray
+    supplemental_manifest: Path
+    shard_paths: list[str] = field(default_factory=list)
+    shard_bounds: list[tuple[int, int]] = field(default_factory=list)
+
+    def open(self, **kwargs: Any) -> EyeGeometryPixelReader:
+        kwargs.setdefault("refined_run_name", REFINED)
+        return EyeGeometryPixelReader.open(self.root, archive_path=self.path, **kwargs)
+
+
+def _origins(n: int) -> np.ndarray:
+    # Interior rows plus every frame edge and corner (frame 20 x 30, ROI 8 x 12).
+    special = [(-3, -2), (25, -4), (-5, 16), (24, 15), (10, -7), (-9, 6), (20, 14), (5, 5)]
+    rows = [special[i % len(special)] if i % 3 == 0 else (4 + i % 7, 3 + i % 5) for i in range(n)]
+    return np.asarray(rows, dtype=np.int32)
+
+
+def build_store(
+    tmp_path: Path,
+    *,
+    shard_sizes: tuple[int, ...] = (7, 6, 5),
+    multi_shard: bool = True,
+    record_digest: bool = True,
+    seed: int = 0,
+) -> Store:
+    rng = np.random.default_rng(seed)
+    n = sum(shard_sizes)
+    archive = tmp_path / "rec_analysis.zarr"
+    root = zarr.open_group(str(archive), mode="w")
+    origins = _origins(n)
+    in_frame = roi_in_frame_mask(origins, (ROI_H, ROI_W), (FRAME_H, FRAME_W))
+    keys = (np.arange(n, dtype=np.uint64) * np.uint64(7) + np.uint64(1001))
+
+    # Two acquisition crop-video members; rows 3 and 11 are hybrid supplemental rows.
+    kind = np.zeros(n, np.int8)
+    kind[[3, 11]] = 1
+    member = np.where(np.arange(n) < n // 2, 0, 1).astype(np.int32)
+    video_frame = np.full(n, -1, np.int64)
+    supplemental_row = np.full(n, -1, np.int64)
+    frames = [rng.integers(1, 256, (FRAMES_PER_MEMBER, ROI_H, ROI_W), dtype=np.uint8) for _ in range(2)]
+    pixels = np.zeros((n, ROI_H, ROI_W), np.uint8)
+    supplemental_pixels = []
+    counters = [0, 0]
+    for row in range(n):
+        if kind[row]:
+            supplemental_row[row] = len(supplemental_pixels)
+            value = rng.integers(1, 256, (ROI_H, ROI_W), dtype=np.uint8) * in_frame[row]
+            supplemental_pixels.append(value)
+            pixels[row] = value
+            continue
+        m = int(member[row])
+        video_frame[row] = counters[m]
+        frames[m][counters[m]] *= in_frame[row]  # zero padding outside the frame
+        pixels[row] = frames[m][counters[m]]
+        counters[m] += 2  # skip a frame: crop-video frames need not be consecutive
+    members = []
+    for m in range(2):
+        video = tmp_path / f"clip_{m}_crop.mkv"
+        _write_ffv1(video, list(frames[m]))
+        members.append(
+            {
+                "member_index": m,
+                "crop_video": {
+                    "path": str(video),
+                    "size_bytes": video.stat().st_size,
+                    "mtime_ns": video.stat().st_mtime_ns,
+                },
+            }
+        )
+
+    crop = root.require_group(f"crop_runs/{CROP}")
+    authority = {"authority": "fixture", "height": FRAME_H, "width": FRAME_W}
+    record = {
+        "schema_id": "palette.roi_pixel_provider_record.v1",
+        "schema_version": 1,
+        "crop_run": CROP,
+        "frame_shape_authority": authority,
+        "frame_shape": [FRAME_H, FRAME_W],
+    }
+    crop.attrs.update(
+        {
+            "schema_id": HYBRID_CROP_RUN_SCHEMA_ID,
+            "crop_storage_mode": "geometry_only",
+            "source_pixels": SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
+            "roi_pixel_provider": SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
+            "roi_pixel_contract": orange_mono_pynvvc_luma_hybrid_pixel_contract(),
+            "roi_size": [ROI_H, ROI_W],
+            "source_media_profile": "rolling_clip_collection_v1",
+            "source_media_members": members,
+            "provider_record": record,
+            "provider_record_sha256": canonical_json_sha256(record),
+            "source_full_frame_shape_authority": authority,
+            "crop_signature": "fixture-signature",
+            "crop_revision": 1,
+        }
+    )
+    for name, values in {
+        "instance_key": keys,
+        "frame_indices": np.arange(n, dtype=np.int64),
+        "roi_coordinates_full": origins,
+        "source_crop_video_frame_indices": video_frame,
+        "source_crop_video_member_indices": member,
+        "source_pixel_kind_codes": kind,
+        "supplemental_cache_row_indices": supplemental_row,
+    }.items():
+        crop.create_array(name, data=values)
+    supplemental_manifest = _write_flat_cache(
+        tmp_path,
+        "supplemental",
+        pixels=np.stack(supplemental_pixels),
+        archive=archive,
+        crop_group=crop,
+        contract=orange_mono_pynvvc_luma_pixel_contract(source_pixels=SOURCE_PIXELS_RAW_CAMERA_VIDEO),
+    )
+    crop.attrs["supplemental_roi_cache_manifest"] = str(supplemental_manifest)
+
+    sizes = shard_sizes if multi_shard else (n,)
+    bounds, start = [], 0
+    for size in sizes:
+        bounds.append((start, start + size))
+        start += size
+    store = Store(archive, root, pixels, origins, keys, supplemental_manifest)
+    workers = []
+    for index, (lo, hi) in enumerate(bounds):
+        path = f"subject_mask_shard_runs/shard_{index:02d}"
+        identity = _write_shard(root, path, lo, hi, store, record_digest=record_digest)
+        store.shard_paths.append(path)
+        store.shard_bounds.append((lo, hi))
+        workers.append((lo, hi, path, identity))
+    _write_refined(root, archive, store, workers, multi_shard=multi_shard)
+    return store
+
+
+def _write_shard(root: Any, path: str, lo: int, hi: int, store: Store, *, record_digest: bool) -> dict:
+    shard = root.require_group(path)
+    shard.create_array("instance_key", data=store.keys[lo:hi])
+    shard.create_array("source_crop_row_ids", data=np.arange(lo, hi, dtype=np.int64))
+    digest = _sha(store.pixels[lo:hi])
+    pixels: dict[str, Any] = {
+        "decoded_shape": [hi - lo, ROI_H, ROI_W],
+        "pixel_contract": orange_mono_pynvvc_luma_hybrid_pixel_contract(),
+    }
+    if record_digest:
+        pixels["decoded_pixels_sha256"] = digest
+    identity = build_subject_mask_scientific_identity(
+        stage_kind="raw_subject_mask",
+        model={"role": "fixture"},
+        crop={"run_id": CROP},
+        pixels=pixels,
+        row_identity={"row_count": hi - lo},
+        inference_contract={"segmenter": "fixture"},
+        schema_version=1,
+    )
+    shard.attrs.update({"subject_mask_scientific_identity": identity, "source_crop_run": CROP})
+    if record_digest:
+        shard.attrs["source_roi_pixels_sha256"] = digest
+    return identity
+
+
+def _refined_identity(path: str, digest: str) -> dict:
+    return build_subject_mask_scientific_identity(
+        stage_kind="refined_subject_mask",
+        model={"role": "deterministic_refinement_policy"},
+        crop={"run_id": CROP},
+        pixels={"source_input_binding": {"run_path": path, "scientific_identity_digest": digest}},
+        row_identity={},
+        inference_contract={"method": "fixture"},
+        schema_version=1,
+    )
+
+
+def _write_refined(root: Any, archive: Path, store: Store, workers: list, *, multi_shard: bool) -> None:
+    n = store.keys.size
+    refined = root.require_group(f"refined_subject_masks_runs/{REFINED}")
+    xywh = np.column_stack([store.origins, np.tile([ROI_W, ROI_H], (n, 1))]).astype(np.float32)
+    refined.create_array("instance_key", data=store.keys)
+    refined.create_array("source_crop_row_ids", data=np.arange(n, dtype=np.int64))
+    refined.create_array("source_crop_xywh", data=xywh)
+    refined.create_array("masks_roi", shape=(n, 4, ROI_H, ROI_W), dtype="uint8", chunks=(n, 4, ROI_H, ROI_W))
+    if not multi_shard:
+        lo, hi, path, identity = workers[0]
+        refined.attrs["subject_mask_scientific_identity"] = _refined_identity(path, identity["digest"])
+        return
+    receipt_workers = [
+        {
+            "global_row_interval": {"start_row": lo, "stop_row": hi},
+            "run_path": f"refined_subject_masks_runs/{REFINED}",
+            "scientific_identity": _refined_identity(path, identity["digest"]),
+        }
+        for lo, hi, path, identity in workers
+    ]
+    _bind_receipt(archive, refined, f"refined_subject_masks_runs/{REFINED}", receipt_workers)
+
+
+def _bind_receipt(archive: Path, group: Any, run_path: str, workers: list) -> None:
+    receipt_payload = {
+        "semantic_coverage": {"unit_count": 1},
+        "arrays": {},
+        "producer_evidence": {"workers": workers},
+    }
+    receipt = {"payload": receipt_payload, "payload_digest": canonical_json_sha256(receipt_payload)}
+    relative = f"{run_path}/source_validation_receipt.json"
+    data = json.dumps(receipt).encode()
+    (archive / relative).write_bytes(data)
+    payload = {
+        "source": {
+            "validation_receipt": {
+                "schema_id": "palette.subject_mask.source_validation_receipt",
+                "schema_version": 2,
+                "payload_digest": receipt["payload_digest"],
+                "relative_path": relative,
+                "document_sha256": hashlib.sha256(data).hexdigest(),
+                "storage": "strict_json_sidecar_v1",
+                "semantic_unit_count": 1,
+                "array_count": 0,
+            }
+        }
+    }
+    group.attrs["run_manifest"] = {"payload": payload, "payload_digest": canonical_json_sha256(payload)}
+
+
+def _serve_all(reader: EyeGeometryPixelReader, block: int = 5) -> np.ndarray:
+    return np.concatenate([part.pixels for part in reader.iter_blocks(0, reader.row_count, block)])
+
+
+# ---------------------------------------------------------------------------
+# Digests reproduce inference's
+# ---------------------------------------------------------------------------
+
+
+def test_whole_recording_unit_reproduces_recorded_digest(tmp_path: Path) -> None:
+    store = build_store(tmp_path, multi_shard=False)
+    with store.open() as reader:
+        assert reader.pixel_source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU
+        assert [s.trace for s in reader.scopes] == [TRACE_REFINED_IDENTITY]
+        served = _serve_all(reader, block=4)
+        np.testing.assert_array_equal(served, store.pixels)
+        assert reader.padding_nonzero_rows == 0
+        result = reader.result()
+        binding = reader.pixel_source_binding()
+    assert result.unverified_reason is None
+    assert result.comparisons == (
+        {
+            "row_start": 0,
+            "row_stop": 18,
+            "mask_run_path": store.shard_paths[0],
+            "mask_run_recorded_pixels_sha256": _sha(store.pixels),
+            "consumed_pixels_sha256": _sha(store.pixels),
+        },
+    )
+    assert binding["pixels_verified"] is True
+    assert binding["pixel_contract_name"] == "orange_mono_pynvvc_luma_hybrid_uint8_v1"
+    assert binding["crop_run_reference"]["run_id"] == CROP
+
+
+def test_multi_shard_refined_run_maps_onto_per_shard_digests(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    with store.open() as reader:
+        assert [(s.row_start, s.row_stop) for s in reader.scopes] == store.shard_bounds
+        assert {s.trace for s in reader.scopes} == {TRACE_REFINED_RECEIPT_WORKERS}
+        served = _serve_all(reader, block=5)  # blocks straddle every shard boundary
+        comparisons = reader.result().comparisons
+        binding = reader.pixel_source_binding()
+    np.testing.assert_array_equal(served, store.pixels)
+    assert [c["mask_run_path"] for c in comparisons] == store.shard_paths
+    for comparison, (lo, hi) in zip(comparisons, store.shard_bounds):
+        assert comparison["consumed_pixels_sha256"] == _sha(store.pixels[lo:hi])
+        assert comparison["consumed_pixels_sha256"] == comparison["mask_run_recorded_pixels_sha256"]
+    assert binding["pixels_verified"] is True
+
+
+def test_assembled_raw_run_without_digest_expands_to_its_receipt_workers(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(10, 8))
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    raw = store.root.require_group("subject_mask_runs/assembled")
+    workers = [
+        {
+            "global_row_interval": {"start_row": lo, "stop_row": hi},
+            "run_path": path,
+            "scientific_identity": dict(store.root[path].attrs["subject_mask_scientific_identity"]),
+        }
+        for (lo, hi), path in zip(store.shard_bounds, store.shard_paths)
+    ]
+    _bind_receipt(store.path, raw, "subject_mask_runs/assembled", workers)
+    del refined.attrs["run_manifest"]
+    refined.attrs["source_subject_mask_run"] = "assembled"
+    with store.open() as reader:
+        assert {s.trace for s in reader.scopes} == {TRACE_RAW_RECEIPT_WORKERS}
+        _serve_all(reader)
+        assert reader.result().unverified_reason is None
+
+
+# ---------------------------------------------------------------------------
+# Flat ROI cache path and its refusals
+# ---------------------------------------------------------------------------
+
+
+def _main_cache(store: Store, tmp_path: Path, **kwargs: Any) -> Path:
+    return _write_flat_cache(
+        tmp_path,
+        "main",
+        pixels=store.pixels,
+        archive=store.path,
+        crop_group=store.root[f"crop_runs/{CROP}"],
+        contract=orange_mono_pynvvc_luma_hybrid_pixel_contract(),
+        **kwargs,
+    )
+
+
+def test_flat_cache_is_preferred_and_reads_only_requested_rows(tmp_path: Path, monkeypatch) -> None:
+    store = build_store(tmp_path)
+    manifest = _main_cache(store, tmp_path)
+    requested: list[np.ndarray] = []
+    original = FlatRoiCacheArray.__getitem__
+
+    def spy(self, key):  # noqa: ANN001
+        requested.append(np.asarray(key).copy())
+        return original(self, key)
+
+    monkeypatch.setattr(FlatRoiCacheArray, "__getitem__", spy)
+    with store.open(flat_roi_cache_manifests=[manifest]) as reader:
+        assert reader.pixel_source_kind == PIXEL_SOURCE_FLAT_ROI_CACHE
+        assert reader.describe()["flat_roi_cache_payload_verification"]["sha256"] == _sha(store.pixels)
+        part = reader.read_rows(0, 7)
+        np.testing.assert_array_equal(requested[-1], np.arange(0, 7))
+        np.testing.assert_array_equal(part.pixels, store.pixels[:7])
+        np.testing.assert_array_equal(np.concatenate(requested), np.arange(0, 7))
+
+
+def test_inference_cache_is_discovered_from_the_mask_run(tmp_path: Path) -> None:
+    store = build_store(tmp_path, multi_shard=False)
+    manifest = _main_cache(store, tmp_path)
+    store.root[store.shard_paths[0]].attrs["source_roi_cache_canonical_path"] = str(manifest)
+    with store.open() as reader:
+        assert reader.pixel_source_kind == PIXEL_SOURCE_FLAT_ROI_CACHE
+        _serve_all(reader)
+        assert reader.result().unverified_reason is None
+
+
+def test_tampered_flat_cache_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    manifest = _main_cache(store, tmp_path)
+    payload = manifest.parent / "main.flat_roi_cache.bin"
+    data = bytearray(payload.read_bytes())
+    data[100] ^= 0x01
+    payload.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        store.open(flat_roi_cache_manifests=[manifest])
+
+
+def test_flat_cache_of_a_different_crop_run_identity_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    reference = dict(build_crop_run_reference(store.root[f"crop_runs/{CROP}"], run_id=CROP))
+    reference["crop_revision"] = 2
+    manifest = _main_cache(store, tmp_path, reference=reference)
+    with pytest.raises(EyeGeometryPixelSourceError, match="crop run reference"):
+        store.open(flat_roi_cache_manifests=[manifest])
+
+
+def test_explicit_flat_cache_of_another_crop_run_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    manifest = _main_cache(store, tmp_path)
+    document = json.loads(manifest.read_text())
+    document["source"]["crop_run_name"] = "crop_other"
+    manifest.write_text(json.dumps(document))
+    with pytest.raises(EyeGeometryPixelSourceError, match="not the pixel crop"):
+        store.open(flat_roi_cache_manifests=[manifest])
+
+
+def test_flat_cache_of_another_archive_is_refused_by_the_existing_check(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    manifest = _main_cache(store, tmp_path)
+    document = json.loads(manifest.read_text())
+    document["source"]["archive_path"] = str(tmp_path / "other_analysis.zarr")
+    manifest.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="archive mismatch"):
+        store.open(flat_roi_cache_manifests=[manifest])
+
+
+# ---------------------------------------------------------------------------
+# Verification failures
+# ---------------------------------------------------------------------------
+
+
+def test_one_pixel_change_raises_digest_mismatch(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    manifest = _main_cache(store, tmp_path)
+    changed = store.pixels.copy()
+    changed[8, 4, 5] ^= 0x01  # shard 1 (rows 7-13); re-sealed, so the cache itself is "valid"
+    _reseal_flat_cache(manifest, changed)
+    with store.open(flat_roi_cache_manifests=[manifest]) as reader:
+        reader.read_rows(0, 7)
+        reader.read_rows(7, 10)
+        with pytest.raises(EyeGeometryPixelDigestMismatchError, match="shard_01"):
+            reader.read_rows(10, 13)
+        with pytest.raises(EyeGeometryPixelVerificationError, match="digest mismatch"):
+            reader.result()
+
+
+def test_rows_out_of_order_twice_or_with_gaps_fail_loudly(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    with store.open() as reader:
+        reader.read_rows(0, 3)
+        with pytest.raises(EyeGeometryPixelVerificationError, match="gap"):
+            reader.read_rows(4, 6)
+    with store.open() as reader:
+        reader.read_rows(0, 3)
+        with pytest.raises(EyeGeometryPixelVerificationError, match="out of order or twice"):
+            reader.read_rows(2, 5)
+    with store.open() as reader:
+        reader.read_rows(0, 7)  # completes shard 0
+        with pytest.raises(EyeGeometryPixelVerificationError, match="again after the scope completed"):
+            reader.read_rows(6, 8)
+    with store.open() as reader:
+        reader.read_rows(0, 5)
+        with pytest.raises(EyeGeometryPixelVerificationError, match="only 5/7 rows served"):
+            reader.result()
+
+
+def test_block_size_is_bounded(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    with store.open(max_block_rows=4) as reader:
+        with pytest.raises(ValueError, match="max_block_rows"):
+            reader.read_rows(0, 5)
+
+
+# ---------------------------------------------------------------------------
+# Unverified and unavailable paths
+# ---------------------------------------------------------------------------
+
+
+def test_mask_runs_without_digest_are_read_but_labelled_unverified(tmp_path: Path) -> None:
+    store = build_store(tmp_path, record_digest=False)
+    with store.open() as reader:
+        np.testing.assert_array_equal(_serve_all(reader), store.pixels)
+        result = reader.result()
+        binding = reader.pixel_source_binding()
+    assert result.unverified_reason == UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST
+    assert all(c["mask_run_recorded_pixels_sha256"] is None for c in result.comparisons)
+    assert binding["pixels_verified"] is False
+
+
+def test_pre_digest_mask_runs_are_traced_by_shard_list_and_labelled_unverified(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5), record_digest=False)
+    for path in store.shard_paths:
+        del store.root[path].attrs["subject_mask_scientific_identity"]
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    del refined.attrs["run_manifest"]
+    refined.attrs["source_subject_mask_shard_run_paths"] = list(reversed(store.shard_paths))
+    with store.open() as reader:
+        assert [(s.row_start, s.row_stop) for s in reader.scopes] == store.shard_bounds
+        assert {s.trace for s in reader.scopes} == {TRACE_SHARD_RUN_PATHS_ATTR}
+        np.testing.assert_array_equal(_serve_all(reader), store.pixels)
+        assert reader.result().unverified_reason == UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST
+
+
+def test_untraceable_digest_scope_is_labelled_not_traced(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    shard = store.root[store.shard_paths[1]]
+    shard["instance_key"][...] = store.keys[7:13][::-1]
+    with store.open() as reader:
+        scope = reader.scopes[1]
+        assert scope.traced is False and scope.recorded_pixels_sha256 is None
+        assert "instance_key" in scope.trace_detail
+        _serve_all(reader)
+        result = reader.result()
+    assert result.unverified_reason == UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED
+    assert result.comparisons[0]["mask_run_recorded_pixels_sha256"] is not None
+
+
+def test_wrong_bound_mask_identity_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path, multi_shard=False)
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    refined.attrs["subject_mask_scientific_identity"] = _refined_identity(store.shard_paths[0], "0" * 64)
+    with pytest.raises(EyeGeometryPixelSourceError, match="not the bound source"):
+        store.open()
+
+
+def test_missing_supplemental_cache_reports_rows_unavailable(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    store.supplemental_manifest.unlink()
+    with store.open() as reader:
+        assert reader.pixel_source_kind == "unavailable"
+        assert not reader.row_availability(0, 18).any()
+        part = reader.read_rows(0, 4)
+        assert not part.available.any()
+        assert part.unavailable_reason[0].startswith("pixel_source_open_failed")
+        assert not part.pixels.any()
+        np.testing.assert_array_equal(part.in_frame, roi_in_frame_mask(store.origins[:4], (ROI_H, ROI_W), (FRAME_H, FRAME_W)))
+        with pytest.raises(EyeGeometryPixelVerificationError, match="unavailable"):
+            reader.result()
+
+
+def test_crop_without_acquisition_video_is_unavailable_not_decoded(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    del store.root[f"crop_runs/{CROP}"]["source_crop_video_frame_indices"]
+    with store.open() as reader:
+        assert reader.unavailable_reason == "pixel_source_requires_full_frame_gpu_decode"
+        assert not reader.read_rows(0, 2).available.any()
+
+
+def test_tampered_supplemental_cache_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    manifest = json.loads(store.supplemental_manifest.read_text())
+    payload = store.supplemental_manifest.parent / manifest["array"]["bin_path"]
+    payload.write_bytes(bytes([b ^ 1 for b in payload.read_bytes()]))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        store.open()
+
+
+def test_placement_disagreement_with_refined_run_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    xywh = np.asarray(refined["source_crop_xywh"][:])
+    xywh[2, 0] += 1
+    refined["source_crop_xywh"][...] = xywh
+    with store.open() as reader:
+        with pytest.raises(EyeGeometryPixelSourceError, match="placement"):
+            reader.read_rows(0, 3)
+
+
+def test_bundle_resolves_its_refined_member(tmp_path: Path, monkeypatch) -> None:
+    store = build_store(tmp_path, multi_shard=False)
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    refined.attrs["run_manifest"] = {"payload": {}, "payload_digest": "a" * 64}
+    bundle = store.root.require_group("subject_mask_bundle_runs/bundle_fixture")
+    bundle.attrs["run_manifest"] = {
+        "payload": {
+            "members": {
+                "refined": {
+                    "run_path": f"refined_subject_masks_runs/{REFINED}",
+                    "manifest_payload_digest": "a" * 64,
+                }
+            }
+        }
+    }
+    monkeypatch.setattr(pix_mod, "validate_subject_mask_bundle_manifest", lambda _m: ())
+    assert resolve_refined_run_from_bundle(store.root, "bundle_fixture") == REFINED
+    refined.attrs["run_manifest"] = {"payload": {}, "payload_digest": "b" * 64}
+    with pytest.raises(EyeGeometryPixelSourceError, match="differs"):
+        resolve_refined_run_from_bundle(store.root, "bundle_fixture")
+
+
+# ---------------------------------------------------------------------------
+# in_frame and the CPU luma reader
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [(0, 0), (-1, 0), (0, -1), (-1, -1), (2, 1), (1, 2), (2, 2), (-1, 2), (2, -1), (-5, -5), (4, 4)],
+    ids=["inside", "left", "top", "top_left", "right", "bottom", "bottom_right", "bottom_left", "top_right", "off_tl", "off_br"],
+)
+def test_in_frame_matches_the_zero_padding_convention(origin: tuple[int, int]) -> None:
+    frame = np.full((4, 5), 255, np.uint8)  # frame 4 high x 5 wide, ROI 3 x 4
+    padded = crop_mod._crop_from_top_left(frame, origin, (3, 4))
+    mask = roi_in_frame_mask(np.asarray([origin]), (3, 4), (4, 5))[0]
+    np.testing.assert_array_equal(mask, padded == 255)
+
+
+def test_in_frame_explicit_edges() -> None:
+    mask = roi_in_frame_mask(np.asarray([[-1, -2], [3, 2]]), (3, 4), (4, 5))
+    np.testing.assert_array_equal(
+        mask[0], [[False] * 4, [False] * 4, [False, True, True, True]]
+    )
+    np.testing.assert_array_equal(
+        mask[1], [[True, True, False, False], [True, True, False, False], [False] * 4]
+    )
+
+
+def test_pyav_luma_reader_returns_stored_luma_and_rewinds(tmp_path: Path) -> None:
+    rng = np.random.default_rng(3)
+    frames = [rng.integers(0, 256, (ROI_H, ROI_W), dtype=np.uint8) for _ in range(5)]
+    video = tmp_path / "luma.mkv"
+    _write_ffv1(video, frames)
+    reader = PyAvLumaFrameReader(video)
+    np.testing.assert_array_equal(reader.read_frame(3), frames[3])
+    np.testing.assert_array_equal(reader.read_frame(4), frames[4])
+    np.testing.assert_array_equal(reader.read_frame(1), frames[1])  # rewinds
+    assert reader.frames_decoded == 4 + 1 + 2
+    with pytest.raises(RuntimeError, match="ended before frame 9"):
+        reader.read_frame(9)
+    reader.close()
+
+
+def test_reader_never_opens_a_gpu_decoder(tmp_path: Path, monkeypatch) -> None:
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("GPU decoder constructed")
+
+    monkeypatch.setattr(crop_mod, "PynvvcLumaRgbReader", refuse)
+    store = build_store(tmp_path)
+    with store.open() as reader:
+        _serve_all(reader)
+        assert reader.result().unverified_reason is None
