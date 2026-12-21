@@ -28,6 +28,11 @@ def _make_target(tmp_path: Path, name: str) -> dict[str, str]:
     recording_dir = tmp_path / "recordings" / name
     zarr_path = recording_dir / "zarr" / f"{name}_analysis.zarr"
     zarr_path.mkdir(parents=True, exist_ok=True)
+    # The analysis planner reads the root keypoint bundle authority (none here).
+    _write_json(
+        zarr_path / "zarr.json",
+        {"zarr_format": 3, "node_type": "group", "attributes": {}},
+    )
     crop_path = zarr_path / "crop_runs" / "crop_001"
     _write_json(
         crop_path / "zarr.json",
@@ -542,9 +547,16 @@ def test_whole_recording_analysis_plan_forks_inference_and_joins_finalization(
     assert jobs["refine:target_0"].dependency.upstream_job_keys == (
         "predict:target_0",
     )
+    assert jobs["keypoint_bundle_activation:target_0"].dependency.upstream_job_keys == (
+        "refine:target_0",
+        "mask_infer:target_0",
+    )
+    assert jobs[
+        "keypoint_coordinate_successor:target_0"
+    ].dependency.upstream_job_keys == ("keypoint_bundle_activation:target_0",)
     assert jobs["mask_finalize:target_0"].dependency.upstream_job_keys == (
         "mask_infer:target_0",
-        "refine:target_0",
+        "keypoint_coordinate_successor:target_0",
     )
     assert jobs["mask_publish:target_0"].dependency.upstream_job_keys == (
         "mask_finalize:target_0",
@@ -553,28 +565,27 @@ def test_whole_recording_analysis_plan_forks_inference_and_joins_finalization(
         "mask_publish:target_0",
         "mask_publish:target_1",
     )
-    assert jobs["registry_finalize"].dependency.upstream_job_keys == (
-        "analysis_validate",
+    # No registry job: the registry has one writer, on the workstation.
+    assert "registry_finalize" not in jobs
+    assert not any("registry_finalize" in str(part) for job in jobs.values() for part in job.command)
+    assert plan.to_json()["deferred_registry_update"]["status"] == (
+        "deferred_to_workstation_rescan"
     )
     assert jobs["roi_cache_cleanup"].dependency.upstream_job_keys == (
-        "registry_finalize",
+        "analysis_validate",
     )
     assert plan.roi_cache_cleanup_job_key == "roi_cache_cleanup"
     assert "fisheye.cluster.whole_recording_analysis_cache_cleanup" in (
         jobs["roi_cache_cleanup"].command
     )
     assert jobs["roi_cache_cleanup"].metadata["destructive_cleanup"] is True
-    assert [job.job_key for job in plan.lsf_workflow.topological_jobs()][-3:] == [
+    assert [job.job_key for job in plan.lsf_workflow.topological_jobs()][-2:] == [
         "analysis_validate",
-        "registry_finalize",
         "roi_cache_cleanup",
     ]
     assert plan.analysis_validation_job_key == "analysis_validate"
     assert "fisheye.cluster.whole_recording_analysis_validate" in (
         jobs["analysis_validate"].command
-    )
-    assert "fisheye.cluster.whole_recording_analysis_registry_finalize" in (
-        jobs["registry_finalize"].command
     )
 
     inference_command = jobs["mask_infer:target_0"].command
@@ -649,10 +660,13 @@ def test_whole_recording_analysis_plan_forks_inference_and_joins_finalization(
         "/scratch/__PALETTE_LSF_USER__/__PALETTE_LSF_JOBID__/"
         "subject_mask_output_staging"
     ]
-    exact_index = finalization_command.index("--refined-keypoint-run") + 1
+    assert "--refined-keypoint-run" not in finalization_command
+    group_index = finalization_command.index("--assignment-keypoint-group") + 1
+    assert finalization_command[group_index] == "keypoints_runs"
+    exact_index = finalization_command.index("--assignment-keypoints-run") + 1
     assert (
         finalization_command[exact_index]
-        == "refined_keypoints_goodcopbadcop_20260710"
+        == "keypoints_coordinate_successor_goodcopbadcop_20260710"
     )
     assert all("latest" not in argument for argument in finalization_command)
     assert jobs["mask_finalize:target_0"].metadata[
@@ -706,9 +720,16 @@ def test_whole_recording_analysis_composes_cache_builds_into_both_inference_bran
     assert jobs["refine:target_0"].dependency.upstream_job_keys == (
         "predict:target_0",
     )
+    assert jobs["keypoint_bundle_activation:target_0"].dependency.upstream_job_keys == (
+        "refine:target_0",
+        "mask_infer:target_0",
+    )
+    assert jobs[
+        "keypoint_coordinate_successor:target_0"
+    ].dependency.upstream_job_keys == ("keypoint_bundle_activation:target_0",)
     assert jobs["mask_finalize:target_0"].dependency.upstream_job_keys == (
         "mask_infer:target_0",
-        "refine:target_0",
+        "keypoint_coordinate_successor:target_0",
     )
     assert jobs["mask_publish:target_0"].dependency.upstream_job_keys == (
         "mask_finalize:target_0",
@@ -719,9 +740,9 @@ def test_whole_recording_analysis_composes_cache_builds_into_both_inference_bran
     ] == [
         "roi_cache",
         "keypoints",
+        "keypoint_authority",
         "subject_masks",
         "analysis_validation",
-        "registry",
         "cache_cleanup",
     ]
     assert plan.targets[0].roi_cache_manifest_sha256 is None
@@ -1117,3 +1138,618 @@ def test_candidate_validator_forbids_registry_or_selector_activation(tmp_path: P
             registry_path=tmp_path / "registry.sqlite",
             apply=True,
         )
+
+
+def _registry_update_plan(tmp_path: Path, monkeypatch, **kwargs):
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=2)
+    return analysis_planner.build_plan(
+        keypoint_plan=keypoint_plan,
+        run_root=tmp_path / "combined",
+        mask_run_label="registry_update_masks",
+        mask_inference_resources=LsfResources(
+            queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+        ),
+        mask_finalization_resources=LsfResources(
+            queue="short", ncores=16, mem_gb=32
+        ),
+        **kwargs,
+    )
+
+
+def test_analysis_plan_never_plans_a_registry_job(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    document = plan.to_json()
+    keys = [job["job_key"] for job in document["lsf_workflow"]["jobs"]]
+    assert "registry_finalize" not in keys
+    assert "analysis_validate" in keys
+    record = document["deferred_registry_update"]
+    assert record["registry_update"] == "none"
+    assert record["status"] == "deferred_to_workstation_rescan"
+    assert record["omitted_registry_job_keys"] == ["registry_finalize"]
+    assert record["analysis_zarrs"] == [
+        target["analysis_zarr"] for target in document["targets"]
+    ]
+    assert record["rescan_argv"][2] == "fisheye.utils.registry_rescan"
+    assert "--reconcile-step-status" in record["rescan_argv"]
+    # The option that used to choose between a cluster job and no job is gone.
+    with pytest.raises(TypeError):
+        _registry_update_plan(tmp_path, monkeypatch, registry_update="job")
+
+
+def test_analysis_cache_cleanup_waits_on_the_plans_last_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def cleanup_job(**kwargs):
+        plan = _registry_update_plan(
+            tmp_path,
+            monkeypatch,
+            cleanup_roi_caches=True,
+            roi_cache_cleanup_allowed_root=tmp_path / "caches",
+            **kwargs,
+        )
+        jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+        return jobs, jobs["roi_cache_cleanup"]
+
+    # Cleanup waits on the independent output validation; no registry job
+    # is planned.
+    jobs, cleanup = cleanup_job()
+    assert "registry_finalize" not in jobs
+    assert cleanup.dependency.upstream_job_keys == ("analysis_validate",)
+    assert cleanup.metadata["gated_on_job_key"] == "analysis_validate"
+    # Without the validation nothing would guard the deletion: refused.
+    with pytest.raises(ValueError, match="ROI-cache cleanup waits on the analysis validation"):
+        cleanup_job(validate_outputs=False)
+
+
+def _publication_worker_flags(command) -> dict[str, str]:
+    flags = (
+        "--core-physical-unit-workers",
+        "--quality-compute-workers",
+        "--cache-compute-workers",
+    )
+    return {
+        flag: command[command.index(flag) + 1] for flag in flags if flag in command
+    }
+
+
+def test_subject_mask_publication_gets_its_own_default_resources_and_workers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    validation = LsfResources(queue="short", ncores=1, mem_gb=16, walltime="1:00")
+    plan = _registry_update_plan(
+        tmp_path, monkeypatch, validation_resources=validation
+    )
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    default = analysis_planner.DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES
+    assert default == LsfResources(
+        queue="short", ncores=8, mem_gb=3, walltime="1:00"
+    )
+    for key in ("mask_publish:target_0", "mask_publish:target_1"):
+        job = jobs[key]
+        # Publication no longer inherits the one-core validation resources.
+        assert job.resources == default
+        assert job.metadata["publication_workers"] == 8
+        assert job.metadata["quality_compute_workers"] == 1
+        assert _publication_worker_flags(job.command) == {
+            "--core-physical-unit-workers": "8",
+            "--quality-compute-workers": "1",
+            "--cache-compute-workers": "8",
+        }
+    assert jobs["analysis_validate"].resources == validation
+
+
+def test_subject_mask_publication_resources_change_only_publication_jobs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    custom = LsfResources(queue="local", ncores=3, mem_gb=20, walltime="3:30")
+    default_plan = _registry_update_plan(tmp_path, monkeypatch).to_json()
+    custom_plan = _registry_update_plan(
+        tmp_path, monkeypatch, publication_resources=custom
+    )
+    custom_jobs = {job.job_key: job for job in custom_plan.lsf_workflow.jobs}
+    for key in ("mask_publish:target_0", "mask_publish:target_1"):
+        assert custom_jobs[key].resources == custom
+        assert _publication_worker_flags(custom_jobs[key].command) == {
+            "--core-physical-unit-workers": "3",
+            "--quality-compute-workers": "1",
+            "--cache-compute-workers": "3",
+        }
+    custom_json = custom_plan.to_json()
+    default_jobs = default_plan.pop("lsf_workflow")["jobs"]
+    changed_jobs = custom_json.pop("lsf_workflow")["jobs"]
+    assert custom_json == default_plan
+    assert [job["job_key"] for job in changed_jobs] == [
+        job["job_key"] for job in default_jobs
+    ]
+    for before, after in zip(default_jobs, changed_jobs, strict=True):
+        if before["job_key"].startswith("mask_publish:"):
+            continue
+        assert after == before
+
+
+class _StopAfterBuildPlan(Exception):
+    pass
+
+
+def _cli_publication_resources(monkeypatch, extra: list[str]) -> dict:
+    captured: dict = {}
+    monkeypatch.setattr(
+        analysis_planner.keypoints, "build_plan", lambda **kwargs: object()
+    )
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        raise _StopAfterBuildPlan
+
+    monkeypatch.setattr(analysis_planner, "build_plan", capture)
+    argv = [
+        "--manifest", "m.json", "--run-label", "r", "--run-root", "root",
+        "--model-set-id", "s", "--model-run-id", "m",
+        "--model-input-contract", "c.json", "--palette-commit", "a" * 40,
+        "--dry-run",
+        *extra,
+    ]
+    with pytest.raises(_StopAfterBuildPlan):
+        analysis_planner.main(argv)
+    return captured
+
+
+def test_subject_mask_publication_cli_resource_options(monkeypatch) -> None:
+    defaults = _cli_publication_resources(monkeypatch, [])
+    assert defaults["publication_resources"] == LsfResources(
+        queue="short", ncores=8, mem_gb=3, walltime="1:00"
+    )
+    # The CLI's one-core validation job keeps its own resources.
+    assert defaults["validation_resources"] == LsfResources(
+        queue="short", ncores=1, mem_gb=16, walltime="1:00"
+    )
+    custom = _cli_publication_resources(
+        monkeypatch,
+        [
+            "--publication-queue", "local",
+            "--publication-ncores", "4",
+            "--publication-mem-gb", "12",
+            "--publication-walltime", "1:30",
+        ],
+    )
+    assert custom["publication_resources"] == LsfResources(
+        queue="local", ncores=4, mem_gb=12, walltime="1:30"
+    )
+    # Without --publication-mem-gb the per-slot memory follows the cores.
+    derived = _cli_publication_resources(
+        monkeypatch, ["--publication-ncores", "16"]
+    )
+    assert derived["publication_resources"].mem_gb == (
+        analysis_planner.subject_mask_publication_memory_gb(16)[1]
+    )
+
+
+def _cli_gpu_job_resources(monkeypatch, extra: list[str]) -> dict:
+    captured: dict = {}
+
+    def capture_keypoints(**kwargs):
+        captured["prediction_resources"] = kwargs["prediction_resources"]
+        return object()
+
+    def capture_analysis(**kwargs):
+        captured["mask_inference_resources"] = kwargs["mask_inference_resources"]
+        raise _StopAfterBuildPlan
+
+    monkeypatch.setattr(analysis_planner.keypoints, "build_plan", capture_keypoints)
+    monkeypatch.setattr(analysis_planner, "build_plan", capture_analysis)
+    argv = [
+        "--manifest", "m.json", "--run-label", "r", "--run-root", "root",
+        "--model-set-id", "s", "--model-run-id", "m",
+        "--model-input-contract", "c.json", "--palette-commit", "a" * 40,
+        "--dry-run",
+        *extra,
+    ]
+    with pytest.raises(_StopAfterBuildPlan):
+        analysis_planner.main(argv)
+    return captured
+
+
+def test_gpu_job_run_limits_are_cli_options_and_unset_by_default(monkeypatch) -> None:
+    defaults = _cli_gpu_job_resources(monkeypatch, [])
+    assert defaults["prediction_resources"] == LsfResources(
+        queue="gpu_l4", ncores=4, mem_gb=32, gpus=1
+    )
+    assert defaults["mask_inference_resources"] == LsfResources(
+        queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+    )
+    assert defaults["prediction_resources"].walltime is None
+    assert defaults["mask_inference_resources"].walltime is None
+
+    custom = _cli_gpu_job_resources(
+        monkeypatch,
+        ["--prediction-walltime", "3:00", "--mask-inference-walltime", "4:00"],
+    )
+    assert custom["prediction_resources"] == LsfResources(
+        queue="gpu_l4", ncores=4, mem_gb=32, gpus=1, walltime="3:00"
+    )
+    assert custom["mask_inference_resources"] == LsfResources(
+        queue="gpu_l4", ncores=8, mem_gb=48, gpus=1, walltime="4:00"
+    )
+    # Each option changes only its own job.
+    only_masks = _cli_gpu_job_resources(
+        monkeypatch, ["--mask-inference-walltime", "4:00"]
+    )
+    assert only_masks["prediction_resources"].walltime is None
+    assert only_masks["mask_inference_resources"].walltime == "4:00"
+
+
+def test_mask_inference_run_limit_reaches_the_bsub_command(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=1)
+    resources = LsfResources(queue="short", ncores=1, mem_gb=8, walltime="1:00")
+    walltimes: dict[str | None, str | None] = {}
+    for walltime in (None, "4:00"):
+        plan = analysis_planner.build_plan(
+            keypoint_plan=keypoint_plan,
+            run_root=tmp_path / f"analysis_{walltime}",
+            mask_run_label="masks_test",
+            mask_inference_resources=LsfResources(
+                queue="gpu_l4", ncores=8, mem_gb=48, gpus=1, walltime=walltime
+            ),
+            mask_finalization_resources=resources,
+        )
+        inference = next(
+            job
+            for job in plan.lsf_workflow.jobs
+            if job.job_key.startswith("mask_infer:")
+        )
+        bsub = analysis_planner.build_bsub_command(inference)
+        walltimes[walltime] = bsub[bsub.index("-W") + 1] if "-W" in bsub else None
+    assert walltimes == {None: None, "4:00": "4:00"}
+
+
+def test_subject_mask_publication_memory_formula() -> None:
+    # Workstation-measured driver peak (3.2 / 9.4 / 9.9 GB at 1 / 8 / 16
+    # workers) plus 0.45 GB per spawned worker, x 1.25.
+    estimate = analysis_planner.subject_mask_publication_memory_gb
+    assert estimate(1) == (round((3.2 + 0.45) * 1.25, 2), 5)
+    assert estimate(8) == (round((9.4 + 8 * 0.45) * 1.25, 2), 3)
+    assert estimate(16) == (round((9.9 + 16 * 0.45) * 1.25, 2), 2)
+    for cores in (1, 2, 4, 8, 12, 16, 24, 32, 48):
+        total, per_slot = estimate(cores)
+        assert per_slot * cores >= total
+
+
+def test_subject_mask_finalization_memory_follows_the_measurement(
+    monkeypatch,
+) -> None:
+    # Workstation-measured published-layout finalization: 1.2 GB of
+    # non-worker processes plus 1.83 GB per worker (largest worker), x 1.25.
+    estimate = analysis_planner.subject_mask_finalization_memory_gb
+    assert estimate(16) == (round((1.2 + 16 * 1.83) * 1.25, 2), 3)
+    for cores in (1, 2, 4, 8, 12, 16, 24, 32):
+        total, per_slot = estimate(cores)
+        assert per_slot * cores >= total
+    defaults = _cli_publication_resources(monkeypatch, [])
+    assert defaults["mask_finalization_resources"] == LsfResources(
+        queue="short", ncores=16, mem_gb=estimate(16)[1]
+    )
+    assert defaults["mask_finalize_num_workers"] == 16
+
+
+def test_mask_finalization_and_publication_pin_native_threads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    expected = ["OMP_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1", "MKL_NUM_THREADS=1"]
+    checked = 0
+    for key, job in jobs.items():
+        if not key.startswith(("mask_publish:", "mask_finalize:")):
+            continue
+        command = list(job.command)
+        separator = command.index("--")
+        runtime_env = [
+            command[index + 1]
+            for index in range(separator)
+            if command[index] == "--env"
+        ]
+        assert runtime_env == expected, key
+        assert job.metadata["native_thread_environment"] == {
+            item.split("=")[0]: "1" for item in expected
+        }
+        checked += 1
+    assert checked >= 2
+    publish = jobs["mask_publish:target_0"]
+    assert publish.metadata["requested_resources"] == publish.resources.to_json()
+    assert publish.metadata["estimated_memory_total_gb"] == (
+        analysis_planner.subject_mask_publication_memory_gb(8)[0]
+    )
+
+
+
+def _set_root_attrs(zarr_path: Path, attributes: dict) -> None:
+    _write_json(
+        zarr_path / "zarr.json",
+        {"zarr_format": 3, "node_type": "group", "attributes": attributes},
+    )
+
+
+def _active_authority(raw_run: str) -> dict:
+    return {
+        "schema_id": "palette.keypoint_v2.bundle_authority",
+        "crop": {"run_id": "crop_001"},
+        "members": {
+            "raw_keypoints": {"run_id": raw_run},
+            "keypoint_quality": {"run_id": "keypoint_quality_old"},
+            "refined_keypoints": {"run_id": "refined_keypoints_old"},
+            "body_frame": {"run_id": "body_frame_old"},
+        },
+    }
+
+
+def _target_zarr(tmp_path: Path, index: int) -> Path:
+    return (
+        tmp_path
+        / "recordings"
+        / f"target_{index}"
+        / "zarr"
+        / f"target_{index}_analysis.zarr"
+    )
+
+
+def test_keypoint_authority_jobs_order_mask_finalization_after_the_successor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    order = [job.job_key for job in plan.lsf_workflow.topological_jobs()]
+
+    for index in range(2):
+        target = f"target_{index}"
+        activation = f"keypoint_bundle_activation:{target}"
+        successor = f"keypoint_coordinate_successor:{target}"
+        assert jobs[activation].dependency.upstream_job_keys == (
+            f"refine:{target}",
+            f"mask_infer:{target}",
+        )
+        assert jobs[successor].dependency.upstream_job_keys == (activation,)
+        assert jobs[f"mask_finalize:{target}"].dependency.upstream_job_keys == (
+            f"mask_infer:{target}",
+            successor,
+        )
+        assert order.index(f"refine:{target}") < order.index(activation)
+        assert order.index(activation) < order.index(successor)
+        assert order.index(successor) < order.index(f"mask_finalize:{target}")
+
+        # Mask inference keeps running beside keypoints: no keypoint job is
+        # upstream of it, directly or transitively.
+        upstream: set[str] = set()
+        frontier = [f"mask_infer:{target}"]
+        while frontier:
+            dependency = jobs[frontier.pop()].dependency
+            for key in dependency.upstream_job_keys if dependency else ():
+                if key not in upstream:
+                    upstream.add(key)
+                    frontier.append(key)
+        assert not any(
+            key.split(":", 1)[0]
+            in {
+                "predict",
+                "refine",
+                "keypoint_bundle_activation",
+                "keypoint_coordinate_successor",
+            }
+            for key in upstream
+        )
+
+    document = plan.to_json()
+    metadata = document["lsf_workflow"]["metadata"]
+    fragments = {item["fragment_id"]: item for item in metadata["fragments"]}
+    assert fragments["keypoint_authority"]["provides"] == [
+        "keypoint_coordinate_successor"
+    ]
+    assert "keypoint_coordinate_successor" in fragments["subject_masks"]["requires"]
+    assert metadata["assignment_keypoint_source"] == {
+        "group": "keypoints_runs",
+        "run": "keypoint_coordinate_successor",
+        "eye_angle_profile": "direct",
+    }
+    assert document["deferred_registry_update"]["status"] == (
+        "deferred_to_workstation_rescan"
+    )
+
+
+def test_keypoint_authority_jobs_render_plan_then_apply_commands(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _registry_update_plan(tmp_path, monkeypatch)
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    keypoint_root = tmp_path / "run"
+    zarr_path = _target_zarr(tmp_path, 0)
+    target = plan.to_json()["targets"][0]
+    assert target["keypoint_successor_run"] == (
+        "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    )
+
+    activation = jobs["keypoint_bundle_activation:target_0"]
+    successor = jobs["keypoint_coordinate_successor:target_0"]
+    assert activation.resources == analysis_planner.DEFAULT_KEYPOINT_ACTIVATION_RESOURCES
+    assert successor.resources == analysis_planner.DEFAULT_KEYPOINT_SUCCESSOR_RESOURCES
+    assert activation.resources.queue == successor.resources.queue == "short"
+    assert activation.resources.walltime == successor.resources.walltime == "1:00"
+    for job in (activation, successor):
+        assert "PALETTE_DISABLE_REGISTRY_WRITES=1" in job.command
+        assert "--registry" not in job.command
+        assert job.metadata["registry_access"] == "none"
+        assert job.metadata["prior_authority_at_plan"] is None
+    assert activation.metadata["commits_root_keypoint_bundle_authority"] is True
+    assert successor.metadata["commits_root_keypoint_bundle_authority"] is False
+
+    def worker(job: LsfJob) -> list[str]:
+        command = list(job.command)
+        return command[command.index("--") + 1 :]
+
+    def flag(argv: list[str], name: str) -> str:
+        return argv[argv.index(name) + 1]
+
+    argv = worker(activation)
+    assert argv[1:5] == [
+        "-m",
+        "fisheye.cluster.keypoints.recording_authority",
+        "activation",
+        "--analysis-zarr",
+    ]
+    assert flag(argv, "--analysis-zarr") == str(zarr_path)
+    assert flag(argv, "--crop-run") == "crop_001"
+    assert flag(argv, "--raw-run") == "keypoints_goodcopbadcop_20260710"
+    assert flag(argv, "--quality-run") == "keypoint_quality_goodcopbadcop_20260710"
+    assert flag(argv, "--refined-run") == "refined_keypoints_goodcopbadcop_20260710"
+    assert flag(argv, "--body-frame-run") == "body_frame_goodcopbadcop_20260710"
+    assert flag(argv, "--plan-json") == str(
+        keypoint_root / "activation" / "target_0.plan.json"
+    )
+    assert flag(argv, "--apply-json") == str(
+        keypoint_root / "activation" / "target_0.apply.json"
+    )
+    assert flag(argv, "--job-json") == str(
+        keypoint_root / "activation" / "target_0.job.json"
+    )
+    assert "--replace-active-raw-run" not in argv
+
+    argv = worker(successor)
+    assert argv[3] == "successor"
+    assert flag(argv, "--successor-run") == (
+        "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    )
+    assert flag(argv, "--keypoint-model-path") == str(tmp_path / "model.pt")
+    assert flag(argv, "--inspect-json") == str(
+        keypoint_root / "successor" / "target_0.inspect.json"
+    )
+    assert flag(argv, "--job-json") == str(
+        keypoint_root / "successor" / "target_0.job.json"
+    )
+    expected_outputs = [
+        successor.command[index + 1]
+        for index, part in enumerate(successor.command)
+        if part == "--expected-output"
+    ]
+    assert str(
+        zarr_path / "keypoints_runs" / "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    ) in expected_outputs
+
+
+def test_keypoint_authority_plan_refuses_a_different_active_bundle_unless_named(
+    tmp_path: Path, monkeypatch
+) -> None:
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=2)
+    _set_root_attrs(
+        _target_zarr(tmp_path, 0),
+        {
+            "keypoint_bundle_authority": _active_authority("keypoints_old_label"),
+            "keypoint_bundle_authority_generation": 3,
+        },
+    )
+
+    def build(**kwargs):  # noqa: ANN003, ANN202
+        return analysis_planner.build_plan(
+            keypoint_plan=keypoint_plan,
+            run_root=tmp_path / "combined",
+            mask_run_label="replacement_masks",
+            mask_inference_resources=LsfResources(
+                queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+            ),
+            mask_finalization_resources=LsfResources(
+                queue="short", ncores=16, mem_gb=32
+            ),
+            **kwargs,
+        )
+
+    with pytest.raises(ValueError, match="'keypoints_old_label'"):
+        build()
+    with pytest.raises(ValueError, match="'keypoints_old_label'"):
+        build(replace_active_keypoint_raw_runs=("keypoints_other",))
+
+    plan = build(replace_active_keypoint_raw_runs=("keypoints_old_label",))
+
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    activation = jobs["keypoint_bundle_activation:target_0"]
+    command = list(activation.command)
+    assert command[command.index("--replace-active-raw-run") + 1] == (
+        "keypoints_old_label"
+    )
+    prior = activation.metadata["prior_authority_at_plan"]
+    assert prior["raw_run"] == "keypoints_old_label"
+    assert prior["generation"] == 3
+    assert len(prior["authority_digest"]) == 64
+    # The other recording has no authority and needs no flag.
+    assert "--replace-active-raw-run" not in jobs[
+        "keypoint_bundle_activation:target_1"
+    ].command
+    assert plan.to_json()["targets"][0]["keypoint_authority"][
+        "replace_active_raw_run"
+    ] == "keypoints_old_label"
+
+
+def test_keypoint_authority_plan_refuses_unused_replacement_names(
+    tmp_path: Path, monkeypatch
+) -> None:
+    with pytest.raises(ValueError, match="names no active keypoint bundle"):
+        _registry_update_plan(
+            tmp_path,
+            monkeypatch,
+            replace_active_keypoint_raw_runs=("keypoints_not_active",),
+        )
+
+
+def test_keypoint_authority_plan_refuses_a_lease_or_existing_successor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    keypoint_plan = _build_plan(tmp_path, monkeypatch, target_count=1)
+    zarr_path = _target_zarr(tmp_path, 0)
+
+    def build():  # noqa: ANN202
+        return analysis_planner.build_plan(
+            keypoint_plan=keypoint_plan,
+            run_root=tmp_path / "combined",
+            mask_run_label="guard_masks",
+            mask_inference_resources=LsfResources(
+                queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+            ),
+            mask_finalization_resources=LsfResources(
+                queue="short", ncores=16, mem_gb=32
+            ),
+        )
+
+    _set_root_attrs(zarr_path, {"keypoint_bundle_authority_lease": {"owner": "x"}})
+    with pytest.raises(ValueError, match="activation lease"):
+        build()
+
+    _set_root_attrs(zarr_path, {})
+    successor = (
+        zarr_path / "keypoints_runs" / "keypoints_coordinate_successor_goodcopbadcop_20260710"
+    )
+    successor.mkdir(parents=True)
+    with pytest.raises(FileExistsError, match="coordinate successor already exists"):
+        build()
+    assert successor.is_dir()
+
+    successor.rmdir()
+    (zarr_path / "zarr.json").unlink()
+    with pytest.raises(ValueError, match="root metadata"):
+        build()
+
+
+def test_analysis_cli_accepts_repeated_replacement_names() -> None:
+    parser = analysis_planner._build_parser()  # noqa: SLF001
+    action = next(
+        action
+        for action in parser._actions  # noqa: SLF001
+        if action.dest == "replace_active_keypoint_raw_run"
+    )
+    assert action.option_strings == ["--replace-active-keypoint-raw-run"]
+    assert action.default == []
+    namespace = SimpleNamespace()
+    action(parser, namespace, "keypoints_a")
+    action(parser, namespace, "keypoints_b")
+    assert namespace.replace_active_keypoint_raw_run == ["keypoints_a", "keypoints_b"]
+    assert action.default == []

@@ -1,10 +1,9 @@
 {
   "retired_row_flag": {
-    "count": 18,
+    "count": 17,
     "entries": {
       "src/fisheye/labeling/web_keypoint_checkpoints.py::<module>::a5a975031dd135fc4fea": 1,
       "src/fisheye/labeling/web_keypoint_checkpoints.py::_fail_closed_recovered_rows::a5a975031dd135fc4fea": 1,
-      "src/fisheye/labeling/web_keypoint_checkpoints.py::_intended_row_state::a5a975031dd135fc4fea": 1,
       "src/fisheye/labeling/web_keypoint_checkpoints.py::_recognized_intermediate_row_state::a5a975031dd135fc4fea": 1,
       "src/fisheye/labeling/web_keypoint_checkpoints.py::_write_intended_rows::a5a975031dd135fc4fea": 5,
       "src/fisheye/training/mask_tail_apply_refresh.py::_carry_labels_into::a5a975031dd135fc4fea": 3,

@@ -82,6 +82,12 @@ from fisheye.analytics_exports.validated_behavior_frame_clock_contracts import (
     FRAME_CLOCK_CAPABILITY_PROFILE_ID,
     FRAME_CLOCK_EXPORT_PROFILE_ID,
 )
+from fisheye.analytics_exports.validated_behavior_eye_median_contracts import (
+    EYE_MEDIAN_CAPABILITY_KEYS,
+    EYE_MEDIAN_CAPABILITY_PROFILE_ID,
+    EYE_MEDIAN_EXPORT_PROFILE_ID,
+    EYE_TRACE_SAMPLES_SOURCE_PROFILE_ID_V2,
+)
 from fisheye.shared.pixel_frame_authority import (
     BoundAcquisitionCameraFrame,
     load_persisted_acquisition_camera_authority,
@@ -129,7 +135,19 @@ SUPPORTED_CORE_BEHAVIOR_EXPORT_PROFILE_IDS = frozenset(
         CORE_BEHAVIOR_EXPORT_PROFILE_ID,
         BOUT_KINEMATICS_EXPORT_PROFILE_ID,
         FRAME_CLOCK_EXPORT_PROFILE_ID,
+        EYE_MEDIAN_EXPORT_PROFILE_ID,
     }
+)
+# Profiles that bind bout kinematics / the acquisition frame clock.
+_BOUT_KINEMATICS_PROFILE_IDS = frozenset(
+    {
+        BOUT_KINEMATICS_EXPORT_PROFILE_ID,
+        FRAME_CLOCK_EXPORT_PROFILE_ID,
+        EYE_MEDIAN_EXPORT_PROFILE_ID,
+    }
+)
+_FRAME_CLOCK_PROFILE_IDS = frozenset(
+    {FRAME_CLOCK_EXPORT_PROFILE_ID, EYE_MEDIAN_EXPORT_PROFILE_ID}
 )
 
 
@@ -168,6 +186,8 @@ def _require_export_profile_id(value: object) -> str:
 
 
 def _capability_keys(export_profile_id: str) -> tuple[str, ...]:
+    if export_profile_id == EYE_MEDIAN_EXPORT_PROFILE_ID:
+        return EYE_MEDIAN_CAPABILITY_KEYS
     if export_profile_id == FRAME_CLOCK_EXPORT_PROFILE_ID:
         return FRAME_CLOCK_CAPABILITY_KEYS
     if export_profile_id == BOUT_KINEMATICS_EXPORT_PROFILE_ID:
@@ -195,7 +215,9 @@ def core_behavior_capability_contract(
         _fail("Core-behavior capability-state vocabulary is incomplete.")
     profile_id = _require_export_profile_id(export_profile_id)
     capability_profile_id = (
-        FRAME_CLOCK_CAPABILITY_PROFILE_ID
+        EYE_MEDIAN_CAPABILITY_PROFILE_ID
+        if profile_id == EYE_MEDIAN_EXPORT_PROFILE_ID
+        else FRAME_CLOCK_CAPABILITY_PROFILE_ID
         if profile_id == FRAME_CLOCK_EXPORT_PROFILE_ID
         else (
             BOUT_KINEMATICS_CAPABILITY_PROFILE_ID
@@ -415,8 +437,7 @@ def bind_core_behavior_cohort_sources(
         analysis_zarr=source_path,
         additional_stage_nodes=(
             ("bout_kinematics",)
-            if selected_export_profile_id
-            in {BOUT_KINEMATICS_EXPORT_PROFILE_ID, FRAME_CLOCK_EXPORT_PROFILE_ID}
+            if selected_export_profile_id in _BOUT_KINEMATICS_PROFILE_IDS
             else ()
         ),
     )
@@ -562,7 +583,11 @@ def bind_core_behavior_cohort_sources(
             join_authority_sha256=join_sha,
         ),
         EYE_TRACE_CAPABILITY: _capability_binding(
-            profile_id="eye_trace_samples_v1",
+            profile_id=(
+                EYE_TRACE_SAMPLES_SOURCE_PROFILE_ID_V2
+                if selected_export_profile_id == EYE_MEDIAN_EXPORT_PROFILE_ID
+                else "eye_trace_samples_v1"
+            ),
             source_binding=eye,
             projection_contract=eye_trace_projection_contract(),
             join_authority_sha256=join_sha,
@@ -592,10 +617,7 @@ def bind_core_behavior_cohort_sources(
         track_binding=track.binding,
     )
     bout_kinematics: BoundBoutKinematicsMetricsSource | None = None
-    if selected_export_profile_id in {
-        BOUT_KINEMATICS_EXPORT_PROFILE_ID,
-        FRAME_CLOCK_EXPORT_PROFILE_ID,
-    }:
+    if selected_export_profile_id in _BOUT_KINEMATICS_PROFILE_IDS:
         bout_run = runs["bout_kinematics"]
         bout_kinematics = bind_bout_kinematics_metrics_source(
             root,
@@ -617,7 +639,7 @@ def bind_core_behavior_cohort_sources(
             join_authority_sha256=join_sha,
         )
     acquisition_frame_clock: BoundValidatedBehaviorFrameClock | None = None
-    if selected_export_profile_id == FRAME_CLOCK_EXPORT_PROFILE_ID:
+    if selected_export_profile_id in _FRAME_CLOCK_PROFILE_IDS:
         acquisition_frame_clock = bind_validated_behavior_frame_clock(
             root,
             analysis_zarr=source_path,
@@ -936,6 +958,7 @@ __all__ = [
     "BoundCoreBehaviorCohortSources",
     "BOUT_KINEMATICS_EXPORT_PROFILE_ID",
     "FRAME_CLOCK_EXPORT_PROFILE_ID",
+    "EYE_MEDIAN_EXPORT_PROFILE_ID",
     "bind_core_behavior_cohort_sources",
     "build_bundle_set_from_core_behavior_execution_reports",
     "canonical_swim_bout_projection_contract",

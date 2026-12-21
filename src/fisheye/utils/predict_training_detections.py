@@ -34,6 +34,7 @@ from fisheye.shared.detection_producer_lifecycle import (
     stamp_unbound_artifact_numeric_semantics,
 )
 from fisheye.shared.run_provenance import build_run_provenance_from_stage_record
+from fisheye.shared.zarr.training_detection_producer_artifact import array_payload_sha256
 from fisheye.shared.stage_provenance import build_stage_provenance, write_stage_provenance
 from fisheye.shared.system_metadata import get_environment_info, get_git_info
 
@@ -85,17 +86,7 @@ def _canonical_sha256(value: dict[str, Any]) -> str:
     return hashlib.sha256(_json_dumps(value).encode("utf-8")).hexdigest()
 
 
-def _array_payload_sha256(values: np.ndarray) -> str:
-    array = np.asarray(values)
-    if array.dtype.hasobject:
-        raise ValueError("Artifact lineage arrays cannot use object dtype.")
-    digest = hashlib.sha256()
-    digest.update(b"palette.ndarray_payload.v1\x00")
-    digest.update(array.dtype.str.encode("ascii"))
-    digest.update(b"\x00")
-    digest.update(np.asarray(array.shape, dtype="<i8").tobytes())
-    digest.update(np.ascontiguousarray(array).tobytes(order="C"))
-    return digest.hexdigest()
+_array_payload_sha256 = array_payload_sha256
 
 
 def _normalize_run_name(run_name: str) -> str:

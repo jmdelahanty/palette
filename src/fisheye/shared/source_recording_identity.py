@@ -28,6 +28,14 @@ SOURCE_RECORDING_IDENTITY_CLAIM_SOURCE_ROLES = (
     "zarr_root_direct_metadata",
 )
 MAX_RECORDING_MANIFEST_BYTES = 4 * 1024 * 1024
+# A Zarr v3 root ``zarr.json`` holds the root attributes and, once the store
+# is consolidated, the metadata of every array of every run. It therefore
+# grows with processing and is not a manifest: a unified recording passed
+# 4 MiB when its first mask runs were published (2026-12-19), and 127 of 514
+# recording stores were already larger, the largest 160 MB. The bound stays,
+# as an alarm for runaway consolidated metadata, with headroom over that
+# census. The recording manifest keeps its own 4 MiB bound.
+MAX_ZARR_ROOT_METADATA_BYTES = 256 * 1024 * 1024
 
 SOURCE_ANALYSIS_CLASSIFICATION = {
     "artifact_schema_id": "recording_analysis_v1",
@@ -307,9 +315,21 @@ def _direct_root_attributes(root: Path) -> tuple[int, dict[str, Any]]:
                 f"{legacy_metadata_path}"
             )
         return 2, {}
+    try:
+        metadata_size = metadata_path.stat().st_size
+    except OSError as exc:
+        raise SourceRecordingIdentityError(
+            f"could not read source-recording Zarr root metadata {metadata_path}: {exc}"
+        ) from exc
+    if metadata_size > MAX_ZARR_ROOT_METADATA_BYTES:
+        raise SourceRecordingIdentityError(
+            f"source-recording Zarr root metadata is {metadata_size} bytes, over "
+            f"the {MAX_ZARR_ROOT_METADATA_BYTES}-byte bound; this is the store's "
+            f"consolidated metadata, not a manifest: {metadata_path}"
+        )
     document = load_strict_json_object(
         metadata_path,
-        max_bytes=MAX_RECORDING_MANIFEST_BYTES,
+        max_bytes=MAX_ZARR_ROOT_METADATA_BYTES,
     )
     if type(document.get("zarr_format")) is not int or document["zarr_format"] != 3:
         raise SourceRecordingIdentityError(
@@ -468,6 +488,7 @@ def load_source_recording_identity_profile(root: Path) -> str | None:
 
 __all__ = [
     "MAX_RECORDING_MANIFEST_BYTES",
+    "MAX_ZARR_ROOT_METADATA_BYTES",
     "SOURCE_ANALYSIS_CLASSIFICATION",
     "SOURCE_RECORDING_IDENTITY_PROFILE",
     "SOURCE_RECORDING_IDENTITY_PROFILE_ATTR",

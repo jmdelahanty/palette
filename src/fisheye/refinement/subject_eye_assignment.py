@@ -3,23 +3,59 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 from typing import Mapping
 
 import numpy as np
 
+from ..shared.heading_convention import left_axis as _left_axis
 from ..shared.mask_geometry import measure_mask_ellipse as _measure_mask
 from ..shared.mask_geometry import (
     connected_component_labels as _connected_component_labels,
 )
+from ..shared.mask_geometry import mask_pixel_centroid as _mask_pixel_centroid
 from ..shared.mask_geometry import (
     select_component_near_point as _select_component_near_point,
 )
+from .subject_mask_finalization import default_eyes_union_policy
 
 EYES_UNION_ASSIGNMENT_METHOD = "subject_eyes_union_keypoint_assignment_v1"
+# Component-based assignment: connected components of the cleaned union are
+# the eyes; keypoints only choose which component is anatomical left.
+EYES_UNION_COMPONENT_ASSIGNMENT_METHOD = "subject_eyes_union_component_assignment_v1"
+EYES_UNION_ASSIGNMENT_METHODS = (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
+)
+# Two components whose smaller one has less than this fraction of the larger
+# one's area are still kept whole as the two eyes (the small one is usually the
+# visible part of an eye whose partner is truly absent or occluded); the row is
+# tagged ``eye_pair_small_component_kept_whole`` and the small eye is left to
+# the downstream minimum-supported-area rule.  Measured eye pairs are near 1:1
+# (about 150-160 px each on the 2026-08-06 sleepyfish crops).
+DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO = 0.30
+# Components smaller than this are debris and never become an eye.  It equals
+# the connectivity floor the finalizer's eyes_union policy already applies
+# upstream (``default_eyes_union_policy().min_component_area_px``), so in
+# production it only matters for direct callers.
+DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX = int(
+    default_eyes_union_policy().min_component_area_px
+)
+# Left/right naming refuses a row when the absolute cosine between the
+# component-centroid axis and the eye-keypoint axis is below this value: the
+# keypoints then sit nearly along the line through both components' centroids'
+# perpendicular, and which component is "left" is decided by noise.  0.2 is the
+# cut-off of the colleague's whole-component rule (PR #570), about 78 degrees.
+DEFAULT_LABEL_MINIMUM_ABS_COSINE = 0.2
+MIDLINE_AXIS_SOURCE_ORDER = (
+    "swim_bladder_mask_centroid_to_union_centroid",
+    "swim_bladder_keypoint_to_eye_keypoint_midpoint",
+    "perpendicular_to_eye_keypoint_pair",
+)
 EYE_COMPONENTS = ("eye_left", "eye_right")
 _HALFPLANE_EXACT_BOUNDARY_EPS = np.float32(0.25)
+_AXIS_EPS = 1.0e-6
 
 
 @dataclass(frozen=True)
@@ -30,6 +66,8 @@ class EyesUnionAssignmentResult:
     summary: dict[str, object]
     phase_seconds: Mapping[str, float]
     eye_geometry: Mapping[str, object]
+    # Per-row consistency measurements.  Empty for the keypoint-distance method.
+    assignment_metrics: Mapping[str, np.ndarray] = field(default_factory=dict)
 
 
 def _read_optional_source_crop_row_ids(value: object | None) -> np.ndarray | None:
@@ -792,10 +830,544 @@ def assign_eyes_union_to_lr(
     )
 
 
+SPLIT_MODE_NONE = 0
+SPLIT_MODE_EYE_COMPONENTS = 1
+SPLIT_MODE_BODY_MIDLINE = 2
+MIDLINE_AXIS_NONE = 0
+MIDLINE_AXIS_SWIM_BLADDER_MASK = 1
+MIDLINE_AXIS_KEYPOINT_HEADING = 2
+MIDLINE_AXIS_EYE_KEYPOINT_PAIR = 3
+_MIDLINE_AXIS_TAGS = {
+    MIDLINE_AXIS_SWIM_BLADDER_MASK: "midline_axis_swim_bladder_mask",
+    MIDLINE_AXIS_KEYPOINT_HEADING: "midline_axis_keypoint_heading",
+    MIDLINE_AXIS_EYE_KEYPOINT_PAIR: "midline_axis_eye_keypoint_pair",
+}
+_SPLIT_MODE_NAMES = {
+    SPLIT_MODE_EYE_COMPONENTS: "eye_components",
+    SPLIT_MODE_BODY_MIDLINE: "body_midline",
+}
+
+
+def eye_assignment_method_parameters(
+    method: str,
+    *,
+    minimum_pair_area_ratio: float = DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO,
+    label_minimum_abs_cosine: float = DEFAULT_LABEL_MINIMUM_ABS_COSINE,
+) -> dict[str, object]:
+    """Return the effective scientific parameters recorded for ``method``.
+
+    The keypoint-distance method has no recorded parameters (its historical
+    provenance never carried any), so it returns an empty mapping.
+    """
+
+    if method == EYES_UNION_ASSIGNMENT_METHOD:
+        return {}
+    if method != EYES_UNION_COMPONENT_ASSIGNMENT_METHOD:
+        raise ValueError(
+            f"Unknown eyes_union assignment method {method!r}; expected one of "
+            f"{EYES_UNION_ASSIGNMENT_METHODS!r}."
+        )
+    ratio = float(minimum_pair_area_ratio)
+    if not np.isfinite(ratio) or not 0.0 < ratio <= 1.0:
+        raise ValueError("minimum_pair_area_ratio must be in (0, 1].")
+    cosine = float(label_minimum_abs_cosine)
+    if not np.isfinite(cosine) or not 0.0 <= cosine < 1.0:
+        raise ValueError("label_minimum_abs_cosine must be in [0, 1).")
+    return {
+        "component_connectivity": 8,
+        "minimum_component_area_px": DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX,
+        "minimum_pair_area_ratio": ratio,
+        "pair_below_minimum_area_ratio": "keep_both_components_whole_and_tag",
+        "single_component_split": "body_midline_through_component_pixel_centroid",
+        "midline_axis_source_order": list(MIDLINE_AXIS_SOURCE_ORDER),
+        "left_right_label_source": (
+            "sign_of_cosine_between_component_centroid_axis_and_eye_keypoint_axis"
+        ),
+        "left_right_label_minimum_abs_cosine": cosine,
+        "label_below_minimum_abs_cosine": "fail_row_ambiguous_component_naming",
+        "label_geometry_check": (
+            "left_axis(swim_bladder_mask_forward)_side_of_eye_left_component"
+        ),
+    }
+
+
+def _unit_vector(vector: np.ndarray) -> np.ndarray | None:
+    norm = float(np.hypot(float(vector[0]), float(vector[1])))
+    if not np.isfinite(norm) or norm <= _AXIS_EPS:
+        return None
+    return np.asarray(vector, dtype=np.float64) / norm
+
+
+def assign_eyes_union_components_to_lr(
+    union_masks: np.ndarray,
+    *,
+    keypoints_roi: np.ndarray,
+    keypoint_success: np.ndarray,
+    eye_keypoint_indices: tuple[int, int],
+    swim_bladder_masks: np.ndarray | None = None,
+    swim_bladder_keypoint_index: int | None = None,
+    minimum_pair_area_ratio: float = DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO,
+    label_minimum_abs_cosine: float = DEFAULT_LABEL_MINIMUM_ABS_COSINE,
+    measure_ellipses: bool = True,
+    minimum_component_area_px_by_name: Mapping[str, int] | None = None,
+) -> EyesUnionAssignmentResult:
+    """Assign ``eyes_union`` masks to left/right eyes by connected component.
+
+    Method ``subject_eyes_union_component_assignment_v1``:
+
+    * Components below ``DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX`` are debris
+      (tagged ``eyes_union_debris_discarded``).  Of the rest, the two largest
+      are the two eyes, kept whole; extra components are dropped and tagged.
+      When the smaller of the two has less than ``minimum_pair_area_ratio`` of
+      the larger's area it is still kept whole (tag
+      ``eye_pair_small_component_kept_whole``) and left to the
+      ``minimum_component_area_px_by_name`` support rule.
+    * A single component is a merged eye pair and is split along the body
+      midline through its pixel centroid.  The midline direction comes from the
+      swim-bladder mask centroid to the union centroid when a swim-bladder mask
+      is supplied and non-empty for the row; otherwise from the swim-bladder
+      keypoint to the eye-keypoint midpoint (when its index is supplied);
+      otherwise perpendicular to the eye-keypoint pair.  The row is tagged with
+      the axis source used.
+    * Eye keypoint positions are used only for the discrete left/right choice:
+      the sign of the cosine between the component-centroid axis (first minus
+      second) and the eye-keypoint axis (left minus right).  When its absolute
+      value is below ``label_minimum_abs_cosine`` (or either axis is
+      degenerate) the row fails with ``failed_ambiguous_component_naming``.
+
+    Rows without usable eye keypoints keep the keypoint-distance method's
+    failure statuses and tags.  ``assignment_metrics`` carries per-row
+    consistency measurements (keypoint-to-component distances, LR area against
+    union area, split mode, midline-axis source, label/geometry disagreement).
+    """
+
+    parameters = eye_assignment_method_parameters(
+        EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
+        minimum_pair_area_ratio=minimum_pair_area_ratio,
+        label_minimum_abs_cosine=label_minimum_abs_cosine,
+    )
+    ratio = float(parameters["minimum_pair_area_ratio"])
+    minimum_abs_cosine = float(parameters["left_right_label_minimum_abs_cosine"])
+    minimum_component_area = int(parameters["minimum_component_area_px"])
+    union = np.asarray(union_masks, dtype=np.uint8)
+    if union.ndim != 3:
+        raise ValueError(
+            f"eyes_union masks must have shape (N,H,W), got {tuple(union.shape)}."
+        )
+    total_rows, height, width = (int(value) for value in union.shape)
+    minimum_area_by_name: dict[str, int] = {}
+    for name, value in dict(minimum_component_area_px_by_name or {}).items():
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, np.integer)
+        ):
+            raise ValueError("Eye component-area minima must be positive integers.")
+        minimum_area_by_name[str(name)] = int(value)
+    if set(minimum_area_by_name) - set(EYE_COMPONENTS):
+        raise ValueError(
+            "Eye component-area minima may only name eye_left and eye_right."
+        )
+    if any(value <= 0 for value in minimum_area_by_name.values()):
+        raise ValueError("Eye component-area minima must be positive integers.")
+
+    keypoints = np.asarray(keypoints_roi, dtype=np.float32)
+    if (
+        keypoints.ndim != 3
+        or int(keypoints.shape[0]) != total_rows
+        or int(keypoints.shape[2]) < 2
+    ):
+        raise ValueError(
+            "keypoints_roi must have shape (N,K,>=2) and match eyes_union rows; "
+            f"got {tuple(keypoints.shape)} for {total_rows} rows."
+        )
+    success = np.asarray(keypoint_success, dtype=bool).reshape(-1)
+    if int(success.shape[0]) != total_rows:
+        raise ValueError(
+            f"keypoint_success row count {int(success.shape[0])} does not match eyes_union rows {total_rows}."
+        )
+    left_idx, right_idx = int(eye_keypoint_indices[0]), int(eye_keypoint_indices[1])
+    if left_idx >= int(keypoints.shape[1]) or right_idx >= int(keypoints.shape[1]):
+        raise ValueError(
+            f"eye keypoint indices {eye_keypoint_indices!r} exceed keypoints_roi shape {tuple(keypoints.shape)}."
+        )
+    bladder_kp_idx: int | None = None
+    if swim_bladder_keypoint_index is not None:
+        bladder_kp_idx = int(swim_bladder_keypoint_index)
+        if not 0 <= bladder_kp_idx < int(keypoints.shape[1]):
+            raise ValueError(
+                f"swim_bladder keypoint index {bladder_kp_idx} exceeds keypoints_roi shape {tuple(keypoints.shape)}."
+            )
+    bladder_masks: np.ndarray | None = None
+    if swim_bladder_masks is not None:
+        bladder_masks = np.asarray(swim_bladder_masks, dtype=np.uint8) > 0
+        if bladder_masks.shape != union.shape:
+            raise ValueError(
+                "swim_bladder_masks must match eyes_union shape; got "
+                f"{tuple(bladder_masks.shape)} for {tuple(union.shape)}."
+            )
+
+    left_masks = np.zeros((total_rows, height, width), dtype=np.uint8)
+    right_masks = np.zeros((total_rows, height, width), dtype=np.uint8)
+    reason_labels = {
+        "eye_left": np.empty((total_rows,), dtype=object),
+        "eye_right": np.empty((total_rows,), dtype=object),
+    }
+    assignment_status = np.empty((total_rows,), dtype=object)
+    status_counts: Counter[str] = Counter()
+    reason_counts: Counter[str] = Counter()
+    phase_seconds: dict[str, float] = {}
+    ellipse_params = np.full((total_rows, 2, 5), np.nan, dtype=np.float32)
+    ellipse_success = np.zeros((total_rows, 2), dtype=bool)
+    centroids = np.full((total_rows, 2, 2), np.nan, dtype=np.float32)
+    contours: dict[str, list[np.ndarray | None]] = {
+        "eye_left": [None] * total_rows,
+        "eye_right": [None] * total_rows,
+    }
+    support_rejected = {
+        component_name: np.zeros((total_rows,), dtype=bool)
+        for component_name in EYE_COMPONENTS
+    }
+    metrics = {
+        "eye_left_keypoint_to_component_centroid_px": np.full(
+            (total_rows,), np.nan, dtype=np.float32
+        ),
+        "eye_right_keypoint_to_component_centroid_px": np.full(
+            (total_rows,), np.nan, dtype=np.float32
+        ),
+        "eye_pair_area_fraction_of_union": np.full(
+            (total_rows,), np.nan, dtype=np.float32
+        ),
+        "split_mode": np.zeros((total_rows,), dtype=np.int8),
+        "midline_axis_source": np.zeros((total_rows,), dtype=np.int8),
+        "label_geometry_disagree": np.zeros((total_rows,), dtype=bool),
+        "label_axis_abs_cosine": np.full((total_rows,), np.nan, dtype=np.float32),
+        "small_component_kept_whole": np.zeros((total_rows,), dtype=bool),
+        "label_ambiguous": np.zeros((total_rows,), dtype=bool),
+    }
+
+    union_bool = union > 0
+    union_nonempty = np.any(union_bool, axis=(1, 2))
+    left_points = np.asarray(keypoints[:, left_idx, :2], dtype=np.float64)
+    right_points = np.asarray(keypoints[:, right_idx, :2], dtype=np.float64)
+    left_valid = np.all(np.isfinite(left_points), axis=1)
+    right_valid = np.all(np.isfinite(right_points), axis=1)
+    coincident = np.all(np.isclose(left_points, right_points, atol=1e-3), axis=1)
+
+    for row_idx in range(total_rows):
+        tags = ["assigned_from_eyes_union"]
+        status = "assigned"
+        if not bool(union_nonempty[row_idx]):
+            tags.append("eyes_union_empty")
+            status = "failed_empty_union"
+        elif not bool(success[row_idx]):
+            tags.append("keypoint_fail")
+            status = "failed_keypoint_status"
+        elif not bool(left_valid[row_idx]) or not bool(right_valid[row_idx]):
+            tags.append("missing_eye_keypoints")
+            status = "failed_missing_eye_keypoints"
+        elif bool(coincident[row_idx]):
+            tags.append("coincident_eye_keypoints")
+            status = "failed_coincident_eye_keypoints"
+        else:
+            phase_start = time.perf_counter()
+            eye_left_kp = left_points[row_idx]
+            eye_right_kp = right_points[row_idx]
+            labels, component_count = _connected_component_labels(union_bool[row_idx])
+            areas = np.bincount(labels.reshape(-1), minlength=component_count + 1)[1:]
+            kept_labels = np.flatnonzero(areas >= minimum_component_area) + 1
+            if int(kept_labels.size) < component_count:
+                tags.append("eyes_union_debris_discarded")
+            if int(kept_labels.size) == 0:
+                # Only sub-floor debris: split the largest fragment as before.
+                kept_labels = np.asarray([int(np.argmax(areas)) + 1])
+            # Largest first; ties keep the lower label (stable sort).
+            order = kept_labels[np.argsort(-areas[kept_labels - 1], kind="stable")]
+            if int(order.size) > 2:
+                tags.append("eyes_union_extra_components_ignored")
+            two_eyes = bool(order.size >= 2)
+            if two_eyes:
+                first = labels == int(order[0])
+                second = labels == int(order[1])
+                if float(areas[order[1] - 1]) < ratio * float(areas[order[0] - 1]):
+                    metrics["small_component_kept_whole"][row_idx] = True
+                    tags.append("eye_pair_small_component_kept_whole")
+                reference_xy = 0.5 * (
+                    _mask_pixel_centroid(first).astype(np.float64)
+                    + _mask_pixel_centroid(second).astype(np.float64)
+                )
+            else:
+                merged = labels == int(order[0])
+                reference_xy = _mask_pixel_centroid(merged).astype(np.float64)
+
+            mask_forward: np.ndarray | None = None
+            if bladder_masks is not None and bool(np.any(bladder_masks[row_idx])):
+                bladder_xy = _mask_pixel_centroid(bladder_masks[row_idx]).astype(
+                    np.float64
+                )
+                mask_forward = _unit_vector(reference_xy - bladder_xy)
+
+            split_ok = True
+            if two_eyes:
+                metrics["split_mode"][row_idx] = SPLIT_MODE_EYE_COMPONENTS
+                tags.append("split_by_eye_components")
+            else:
+                axis: np.ndarray | None = None
+                axis_source = MIDLINE_AXIS_NONE
+                if mask_forward is not None:
+                    axis = mask_forward
+                    axis_source = MIDLINE_AXIS_SWIM_BLADDER_MASK
+                if axis is None and bladder_kp_idx is not None:
+                    bladder_kp = keypoints[row_idx, bladder_kp_idx, :2].astype(
+                        np.float64
+                    )
+                    if bool(np.all(np.isfinite(bladder_kp))):
+                        axis = _unit_vector(
+                            0.5 * (eye_left_kp + eye_right_kp) - bladder_kp
+                        )
+                        if axis is not None:
+                            axis_source = MIDLINE_AXIS_KEYPOINT_HEADING
+                if axis is None:
+                    lateral = _unit_vector(eye_left_kp - eye_right_kp)
+                    if lateral is not None:
+                        axis = np.asarray([lateral[1], -lateral[0]], dtype=np.float64)
+                        axis_source = MIDLINE_AXIS_EYE_KEYPOINT_PAIR
+                metrics["split_mode"][row_idx] = SPLIT_MODE_BODY_MIDLINE
+                metrics["midline_axis_source"][row_idx] = axis_source
+                if axis is None:
+                    tags.append("midline_axis_unavailable")
+                    status = "failed_midline_axis_unavailable"
+                    split_ok = False
+                else:
+                    tags.append("split_by_body_midline")
+                    tags.append(_MIDLINE_AXIS_TAGS[axis_source])
+                    ys, xs = np.nonzero(merged)
+                    side = axis[0] * (ys - reference_xy[1]) - axis[1] * (
+                        xs - reference_xy[0]
+                    )
+                    first = np.zeros_like(merged)
+                    second = np.zeros_like(merged)
+                    positive = side > 0.0
+                    first[ys[positive], xs[positive]] = True
+                    second[ys[~positive], xs[~positive]] = True
+            _add_phase(phase_seconds, "split_by_components", phase_start)
+
+            if split_ok and (not bool(np.any(first)) or not bool(np.any(second))):
+                tags.append("split_empty_component")
+                status = "failed_empty_split_component"
+                split_ok = False
+
+            if split_ok:
+                phase_start = time.perf_counter()
+                c_first = _mask_pixel_centroid(first).astype(np.float64)
+                c_second = _mask_pixel_centroid(second).astype(np.float64)
+                component_axis = c_first - c_second
+                keypoint_axis = eye_left_kp - eye_right_kp
+                norms = float(np.linalg.norm(component_axis)) * float(
+                    np.linalg.norm(keypoint_axis)
+                )
+                cosine = (
+                    float(np.dot(component_axis, keypoint_axis)) / norms
+                    if np.isfinite(norms) and norms > _AXIS_EPS
+                    else float("nan")
+                )
+                metrics["label_axis_abs_cosine"][row_idx] = np.float32(abs(cosine))
+                if not np.isfinite(cosine) or abs(cosine) < minimum_abs_cosine:
+                    metrics["label_ambiguous"][row_idx] = True
+                    tags.append("ambiguous_component_naming")
+                    status = "failed_ambiguous_component_naming"
+                    split_ok = False
+                _add_phase(phase_seconds, "label_components", phase_start)
+
+            if split_ok:
+                phase_start = time.perf_counter()
+                if cosine > 0.0:
+                    selected_left, selected_right = first, second
+                    c_left, c_right = c_first, c_second
+                else:
+                    selected_left, selected_right = second, first
+                    c_left, c_right = c_second, c_first
+                metrics["eye_left_keypoint_to_component_centroid_px"][row_idx] = (
+                    np.float32(np.linalg.norm(c_left - eye_left_kp))
+                )
+                metrics["eye_right_keypoint_to_component_centroid_px"][row_idx] = (
+                    np.float32(np.linalg.norm(c_right - eye_right_kp))
+                )
+                union_area = int(np.count_nonzero(union_bool[row_idx]))
+                metrics["eye_pair_area_fraction_of_union"][row_idx] = np.float32(
+                    float(
+                        np.count_nonzero(selected_left)
+                        + np.count_nonzero(selected_right)
+                    )
+                    / float(max(1, union_area))
+                )
+                if mask_forward is not None:
+                    anatomical_left = np.asarray(
+                        _left_axis(mask_forward[0], mask_forward[1]), dtype=np.float64
+                    )
+                    if float(np.dot(anatomical_left, c_left - c_right)) < 0.0:
+                        metrics["label_geometry_disagree"][row_idx] = True
+                        tags.append("eye_label_geometry_disagree")
+                _add_phase(phase_seconds, "label_components", phase_start)
+
+                left_masks[row_idx] = selected_left.astype(np.uint8, copy=False)
+                right_masks[row_idx] = selected_right.astype(np.uint8, copy=False)
+                left_minimum = minimum_area_by_name.get("eye_left")
+                right_minimum = minimum_area_by_name.get("eye_right")
+                support_rejected["eye_left"][row_idx] = bool(
+                    left_minimum is not None
+                    and int(np.count_nonzero(selected_left)) < int(left_minimum)
+                )
+                support_rejected["eye_right"][row_idx] = bool(
+                    right_minimum is not None
+                    and int(np.count_nonzero(selected_right)) < int(right_minimum)
+                )
+                if measure_ellipses:
+                    phase_start = time.perf_counter()
+                    for eye_idx, (component_name, suffix) in enumerate(
+                        (("eye_left", "left"), ("eye_right", "right"))
+                    ):
+                        if bool(support_rejected[component_name][row_idx]):
+                            continue
+                        component_mask = (
+                            left_masks[row_idx]
+                            if component_name == "eye_left"
+                            else right_masks[row_idx]
+                        )
+                        (
+                            measured_success,
+                            measured_ellipse,
+                            measured_centroid,
+                            measured_contour,
+                            measured_failure,
+                        ) = _measure_mask(component_mask)
+                        ellipse_params[row_idx, eye_idx] = np.asarray(
+                            measured_ellipse, dtype=np.float32
+                        )
+                        ellipse_success[row_idx, eye_idx] = bool(measured_success)
+                        centroids[row_idx, eye_idx] = np.asarray(
+                            measured_centroid, dtype=np.float32
+                        )
+                        contours[component_name][row_idx] = measured_contour
+                        if not bool(measured_success):
+                            tags.append(f"ellipse_fail_{suffix}")
+                            if measured_failure:
+                                tags.append(f"{measured_failure}_{suffix}")
+                    _add_phase(phase_seconds, "measure_ellipse", phase_start)
+                    if any(
+                        bool(support_rejected[name][row_idx])
+                        or not bool(ellipse_success[row_idx, eye_idx])
+                        for eye_idx, name in enumerate(EYE_COMPONENTS)
+                    ):
+                        status = "assigned_needs_review"
+
+        reason = _join_reason_tags(tags)
+        assignment_status[row_idx] = status
+        reason_labels["eye_left"][row_idx] = reason
+        reason_labels["eye_right"][row_idx] = reason
+
+    for eye_idx, component_name in enumerate(EYE_COMPONENTS):
+        if minimum_area_by_name.get(component_name) is None:
+            continue
+        component_masks = left_masks if component_name == "eye_left" else right_masks
+        for row_idx in np.flatnonzero(support_rejected[component_name]):
+            component_masks[int(row_idx)] = 0
+            reason_labels[component_name][int(row_idx)] = _join_reason_tags(
+                [
+                    str(reason_labels[component_name][int(row_idx)]),
+                    "needs_review_below_model_supported_area",
+                ]
+            )
+            ellipse_params[int(row_idx), eye_idx] = np.nan
+            ellipse_success[int(row_idx), eye_idx] = False
+            centroids[int(row_idx), eye_idx] = np.nan
+            contours[component_name][int(row_idx)] = None
+
+    for row_idx in range(total_rows):
+        status = str(assignment_status[row_idx])
+        if status in {"assigned", "assigned_needs_review"} and any(
+            bool(support_rejected[name][row_idx]) for name in EYE_COMPONENTS
+        ):
+            status = (
+                "assigned_needs_review"
+                if bool(np.any(left_masks[row_idx])) or bool(np.any(right_masks[row_idx]))
+                else "failed_below_model_supported_area"
+            )
+            assignment_status[row_idx] = status
+        status_counts[status] += 1
+        left_reason = str(reason_labels["eye_left"][row_idx])
+        right_reason = str(reason_labels["eye_right"][row_idx])
+        reason_key = (
+            left_reason
+            if left_reason == right_reason
+            else f"eye_left={left_reason};eye_right={right_reason}"
+        )
+        reason_counts[reason_key] += 1
+
+    assigned_count = int(status_counts.get("assigned", 0))
+    needs_review_count = int(status_counts.get("assigned_needs_review", 0))
+    split_mode = metrics["split_mode"]
+    axis_source = metrics["midline_axis_source"]
+    summary = {
+        "assignment_method": EYES_UNION_COMPONENT_ASSIGNMENT_METHOD,
+        "assignment_parameters": dict(parameters),
+        "total_rows": total_rows,
+        "assigned_rows": assigned_count,
+        "assigned_needs_review_rows": needs_review_count,
+        "failed_rows": int(total_rows - assigned_count - needs_review_count),
+        "status_counts": dict(status_counts),
+        "reason_counts": dict(reason_counts),
+        "split_mode_rows": {
+            name: int(np.count_nonzero(split_mode == code))
+            for code, name in _SPLIT_MODE_NAMES.items()
+        },
+        "midline_axis_source_rows": {
+            tag: int(np.count_nonzero(axis_source == code))
+            for code, tag in _MIDLINE_AXIS_TAGS.items()
+        },
+        "label_geometry_disagree_rows": int(
+            np.count_nonzero(metrics["label_geometry_disagree"])
+        ),
+        "small_component_kept_whole_rows": int(
+            np.count_nonzero(metrics["small_component_kept_whole"])
+        ),
+        "ambiguous_component_naming_rows": int(
+            np.count_nonzero(metrics["label_ambiguous"])
+        ),
+        "swim_bladder_masks_supplied": bladder_masks is not None,
+        "swim_bladder_keypoint_index": bladder_kp_idx,
+        "ellipse_measurement_requested": bool(measure_ellipses),
+        "minimum_component_area_px_by_name": dict(minimum_area_by_name),
+        "below_model_supported_area_rows_by_component": {
+            component_name: int(np.count_nonzero(support_rejected[component_name]))
+            for component_name in EYE_COMPONENTS
+        },
+    }
+    return EyesUnionAssignmentResult(
+        masks={"eye_left": left_masks, "eye_right": right_masks},
+        reason_labels=reason_labels,
+        assignment_status=assignment_status,
+        summary=summary,
+        phase_seconds=phase_seconds,
+        eye_geometry={
+            "ellipse_params": ellipse_params,
+            "ellipse_success": ellipse_success,
+            "centroids": centroids,
+            "contours": contours,
+        },
+        assignment_metrics=metrics,
+    )
+
+
 __all__ = [
+    "DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX",
+    "DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO",
+    "DEFAULT_LABEL_MINIMUM_ABS_COSINE",
     "EYE_COMPONENTS",
     "EYES_UNION_ASSIGNMENT_METHOD",
+    "EYES_UNION_ASSIGNMENT_METHODS",
+    "EYES_UNION_COMPONENT_ASSIGNMENT_METHOD",
     "EyesUnionAssignmentResult",
+    "assign_eyes_union_components_to_lr",
     "assign_eyes_union_to_lr",
+    "eye_assignment_method_parameters",
     "reconcile_keypoint_mask_row_identity",
 ]

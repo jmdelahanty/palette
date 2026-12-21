@@ -30,6 +30,11 @@ KEYPOINT_IMMUTABLE_DIRECT_SAVE_MODE = "immutable_delta_direct_v1"
 KEYPOINT_CHECKPOINT_PAYLOAD_SCHEMA = (
     "palette.web_labeling_keypoint_checkpoint_payload.v1"
 )
+# v1 plus ``not_visible_points``. Used only when a save marks a point not
+# visible, so every other payload keeps the v1 bytes.
+KEYPOINT_CHECKPOINT_NOT_VISIBLE_PAYLOAD_SCHEMA = (
+    "palette.web_labeling_keypoint_checkpoint_payload.v2"
+)
 KEYPOINT_CHECKPOINT_METADATA_SCHEMA = (
     "palette.web_labeling_keypoint_checkpoint_metadata.v1"
 )
@@ -131,6 +136,22 @@ def _point_payload(points: object) -> list[list[float | None]]:
 
 
 _RECOVERED_ROW_ARRAYS = ("keypoint_origin", "keypoint_manual_edit", "training_eligible")
+_POINT_ORIGIN_ROW_ARRAYS = ("keypoint_origin", "keypoint_manual_edit")
+
+
+def _refined_row_array_names(session: object) -> tuple[str, ...]:
+    """Refined-run row arrays a save couples beyond the standard fields.
+
+    Recovered sessions couple origin, manual-edit and training eligibility.
+    Anchored sessions that record per-point origin couple only origin and
+    manual-edit; they have no training eligibility of their own.
+    """
+
+    if bool(getattr(session, "recovered_roi_only", False)):
+        return _RECOVERED_ROW_ARRAYS
+    if bool(getattr(session, "records_point_origin", False)):
+        return _POINT_ORIGIN_ROW_ARRAYS
+    return ()
 _DERIVED_ROW_ARRAYS = ("values", "values_norm", "valid")
 
 
@@ -231,9 +252,10 @@ def _coupled_row_arrays(session: object) -> dict[str, object | None]:
         for name, attribute in _ROW_ARRAY_FIELDS.items()
     }
     arrays["reason"] = getattr(session, "reason_arr", None)
-    if bool(getattr(session, "recovered_roi_only", False)):
+    names = _refined_row_array_names(session)
+    if names:
         getter = getattr(getattr(session, "refined"), "get", None)
-        for name in _RECOVERED_ROW_ARRAYS:
+        for name in names:
             arrays[name] = getter(name) if callable(getter) else None
     derived = getattr(session, "derived_metric_storage", None)
     if derived is not None:
@@ -491,17 +513,34 @@ def _persisted_task_scope(runtime: object, roi_idx: int) -> dict[str, object]:
     return {**document, "document_sha256": canonical_json_sha256(document)}
 
 
-def _validate_points(session: object, points: Sequence[Sequence[float]]) -> np.ndarray:
-    values = np.asarray(points, dtype=np.float64)
+def _resolve_not_visible(session: object, not_visible: object) -> tuple[int, ...]:
+    if not not_visible:
+        return ()
+    if not isinstance(not_visible, Sequence) or isinstance(not_visible, (str, bytes)):
+        raise ValueError("Not-visible points must be a list of point indices.")
+    from fisheye.tune.keypoint_review_backend import resolve_not_visible_points
+
+    return resolve_not_visible_points(session, not_visible)  # type: ignore[arg-type]
+
+
+def _validate_points(
+    session: object,
+    points: Sequence[Sequence[float]],
+    not_visible: Sequence[int] = (),
+) -> np.ndarray:
+    values = np.array(points, dtype=np.float64)
     expected = (int(getattr(session, "keypoint_count")), 2)
     if values.shape != expected:
         raise ValueError(f"Expected points shape {expected}, got {values.shape}.")
-    if not np.isfinite(values).all():
+    values[list(not_visible)] = np.nan
+    placed = np.ones(expected[0], dtype=bool)
+    placed[list(not_visible)] = False
+    if not np.isfinite(values[placed]).all():
         labels = getattr(session, "keypoint_labels")
         missing = [
             str(label)
-            for label, point in zip(labels, values)
-            if not np.isfinite(point).all()
+            for index, (label, point) in enumerate(zip(labels, values))
+            if placed[index] and not np.isfinite(point).all()
         ]
         raise ValueError(
             "Cannot save incomplete keypoints. Missing: " + ", ".join(missing)
@@ -525,6 +564,7 @@ def stage_keypoint_checkpoint(
     operation: str,
     points: Sequence[Sequence[float]] | None = None,
     carried_from: Mapping[str, object] | None = None,
+    not_visible: Sequence[int] | None = None,
 ) -> dict[str, object]:
     """Persist one final-row browser edit without touching canonical Zarr.
 
@@ -539,12 +579,16 @@ def stage_keypoint_checkpoint(
     if operation_value not in _SUPPORTED_OPERATIONS:
         raise ValueError(f"Unsupported keypoint checkpoint operation: {operation_value}")
     points_array: np.ndarray | None = None
+    hidden: tuple[int, ...] = ()
     if operation_value == "replace_points":
         if points is None:
             raise ValueError("Missing points.")
-        points_array = _validate_points(session, points)
+        hidden = _resolve_not_visible(session, not_visible)
+        points_array = _validate_points(session, points, hidden)
     elif points is not None:
         raise ValueError(f"Operation {operation_value} does not accept points.")
+    elif not_visible:
+        raise ValueError(f"Operation {operation_value} does not accept not-visible points.")
 
     roi_idx = _current_roi_idx(runtime)
     payload: dict[str, object] = {
@@ -553,6 +597,9 @@ def stage_keypoint_checkpoint(
     }
     if points_array is not None:
         payload["points"] = _point_payload(points_array)
+    if hidden:
+        payload["schema"] = KEYPOINT_CHECKPOINT_NOT_VISIBLE_PAYLOAD_SCHEMA
+        payload["not_visible_points"] = list(hidden)
     binding = _binding(session, roi_idx)
     intended_row_state = _intended_row_state(
         session,
@@ -616,7 +663,19 @@ def _checkpoint_payload(checkpoint: Mapping[str, object]) -> Mapping[str, object
     payload = checkpoint.get("payload")
     if not isinstance(payload, Mapping):
         raise KeypointCheckpointConflict("Keypoint checkpoint payload is missing.")
-    if payload.get("schema") != KEYPOINT_CHECKPOINT_PAYLOAD_SCHEMA:
+    schema = payload.get("schema")
+    if schema == KEYPOINT_CHECKPOINT_NOT_VISIBLE_PAYLOAD_SCHEMA:
+        marked = payload.get("not_visible_points")
+        if (
+            payload.get("operation") != "replace_points"
+            or not isinstance(marked, list)
+            or not marked
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in marked)
+        ):
+            raise KeypointCheckpointConflict(
+                "Keypoint checkpoint not-visible points are malformed."
+            )
+    elif schema != KEYPOINT_CHECKPOINT_PAYLOAD_SCHEMA or "not_visible_points" in payload:
         raise KeypointCheckpointConflict("Keypoint checkpoint payload schema changed.")
     if str(payload.get("operation") or "") not in _SUPPORTED_OPERATIONS:
         raise KeypointCheckpointConflict("Keypoint checkpoint operation is unsupported.")
@@ -781,7 +840,8 @@ def validate_keypoint_checkpoint(
         points = payload.get("points")
         if not isinstance(points, Sequence):
             raise KeypointCheckpointConflict("Keypoint checkpoint points are missing.")
-        _validate_points(session, points)  # type: ignore[arg-type]
+        hidden = _resolve_not_visible(session, payload.get("not_visible_points"))
+        _validate_points(session, points, hidden)  # type: ignore[arg-type]
     return payload
 
 
@@ -838,8 +898,10 @@ def overlay_keypoint_checkpoint(
     tags = [token.strip() for token in reason.split("|") if token.strip()]
     if operation == "replace_points":
         out["points"] = saved["points"]
+        out["not_visible"] = list(saved.get("not_visible_points") or [])
     elif operation in {"mark_no_keypoints", "mark_detection_issue"}:
         out["points"] = [[None, None] for _ in out.get("labels", [])]
+        out["not_visible"] = []
         tag = (
             "fish_present_no_keypoints"
             if operation == "mark_no_keypoints"
@@ -1255,9 +1317,10 @@ def _intended_row_state(
         dry.reason_arr = wrapped_reason
         overrides["reason"] = wrapped_reason
     refined = getattr(session, "refined")
-    if bool(getattr(session, "recovered_roi_only", False)):
+    names = _refined_row_array_names(session)
+    if names:
         getter = getattr(refined, "get", None)
-        for name in ("keypoint_origin", "keypoint_manual_edit", "training_eligible"):
+        for name in names:
             source = getter(name) if callable(getter) else None
             if source is not None:
                 overrides[name] = _DryRunRowArray(
@@ -1313,8 +1376,10 @@ def _apply_operation(
     apply_session.failures = np.asarray([int(roi_idx)], dtype=np.int64)
     operation = str(payload.get("operation") or "")
     if operation == "replace_points":
+        marked = payload.get("not_visible_points")
+        extra = {"not_visible": list(marked)} if marked else {}
         return backend_module.save_roi_correction(  # type: ignore[attr-defined]
-            apply_session, position=0, points=payload["points"]
+            apply_session, position=0, points=payload["points"], **extra
         )
     function_name = {
         "mark_no_keypoints": "mark_no_keypoints",

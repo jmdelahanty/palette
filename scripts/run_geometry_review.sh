@@ -28,6 +28,15 @@ requires --palette-repo and a durable --approval-root outside campaign staging:
 Submit mode launches publication -> quality -> required-gate refinement ->
 crop -> registry reconciliation through --submit-host.
 
+Approval is one Accept button. What it records is fixed at launch:
+
+  --accept-gate acquisition|palette      (default acquisition: the rig's dish)
+  --accept-edge-relationship STATE       (default projected_edges_unresolved)
+  --gate-margin-mm MM                    (rig's dish only; default none)
+  --accept-reason TEXT                   (default names the gate)
+  --registry-update job|none             (default job)
+  --reviewer NAME                        (default: this login name)
+
 Optional environment:
   PALETTE_GEOMETRY_REVIEW_HOST   bind host (default 127.0.0.1)
   PALETTE_GEOMETRY_REVIEW_PORT   bind port (default 8772)

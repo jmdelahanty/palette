@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from fisheye.cluster.registry_update_policy import (
+    DEFERRED_REGISTRY_UPDATE_KEY,
+    deferred_registry_update_record,
+)
 from fisheye.cluster.keypoints import whole_recording as keypoints
 from fisheye.cluster.keypoints.common import safe_component
+from fisheye.cluster.keypoints.recording_authority import (
+    keypoint_coordinate_successor_run_name,
+)
 from fisheye.cluster.flat_roi_cache import (
     DEFAULT_NVDEC_BUNDLE_MAX_PAYLOAD_BYTES,
     DEFAULT_NVDEC_BUNDLE_SIZE,
@@ -23,6 +32,7 @@ from fisheye.cluster.flat_roi_cache import (
 )
 from fisheye.cluster.lsf import (
     CommandRunner,
+    build_ssh_bsub_runner,
     LsfDependency,
     LsfJob,
     LsfResources,
@@ -42,10 +52,135 @@ from fisheye.cluster.lsf.runtime import (
 from fisheye.cluster.whole_recording_analysis_cache_cleanup import (
     DEFAULT_ALLOWED_ROOT as DEFAULT_ROI_CACHE_CLEANUP_ROOT,
 )
+from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
+from fisheye.refinement.subject_eye_assignment import (
+    EYES_UNION_ASSIGNMENT_METHOD,
+    EYES_UNION_ASSIGNMENT_METHODS,
+)
 from fisheye.shared.crop_defaults import DEFAULT_ZEBRAFISH_CROP_SIZE_PX
+from fisheye.shared.subject_mask_worker_pool import SUBJECT_MASK_JOB_THREAD_ENV
+from fisheye.shared.zarr.keypoint_bundle_activation import (
+    KEYPOINT_BUNDLE_AUTHORITY_ATTR,
+    KEYPOINT_BUNDLE_AUTHORITY_GENERATION_ATTR,
+    KEYPOINT_BUNDLE_AUTHORITY_LEASE_ATTR,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 PLAN_SCHEMA = "palette.whole_recording_analysis_bsub_plan.v1"
+# Recording-level subject-mask publication is its own job class: it decodes,
+# hashes and re-encodes every raw and refined mask row, then computes QC and
+# sampled contours. It gets its own slots instead of inheriting the one-core
+# validation job's resources, and the planner sizes the publisher's bounded
+# worker pools to ``ncores``. ``mem_gb`` is per slot (LSF rusage semantics).
+#
+# Memory footprint, measured on the workstation (not on a cluster node) for a
+# 181,254-row, 4-channel, 384x384 recording. The largest single process (the
+# driver; /usr/bin/time max RSS) peaked at 3.2 GB with 1 worker, 9.4 GB with
+# 8 and 9.9 GB with 16; the estimate interpolates those points, extending the
+# last slope. Spawned quality/contour workers add ~0.45 GB each (g_parallel
+# measurement); they are added on top, conservatively, although they run in a
+# later phase than the driver's core-publication peak. The job total gets 25%
+# headroom and is divided over the slots (LSF rusage is per slot). Re-measure
+# on a cluster node before tightening.
+SUBJECT_MASK_PUBLICATION_MEASURED_PEAK_GB = ((1, 3.2), (8, 9.4), (16, 9.9))
+SUBJECT_MASK_PUBLICATION_PARENT_GB = 1.5
+SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB = 0.45
+SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM = 1.25
+
+
+def subject_mask_publication_memory_gb(ncores: int) -> tuple[float, int]:
+    """Return (estimated job total GB, per-slot mem_gb) for ``ncores`` workers."""
+
+    workers = max(1, int(ncores))
+    points = SUBJECT_MASK_PUBLICATION_MEASURED_PEAK_GB
+    measured = points[-1][1] + (workers - points[-1][0]) * (
+        (points[-1][1] - points[-2][1]) / (points[-1][0] - points[-2][0])
+    )
+    for (low_workers, low_gb), (high_workers, high_gb) in zip(points, points[1:]):
+        if workers <= high_workers:
+            measured = low_gb + (workers - low_workers) * (
+                (high_gb - low_gb) / (high_workers - low_workers)
+            )
+            break
+    pool_workers = workers * SUBJECT_MASK_PUBLICATION_POOL_WORKER_GB
+    total = (
+        max(measured, SUBJECT_MASK_PUBLICATION_PARENT_GB) + pool_workers
+    ) * SUBJECT_MASK_PUBLICATION_MEMORY_HEADROOM
+    return round(total, 2), max(1, int(math.ceil(total / workers)))
+
+
+# Recording-level subject-mask finalization (published_core_layout_v1 drafts).
+# Measured on the workstation (not on a cluster node), 2026-12-19, for a
+# 181,254-row, 4-component, 384x384 recording with 16 process-shard workers:
+# summed proportional set size (PSS) of the job's process tree peaked at
+# 24.0 GB (summed RSS 26.9 GB). The non-worker processes (launcher, pipeline
+# wrapper, finalizer driver) held 1.2 GB together; the largest worker held
+# 1.83 GB, which includes its buffered 1824-row masks_roi shard band (1.07 GB
+# of uint8 for 4 components). The estimate charges every worker the largest
+# worker's peak, adds 25% headroom and divides the total over the slots (LSF
+# rusage is per slot). Re-measure on a cluster node before tightening.
+SUBJECT_MASK_FINALIZATION_MEASURED_PARENT_GB = 1.2
+SUBJECT_MASK_FINALIZATION_MEASURED_WORKER_GB = 1.83
+SUBJECT_MASK_FINALIZATION_MEMORY_HEADROOM = 1.25
+SUBJECT_MASK_FINALIZATION_WORKERS = 16
+
+
+def subject_mask_finalization_memory_gb(ncores: int) -> tuple[float, int]:
+    """Return (estimated job total GB, per-slot mem_gb) for ``ncores`` workers."""
+
+    workers = max(1, int(ncores))
+    total = (
+        SUBJECT_MASK_FINALIZATION_MEASURED_PARENT_GB
+        + workers * SUBJECT_MASK_FINALIZATION_MEASURED_WORKER_GB
+    ) * SUBJECT_MASK_FINALIZATION_MEMORY_HEADROOM
+    return round(total, 2), max(1, int(math.ceil(total / workers)))
+
+
+DEFAULT_SUBJECT_MASK_FINALIZATION_RESOURCES = LsfResources(
+    queue="short",
+    ncores=SUBJECT_MASK_FINALIZATION_WORKERS,
+    mem_gb=subject_mask_finalization_memory_gb(SUBJECT_MASK_FINALIZATION_WORKERS)[1],
+)
+
+SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS = 1
+
+DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES = LsfResources(
+    queue="short",
+    ncores=8,
+    mem_gb=subject_mask_publication_memory_gb(8)[1],
+    # The short queue's hard run limit is 61 minutes; a larger value is refused
+    # at submission. Publication took under 5 minutes at 8 workers on the
+    # workstation (2026-12-19).
+    walltime="1:00",
+)
+
+
+# Keypoint bundle activation (plan + apply of the same plan, one job). The plan
+# step validates all four sealed members (it reads and hashes every logical
+# array once); apply repeats that validation twice under the archive lock, so
+# the job reads each member three times. Arrays are loaded whole, one at a
+# time: about 0.1 GB per array for a 544k-row, 10-keypoint recording. Not yet
+# measured on a cluster node.
+DEFAULT_KEYPOINT_ACTIVATION_RESOURCES = LsfResources(
+    queue="short", ncores=2, mem_gb=8, walltime="1:00"
+)
+# Keypoint coordinate successor (inspect + apply, one job). Its drivers: a
+# metadata copy plus one hard link per payload chunk file of the raw member,
+# full-array validation of the raw publication (inspect, then twice more in
+# apply), three derived arrays materialized (source_crop_xywh, keypoints_norm,
+# pose_bbox_xyxy_norm), the coordinate-surface publication and a final
+# validation of the successor, plus two root consolidations. All of it is
+# single-process numpy/zarr work proportional to rows. Not yet measured on a
+# cluster node; the clipped chain budgets local/8 cores/64 GB/2:00 for ~8.6 M
+# rows, which scales to well under this for a ~0.5 M-row recording.
+DEFAULT_KEYPOINT_SUCCESSOR_RESOURCES = LsfResources(
+    queue="short", ncores=4, mem_gb=8, walltime="1:00"
+)
+
+
+# Mask finalization assigns eyes from the keypoint coordinate successor, the
+# only assignment source eye angles accept without a rebinding publication.
+ASSIGNMENT_KEYPOINT_GROUP = "keypoints_runs"
 
 
 @dataclass(frozen=True)
@@ -83,11 +218,15 @@ class PlannedAnalysisTarget:
     roi_cache_contract: Mapping[str, Any]
     keypoint_run: str
     refined_keypoint_run: str
+    keypoint_successor_run: str
+    keypoint_authority: Mapping[str, Any]
     subject_masks: SubjectMaskRunNames
     subject_mask_expected_work_units_manifest: Path
     subject_mask_expected_work_units: Mapping[str, Any]
     keypoint_prediction_job_key: str
     keypoint_refinement_job_key: str
+    keypoint_activation_job_key: str
+    keypoint_successor_job_key: str
     subject_mask_inference_job_key: str
     subject_mask_finalization_job_key: str
     subject_mask_publication_job_key: str
@@ -108,6 +247,8 @@ class PlannedAnalysisTarget:
             "roi_cache_contract": dict(self.roi_cache_contract),
             "keypoint_run": self.keypoint_run,
             "refined_keypoint_run": self.refined_keypoint_run,
+            "keypoint_successor_run": self.keypoint_successor_run,
+            "keypoint_authority": dict(self.keypoint_authority),
             "subject_masks": self.subject_masks.to_json(),
             "subject_mask_expected_work_units_manifest": str(
                 self.subject_mask_expected_work_units_manifest
@@ -118,6 +259,8 @@ class PlannedAnalysisTarget:
             "jobs": {
                 "keypoint_prediction": self.keypoint_prediction_job_key,
                 "keypoint_refinement": self.keypoint_refinement_job_key,
+                "keypoint_bundle_activation": self.keypoint_activation_job_key,
+                "keypoint_coordinate_successor": self.keypoint_successor_job_key,
                 "subject_mask_inference": self.subject_mask_inference_job_key,
                 "subject_mask_finalization": self.subject_mask_finalization_job_key,
                 "subject_mask_publication": self.subject_mask_publication_job_key,
@@ -140,9 +283,10 @@ class WholeRecordingAnalysisPlan:
     roi_cache_cleanup_job_key: str | None
     roi_cache_bundles: tuple[Mapping[str, Any], ...]
     lsf_workflow: LsfWorkflow
+    deferred_registry_update: Mapping[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": PLAN_SCHEMA,
             "run_label": self.run_label,
             "mask_run_label": self.mask_run_label,
@@ -158,6 +302,9 @@ class WholeRecordingAnalysisPlan:
             "roi_cache_bundles": [dict(bundle) for bundle in self.roi_cache_bundles],
             "lsf_workflow": self.lsf_workflow.to_json(),
         }
+        if self.deferred_registry_update is not None:
+            payload[DEFERRED_REGISTRY_UPDATE_KEY] = dict(self.deferred_registry_update)
+        return payload
 
 
 def build_subject_mask_run_names(run_label: str) -> SubjectMaskRunNames:
@@ -435,12 +582,15 @@ def _build_subject_mask_finalization_job(
     resources: LsfResources,
     num_workers: int,
     inference_job: LsfJob,
-    refinement_job: LsfJob,
+    successor_job: LsfJob,
+    successor_run: str,
     geometry_crop_run: str,
+    eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
 ) -> LsfJob:
     target_id = target.target.target_id
     safe_target = safe_component(target_id, default="target", max_length=56)
     job_key = f"mask_finalize:{target_id}"
+    non_default_assignment = eye_assignment_method != EYES_UNION_ASSIGNMENT_METHOD
     job_name = safe_component(
         f"sm_finalize_{workflow_id}_{safe_target}",
         default="subject_mask_finalization",
@@ -469,13 +619,20 @@ def _build_subject_mask_finalization_job(
         target.cache.crop_run,
         "--geometry-crop-run",
         geometry_crop_run,
-        "--refined-keypoint-run",
-        target.run_names.refined_keypoint_run,
+        "--assignment-keypoint-group",
+        ASSIGNMENT_KEYPOINT_GROUP,
+        "--assignment-keypoints-run",
+        successor_run,
         "--finalize-num-workers",
         str(int(num_workers)),
         "--progress-dir",
         str(run_root / "progress"),
         "--json",
+        *(
+            ("--eye-assignment-method", str(eye_assignment_method))
+            if non_default_assignment
+            else ()
+        ),
     )
     command = build_runtime_command(
         worker,
@@ -489,6 +646,7 @@ def _build_subject_mask_finalization_job(
         job_key=job_key,
         stage="subject_mask_finalization",
         cwd=repo,
+        environment_overrides=dict(SUBJECT_MASK_JOB_THREAD_ENV),
         cleanup_path_templates=(output_staging,),
         expected_output_templates=(
             str(
@@ -506,16 +664,22 @@ def _build_subject_mask_finalization_job(
         resources=resources,
         stdout_path=run_root / "logs" / f"{job_name}.%J.out",
         stderr_path=run_root / "logs" / f"{job_name}.%J.err",
-        dependency=LsfDependency((inference_job.job_key, refinement_job.job_key)),
+        dependency=LsfDependency((inference_job.job_key, successor_job.job_key)),
         metadata={
             "target_id": target_id,
             "analysis_zarr": str(target.target.analysis_zarr),
             "source_subject_mask_run": run_names.subject_mask_run,
             "refined_subject_mask_draft_run": run_names.refined_subject_mask_draft_run,
-            "assignment_keypoint_group": "refined_keypoints_runs",
-            "assignment_keypoint_run": target.run_names.refined_keypoint_run,
+            "assignment_keypoint_group": ASSIGNMENT_KEYPOINT_GROUP,
+            "assignment_keypoint_run": successor_run,
             "component_contours_requested": False,
             "sampled_component_contours_requested": True,
+            "native_thread_environment": dict(SUBJECT_MASK_JOB_THREAD_ENV),
+            **(
+                {"eye_assignment_method": str(eye_assignment_method)}
+                if non_default_assignment
+                else {}
+            ),
         },
     )
 
@@ -532,7 +696,13 @@ def _build_subject_mask_publication_job(
     expected_work_units_manifest: Path,
     geometry_crop_run: str,
 ) -> LsfJob:
-    """Build the one recording-level, selector-ineligible bundle publication."""
+    """Build the one recording-level, selector-ineligible bundle publication.
+
+    The publisher's three bounded worker pools (core row-band writers, quality
+    compute, sampled-contour compute) are sized to the job's own slot count so
+    the cores requested from LSF are used. These are execution resources only;
+    they do not alter published bytes or logical identities.
+    """
 
     target_id = target.target.target_id
     safe_target = safe_component(target_id, default="target", max_length=56)
@@ -542,6 +712,7 @@ def _build_subject_mask_publication_job(
         default="subject_mask_publication",
         max_length=120,
     )
+    workers = int(resources.ncores)
     local_output = (
         f"/scratch/{RUNTIME_USER_TOKEN}/{RUNTIME_JOB_ID_TOKEN}/"
         "palette_subject_mask_bundle_outputs"
@@ -582,6 +753,18 @@ def _build_subject_mask_publication_job(
         quality_scratch,
         "--expected-work-units-manifest",
         str(expected_work_units_manifest),
+        "--core-physical-unit-workers",
+        str(workers),
+        # QC compute is one inline worker: the block kernel holds the GIL
+        # between short OpenCV/numpy calls, so a thread pool is slower than
+        # inline (workstation, 8 threads: 1,300 vs 4,600 rows/s per process;
+        # quality phase 194 s threaded vs 102 s inline at 8 slots). Decode and
+        # the source digest still overlap it on their own threads. A process
+        # pool needs a new truthful source_compute_execution value first.
+        "--quality-compute-workers",
+        str(SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS),
+        "--cache-compute-workers",
+        str(workers),
         "--json",
     )
     command = build_runtime_command(
@@ -596,6 +779,7 @@ def _build_subject_mask_publication_job(
         job_key=job_key,
         stage="subject_mask_publication",
         cwd=repo,
+        environment_overrides=dict(SUBJECT_MASK_JOB_THREAD_ENV),
         cleanup_path_templates=(local_output, quality_scratch),
         expected_output_templates=(
             str(
@@ -625,6 +809,256 @@ def _build_subject_mask_publication_job(
             "bundle_id": run_names.subject_mask_bundle_id,
             "selector_activation": False,
             "publication_contract": "atomic_inactive_subject_mask_bundle_v1",
+            "publication_workers": workers,
+            "quality_compute_workers": SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS,
+            "native_thread_environment": dict(SUBJECT_MASK_JOB_THREAD_ENV),
+            "requested_resources": resources.to_json(),
+            "estimated_memory_total_gb": subject_mask_publication_memory_gb(
+                int(resources.ncores)
+            )[0],
+        },
+    )
+
+
+def _root_attrs_from_metadata(analysis_zarr: Path) -> Mapping[str, Any]:
+    """Root attributes read from the direct ``zarr.json`` (read-only)."""
+
+    metadata_path = analysis_zarr / "zarr.json"
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read analysis Zarr root metadata: {metadata_path}") from exc
+    attrs = metadata.get("attributes") if isinstance(metadata, Mapping) else None
+    return attrs if isinstance(attrs, Mapping) else {}
+
+
+def _plan_keypoint_authority(
+    target: keypoints.PlannedWholeRecordingTarget,
+    *,
+    keypoint_run_root: Path,
+    successor_run: str,
+    replace_raw_runs: frozenset[str],
+) -> dict[str, Any]:
+    """Read the current keypoint authority and decide whether planning may proceed.
+
+    A recording with no active keypoint bundle needs nothing. A different
+    active bundle is replaced only when ``replace_raw_runs`` names its raw
+    member. The planned members cannot already be active: the keypoint planner
+    refuses existing output runs.
+    """
+
+    analysis_zarr = target.target.analysis_zarr
+    successor_path = analysis_zarr / "keypoints_runs" / successor_run
+    if successor_path.exists():
+        raise FileExistsError(
+            f"Planned keypoint coordinate successor already exists: {successor_path}"
+        )
+    attrs = _root_attrs_from_metadata(analysis_zarr)
+    if KEYPOINT_BUNDLE_AUTHORITY_LEASE_ATTR in attrs:
+        raise ValueError(
+            f"Target {target.target.target_id!r} has a keypoint bundle activation "
+            "lease on its root; a previous activation did not finish. Recover it "
+            "before planning."
+        )
+    authority = attrs.get(KEYPOINT_BUNDLE_AUTHORITY_ATTR)
+    prior: dict[str, Any] | None = None
+    if authority is not None:
+        if not isinstance(authority, Mapping):
+            raise ValueError(
+                f"Target {target.target.target_id!r} has a malformed keypoint "
+                "bundle authority."
+            )
+        members = authority.get("members")
+        raw = members.get("raw_keypoints") if isinstance(members, Mapping) else None
+        crop = authority.get("crop")
+        prior = {
+            "raw_run": raw.get("run_id") if isinstance(raw, Mapping) else None,
+            "member_run_ids": {
+                role: (
+                    members[role].get("run_id")
+                    if isinstance(members, Mapping)
+                    and isinstance(members.get(role), Mapping)
+                    else None
+                )
+                for role in (
+                    "raw_keypoints",
+                    "keypoint_quality",
+                    "refined_keypoints",
+                    "body_frame",
+                )
+            },
+            "crop_run": crop.get("run_id") if isinstance(crop, Mapping) else None,
+            "generation": attrs.get(KEYPOINT_BUNDLE_AUTHORITY_GENERATION_ATTR),
+            "authority_digest": canonical_json_sha256(dict(authority)),
+        }
+        if prior["raw_run"] not in replace_raw_runs:
+            raise ValueError(
+                f"Target {target.target.target_id!r} already has an active "
+                f"keypoint bundle (raw member {prior['raw_run']!r}); pass "
+                "--replace-active-keypoint-raw-run with exactly that run name to "
+                "replace it."
+            )
+    safe_target = safe_component(target.target.target_id, default="target", max_length=56)
+    activation_dir = keypoint_run_root / "activation"
+    successor_dir = keypoint_run_root / "successor"
+    return {
+        "crop_run": str(target.target.geometry_crop_run or target.cache.crop_run),
+        "raw_run": target.run_names.keypoint_run,
+        "quality_run": target.run_names.keypoint_quality_run,
+        "refined_run": target.run_names.refined_keypoint_run,
+        "body_frame_run": target.run_names.body_frame_run,
+        "successor_run": successor_run,
+        "keypoint_model_path": str(target.model.model_path),
+        "prior_authority_at_plan": prior,
+        "replace_active_raw_run": prior["raw_run"] if prior is not None else None,
+        "activation_plan_json": str(activation_dir / f"{safe_target}.plan.json"),
+        "activation_apply_json": str(activation_dir / f"{safe_target}.apply.json"),
+        "activation_job_json": str(activation_dir / f"{safe_target}.job.json"),
+        "successor_inspect_json": str(successor_dir / f"{safe_target}.inspect.json"),
+        "successor_apply_json": str(successor_dir / f"{safe_target}.apply.json"),
+        "successor_job_json": str(successor_dir / f"{safe_target}.job.json"),
+        "registry_access": "none",
+    }
+
+
+def _keypoint_authority_member_args(authority: Mapping[str, Any]) -> tuple[str, ...]:
+    return (
+        "--crop-run",
+        str(authority["crop_run"]),
+        "--raw-run",
+        str(authority["raw_run"]),
+        "--quality-run",
+        str(authority["quality_run"]),
+        "--refined-run",
+        str(authority["refined_run"]),
+        "--body-frame-run",
+        str(authority["body_frame_run"]),
+    )
+
+
+def _build_keypoint_authority_job(
+    *,
+    stage: str,
+    workflow_id: str,
+    target: keypoints.PlannedWholeRecordingTarget,
+    authority: Mapping[str, Any],
+    repo: Path,
+    palette_commit: str,
+    run_root: Path,
+    resources: LsfResources,
+    upstream_job_keys: tuple[str, ...],
+) -> LsfJob:
+    """Render the activation or successor job of one target's keypoint chain."""
+
+    target_id = target.target.target_id
+    safe_target = safe_component(target_id, default="target", max_length=56)
+    analysis_zarr = target.target.analysis_zarr
+    common = (
+        "--analysis-zarr",
+        str(analysis_zarr),
+        *_keypoint_authority_member_args(authority),
+    )
+    if stage == "keypoint_bundle_activation":
+        job_key = f"keypoint_bundle_activation:{target_id}"
+        name_prefix = "kp_activate"
+        worker: tuple[str, ...] = (
+            str(repo / "scripts" / "py"),
+            "-m",
+            "fisheye.cluster.keypoints.recording_authority",
+            "activation",
+            *common,
+            "--plan-json",
+            str(authority["activation_plan_json"]),
+            "--apply-json",
+            str(authority["activation_apply_json"]),
+            "--job-json",
+            str(authority["activation_job_json"]),
+            "--plan-id",
+            workflow_id,
+            "--job-key",
+            job_key,
+            *(
+                ("--replace-active-raw-run", str(authority["replace_active_raw_run"]))
+                if authority.get("replace_active_raw_run")
+                else ()
+            ),
+        )
+        expected_outputs = (
+            str(authority["activation_apply_json"]),
+            str(authority["activation_job_json"]),
+        )
+    elif stage == "keypoint_coordinate_successor":
+        job_key = f"keypoint_coordinate_successor:{target_id}"
+        name_prefix = "kp_successor"
+        worker = (
+            str(repo / "scripts" / "py"),
+            "-m",
+            "fisheye.cluster.keypoints.recording_authority",
+            "successor",
+            *common,
+            "--successor-run",
+            str(authority["successor_run"]),
+            "--keypoint-model-path",
+            str(authority["keypoint_model_path"]),
+            "--inspect-json",
+            str(authority["successor_inspect_json"]),
+            "--apply-json",
+            str(authority["successor_apply_json"]),
+            "--job-json",
+            str(authority["successor_job_json"]),
+            "--plan-id",
+            workflow_id,
+            "--job-key",
+            job_key,
+        )
+        expected_outputs = (
+            str(analysis_zarr / "keypoints_runs" / str(authority["successor_run"])),
+            str(authority["successor_job_json"]),
+        )
+    else:  # pragma: no cover - internal misuse
+        raise ValueError(f"Unknown keypoint authority stage {stage!r}.")
+    job_name = safe_component(
+        f"{name_prefix}_{workflow_id}_{safe_target}",
+        default=stage,
+        max_length=120,
+    )
+    command = build_runtime_command(
+        worker,
+        status_path_template=(
+            run_root / "status" / f"{safe_target}.{stage}.{RUNTIME_JOB_ID_TOKEN}.json"
+        ),
+        workflow_id=workflow_id,
+        family="analysis.whole_recording",
+        job_key=job_key,
+        stage=stage,
+        cwd=repo,
+        environment_overrides={
+            REGISTRY_WRITES_DISABLED_ENV: "1",
+            "PALETTE_REPO": str(repo),
+            "PALETTE_COMMIT": palette_commit,
+        },
+        expected_output_templates=expected_outputs,
+        python_launcher=(str(repo / "scripts" / "py"),),
+    )
+    return LsfJob(
+        job_key=job_key,
+        job_name=job_name,
+        command=command,
+        resources=resources,
+        stdout_path=run_root / "logs" / f"{job_name}.%J.out",
+        stderr_path=run_root / "logs" / f"{job_name}.%J.err",
+        dependency=LsfDependency(upstream_job_keys),
+        metadata={
+            "target_id": target_id,
+            "analysis_zarr": str(analysis_zarr),
+            "raw_keypoint_run": str(authority["raw_run"]),
+            "keypoint_successor_run": str(authority["successor_run"]),
+            "prior_authority_at_plan": authority.get("prior_authority_at_plan"),
+            "replace_active_raw_run": authority.get("replace_active_raw_run"),
+            "registry_access": "none",
+            "commits_root_keypoint_bundle_authority": (
+                stage == "keypoint_bundle_activation"
+            ),
         },
     )
 
@@ -692,12 +1126,28 @@ def build_plan(
     max_active_targets: int | None = None,
     validate_outputs: bool = True,
     validation_resources: LsfResources | None = None,
+    publication_resources: LsfResources | None = None,
     validation_sample_rows: int = 32,
     cleanup_roi_caches: bool = False,
     roi_cache_cleanup_allowed_root: Path = DEFAULT_ROI_CACHE_CLEANUP_ROOT,
     roi_cache_cleanup_resources: LsfResources | None = None,
     roi_cache_bundles: Sequence[Mapping[str, Any]] = (),
+    mask_eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+    keypoint_activation_resources: LsfResources = DEFAULT_KEYPOINT_ACTIVATION_RESOURCES,
+    keypoint_successor_resources: LsfResources = DEFAULT_KEYPOINT_SUCCESSOR_RESOURCES,
+    replace_active_keypoint_raw_runs: Sequence[str] = (),
 ) -> WholeRecordingAnalysisPlan:
+    mask_eye_assignment_method = str(mask_eye_assignment_method)
+    replace_raw_runs = frozenset(
+        str(value).strip() for value in replace_active_keypoint_raw_runs
+    )
+    if any(not value for value in replace_raw_runs):
+        raise ValueError("replace_active_keypoint_raw_runs entries must be nonempty.")
+    if mask_eye_assignment_method not in EYES_UNION_ASSIGNMENT_METHODS:
+        raise ValueError(
+            "mask_eye_assignment_method must be one of "
+            f"{EYES_UNION_ASSIGNMENT_METHODS!r}; got {mask_eye_assignment_method!r}."
+        )
     run_root = run_root.expanduser().resolve()
     if max_active_targets is not None and int(max_active_targets) <= 0:
         raise ValueError("max_active_targets must be positive when provided.")
@@ -709,11 +1159,6 @@ def build_plan(
     run_label = keypoint_plan.run_label
     mask_label = safe_component(mask_run_label, default=f"{run_label}_subject_masks")
     mask_names = build_subject_mask_run_names(mask_label)
-    keypoint_finalizer = next(
-        job
-        for job in keypoint_plan.lsf_workflow.jobs
-        if job.job_key == keypoint_plan.registry_finalizer_job_key
-    )
     jobs = [
         job
         for job in keypoint_plan.lsf_workflow.jobs
@@ -731,6 +1176,7 @@ def build_plan(
     planned_targets: list[PlannedAnalysisTarget] = []
     mask_finalizer_keys: list[str] = []
     mask_publication_keys: list[str] = []
+    used_replace_raw_runs: set[str] = set()
 
     for target_index, target in enumerate(keypoint_plan.targets):
         _refuse_mask_output_collisions(target.target.analysis_zarr, mask_names)
@@ -764,7 +1210,47 @@ def build_plan(
             expected_work_units_manifest=expected_work_units_manifest,
             geometry_crop_run=geometry_crop_run,
         )
+        successor_run = keypoint_coordinate_successor_run_name(
+            target.run_names.keypoint_run
+        )
+        keypoint_authority = _plan_keypoint_authority(
+            target,
+            keypoint_run_root=keypoint_plan.run_root,
+            successor_run=successor_run,
+            replace_raw_runs=replace_raw_runs,
+        )
+        if keypoint_authority["replace_active_raw_run"] is not None:
+            used_replace_raw_runs.add(str(keypoint_authority["replace_active_raw_run"]))
         refinement_job = jobs_by_key[target.refinement_job_key]
+        # Activation also waits for mask inference. Every root writer in this
+        # plan takes the archive publication lock, but the activation's lease
+        # write briefly drops the root's consolidated envelope and the lock is
+        # only as good as the cluster's NFS flock. Ordering makes the
+        # activation and successor the only writers of this archive while they
+        # run, at no cost to the critical path: mask finalization needs both
+        # the successor and mask inference anyway.
+        activation_job = _build_keypoint_authority_job(
+            stage="keypoint_bundle_activation",
+            workflow_id=run_label,
+            target=target,
+            authority=keypoint_authority,
+            repo=keypoint_plan.repo,
+            palette_commit=keypoint_plan.palette_commit,
+            run_root=run_root,
+            resources=keypoint_activation_resources,
+            upstream_job_keys=(refinement_job.job_key, inference_job.job_key),
+        )
+        successor_job = _build_keypoint_authority_job(
+            stage="keypoint_coordinate_successor",
+            workflow_id=run_label,
+            target=target,
+            authority=keypoint_authority,
+            repo=keypoint_plan.repo,
+            palette_commit=keypoint_plan.palette_commit,
+            run_root=run_root,
+            resources=keypoint_successor_resources,
+            upstream_job_keys=(activation_job.job_key,),
+        )
         finalization_job = _build_subject_mask_finalization_job(
             workflow_id=run_label,
             target=target,
@@ -775,8 +1261,10 @@ def build_plan(
             resources=mask_finalization_resources,
             num_workers=mask_finalize_num_workers,
             inference_job=inference_job,
-            refinement_job=refinement_job,
+            successor_job=successor_job,
+            successor_run=successor_run,
             geometry_crop_run=geometry_crop_run,
+            eye_assignment_method=mask_eye_assignment_method,
         )
         publication_job = _build_subject_mask_publication_job(
             workflow_id=run_label,
@@ -784,13 +1272,21 @@ def build_plan(
             run_names=mask_names,
             repo=keypoint_plan.repo,
             run_root=run_root,
-            resources=validation_resources
-            or LsfResources(queue="short", ncores=4, mem_gb=32, walltime="2:00"),
+            resources=publication_resources
+            or DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES,
             finalization_job=finalization_job,
             expected_work_units_manifest=expected_work_units_manifest,
             geometry_crop_run=geometry_crop_run,
         )
-        jobs.extend((inference_job, finalization_job, publication_job))
+        jobs.extend(
+            (
+                activation_job,
+                successor_job,
+                inference_job,
+                finalization_job,
+                publication_job,
+            )
+        )
         mask_finalizer_keys.append(finalization_job.job_key)
         mask_publication_keys.append(publication_job.job_key)
         concurrency_gate_job_key = None
@@ -834,6 +1330,8 @@ def build_plan(
                 },
                 keypoint_run=target.run_names.keypoint_run,
                 refined_keypoint_run=target.run_names.refined_keypoint_run,
+                keypoint_successor_run=successor_run,
+                keypoint_authority=keypoint_authority,
                 subject_masks=mask_names,
                 subject_mask_expected_work_units_manifest=(
                     expected_work_units_manifest
@@ -841,11 +1339,20 @@ def build_plan(
                 subject_mask_expected_work_units=expected_work_units,
                 keypoint_prediction_job_key=target.prediction_job_key,
                 keypoint_refinement_job_key=target.refinement_job_key,
+                keypoint_activation_job_key=activation_job.job_key,
+                keypoint_successor_job_key=successor_job.job_key,
                 subject_mask_inference_job_key=inference_job.job_key,
                 subject_mask_finalization_job_key=finalization_job.job_key,
                 subject_mask_publication_job_key=publication_job.job_key,
                 target_concurrency_gate_job_key=concurrency_gate_job_key,
             )
+        )
+
+    unused_replace_raw_runs = sorted(replace_raw_runs - used_replace_raw_runs)
+    if unused_replace_raw_runs:
+        raise ValueError(
+            "replace_active_keypoint_raw_runs names no active keypoint bundle of "
+            "any planned target: " + ", ".join(unused_replace_raw_runs)
         )
 
     analysis_validation_job_key: str | None = None
@@ -901,63 +1408,24 @@ def build_plan(
             )
         )
 
-    registry_job_key = "registry_finalize"
-    registry_job_name = safe_component(
-        f"analysis_registry_{run_label}",
-        default="analysis_registry_finalize",
-        max_length=120,
-    )
-    registry_output = (
-        run_root / "registry" / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
-    )
-    registry_worker = (
-        str(keypoint_plan.repo / "scripts" / "py"),
-        "-m",
-        "fisheye.cluster.whole_recording_analysis_registry_finalize",
-        str(run_root),
-        "--registry",
-        str(keypoint_plan.registry),
-        "--apply",
-        "--output-json",
-        str(registry_output),
-    )
-    registry_command = build_runtime_command(
-        registry_worker,
-        status_path_template=(
-            run_root / "status" / f"registry_finalizer.{RUNTIME_JOB_ID_TOKEN}.json"
-        ),
-        workflow_id=run_label,
-        family="analysis.whole_recording",
-        job_key=registry_job_key,
-        stage="registry_finalization",
-        cwd=keypoint_plan.repo,
-        expected_output_templates=(str(registry_output),),
-        python_launcher=(str(keypoint_plan.repo / "scripts" / "py"),),
-    )
-    jobs.append(
-        LsfJob(
-            job_key=registry_job_key,
-            job_name=registry_job_name,
-            command=registry_command,
-            resources=keypoint_finalizer.resources,
-            stdout_path=run_root / "logs" / f"{registry_job_name}.%J.out",
-            stderr_path=run_root / "logs" / f"{registry_job_name}.%J.err",
-            dependency=LsfDependency(
-                (analysis_validation_job_key,)
-                if analysis_validation_job_key is not None
-                else tuple(mask_publication_keys)
-            ),
-            metadata={
-                "whole_recording_analysis_join": True,
-                "target_count": len(planned_targets),
-                "subject_mask_finalizer_job_keys": list(mask_finalizer_keys),
-                "subject_mask_publication_job_keys": list(mask_publication_keys),
-                "registry": str(keypoint_plan.registry),
-            },
-        )
-    )
+    # This planner submits no registry job. The registry has one writer, on
+    # the workstation: after the run, one registry_rescan --reconcile-step-status
+    # over the plan's analysis Zarrs (recorded in the plan as
+    # ``deferred_registry_update``). The keypoint planner's own registry job is
+    # dropped from the composed workflow above for the same reason.
+    omitted_registry_job_key = keypoint_plan.registry_finalizer_job_key
     cleanup_job_key: str | None = None
     if cleanup_roi_caches:
+        # The destructive ROI-cache cleanup waits on the plan's last check of
+        # the outputs, the independent output validation. Without it nothing
+        # would stand between a failed run and the deletion of its cache, so
+        # the plan is refused.
+        if analysis_validation_job_key is None:
+            raise ValueError(
+                "ROI-cache cleanup waits on the analysis validation, which "
+                "this plan has switched off."
+            )
+        cleanup_gate_job_key = analysis_validation_job_key
         cleanup_job_key = "roi_cache_cleanup"
         cleanup_job_name = safe_component(
             f"analysis_cache_cleanup_{run_label}",
@@ -1000,9 +1468,10 @@ def build_plan(
                 or LsfResources(queue="short", ncores=1, mem_gb=4, walltime="1:00"),
                 stdout_path=run_root / "logs" / f"{cleanup_job_name}.%J.out",
                 stderr_path=run_root / "logs" / f"{cleanup_job_name}.%J.err",
-                dependency=LsfDependency((registry_job_key,)),
+                dependency=LsfDependency((cleanup_gate_job_key,)),
                 metadata={
                     "destructive_cleanup": True,
+                    "gated_on_job_key": cleanup_gate_job_key,
                     "allowed_root": str(
                         roi_cache_cleanup_allowed_root.expanduser().resolve()
                     ),
@@ -1019,6 +1488,12 @@ def build_plan(
         for job in jobs
         if job.job_key.startswith("predict:") or job.job_key.startswith("refine:")
     )
+    keypoint_authority_jobs = tuple(
+        job
+        for job in jobs
+        if job.job_key.startswith("keypoint_bundle_activation:")
+        or job.job_key.startswith("keypoint_coordinate_successor:")
+    )
     mask_jobs = tuple(
         job
         for job in jobs
@@ -1031,7 +1506,6 @@ def build_plan(
         if analysis_validation_job_key is not None
         else ()
     )
-    registry_jobs = tuple(job for job in jobs if job.job_key == registry_job_key)
     cleanup_jobs = (
         tuple(job for job in jobs if job.job_key == cleanup_job_key)
         if cleanup_job_key is not None
@@ -1053,31 +1527,38 @@ def build_plan(
                 provides=("refined_keypoints",),
             ),
             LsfWorkflowFragment(
+                fragment_id="keypoint_authority",
+                jobs=keypoint_authority_jobs,
+                requires=("refined_keypoints",),
+                provides=("keypoint_coordinate_successor",),
+                metadata={
+                    "order": (
+                        "four_member_publication_and_mask_inference -> "
+                        "keypoint_bundle_activation -> keypoint_coordinate_successor"
+                    ),
+                    "registry_access": "none",
+                },
+            ),
+            LsfWorkflowFragment(
                 fragment_id="subject_masks",
                 jobs=mask_jobs,
-                requires=("roi_cache", "refined_keypoints"),
+                requires=("roi_cache", "keypoint_coordinate_successor"),
                 provides=("refined_subject_masks",),
             ),
             LsfWorkflowFragment(
                 fragment_id="analysis_validation",
                 jobs=validation_jobs,
-                requires=("refined_keypoints", "refined_subject_masks"),
-                provides=("validated_analysis",),
-            ),
-            LsfWorkflowFragment(
-                fragment_id="registry",
-                jobs=registry_jobs,
                 requires=(
-                    ("validated_analysis",)
-                    if validation_jobs
-                    else ("refined_keypoints", "refined_subject_masks")
+                    "refined_keypoints",
+                    "keypoint_coordinate_successor",
+                    "refined_subject_masks",
                 ),
-                provides=("registry_reconciled",),
+                provides=("validated_analysis",),
             ),
             LsfWorkflowFragment(
                 fragment_id="cache_cleanup",
                 jobs=cleanup_jobs,
-                requires=("registry_reconciled",),
+                requires=("validated_analysis",),
                 provides=("cache_cleaned",),
             ),
         )
@@ -1093,8 +1574,15 @@ def build_plan(
             "target_count": len(planned_targets),
             "fork_join_contract": (
                 "keypoint_prediction_and_subject_mask_inference_parallel;"
-                "subject_mask_finalization_joins_keypoint_refinement_and_mask_inference"
+                "keypoint_bundle_activation_joins_keypoint_refinement_and_mask_inference;"
+                "keypoint_coordinate_successor_after_activation;"
+                "subject_mask_finalization_after_coordinate_successor"
             ),
+            "assignment_keypoint_source": {
+                "group": ASSIGNMENT_KEYPOINT_GROUP,
+                "run": "keypoint_coordinate_successor",
+                "eye_angle_profile": "direct",
+            },
             "mask_run_label": mask_label,
             "composition_contract": "reusable_workflow_fragments_v1",
             "max_active_targets": resolved_max_active_targets,
@@ -1119,6 +1607,11 @@ def build_plan(
         roi_cache_cleanup_job_key=cleanup_job_key,
         roi_cache_bundles=tuple(dict(bundle) for bundle in roi_cache_bundles),
         lsf_workflow=workflow,
+        deferred_registry_update=deferred_registry_update_record(
+            registry_path=keypoint_plan.registry,
+            analysis_zarrs=[target.analysis_zarr for target in planned_targets],
+            omitted_job_keys=(omitted_registry_job_key,),
+        ),
     )
 
 
@@ -1237,7 +1730,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mask-model-label-schema-id", default="subject_v1_union")
     parser.add_argument("--mask-model-top-k", type=int, default=5)
+    parser.add_argument(
+        "--mask-eye-assignment-method",
+        choices=EYES_UNION_ASSIGNMENT_METHODS,
+        default=EYES_UNION_ASSIGNMENT_METHOD,
+        help=(
+            "eyes_union assignment method rendered into each subject-mask "
+            "finalization job and recorded in its job metadata when non-default "
+            f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
+        ),
+    )
     parser.add_argument("--handoff-package-dir", type=Path)
+    parser.add_argument(
+        "--replace-active-keypoint-raw-run",
+        action="append",
+        default=[],
+        metavar="RAW_RUN",
+        help=(
+            "Allow the keypoint bundle activation to replace an active keypoint "
+            "bundle whose raw member is exactly RAW_RUN (repeatable, one per "
+            "distinct active raw run). Without it a target with a different "
+            "active keypoint bundle is refused at plan time; a name that matches "
+            "no target's active bundle is refused too."
+        ),
+    )
     parser.add_argument(
         "--max-active-targets",
         type=int,
@@ -1247,6 +1763,50 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--validation-sample-rows", type=int, default=32)
+    parser.add_argument(
+        "--prediction-walltime",
+        default=None,
+        help=(
+            "Run limit (H:MM) for each keypoint prediction job. Default: none, "
+            "so the queue's default limit applies."
+        ),
+    )
+    parser.add_argument(
+        "--mask-inference-walltime",
+        default=None,
+        help=(
+            "Run limit (H:MM) for each subject-mask inference job. Default: "
+            "none, so the queue's default limit applies."
+        ),
+    )
+    parser.add_argument(
+        "--publication-queue",
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.queue,
+        help="LSF queue for each recording's subject-mask bundle publication.",
+    )
+    parser.add_argument(
+        "--publication-ncores",
+        type=int,
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.ncores,
+        help=(
+            "Slots for subject-mask publication. The publisher's core-writer, "
+            "quality and contour worker pools are sized to this value."
+        ),
+    )
+    parser.add_argument(
+        "--publication-mem-gb",
+        type=int,
+        default=None,
+        help=(
+            "Per-slot memory (GB) for subject-mask publication. Default: derived "
+            "from --publication-ncores by subject_mask_publication_memory_gb."
+        ),
+    )
+    parser.add_argument(
+        "--publication-walltime",
+        default=DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES.walltime,
+        help="Wall-time limit (H:MM) for subject-mask publication.",
+    )
     parser.add_argument(
         "--no-analysis-validation",
         action="store_true",
@@ -1309,7 +1869,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Submit a separate terminal job that removes planned NRS ROI "
-            "caches after registry success."
+            "caches after the output validation succeeds."
         ),
     )
     parser.add_argument(
@@ -1318,6 +1878,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROI_CACHE_CLEANUP_ROOT,
     )
     mode = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument(
+        "--submit-host",
+        default=os.environ.get("PALETTE_LSF_SUBMIT_HOST"),
+        help=(
+            "SSH host that runs each bsub command in --apply mode (for example "
+            "login1-citrus-poller), so the planner can run on a workstation "
+            "without LSF. Unset: bsub runs on this machine, as before."
+        ),
+    )
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -1423,7 +1992,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         ),
         progress_every_batches=1,
-        prediction_resources=LsfResources(queue="gpu_l4", ncores=4, mem_gb=32, gpus=1),
+        prediction_resources=LsfResources(
+            queue="gpu_l4",
+            ncores=4,
+            mem_gb=32,
+            gpus=1,
+            walltime=args.prediction_walltime,
+        ),
         refinement_resources=LsfResources(
             queue="short", ncores=4, mem_gb=16, walltime="1:00"
         ),
@@ -1444,11 +2019,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_root=run_root,
         mask_run_label=args.mask_run_label or f"{args.run_label}_subject_masks",
         mask_inference_resources=LsfResources(
-            queue="gpu_l4", ncores=8, mem_gb=48, gpus=1
+            queue="gpu_l4",
+            ncores=8,
+            mem_gb=48,
+            gpus=1,
+            walltime=args.mask_inference_walltime,
         ),
-        mask_finalization_resources=LsfResources(queue="short", ncores=16, mem_gb=32),
+        mask_finalization_resources=DEFAULT_SUBJECT_MASK_FINALIZATION_RESOURCES,
         mask_batch_size=args.batch_size_sm,
-        mask_finalize_num_workers=16,
+        mask_finalize_num_workers=SUBJECT_MASK_FINALIZATION_WORKERS,
+        mask_eye_assignment_method=args.mask_eye_assignment_method,
+        replace_active_keypoint_raw_runs=tuple(args.replace_active_keypoint_raw_run),
         model_coverage_class=args.mask_model_coverage_class,
         model_component_coverage_key=args.mask_model_component_coverage_key,
         model_label_schema_id=args.mask_model_label_schema_id,
@@ -1459,6 +2040,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         validation_resources=LsfResources(
             queue="short", ncores=1, mem_gb=16, walltime="1:00"
         ),
+        publication_resources=LsfResources(
+            queue=args.publication_queue,
+            ncores=int(args.publication_ncores),
+            mem_gb=(
+                int(args.publication_mem_gb)
+                if args.publication_mem_gb is not None
+                else subject_mask_publication_memory_gb(
+                    int(args.publication_ncores)
+                )[1]
+            ),
+            walltime=args.publication_walltime,
+        ),
         validation_sample_rows=int(args.validation_sample_rows),
         cleanup_roi_caches=bool(args.cleanup_roi_caches_after_success),
         roi_cache_cleanup_allowed_root=args.roi_cache_cleanup_allowed_root,
@@ -1468,7 +2061,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         roi_cache_bundles=tuple(bundle.to_json() for bundle in cache_bundle_plans),
     )
     if args.apply:
-        result = apply_plan(plan)
+        submit_host = str(args.submit_host or "").strip()
+        result = apply_plan(
+            plan,
+            runner=(
+                build_ssh_bsub_runner(submit_host) if submit_host else subprocess.run
+            ),
+        )
         print(
             json.dumps(result, indent=2, sort_keys=True)
             if args.json
@@ -1490,6 +2089,11 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "ASSIGNMENT_KEYPOINT_GROUP",
+    "DEFAULT_KEYPOINT_ACTIVATION_RESOURCES",
+    "DEFAULT_KEYPOINT_SUCCESSOR_RESOURCES",
+    "DEFAULT_SUBJECT_MASK_PUBLICATION_RESOURCES",
+    "subject_mask_publication_memory_gb",
     "PLAN_SCHEMA",
     "PlannedAnalysisTarget",
     "SubjectMaskRunNames",

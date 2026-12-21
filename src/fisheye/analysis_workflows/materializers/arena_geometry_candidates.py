@@ -667,14 +667,36 @@ def _source_camera_candidate_binding(
         raise RecordingGeometryError(
             "Palette fit camera does not match the analysis Zarr camera."
         )
+    # Root attributes win when set; an explicitly supplied binding (for a
+    # recording whose root lacks them, taken from its geometry contract) fills
+    # the gaps; any disagreement refuses. Same rule as the clipped branch.
+    requested_arena = dict(arena_binding or {})
     arena = {
-        "rig_id": _required_text(attrs.get("rig_id"), label="root.rig_id"),
-        "canvas_name": _required_text(
-            attrs.get("canvas_name"), label="root.canvas_name"
+        "rig_id": _required_text(
+            attrs.get("rig_id") or requested_arena.get("rig_id"),
+            label="root.rig_id",
         ),
-        "arena_id": _required_text(attrs.get("arena_id"), label="root.arena_id"),
+        "canvas_name": _required_text(
+            attrs.get("canvas_name") or requested_arena.get("canvas_name"),
+            label="root.canvas_name",
+        ),
+        "arena_id": _required_text(
+            attrs.get("arena_id") or requested_arena.get("arena_id"),
+            label="root.arena_id",
+        ),
         "camera_serial": camera_serial,
     }
+    for name in ("rig_id", "canvas_name", "arena_id"):
+        root_value = attrs.get(name)
+        supplied_value = requested_arena.get(name)
+        if (
+            root_value is not None
+            and supplied_value is not None
+            and str(root_value) != str(supplied_value)
+        ):
+            raise RecordingGeometryError(
+                f"Explicit {name} conflicts with the analysis Zarr."
+            )
     source_video_metadata = _required_mapping(
         attrs.get("source_video_metadata"), label="root.source_video_metadata"
     )
@@ -709,6 +731,61 @@ def _source_camera_candidate_binding(
         "pixel_frame_record_sha256": endpoint.record_sha256,
     }
     return coordinate, arena, source_video_metadata
+
+
+def _single_video_source_identity(
+    source_video_metadata: Mapping[str, Any],
+    *,
+    recording_root: Path,
+) -> tuple[int, str, Path | None]:
+    """Size, file name and (when known) exact path of the one source video.
+
+    A whole-video analysis Zarr records ``file_fingerprint`` and ``source_video``
+    directly. A unified source recording records a clip collection; when that
+    collection has exactly one member, that member is the recording-level video.
+    """
+
+    if source_video_metadata.get("layout") == "clipped_video_collection":
+        collection = _required_mapping(
+            source_video_metadata.get("collection"),
+            label="root.source_video_metadata.collection",
+        )
+        members = collection.get("members")
+        if not isinstance(members, list) or len(members) != 1:
+            raise RecordingGeometryError(
+                "A single-video Palette fit can bind only a one-member video "
+                "collection."
+            )
+        member = _required_mapping(
+            members[0], label="root.source_video_metadata.collection.members[0]"
+        )
+        relative = _required_text(
+            member.get("relative_path"),
+            label="root.source_video_metadata.collection.members[0].relative_path",
+        )
+        if int(member.get("frame_count", -1)) != int(
+            source_video_metadata.get("total_frames", -2)
+        ):
+            raise RecordingGeometryError(
+                "One-member video collection frame count disagrees with its total."
+            )
+        fingerprint = _required_mapping(
+            member.get("file_fingerprint"),
+            label=(
+                "root.source_video_metadata.collection.members[0].file_fingerprint"
+            ),
+        )
+        path = (recording_root / relative).expanduser().resolve()
+        return int(fingerprint.get("size_bytes", 0)), path.name, path
+    fingerprint = _required_mapping(
+        source_video_metadata.get("file_fingerprint"),
+        label="root.source_video_metadata.file_fingerprint",
+    )
+    return (
+        int(fingerprint.get("size_bytes", 0)),
+        str(source_video_metadata.get("source_video")),
+        None,
+    )
 
 
 def build_reviewed_palette_geometry_candidate_record(
@@ -794,18 +871,20 @@ def build_reviewed_palette_geometry_candidate_record(
         )
     source_mode = str(source.get("mode") or "single_video")
     if source_mode == "single_video":
+        expected_size, expected_name, expected_path = _single_video_source_identity(
+            source_video_metadata,
+            recording_root=zarr_path.parent.parent,
+        )
+        fit_video_path = Path(str(source.get("video_path")))
         if (
             int(source.get("frame_count", 0))
             != int(source_video_metadata.get("total_frames", 0))
-            or int(source.get("video_size_bytes", 0))
-            != int(
-                _required_mapping(
-                    source_video_metadata.get("file_fingerprint"),
-                    label="root.source_video_metadata.file_fingerprint",
-                ).get("size_bytes", 0)
+            or int(source.get("video_size_bytes", 0)) != expected_size
+            or fit_video_path.name != expected_name
+            or (
+                expected_path is not None
+                and fit_video_path.expanduser().resolve() != expected_path
             )
-            or Path(str(source.get("video_path"))).name
-            != str(source_video_metadata.get("source_video"))
         ):
             raise RecordingGeometryError(
                 "Palette fit source video does not match the analysis Zarr source identity."
@@ -1685,6 +1764,44 @@ def validate_arena_geometry_candidate_record(record: Mapping[str, Any]) -> None:
     raise RecordingGeometryError(
         f"Unsupported arena-geometry candidate kind: {kind!r}."
     )
+
+
+def complete_acquisition_candidate_runs(
+    root: Any,
+    *,
+    camera_serial: str,
+) -> tuple[str, ...]:
+    """Complete acquisition candidate runs that may concern one camera.
+
+    A complete run counts when its attributes or record name the acquisition
+    kind and its record binds this camera or binds no readable camera, so an
+    unreadable run is reported as present rather than ignored. Callers proving
+    that no registered dish exists must open the archive without consolidated
+    metadata, because candidates are published into a mutable family.
+    """
+
+    serial = _required_text(camera_serial, label="camera_serial")
+    try:
+        parent = root[f"analysis/{CANDIDATE_RUNS_PARENT}"]
+    except KeyError:
+        return ()
+    found: list[str] = []
+    for name, group in sorted(parent.groups()):
+        attrs = dict(group.attrs)
+        if attrs.get("palette_run_completion_status") != "complete":
+            continue
+        record = attrs.get("candidate_record")
+        record = record if isinstance(record, Mapping) else {}
+        if ACQUISITION_CANDIDATE_KIND not in {
+            attrs.get("candidate_kind"),
+            record.get("candidate_kind"),
+        }:
+            continue
+        arena = record.get("arena_binding")
+        bound_camera = arena.get("camera_serial") if isinstance(arena, Mapping) else None
+        if bound_camera is None or str(bound_camera) == serial:
+            found.append(str(name))
+    return tuple(found)
 
 
 def _recovery_binding(verified: VerifiedRecordingGeometryRecovery) -> dict[str, Any]:
@@ -2584,6 +2701,7 @@ __all__ = [
     "PALETTE_CANDIDATE_KIND",
     "build_acquisition_geometry_candidate_record",
     "build_reviewed_palette_geometry_candidate_record",
+    "complete_acquisition_candidate_runs",
     "plan_producer_native_acquisition_geometry_candidate",
     "plan_recovered_acquisition_geometry_candidate",
     "plan_reviewed_palette_geometry_candidate",

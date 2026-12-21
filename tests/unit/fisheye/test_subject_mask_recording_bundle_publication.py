@@ -1440,6 +1440,16 @@ def test_recording_bundle_publishes_coordinate_bound_members_and_subject_shape_v
             run_name="must_not_plan",
             storage_profile=SUBJECT_SHAPE_ACCESS_AWARE_CANDIDATE_PROFILE_ID,
         )
+    with pytest.raises(ValueError, match="activate the bundle"):
+        build_subject_shape_materialization_plan(
+            analysis,
+            scratch_root=tmp_path / "inactive_bundle_eligible_profile_rejected",
+            refined_run=None,
+            subject_mask_bundle_id="bundle_coordinate_v4",
+            allow_inactive_subject_mask_bundle=True,
+            run_name="must_not_plan_eligible",
+            storage_profile=SUBJECT_SHAPE_ACCESS_AWARE_SUPPORTED_PROFILE_ID,
+        )
     with pytest.raises(ValueError, match="differs from the selected"):
         build_subject_shape_materialization_plan(
             analysis,

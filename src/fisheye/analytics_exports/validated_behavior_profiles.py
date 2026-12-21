@@ -18,6 +18,7 @@ from .validated_behavior_contracts import (
     ValidatedBehaviorTableSpec,
 )
 from .validated_behavior_core_behavior_adapters import (
+    build_core_behavior_bout_frame_clock_eye_median_row_extractors,
     build_core_behavior_bout_frame_clock_row_extractors,
     build_core_behavior_bout_row_extractors,
     build_core_behavior_row_extractors,
@@ -29,6 +30,10 @@ from .validated_behavior_bout_kinematics_contracts import (
 from .validated_behavior_frame_clock_contracts import (
     FRAME_CLOCK_EXPORT_PROFILE_ID,
     FRAME_CLOCK_EXPORT_TABLE_SPECS,
+)
+from .validated_behavior_eye_median_contracts import (
+    EYE_MEDIAN_EXPORT_PROFILE_ID,
+    EYE_MEDIAN_EXPORT_TABLE_SPECS,
 )
 from .validated_behavior_core_behavior_contracts import (
     CORE_BEHAVIOR_EXPORT_PROFILE_ID,
@@ -141,6 +146,13 @@ INSTALLED_VALIDATED_BEHAVIOR_PROFILES: Mapping[str, ValidatedBehaviorExportProfi
                 table_specs=FRAME_CLOCK_EXPORT_TABLE_SPECS,
                 row_extractor_factory=(
                     build_core_behavior_bout_frame_clock_row_extractors
+                ),
+            ),
+            EYE_MEDIAN_EXPORT_PROFILE_ID: ValidatedBehaviorExportProfile(
+                profile_id=EYE_MEDIAN_EXPORT_PROFILE_ID,
+                table_specs=EYE_MEDIAN_EXPORT_TABLE_SPECS,
+                row_extractor_factory=(
+                    build_core_behavior_bout_frame_clock_eye_median_row_extractors
                 ),
             ),
             CORE_CHASER_EXPORT_PROFILE_ID: ValidatedBehaviorExportProfile(

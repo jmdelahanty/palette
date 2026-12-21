@@ -19,6 +19,13 @@ The rule (``palette.orange_crop_cqp_gop1.v1``) reads the recorder summary:
 ``requested_gop_length`` is Orange's shard routing period (25), not the
 encoder GOP, and is not read. Any other combination is refused.
 
+The same field on a lossless crop: it is 1 when crop interleaving is off and
+otherwise the camera's full-frame GOP setting (25 in today's production
+presets), with ``resolved_gop_length`` still 1 because every frame is a
+keyframe. The lossless check therefore requires ``resolved_gop_length`` 1 and
+does not require any particular routing period: ``requested_gop_length`` must
+only be a positive integer, and the binding records the declared value.
+
 The QP the recorder actually received is sealed in the start snapshot at
 ``session.effective_configuration.environment.ORANGE_CROP_EXTERNAL_QP``
 (``{"value": "29", "source": ...}``; the value is a decimal string).

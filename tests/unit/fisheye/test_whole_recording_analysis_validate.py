@@ -84,8 +84,8 @@ def _root() -> FakeGroup:
                 "labels": list(mod.REFINED_LABELS),
             },
         },
-        assignment_keypoint_group="refined_keypoints_runs",
-        assignment_keypoints_run="refined_keypoints_test",
+        assignment_keypoint_group="keypoints_runs",
+        assignment_keypoints_run="keypoints_coordinate_successor_test",
         sampled_component_contours_status="computed",
         sampled_component_contours_requested=True,
         component_contours_requested=False,
@@ -103,7 +103,12 @@ def _root() -> FakeGroup:
     )
     return FakeGroup(
         {
-            "keypoints_runs": FakeGroup({"keypoints_test": _complete_group()}),
+            "keypoints_runs": FakeGroup(
+                {
+                    "keypoints_test": _complete_group(),
+                    "keypoints_coordinate_successor_test": _complete_group(),
+                }
+            ),
             "refined_keypoints_runs": FakeGroup(
                 {"refined_keypoints_test": _complete_group()}
             ),
@@ -115,7 +120,13 @@ def _root() -> FakeGroup:
     )
 
 
-def _write_plan(path: Path) -> None:
+def _write_plan(path: Path, *, bundle_id: str | None = None) -> None:
+    subject_masks = {
+        "subject_mask_run": "subject_masks_test",
+        "refined_subject_mask_run": "refined_subject_masks_test",
+    }
+    if bundle_id is not None:
+        subject_masks["subject_mask_bundle_id"] = bundle_id
     path.write_text(
         json.dumps(
             {
@@ -126,10 +137,8 @@ def _write_plan(path: Path) -> None:
                         "analysis_zarr": "/groups/example_analysis.zarr",
                         "keypoint_run": "keypoints_test",
                         "refined_keypoint_run": "refined_keypoints_test",
-                        "subject_masks": {
-                            "subject_mask_run": "subject_masks_test",
-                            "refined_subject_mask_run": "refined_subject_masks_test",
-                        },
+                        "keypoint_successor_run": "keypoints_coordinate_successor_test",
+                        "subject_masks": subject_masks,
                     }
                 ],
             }
@@ -382,3 +391,148 @@ def test_validate_analysis_plan_requires_authoritative_dense_masks(
 
     assert report["status"] == "invalid"
     assert "authoritative dense masks_roi" in report["targets"][0]["error"]["message"]
+
+
+def _direct_source(*_args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+    return {
+        "evidence_profile": mod.ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE,
+        "subject_mask_bundle_id": kwargs["bundle_id"],
+        "keypoint_run_path": "keypoints_runs/keypoints_coordinate_successor_test",
+        "keypoint_run_id": "keypoints_coordinate_successor_test",
+        "success_dataset": "pose_success",
+        "rebinding_run_id": None,
+        "bundle_active": False,
+    }
+
+
+def _validate_bundle_plan(tmp_path: Path, root, assignment_source_fn):  # noqa: ANN001, ANN202
+    plan_path = tmp_path / "plan.json"
+    _write_plan(plan_path, bundle_id="subject_mask_bundle_test")
+    calls: list[dict] = []
+
+    def source_fn(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        calls.append(dict(kwargs))
+        return assignment_source_fn(*args, **kwargs)
+
+    report = mod.validate_analysis_plan(
+        plan_path,
+        sample_rows=3,
+        open_root_fn=lambda *_args, **_kwargs: root,
+        bundle_validator_fn=lambda **_kwargs: {"bundle_id": "subject_mask_bundle_test"},
+        assignment_source_fn=source_fn,
+    )
+    return report, calls
+
+
+def test_validation_requires_direct_successor_assignment_source(tmp_path: Path) -> None:
+    report, calls = _validate_bundle_plan(tmp_path, _root(), _direct_source)
+
+    assert report["schema"] == "palette.whole_recording_analysis_validation.v3"
+    assert report["status"] == "ok", report
+    target = report["targets"][0]
+    assert target["assignment_keypoint_group"] == "keypoints_runs"
+    assert target["assignment_keypoint_run"] == "keypoints_coordinate_successor_test"
+    assert target["keypoint_successor_run"] == "keypoints_coordinate_successor_test"
+    assert target["assignment_keypoint_source"]["evidence_profile"] == (
+        mod.ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE
+    )
+    assert calls == [{"bundle_id": "subject_mask_bundle_test"}]
+
+
+def test_validation_fails_when_masks_were_assigned_from_refined_keypoints(
+    tmp_path: Path,
+) -> None:
+    root = _root()
+    refined = root["refined_subject_masks_runs"]["refined_subject_masks_test"]
+    refined.attrs["assignment_keypoint_group"] = "refined_keypoints_runs"
+    refined.attrs["assignment_keypoints_run"] = "refined_keypoints_test"
+
+    report, calls = _validate_bundle_plan(tmp_path, root, _direct_source)
+
+    assert report["status"] == "invalid"
+    assert "assignment lineage mismatch" in report["targets"][0]["error"]["message"]
+    assert calls == []
+
+
+def test_validation_fails_when_bundle_source_is_not_direct(tmp_path: Path) -> None:
+    def historical(*_args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        return {
+            **_direct_source(**kwargs),
+            "evidence_profile": "historical_rebound_assignment_v1",
+        }
+
+    def refusing(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise ValueError(
+            "Historical assignment evidence requires one explicit immutable "
+            "rebinding publication."
+        )
+
+    for source_fn in (historical, refusing):
+        report, _calls = _validate_bundle_plan(tmp_path, _root(), source_fn)
+        assert report["status"] == "invalid"
+
+
+def test_validation_refuses_plan_without_successor(tmp_path: Path) -> None:
+    plan_path = tmp_path / "plan.json"
+    _write_plan(plan_path)
+    document = json.loads(plan_path.read_text(encoding="utf-8"))
+    del document["targets"][0]["keypoint_successor_run"]
+    plan_path.write_text(json.dumps(document), encoding="utf-8")
+
+    report = mod.validate_analysis_plan(
+        plan_path,
+        open_root_fn=lambda *_args, **_kwargs: _root(),
+        contract_validator_fn=lambda *_args, **_kwargs: {"valid": True},
+    )
+
+    assert report["status"] == "invalid"
+    assert "successor" in report["targets"][0]["error"]["message"]
+
+
+def test_default_assignment_source_loads_inactive_bundle_without_rebinding(
+    monkeypatch,
+) -> None:
+    from fisheye.shared.zarr import assignment_keypoint_rebinding as rebinding
+    from fisheye.shared.zarr import (
+        subject_mask_bundle_coordinate_authority as coordinate_authority,
+    )
+
+    seen: dict[str, object] = {}
+    bound = type("Bound", (), {"active": False})()
+
+    def load_authority(analysis_zarr, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen["authority"] = (analysis_zarr, kwargs)
+        return bound
+
+    def load_source(analysis_zarr, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen["source"] = (analysis_zarr, kwargs)
+        return type(
+            "Source",
+            (),
+            {
+                "evidence_profile": rebinding.ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE,
+                "subject_mask_bundle_id": "b",
+                "keypoint_run_path": "keypoints_runs/s",
+                "keypoint_run_id": "s",
+                "success_dataset": "pose_success",
+                "rebinding_run_id": None,
+            },
+        )()
+
+    monkeypatch.setattr(
+        coordinate_authority,
+        "load_recording_subject_mask_coordinate_authority",
+        load_authority,
+    )
+    monkeypatch.setattr(rebinding, "load_assignment_keypoint_source", load_source)
+
+    result = mod.load_direct_assignment_source(Path("/x.zarr"), bundle_id="b")
+
+    assert seen["authority"] == (
+        Path("/x.zarr"),
+        {"bundle_id": "b", "allow_inactive": True},
+    )
+    # Eye angles' loader, with no rebinding run: only the direct profile resolves.
+    assert seen["source"] == (Path("/x.zarr"), {"subject_mask_authority": bound})
+    assert result["evidence_profile"] == rebinding.ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE
+    assert result["bundle_active"] is False

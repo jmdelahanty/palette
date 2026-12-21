@@ -83,6 +83,23 @@ def _job_record(
     }
 
 
+def _prepare_job_log_directories(job: LsfJob) -> None:
+    """Create the folders a job's stdout and stderr files go to, when possible.
+
+    LSF does not create them: a job whose log folder is missing still runs,
+    and its output, including the traceback of a failure, is lost. Planners
+    that already create their log folder are unaffected. A folder this host
+    cannot create (not visible or not writable from here) is left alone, as
+    before.
+    """
+
+    for path in (job.stdout_path, job.stderr_path):
+        try:
+            Path(path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+
+
 def submit_lsf_workflow(
     workflow: LsfWorkflow,
     *,
@@ -118,6 +135,7 @@ def submit_lsf_workflow(
     try:
         for job in workflow.topological_jobs():
             current_job = job
+            _prepare_job_log_directories(job)
             current_command = build_bsub_command(job, job_ids_by_key)
             current_result = None
             current_result = run_command(current_command, cwd=cwd, runner=runner)

@@ -3,6 +3,10 @@
 Run-manifest v1 binds a legacy-to-canonical conversion; run-manifest v2 binds a
 native detector publication.  Both carry the same canonical logical array
 schema v1 and remain selector-ineligible until a separate activation gate.
+Run-manifest v3 adds the coordinate catalog and an explicit
+``source_evidence_kind``: ``legacy_conversion``, ``native_detection``, or the
+additive ``acquisition_live_detection`` (the rig's live detector as selected by
+the acquisition crop ledger; v3 only).
 """
 
 from __future__ import annotations
@@ -68,6 +72,44 @@ CANONICAL_DETECTION_NATIVE_SOURCE_SCHEMA_ID = (
     "palette.canonical_detection.native_source_evidence"
 )
 CANONICAL_DETECTION_NATIVE_SOURCE_SCHEMA_VERSION = 1
+CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_ID = (
+    "palette.canonical_detection.acquisition_live_source_evidence"
+)
+CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_VERSION = 1
+# Run-manifest v3 source kinds.  ``acquisition_live_detection`` is additive:
+# the rig's live detector, as selected by the acquisition crop ledger, bound
+# to the realtime-products model record.  It exists only in v3 manifests.
+CANONICAL_DETECTION_SOURCE_KIND_LEGACY = "legacy_conversion"
+CANONICAL_DETECTION_SOURCE_KIND_NATIVE = "native_detection"
+CANONICAL_DETECTION_SOURCE_KIND_ACQUISITION_LIVE = "acquisition_live_detection"
+CANONICAL_DETECTION_V3_SOURCE_EVIDENCE_KINDS = (
+    CANONICAL_DETECTION_SOURCE_KIND_LEGACY,
+    CANONICAL_DETECTION_SOURCE_KIND_NATIVE,
+    CANONICAL_DETECTION_SOURCE_KIND_ACQUISITION_LIVE,
+)
+ACQUISITION_LIVE_SOURCE_KIND = "acquisition_live_detector"
+ACQUISITION_LIVE_PRODUCER_ID = "orange_live_acquisition"
+ACQUISITION_LIVE_LEDGER_RECORD_DIGEST_ALGORITHM = (
+    "sha256_sorted_compact_ascii_json_v1"
+)
+ACQUISITION_LIVE_REALTIME_RECORD_DIGEST_ALGORITHM = (
+    "sha256_sorted_compact_ascii_json_excluding_record_sha256_v1"
+)
+ACQUISITION_LIVE_COORDINATE_CONVENTION = {
+    "declared_coordinate_space": "full_frame_pixels",
+    "declared_layout": "xywh_top_left",
+    "declared_semantics": "selected_postprocessed_model_detection",
+    "conversion": (
+        "full_frame_pixels_xywh_top_left_to_canonical_cxcywh_normalized_v1"
+    ),
+    "correction_applied": "none",
+}
+ACQUISITION_LIVE_ROW_SELECTION_POLICY = (
+    "acquisition_ledger_selected_detection_one_row_per_detected_frame_v1"
+)
+ACQUISITION_LIVE_FAILED_CROP_POLICY = "no_detection_row_for_blank_frame_v1"
+ACQUISITION_LIVE_SELECTION_POLICIES = frozenset({"largest_detection_by_confidence"})
+ACQUISITION_LIVE_MODEL_ARTIFACT_KINDS = frozenset({"tensorrt_engine"})
 CANONICAL_DETECTION_METADATA_DECLARATIONS_SCHEMA_ID = (
     "palette.canonical_detection.metadata_declarations"
 )
@@ -501,6 +543,406 @@ def validate_native_detection_source_evidence(
     return tuple(dict.fromkeys(errors))
 
 
+_ACQUISITION_LIVE_EVIDENCE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "source_kind",
+        "recording_identity",
+        "camera_serial",
+        "source_dimensions",
+        "source_frame_authority",
+        "source_pixel_authority",
+        "acquisition_crop_ledger",
+        "realtime_products",
+        "model_artifact",
+        "producer",
+        "coordinate_convention",
+        "row_selection",
+        "run_provenance",
+    }
+)
+_ACQUISITION_LIVE_LEDGER_FIELDS = frozenset(
+    {
+        "record_ref",
+        "record_sha256",
+        "record_digest_algorithm",
+        "run_name",
+        "schema_id",
+        "schema_version",
+        "row_count",
+        "detected_row_count",
+        "blank_row_count",
+    }
+)
+_ACQUISITION_LIVE_REALTIME_FIELDS = frozenset(
+    {
+        "record_ref",
+        "record_sha256",
+        "record_digest_algorithm",
+        "product",
+        "event_line_schema",
+        "frame_identity_key",
+        "first_recording_frame_id",
+        "last_recording_frame_id",
+        "row_count",
+    }
+)
+_ACQUISITION_LIVE_MODEL_FIELDS = frozenset(
+    {
+        "role",
+        "artifact_kind",
+        "sha256",
+        "model_id",
+        "weights_sha256",
+        "onnx_sha256",
+    }
+)
+_ACQUISITION_LIVE_ROW_SELECTION_FIELDS = frozenset(
+    {
+        "policy",
+        "ledger_selection_policies",
+        "class_id_policy",
+        "failed_crop_policy",
+        "failed_crop_frame_count",
+    }
+)
+ACQUISITION_LIVE_CLASS_ID_POLICY = "single_class_detector_label_0_v1"
+
+
+def _exact_int(value: object, *, minimum: int) -> bool:
+    return type(value) is int and value >= minimum
+
+
+def build_acquisition_live_detection_source_evidence(
+    *,
+    dimensions: CanonicalDetectionDimensions,
+    recording_identity: str,
+    camera_serial: str,
+    source_frame_authority: Mapping[str, Any],
+    source_pixel_authority: Mapping[str, Any],
+    acquisition_crop_ledger: Mapping[str, Any],
+    realtime_products: Mapping[str, Any],
+    model_artifact: Mapping[str, Any],
+    realtime_products_schema: Mapping[str, Any],
+    ledger_selection_policies: list[str],
+    failed_crop_frame_count: int,
+    run_provenance: Mapping[str, Any],
+) -> dict[str, object]:
+    """Build exact source evidence for a live acquisition detection run.
+
+    The rows are the acquisition crop ledger's selected live detection per
+    frame; the model identity is the engine the rig declared in its sealed
+    realtime-products record.  The rig's declared full-frame ``xywh`` boxes
+    are converted without any correction.
+    """
+
+    canonical_json_bytes(run_provenance)
+    evidence: dict[str, object] = {
+        "schema_id": CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_ID,
+        "schema_version": CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_VERSION,
+        "source_kind": ACQUISITION_LIVE_SOURCE_KIND,
+        "recording_identity": _require_text(
+            recording_identity, name="recording_identity"
+        ),
+        "camera_serial": _require_text(camera_serial, name="camera_serial"),
+        "source_dimensions": {
+            "n_frames": dimensions.n_frames,
+            "source_width": dimensions.source_width,
+            "source_height": dimensions.source_height,
+        },
+        "source_frame_authority": _native_authority_record(
+            source_frame_authority, name="source_frame_authority"
+        ),
+        "source_pixel_authority": _native_authority_record(
+            source_pixel_authority, name="source_pixel_authority"
+        ),
+        "acquisition_crop_ledger": {
+            **dict(acquisition_crop_ledger),
+            "record_digest_algorithm": ACQUISITION_LIVE_LEDGER_RECORD_DIGEST_ALGORITHM,
+        },
+        "realtime_products": {
+            **dict(realtime_products),
+            "record_digest_algorithm": (
+                ACQUISITION_LIVE_REALTIME_RECORD_DIGEST_ALGORITHM
+            ),
+            "product": "detections",
+        },
+        "model_artifact": {**dict(model_artifact), "role": "detect_model"},
+        "producer": {
+            "id": ACQUISITION_LIVE_PRODUCER_ID,
+            "realtime_products_schema": dict(realtime_products_schema),
+        },
+        "coordinate_convention": dict(ACQUISITION_LIVE_COORDINATE_CONVENTION),
+        "row_selection": {
+            "policy": ACQUISITION_LIVE_ROW_SELECTION_POLICY,
+            "ledger_selection_policies": sorted(
+                str(item) for item in ledger_selection_policies
+            ),
+            "class_id_policy": ACQUISITION_LIVE_CLASS_ID_POLICY,
+            "failed_crop_policy": ACQUISITION_LIVE_FAILED_CROP_POLICY,
+            "failed_crop_frame_count": failed_crop_frame_count,
+        },
+        "run_provenance": {
+            "digest_algorithm": CANONICAL_JSON_DIGEST_ALGORITHM,
+            "digest": canonical_json_sha256(run_provenance),
+            "document": dict(run_provenance),
+        },
+    }
+    errors = validate_acquisition_live_detection_source_evidence(
+        evidence,
+        dimensions=dimensions,
+    )
+    if errors:
+        raise ValueError(
+            "Invalid acquisition live detection source evidence: "
+            + "; ".join(errors)
+        )
+    return evidence
+
+
+def validate_acquisition_live_detection_source_evidence(
+    evidence: Mapping[str, Any],
+    *,
+    dimensions: CanonicalDetectionDimensions | None = None,
+) -> tuple[str, ...]:
+    """Validate live acquisition detection evidence independently of its writer."""
+
+    errors: list[str] = []
+    if not isinstance(evidence, Mapping):
+        return ("acquisition live source evidence must be an object",)
+    if set(evidence) != _ACQUISITION_LIVE_EVIDENCE_FIELDS:
+        errors.append("acquisition live source evidence has an unexpected field set")
+    if evidence.get("schema_id") != CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_ID:
+        errors.append("acquisition live source evidence schema_id mismatch")
+    if evidence.get("schema_version") != (
+        CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_VERSION
+    ):
+        errors.append("acquisition live source evidence schema_version mismatch")
+    if evidence.get("source_kind") != ACQUISITION_LIVE_SOURCE_KIND:
+        errors.append("acquisition live source evidence source_kind mismatch")
+    for name in ("recording_identity", "camera_serial"):
+        try:
+            _require_text(evidence.get(name), name=name)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    source_dimensions = evidence.get("source_dimensions")
+    dimension_fields = {"n_frames", "source_width", "source_height"}
+    if not isinstance(source_dimensions, Mapping) or set(source_dimensions) != (
+        dimension_fields
+    ):
+        errors.append("acquisition live source dimensions are not exact")
+        source_dimensions = None
+    else:
+        for name in sorted(dimension_fields):
+            if not _exact_int(source_dimensions.get(name), minimum=1):
+                errors.append(
+                    f"acquisition live source dimension {name} must be positive"
+                )
+        if dimensions is not None and dict(source_dimensions) != {
+            "n_frames": dimensions.n_frames,
+            "source_width": dimensions.source_width,
+            "source_height": dimensions.source_height,
+        }:
+            errors.append(
+                "acquisition live source dimensions differ from the logical schema"
+            )
+
+    for name in ("source_frame_authority", "source_pixel_authority"):
+        value = evidence.get(name)
+        try:
+            normalized = _native_authority_record(value, name=name)
+        except (TypeError, ValueError) as exc:
+            errors.append(str(exc))
+        else:
+            if dict(value) != normalized:
+                errors.append(f"{name} is not in canonical form")
+
+    ledger = evidence.get("acquisition_crop_ledger")
+    ledger_counts: tuple[int, int, int] | None = None
+    if not isinstance(ledger, Mapping) or set(ledger) != (
+        _ACQUISITION_LIVE_LEDGER_FIELDS
+    ):
+        errors.append("acquisition crop ledger binding is not exact")
+    else:
+        if ledger.get("record_digest_algorithm") != (
+            ACQUISITION_LIVE_LEDGER_RECORD_DIGEST_ALGORITHM
+        ):
+            errors.append("acquisition crop ledger digest algorithm mismatch")
+        try:
+            _require_sha256(
+                ledger.get("record_sha256"), name="acquisition_crop_ledger.record_sha256"
+            )
+            _require_run_id(ledger.get("run_name"), name="acquisition_crop_ledger.run_name")
+            for name in ("record_ref", "schema_id"):
+                _require_text(ledger.get(name), name=f"acquisition_crop_ledger.{name}")
+        except ValueError as exc:
+            errors.append(str(exc))
+        record_ref = str(ledger.get("record_ref") or "")
+        expected_ref = (
+            "/analysis/acquisition_video_streams/streams/crop/ledger_runs/"
+            f"{ledger.get('run_name')}@record"
+        )
+        if record_ref != expected_ref:
+            errors.append("acquisition crop ledger record_ref is not the ledger run")
+        if not _exact_int(ledger.get("schema_version"), minimum=1):
+            errors.append("acquisition crop ledger schema_version must be positive")
+        counts = tuple(
+            ledger.get(name)
+            for name in ("row_count", "detected_row_count", "blank_row_count")
+        )
+        if not all(_exact_int(value, minimum=0) for value in counts):
+            errors.append("acquisition crop ledger counts must be exact integers")
+        elif counts[1] + counts[2] != counts[0]:
+            errors.append("acquisition crop ledger detected plus blank rows differ")
+        else:
+            ledger_counts = counts  # type: ignore[assignment]
+            if source_dimensions is not None and counts[0] != source_dimensions.get(
+                "n_frames"
+            ):
+                errors.append(
+                    "acquisition crop ledger row_count differs from n_frames"
+                )
+            if dimensions is not None and counts[1] != dimensions.n_instances:
+                errors.append(
+                    "acquisition crop ledger detected rows differ from n_instances"
+                )
+
+    realtime = evidence.get("realtime_products")
+    if not isinstance(realtime, Mapping) or set(realtime) != (
+        _ACQUISITION_LIVE_REALTIME_FIELDS
+    ):
+        errors.append("realtime-products binding is not exact")
+    else:
+        if realtime.get("record_ref") != "/analysis/acquisition_realtime_products@record":
+            errors.append("realtime-products record_ref mismatch")
+        if realtime.get("record_digest_algorithm") != (
+            ACQUISITION_LIVE_REALTIME_RECORD_DIGEST_ALGORITHM
+        ):
+            errors.append("realtime-products digest algorithm mismatch")
+        if realtime.get("product") != "detections":
+            errors.append("realtime-products product must be detections")
+        try:
+            _require_sha256(
+                realtime.get("record_sha256"), name="realtime_products.record_sha256"
+            )
+            _require_text(
+                realtime.get("frame_identity_key"),
+                name="realtime_products.frame_identity_key",
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+        line_schema = realtime.get("event_line_schema")
+        if not isinstance(line_schema, Mapping) or set(line_schema) != {
+            "schema_id",
+            "schema_version",
+        }:
+            errors.append("realtime-products event line schema is not exact")
+        first = realtime.get("first_recording_frame_id")
+        last = realtime.get("last_recording_frame_id")
+        if not _exact_int(first, minimum=0) or not _exact_int(last, minimum=0):
+            errors.append("realtime-products frame coverage must be exact integers")
+        elif source_dimensions is not None and (
+            first != 1 or last != source_dimensions.get("n_frames")
+        ):
+            errors.append(
+                "realtime-products detections do not cover the recording frames"
+            )
+        if not _exact_int(realtime.get("row_count"), minimum=0):
+            errors.append("realtime-products row_count must be an exact integer")
+
+    model = evidence.get("model_artifact")
+    if not isinstance(model, Mapping) or set(model) != _ACQUISITION_LIVE_MODEL_FIELDS:
+        errors.append("acquisition live model artifact is not exact")
+    else:
+        if model.get("role") != "detect_model":
+            errors.append("acquisition live model artifact role mismatch")
+        if model.get("artifact_kind") not in ACQUISITION_LIVE_MODEL_ARTIFACT_KINDS:
+            errors.append("acquisition live model artifact kind is unsupported")
+        try:
+            for name in ("sha256", "weights_sha256", "onnx_sha256"):
+                _require_sha256(model.get(name), name=f"model_artifact.{name}")
+            _require_text(model.get("model_id"), name="model_artifact.model_id")
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    producer = evidence.get("producer")
+    if not isinstance(producer, Mapping) or set(producer) != {
+        "id",
+        "realtime_products_schema",
+    }:
+        errors.append("acquisition live producer identity is not exact")
+    else:
+        if producer.get("id") != ACQUISITION_LIVE_PRODUCER_ID:
+            errors.append("acquisition live producer id mismatch")
+        schema = producer.get("realtime_products_schema")
+        if not isinstance(schema, Mapping) or set(schema) != {
+            "schema_id",
+            "schema_version",
+        }:
+            errors.append("acquisition live producer schema is not exact")
+
+    if evidence.get("coordinate_convention") != ACQUISITION_LIVE_COORDINATE_CONVENTION:
+        errors.append("acquisition live coordinate convention mismatch")
+
+    selection = evidence.get("row_selection")
+    if not isinstance(selection, Mapping) or set(selection) != (
+        _ACQUISITION_LIVE_ROW_SELECTION_FIELDS
+    ):
+        errors.append("acquisition live row selection is not exact")
+    else:
+        if selection.get("policy") != ACQUISITION_LIVE_ROW_SELECTION_POLICY:
+            errors.append("acquisition live row selection policy mismatch")
+        if selection.get("class_id_policy") != ACQUISITION_LIVE_CLASS_ID_POLICY:
+            errors.append("acquisition live class id policy mismatch")
+        if selection.get("failed_crop_policy") != ACQUISITION_LIVE_FAILED_CROP_POLICY:
+            errors.append("acquisition live failed-crop policy mismatch")
+        policies = selection.get("ledger_selection_policies")
+        if (
+            not isinstance(policies, list)
+            or policies != sorted(set(policies))
+            or not set(policies).issubset(ACQUISITION_LIVE_SELECTION_POLICIES)
+        ):
+            errors.append("acquisition live ledger selection policies are unsupported")
+        failed = selection.get("failed_crop_frame_count")
+        if not _exact_int(failed, minimum=0):
+            errors.append("acquisition live failed_crop_frame_count must be an integer")
+        elif ledger_counts is not None and failed != ledger_counts[2]:
+            errors.append(
+                "acquisition live failed_crop_frame_count differs from blank rows"
+            )
+
+    provenance = evidence.get("run_provenance")
+    if not isinstance(provenance, Mapping) or set(provenance) != {
+        "digest_algorithm",
+        "digest",
+        "document",
+    }:
+        errors.append("acquisition live run provenance envelope is not exact")
+    else:
+        document = provenance.get("document")
+        if provenance.get("digest_algorithm") != CANONICAL_JSON_DIGEST_ALGORITHM:
+            errors.append("acquisition live run provenance digest algorithm mismatch")
+        if not isinstance(document, Mapping):
+            errors.append("acquisition live run provenance document must be an object")
+        else:
+            try:
+                expected_digest = canonical_json_sha256(document)
+            except (TypeError, ValueError) as exc:
+                errors.append(
+                    f"acquisition live run provenance is not strict JSON: {exc}"
+                )
+            else:
+                if provenance.get("digest") != expected_digest:
+                    errors.append("acquisition live run provenance digest mismatch")
+    try:
+        canonical_json_bytes(evidence)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"acquisition live source evidence is not strict JSON: {exc}")
+    return tuple(dict.fromkeys(errors))
+
+
 def normalize_canonical_detection_metadata_declarations(
     direct_metadata_by_path: Mapping[str, Mapping[str, Any]],
     *,
@@ -666,7 +1108,7 @@ def _build_canonical_detection_run_manifest(
             CANONICAL_DETECTION_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION
         ):
             raise ValueError("Canonical coordinate catalogs require run-manifest v3.")
-        if source_evidence_kind not in {"legacy_conversion", "native_detection"}:
+        if source_evidence_kind not in CANONICAL_DETECTION_V3_SOURCE_EVIDENCE_KINDS:
             raise ValueError(
                 "Canonical run-manifest v3 requires an exact source_evidence_kind."
             )
@@ -774,9 +1216,15 @@ def build_coordinate_canonical_detection_run_manifest(
             source_evidence,
             dimensions=dimensions,
         )
+    elif source_evidence_kind == CANONICAL_DETECTION_SOURCE_KIND_ACQUISITION_LIVE:
+        source_errors = validate_acquisition_live_detection_source_evidence(
+            source_evidence,
+            dimensions=dimensions,
+        )
     else:
         raise ValueError(
-            "source_evidence_kind must be legacy_conversion or native_detection."
+            "source_evidence_kind must be legacy_conversion, native_detection, "
+            "or acquisition_live_detection."
         )
     if source_errors:
         raise ValueError(
@@ -1100,6 +1548,13 @@ def validate_canonical_detection_run_manifest(
                     dimensions=dimensions,
                 )
             )
+        elif source_kind == CANONICAL_DETECTION_SOURCE_KIND_ACQUISITION_LIVE:
+            errors.extend(
+                validate_acquisition_live_detection_source_evidence(
+                    source,
+                    dimensions=dimensions,
+                )
+            )
         else:
             errors.append("canonical v3 source_evidence_kind mismatch")
     return tuple(dict.fromkeys(errors))
@@ -1393,6 +1848,15 @@ def resolve_expected_canonical_detection_manifest_digest(
 
 
 __all__ = [
+    "ACQUISITION_LIVE_CLASS_ID_POLICY",
+    "ACQUISITION_LIVE_COORDINATE_CONVENTION",
+    "ACQUISITION_LIVE_PRODUCER_ID",
+    "CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_ID",
+    "CANONICAL_DETECTION_ACQUISITION_LIVE_SOURCE_SCHEMA_VERSION",
+    "CANONICAL_DETECTION_SOURCE_KIND_ACQUISITION_LIVE",
+    "CANONICAL_DETECTION_V3_SOURCE_EVIDENCE_KINDS",
+    "build_acquisition_live_detection_source_evidence",
+    "validate_acquisition_live_detection_source_evidence",
     "CANONICAL_DETECTION_AUTHORITY_CONTRACT_ATTR",
     "CANONICAL_DETECTION_AUTHORITY_CONTRACT_V3",
     "CANONICAL_DETECTION_AUTHORITY_DIGEST_ATTR",

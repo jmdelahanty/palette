@@ -18,6 +18,9 @@ from fisheye.shared.composite_subject_mask import (
 from fisheye.shared.type_conversions import normalize_attr
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.shared.zarr_run_completion import is_run_complete_in_parent
+from fisheye.shared.zarr.assignment_keypoint_rebinding import (
+    ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE,
+)
 from fisheye.shared.zarr.subject_mask_bundle_publication import (
     validate_subject_mask_bundle_candidate,
 )
@@ -31,7 +34,8 @@ from fisheye.utils.validate_refined_subject_mask_contract import (
     validate_refined_subject_mask_contract,
 )
 
-REPORT_SCHEMA = "palette.whole_recording_analysis_validation.v2"
+REPORT_SCHEMA = "palette.whole_recording_analysis_validation.v3"
+ASSIGNMENT_KEYPOINT_GROUP = "keypoints_runs"
 RAW_LABELS = SUBJECT_V1_UNION_COMPONENT_SCHEMA.labels
 REFINED_LABELS = SUBJECT_V1_LR_COMPONENT_SCHEMA.labels
 
@@ -256,6 +260,40 @@ def _require_complete_run(root: Any, parent_name: str, run_name: str) -> Any:
     return run
 
 
+def load_direct_assignment_source(
+    analysis_zarr: Path, *, bundle_id: str
+) -> dict[str, Any]:
+    """Resolve the bundle's assignment source the way eye angles do.
+
+    The published bundle is inactive (this plan does not activate it), so it
+    is loaded as an explicitly named inactive bundle. No rebinding run is
+    named: only the direct profile can resolve.
+    """
+
+    from fisheye.shared.zarr.assignment_keypoint_rebinding import (
+        load_assignment_keypoint_source,
+    )
+    from fisheye.shared.zarr.subject_mask_bundle_coordinate_authority import (
+        load_recording_subject_mask_coordinate_authority,
+    )
+
+    authority = load_recording_subject_mask_coordinate_authority(
+        analysis_zarr, bundle_id=bundle_id, allow_inactive=True
+    )
+    source = load_assignment_keypoint_source(
+        analysis_zarr, subject_mask_authority=authority
+    )
+    return {
+        "evidence_profile": source.evidence_profile,
+        "subject_mask_bundle_id": source.subject_mask_bundle_id,
+        "keypoint_run_path": source.keypoint_run_path,
+        "keypoint_run_id": source.keypoint_run_id,
+        "success_dataset": source.success_dataset,
+        "rebinding_run_id": source.rebinding_run_id,
+        "bundle_active": bool(authority.active),
+    }
+
+
 def _validate_raw_masks(
     root: Any, run: Any, *, run_name: str, sample_rows: int
 ) -> dict[str, Any]:
@@ -399,6 +437,7 @@ def _validate_target(
     open_root_fn: Callable[..., Any],
     contract_validator_fn: Callable[..., Mapping[str, Any]],
     bundle_validator_fn: Callable[..., Mapping[str, Any]],
+    assignment_source_fn: Callable[..., Mapping[str, Any]],
 ) -> dict[str, Any]:
     zarr_path = Path(str(raw["analysis_zarr"])).expanduser().resolve()
     subject_names = raw.get("subject_masks")
@@ -410,6 +449,12 @@ def _validate_target(
     bundle_id = str(subject_names.get("subject_mask_bundle_id") or "")
     keypoint_run_name = str(raw["keypoint_run"])
     refined_keypoint_run_name = str(raw["refined_keypoint_run"])
+    successor_run_name = str(raw.get("keypoint_successor_run") or "")
+    if not successor_run_name:
+        raise ValueError(
+            "Combined target names no keypoint coordinate successor; the plan "
+            "predates successor-assigned masks."
+        )
     root = open_root_fn(zarr_path, mode="r")
     _require_complete_run(root, "keypoints_runs", keypoint_run_name)
     _require_complete_run(
@@ -417,6 +462,7 @@ def _validate_target(
         "refined_keypoints_runs",
         refined_keypoint_run_name,
     )
+    _require_complete_run(root, ASSIGNMENT_KEYPOINT_GROUP, successor_run_name)
     subject_run = _require_complete_run(root, "subject_mask_runs", subject_run_name)
     refined_run = _require_complete_run(
         root,
@@ -436,16 +482,32 @@ def _validate_target(
             or refined_run.attrs.get("assignment_keypoint_run")
         ),
     )
-    expected_assignment = ("refined_keypoints_runs", refined_keypoint_run_name)
+    expected_assignment = (ASSIGNMENT_KEYPOINT_GROUP, successor_run_name)
     if actual_assignment != expected_assignment:
         raise RuntimeError(
             "Refined subject-mask assignment lineage mismatch: "
             f"{actual_assignment!r} versus {expected_assignment!r}."
         )
     bundle = None
+    assignment_source: dict[str, Any] | None = None
     if bundle_id:
         bundle = dict(bundle_validator_fn(analysis_zarr=zarr_path, bundle_id=bundle_id))
         contract = {"valid": True, "source": "subject_mask_bundle_v1"}
+        assignment_source = dict(
+            assignment_source_fn(zarr_path, bundle_id=bundle_id)
+        )
+        if (
+            assignment_source.get("evidence_profile")
+            != ASSIGNMENT_KEYPOINT_SOURCE_DIRECT_PROFILE
+            or assignment_source.get("keypoint_run_path")
+            != f"{ASSIGNMENT_KEYPOINT_GROUP}/{successor_run_name}"
+            or assignment_source.get("rebinding_run_id") is not None
+        ):
+            raise RuntimeError(
+                "Published subject-mask bundle assignment source does not resolve "
+                "through the direct profile to the planned successor: "
+                + json.dumps(assignment_source, sort_keys=True, default=str)
+            )
     else:
         contract = dict(contract_validator_fn(zarr_path, run_name=refined_run_name))
         if not bool(contract.get("valid")):
@@ -474,6 +536,7 @@ def _validate_target(
         "analysis_zarr": str(zarr_path),
         "keypoint_run": keypoint_run_name,
         "refined_keypoint_run": refined_keypoint_run_name,
+        "keypoint_successor_run": successor_run_name,
         "subject_mask_run": subject_run_name,
         "refined_subject_mask_run": refined_run_name,
         "subject_mask_quality_run": quality_run_name or None,
@@ -485,6 +548,7 @@ def _validate_target(
         "subject_mask_component_completeness": component_completeness,
         "refined_contract": contract,
         "subject_mask_bundle": bundle,
+        "assignment_keypoint_source": assignment_source,
         "status": "ok",
     }
 
@@ -499,6 +563,9 @@ def validate_analysis_plan(
     ),
     bundle_validator_fn: Callable[..., Mapping[str, Any]] = (
         validate_subject_mask_bundle_candidate
+    ),
+    assignment_source_fn: Callable[..., Mapping[str, Any]] = (
+        load_direct_assignment_source
     ),
 ) -> dict[str, Any]:
     if int(sample_rows) <= 0:
@@ -522,6 +589,7 @@ def validate_analysis_plan(
                     open_root_fn=open_root_fn,
                     contract_validator_fn=contract_validator_fn,
                     bundle_validator_fn=bundle_validator_fn,
+                    assignment_source_fn=assignment_source_fn,
                 )
             )
         except Exception as exc:
@@ -578,7 +646,9 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "ASSIGNMENT_KEYPOINT_GROUP",
     "REPORT_SCHEMA",
+    "load_direct_assignment_source",
     "main",
     "validate_analysis_plan",
 ]

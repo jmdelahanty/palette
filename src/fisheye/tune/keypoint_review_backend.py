@@ -33,6 +33,7 @@ from ..shared.keypoint_manual_review_qc import (
     ManualKeypointQcPolicy,
     evaluate_manual_keypoint_qc,
 )
+from ..shared.keypoint_origin import MANUAL_NOT_VISIBLE_CODE
 from ..shared.subject_mask_stale import mark_downstream_subject_mask_runs_stale
 from ..shared.tabular_deltas import (
     KEYPOINT_DELTA_REASON_CODE_MAP,
@@ -71,7 +72,9 @@ from .keypoint_failure_review import (
 )
 from .keypoint_review import _update_postprocess_summary
 from .recovered_keypoint_review import (
+    anchored_point_origin_gaps,
     is_recovered_roi_review,
+    not_visible_mark_refusal,
     record_point_edits,
     validate_points_inside_crop,
 )
@@ -184,6 +187,43 @@ class ReviewSession:
     instance_keys: Optional[np.ndarray] = None
     delta_overlay: Optional[ResolvedKeypointDeltaOverlay] = None
     recovered_roi_only: bool = False
+    # Anchored runs that carry per-point origin arrays record manual edits the
+    # same way recovered runs do (recovered runs always record them).
+    records_point_origin: bool = False
+
+
+def _records_point_origin(session: ReviewSession) -> bool:
+    """Whether saves on this session record per-point manual origin."""
+
+    return bool(session.recovered_roi_only or session.records_point_origin)
+
+
+def resolve_not_visible_points(
+    session: ReviewSession, not_visible: Optional[Sequence[object]]
+) -> tuple[int, ...]:
+    """Validate the point indices a person marked not visible on one save."""
+
+    if not not_visible:
+        return ()
+    if session.immutable_base or session.manual_qc_policy is not None:
+        raise ValueError("Cannot mark a point not visible: this run is immutable.")
+    refusal = not_visible_mark_refusal(
+        session.refined, recovered_roi_only=bool(session.recovered_roi_only)
+    )
+    if refusal is None and not session.records_point_origin:
+        refusal = "this run records no per-point origin"
+    if refusal is not None:
+        raise ValueError(f"Cannot mark a point not visible: {refusal}.")
+    indices = []
+    for value in not_visible:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ValueError("Not-visible points must be point indices.")
+        indices.append(int(value))
+    if len(set(indices)) != len(indices) or any(
+        index < 0 or index >= session.keypoint_count for index in indices
+    ):
+        raise ValueError("Not-visible point indices are out of range or repeated.")
+    return tuple(sorted(indices))
 
 
 def _coerce_ints(values: Optional[Sequence[object]]) -> list[int]:
@@ -760,6 +800,16 @@ def resolve_review_session(
 
     if "keypoints_roi" not in refined:
         raise RuntimeError("Refined run is missing keypoints_roi.")
+    records_point_origin = False
+    if not recovered_roi_only:
+        origin_gaps = anchored_point_origin_gaps(refined)
+        if origin_gaps:
+            raise RuntimeError(
+                "Refined run cannot record per-point origin: "
+                + "; ".join(origin_gaps)
+                + "."
+            )
+        records_point_origin = origin_gaps is not None
 
     frame_indices = np.asarray(crop["frame_indices"][:], dtype=np.int64)
     roi_images = crop["roi_images"]
@@ -787,6 +837,12 @@ def resolve_review_session(
     delta_overlay: Optional[ResolvedKeypointDeltaOverlay] = None
     instance_keys: Optional[np.ndarray] = None
     keypoint_count = int(refined["keypoints_roi"].shape[1])
+    if immutable_base and records_point_origin:
+        # Edits to an immutable base go to its delta run; recording origin
+        # would write the base's own arrays in place.
+        raise RuntimeError(
+            "Immutable refined-keypoint base cannot record per-point origin."
+        )
     if immutable_base:
         manifest = refined.attrs.get(REFINED_KEYPOINT_RUN_MANIFEST_ATTRIBUTE)
         if not isinstance(manifest, Mapping):
@@ -999,6 +1055,7 @@ def resolve_review_session(
         instance_keys=instance_keys,
         delta_overlay=delta_overlay,
         recovered_roi_only=recovered_roi_only,
+        records_point_origin=records_point_origin,
     )
 
 
@@ -1045,6 +1102,22 @@ def load_roi_payload(session: ReviewSession, position: int) -> Mapping[str, obje
         "reason": reason,
         "status": status,
         "roi_image": image_payload,
+        **_not_visible_payload(session, roi_idx),
+    }
+
+
+def _not_visible_payload(session: ReviewSession, roi_idx: int) -> dict[str, object]:
+    """Whether the editor may mark points not visible, and which already are."""
+
+    try:
+        resolve_not_visible_points(session, [0])
+    except ValueError:
+        return {"not_visible_supported": False, "not_visible": []}
+    origins = np.asarray(session.refined["keypoint_origin"][roi_idx])
+    marked = np.flatnonzero(origins == MANUAL_NOT_VISIBLE_CODE)
+    return {
+        "not_visible_supported": True,
+        "not_visible": [int(index) for index in marked],
     }
 
 
@@ -1136,22 +1209,30 @@ def save_roi_correction(
     *,
     position: int,
     points: Sequence[Sequence[float]],
+    not_visible: Optional[Sequence[int]] = None,
 ) -> dict[str, object]:
     if session.failures.size == 0:
         raise IndexError("No ROIs are currently loaded for review.")
     if position < 0 or position >= int(session.failures.size):
         raise IndexError("ROI position is out of range.")
 
-    points_arr = np.asarray(points, dtype=np.float64)
+    points_arr = np.array(points, dtype=np.float64)
     if points_arr.shape != (session.keypoint_count, 2):
         raise ValueError(
             f"Expected points shape ({session.keypoint_count}, 2), got {points_arr.shape}."
         )
-    if not np.isfinite(points_arr).all():
+    hidden = resolve_not_visible_points(session, not_visible)
+    # A point marked not visible is stored as NaN, whatever the browser sent.
+    points_arr[list(hidden)] = np.nan
+    placed = np.ones(session.keypoint_count, dtype=bool)
+    placed[list(hidden)] = False
+    if not np.isfinite(points_arr[placed]).all():
         missing = [
             label
-            for label, point in zip(session.keypoint_labels, points_arr)
-            if not np.isfinite(point).all()
+            for index, (label, point) in enumerate(
+                zip(session.keypoint_labels, points_arr)
+            )
+            if placed[index] and not np.isfinite(point).all()
         ]
         detail = ", ".join(missing)
         raise ValueError(
@@ -1194,8 +1275,13 @@ def save_roi_correction(
         # Fail closed if an interrupted save leaves only some fields written.
         session.refined["training_eligible"][roi_idx] = False
         _set_roi_value_if_changed(session.usable_arr, roi_idx, False)
+    if _records_point_origin(session):
         record_point_edits(
-            session.refined, roi_idx, np.asarray(session.kp_roi_arr[roi_idx]), points_arr
+            session.refined,
+            roi_idx,
+            np.asarray(session.kp_roi_arr[roi_idx]),
+            points_arr,
+            not_visible=hidden,
         )
 
     changed |= _set_roi_value_if_changed(session.kp_roi_arr, roi_idx, points_arr)
@@ -1277,11 +1363,13 @@ def save_roi_correction(
             replacement_confidence,
             dtype=np.float64,
         )
+        # A not-visible point has no confidence; the placed points decide.
+        conf_vals[~placed] = np.nan
         changed |= _set_roi_value_if_changed(session.conf_arr, roi_idx, conf_vals)
         conf_ok = (
             manual_qc_result.confidence_valid
             if manual_qc_result is not None
-            else bool(np.all(conf_vals >= session.confidence_threshold))
+            else bool(np.all(conf_vals[placed] >= session.confidence_threshold))
         )
 
     changed |= _set_roi_value_if_changed(session.confidence_arr, roi_idx, 1.0)
@@ -1428,6 +1516,7 @@ def _clear_keypoint_solution(
     changed = False
     if session.recovered_roi_only:
         session.refined["training_eligible"][idx] = False
+    if _records_point_origin(session):
         record_point_edits(
             session.refined, idx, np.asarray(session.kp_roi_arr[idx]),
             _nan_like_row(session.kp_roi_arr, idx),

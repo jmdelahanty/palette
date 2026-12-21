@@ -323,6 +323,14 @@ def build_subject_shape_materialization_plan(
                 assignment_keypoint_rebinding_run_id
             ),
         )
+        if not bundle_source.active and not is_subject_shape_storage_candidate(
+            storage_profile_id
+        ):
+            raise ValueError(
+                "An inactive subject-mask bundle may source only the "
+                "selector-ineligible subject-shape storage candidate; activate "
+                "the bundle before publishing a selector-eligible run."
+            )
         refined_path = bundle_source.authority.refined_run_path
         prefix = "refined_subject_masks_runs/"
         if not refined_path.startswith(prefix) or "/" in refined_path[len(prefix) :]:
@@ -1871,7 +1879,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-inactive-subject-mask-bundle",
         action="store_true",
-        help="Authorize exactly the named inactive bundle for a selector-ineligible canary.",
+        help=(
+            "Authorize exactly the named inactive bundle. Valid only with the "
+            "candidate storage profile, whose runs stay selector-ineligible."
+        ),
     )
     parser.add_argument("--assignment-keypoint-rebinding-run")
     parser.add_argument("--run-name", required=True)

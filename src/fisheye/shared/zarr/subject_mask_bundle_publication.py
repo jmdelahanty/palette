@@ -10,7 +10,6 @@ that bundle through a single root authority envelope.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 from pathlib import Path
 import time
@@ -38,6 +37,7 @@ from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_COMPOSABLE_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_CORE_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    read_persisted_subject_mask_core_source_receipt,
     validate_persisted_subject_mask_core_publication,
     validate_receipt_bound_persisted_subject_mask_core_publication,
     validate_subject_mask_core_run_manifest,
@@ -67,6 +67,7 @@ from fisheye.shared.zarr_helpers import (
 )
 from fisheye.shared.zarr_io import open_zarr_root
 from fisheye.shared.zarr_run_completion import (
+    COMPLETION_EPOCH_STRICT,
     RUN_COMPLETED_AT_ATTR,
     RUN_COMPLETION_CONTRACT,
     RUN_COMPLETION_STATUS_ATTR,
@@ -74,6 +75,7 @@ from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
     mark_run_failed,
     mark_run_started,
+    require_runs_parent,
 )
 
 SUBJECT_MASK_BUNDLE_FAMILY = "subject_mask_bundle_runs"
@@ -813,6 +815,21 @@ def _require_unselected(root: Any, *, family: str, run_id: str) -> None:
         raise RuntimeError(f"Subject-mask run {run_id!r} became selector-eligible.")
 
 
+def _require_family_parent(root: Any, family: str) -> Any:
+    """Return a subject-mask family parent, stamping one this call creates.
+
+    A post-cutover store refuses any runs-parent without a completion epoch.
+    The first publication into a store that never held mask runs creates the
+    family parents, so they are stamped here; members are imported already
+    marked complete, which is what the strict epoch requires. An existing
+    parent is returned unchanged.
+    """
+
+    return require_runs_parent(
+        root, family, completion_epoch=COMPLETION_EPOCH_STRICT
+    )
+
+
 def _atomic_import_member(
     *,
     archive: Path,
@@ -840,7 +857,7 @@ def _atomic_import_member(
         )
 
     def prepare(root: Any) -> Sequence[Any]:
-        return (root.require_group(family),)
+        return (_require_family_parent(root, family),)
 
     def complete(_root: Any, _parent: Any, run: Any) -> None:
         if (
@@ -944,49 +961,8 @@ def _persisted_core_producer_evidence(
     archive: Path,
     manifest: Mapping[str, Any],
 ) -> dict[str, Any]:
-    payload = manifest.get("payload")
-    source = payload.get("source") if isinstance(payload, Mapping) else None
-    binding = source.get("validation_receipt") if isinstance(source, Mapping) else None
-    if not isinstance(binding, Mapping) or set(binding) != {
-        "schema_id",
-        "schema_version",
-        "payload_digest",
-        "relative_path",
-        "document_sha256",
-        "storage",
-        "semantic_unit_count",
-        "array_count",
-    }:
-        raise ValueError("Coordinate core source-receipt binding is invalid.")
-    relative = str(binding.get("relative_path") or "")
-    relative_path = Path(relative)
-    if (
-        binding.get("storage") != "strict_json_sidecar_v1"
-        or relative_path.is_absolute()
-        or ".." in relative_path.parts
-    ):
-        raise ValueError("Coordinate core source-receipt path is unsafe.")
-    receipt_bytes = (archive / relative_path).read_bytes()
-    if hashlib.sha256(receipt_bytes).hexdigest() != binding.get("document_sha256"):
-        raise ValueError("Coordinate core source-receipt document changed.")
-    receipt = json.loads(receipt_bytes)
-    receipt_payload = receipt.get("payload") if isinstance(receipt, Mapping) else None
-    if (
-        not isinstance(receipt_payload, Mapping)
-        or receipt.get("payload_digest") != binding.get("payload_digest")
-        or receipt.get("payload_digest") != canonical_json_sha256(receipt_payload)
-    ):
-        raise ValueError("Coordinate core source-receipt payload changed.")
-    semantic_coverage = receipt_payload.get("semantic_coverage")
-    arrays = receipt_payload.get("arrays")
-    if (
-        not isinstance(semantic_coverage, Mapping)
-        or binding.get("semantic_unit_count") != semantic_coverage.get("unit_count")
-        or not isinstance(arrays, Mapping)
-        or binding.get("array_count") != len(arrays)
-    ):
-        raise ValueError("Coordinate core source-receipt summary changed.")
-    evidence = receipt_payload.get("producer_evidence")
+    receipt = read_persisted_subject_mask_core_source_receipt(archive, manifest)
+    evidence = receipt["payload"].get("producer_evidence")
     if not isinstance(evidence, dict):
         raise ValueError("Coordinate core producer evidence is absent.")
     return evidence
@@ -1448,7 +1424,7 @@ def publish_subject_mask_bundle_candidate(
         time.perf_counter() - phase_started
     )
 
-    family = root.require_group(SUBJECT_MASK_BUNDLE_FAMILY)
+    family = _require_family_parent(root, SUBJECT_MASK_BUNDLE_FAMILY)
     if resolved_bundle in family:
         raise FileExistsError(
             f"Immutable subject-mask bundle exists: {resolved_bundle}"

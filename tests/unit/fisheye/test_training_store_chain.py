@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -44,6 +45,38 @@ DEFINITION_PATH = REPO_ROOT / "workflows" / "chains" / "training_store.json"
 DETECT_RUN = "detect_nov_v1"
 REFINED_RUN = "refined_detect_review_nov_v1"
 CROP_RUN = "crop_nov_v1"
+
+
+_NODE_SCRATCH: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _node_scratch_outside_tmp(monkeypatch):
+    """Give the steps a scratch folder that is not below /tmp, like a cluster node.
+
+    pytest's temp folders are below /tmp, which hides any rule that accepts
+    only /tmp; the first real run of the detect step failed on exactly that.
+    """
+
+    made: Path | None = None
+    try:
+        made = Path(tempfile.mkdtemp(prefix="palette-chain-test-", dir="/var/tmp"))
+    except OSError:
+        pass
+    monkeypatch.setattr(sys.modules[__name__], "_NODE_SCRATCH", made)
+    yield
+    if made is not None:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+def _scratch(name: str) -> Path:
+    if _NODE_SCRATCH is None:
+        # Never fall back to a folder below /tmp: that is the blind spot.
+        pytest.skip("no writable local folder outside /tmp to stand in for node scratch")
+    assert not _NODE_SCRATCH.resolve().is_relative_to(Path("/tmp").resolve())
+    path = _NODE_SCRATCH / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 # --- the definition -------------------------------------------------------------
@@ -172,8 +205,7 @@ def _review_and_accept(store: Path, monkeypatch) -> None:
 
 
 def _add_crops(store: Path, tmp_path: Path) -> None:
-    scratch = tmp_path / "node-local" / "job"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = _scratch("job")
     add_sampled_images_full_crops_to_training_store(
         training_zarr=store, run_id=CROP_RUN, refined_run_id=REFINED_RUN,
         scratch_root=scratch, roi_size_wh=(16, 16),
@@ -233,8 +265,7 @@ def test_every_step_after_the_base_passes_its_check_on_real_tool_output(
 def _retry_detect(store: Path, spec: prediction.ModelInputSpec, tmp_path: Path) -> dict:
     """A second attempt of the detect step, with the real binder."""
 
-    scratch = tmp_path / "node-local" / "retry"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = _scratch("retry")
     return canary.run_sampled_training_detection_canary(
         archive=store, scratch_root=scratch, registry_path=None, model_spec=spec,
         model_run_id=None, model_path=None, model_set_id=None, artifact_kind="training",
@@ -370,8 +401,7 @@ def test_crops_stop_being_valid_when_the_review_is_reopened(
     with pytest.raises(probes.ProbeNotSatisfied, match="must be approved"):
         probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
     # The crop step's own re-read of the review refuses too: no second crop run.
-    scratch = tmp_path / "node-local" / "second"
-    scratch.mkdir(parents=True)
+    scratch = _scratch("second")
     with pytest.raises(Exception, match="must be approved"):
         add_sampled_images_full_crops_to_training_store(
             training_zarr=store, run_id="crop_nov_v2", refined_run_id=REFINED_RUN,
