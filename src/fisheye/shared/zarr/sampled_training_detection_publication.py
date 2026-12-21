@@ -170,6 +170,10 @@ class SampledTrainingDetectionCandidate:
         return self.output_path / "detect_runs" / self.run_id
 
 
+# Shared filesystems: never a node-local scratch root.
+_SHARED_STORAGE_PREFIXES = ("/groups/", "/nrs/")
+
+
 def _strict_json(path: Path) -> dict[str, Any]:
     def reject(token: str) -> None:
         raise ValueError(f"Non-finite JSON token is forbidden: {token}")
@@ -844,8 +848,16 @@ def build_sampled_training_detection_candidate(
     destination: str | Path,
     run_id: str,
     profile: StorageProfile = DETECTION_PUBLISHED_ACCESS_AWARE_V1,
+    node_local_scratch_root: str | Path | None = None,
 ) -> SampledTrainingDetectionCandidate:
-    """Build and deeply validate one node-local immutable review seed."""
+    """Build and deeply validate one node-local immutable review seed.
+
+    The candidate is a transient build product, so its destination must be
+    below ``/tmp``, a ``.palette_benchmarks`` folder, or
+    ``node_local_scratch_root``: a scratch folder the caller has already
+    established as local to this machine (a cluster node's ``/scratch`` is
+    not below ``/tmp``). Shared storage is never accepted as that root.
+    """
 
     if profile.profile_id != DETECTION_PUBLISHED_ACCESS_AWARE_V1.profile_id:
         raise ValueError(
@@ -856,12 +868,21 @@ def build_sampled_training_detection_candidate(
     output = Path(destination).expanduser().resolve()
     if output.exists():
         raise FileExistsError(f"Sampled detection candidate exists: {output}")
+    scratch_root: Path | None = None
+    if node_local_scratch_root is not None:
+        scratch_root = Path(node_local_scratch_root).expanduser().resolve()
+        if not scratch_root.is_dir() or str(scratch_root).startswith(_SHARED_STORAGE_PREFIXES):
+            raise ValueError(
+                "node_local_scratch_root must be an existing directory that is not on shared storage."
+            )
     if not (
         output.is_relative_to(Path("/tmp").resolve())
         or ".palette_benchmarks" in output.parts
+        or (scratch_root is not None and output != scratch_root and output.is_relative_to(scratch_root))
     ):
         raise ValueError(
-            "Candidate destination must be below /tmp or .palette_benchmarks."
+            "Candidate destination must be below /tmp, .palette_benchmarks, "
+            "or the caller's node-local scratch root."
         )
     name = str(run_id).strip()
     if not name or "/" in name or name in {".", ".."}:
@@ -1293,7 +1314,7 @@ def build_and_publish_sampled_training_detection(
     """Materialize locally, publish atomically, and remove transient storage."""
 
     scratch = Path(scratch_root).expanduser().resolve()
-    if not scratch.is_dir() or str(scratch).startswith(("/groups/", "/nrs/")):
+    if not scratch.is_dir() or str(scratch).startswith(_SHARED_STORAGE_PREFIXES):
         raise ValueError("scratch_root must be an existing node-local directory.")
     with tempfile.TemporaryDirectory(
         prefix="palette-sampled-detection-binding-",
@@ -1305,6 +1326,7 @@ def build_and_publish_sampled_training_detection(
             artifact_run_id=artifact_run_id,
             destination=destination,
             run_id=run_id,
+            node_local_scratch_root=scratch,
         )
         return publish_sampled_training_detection_candidate(
             candidate,
