@@ -18,6 +18,10 @@ from fisheye.analysis.track_kinematics_io import load_track_kinematics_track
 from fisheye.shared.coordinate_identity import (
     TRACK_SAMPLE_SOURCE_INSTANCE_KEY_DTYPE,
 )
+from fisheye.shared.heading_convention import (
+    MEGABOUTS_TRAJECTORY_YAW,
+    megabouts_trajectory_yaw_radians,
+)
 from fisheye.shared.json_safety import decode_null_terminated_text, json_attr_safe
 from fisheye.shared.tail_coordinate_publication import (
     BoundTailCoordinatePublication,
@@ -485,8 +489,9 @@ def _align_traj_array_to_reference(
 
     Megabouts' full-tracking classifier expects trajectory channels extracted
     with its segmentation helper's default alignment: x/y are relative to the
-    reference sample and rotated by the negative reference heading, while
-    heading is expressed relative to that same sample.
+    reference sample and rotated by the negative reference yaw, while yaw is
+    expressed relative to that same sample. The rotation is only right when
+    the yaw is an angle in the frame of the positions (``MEGABOUTS_TRAJECTORY_YAW``).
     """
 
     traj = np.asarray(traj_array, dtype=np.float32).copy()
@@ -611,6 +616,9 @@ def _load_track_arrays(
         "source_instance_key": source_instance_key,
         "positions_mm": positions_mm,
         "heading": heading,
+        # Positions are y-down millimetres and the Palette heading is a y-up
+        # angle; Megabouts reads yaw in the frame of the positions.
+        "megabouts_yaw": megabouts_trajectory_yaw_radians(heading, dtype=np.float32),
         "sample_valid": sample_valid,
     }
     refs = {
@@ -656,9 +664,13 @@ def build_megabouts_classifier_input_pack(
 
     - ``tail_array`` has shape ``(n_bouts, 10, window_frames)``.
     - ``traj_array`` has shape ``(n_bouts, 3, window_frames)`` with channels
-      ``x_mm``, ``y_mm``, and selected heading/yaw in radians. By default,
-      these channels are translated/rotated into the onset body frame to match
-      Megabouts' classifier-facing trajectory extraction.
+      ``x_mm``, ``y_mm``, and yaw in radians. Positions are source-camera
+      millimetres with y down; the yaw is the selected Palette heading
+      converted to that frame (``MEGABOUTS_TRAJECTORY_YAW``, the heading
+      negated), so positions, yaw and the posture view's tail angles share one
+      handedness. By default, these channels are translated/rotated into the
+      onset body frame to match Megabouts' classifier-facing trajectory
+      extraction.
     """
 
     (
@@ -781,7 +793,7 @@ def build_megabouts_classifier_input_pack(
 
             if track_idx is not None and bool(track_arrays["sample_valid"][track_idx]):
                 x_mm, y_mm = track_arrays["positions_mm"][track_idx]
-                yaw = track_arrays["heading"][track_idx]
+                yaw = track_arrays["megabouts_yaw"][track_idx]
                 values = np.asarray([x_mm, y_mm, yaw], dtype=np.float32)
                 if np.all(np.isfinite(values)):
                     traj_array[bout_idx, :, sample_idx] = values
@@ -871,6 +883,7 @@ def build_megabouts_classifier_input_pack(
         "swim_bout_candidate_id": int(swim_payload.candidate.candidate_id),
         "swim_bout_signal_id": int(swim_payload.signal.signal_id),
         "heading_source": str(heading_source),
+        "traj_yaw_convention": MEGABOUTS_TRAJECTORY_YAW,
         "fps": float(fps),
         "bout_duration_s": float(window_frames) / float(fps),
         "bout_duration_frames": int(window_frames),
