@@ -119,7 +119,7 @@ Both tools are dry runs by default, refuse a store that is not a published selec
 
 | Question | Answer |
 |---|---|
-| 1. Artifact v2 with a declared producer | Not answered in words. Answers 2 to 4 are given in its terms; confirmation requested before PR 1. |
+| 1. Artifact v2 with a declared producer | "Yes" (asked as: may a new version of the detector-output format in training stores record where the boxes came from, existing stores untouched). PR 1 may be built. |
 | 2. Scores for table boxes | "I agree": `NaN` with `score_semantics: "not_provided"`, never an invented value. |
 | 3. One route; the table only for boxes that predate the store | "Yes". The direct write in `import_refined_detect_boxes` and PR #575's direct tool are removed once the producers exist. The `external_box_table` producer stays, refusing a table whose `origin` does not say its boxes predate the store. |
 | 4. Palm-3 review | "I'll just review them again from the main store": the 1,400 boxes are reviewed in the labeling app on each camera's `<recording>_training.zarr`. No carry-over is built. |
@@ -129,6 +129,9 @@ A related answer the same day settles where the store lives: "The training base 
 
 ## Decision log
 
+- 2026-12-20: the user answered question 1: "Yes". All five questions are answered; delivery starts with PR 1.
+- 2026-12-20: the user, relayed from another session: "We should also make it possible to do this from the online boxes one day as a way of not needing to run the offline detector." That is the `acquisition_realtime_detector` producer (delivery PR 2). When it exists the `training_store` chain gets a second definition whose `detect` step is that producer; the base, review-seed, gate and crop steps are unchanged because they need only a bound `detect_runs/<run>`.
+- 2026-12-20: the `training_store` chain (#587) and in-store crops (#584) are merged, so "where the store lives" is settled in code: one `<recording>_training.zarr` beside the recording. The first chain-built store (2026_11_05_17_58_18 camera 2010094) has its base, detector run and accepted review.
 - 2026-12-20: the user answered questions 2 to 5 (table above).
 
 - 2026-12-20: drafted. Found while planning the 16 November stores: the crop publisher refused the review run of held PR #575 and would refuse the palm-3 box-table import for the same reason, and the model step refuses the lane cameras' padded images.
