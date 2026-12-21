@@ -56,6 +56,7 @@
         <div class="side-grid">
           <button id="no-keypoints-button" type="button" class="btn" data-key="X" onclick="action('mark_no_keypoints')">No keypoints</button>
           <button id="detection-issue-button" type="button" class="btn" onclick="action('mark_detection_issue')">Detection issue</button>
+          <button id="not-visible-button" type="button" class="btn" data-key="V" hidden onclick="toggleNotVisible()">Point not visible</button>
         </div>
         <div id="summary" class="meta"></div>
       </section>
@@ -91,7 +92,7 @@
 
       <details class="side-section">
         <summary class="side-heading">Keyboard shortcuts</summary>
-        <p class="meta">Wheel zooms, middle-drag pans, <kbd>F</kbd> fits. <kbd>N</kbd>/<kbd>P</kbd> move ROI, <kbd>S</kbd> saves, <kbd>⇧ S</kbd> saves + next, <kbd>T</kbd> toggles text, <kbd>[</kbd>/<kbd>]</kbd> cycle points, <kbd>1</kbd>–<kbd>9</kbd> select keypoints 1–9, <kbd>0</kbd> selects keypoint 10, <kbd>R</kbd> resets, <kbd>X</kbd> marks no keypoints.</p>
+        <p class="meta">Wheel zooms, middle-drag pans, <kbd>F</kbd> fits. <kbd>N</kbd>/<kbd>P</kbd> move ROI, <kbd>S</kbd> saves, <kbd>⇧ S</kbd> saves + next, <kbd>T</kbd> toggles text, <kbd>[</kbd>/<kbd>]</kbd> cycle points, <kbd>1</kbd>–<kbd>9</kbd> select keypoints 1–9, <kbd>0</kbd> selects keypoint 10, <kbd>R</kbd> resets, <kbd>X</kbd> marks no keypoints, <kbd>V</kbd> marks the selected point not visible (where the run allows it).</p>
       </details>
 
       <details class="side-section">
