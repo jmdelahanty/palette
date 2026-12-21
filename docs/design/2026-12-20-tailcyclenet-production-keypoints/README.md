@@ -221,8 +221,16 @@ terminal artifact the unchanged finalizer accepts.
 **Update, 2026-12-21:** the proper fix chosen below is merged as #597 (`eb0123237`): a second `model_preprocessing`
 implementation for an external program fed Palette-staged frames, selected by this design's preprocessing profile.
 The adapter's document carries the fields it checks (#595). Not yet shown on real data: no TailCycleNet raw member
-has been through the successor, and a successor needs a deployment that contains `eb0123237`. The original finding
-is kept below as the record.
+had been through the successor at that point. The original finding is kept below as the record.
+
+**Shown on real data, 2026-12-21 (scratch copy only).** The first published TailCycleNet run
+(`keypoints_tailcyclenet_kp_canary_20261221_v1` on 2026_10_17_12_06_15 Cam2010093, 543,571 rows) went through the
+coordinate successor on eye-angles-troubleshooter's scratch copy with no change to its four members: inspection
+ready after a scratch-only bundle activation; apply complete in about five minutes; stored context schema version 3
+with implementation `palette.keypoint_external_program_staged_frames.v1`; ROI coordinates equal the raw run's. Not
+yet run: the cluster entry point (`fisheye.cluster.keypoints.recording_authority`, on #557) with a TailCycleNet run.
+Activating a TailCycleNet bundle on a real store replaces the active keypoint authority and is the maintainer's
+decision.
 
 Checked 2026-12-20 on main `6d2811d89` by calling the successor's three model-side checks with the TailCycleNet
 binding, preprocessing reference and packaged checkpoint (no store touched):
@@ -277,5 +285,8 @@ TailCycleNet run is published before the fix exists. The two options as put to h
   it to eye-angles-troubleshooter.
 - 2026-12-21: Jeremy confirmed that richer keypoint quality checks for whole-recording predictions were always
   intended (section 5, item 5). No owner yet.
+- 2026-12-21: #595 (adapter) and #596 (terminal job) merged. First run published and validated as candidates on
+  2026_10_17_12_06_15 Cam2010093 (label `tailcyclenet_kp_canary_20261221_v1`): 543,571 rows, all successful; the
+  successor then passed on a scratch copy. Planner choice, cache build and cleanup are on a branch awaiting #557.
 - 2026-12-20: palette-tailcycle owns this design and the terminal producer; full-pipeline-runner owns the planner's
   use and the finalization chain.
