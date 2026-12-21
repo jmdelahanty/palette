@@ -88,7 +88,13 @@ from fisheye.shared.directed_transform_v2 import (
 )
 from fisheye.shared.model_input_transform import ModelInputTransform
 from fisheye.shared.keypoint_preprocessing_runtime import (
-    resolve_keypoint_preprocessing_runtime,
+    EXTERNAL_PROGRAM_MODEL_PREPROCESSING_IMPLEMENTATION,
+    ULTRALYTICS_MODEL_PREPROCESSING_IMPLEMENTATION,
+    ExternalProgramStagedFrameStatement,
+    KeypointModelPreprocessingStatement,
+    UltralyticsSubmittedInputStatement,
+    require_keypoint_model_preprocessing_statement,
+    resolve_keypoint_model_preprocessing,
 )
 from fisheye.shared.observation_coordinate_publication import (
     BoundCropObservationGeometry,
@@ -151,6 +157,11 @@ KEYPOINT_PUBLICATION_POLICY_ATTR = "publication_policy"
 
 KEYPOINT_COORDINATE_CONTEXT_SCHEMA_ID = "palette.keypoint_coordinate_context"
 KEYPOINT_COORDINATE_CONTEXT_SCHEMA_VERSION = 2
+# Contexts whose model_preprocessing uses the external-program staged-frame
+# implementation.  Version 2 remains the only version for the Ultralytics
+# implementation, so its records keep their exact bytes; readers deployed
+# before version 3 refuse these records instead of misreading them.
+EXTERNAL_PROGRAM_KEYPOINT_COORDINATE_CONTEXT_SCHEMA_VERSION = 3
 KEYPOINT_COORDINATE_DERIVATION_SCHEMA_ID = "palette.keypoint_coordinate_derivation"
 KEYPOINT_COORDINATE_DERIVATION_SCHEMA_VERSION = 2
 KEYPOINT_LABEL_AUTHORITY_SCHEMA_ID = "palette.keypoint_label_authority"
@@ -1336,10 +1347,11 @@ def _context_record(
     model_frame: BoundPixelFrameAuthority,
     model_link: BoundDirectedTransformV2,
     model_transform: ModelInputTransform,
-    preprocessing_input_mode: str,
+    model_preprocessing: KeypointModelPreprocessingStatement,
     model_artifact: Mapping[str, Any],
     label_authority: BoundCoordinateRecord,
 ) -> dict[str, Any]:
+    statement = require_keypoint_model_preprocessing_statement(model_preprocessing)
     binding = model_artifact.get("pose_schema_binding")
     bound_schema = binding.get("pose_schema") if type(binding) is dict else None
     live_schema = label_authority.record.get("pose_schema")
@@ -1359,9 +1371,65 @@ def _context_record(
             "binding."
         )
     source_rows = _child(run_group, "source_crop_row_ids", label="keypoint crop rows")
+    frame_mechanics = {
+        "policy": _model_transform_payload(model_transform),
+        "model_frame_ref": model_frame.record_ref,
+        "model_frame_sha256": model_frame.record_sha256,
+        "inverse_transform_ref": model_link.record_ref,
+        "inverse_transform_sha256": model_link.transform_sha256,
+        "matrix": _payload(model_link._node),
+    }
+    if type(statement) is UltralyticsSubmittedInputStatement:
+        # Byte-preserved record of palette.keypoint_model_input_preparation.v1;
+        # golden-tested in test_keypoint_model_preprocessing_preservation.
+        preprocessing_input_mode = statement.submitted_input_mode
+        schema_version = KEYPOINT_COORDINATE_CONTEXT_SCHEMA_VERSION
+        model_preprocessing_record = {
+            "implementation": ULTRALYTICS_MODEL_PREPROCESSING_IMPLEMENTATION,
+            "submitted_input_mode": preprocessing_input_mode,
+            "submitted_dtype": (
+                "uint8" if preprocessing_input_mode == "numpy-list" else "float32"
+            ),
+            "submitted_value_range": (
+                "closed_0_255"
+                if preprocessing_input_mode == "numpy-list"
+                else "closed_0_1"
+            ),
+            "submitted_normalization": (
+                "ultralytics_internal_uint8_to_float_v1"
+                if preprocessing_input_mode == "numpy-list"
+                else "palette_uint8_divide_255_to_float32_v1"
+            ),
+            "submitted_input_shape_hw": [
+                int(model_transform.model_height),
+                int(model_transform.model_width),
+            ],
+            "submitted_channel_semantics": "luma_repeated_to_three_rgb_channels_v1",
+            "result_coordinate_contract": (
+                "ultralytics_result_xy_postprocessed_to_submitted_input_px_v1"
+            ),
+            "direction_used_for_input": "roi_local_px_to_detector_model_input_px",
+            "persisted_transform_direction": "detector_model_input_px_to_roi_local_px",
+            **frame_mechanics,
+        }
+    else:
+        if (
+            not model_transform.is_identity
+            or model_transform.name != "identity"
+            or tuple(model_transform.model_shape) != statement.staged_frame_shape_hw
+        ):
+            _fail(
+                "External-program staged frames require the identity transform on "
+                "the exact staged frame shape."
+            )
+        schema_version = EXTERNAL_PROGRAM_KEYPOINT_COORDINATE_CONTEXT_SCHEMA_VERSION
+        model_preprocessing_record = {
+            **statement.statement_fields(),
+            **frame_mechanics,
+        }
     return {
         "schema_id": KEYPOINT_COORDINATE_CONTEXT_SCHEMA_ID,
-        "schema_version": KEYPOINT_COORDINATE_CONTEXT_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "publication_scope": "one_constant_preprocessing_transform_for_all_rows_v1",
         "source_crop_path": source.crop_path,
         "source_crop_selection": {
@@ -1434,39 +1502,7 @@ def _context_record(
                 for item in point_normalized_chain.transform_records
             ],
         },
-        "model_preprocessing": {
-            "implementation": "palette.keypoint_model_input_preparation.v1",
-            "submitted_input_mode": preprocessing_input_mode,
-            "submitted_dtype": (
-                "uint8" if preprocessing_input_mode == "numpy-list" else "float32"
-            ),
-            "submitted_value_range": (
-                "closed_0_255"
-                if preprocessing_input_mode == "numpy-list"
-                else "closed_0_1"
-            ),
-            "submitted_normalization": (
-                "ultralytics_internal_uint8_to_float_v1"
-                if preprocessing_input_mode == "numpy-list"
-                else "palette_uint8_divide_255_to_float32_v1"
-            ),
-            "submitted_input_shape_hw": [
-                int(model_transform.model_height),
-                int(model_transform.model_width),
-            ],
-            "submitted_channel_semantics": "luma_repeated_to_three_rgb_channels_v1",
-            "result_coordinate_contract": (
-                "ultralytics_result_xy_postprocessed_to_submitted_input_px_v1"
-            ),
-            "direction_used_for_input": "roi_local_px_to_detector_model_input_px",
-            "persisted_transform_direction": "detector_model_input_px_to_roi_local_px",
-            "policy": _model_transform_payload(model_transform),
-            "model_frame_ref": model_frame.record_ref,
-            "model_frame_sha256": model_frame.record_sha256,
-            "inverse_transform_ref": model_link.record_ref,
-            "inverse_transform_sha256": model_link.transform_sha256,
-            "matrix": _payload(model_link._node),
-        },
+        "model_preprocessing": model_preprocessing_record,
         "model_artifact": copy.deepcopy(dict(model_artifact)),
     }
 
@@ -1485,7 +1521,9 @@ class BoundKeypointCoordinateContext:
     model_input_frame: BoundPixelFrameAuthority = field(repr=False)
     model_input_to_roi: BoundDirectedTransformV2 = field(repr=False)
     model_input_transform: ModelInputTransform
-    preprocessing_input_mode: str
+    model_preprocessing: KeypointModelPreprocessingStatement
+    # Ultralytics submitted input mode; ``None`` for external-program staging.
+    preprocessing_input_mode: str | None
     context_record: BoundCoordinateRecord = field(repr=False)
     keypoint_label_authority: BoundCoordinateRecord = field(repr=False)
     keypoint_labels: tuple[str, ...]
@@ -1590,12 +1628,23 @@ def prepare_keypoint_coordinate_context(
     *,
     crop_path: str,
     model_input_transform: ModelInputTransform,
-    preprocessing_input_mode: str,
     model_artifact: Mapping[str, Any],
+    preprocessing_input_mode: str | None = None,
+    model_preprocessing: KeypointModelPreprocessingStatement | None = None,
     _resolved_crop_source: Any | None = None,
 ) -> BoundKeypointCoordinateContext:
-    """Persist and reload the exact transform context used by every model batch."""
+    """Persist and reload the exact transform context used by every model batch.
 
+    Pass exactly one of ``preprocessing_input_mode`` (the Ultralytics submitted
+    input mode, as the YOLO writer does) or ``model_preprocessing`` (a statement
+    from :func:`resolve_keypoint_model_preprocessing`).
+    """
+
+    if (preprocessing_input_mode is None) == (model_preprocessing is None):
+        _fail(
+            "Keypoint context preparation requires exactly one of "
+            "preprocessing_input_mode or model_preprocessing."
+        )
     path = _canonical_path(run_path, prefix="keypoints_runs/", label="keypoint rowset")
     run_group = _node(root_node, path, label="keypoint rowset")
     _require_explicit_run_status(
@@ -1610,10 +1659,30 @@ def prepare_keypoint_coordinate_context(
         resolved_source=_resolved_crop_source,
     )
     transform = _model_transform_from_payload(_model_transform_payload(model_input_transform))
-    if preprocessing_input_mode not in {"numpy-list", "tensor"}:
+    if model_preprocessing is None:
+        if preprocessing_input_mode not in {"numpy-list", "tensor"}:
+            _fail(
+                "Canonical inference requires the exact effective submitted input mode "
+                "('numpy-list' or 'tensor') before inference begins."
+            )
+        statement: KeypointModelPreprocessingStatement = (
+            UltralyticsSubmittedInputStatement(preprocessing_input_mode)
+        )
+    else:
+        try:
+            statement = require_keypoint_model_preprocessing_statement(
+                model_preprocessing
+            )
+        except ValueError as exc:
+            _fail(str(exc))
+    if type(statement) is ExternalProgramStagedFrameStatement and (
+        transform.name != "identity"
+        or not transform.is_identity
+        or tuple(transform.model_shape) != statement.staged_frame_shape_hw
+    ):
         _fail(
-            "Canonical inference requires the exact effective submitted input mode "
-            "('numpy-list' or 'tensor') before inference begins."
+            "External-program staged frames require the identity transform on the "
+            "exact staged frame shape."
         )
     artifact = _strict_model_artifact(model_artifact)
     selected = _validate_output_selection(source, run_group)
@@ -1848,7 +1917,7 @@ def prepare_keypoint_coordinate_context(
             model_frame=model_frame,
             model_link=model_link,
             model_transform=transform,
-            preprocessing_input_mode=preprocessing_input_mode,
+            model_preprocessing=statement,
             model_artifact=artifact,
             label_authority=label_authority,
         )
@@ -2097,9 +2166,26 @@ def _load_persisted_keypoint_coordinate_context(
     if type(model_payload) is not dict:
         _fail("Persisted keypoint context lacks exact model preprocessing.")
     transform = _model_transform_from_payload(model_payload.get("policy"))
-    preprocessing_input_mode = model_payload.get("submitted_input_mode")
-    if preprocessing_input_mode not in {"numpy-list", "tensor"}:
-        _fail("Persisted keypoint context has an unsupported submitted input mode.")
+    statement: KeypointModelPreprocessingStatement
+    preprocessing_input_mode: str | None
+    if (
+        model_payload.get("implementation")
+        == EXTERNAL_PROGRAM_MODEL_PREPROCESSING_IMPLEMENTATION
+    ):
+        try:
+            statement = ExternalProgramStagedFrameStatement.from_statement_fields(
+                model_payload
+            )
+        except ValueError as exc:
+            _fail(f"Persisted external-program model preprocessing is invalid: {exc}")
+        preprocessing_input_mode = None
+    else:
+        # Unchanged reader path for palette.keypoint_model_input_preparation.v1;
+        # any other implementation id is refused by the exact equality below.
+        preprocessing_input_mode = model_payload.get("submitted_input_mode")
+        if preprocessing_input_mode not in {"numpy-list", "tensor"}:
+            _fail("Persisted keypoint context has an unsupported submitted input mode.")
+        statement = UltralyticsSubmittedInputStatement(preprocessing_input_mode)
     if transform.native_shape != (roi_frame.endpoint.height, roi_frame.endpoint.width):
         _fail("Persisted model preprocessing native extent differs from the ROI frame.")
     model_frame_node = _node(root_node, f"{path}/coordinate_frames/model_input", label="model frame")
@@ -2173,7 +2259,7 @@ def _load_persisted_keypoint_coordinate_context(
         model_frame=model_frame,
         model_link=model_link,
         model_transform=transform,
-        preprocessing_input_mode=preprocessing_input_mode,
+        model_preprocessing=statement,
         model_artifact=artifact,
         label_authority=label_authority,
     )
@@ -2220,6 +2306,7 @@ def _load_persisted_keypoint_coordinate_context(
         model_input_frame=model_frame,
         model_input_to_roi=model_link,
         model_input_transform=transform,
+        model_preprocessing=statement,
         preprocessing_input_mode=preprocessing_input_mode,
         context_record=context,
         keypoint_label_authority=label_authority,
@@ -3098,9 +3185,27 @@ def _load_persisted_sealed_crop_successor_binding(
         preprocessing = keypoint_preprocessing_from_manifest(
             source_payload["preprocessing"]
         )
-        transform, _submitted_input_mode = resolve_keypoint_preprocessing_runtime(
-            preprocessing
-        )
+        transform, statement = resolve_keypoint_model_preprocessing(preprocessing)
+        if type(statement) is ExternalProgramStagedFrameStatement:
+            # The external-program statement is chosen by the sealed source's
+            # preprocessing profile; the successor context must state exactly
+            # that.  (The Ultralytics path is left as it was.)
+            persisted_context = getattr(run, "attrs", {}).get(
+                KEYPOINT_COORDINATE_CONTEXT_ATTR
+            )
+            persisted_model = (
+                persisted_context.get("model_preprocessing")
+                if isinstance(persisted_context, Mapping)
+                else None
+            )
+            expected_statement = statement.statement_fields()
+            if not isinstance(persisted_model, Mapping) or {
+                name: persisted_model.get(name) for name in expected_statement
+            } != expected_statement:
+                _fail(
+                    "Persisted external-program model preprocessing differs from "
+                    "the sealed source preprocessing."
+                )
         identity = archive_identity(root_node)
         if identity.kind != "local_store_root":
             _fail(
