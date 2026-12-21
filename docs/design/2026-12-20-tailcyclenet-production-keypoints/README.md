@@ -216,7 +216,13 @@ finalize the four members, activate that keypoint bundle, publish the successor,
 successor. That order and the activation are full-pipeline-runner's and Jeremy's; this design only has to deliver a
 terminal artifact the unchanged finalizer accepts.
 
-### 7.1 Known blocker: the coordinate successor describes only Ultralytics models
+### 7.1 The coordinate successor described only Ultralytics models (fix merged 2026-12-21)
+
+**Update, 2026-12-21:** the proper fix chosen below is merged as #597 (`eb0123237`): a second `model_preprocessing`
+implementation for an external program fed Palette-staged frames, selected by this design's preprocessing profile.
+The adapter's document carries the fields it checks (#595). Not yet shown on real data: no TailCycleNet raw member
+has been through the successor, and a successor needs a deployment that contains `eb0123237`. The original finding
+is kept below as the record.
 
 Checked 2026-12-20 on main `6d2811d89` by calling the successor's three model-side checks with the TailCycleNet
 binding, preprocessing reference and packaged checkpoint (no store touched):
