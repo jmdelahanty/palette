@@ -31,8 +31,10 @@ from .extractors.quality import _extract_detect_quality_rows, _extract_keypoint_
 from .recording_identity_authority import recording_directory_for_source_target
 from .refined_step_selection import (
     describe_refined_keypoint_snapshot_selection as _describe_refined_keypoint_snapshot_selection,
+    keypoint_coordinate_successor_acceptor as _keypoint_coordinate_successor_acceptor,
     refined_keypoint_snapshot_source_run as _refined_keypoint_snapshot_source_run,
     resolve_refined_subject_masks as _resolve_refined_subject_masks,
+    resolve_subject_mask_authority as _resolve_subject_mask_authority,
 )
 from .registered_geometry_readiness import project_registered_geometry_stages
 from .training_set_counts import record as _record_training_set_counts
@@ -186,6 +188,7 @@ class _SourceRefExpectation:
     stage: str
     required: bool = True
     aliases: Tuple[str, ...] = ()
+    accept_derived: Optional[Callable[[str, str, Dict[str, object]], bool]] = None
 
 
 @dataclass(frozen=True)
@@ -4394,6 +4397,7 @@ def _source_ref_status(
     unresolved_expected: List[Dict[str, str]] = []
     missing_attrs: List[Dict[str, str]] = []
     mismatches: List[Dict[str, str]] = []
+    derived: Dict[str, object] = {}
 
     for expectation in expectations:
         if expectation.expected_run:
@@ -4420,6 +4424,9 @@ def _source_ref_status(
                 )
             continue
         if actual != expectation.expected_run:
+            accept = expectation.accept_derived  # e.g. a validated keypoint successor
+            if accept is not None and accept(expectation.attr, actual, derived):
+                continue
             mismatches.append(
                 {
                     "attr": expectation.attr,
@@ -4455,6 +4462,7 @@ def _source_ref_status(
         details["missing_source_ref_attrs"] = missing_attrs
     if mismatches:
         details["source_ref_mismatches"] = mismatches
+    details.update(derived)
     return fresh, state, details
 
 
@@ -5961,12 +5969,17 @@ def _build_recording_step_rows_from_root(
             refined_eye_masks_coverage = float(rate) * 100.0 if rate <= 1.0 else float(rate)
 
     subject_masks_parent = root.get("subject_mask_runs")  # type: ignore[attr-defined]
-    subject_masks_run, subject_masks_group, subject_masks_selection = _resolve_latest_group(subject_masks_parent)
+    # The root ``subject_mask_authority``, when present, is the only selector.
+    subject_mask_authority = _resolve_subject_mask_authority(root)
+    subject_masks_run, subject_masks_group, subject_masks_selection = (
+        subject_mask_authority.raw_selection or _resolve_latest_group(subject_masks_parent)
+    )
     subject_masks_status, subject_masks_reason = _step_status_from_presence(
         present=subject_masks_group is not None,
         is_production=is_production,
         prerequisite_statuses=(crop_status,),
     )
+    subject_masks_reason = subject_mask_authority.refusal_reason or subject_masks_reason
     subject_masks_method = _decode_text(
         subject_masks_group.attrs.get("method")  # type: ignore[union-attr]
     ) if subject_masks_group is not None else None
@@ -5991,6 +6004,7 @@ def _build_recording_step_rows_from_root(
             source_run=subject_masks_run,
             source_run_extractor=_extract_source_subject_mask_run,
         ),
+        authority=subject_mask_authority,
     )
     (
         refined_subject_masks_run,
@@ -6004,7 +6018,7 @@ def _build_recording_step_rows_from_root(
         is_production=is_production,
         prerequisite_statuses=(subject_masks_status,),
     )
-    if refined_subject_masks_group is None and subject_masks_run and refined_subject_masks_parent is not None:
+    if refined_subject_masks_group is None and (subject_masks_run or subject_mask_authority.present) and refined_subject_masks_parent is not None:
         if refined_subject_masks_selection == "source_mismatch":
             refined_subject_masks_reason = "stale_vs_latest_subject_masks"
         elif refined_subject_masks_selection == "source_mismatch_missing_attr":
@@ -6223,6 +6237,7 @@ def _build_recording_step_rows_from_root(
                 refined_keypoints_run,
                 "refined_keypoints",
                 aliases=("source_keypoint_run",),
+                accept_derived=_keypoint_coordinate_successor_acceptor(root, keypoints_run, active_keypoint_bundle),
             ),
             _SourceRefExpectation(
                 "source_subject_shape_run",
@@ -6456,6 +6471,7 @@ def _build_recording_step_rows_from_root(
         "latest_selector": subject_masks_selection,
         "upstream": {"crop": crop_status},
         **subject_masks_component_details,
+        **subject_mask_authority.details,
     }
 
     refined_subject_masks_details: Dict[str, object] = {
