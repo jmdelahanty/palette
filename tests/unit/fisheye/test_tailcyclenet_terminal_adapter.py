@@ -311,7 +311,7 @@ def test_binding_and_preprocessing_validate_under_the_existing_contracts() -> No
     reference = build_tailcyclenet_preprocessing(
         cache_manifest_sha256="aa" * 32,
         cache_payload_sha256="bb" * 32,
-        source_pixel_dtype="|u1",
+        source_pixel_dtype="uint8",
         source_pixel_shape=[N, 384, 384],
         source_pixel_contract={"name": "orange_mono_pynvvc_luma_uint8_v1"},
         roi_provider={"crop_run": "crop_hybrid", "record_sha256": "cc" * 32},
@@ -323,5 +323,38 @@ def test_binding_and_preprocessing_validate_under_the_existing_contracts() -> No
     manifest = reference.as_manifest()
     assert manifest["profile_id"] == TAILCYCLENET_PREPROCESSING_PROFILE_ID
     assert manifest["document"]["model_input_pixels"]["matches_roi_pixel_contract"] is False
+    document = manifest["document"]
+    assert document["source_pixel_dtype"] == "|u1"
+    assert document["coordinate_contract_mode"] == "legacy_noncanonical"
+    assert document["box_prompt"] == "whole_crop"
+    assert document["program_decoded_channels"] == "rgb24_three_equal_channels"
+    assert document["staged_frame_to_roi_transform"] == {
+        "name": "identity",
+        "native_shape_hw": [384, 384],
+        "model_shape_hw": [384, 384],
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "pad_left": 0,
+        "pad_right": 0,
+        "coordinate_mapping": "native_xy = model_xy - [pad_left, pad_top]",
+    }
+    assert document["result_coordinate_contract"] == (
+        "external_program_result_xy_in_staged_frame_px_staged_frame_is_native_roi_grid_v1"
+    )
+    assert document["result_pixel_convention"] == "inherited_from_palette_training_labels_v1"
+    assert document["model_input_pixels"]["formula"] == (
+        "clip(round((y - 16) * 255 / 219), 0, 255)"
+    )
+    # Fields that describe Palette's detector preprocessing must not appear.
+    for absent in (
+        "model_input_transform",
+        "model_input_mode",
+        "model_input_stride",
+        "model_input_contract",
+        "model_input_runtime",
+        "observed_runtime",
+        "observed_input_mode_effective",
+    ):
+        assert absent not in document
     restored = keypoint_preprocessing_from_manifest(manifest)
     assert restored.preprocessing_digest == reference.preprocessing_digest

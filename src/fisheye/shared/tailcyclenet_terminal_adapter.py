@@ -20,6 +20,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from fisheye.shared.model_input_transform import resolve_model_input_transform
 from fisheye.shared.pose_inference_failure import (
     PoseInferenceFailureCode,
     validate_pose_inference_failure_codes,
@@ -36,6 +37,14 @@ TAILCYCLENET_PREPROCESSING_PROFILE_VERSION = 1
 TAILCYCLENET_PREPROCESSING_INPUT_MODE = "flat_bin_node_scratch"
 TAILCYCLENET_PIXEL_MAPPING_ID = "limited_to_full_stretch_v1"
 TAILCYCLENET_PIXEL_MAPPING_FORMULA = "clip(round((y - 16) * 255 / 219), 0, 255)"
+TAILCYCLENET_PROGRAM_DECODED_CHANNELS = "rgb24_three_equal_channels"
+TAILCYCLENET_RESULT_COORDINATE_CONTRACT = (
+    "external_program_result_xy_in_staged_frame_px_staged_frame_is_native_roi_grid_v1"
+)
+# The model was trained on Palette's stored label coordinates moved by whole
+# pixels only, so its output carries whatever sub-pixel convention those labels
+# have.  It is not asserted to be pixel-centre or pixel-corner.
+TAILCYCLENET_RESULT_PIXEL_CONVENTION = "inherited_from_palette_training_labels_v1"
 TAILCYCLENET_ROW_SCORE_ID = "min_head_visibility_v1"
 TAILCYCLENET_BBOX_ID = "finite_point_extent_padded_v1"
 TAILCYCLENET_BBOX_PAD_PX = 8.0
@@ -421,15 +430,28 @@ def build_tailcyclenet_preprocessing(
     command: Sequence[str],
     dataset_name: str,
 ) -> KeypointPreprocessingReference:
-    """Describe exactly what the model saw and how its output became rows."""
+    """Describe exactly what the model saw and how its output became rows.
 
+    The staged frame is the native ROI grid, so the staged-frame-to-ROI transform
+    is the identity.  No Ultralytics-style model-input field is written: this
+    program is not fed by Palette's detector preprocessing.
+    """
+
+    shape = [int(value) for value in source_pixel_shape]
+    if len(shape) != 3 or any(value <= 0 for value in shape):
+        raise TailCycleNetAdapterError("Source pixel shape must be positive [N, H, W].")
+    if np.dtype(source_pixel_dtype) != np.dtype(np.uint8):
+        raise TailCycleNetAdapterError("Source pixels must be uint8.")
+    staged_frame_to_roi = resolve_model_input_transform(
+        (shape[1], shape[2]), mode="identity", model_hw=(shape[1], shape[2])
+    ).to_attrs()
     return KeypointPreprocessingReference(
         profile_id=TAILCYCLENET_PREPROCESSING_PROFILE_ID,
         profile_version=TAILCYCLENET_PREPROCESSING_PROFILE_VERSION,
         input_mode=TAILCYCLENET_PREPROCESSING_INPUT_MODE,
         document={
-            "source_pixel_dtype": str(source_pixel_dtype),
-            "source_pixel_shape": [int(value) for value in source_pixel_shape],
+            "source_pixel_dtype": np.dtype(source_pixel_dtype).str,
+            "source_pixel_shape": shape,
             "source_pixel_contract": source_pixel_contract,
             "cache_manifest_sha256": str(cache_manifest_sha256),
             "cache_payload_sha256": str(cache_payload_sha256),
@@ -441,6 +463,10 @@ def build_tailcyclenet_preprocessing(
                 "matches_roi_pixel_contract": False,
                 "staged_input": dict(staged_input),
             },
+            "program_decoded_channels": TAILCYCLENET_PROGRAM_DECODED_CHANNELS,
+            "staged_frame_to_roi_transform": staged_frame_to_roi,
+            "result_coordinate_contract": TAILCYCLENET_RESULT_COORDINATE_CONTRACT,
+            "result_pixel_convention": TAILCYCLENET_RESULT_PIXEL_CONVENTION,
             "box_prompt": "whole_crop",
             "row_score": TAILCYCLENET_ROW_SCORE_ID,
             "row_score_labels": list(TAILCYCLENET_HEAD_LABELS),
