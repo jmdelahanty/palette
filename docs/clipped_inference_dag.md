@@ -60,6 +60,14 @@ canonical refined snapshot instead of its full-analysis validation. It does
 not plan strict storage candidates, caches, keypoints, masks, registry
 reconciliation, or NRS cleanup.
 
+The `downstream` scope (keypoints and masks on an existing recording-level crop
+provider) has no registry finalizer and builds no ROI cache. By default it ends
+with one `nrs_cleanup` job that waits for every target's terminal job and
+removes only the mask packages that plan built. The cleanup refuses unless each
+target has an exact `ok` validation report for that plan, target and bundle.
+`--no-cleanup-nrs-after-success` keeps the packages. The `keypoints` scope still
+leaves its ROI caches and keypoint pixel packages in place.
+
 ```bash
 scripts/run_clipped_inference_dag.sh \
   --workflow-scope detection \

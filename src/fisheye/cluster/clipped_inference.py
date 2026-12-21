@@ -4714,6 +4714,47 @@ def build_plan(
         )
 
     if scope == WORKFLOW_SCOPE_DOWNSTREAM:
+        if cleanup_nrs_after_success:
+            # No registry finalizer here: the cleanup waits for every target's
+            # terminal job and proves success from the validation reports. It
+            # names only the package root because this scope builds no ROI cache.
+            cleanup_report = run_root / "cleanup" / "nrs_cleanup.json"
+            cleanup_job = _job(
+                workflow_id=workflow_id,
+                repo=repo,
+                run_root=run_root,
+                job_key="nrs_cleanup",
+                stage="nrs_cleanup",
+                command=(
+                    "scripts/py",
+                    "-m",
+                    "fisheye.cluster.clipped_inference_cleanup",
+                    "--plan",
+                    str(run_root / "plan.json"),
+                    "--package-root",
+                    str(package_root.expanduser().resolve()),
+                    "--apply",
+                    "--output-json",
+                    str(cleanup_report),
+                ),
+                resources=LsfResources(
+                    queue="short", ncores=1, mem_gb=4, walltime="1:00"
+                ),
+                upstream=tuple(target_terminal_keys),
+                expected_outputs=(cleanup_report,),
+            )
+            fragments.append(
+                LsfWorkflowFragment(
+                    fragment_id="nrs_package_cleanup",
+                    jobs=(cleanup_job,),
+                    requires=tuple(target_terminal_artifacts),
+                    provides=("nrs_packages_cleaned",),
+                    metadata={
+                        "module": "nrs_package_cleanup",
+                        "target_count": len(targets),
+                    },
+                )
+            )
         scope_jobs = tuple(job for fragment in fragments for job in fragment.jobs)
         workflow = compose_lsf_workflow(
             workflow_id=workflow_id,
@@ -4765,7 +4806,7 @@ def build_plan(
                 "subject_masks": subject_binding,
             },
             max_active_targets=max_active_targets,
-            cleanup_nrs_after_success=False,
+            cleanup_nrs_after_success=cleanup_nrs_after_success,
             resume_existing_detections=False,
             encoded_mask_packages=encoded_mask_packages,
             subject_mask_publication_profile=subject_mask_publication_profile,

@@ -128,6 +128,72 @@ takes), and each run is imported whole by the atomic run publisher. A retried
 seal, completion and frame checks; it never binds an unfinished one. The stored image must be a plain resize with no padding for
 the detector step, so square cameras use a 640x640 import config.
 
+Known limit: if a job is lost while the publisher is finishing a run folder in
+the store (after the folder is renamed into place and before it is marked
+complete), the folder stays, marked failed. It is never bound or reused and no
+step removes it, and its name is taken. The chain's run names are sealed in the
+task, so the runner's retries of that step are refused until the attempt cap
+and the step is then reported failed. The chain has no step that recovers from
+this today. Do not delete the failed folder by hand; it needs the maintainer.
+`detect_from_realtime_ledger` below has the same failure and, because its run
+names are given on the command line, a recovery.
+
+### Starting a store from the rig's realtime boxes
+
+A store's detector run does not have to come from running a detector on the
+stored frames. The rig's own detector already chose one box per frame while the
+recording was made, and intake keeps those boxes in the recording's analysis
+Zarr (the canonical crop ledger) with the detector that made them.
+`detect_from_realtime_ledger` publishes them as the store's detector run:
+
+```bash
+scripts/py -m fisheye.utils.detect_from_realtime_ledger \
+  /path/to/<recording>/zarr/<recording>_training.zarr \
+  --scratch-root "$NODE_SCRATCH" \
+  --artifact-run-id detect_artifact_live_<tag> \
+  --detect-run-id detect_live_<tag> \
+  --apply
+```
+
+- It takes the place of the `detect` step only. The base before it and the
+  review run, box review, acceptance and crops after it are the same.
+- It reads the recording's Zarr only (the one `*_analysis.zarr` beside the
+  store, or `--analysis-zarr`). No CSV or JSON is read. It refuses a recording
+  whose Zarr does not hold a complete current ledger, does not name the
+  detector, or is for another recording or frame size.
+- Each box keeps the detector's confidence. A frame with no ledger row, no
+  detection, or a box that leaves the camera frame gets no box; the counts are
+  in the run's record and the reviewer draws those. Nothing is clipped. The
+  count named `box_leaves_camera_frame` also holds a box that ends exactly on
+  the frame edge when its stored form (normalized centre and size) rounds to
+  just past the edge. The writer refuses such a box, so it is left for the
+  reviewer like one that really leaves the frame.
+- The run records where its boxes came from: the ledger run and its digests,
+  the realtime-products record digest and the detector it names.
+- Needs no GPU and no detector model. Without `--apply` it reports what it
+  would do.
+- The boxes are the realtime detector's, so a store built this way shows what
+  the rig saw. Use the registered offline detector (the `training_store`
+  chain's `detect` step) when the boxes should come from a newer model.
+
+If the job stops partway, the second attempt depends on where it stopped. The
+command writes two folders into the store, each imported whole: the output
+(`detection_artifact_runs/<artifact>`) and the detector run made from it
+(`detect_runs/<run>`).
+
+| What the store holds after the failure | Second attempt |
+|---|---|
+| Neither folder | The same command. |
+| The output, complete; no detector run | The same command with `--reuse-artifact-if-present`. It binds the output only if its source record and its rows are exactly this request's. |
+| The output, marked failed | A new `--artifact-run-id`. The same command is refused (the name is taken) and so is `--reuse-artifact-if-present` (the output is not complete). |
+| The output, complete; the detector run, marked failed | A new `--detect-run-id` with `--reuse-artifact-if-present`. The same detector run name is refused with or without the option. |
+
+A folder is marked failed when the job is lost while the publisher is finishing
+it in the store: after it is renamed into place and before it is marked
+complete. The publisher never deletes, renames or reuses such a folder, and
+nothing reads it as a run. Do not delete it by hand. To see which case applies,
+read `palette_run_completion_status` in the folder's `zarr.json`.
+
 ### 1) Sampled import for training frames (full + downsampled)
 Use the batch wrapper for new sampled training Zarrs. PyNvVC luma is the only
 supported import backend; it decodes with PyNvVideoCodec, stores raw

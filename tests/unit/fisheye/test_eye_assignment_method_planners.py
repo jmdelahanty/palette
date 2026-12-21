@@ -260,6 +260,9 @@ def planner_fingerprints(tmp_path: Path, monkeypatch) -> dict[str, str]:
         tmp_path / "downstream",
         monkeypatch,
         workflow_scope=clipped_workflow.WORKFLOW_SCOPE_DOWNSTREAM,
+        # Pinned without the default package cleanup job, so the fingerprint
+        # still proves the rest of the downstream plan is unchanged.
+        cleanup_nrs_after_success=False,
     )
     packages = _collection_plan(tmp_path / "packages", finalization_mode="per_clip_packages")
     direct = _collection_plan(tmp_path / "direct")

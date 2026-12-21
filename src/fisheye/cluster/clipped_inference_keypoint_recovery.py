@@ -584,7 +584,13 @@ def build_plan(
             )
         )
     if bool(source.get("cleanup_nrs_after_success")):
-        if "registry_finalize" not in prior_by_key:
+        if "registry_finalize" in prior_by_key:
+            cleanup_upstream: tuple[str, ...] = ("registry_finalize",)
+        elif source.get("workflow_scope") == "downstream":
+            # A downstream plan has no registry finalizer; its package cleanup
+            # is gated on the recovery's own validation reports.
+            cleanup_upstream = tuple(validation_keys)
+        else:
             raise ValueError(
                 "Source plan requests NRS cleanup without registry finalization."
             )
@@ -602,7 +608,7 @@ def build_plan(
                     recovery_run_root=run_root,
                 ),
                 resources=_resources(cleanup_prior),
-                upstream=("registry_finalize",),
+                upstream=cleanup_upstream,
                 expected_outputs=(run_root / "cleanup" / "nrs_cleanup.json",),
             )
         )
