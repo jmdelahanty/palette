@@ -7,6 +7,11 @@ import pytest
 import zarr
 
 import fisheye.analysis.megabouts_classifier_inputs as classifier_inputs_module
+from fisheye.shared.heading_convention import (
+    MEGABOUTS_TRAJECTORY_YAW,
+    heading_degrees,
+    megabouts_trajectory_yaw_radians,
+)
 from fisheye.shared.zarr.columnar import write_columnar_dataset
 from fisheye.analysis.megabouts_classifier_inputs import (
     build_megabouts_classifier_input_pack as _build_megabouts_classifier_input_pack,
@@ -275,21 +280,24 @@ def test_build_megabouts_classifier_input_pack_resolves_sources_and_shapes() -> 
         [True, False, True, True],
     ]
     assert pack.traj_reference_valid.tolist() == [True, True]
-    theta0 = 0.1
+    # The track heading at the reference sample is 0.1 rad (y up). Positions
+    # are y-down, so the yaw Megabouts gets is the heading negated.
+    yaw0 = -0.1
     offsets = np.asarray([0.0, 1.0, 2.0, 3.0], dtype=np.float32)
     np.testing.assert_allclose(
         pack.traj_array[0, 0, :],
-        np.cos(theta0) * offsets + np.sin(theta0) * offsets,
+        np.cos(yaw0) * offsets + np.sin(yaw0) * offsets,
         rtol=1e-6,
         atol=1e-6,
     )
     np.testing.assert_allclose(
         pack.traj_array[0, 1, :],
-        -np.sin(theta0) * offsets + np.cos(theta0) * offsets,
+        -np.sin(yaw0) * offsets + np.cos(yaw0) * offsets,
         rtol=1e-6,
         atol=1e-6,
     )
-    np.testing.assert_allclose(pack.traj_array[0, 2, :], [0.0, 0.1, 0.2, 0.3], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(pack.traj_array[0, 2, :], [0.0, -0.1, -0.2, -0.3], rtol=1e-6, atol=1e-6)
+    assert pack.parameters["traj_yaw_convention"] == MEGABOUTS_TRAJECTORY_YAW
     np.testing.assert_allclose(pack.tail_valid_fraction, [0.75, 1.0])
     np.testing.assert_allclose(pack.traj_valid_fraction, [1.0, 0.75])
     assert pack.valid_bout.tolist() == [True, True]
@@ -329,6 +337,64 @@ def test_build_megabouts_classifier_input_pack_resolves_sources_and_shapes() -> 
         ]
         == "e" * 64
     )
+
+
+@pytest.mark.parametrize("heading_deg", [0.0, 30.0, 45.0, 90.0, 135.0, 180.0, -60.0, -90.0, -150.0])
+def test_forward_swim_aligns_to_positive_x_at_every_heading(heading_deg: float) -> None:
+    """A fish swimming straight ahead must align to +x, whatever way it faces.
+
+    Positions are y-down; the forward vector that gives a Palette heading ``h``
+    is ``(cos h, -sin h)`` there. With the y-up heading passed as the yaw the
+    aligned displacement is ``(d cos 2h, -d sin 2h)``.
+    """
+
+    heading = np.radians(heading_deg)
+    forward = np.asarray([np.cos(heading), -np.sin(heading)])
+    assert float(heading_degrees(forward[0], forward[1])) == pytest.approx(heading_deg, abs=1e-9)
+    steps = np.arange(6, dtype=np.float64)
+    traj = np.zeros((1, 3, steps.size), dtype=np.float32)
+    traj[0, 0, :] = 3.0 + 0.5 * steps * forward[0]
+    traj[0, 1, :] = 7.0 + 0.5 * steps * forward[1]
+    traj[0, 2, :] = megabouts_trajectory_yaw_radians(np.full(steps.size, heading))
+    valid = np.ones((1, steps.size), dtype=bool)
+
+    aligned, reference_valid = classifier_inputs_module._align_traj_array_to_reference(traj, valid)
+
+    assert reference_valid.tolist() == [True]
+    np.testing.assert_allclose(aligned[0, 0, :], 0.5 * steps, atol=1e-5)
+    np.testing.assert_allclose(aligned[0, 1, :], 0.0, atol=1e-5)
+    np.testing.assert_allclose(aligned[0, 2, :], 0.0, atol=1e-6)
+
+
+def test_unconverted_heading_misaligns_forward_swim() -> None:
+    """The pairing this adapter must never go back to: y-up angle, y-down positions."""
+
+    heading = np.radians(90.0)  # facing image up: forward is (0, -1) in y-down
+    steps = np.arange(4, dtype=np.float64)
+    traj = np.zeros((1, 3, steps.size), dtype=np.float32)
+    traj[0, 1, :] = -steps
+    traj[0, 2, :] = heading
+    valid = np.ones((1, steps.size), dtype=bool)
+
+    aligned, _ = classifier_inputs_module._align_traj_array_to_reference(traj, valid)
+
+    np.testing.assert_allclose(aligned[0, 0, :], -steps, atol=1e-5)
+
+
+def test_megabouts_yaw_turn_sign_matches_megabouts_tail_frame() -> None:
+    """A left turn (Palette heading increasing) is a negative yaw change.
+
+    In the y-down frame Megabouts is given, counterclockwise-on-screen is the
+    negative direction, the same as for the posture view's tail angles and
+    its ``head_yaw_rad``.
+    """
+
+    heading = np.radians(np.asarray([10.0, 20.0, 30.0]))
+    yaw = megabouts_trajectory_yaw_radians(heading)
+    assert np.all(np.diff(yaw) < 0.0)
+    for h, y in zip(heading.tolist(), yaw.tolist()):
+        forward = (np.cos(h), -np.sin(h))
+        assert np.arctan2(forward[1], forward[0]) == pytest.approx(y, abs=1e-12)
 
 
 def test_build_joins_posture_by_instance_key_when_frame_has_multiple_instances() -> None:
