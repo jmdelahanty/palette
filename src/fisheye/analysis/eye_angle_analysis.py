@@ -2540,7 +2540,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"{EYE_ANGLE_METHOD_VERSION_V6} uses the subject-shape body frame "
             f"({EYE_ANGLE_V6_BODY_FRAME_RECIPE}) and requires refined eye masks "
             f"made with {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD}; its runs "
-            "stay selector-ineligible."
+            "are selector-eligible under the same rules as v5."
         ),
     )
     parser.add_argument(
@@ -5899,17 +5899,17 @@ def _is_selector_eligible_eye_angle_output(
 ) -> bool:
     """Allow canonical activation only for the maintained compact-v7 layout.
 
-    eye_angle_analysis.v6 runs stay selector-ineligible: selecting v6 must
-    never silently become the ``latest`` eye-angle run that default readers
-    and exports pick up.  Activation of v6 is a separate decision.
+    Both installed method versions (eye_angle_analysis.v5, the default, and
+    eye_angle_analysis.v6, accepted after its one-recording canary) follow the
+    same rule.  An unknown method version is refused.
     """
 
+    _require_eye_angle_method_version(method_version)
     return (
         not diagnostic_output
         and staged_input_integrity_receipt is None
         and output_layout == EYE_ANGLE_LAYOUT_COMPACT_DENSE_V2
         and not storage_candidate
-        and method_version == EYE_ANGLE_METHOD_VERSION_V5
     )
 
 
@@ -6136,10 +6136,6 @@ def run(
                 },
                 "publication_scope": "storage_benchmark_candidate_only",
             }
-        )
-    if method_version != EYE_ANGLE_METHOD_VERSION_V5:
-        initial_publication_attrs["publication_scope"] = (
-            "method_version_candidate_selector_ineligible"
         )
     if diagnostic_output:
         initial_publication_attrs.update(

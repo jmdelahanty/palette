@@ -17,7 +17,6 @@ import zarr
 import fisheye.analysis.eye_angle_analysis as eye_angle_analysis
 from fisheye.analysis.eye_angle_io import (
     EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
-    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
 )
 from fisheye.analysis_workflows.core_behavior_cohort_adapter import (
     SUPPORTED_CORE_BEHAVIOR_EXPORT_PROFILE_IDS,
@@ -122,21 +121,20 @@ def test_capability_contract_and_cli_know_the_profile() -> None:
 def _projected_eye_rows(tmp_path: Path, monkeypatch, *, method_version: str) -> list[dict]:
     """Real eye-trace projection rows from a real v5 or v6 eye-angle run.
 
-    v6 runs are selector-ineligible; they are reached through the explicit
-    canary profile, as the cohort adapter does for canary execution reports.
+    Both method versions are selector-eligible and reached through the
+    production profile, as the cohort adapter does for production execution
+    reports.
     """
 
     from tests.unit.fisheye.test_eye_angle_v6_median import _direct_v6_run
 
     source, _run = _direct_v6_run(tmp_path, monkeypatch, method_version=method_version)
     root = zarr.open_group(str(source), mode="r", use_consolidated=False)
-    profile = (
-        EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
-        if method_version.endswith("v6")
-        else EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1
-    )
     binding = bind_eye_trace_source(
-        root, zarr_path=source, eye_angle_run="eye_direct", authority_profile_id=profile
+        root,
+        zarr_path=source,
+        eye_angle_run="eye_direct",
+        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
     )
     rows: list[dict] = []
     for batch in iter_projected_eye_trace_batches(

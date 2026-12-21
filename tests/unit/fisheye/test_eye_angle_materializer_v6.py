@@ -362,7 +362,13 @@ def _decoded_outputs(run: zarr.Group) -> dict[str, np.ndarray]:
 
 
 def test_v6_materialized_output_equals_direct_run(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(mod, "emit_eye_angle_stage_completion", lambda *a, **k: pytest.fail("registry"))
+    registry_runs: list[str] = []
+
+    def capture_registry(*_args, **kwargs):
+        registry_runs.append(kwargs["run_name"])
+        return True
+
+    monkeypatch.setattr(mod, "emit_eye_angle_stage_completion", capture_registry)
     monkeypatch.setattr(eye_writer, "emit_eye_angle_stage_completion", lambda *a, **k: False)
     source = tmp_path / "source.zarr"
     build_v6_source(monkeypatch, source)
@@ -377,14 +383,17 @@ def test_v6_materialized_output_equals_direct_run(tmp_path, monkeypatch) -> None
         **_MATERIALIZE_ARGS,
     )
     assert result["status"] == "complete"
-    assert result["publish"]["registry_updated"] is False
+    # v6 is an accepted method version: the production path activates it
+    # exactly like v5 (selectors, eligibility, registry).
+    assert result["publish"]["registry_updated"] is True
+    assert registry_runs == ["eye_v6"]
     root = zarr.open_group(str(source), mode="r", use_consolidated=False)
     parent = root["analysis/eye_angle_runs"]
     published = parent["eye_v6"]
     assert published.attrs["method_version"] == V6
-    assert published.attrs["stage_selector_eligible"] is False
+    assert published.attrs["stage_selector_eligible"] is True
     assert published.attrs["palette_run_completion_status"] == "complete"
-    assert parent.attrs.get("latest") is None and parent.attrs.get("latest_complete") is None
+    assert parent.attrs["latest"] == "eye_v6" and parent.attrs["latest_complete"] == "eye_v6"
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(dict(published.attrs)) == ()
 
     args = eye_writer.build_parser().parse_args(

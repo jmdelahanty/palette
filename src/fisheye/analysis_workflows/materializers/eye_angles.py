@@ -2870,14 +2870,20 @@ def publish_eye_angle_run(
         plan.staged_input_integrity_receipt
     )
     storage_candidate = is_eye_angle_storage_candidate(plan.storage_profile_id)
-    # eye_angle_analysis.v6 runs publish like candidates at the selector
-    # boundary: complete, selector-ineligible, parent pointers untouched and no
-    # registry activation.  Their physical storage still follows the plan's
-    # storage profile (sharded for the default profile).
-    method_candidate = (
-        plan.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5
+    # eye_angle_analysis.v6 is an accepted, selector-eligible method version:
+    # from a canonical selector-eligible subject shape on a production storage
+    # profile it activates exactly like v5.  A v6 run whose body frame comes
+    # from an explicitly admitted selector-ineligible subject-shape candidate
+    # still publishes like a candidate at the selector boundary: complete,
+    # selector-ineligible, parent pointers untouched and no registry
+    # activation.  Its physical storage still follows the plan's storage
+    # profile (sharded for the default profile).  v5 publication is unchanged
+    # (it does not consult the subject-shape candidate admission here).
+    candidate_source_publication = (
+        plan.subject_shape_candidate_admission is not None
+        and plan.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5
     )
-    ineligible_publication = storage_candidate or method_candidate
+    ineligible_publication = storage_candidate or candidate_source_publication
     median_filtered = is_median_filtered_method_version(plan.eye_angle_method_version)
     expected_array_count = _eye_angle_array_count(median_filtered=median_filtered)
     if (
@@ -3120,7 +3126,7 @@ def publish_eye_angle_run(
                         )
                     )
             return
-        if method_candidate:
+        if candidate_source_publication:
             if (
                 not candidate_pointers_unchanged(parent)
                 or run_group.attrs.get("palette_run_completion_status") != "complete"
@@ -3128,15 +3134,16 @@ def publish_eye_angle_run(
                 or run_group.attrs.get("method_version") != plan.eye_angle_method_version
             ):
                 raise RuntimeError(
-                    "Eye-angle method candidate lost its complete, selector-ineligible, "
-                    "pointer-preserving state before metadata consolidation."
+                    "Eye-angle run from a subject-shape candidate lost its complete, "
+                    "selector-ineligible, pointer-preserving state before metadata "
+                    "consolidation."
                 )
             with phase("published_validation"):
                 published_validation = validate(plan.target_run_path)
                 if not published_validation["valid"]:
                     raise RuntimeError(
-                        "Published eye-angle method candidate is invalid: "
-                        f"{published_validation}"
+                        "Published eye-angle run from a subject-shape candidate is "
+                        f"invalid: {published_validation}"
                     )
             archive_consolidated_counts.append(
                 consolidate_and_require_published_visibility(
@@ -4030,8 +4037,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "Scientific method, fixed at planning time and sealed in the "
             f"admission receipt (default: {eye_writer.EYE_ANGLE_METHOD_VERSION_V5}). "
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V6} reads the subject-shape body "
-            "frame, requires component-assigned refined eye masks, and publishes "
-            "a selector-ineligible run that never moves latest."
+            "frame and requires component-assigned refined eye masks. It is "
+            "selector-eligible like v5, except that a run from a subject-shape "
+            "candidate stays selector-ineligible and never moves latest."
         ),
     )
     parser.add_argument(
