@@ -111,6 +111,16 @@
       renderMutationSupportReferenceSoon(latestMutationSupportReference);
       return "";
     }
+    // An approval from a task covering only some rows that the run does not
+    // take yet. Empty otherwise.
+    function scopedReviewMessage(result) {
+      const scoped = (result && result.result && result.result.task_review_scope) || (result && result.state && result.state.task_review_scope);
+      if (!scoped || String(scoped.state || "") !== "approved" || !(Number(scoped.rows_awaiting_approval) > 0)) return "";
+      const rows = Number(scoped.rows_in_task || 0);
+      const awaiting = Number(scoped.rows_awaiting_approval || 0);
+      return "Approved your " + rows + " rows. The run is approved once the other " + awaiting +
+        " rows are approved in their tasks. You can complete the task now.";
+    }
     function postCompletionQueueUrl(result) {
       const queue = (result && result.post_completion_queue) || {};
       return String(

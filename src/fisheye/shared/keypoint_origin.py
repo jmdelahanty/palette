@@ -29,13 +29,13 @@ MODEL_PREDICTION = "model_prediction"
 
 KEYPOINT_ORIGIN_CODES: Mapping[str, int] = MappingProxyType(
     {
-        # No point: unlabelled, not derivable, or cleared.
+        # No point: never labelled, or not derivable. A point a person clears is manual, not missing.
         MISSING: 0,
         # Head point carried from a recovered training sample.
         RECOVERED_HEAD: 1,
         # Derived from a subject mask (tail stations, snout tip).
         MASK_DERIVED: 2,
-        # Placed or moved by a person in the editor.
+        # Placed, moved or cleared by a person in the editor.
         MANUAL: 3,
         # Carried by name from a native source keypoint run; that run's own
         # origin is not known here.

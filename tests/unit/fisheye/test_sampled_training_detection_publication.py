@@ -4,13 +4,17 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import zarr
 
 from fisheye.shared.instance_keys import mint_detection_instance_keys
+from fisheye.shared.zarr import sampled_training_detection_publication as publication
 from fisheye.shared.zarr.sampled_training_detection_publication import (
+    build_and_publish_sampled_training_detection,
     build_sampled_training_detection_candidate,
     publish_detection_artifact_run,
     publish_sampled_training_detection_candidate,
@@ -421,3 +425,101 @@ def test_artifact_and_bound_seed_publish_without_selectors_or_consolidation(
         target / "detect_runs" / "detect-review-b",
         archive=target,
     )["valid"]
+
+
+@pytest.fixture
+def scratch_outside_tmp():
+    """A local scratch folder that is not below /tmp, like a cluster node's /scratch.
+
+    pytest's own temp folders are below /tmp, which every "below /tmp" rule
+    accepts; a cluster job's scratch is not, and that difference failed the
+    first real run of the binder on a node.
+    """
+
+    base = Path("/var/tmp")
+    if not base.is_dir():
+        pytest.skip("no local folder outside /tmp to stand in for node scratch")
+    try:
+        path = Path(tempfile.mkdtemp(prefix="palette-node-scratch-test-", dir=base))
+    except OSError:
+        pytest.skip("/var/tmp is not writable")
+    assert not path.resolve().is_relative_to(Path("/tmp").resolve())
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _target_with_artifact(tmp_path: Path, monkeypatch, run_id: str) -> Path:
+    target = tmp_path / "target.zarr"
+    local = tmp_path / "local.zarr"
+    _write_base(target)
+    shutil.copytree(target, local)
+    _run_artifact(monkeypatch, local, tmp_path, run_id=run_id)
+    publish_detection_artifact_run(
+        local_archive=local, target_archive=target, artifact_run_id=run_id
+    )
+    return target
+
+
+def test_the_binder_runs_on_node_scratch_that_is_not_below_tmp(
+    tmp_path: Path, monkeypatch, scratch_outside_tmp: Path
+) -> None:
+    target = _target_with_artifact(tmp_path, monkeypatch, "artifact-node")
+
+    result = build_and_publish_sampled_training_detection(
+        archive=target,
+        artifact_run_id="artifact-node",
+        scratch_root=scratch_outside_tmp,
+        run_id="detect-node",
+    )
+
+    assert result["stage_selector_eligible"] is False
+    assert validate_sampled_training_detection_run(
+        target / "detect_runs" / "detect-node", archive=target
+    )["valid"]
+    # The transient candidate is gone from the scratch folder.
+    assert list(scratch_outside_tmp.iterdir()) == []
+
+
+def test_a_candidate_outside_tmp_needs_the_callers_scratch_root(
+    tmp_path: Path, monkeypatch, scratch_outside_tmp: Path
+) -> None:
+    target = _target_with_artifact(tmp_path, monkeypatch, "artifact-guard")
+    arguments = dict(archive=target, artifact_run_id="artifact-guard", run_id="detect-guard")
+    work = scratch_outside_tmp / "work"
+    work.mkdir()
+
+    # No scratch root named: the earlier rule stands.
+    with pytest.raises(ValueError, match="Candidate destination must be below /tmp"):
+        build_sampled_training_detection_candidate(
+            destination=work / "candidate.zarr", **arguments
+        )
+    # A destination that is not inside the named root.
+    with pytest.raises(ValueError, match="Candidate destination must be below /tmp"):
+        build_sampled_training_detection_candidate(
+            destination=scratch_outside_tmp / "candidate.zarr",
+            node_local_scratch_root=work,
+            **arguments,
+        )
+    # The root itself is not a destination.
+    empty_root = scratch_outside_tmp / "root"
+    with pytest.raises(ValueError, match="node_local_scratch_root must be an existing"):
+        build_sampled_training_detection_candidate(
+            destination=empty_root, node_local_scratch_root=empty_root, **arguments
+        )
+    # Shared storage is never a scratch root.
+    monkeypatch.setattr(
+        publication, "_SHARED_STORAGE_PREFIXES", (str(scratch_outside_tmp.resolve()) + "/",)
+    )
+    with pytest.raises(ValueError, match="not on shared storage"):
+        build_sampled_training_detection_candidate(
+            destination=work / "candidate.zarr", node_local_scratch_root=work, **arguments
+        )
+    with pytest.raises(ValueError, match="existing node-local directory"):
+        build_and_publish_sampled_training_detection(
+            scratch_root=work, **arguments
+        )
+    assert not (target / "detect_runs").exists() or "detect-guard" not in [
+        child.name for child in (target / "detect_runs").iterdir()
+    ]
