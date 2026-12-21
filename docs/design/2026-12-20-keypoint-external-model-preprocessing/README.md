@@ -94,6 +94,8 @@ The new record states the same thing explicitly: `inherited_from_palette_trainin
 - TailCycleNet's training labels equal Palette's stored `keypoints_roi` plus the whole-pixel crop origin. Over 3,712 points the largest difference was 0.00024 px (float32 rounding).
 - Its eye-point offsets against mask blob centres and against the 5-point Ultralytics output show no uniform half-pixel shift.
 
+The inherited convention is not a single one. Measured against the images on 2026-12-20, the model's training labels sit between the pixel-centre grid and half a pixel beyond it in both axes, depending on the recording: labels placed in the web editor are pixel-edge (a click on the centre of pixel `i` stores `i + 0.5`), while the labels from the 2026-01-28 recordings sit on the pixel-centre grid. That is a property of the training data. The record does not resolve it and makes no claim finer than half a pixel.
+
 No other value is admitted, so a producer cannot store `pixel_center` output without a conversion step that does not exist.
 
 ## Versioning
