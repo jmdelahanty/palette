@@ -41,7 +41,6 @@ from fisheye.shared.zarr.subject_mask_bundle_publication import (
     validate_subject_mask_bundle_manifest,
 )
 from fisheye.shared.zarr.subject_mask_bundle_coordinate_authority import (
-    SubjectMaskBundleCoordinateAuthorityError,
     load_recording_subject_mask_coordinate_authority,
 )
 from tests.unit.fisheye import test_subject_mask_bundle_publication as legacy
@@ -384,19 +383,17 @@ def _coordinate_archive(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     return analysis, common
 
 
-def test_known_defect_superseded_bundle_cannot_be_opened_explicitly(
+def test_superseded_bundle_opens_explicitly_as_inactive(
     tmp_path: Path,
 ) -> None:
-    """KNOWN DEFECT, characterized on purpose; a later stage corrects it.
+    """A replaced bundle keeps its readiness flag and still opens by name.
 
     Activation sets ``subject_mask_bundle_selector_eligible`` on the bundle it
-    activates and never clears it on the bundle it replaces.  The explicit
-    inactive loader judges "inactive" by that sticky flag instead of by the
-    root authority, so after bundle A is activated and bundle B then replaces
-    it, opening A by name with ``allow_inactive=True`` is refused.  This was
-    observed on a real store (its superseded bundle keeps the flag ``true``).
-    The test pins the current behaviour; correcting it is a declared
-    enforcement change for a later stage, not part of this one.
+    activates and never clears it on the bundle it replaces (observed on a
+    real store).  The explicit inactive loader used to refuse such a bundle;
+    since the superseded-bundle correction it proves supersession from the
+    root authority and opens the bundle as an inactive candidate.  This test
+    pinned the refusal as a known defect before that correction.
     """
 
     from fisheye.cluster.subject_masks.publish_recording_bundle import (
@@ -437,10 +434,8 @@ def test_known_defect_superseded_bundle_cannot_be_opened_explicitly(
         is True
     )
     assert load_recording_subject_mask_coordinate_authority(analysis).active is True
-    with pytest.raises(
-        SubjectMaskBundleCoordinateAuthorityError,
-        match="^Inactive explicit bundle unexpectedly became selector eligible\\.$",
-    ):
-        load_recording_subject_mask_coordinate_authority(
-            analysis, bundle_id="bundle_a", allow_inactive=True
-        )
+    superseded = load_recording_subject_mask_coordinate_authority(
+        analysis, bundle_id="bundle_a", allow_inactive=True
+    )
+    assert superseded.active is False
+    assert superseded.bundle_id == "bundle_a"
