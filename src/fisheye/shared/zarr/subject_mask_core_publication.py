@@ -1141,6 +1141,96 @@ def validate_receipt_bound_persisted_subject_mask_core_publication(
     )
 
 
+def persisted_subject_mask_core_logical_content_errors(
+    output_path: Path,
+    *,
+    family: str,
+    run_id: str,
+    manifest: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Recompute every array's decoded logical identity against its manifest.
+
+    A full decoded read of every declared array: whole-array arrays are
+    rehashed with the manifest's ``sha256_c_contiguous_bytes_v1`` grammar and
+    a composable payload array is rehashed per declared global row unit.  The
+    caller validates the manifest (and its payload digest) first; this
+    function only compares stored values with the identities it declares.
+    """
+
+    errors: list[str] = []
+    try:
+        run = zarr.open_group(
+            str(Path(output_path) / str(family) / str(run_id)),
+            mode="r",
+            use_consolidated=False,
+        )
+        logical = manifest["payload"]["logical_content"]["document"]["arrays"]
+        if not isinstance(logical, Mapping) or not logical:
+            return ("subject-mask core logical array inventory is absent",)
+        for path, declaration in logical.items():
+            if not isinstance(declaration, Mapping) or str(path) not in run:
+                errors.append(f"subject-mask core array is absent at {path}")
+                continue
+            array = run[str(path)]
+            shape, dtype = _shape_dtype(array)
+            if list(shape) != declaration.get("shape") or str(dtype) != (
+                declaration.get("dtype")
+            ):
+                errors.append(f"subject-mask core array metadata differs at {path}")
+                continue
+            algorithm = declaration.get("digest_algorithm")
+            if algorithm == SUBJECT_MASK_CORE_ARRAY_DIGEST_ALGORITHM:
+                if _array_hash(array) != declaration.get("sha256"):
+                    errors.append(
+                        f"subject-mask core decoded logical content differs at {path}"
+                    )
+                continue
+            if algorithm != SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM:
+                errors.append(
+                    f"subject-mask core logical digest algorithm is unknown at {path}"
+                )
+                continue
+            units = declaration.get("units")
+            if not shape or not isinstance(units, list) or not units:
+                errors.append(f"subject-mask composable identity invalid at {path}")
+                continue
+            trailing = (slice(None),) * (len(shape) - 1)
+            cursor = 0
+            for unit in units:
+                start = unit.get("start_row") if isinstance(unit, Mapping) else None
+                stop = unit.get("stop_row") if isinstance(unit, Mapping) else None
+                if (
+                    type(start) is not int
+                    or type(stop) is not int
+                    or start != cursor
+                    or not start < stop <= shape[0]
+                ):
+                    errors.append(
+                        f"subject-mask composable identity invalid at {path}"
+                    )
+                    break
+                values = np.ascontiguousarray(
+                    np.asarray(array[(slice(start, stop), *trailing)])
+                )
+                if int(values.nbytes) != unit.get("decoded_bytes") or (
+                    hashlib.sha256(values.view(np.uint8)).hexdigest()
+                    != unit.get("sha256")
+                ):
+                    errors.append(
+                        f"subject-mask core decoded logical content differs at {path}"
+                    )
+                    break
+                cursor = stop
+            else:
+                if cursor != shape[0]:
+                    errors.append(
+                        f"subject-mask composable identity invalid at {path}"
+                    )
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    return tuple(errors)
+
+
 def _resolve_kind(
     kind: str,
     dimensions: SubjectMaskDimensions,
@@ -3024,6 +3114,7 @@ __all__ = [
     "SubjectMaskCoreValidationMode",
     "build_subject_mask_core_coordinate_dependencies",
     "build_subject_mask_coordinate_successor_manifest",
+    "persisted_subject_mask_core_logical_content_errors",
     "publish_selector_ineligible_subject_mask_core_snapshot",
     "read_persisted_subject_mask_core_source_receipt",
     "subject_mask_core_metadata_declaration_maps",

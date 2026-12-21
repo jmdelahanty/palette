@@ -3,8 +3,11 @@
 Stage 1 of "bundles that share a member".  Every test uses real Zarr stores.
 The module fixture publishes bundle 1 through the recording publisher (raw
 member ``raw_shared``), then builds a second refinement of the same raw
-predictions (eye channels swapped, as a different eye-assignment method
-would) whose refined core binds the archive's ``raw_shared`` manifest.  The
+predictions (eye channels swapped by a recorded eye-assignment method and
+parameters) whose refined core binds the archive's ``raw_shared`` manifest.
+Two more refinements bind the same raw member: masks identical to bundle 1's
+under that recorded assignment method (a different derivation of the same
+masks), and bundle 1's own refinement again (the same derivation).  The
 recording publisher cannot publish that second refinement into the archive
 today (it re-imports raw and is refused); the bundle publisher's reference
 mode is what is under test here.
@@ -14,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,7 +40,13 @@ from fisheye.shared.zarr.subject_mask_bundle_publication import (
     SUBJECT_MASK_BUNDLE_DERIVATION_SUMMARY_POLICY,
     SUBJECT_MASK_BUNDLE_DERIVATION_SUMMARY_SCHEMA_ID,
     SUBJECT_MASK_BUNDLE_FAMILY,
-    SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD,
+    SUBJECT_MASK_BUNDLE_DUPLICATE_RULE,
+    SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD,
+    SUBJECT_MASK_BUNDLE_READINESS_ABSENT,
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED,
+    SUBJECT_MASK_BUNDLE_REFERENCED_INVENTORY_LEVEL,
+    SUBJECT_MASK_BUNDLE_REFERENCE_VERIFICATION_POLICY,
     SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_BUNDLE_MANIFEST_SUPPORTED_VERSIONS,
     SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION,
@@ -73,6 +83,13 @@ WORK_UNITS = tuple(
     }
     for index in range(2)
 )
+# A recorded eye-assignment method and parameters for the second refinement.
+EYE_ASSIGNMENT_METHOD = "subject_eyes_union_component_assignment_v1"
+EYE_ASSIGNMENT_PARAMETERS = {
+    "midline_axis_source": "keypoints",
+    "min_component_area_px": 4,
+    "split_policy": "largest_two_components_v1",
+}
 FROZEN_DIR = (
     Path(__file__).resolve().parents[2]
     / "fixtures"
@@ -83,7 +100,30 @@ FROZEN_DIR = (
 # --- Fixture construction -----------------------------------------------------
 
 
-def _prepared_draft(root: Path, *, swap_refined_eyes: bool) -> dict[str, Any]:
+def _with_recorded_eye_assignment(build: Any) -> Any:
+    """Wrap the scientific-identity builder: refined eyes record a method."""
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("stage_kind") == "refined_subject_mask":
+            contract = copy.deepcopy(kwargs["inference_contract"])
+            for component in ("eye_left", "eye_right"):
+                contract["component_sources_and_policies"][component] = {
+                    "source": "pytest",
+                    "assignment_method": EYE_ASSIGNMENT_METHOD,
+                    "assignment_parameters": dict(EYE_ASSIGNMENT_PARAMETERS),
+                }
+            kwargs["inference_contract"] = contract
+        return build(*args, **kwargs)
+
+    return wrapped
+
+
+def _prepared_draft(
+    root: Path,
+    *,
+    swap_refined_eyes: bool,
+    record_eye_assignment: bool = False,
+) -> dict[str, Any]:
     root.mkdir(parents=True)
     draft = rec._draft(  # noqa: SLF001
         root,
@@ -104,7 +144,16 @@ def _prepared_draft(root: Path, *, swap_refined_eyes: bool) -> dict[str, Any]:
             for metric, value in derive_subject_mask_metrics(swapped).items():
                 rec._create_array(run, f"metrics/{metric}", value)  # noqa: SLF001
     rec._install_crop_v2(draft)  # noqa: SLF001
-    rec._upgrade_workers_to_coordinate_science_v2(draft)  # noqa: SLF001
+    with pytest.MonkeyPatch.context() as patch:
+        if record_eye_assignment:
+            patch.setattr(
+                rec,
+                "build_subject_mask_scientific_identity",
+                _with_recorded_eye_assignment(
+                    rec.build_subject_mask_scientific_identity
+                ),
+            )
+        rec._upgrade_workers_to_coordinate_science_v2(draft)  # noqa: SLF001
     contours = rec._install_worker_sampled_contours(  # noqa: SLF001
         draft, refined_runs=REFINED_RUNS
     )
@@ -279,7 +328,13 @@ def _tree_identity(path: Path) -> dict[str, tuple[str, int, int]]:
 def world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     base = tmp_path_factory.mktemp("shared_members")
     first = _prepared_draft(base / "first", swap_refined_eyes=False)
-    second = _prepared_draft(base / "second", swap_refined_eyes=True)
+    second = _prepared_draft(
+        base / "second", swap_refined_eyes=True, record_eye_assignment=True
+    )
+    # Bundle 1's masks again, derived under the recorded assignment method.
+    fourth = _prepared_draft(
+        base / "fourth", swap_refined_eyes=False, record_eye_assignment=True
+    )
     analysis = _analysis(base / "first" / "analysis.zarr")
     _recording_publication(
         first,
@@ -302,6 +357,20 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         outputs=base / "outputs_003",
         raw_bound_quality=True,
     )
+    same_masks_other_derivation = _second_refinement_snapshots(
+        fourth,
+        analysis=analysis,
+        suffix="004",
+        outputs=base / "outputs_004",
+        raw_bound_quality=False,
+    )
+    same_derivation_as_first = _second_refinement_snapshots(
+        first,
+        analysis=analysis,
+        suffix="005",
+        outputs=base / "outputs_005",
+        raw_bound_quality=True,
+    )
     # The same raw predictions published again under another run id, and
     # again under the same run id (a different manifest digest).
     other = _analysis(base / "other" / "analysis.zarr")
@@ -318,6 +387,8 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         "analysis": analysis,
         "default": default_snapshots,
         "raw_bound": raw_bound_snapshots,
+        "same_masks_other_derivation": same_masks_other_derivation,
+        "same_derivation_as_first": same_derivation_as_first,
         "other": other,
         "stale": stale,
     }
@@ -346,6 +417,7 @@ def _publish_shared(
     digest: str | None = None,
     raw_run_id: str = "raw_shared",
     recording_identity: str = "crop_manifest_test",
+    **options: Any,
 ) -> dict[str, object]:
     return publish_subject_mask_bundle_candidate(
         analysis_zarr=archive,
@@ -357,6 +429,7 @@ def _publish_shared(
             "raw": digest if digest is not None else _raw_digest(archive)
         },
         **snapshots,
+        **options,
     )
 
 
@@ -432,6 +505,22 @@ def test_v6_bundle_references_the_raw_member_without_writing_it(
     }
     assert set(receipt["member_import_seconds"]) == set(receipt["import_receipts"])
     assert receipt["member_acquisition"] == payload["member_acquisition"]
+    raw_staging = zarr.open_group(
+        str(archive / RAW), mode="r", use_consolidated=False
+    ).attrs["cluster_output_staging"]["physical_copy"]
+    assert payload["reference_verification"] == {
+        "policy": SUBJECT_MASK_BUNDLE_REFERENCE_VERIFICATION_POLICY,
+        "duplicate_rule": SUBJECT_MASK_BUNDLE_DUPLICATE_RULE,
+        "members": {
+            "raw": {
+                "physical_inventory": SUBJECT_MASK_BUNDLE_REFERENCED_INVENTORY_LEVEL,
+                "receipt_file_count": raw_staging["file_count"],
+                "receipt_inventory_sha256": raw_staging["inventory_sha256"],
+                "content": SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+            }
+        },
+    }
+    assert receipt["reference_verification"] == payload["reference_verification"]
 
     summary = payload["derivation_summary"]
     assert summary["schema_id"] == SUBJECT_MASK_BUNDLE_DERIVATION_SUMMARY_SCHEMA_ID
@@ -447,9 +536,15 @@ def test_v6_bundle_references_the_raw_member_without_writing_it(
     assert summary["refined"]["finalization_method"] == (
         "smart_finalize_subject_masks_v1"
     )
+    recorded = {
+        "assignment_method": EYE_ASSIGNMENT_METHOD,
+        "assignment_parameters_digest": canonical_json_sha256(
+            EYE_ASSIGNMENT_PARAMETERS
+        ),
+    }
     assert summary["refined"]["eye_assignment"] == {
-        "eye_left": {"assignment_method": None, "assignment_parameters_digest": None},
-        "eye_right": {"assignment_method": None, "assignment_parameters_digest": None},
+        "eye_left": recorded,
+        "eye_right": recorded,
     }
     assert summary["worker_producer_commits"] == {
         "quality": "b" * 40,
@@ -621,21 +716,27 @@ def test_refuses_a_member_outside_every_complete_bundle(
     )
 
 
+_DUPLICATE_MESSAGE = (
+    "^Subject-mask bundle would duplicate existing bundle '{bundle}' \\(rule "
+    + SUBJECT_MASK_BUNDLE_DUPLICATE_RULE
+    + "\\): same referenced raw member, same refined logical content and same "
+    "refined derivation .* differs only in its quality or presentation-cache "
+    "member is a duplicate until a refined member can be referenced\\.$"
+)
+
+
 def test_refuses_a_duplicate_member_set(
     world: dict[str, Any], tmp_path: Path
 ) -> None:
     archive = _copy_archive(world["analysis"], tmp_path)
     _publish_shared(archive, world["default"], bundle_id="bundle_002")
-    # The raw-bound snapshots refine the same raw identically (only quality
-    # differs), so they would store another copy of bundle_002's refined.
+    # The raw-bound snapshots refine the same raw identically under the same
+    # derivation (only quality differs), so they would store another copy of
+    # bundle_002's refined member.
     _assert_refused_without_change(
         archive,
         world["raw_bound"],
-        match=(
-            "^Subject-mask bundle would duplicate the member set of existing "
-            "bundle 'bundle_002': same referenced raw member and same refined "
-            "logical content\\.$"
-        ),
+        match=_DUPLICATE_MESSAGE.format(bundle="bundle_002"),
     )
 
 
@@ -981,11 +1082,14 @@ def _interrupted_v6_lease(archive: Path) -> dict[str, Any]:
             for role in sorted(manifest["payload"]["members"])
         ),
     )
-    written = [
-        path
+    written = {
+        path: root[path].attrs.get(
+            SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR,
+            SUBJECT_MASK_BUNDLE_READINESS_ABSENT,
+        )
         for path in ready
         if root[path].attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR) is not True
-    ]
+    }
     lease = {
         "owner_uuid": "dead-worker",
         "bundle_id": "bundle_002",
@@ -995,7 +1099,7 @@ def _interrupted_v6_lease(archive: Path) -> dict[str, Any]:
         )
         + 1,
         "policy": bundle_publication.SUBJECT_MASK_BUNDLE_ACTIVATION_POLICY,
-        SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD: written,
+        SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD: written,
     }
     root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR] = lease
     for path in written:
@@ -1011,7 +1115,7 @@ def test_stale_lease_recovery_leaves_the_shared_raw_exactly_as_it_was(
     activate_subject_mask_bundle(analysis_zarr=archive, bundle_id="bundle_001")
     raw_before = _raw_metadata_identity(archive)
     lease = _interrupted_v6_lease(archive)
-    assert RAW not in lease[SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD]
+    assert RAW not in lease[SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD]
 
     bundle_publication._recover_stale_activation_lease(archive)  # noqa: SLF001
 
@@ -1043,7 +1147,7 @@ def test_stale_lease_recovery_leaves_a_sticky_shared_raw_flag_alone(
     zarr.consolidate_metadata(str(archive))
     raw_before = _raw_metadata_identity(archive)
     lease = _interrupted_v6_lease(archive)
-    assert RAW not in lease[SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD]
+    assert RAW not in lease[SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD]
 
     bundle_publication._recover_stale_activation_lease(archive)  # noqa: SLF001
 
@@ -1064,7 +1168,7 @@ def test_stale_lease_grammar_must_match_the_bundle_version(
     without = {
         key: value
         for key, value in lease.items()
-        if key != SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD
+        if key != SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD
     }
     root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR] = without
     with pytest.raises(RuntimeError, match="stale lease grammar differs"):
@@ -1077,7 +1181,7 @@ def test_stale_lease_grammar_must_match_the_bundle_version(
         "bundle_manifest_digest": v4["payload_digest"],
         "next_generation": 1,
         "policy": bundle_publication.SUBJECT_MASK_BUNDLE_ACTIVATION_POLICY,
-        SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD: [],
+        SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD: {},
     }
     with pytest.raises(RuntimeError, match="stale lease grammar differs"):
         bundle_publication._recover_stale_activation_lease(archive)  # noqa: SLF001
@@ -1291,3 +1395,511 @@ def test_derivation_summary_is_refused_when_it_disagrees_with_the_members(
         validate_subject_mask_bundle_candidate(
             analysis_zarr=archive, bundle_id="bundle_002"
         )
+
+
+# --- Follow-up review: checks proven before import ----------------------------
+
+
+@pytest.mark.parametrize("mode", ("delete", "edit", "same_size_edit"))
+def test_refuses_a_missing_or_edited_referenced_raw_sidecar_before_import(
+    world: dict[str, Any], tmp_path: Path, mode: str
+) -> None:
+    """The referenced raw's sidecar is checked before anything is imported:
+    a deleted or resized sidecar by the member's physical inventory, a
+    same-size edit by the sidecar binding read for the producer join."""
+
+    archive = _copy_archive(world["analysis"], tmp_path)
+    sidecar = archive / RAW / "source_validation_receipt.json"
+    if mode == "delete":
+        sidecar.unlink()
+    elif mode == "edit":
+        document = json.loads(sidecar.read_text(encoding="utf-8"))
+        document["payload"]["tampered"] = True
+        sidecar.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        text = sidecar.read_text(encoding="utf-8")
+        key = text.index('"payload_digest"')
+        position = text.index('"', key + len('"payload_digest"')) + 1
+        flipped = "1" if text[position] != "1" else "2"
+        edited = text[:position] + flipped + text[position + 1 :]
+        assert len(edited) == len(text) and edited != text
+        sidecar.write_text(edited, encoding="utf-8")
+    _assert_refused_without_change(
+        archive,
+        world["default"],
+        match=(
+            "^Referenced raw member subject_mask_runs/raw_shared "
+            + (
+                "failed its source-receipt producer join before import: "
+                "ValueError: Coordinate core source-receipt document changed\\.$"
+                if mode == "same_size_edit"
+                else "files differ from the physical inventory its import receipt "
+                "recorded\\.$"
+            )
+        ),
+    )
+
+
+def test_refuses_a_referenced_raw_whose_files_differ_from_its_import_receipt(
+    world: dict[str, Any], tmp_path: Path
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    (archive / RAW / "stray.bin").write_bytes(b"not part of the member")
+    _assert_refused_without_change(
+        archive,
+        world["default"],
+        match=(
+            "^Referenced raw member subject_mask_runs/raw_shared files differ "
+            "from the physical inventory its import receipt recorded\\.$"
+        ),
+    )
+
+    archive = _copy_archive(world["analysis"], tmp_path / "no_receipt")
+    raw = zarr.open_group(str(archive / RAW), mode="a", use_consolidated=False)
+    del raw.attrs["cluster_output_staging"]
+    zarr.consolidate_metadata(str(archive))
+    _assert_refused_without_change(
+        archive,
+        world["default"],
+        match="lacks its import receipt physical inventory\\.$",
+    )
+
+
+def _swap_same_size_chunks(archive: Path) -> None:
+    """Exchange two equally sized chunk files of different arrays."""
+
+    left = archive / RAW / "instance_key" / "c" / "0"
+    right = archive / RAW / "source_crop_row_ids" / "c" / "0"
+    left_bytes, right_bytes = left.read_bytes(), right.read_bytes()
+    assert len(left_bytes) == len(right_bytes) and left_bytes != right_bytes
+    left.write_bytes(right_bytes)
+    right.write_bytes(left_bytes)
+
+
+def test_decoded_content_verification_and_its_recorded_skip(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A same-size content change keeps the physical inventory; with the
+    bounded samples blinded, only the decoded logical identity catches it.
+    Skipping that check is explicit and recorded in the manifest."""
+
+    archive = _copy_archive(world["analysis"], tmp_path)
+    _swap_same_size_chunks(archive)
+    monkeypatch.setattr(
+        bundle_publication,
+        "validate_persisted_subject_mask_core_publication",
+        lambda *args, **kwargs: (),
+    )
+    _assert_refused_without_change(
+        archive,
+        world["default"],
+        match=(
+            "^Referenced raw member subject_mask_runs/raw_shared failed decoded "
+            "logical-content verification: .*decoded logical content differs at "
+        ),
+    )
+    monkeypatch.undo()
+
+    archive = _copy_archive(world["analysis"], tmp_path / "skipped")
+    _publish_shared(
+        archive,
+        world["default"],
+        bundle_id="bundle_002",
+        referenced_member_content_verification=(
+            SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED
+        ),
+    )
+    payload = _bundle_manifest(archive, "bundle_002")["payload"]
+    assert payload["reference_verification"]["members"]["raw"]["content"] == (
+        SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED
+    )
+    with pytest.raises(ValueError, match="referenced_member_content_verification"):
+        _publish_shared(
+            archive,
+            world["raw_bound"],
+            bundle_id="bundle_003",
+            referenced_member_content_verification="trust_me",
+        )
+
+
+def test_reference_verification_grammar(published_v6: dict[str, Any]) -> None:
+    manifest = published_v6["default"][1]
+
+    def errors_for(change: Any) -> tuple[str, ...]:
+        changed = copy.deepcopy(manifest)
+        change(changed["payload"]["reference_verification"])
+        return validate_subject_mask_bundle_manifest(_redigest(changed))
+
+    assert "subject-mask bundle reference verification header differs" in (
+        errors_for(lambda value: value.update(duplicate_rule="content_only_v0"))
+    )
+    assert (
+        "subject-mask bundle reference verification is invalid for raw"
+        in errors_for(lambda value: value["members"]["raw"].update(content="none"))
+    )
+    assert (
+        "subject-mask bundle reference verification members differ from its "
+        "referenced members"
+    ) in errors_for(lambda value: value["members"].pop("raw"))
+    missing = copy.deepcopy(manifest)
+    del missing["payload"]["reference_verification"]
+    assert "subject-mask bundle v6 lacks reference_verification" in (
+        validate_subject_mask_bundle_manifest(_redigest(missing))
+    )
+
+
+# --- Follow-up review: the duplicate rule ---------------------------------------
+
+
+def test_identical_masks_from_another_derivation_are_not_a_duplicate(
+    world: dict[str, Any], tmp_path: Path
+) -> None:
+    """Bundle 1's masks, re-derived under a recorded eye-assignment method."""
+
+    archive = _copy_archive(world["analysis"], tmp_path)
+    _publish_shared(
+        archive, world["same_masks_other_derivation"], bundle_id="bundle_004"
+    )
+    first = _bundle_manifest(archive, "bundle_001")["payload"]
+    fourth = _bundle_manifest(archive, "bundle_004")["payload"]
+    assert fourth["members"]["refined"]["logical_content_digest"] == (
+        first["members"]["refined"]["logical_content_digest"]
+    )
+    eyes = fourth["derivation_summary"]["refined"]["eye_assignment"]
+    assert eyes["eye_left"]["assignment_method"] == EYE_ASSIGNMENT_METHOD
+    assert eyes["eye_left"]["assignment_parameters_digest"] == canonical_json_sha256(
+        EYE_ASSIGNMENT_PARAMETERS
+    )
+    assert validate_subject_mask_bundle_admission(
+        analysis_zarr=archive, bundle_id="bundle_004"
+    )["status"] == "admitted"
+
+
+def test_same_derivation_as_a_pre_v6_bundle_is_a_duplicate(
+    world: dict[str, Any], tmp_path: Path
+) -> None:
+    """Bundle 1 (v4) carries no derivation summary; its refined member's
+    derivation is read from its sidecar.  Only quality differs here."""
+
+    archive = _copy_archive(world["analysis"], tmp_path)
+    assert _bundle_manifest(archive, "bundle_001")["schema_version"] == 4
+    _assert_refused_without_change(
+        archive,
+        world["same_derivation_as_first"],
+        match=_DUPLICATE_MESSAGE.format(bundle="bundle_001"),
+    )
+
+
+def test_an_unreadable_pre_v6_derivation_is_not_provably_the_same(
+    world: dict[str, Any], tmp_path: Path
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    refined_001 = archive / "refined_subject_masks_runs" / "refined_001"
+    (refined_001 / "source_validation_receipt.json").unlink()
+    receipt = _publish_shared(
+        archive, world["same_derivation_as_first"], bundle_id="bundle_005"
+    )
+    assert receipt["status"] == "complete"
+
+
+def test_overlapping_duplicate_publications_only_the_first_to_seal_completes(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The duplicate check runs again at seal under the publication lock."""
+
+    archive = _copy_archive(world["analysis"], tmp_path)
+    original = bundle_publication._preflight_immutable_targets  # noqa: SLF001
+    nested: dict[str, Any] = {}
+
+    def interleave(root: Any, **kwargs: Any) -> None:
+        # The outer publication has passed its pre-import duplicate check; a
+        # second publication of the same refinement completes meanwhile.
+        if not nested:
+            nested["started"] = True
+            nested["receipt"] = _publish_shared(
+                archive, world["raw_bound"], bundle_id="bundle_003"
+            )
+        original(root, **kwargs)
+
+    monkeypatch.setattr(bundle_publication, "_preflight_immutable_targets", interleave)
+    with pytest.raises(
+        RuntimeError, match=_DUPLICATE_MESSAGE.format(bundle="bundle_003")
+    ):
+        _publish_shared(archive, world["default"], bundle_id="bundle_002")
+    monkeypatch.undo()
+
+    assert nested["receipt"]["status"] == "complete"
+    root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
+    family = root[SUBJECT_MASK_BUNDLE_FAMILY]
+    assert family["bundle_002"].attrs["palette_run_completion_status"] == "failed"
+    assert family["bundle_003"].attrs["palette_run_completion_status"] == "complete"
+    assert validate_subject_mask_bundle_admission(
+        analysis_zarr=archive, bundle_id="bundle_003"
+    )["status"] == "admitted"
+
+
+# --- Follow-up review: rechecks after import --------------------------------------
+
+
+def test_a_referenced_member_selected_during_import_is_refused(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    original = bundle_publication._atomic_import_member  # noqa: SLF001
+
+    def import_then_select(**kwargs: Any) -> Any:
+        receipt = original(**kwargs)
+        if kwargs["role"] == "presentation_cache":
+            zarr.open_group(
+                str(archive / "subject_mask_runs"), mode="a", use_consolidated=False
+            ).attrs["latest"] = "raw_shared"
+        return receipt
+
+    monkeypatch.setattr(bundle_publication, "_atomic_import_member", import_then_select)
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "^Referenced raw member subject_mask_runs/raw_shared changed during "
+            "publication: .*selected by family selectors"
+        ),
+    ):
+        _publish_shared(archive, world["default"], bundle_id="bundle_002")
+    root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
+    assert "bundle_002" not in root[SUBJECT_MASK_BUNDLE_FAMILY]
+
+
+def test_a_derivation_summary_changed_during_import_is_refused(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    original = bundle_publication._bundle_derivation_summary  # noqa: SLF001
+
+    def changed_after_import(root_path: Path, manifests: Any) -> Any:
+        summary = original(root_path, manifests)
+        if Path(root_path) == archive.resolve():
+            summary["refined"]["finalization_method"] = "another_method_v9"
+        return summary
+
+    monkeypatch.setattr(
+        bundle_publication, "_bundle_derivation_summary", changed_after_import
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="^Subject-mask bundle derivation summary changed during import\\.$",
+    ):
+        _publish_shared(archive, world["default"], bundle_id="bundle_002")
+
+
+def _rewrite_bundle_manifest(
+    archive: Path, bundle_id: str, change: Any
+) -> dict[str, Any]:
+    manifest = copy.deepcopy(_bundle_manifest(archive, bundle_id))
+    change(manifest["payload"])
+    _install_bundle_manifest(archive, bundle_id, _redigest(manifest))
+    return manifest
+
+
+def test_a_raw_vouched_only_by_another_recordings_bundle_is_refused(
+    world: dict[str, Any], tmp_path: Path
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    manifest = _rewrite_bundle_manifest(
+        archive,
+        "bundle_001",
+        lambda payload: payload.update(recording_identity="another_recording"),
+    )
+    assert validate_subject_mask_bundle_manifest(manifest) == ()
+    _assert_refused_without_change(
+        archive,
+        world["default"],
+        match="belongs to no complete subject-mask bundle of this recording\\.$",
+    )
+
+
+def test_a_raw_vouched_only_by_a_grammar_invalid_bundle_is_refused(
+    world: dict[str, Any], tmp_path: Path
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    manifest = _rewrite_bundle_manifest(
+        archive,
+        "bundle_001",
+        lambda payload: payload["publication"].update(activation_state="active"),
+    )
+    assert "subject-mask bundle publication declaration differs" in (
+        validate_subject_mask_bundle_manifest(manifest)
+    )
+    _assert_refused_without_change(
+        archive,
+        world["default"],
+        match="belongs to no complete subject-mask bundle of this recording\\.$",
+    )
+
+
+def test_v6_manifest_without_its_coordinate_contract_is_refused(
+    published_v6: dict[str, Any],
+) -> None:
+    manifest = copy.deepcopy(published_v6["default"][1])
+    del manifest["payload"]["cross_binding"]["coordinate_contract"]
+    assert "subject-mask bundle v6 lacks its coordinate cross-binding" in (
+        validate_subject_mask_bundle_manifest(_redigest(manifest))
+    )
+
+
+# --- Follow-up review: real interrupted activations -------------------------------
+
+
+def _crash_image_of_activation(
+    archive: Path,
+    bundle_id: str,
+    image: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    """Copy the archive at the moment a real activation has written its lease
+    and readiness flags, then fail it.  The copy is what a crash leaves."""
+
+    original = bundle_publication._validate_live_bundle  # noqa: SLF001
+    calls = 0
+
+    def crash(archive_path: Path, *, bundle_id: str) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            image.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(archive, image)
+            raise RuntimeError("injected crash")
+        return original(archive_path, bundle_id=bundle_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bundle_publication, "_validate_live_bundle", crash)
+        with pytest.raises(RuntimeError, match="injected crash"):
+            activate_subject_mask_bundle(analysis_zarr=archive, bundle_id=bundle_id)
+    return image
+
+
+def _raw_bytes_and_attrs(archive: Path) -> tuple[str, dict[str, Any]]:
+    identity = _raw_metadata_identity(archive)
+    return identity[0], identity[3]
+
+
+@pytest.mark.parametrize("prior", (SUBJECT_MASK_BUNDLE_READINESS_ABSENT, False))
+def test_recovery_of_a_real_interrupted_v6_activation_restores_the_shared_raw(
+    world: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prior: object,
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    _publish_shared(archive, world["default"], bundle_id="bundle_002")
+    if prior is False:
+        zarr.open_group(str(archive / RAW), mode="a", use_consolidated=False).attrs[
+            SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR
+        ] = False
+        zarr.consolidate_metadata(str(archive))
+    before = _raw_bytes_and_attrs(archive)
+    image = _crash_image_of_activation(
+        archive, "bundle_002", tmp_path / "image" / "analysis.zarr", monkeypatch
+    )
+
+    root = zarr.open_group(str(image), mode="r", use_consolidated=False)
+    lease = root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR]
+    states = lease[SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD]
+    assert states[RAW] == prior
+    assert set(states) == {*_v6_paths(), RAW}
+    assert root[RAW].attrs[SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR] is True
+
+    bundle_publication._recover_stale_activation_lease(image)  # noqa: SLF001
+
+    assert _raw_bytes_and_attrs(image) == before
+    recovered = zarr.open_group(str(image), mode="r", use_consolidated=False)
+    assert SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR not in recovered.attrs
+    assert SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR not in recovered.attrs
+    for path in _v6_paths():
+        flag = recovered[path].attrs[SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR]
+        assert flag is False
+
+
+def test_v6_lease_grammar_refusals(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    _publish_shared(archive, world["default"], bundle_id="bundle_002")
+    image = _crash_image_of_activation(
+        archive, "bundle_002", tmp_path / "image" / "analysis.zarr", monkeypatch
+    )
+    root = zarr.open_group(str(image), mode="a", use_consolidated=False)
+    lease = dict(root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR])
+    states = dict(lease[SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD])
+
+    def refused(candidate: dict[str, Any]) -> None:
+        root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR] = candidate
+        with pytest.raises(RuntimeError, match="malformed stale lease"):
+            bundle_publication._recover_stale_activation_lease(image)  # noqa: SLF001
+
+    # A path outside the bundle.
+    outside = dict(states)
+    outside["refined_subject_masks_runs/refined_001"] = (
+        SUBJECT_MASK_BUNDLE_READINESS_ABSENT
+    )
+    refused({**lease, SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD: outside})
+    # A prior state that is neither absent nor boolean.
+    refused(
+        {
+            **lease,
+            SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD: {**states, RAW: "maybe"},
+        }
+    )
+    # The superseded grammar: written paths without their prior states.
+    old = {
+        key: value
+        for key, value in lease.items()
+        if key != SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD
+    }
+    refused({**old, "readiness_written_paths": sorted(states)})
+
+
+def test_recovering_a_pre_v6_owner_activation_leaves_an_active_shared_raw_alone(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    _publish_shared(archive, world["default"], bundle_id="bundle_002")
+    activate_subject_mask_bundle(analysis_zarr=archive, bundle_id="bundle_002")
+    image = _crash_image_of_activation(
+        archive, "bundle_001", tmp_path / "image" / "analysis.zarr", monkeypatch
+    )
+    root = zarr.open_group(str(image), mode="r", use_consolidated=False)
+    lease = root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR]
+    assert lease["bundle_id"] == "bundle_001"
+    assert SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD not in lease
+    raw_before = _raw_metadata_identity(image)
+
+    bundle_publication._recover_stale_activation_lease(image)  # noqa: SLF001
+
+    assert _raw_metadata_identity(image) == raw_before
+    recovered = zarr.open_group(str(image), mode="r", use_consolidated=False)
+    assert recovered.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR]["bundle_id"] == (
+        "bundle_002"
+    )
+    assert load_recording_subject_mask_coordinate_authority(image).bundle_id == (
+        "bundle_002"
+    )
+
+
+def test_activating_a_pre_v6_owner_over_an_active_v6_sharer_keeps_the_shared_raw(
+    world: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _copy_archive(world["analysis"], tmp_path)
+    _publish_shared(archive, world["default"], bundle_id="bundle_002")
+    activate_subject_mask_bundle(analysis_zarr=archive, bundle_id="bundle_002")
+    raw_before = _raw_metadata_identity(archive)
+
+    with monkeypatch.context() as patch:
+        _fail_second_live_validation(patch)
+        with pytest.raises(RuntimeError, match="injected activation validation"):
+            activate_subject_mask_bundle(analysis_zarr=archive, bundle_id="bundle_001")
+    assert _raw_metadata_identity(archive) == raw_before
+
+    authority = activate_subject_mask_bundle(
+        analysis_zarr=archive, bundle_id="bundle_001"
+    )
+    assert authority["bundle_id"] == "bundle_001"
+    assert _raw_metadata_identity(archive) == raw_before

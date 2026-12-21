@@ -9,6 +9,7 @@ that bundle through a single root authority envelope.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 from pathlib import Path
@@ -21,10 +22,14 @@ import zarr
 
 from fisheye.shared.atomic_run_publisher import (
     AtomicRunPublishSpec,
+    TreeFile,
     atomic_publish_run_group,
+    physical_inventory_digest,
+    tree_inventory,
 )
 from fisheye.shared.refined_subject_eye_geometry import EYE_COMPONENTS
 from fisheye.shared.subject_mask_worker_receipt import (
+    recording_common_authority_eye_assignment_policies,
     validate_recording_subject_mask_assembly_identity,
     validate_recording_subject_mask_refined_source_join,
 )
@@ -39,6 +44,7 @@ from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_COMPOSABLE_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_CORE_COORDINATE_RUN_MANIFEST_SCHEMA_VERSION,
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    persisted_subject_mask_core_logical_content_errors,
     read_persisted_subject_mask_core_source_receipt,
     validate_persisted_subject_mask_core_publication,
     validate_receipt_bound_persisted_subject_mask_core_publication,
@@ -127,10 +133,58 @@ SUBJECT_MASK_BUNDLE_DERIVATION_SUMMARY_POLICY = (
     "index_copied_from_verified_member_manifests_and_refined_sidecar_"
     "not_authority_v1"
 )
-# Present only in the activation lease of a v6 bundle: the readiness paths
-# that activation actually writes.  Recovery repairs exactly those, so a
-# referenced member whose flag was already set is never rewritten.
-SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD = "readiness_written_paths"
+# Present only in the activation lease of a v6 bundle: every readiness path
+# that activation writes, mapped to the state it held before (absent, true or
+# false).  Recovery repairs exactly those paths, restores the recorded prior
+# state on a path that another complete bundle also binds (a shared member),
+# and never rewrites a referenced member whose flag was already set.
+SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD = "readiness_prior_states"
+SUBJECT_MASK_BUNDLE_READINESS_ABSENT = "absent"
+# A v6 bundle duplicates an existing complete bundle exactly when both bind
+# the same referenced raw member, their refined members have the same logical
+# content, and those refined members have the same derivation identity
+# (``SUBJECT_MASK_BUNDLE_DERIVATION_IDENTITY_FIELDS`` of the derivation
+# summary, read from each refined member's verified sidecar): the same
+# finalization method, per-eye assignment method and parameters, recording
+# common scientific authority, and producer evidence.  The producer evidence
+# is compared without its ``source_run_path``, the publication's own assembly
+# path, which is named after the new refined run and so differs for every
+# publication; what remains binds the producing workers (attempts, worker
+# runs, per-worker scientific identities and output unit hashes) and the raw
+# producer they joined.  ``producer_identity_digest`` (the manifest's digest,
+# which includes that path) is therefore not part of the identity.
+SUBJECT_MASK_BUNDLE_DUPLICATE_RULE = (
+    "same_raw_reference_refined_logical_content_and_derivation_identity_v1"
+)
+SUBJECT_MASK_BUNDLE_DERIVATION_IDENTITY_FIELDS = (
+    "finalization_method",
+    "eye_assignment",
+    "common_scientific_authority_digest",
+    "producer_evidence_digest_without_run_path",
+)
+# What publication proved about each referenced member before importing.
+SUBJECT_MASK_BUNDLE_REFERENCE_VERIFICATION_POLICY = (
+    "referenced_member_preimport_verification_v1"
+)
+# The member's own import receipt (``cluster_output_staging.physical_copy``)
+# records an inventory digest over every (path, size) of the imported tree.
+# The run-root ``zarr.json`` was rewritten after that inventory was taken, so
+# its size is reconstructed from the recorded total and the digest is then
+# recomputed: every other file's name and size, and the file count, match.
+SUBJECT_MASK_BUNDLE_REFERENCED_INVENTORY_LEVEL = (
+    "import_receipt_inventory_all_files_except_run_root_metadata_v1"
+)
+# Content: either every declared array is decoded and rehashed against the
+# member manifest's logical identity, or only the bounded first/last row-band
+# samples of the persisted-core validator were compared.
+SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED = (
+    "decoded_manifest_logical_identity_v1"
+)
+SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED = "skipped_bounded_samples_only_v1"
+SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS = (
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED,
+    SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED,
+)
 SUBJECT_MASK_BUNDLE_PUBLICATION_SCHEMA_ID = "palette.subject_mask.bundle_publication"
 SUBJECT_MASK_BUNDLE_PUBLICATION_SCHEMA_VERSION = 1
 SUBJECT_MASK_BUNDLE_AUTHORITY_ATTR = "subject_mask_authority"
@@ -872,8 +926,14 @@ def _worker_assembly_producer_commit(
 
 def _derivation_summary_manifest_fields(
     manifests: Mapping[str, Mapping[str, Any]],
+    *,
+    refined_only: bool = False,
 ) -> dict[str, object]:
-    """Summary fields copied directly from the sealed member manifests."""
+    """Summary fields copied directly from the sealed member manifests.
+
+    ``refined_only`` returns just the ``refined`` fields (the other members
+    are not read).
+    """
 
     raw = manifests["raw"]
     refined = manifests["refined"]
@@ -896,23 +956,24 @@ def _derivation_summary_manifest_fields(
             "Refined member lacks the source-receipt binding a derivation summary "
             "indexes."
         )
+    refined_fields = {
+        "refined_run_id": refined_payload["run_id"],
+        "refined_manifest_payload_digest": refined["payload_digest"],
+        "refined_logical_content_digest": refined_payload["logical_content"]["digest"],
+        "source_validation_receipt_payload_digest": receipt_binding.get(
+            "payload_digest"
+        ),
+        "producer_identity_digest": producer.get("digest"),
+    }
+    if refined_only:
+        return {"refined": refined_fields}
     return {
         "prediction_set": {
             "raw_run_id": raw["payload"]["run_id"],
             "raw_manifest_payload_digest": raw["payload_digest"],
             "raw_logical_content_digest": raw["payload"]["logical_content"]["digest"],
         },
-        "refined": {
-            "refined_run_id": refined_payload["run_id"],
-            "refined_manifest_payload_digest": refined["payload_digest"],
-            "refined_logical_content_digest": refined_payload["logical_content"][
-                "digest"
-            ],
-            "source_validation_receipt_payload_digest": receipt_binding.get(
-                "payload_digest"
-            ),
-            "producer_identity_digest": producer.get("digest"),
-        },
+        "refined": refined_fields,
         "worker_producer_commits": {
             role: _worker_assembly_producer_commit(manifests[role], role=role)
             for role in ("quality", "presentation_cache")
@@ -958,38 +1019,33 @@ def _derivation_summary_sidecar_fields(
         n_frames=int(dimensions["n_frames"]),
     )
     authority = validated["common_scientific_authority"]
-    inference = authority.get("inference_contract") if isinstance(
-        authority, Mapping
-    ) else None
-    if not isinstance(inference, Mapping):
-        raise ValueError("Refined common scientific authority is malformed.")
-    policies = inference.get("component_sources_and_policies")
-    eye_assignment: dict[str, dict[str, object]] = {}
-    for component in EYE_COMPONENTS:
-        policy = policies.get(component) if isinstance(policies, Mapping) else None
-        if policy is not None and not isinstance(policy, Mapping):
-            raise ValueError(f"Refined {component} policy is malformed.")
-        method = policy.get("assignment_method") if policy is not None else None
-        parameters = (
-            policy.get("assignment_parameters") if policy is not None else None
+    try:
+        policies = recording_common_authority_eye_assignment_policies(
+            authority, components=EYE_COMPONENTS
         )
-        if method is not None and not isinstance(method, str):
-            raise ValueError(f"Refined {component} assignment_method is not text.")
-        if parameters is not None and not isinstance(parameters, Mapping):
-            raise ValueError(
-                f"Refined {component} assignment_parameters are not an object."
-            )
-        eye_assignment[component] = {
+    except ValueError as exc:
+        raise ValueError(f"Refined derivation is unreadable: {exc}") from exc
+    eye_assignment: dict[str, dict[str, object]] = {
+        component: {
             "assignment_method": method,
             "assignment_parameters_digest": (
                 None if parameters is None else canonical_json_sha256(parameters)
             ),
         }
-    method = inference.get("method")
+        for component, (method, parameters) in policies.items()
+    }
+    method = authority["inference_contract"].get("method")
     if method is not None and not isinstance(method, str):
         raise ValueError("Refined finalization method is not text.")
     return {
         "common_scientific_authority_digest": canonical_json_sha256(authority),
+        "producer_evidence_digest_without_run_path": canonical_json_sha256(
+            {
+                name: value
+                for name, value in evidence.items()
+                if name != "source_run_path"
+            }
+        ),
         "finalization_method": method,
         "eye_assignment": eye_assignment,
     }
@@ -1064,6 +1120,7 @@ def _derivation_summary_errors(
         "refined_logical_content_digest",
         "source_validation_receipt_payload_digest",
         "producer_identity_digest",
+        "producer_evidence_digest_without_run_path",
         "common_scientific_authority_digest",
         "finalization_method",
         "eye_assignment",
@@ -1087,6 +1144,7 @@ def _derivation_summary_errors(
             for name in (
                 "source_validation_receipt_payload_digest",
                 "producer_identity_digest",
+                "producer_evidence_digest_without_run_path",
                 "common_scientific_authority_digest",
             )
         ):
@@ -1148,6 +1206,108 @@ def _require_derivation_summary_matches_manifests(
         )
 
 
+def _derivation_identity(summary_refined: Mapping[str, Any]) -> dict[str, object]:
+    """The derivation-identity projection of a summary's refined fields."""
+
+    return {
+        name: copy.deepcopy(summary_refined[name])
+        for name in SUBJECT_MASK_BUNDLE_DERIVATION_IDENTITY_FIELDS
+    }
+
+
+def _persisted_refined_derivation_identity(
+    archive: Path,
+    root: Any,
+    reference: Mapping[str, Any],
+) -> dict[str, object] | None:
+    """Derivation identity of an existing bundle's refined member, or None.
+
+    Read the way the deep validator reads it: the persisted refined manifest
+    (which must still carry the digest the bundle binds) and its verified
+    sidecar.  Any bundle version is read this way, so a bundle written before
+    v6 (which carries no derivation summary) is compared on the same fields.
+    ``None`` means the derivation cannot be read, which is never treated as
+    the same derivation.
+    """
+
+    try:
+        manifest = root[str(reference["run_path"])].attrs.get(
+            SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE
+        )
+        if not isinstance(manifest, Mapping) or manifest.get("payload_digest") != (
+            reference.get("manifest_payload_digest")
+        ):
+            return None
+        fields = _derivation_summary_manifest_fields(
+            {"raw": {}, "refined": manifest, "quality": {}, "presentation_cache": {}},
+            refined_only=True,
+        )
+        refined = dict(fields["refined"])  # type: ignore[arg-type]
+        refined.update(_derivation_summary_sidecar_fields(archive, manifest))
+        return _derivation_identity(refined)
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        return None
+
+
+def _reference_verification_errors(
+    value: object,
+    *,
+    acquisition: object,
+) -> list[str]:
+    """Grammar of the v6 record of what publication proved before import."""
+
+    if not isinstance(value, Mapping) or set(value) != {
+        "policy",
+        "duplicate_rule",
+        "members",
+    }:
+        return ["subject-mask bundle reference verification fields are not exact"]
+    errors: list[str] = []
+    if (
+        value.get("policy") != SUBJECT_MASK_BUNDLE_REFERENCE_VERIFICATION_POLICY
+        or value.get("duplicate_rule") != SUBJECT_MASK_BUNDLE_DUPLICATE_RULE
+    ):
+        errors.append("subject-mask bundle reference verification header differs")
+    referenced_roles = (
+        {
+            role
+            for role, kind in acquisition.items()
+            if kind == SUBJECT_MASK_BUNDLE_MEMBER_REFERENCED
+        }
+        if isinstance(acquisition, Mapping)
+        else set()
+    )
+    members = value.get("members")
+    if not isinstance(members, Mapping) or set(members) != referenced_roles:
+        errors.append(
+            "subject-mask bundle reference verification members differ from its "
+            "referenced members"
+        )
+        return errors
+    for role, record in members.items():
+        if (
+            not isinstance(record, Mapping)
+            or set(record)
+            != {
+                "physical_inventory",
+                "receipt_file_count",
+                "receipt_inventory_sha256",
+                "content",
+            }
+            or record.get("physical_inventory")
+            != SUBJECT_MASK_BUNDLE_REFERENCED_INVENTORY_LEVEL
+            or type(record.get("receipt_file_count")) is not int
+            or record.get("receipt_file_count") <= 0
+            or not _is_sha256_text(record.get("receipt_inventory_sha256"))
+            or record.get("content")
+            not in SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS
+        ):
+            errors.append(
+                f"subject-mask bundle reference verification is invalid for {role}"
+            )
+    return errors
+
+
 def _member_acquisition_errors(
     acquisition: object,
     *,
@@ -1193,6 +1353,7 @@ def build_subject_mask_bundle_manifest(
     schema_version: int | None = None,
     member_acquisition: Mapping[str, str] | None = None,
     derivation_summary: Mapping[str, Any] | None = None,
+    reference_verification: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
     resolved_id = _require_run_id(bundle_id, name="bundle_id")
     identity = str(recording_identity).strip()
@@ -1210,22 +1371,32 @@ def build_subject_mask_bundle_manifest(
         resolved_version == SUBJECT_MASK_BUNDLE_SHARED_MEMBER_MANIFEST_SCHEMA_VERSION
     )
     if shared_member_bundle:
-        if member_acquisition is None or derivation_summary is None:
+        if (
+            member_acquisition is None
+            or derivation_summary is None
+            or reference_verification is None
+        ):
             raise ValueError(
-                "Subject-mask bundle v6 requires member_acquisition and a "
-                "derivation_summary."
+                "Subject-mask bundle v6 requires member_acquisition, a "
+                "derivation_summary and a reference_verification."
             )
         acquisition_errors = _member_acquisition_errors(
             member_acquisition, member_roles=set(member_specs)
+        ) or _reference_verification_errors(
+            reference_verification, acquisition=member_acquisition
         )
         if acquisition_errors:
             raise ValueError("; ".join(acquisition_errors))
         expected_receipt_roles = _imported_roles(member_acquisition)
     else:
-        if member_acquisition is not None or derivation_summary is not None:
+        if (
+            member_acquisition is not None
+            or derivation_summary is not None
+            or reference_verification is not None
+        ):
             raise ValueError(
-                "Only subject-mask bundle v6 carries member_acquisition and a "
-                "derivation_summary."
+                "Only subject-mask bundle v6 carries member_acquisition, a "
+                "derivation_summary and a reference_verification."
             )
         expected_receipt_roles = set(member_specs)
     if set(import_receipt_digests) != expected_receipt_roles:
@@ -1257,6 +1428,9 @@ def build_subject_mask_bundle_manifest(
             for role in sorted(member_specs)
         }
         payload["derivation_summary"] = copy.deepcopy(dict(derivation_summary))  # type: ignore[arg-type]
+        payload["reference_verification"] = copy.deepcopy(
+            dict(reference_verification)  # type: ignore[arg-type]
+        )
     envelope = {
         "schema_id": SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_ID,
         "schema_version": resolved_version,
@@ -1298,7 +1472,11 @@ def validate_subject_mask_bundle_manifest(
     shared_member_bundle = (
         raw_version == SUBJECT_MASK_BUNDLE_SHARED_MEMBER_MANIFEST_SCHEMA_VERSION
     )
-    shared_member_fields = {"member_acquisition", "derivation_summary"}
+    shared_member_fields = {
+        "member_acquisition",
+        "derivation_summary",
+        "reference_verification",
+    }
     expected_payload_fields = {
         "bundle_id",
         "recording_identity",
@@ -1374,6 +1552,13 @@ def validate_subject_mask_bundle_manifest(
             _derivation_summary_errors(
                 payload.get("derivation_summary"),
                 members if isinstance(members, Mapping) else {},
+            )
+        )
+    if shared_member_bundle and "reference_verification" in payload:
+        errors.extend(
+            _reference_verification_errors(
+                payload.get("reference_verification"),
+                acquisition=payload.get("member_acquisition"),
             )
         )
     receipts = payload.get("import_receipt_digests")
@@ -1599,6 +1784,69 @@ def _complete_bundles_binding_member(
     return found
 
 
+def _verify_referenced_member_physical_inventory(
+    archive: Path,
+    run: Any,
+    *,
+    family: str,
+    run_id: str,
+    label: str,
+) -> dict[str, object]:
+    """Compare a referenced member's files with its own import receipt.
+
+    The atomic importer records, in the member's ``cluster_output_staging``
+    attribute, the physical inventory of the tree it copied: file count,
+    total bytes, an inventory digest over every (relative path, size) and,
+    when it hashed content, one whole-tree content digest.  The importer then
+    stamped the run-root ``zarr.json`` (owner, receipt), so that one file's
+    size and bytes no longer match.  Its size is reconstructed as the recorded
+    total minus every other current file, and the inventory digest is then
+    recomputed: equality proves the file count and every other file's name and
+    size.  The whole-tree content digest also covers the stamped ``zarr.json``
+    bytes, which no longer exist, so it cannot be recomputed and is not used.
+    """
+
+    staging = run.attrs.get("cluster_output_staging")
+    physical = (
+        staging.get("physical_copy") if isinstance(staging, Mapping) else None
+    )
+    if not isinstance(physical, Mapping):
+        raise RuntimeError(f"{label} lacks its import receipt physical inventory.")
+    file_count = physical.get("file_count")
+    total_bytes = physical.get("physical_bytes")
+    recorded = physical.get("inventory_sha256")
+    if (
+        type(file_count) is not int
+        or type(total_bytes) is not int
+        or not _is_sha256_text(recorded)
+    ):
+        raise RuntimeError(f"{label} import receipt physical inventory is malformed.")
+    current = tree_inventory(archive / family / run_id, hash_content=False)
+    others = [item for item in current.files if item.relative_path != "zarr.json"]
+    root_size = total_bytes - sum(item.size_bytes for item in others)
+    if (
+        len(current.files) != file_count
+        or len(others) != file_count - 1
+        or root_size <= 0
+        or physical_inventory_digest(
+            sorted(
+                (*others, TreeFile(relative_path="zarr.json", size_bytes=root_size)),
+                key=lambda item: item.relative_path,
+            )
+        )
+        != recorded
+    ):
+        raise RuntimeError(
+            f"{label} files differ from the physical inventory its import "
+            "receipt recorded."
+        )
+    return {
+        "physical_inventory": SUBJECT_MASK_BUNDLE_REFERENCED_INVENTORY_LEVEL,
+        "receipt_file_count": file_count,
+        "receipt_inventory_sha256": recorded,
+    }
+
+
 def _require_referenceable_member(
     archive: Path,
     root: Any,
@@ -1608,11 +1856,17 @@ def _require_referenceable_member(
     expected_manifest_payload_digest: str,
     recording_identity: str,
     archive_root_metadata: Mapping[str, Any],
-) -> tuple[Mapping[str, Any], list[tuple[str, Mapping[str, Any]]]]:
+    content_verification: str,
+) -> tuple[
+    Mapping[str, Any],
+    list[tuple[str, Mapping[str, Any]]],
+    dict[str, object],
+]:
     """Prove one already-published member may be bound by reference.
 
-    Nothing in the member is written.  Returns its persisted manifest and the
-    complete bundles of this recording that already bind it.
+    Nothing in the member is written.  Returns its persisted manifest, the
+    complete bundles of this recording that already bind it, and the record
+    of the physical and content verification performed.
     """
 
     family, kind = _V3_MEMBER_SPECS[role]
@@ -1666,28 +1920,57 @@ def _require_referenceable_member(
         raise RuntimeError(
             f"{label} belongs to no complete subject-mask bundle of this recording."
         )
-    return manifest, containing
+    verification = _verify_referenced_member_physical_inventory(
+        archive, run, family=family, run_id=run_id, label=label
+    )
+    if content_verification == SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED:
+        content_errors = persisted_subject_mask_core_logical_content_errors(
+            archive, family=family, run_id=run_id, manifest=manifest
+        )
+        if content_errors:
+            raise RuntimeError(
+                f"{label} failed decoded logical-content verification: "
+                f"{list(content_errors)}"
+            )
+    verification["content"] = content_verification
+    return manifest, containing, verification
 
 
 def _require_not_duplicate_bundle(
+    archive: Path,
+    root: Any,
     containing: Sequence[tuple[str, Mapping[str, Any]]],
     *,
     refined_logical_content_digest: str,
+    derivation_identity: Mapping[str, Any],
 ) -> None:
     """Refuse a bundle that repeats an existing refinement of the shared raw.
 
-    Every bundle in ``containing`` binds the same referenced raw member.  A
-    new bundle whose refined member has the same logical content as one of
-    theirs would only store another copy of an existing refined member.
+    Rule ``SUBJECT_MASK_BUNDLE_DUPLICATE_RULE``.  Every bundle in
+    ``containing`` binds the same referenced raw member.  A new bundle is a
+    duplicate of one of them only when its refined member also has the same
+    logical content and the same derivation identity (finalization method,
+    per-eye assignment method and parameters, common scientific authority and
+    producer evidence without its run path), so it would store another copy of
+    an existing refinement.  Identical masks derived differently are a new derivation and
+    are not refused.  An existing refined member whose derivation cannot be
+    read is not provably the same, so it never makes a duplicate.
     """
 
     for bundle_id, manifest in containing:
         refined = manifest["payload"]["members"]["refined"]
-        if refined.get("logical_content_digest") == refined_logical_content_digest:
+        if refined.get("logical_content_digest") != refined_logical_content_digest:
+            continue
+        existing = _persisted_refined_derivation_identity(archive, root, refined)
+        if existing is not None and existing == dict(derivation_identity):
             raise RuntimeError(
-                "Subject-mask bundle would duplicate the member set of existing "
-                f"bundle {bundle_id!r}: same referenced raw member and same "
-                "refined logical content."
+                f"Subject-mask bundle would duplicate existing bundle {bundle_id!r} "
+                f"(rule {SUBJECT_MASK_BUNDLE_DUPLICATE_RULE}): same referenced raw "
+                "member, same refined logical content and same refined derivation "
+                "(finalization method, per-eye assignment, common scientific "
+                "authority and producer evidence).  A bundle that differs only in "
+                "its quality or presentation-cache member is a duplicate until a "
+                "refined member can be referenced."
             )
 
 
@@ -1896,6 +2179,61 @@ def _validate_persisted_members_with_quality_validator(
         )
 
 
+def _validate_producer_join(
+    *,
+    raw_root: Path,
+    raw_manifest: Mapping[str, Any],
+    refined_root: Path,
+    refined_manifest: Mapping[str, Any],
+) -> None:
+    """Join raw and refined producer evidence read from their verified sidecars.
+
+    Each sidecar resolves against its own root: the archive for a persisted
+    member, the local snapshot root for a refined member not yet imported.
+    """
+
+    raw_evidence = _persisted_core_producer_evidence(raw_root, raw_manifest)
+    refined_evidence = _persisted_core_producer_evidence(refined_root, refined_manifest)
+    dimensions = refined_manifest["payload"]["logical_schema"]["dimensions"]
+    validate_recording_subject_mask_refined_source_join(
+        raw_producer_evidence=raw_evidence,
+        refined_producer_evidence=refined_evidence,
+        raw_source_run_path=raw_manifest["payload"]["source"]["run_path"],
+        refined_source_run_path=refined_manifest["payload"]["source"]["run_path"],
+        n_frames=dimensions["n_frames"],
+        n_rois=dimensions["n_rois"],
+    )
+
+
+def _require_preimport_referenced_producer_join(
+    archive: Path,
+    *,
+    label: str,
+    raw_manifest: Mapping[str, Any],
+    refined_snapshot_root: Path,
+    refined_manifest: Mapping[str, Any],
+) -> None:
+    """Before import: the referenced raw's sidecar and the producer join.
+
+    Reads the referenced raw member's source-validation sidecar from the
+    archive and the refined member's from its local snapshot, so a missing,
+    edited or unjoinable raw sidecar is refused before anything is imported.
+    """
+
+    try:
+        _validate_producer_join(
+            raw_root=archive,
+            raw_manifest=raw_manifest,
+            refined_root=refined_snapshot_root,
+            refined_manifest=refined_manifest,
+        )
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise RuntimeError(
+            f"{label} failed its source-receipt producer join before import: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+
 def _deep_validate_persisted_producer_join(
     archive: Path,
     *,
@@ -1913,16 +2251,11 @@ def _deep_validate_persisted_producer_join(
         )
         if not isinstance(raw_manifest, Mapping):
             raise ValueError("Raw coordinate core manifest is absent.")
-        raw_evidence = _persisted_core_producer_evidence(archive, raw_manifest)
-        refined_evidence = _persisted_core_producer_evidence(archive, refined_manifest)
-        dimensions = refined_manifest["payload"]["logical_schema"]["dimensions"]
-        validate_recording_subject_mask_refined_source_join(
-            raw_producer_evidence=raw_evidence,
-            refined_producer_evidence=refined_evidence,
-            raw_source_run_path=raw_manifest["payload"]["source"]["run_path"],
-            refined_source_run_path=refined_manifest["payload"]["source"]["run_path"],
-            n_frames=dimensions["n_frames"],
-            n_rois=dimensions["n_rois"],
+        _validate_producer_join(
+            raw_root=archive,
+            raw_manifest=raw_manifest,
+            refined_root=archive,
+            refined_manifest=refined_manifest,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError(
@@ -2022,6 +2355,44 @@ def _validate_receipt_bound_persisted_members(
     )
 
 
+def _require_referenced_members_at_seal(
+    archive: Path,
+    *,
+    members: Mapping[str, Mapping[str, Any]],
+    referenced_roles: set[str],
+    recording_identity: str,
+    refined_logical_content_digest: str,
+    derivation_identity: Mapping[str, Any],
+) -> None:
+    """Repeat the vouching and duplicate checks at seal (caller holds the lock).
+
+    The bundle being sealed is still ``running``, so it never vouches for or
+    duplicates itself.
+    """
+
+    root = open_zarr_root(archive, mode="r")
+    for role in sorted(referenced_roles):
+        containing = _complete_bundles_binding_member(
+            root,
+            role=role,
+            reference=members[role],
+            recording_identity=recording_identity,
+        )
+        if not containing:
+            raise RuntimeError(
+                f"Referenced {role} member {members[role]['run_path']} no longer "
+                "belongs to a complete subject-mask bundle of this recording."
+            )
+        if role == "raw":
+            _require_not_duplicate_bundle(
+                archive,
+                root,
+                containing,
+                refined_logical_content_digest=refined_logical_content_digest,
+                derivation_identity=derivation_identity,
+            )
+
+
 def publish_subject_mask_bundle_candidate(
     *,
     analysis_zarr: Path,
@@ -2037,6 +2408,9 @@ def publish_subject_mask_bundle_candidate(
     cache_run_id: str | None = None,
     copy_backend: str = "python",
     referenced_members: Mapping[str, str] | None = None,
+    referenced_member_content_verification: str = (
+        SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED
+    ),
 ) -> dict[str, object]:
     """Import and seal one complete selector-ineligible subject-mask bundle.
 
@@ -2051,9 +2425,18 @@ def publish_subject_mask_bundle_candidate(
     ``None``).  Before anything is imported the referenced member must exist,
     be complete, selector-ineligible and unselected, be a coordinate core that
     passes persisted-core validation, carry exactly the supplied digest, and
-    already belong to a complete bundle of this recording; the new member set
-    must not duplicate an existing one, and the imported refined member must
-    bind exactly that raw core.  Nothing in a referenced member is written.
+    already belong to a complete bundle of this recording, its files must
+    match the physical inventory its own import receipt recorded, its
+    source-validation sidecar must verify and join the imported refined
+    member's producer evidence, the new bundle must not duplicate an existing
+    one (``SUBJECT_MASK_BUNDLE_DUPLICATE_RULE``, checked again at seal under
+    the archive publication lock), and the imported refined member must bind
+    exactly that raw core.  ``referenced_member_content_verification`` selects
+    whether every array of a referenced member is decoded and rehashed against
+    its manifest's logical identity (the default) or only its bounded samples
+    are compared (``SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED``, for
+    speed); the v6 manifest records which was done.  Nothing in a referenced
+    member is written.
     """
 
     started = time.perf_counter()
@@ -2076,6 +2459,14 @@ def publish_subject_mask_bundle_candidate(
             raise ValueError(
                 f"Referenced {role} member needs its exact manifest payload digest."
             )
+    if referenced and (
+        referenced_member_content_verification
+        not in SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS
+    ):
+        raise ValueError(
+            "referenced_member_content_verification must be one of "
+            f"{list(SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS)}."
+        )
     if "raw" in referenced and raw_snapshot_root is not None:
         raise ValueError("A referenced raw member takes no local raw snapshot root.")
     if "raw" not in referenced and raw_snapshot_root is None:
@@ -2196,19 +2587,23 @@ def publish_subject_mask_bundle_candidate(
     # imported refined member binds exactly the referenced raw core.
     referenced_manifests: dict[str, Mapping[str, Any]] = {}
     containing_bundles: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    verification_records: dict[str, dict[str, object]] = {}
     if referenced:
         preflight_root_metadata = _strict_json(archive / "zarr.json")
         for role, digest in referenced.items():
-            referenced_manifests[role], containing_bundles[role] = (
-                _require_referenceable_member(
-                    archive,
-                    root,
-                    role=role,
-                    run_id=ids[role],
-                    expected_manifest_payload_digest=digest,
-                    recording_identity=identity,
-                    archive_root_metadata=preflight_root_metadata,
-                )
+            (
+                referenced_manifests[role],
+                containing_bundles[role],
+                verification_records[role],
+            ) = _require_referenceable_member(
+                archive,
+                root,
+                role=role,
+                run_id=ids[role],
+                expected_manifest_payload_digest=digest,
+                recording_identity=identity,
+                archive_root_metadata=preflight_root_metadata,
+                content_verification=referenced_member_content_verification,
             )
     candidate_manifests = {**local_manifests, **referenced_manifests}
     # Prove all cross-member identities before copying the first immutable
@@ -2223,18 +2618,43 @@ def publish_subject_mask_bundle_candidate(
         schema_version=bundle_schema_version,
     )
     candidate_derivation_summary: dict[str, object] | None = None
+    reference_verification: dict[str, object] | None = None
+    refined_logical_content_digest = ""
     if referenced:
+        refined_logical_content_digest = str(
+            candidate_manifests["refined"]["payload"]["logical_content"]["digest"]
+        )
+        # The refined sidecar resolves against the refined snapshot root;
+        # the referenced raw's sidecar against the archive.  Both, and their
+        # producer join, are proven before the first import.
+        refined_root = Path(refined_snapshot_root).expanduser().resolve()
+        _require_preimport_referenced_producer_join(
+            archive,
+            label=f"Referenced raw member subject_mask_runs/{ids['raw']}",
+            raw_manifest=candidate_manifests["raw"],
+            refined_snapshot_root=refined_root,
+            refined_manifest=candidate_manifests["refined"],
+        )
+        candidate_derivation_summary = _bundle_derivation_summary(
+            refined_root, candidate_manifests
+        )
         _require_not_duplicate_bundle(
+            archive,
+            root,
             containing_bundles["raw"],
-            refined_logical_content_digest=str(
-                candidate_manifests["refined"]["payload"]["logical_content"]["digest"]
+            refined_logical_content_digest=refined_logical_content_digest,
+            derivation_identity=_derivation_identity(
+                candidate_derivation_summary["refined"]  # type: ignore[arg-type]
             ),
         )
-        # The refined sidecar resolves against the refined snapshot root.
-        candidate_derivation_summary = _bundle_derivation_summary(
-            Path(refined_snapshot_root).expanduser().resolve(),
-            candidate_manifests,
-        )
+        reference_verification = {
+            "policy": SUBJECT_MASK_BUNDLE_REFERENCE_VERIFICATION_POLICY,
+            "duplicate_rule": SUBJECT_MASK_BUNDLE_DUPLICATE_RULE,
+            "members": {
+                role: verification_records[role]
+                for role in sorted(verification_records)
+            },
+        }
 
     # Detect every predictable immutable-name collision before importing the
     # first member.  A failed retry must not leave a new orphan merely because
@@ -2380,6 +2800,7 @@ def publish_subject_mask_bundle_candidate(
                 {
                     "member_acquisition": member_acquisition,
                     "derivation_summary": derivation_summary,
+                    "reference_verification": reference_verification,
                 }
                 if referenced
                 else {}
@@ -2414,38 +2835,65 @@ def publish_subject_mask_bundle_candidate(
             archive_root_metadata=running_root_metadata,
         )
         phase_seconds["final_decoded_member_gate"] = time.perf_counter() - phase_started
-        writable = zarr.open_group(
-            str(archive / SUBJECT_MASK_BUNDLE_FAMILY / resolved_bundle),
-            mode="a",
-            use_consolidated=False,
+        # A v6 bundle is sealed under the archive publication lock, which every
+        # import, consolidation and activation of this archive also takes.  The
+        # vouching and duplicate checks run again under it, so of two
+        # overlapping publications of the same refinement only the first to
+        # seal completes; the other is marked failed below.
+        seal_lock = (
+            archive_metadata_publication_lock(archive)
+            if referenced
+            else contextlib.nullcontext()
         )
-        writable.attrs["status"] = "complete"
-        mark_run_complete(writable, run_name=resolved_bundle)
-        phase_started = time.perf_counter()
-        consolidate_metadata_capture_expected_warnings(archive)
-        phase_seconds["completion_consolidation"] = time.perf_counter() - phase_started
-        phase_started = time.perf_counter()
-        if (
-            _bundle_metadata_digest(archive, bundle_id=resolved_bundle)
-            != metadata_digest
-        ):
-            raise RuntimeError("Bundle metadata digest changed during completion.")
-        reopened = zarr.open_group(
-            str(archive / SUBJECT_MASK_BUNDLE_FAMILY / resolved_bundle),
-            mode="r",
-            use_consolidated=False,
-        )
-        if (
-            reopened.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE
-            or reopened.attrs.get("stage_selector_eligible") is not False
-            or reopened.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR)
-            is not False
-            or reopened.attrs.get(SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE) != manifest
-        ):
-            raise RuntimeError("Completed subject-mask bundle did not reopen exactly.")
-        phase_seconds["completion_metadata_and_reopen_gate"] = (
-            time.perf_counter() - phase_started
-        )
+        with seal_lock:
+            if referenced:
+                _require_referenced_members_at_seal(
+                    archive,
+                    members=members,
+                    referenced_roles=set(referenced),
+                    recording_identity=identity,
+                    refined_logical_content_digest=refined_logical_content_digest,
+                    derivation_identity=_derivation_identity(
+                        derivation_summary["refined"]  # type: ignore[index]
+                    ),
+                )
+            writable = zarr.open_group(
+                str(archive / SUBJECT_MASK_BUNDLE_FAMILY / resolved_bundle),
+                mode="a",
+                use_consolidated=False,
+            )
+            writable.attrs["status"] = "complete"
+            mark_run_complete(writable, run_name=resolved_bundle)
+            phase_started = time.perf_counter()
+            consolidate_metadata_capture_expected_warnings(archive)
+            phase_seconds["completion_consolidation"] = (
+                time.perf_counter() - phase_started
+            )
+            phase_started = time.perf_counter()
+            if (
+                _bundle_metadata_digest(archive, bundle_id=resolved_bundle)
+                != metadata_digest
+            ):
+                raise RuntimeError("Bundle metadata digest changed during completion.")
+            reopened = zarr.open_group(
+                str(archive / SUBJECT_MASK_BUNDLE_FAMILY / resolved_bundle),
+                mode="r",
+                use_consolidated=False,
+            )
+            if (
+                reopened.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE
+                or reopened.attrs.get("stage_selector_eligible") is not False
+                or reopened.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR)
+                is not False
+                or reopened.attrs.get(SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE)
+                != manifest
+            ):
+                raise RuntimeError(
+                    "Completed subject-mask bundle did not reopen exactly."
+                )
+            phase_seconds["completion_metadata_and_reopen_gate"] = (
+                time.perf_counter() - phase_started
+            )
     except BaseException as exc:
         failed = zarr.open_group(
             str(archive / SUBJECT_MASK_BUNDLE_FAMILY / resolved_bundle),
@@ -2480,6 +2928,7 @@ def publish_subject_mask_bundle_candidate(
         result["bundle_schema_version"] = bundle_schema_version
         result["member_acquisition"] = dict(member_acquisition)
         result["derivation_summary"] = derivation_summary
+        result["reference_verification"] = reference_verification
     return result
 
 
@@ -2679,6 +3128,37 @@ def validate_subject_mask_bundle_admission(
     }
 
 
+def _is_readiness_prior_state(value: object) -> bool:
+    return value is True or value is False or value == (
+        SUBJECT_MASK_BUNDLE_READINESS_ABSENT
+    )
+
+
+def _member_paths_of_other_complete_bundles(root: Any, *, bundle_id: str) -> set[str]:
+    """Member run paths bound by any other complete, grammar-valid bundle."""
+
+    if SUBJECT_MASK_BUNDLE_FAMILY not in root:
+        return set()
+    family = root[SUBJECT_MASK_BUNDLE_FAMILY]
+    paths: set[str] = set()
+    for other_id in sorted(family.group_keys()):
+        if other_id == bundle_id:
+            continue
+        bundle = family[other_id]
+        manifest = bundle.attrs.get(SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE)
+        if (
+            bundle.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE
+            or not isinstance(manifest, Mapping)
+            or validate_subject_mask_bundle_manifest(manifest)
+        ):
+            continue
+        paths.update(
+            str(member["run_path"])
+            for member in manifest["payload"]["members"].values()
+        )
+    return paths
+
+
 def _recover_stale_activation_lease(archive: Path) -> None:
     """Repair an interrupted pre-commit activation while holding its file lock."""
 
@@ -2693,7 +3173,7 @@ def _recover_stale_activation_lease(archive: Path) -> None:
         "next_generation",
         "policy",
     }
-    extended = required | {SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD}
+    extended = required | {SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD}
     if not isinstance(lease, Mapping) or set(lease) not in (required, extended):
         raise RuntimeError("Subject-mask activation has a malformed stale lease.")
     if lease.get("policy") != SUBJECT_MASK_BUNDLE_ACTIVATION_POLICY:
@@ -2717,9 +3197,9 @@ def _recover_stale_activation_lease(archive: Path) -> None:
         raise RuntimeError("Subject-mask activation stale lease bundle is incomplete.")
     if manifest.get("payload_digest") != lease.get("bundle_manifest_digest"):
         raise RuntimeError("Subject-mask activation stale lease binding changed.")
-    # Only a v6 activation records which readiness paths it wrote; earlier
-    # versions keep their exact lease grammar.
-    records_written_paths = SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD in lease
+    # Only a v6 activation records which readiness paths it wrote and their
+    # prior states; earlier versions keep their exact lease grammar.
+    records_written_paths = SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD in lease
     if records_written_paths != (
         manifest.get("schema_version")
         == SUBJECT_MASK_BUNDLE_SHARED_MEMBER_MANIFEST_SCHEMA_VERSION
@@ -2753,25 +3233,46 @@ def _recover_stale_activation_lease(archive: Path) -> None:
             for member in manifest["payload"]["members"].values()
         ),
     }
-    repair_paths = target_paths
+    # path -> expected readiness after repair; ``absent`` removes the flag.
+    expected_states: dict[str, object] = {
+        path: path in active_paths for path in target_paths
+    }
     if records_written_paths:
-        written = lease.get(SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD)
+        prior_states = lease.get(SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD)
         if (
-            not isinstance(written, list)
-            or not all(isinstance(path, str) for path in written)
-            or len(set(written)) != len(written)
-            or not set(written) <= target_paths
+            not isinstance(prior_states, Mapping)
+            or not set(prior_states) <= target_paths
+            or not all(
+                isinstance(path, str) and _is_readiness_prior_state(state)
+                for path, state in prior_states.items()
+            )
         ):
             raise RuntimeError("Subject-mask activation has a malformed stale lease.")
         # A path the interrupted activation did not write (a referenced
-        # member already marked ready) is left exactly as it is.
-        repair_paths = set(written)
+        # member already marked ready) is left exactly as it is.  A written
+        # path that another complete bundle also binds (a shared member) gets
+        # back exactly the state it had before, unless it is active.
+        shared_paths = _member_paths_of_other_complete_bundles(
+            root, bundle_id=bundle_id
+        )
+        expected_states = {
+            path: (
+                prior_states[path]
+                if path in shared_paths and path not in active_paths
+                else path in active_paths
+            )
+            for path in prior_states
+        }
     writable = open_zarr_root(archive, mode="a")
-    for path in repair_paths:
-        expected = path in active_paths
+    for path, expected in expected_states.items():
         group = writable[path]
+        if expected == SUBJECT_MASK_BUNDLE_READINESS_ABSENT:
+            if SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR in group.attrs:
+                del group.attrs[SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR]
         # Skip a no-op write so a member already at its value is not rewritten.
-        if group.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR) is not expected:
+        elif (
+            group.attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR) is not expected
+        ):
             group.attrs[SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR] = expected
     attrs = copy.deepcopy(dict(writable.attrs))
     attrs.pop(SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR, None)
@@ -2781,10 +3282,12 @@ def _recover_stale_activation_lease(archive: Path) -> None:
     reopened = open_zarr_root(archive, mode="r")
     if SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR in reopened.attrs:
         raise RuntimeError("Subject-mask stale activation lease was not cleared.")
-    for path in repair_paths:
-        expected = path in active_paths
+    for path, expected in expected_states.items():
+        attributes = reopened[path].attrs
         if (
-            reopened[path].attrs.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR)
+            SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR in attributes
+            if expected == SUBJECT_MASK_BUNDLE_READINESS_ABSENT
+            else attributes.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR)
             is not expected
         ):
             raise RuntimeError(
@@ -2838,7 +3341,20 @@ def activate_subject_mask_bundle(
         if manifest["schema_version"] == (
             SUBJECT_MASK_BUNDLE_SHARED_MEMBER_MANIFEST_SCHEMA_VERSION
         ):
-            lease[SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD] = list(paths_to_mark)
+            prior_states: dict[str, object] = {}
+            for path in paths_to_mark:
+                attributes = root[path].attrs
+                if SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR not in attributes:
+                    prior_states[path] = SUBJECT_MASK_BUNDLE_READINESS_ABSENT
+                    continue
+                prior = attributes.get(SUBJECT_MASK_BUNDLE_SELECTOR_ELIGIBLE_ATTR)
+                if prior is not False:
+                    raise RuntimeError(
+                        f"Subject-mask readiness of {path} is neither absent nor "
+                        "boolean; a v6 activation cannot record its prior state."
+                    )
+                prior_states[path] = False
+            lease[SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD] = prior_states
         root.attrs[SUBJECT_MASK_BUNDLE_AUTHORITY_LEASE_ATTR] = lease
 
         def require_exact_committed_authority(
@@ -2974,7 +3490,15 @@ __all__ = [
     "SUBJECT_MASK_BUNDLE_DERIVATION_SUMMARY_SCHEMA_ID",
     "SUBJECT_MASK_BUNDLE_DERIVATION_SUMMARY_SCHEMA_VERSION",
     "SUBJECT_MASK_BUNDLE_FAMILY",
-    "SUBJECT_MASK_BUNDLE_LEASE_WRITTEN_PATHS_FIELD",
+    "SUBJECT_MASK_BUNDLE_DERIVATION_IDENTITY_FIELDS",
+    "SUBJECT_MASK_BUNDLE_DUPLICATE_RULE",
+    "SUBJECT_MASK_BUNDLE_LEASE_PRIOR_STATES_FIELD",
+    "SUBJECT_MASK_BUNDLE_READINESS_ABSENT",
+    "SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_DECODED",
+    "SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_LEVELS",
+    "SUBJECT_MASK_BUNDLE_REFERENCED_CONTENT_SKIPPED",
+    "SUBJECT_MASK_BUNDLE_REFERENCED_INVENTORY_LEVEL",
+    "SUBJECT_MASK_BUNDLE_REFERENCE_VERIFICATION_POLICY",
     "SUBJECT_MASK_BUNDLE_MANIFEST_ATTRIBUTE",
     "SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_ID",
     "SUBJECT_MASK_BUNDLE_MANIFEST_SCHEMA_VERSION",

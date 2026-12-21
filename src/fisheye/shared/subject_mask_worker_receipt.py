@@ -416,6 +416,46 @@ def _recording_common_scientific_authority(
     return _strict_copy(document, name="recording common scientific authority")
 
 
+def recording_common_authority_eye_assignment_policies(
+    common_scientific_authority: Any,
+    *,
+    components: Sequence[str],
+) -> dict[str, tuple[str | None, Mapping[str, Any] | None]]:
+    """Read each eye's assignment method and parameters from a validated
+    recording common scientific authority.
+
+    Returns ``component -> (assignment_method, assignment_parameters)``; a
+    component without a policy reads as ``(None, None)``.  Raises
+    ``ValueError`` with a reason that callers wrap in their own refusal.
+    """
+
+    try:
+        policies = common_scientific_authority["inference_contract"].get(
+            "component_sources_and_policies"
+        )
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("the common scientific authority is malformed.") from exc
+    result: dict[str, tuple[str | None, Mapping[str, Any] | None]] = {}
+    for component in components:
+        policy = policies.get(component) if isinstance(policies, Mapping) else None
+        if policy is None:
+            result[component] = (None, None)
+            continue
+        if not isinstance(policy, Mapping):
+            raise ValueError(f"the {component} policy is malformed.")
+        method = policy.get("assignment_method")
+        parameters = policy.get("assignment_parameters")
+        if method is not None and not isinstance(method, str):
+            raise ValueError(f"the {component} assignment_method is not text.")
+        if parameters is not None and not isinstance(parameters, Mapping):
+            raise ValueError(
+                f"the {component} assignment_parameters are neither null nor an "
+                "object."
+            )
+        result[component] = (method, parameters)
+    return result
+
+
 def _validate_array_document(
     document: Mapping[str, Any],
     *,
@@ -1492,6 +1532,7 @@ __all__ = [
     "build_recording_assignment_keypoint_collection",
     "build_subject_mask_worker_semantic_receipt",
     "build_recording_subject_mask_source_receipt",
+    "recording_common_authority_eye_assignment_policies",
     "validate_subject_mask_worker_semantic_receipt",
     "validate_recording_subject_mask_assembly_identity",
     "validate_recording_subject_mask_refined_source_join",
