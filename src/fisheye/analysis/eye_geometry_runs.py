@@ -36,11 +36,20 @@ Standalone output
 With ``output_zarr_path`` distinct from the source archive, masks are read from
 the recording archive opened read-only and the run is written to a separate
 store at the same relative path ``analysis/eye_geometry_runs/<run>``.  The
-contract's validator resolves the refined run and the pixel mask runs through
-its ``root`` argument, so a standalone run validates only through
-:func:`eye_geometry_validation_root` (output store for the eye-geometry family,
-read-only source archive for everything else); see
-:func:`validate_standalone_eye_geometry_run`.
+contract's sealer and validator take ``source_root=`` (the recording archive)
+for the refined run, mask runs, crop runs and receipts, so a standalone run
+validates with ``validate_eye_geometry_run(output_root, name,
+source_root=recording_root)``; see :func:`validate_standalone_eye_geometry_run`.
+
+Pixels
+------
+By default pixels come from the verified CPU reader
+(:func:`fisheye.shared.eye_geometry_pixel_source.eye_geometry_pixel_reader_provider_factory`),
+optionally from explicit flat ROI cache manifests.  Policy for this version:
+if any row's pixels cannot be served (``row_availability`` from metadata), the
+run is refused at plan time and nothing is written.  The producer's
+``available=False`` path (``pixels_unavailable`` rows) stays for in-memory
+providers.
 """
 
 from __future__ import annotations
@@ -67,6 +76,13 @@ from ..shared.eye_geometry_pixel_provider import (
     EyeGeometryPixelSourceContext,
     require_comparison_row_ranges,
     require_pixel_block,
+)
+from ..shared.eye_geometry_pixel_source import (
+    DEFAULT_MAX_BLOCK_ROWS,
+    PIXELS_UNAVAILABLE_POLICY,
+    eye_geometry_pixel_reader_provider_factory,
+    open_eye_geometry_pixel_reader,
+    require_all_rows_servable,
 )
 from ..shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_ARRAY_SPECS,
@@ -113,11 +129,11 @@ __all__ = [
     "DEFAULT_COMPUTE_ROWS",
     "EyeGeometryProducerError",
     "ResolvedEyeGeometrySource",
-    "eye_geometry_validation_root",
     "main",
     "measure_eye_geometry_block",
     "plan_eye_geometry_run",
     "apply_eye_geometry_run",
+    "default_pixel_reader_options",
     "resolve_eye_geometry_producer_source",
     "validate_standalone_eye_geometry_run",
     "write_eye_geometry_run",
@@ -284,53 +300,8 @@ def resolve_eye_geometry_producer_source(
 
 
 # ---------------------------------------------------------------------------
-# Validation root for standalone output
+# Standalone validation
 # ---------------------------------------------------------------------------
-
-
-class _StandaloneValidationRoot:
-    """Read view: the eye-geometry family from the output store, all else from the source.
-
-    The eye-geometry contract resolves both the run and its refined/mask-run
-    sources through one ``root``.  For a standalone output store this view
-    routes ``analysis/eye_geometry_runs[/...]`` to the output store and every
-    other path to the read-only source archive.
-    """
-
-    def __init__(self, source_root: Any, output_root: Any) -> None:
-        self._source = source_root
-        self._output = output_root
-
-    def _route(self, path: str) -> tuple[Any, str]:
-        clean = str(path).strip("/")
-        if clean == EYE_GEOMETRY_RUNS_PARENT or clean.startswith(EYE_GEOMETRY_RUNS_PARENT + "/"):
-            return self._output, clean
-        return self._source, clean
-
-    def get(self, path: str, default: Any = None) -> Any:
-        target, clean = self._route(path)
-        try:
-            return target.get(clean, default)
-        except Exception:
-            return default
-
-    def __getitem__(self, path: str) -> Any:
-        target, clean = self._route(path)
-        return target[clean]
-
-    def __contains__(self, path: str) -> bool:
-        return self.get(path) is not None
-
-
-def eye_geometry_validation_root(source_root: Any, output_root: Any) -> Any:
-    """Root to pass to the contract's builders, sealer and validator.
-
-    In-archive output (same store) returns ``output_root`` itself.
-    """
-
-    if output_root is source_root:
-        return output_root
-    return _StandaloneValidationRoot(source_root, output_root)
 
 
 def validate_standalone_eye_geometry_run(
@@ -340,30 +311,12 @@ def validate_standalone_eye_geometry_run(
 
     source_root = open_zarr_root(source_zarr_path, mode="r")
     output_root = open_zarr_root(output_zarr_path, mode="r")
-    return validate_eye_geometry_run(eye_geometry_validation_root(source_root, output_root), run_name)
+    return validate_eye_geometry_run(output_root, run_name, source_root=source_root)
 
 
 # ---------------------------------------------------------------------------
 # Measurement (pure; runs in the driver or a worker process)
 # ---------------------------------------------------------------------------
-
-
-def wrap_float32_axis_angle(ellipse: Any) -> np.ndarray:
-    """Return float32 ``[cx, cy, major, minor, theta]`` with theta in ``[0, 180)``.
-
-    The kernel computes ``theta % 180.0`` in float64 and returns float32; a
-    float64 angle just below 180 rounds to exactly ``180.0`` in float32
-    (observed about once per 30k synthetic fits), which the contract's domain
-    check refuses for the whole run.  ``180.0`` is the same major axis as
-    ``0.0``, so it is stored as ``0.0``; every other value is unchanged.  This
-    belongs in the recipe kernel; remove it here once the kernel wraps after
-    the cast.
-    """
-
-    values = np.array(ellipse, dtype=np.float32, copy=True)
-    if values[4] >= np.float32(180.0):
-        values[4] = np.float32(values[4] - np.float32(180.0))
-    return values
 
 
 def measure_eye_geometry_block(
@@ -403,7 +356,12 @@ def measure_eye_geometry_block(
             )
             success[row] = bool(result.success)
             if result.success:
-                params[row] = wrap_float32_axis_angle(result.ellipse)
+                # Recipe C returns angles in [0, 180) (float32 wrap in the kernel).
+                if not np.float32(0.0) <= result.ellipse[4] < np.float32(180.0):
+                    raise EyeGeometryProducerError(
+                        f"Recipe returned major-axis angle {result.ellipse[4]!r} outside [0, 180)."
+                    )
+                params[row] = result.ellipse
             else:
                 reasons[row] = str(result.failure_reason)
             reference_level[row] = result.reference_level
@@ -613,7 +571,7 @@ def write_eye_geometry_run(
     _require_new_run(output_root, run_name)
     row_count = int(source.row_count)
     ranges = require_comparison_row_ranges(provider.comparison_row_ranges(), row_count=row_count)
-    validation_root = eye_geometry_validation_root(source.source_root, output_root)
+    standalone = output_root is not source.source_root
     refined_group = source.source_root[source.refined_run_path]
     mask_store = _open_eye_mask_store(refined_group, source.refined_run_path)
     if (int(mask_store.n_rows), *mask_store.shape_hw) != (row_count, *source.roi_shape_hw):
@@ -732,6 +690,7 @@ def write_eye_geometry_run(
                 crop_run_reference=inputs.crop_run_reference,
                 comparisons=list(inputs.comparisons),
                 unverified_reason=inputs.unverified_reason,
+                decode_backend=inputs.decode_backend,
             )
         except ValueError as exc:
             raise EyeGeometryProducerError(f"Pixel binding refused: {exc}") from exc
@@ -744,11 +703,10 @@ def write_eye_geometry_run(
             recipe=recipe,
             refined_source=refined_now,
             pixel_source=pixel_source,
-            row_identity=build_row_identity_binding(run, validation_root),
+            row_identity=build_row_identity_binding(run, output_root, source_root=source.source_root),
             coordinates=build_coordinates_binding(offsets),
         )
         version = fisheye_version()
-        standalone = validation_root is not output_root
         params = {
             "recipe_id": recipe.recipe_id,
             "recipe_sha256": recipe.digest,
@@ -761,6 +719,7 @@ def write_eye_geometry_run(
             "workers": int(workers),
             "native_threads": int(native_threads),
             "mask_encoding": source.mask_encoding,
+            "decode_backend": pixel_source["decode_backend"],
         }
         run_provenance = build_writer_run_provenance(
             command=command or (" ".join(sys.argv) if sys.argv else "eye_geometry_runs"),
@@ -768,8 +727,9 @@ def write_eye_geometry_run(
             input_run_ids={REFINED_RUNS_PARENT: source.refined_run_name},
         )
         manifest_digest = seal_eye_geometry_run(
-            validation_root,
+            output_root,
             run_name,
+            source_root=source.source_root,
             scientific_identity=identity,
             execution=build_eye_geometry_execution_record(
                 producing_commit=producing_commit,
@@ -832,15 +792,24 @@ def _same_store(source_zarr_path: Path, output_zarr_path: Path | None) -> bool:
 
 def plan_eye_geometry_run(
     source_zarr_path: str | Path,
+    *,
+    custom_pixel_provider: bool = False,
+    pixel_reader_options: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Resolve everything read-only and estimate the run; writes nothing.
 
     Keyword arguments are those of :func:`apply_eye_geometry_run` without the
-    provider and execution options.
+    provider and execution options.  Unless ``custom_pixel_provider`` (apply
+    will be given its own ``pixel_provider_factory``), the plan also opens the
+    verified pixel reader from metadata and refuses a run with any row whose
+    pixels cannot be served.
     """
 
-    return _plan(source_zarr_path, **kwargs)[0]
+    if custom_pixel_provider and pixel_reader_options is not None:
+        raise EyeGeometryProducerError("pixel_reader_options apply only to the default reader provider.")
+    options = None if custom_pixel_provider else dict(pixel_reader_options or default_pixel_reader_options())
+    return _plan(source_zarr_path, pixel_reader_options=options, **kwargs)[0]
 
 
 def _plan(
@@ -856,7 +825,12 @@ def _plan(
     in_archive: bool = False,
     compute_rows: int = DEFAULT_COMPUTE_ROWS,
     workers: int = 1,
+    pixel_reader_options: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], ResolvedEyeGeometrySource]:
+    """Resolve and estimate.  With ``pixel_reader_options`` (the default reader
+    provider), also open the verified pixel reader from metadata (no pixels,
+    no cache payload hash) and refuse a run with any unservable row."""
+
     source_path = Path(source_zarr_path).expanduser().resolve()
     output_path = Path(output_zarr_path).expanduser().resolve() if output_zarr_path is not None else None
     if in_archive == (output_path is not None):
@@ -911,8 +885,56 @@ def _plan(
         "pixel_bytes_to_read": int(rows * height * width),
         "eye_mask_bytes_to_read_dense": int(rows * height * width * len(EYE_GEOMETRY_COMPONENT_ORDER)),
         "refined_binding": dict(source.refined_binding),
+        "pixel_provider": "custom" if pixel_reader_options is None else "verified_cpu_pixel_reader",
+        "pixels_unavailable_policy": PIXELS_UNAVAILABLE_POLICY,
     }
+    if pixel_reader_options is not None:
+        reader = open_eye_geometry_pixel_reader(
+            _provider_context(source),
+            **{**dict(pixel_reader_options), "verify_cache_payload": False},
+        )
+        try:
+            description = reader.describe()
+            plan["pixel_source"] = {
+                key: description[key]
+                for key in (
+                    "pixel_crop_run",
+                    "pixel_contract_name",
+                    "crop_run_reference",
+                    "pixel_source_kind",
+                    "decode_backend",
+                    "unavailable_reason",
+                    "unverified_reason",
+                    "flat_roi_cache_manifest",
+                    "frame_shape_hw",
+                )
+            }
+            plan["pixel_source"]["digest_scope_count"] = len(description["scopes"])
+            plan["pixel_source"]["digest_scopes"] = [
+                {
+                    key: scope[key]
+                    for key in ("row_start", "row_stop", "mask_run_path", "recorded_pixels_sha256", "trace", "traced")
+                }
+                for scope in description["scopes"]
+            ]
+            plan["pixels_verifiable"] = description["unverified_reason"] is None
+            if reader.row_count != source.row_count or tuple(reader.roi_shape) != tuple(source.roi_shape_hw):
+                raise EyeGeometryProducerError("The pixel reader's rows or ROI shape differ from the refined run's.")
+            require_all_rows_servable(reader)
+        finally:
+            reader.close()
     return plan, source
+
+
+def _provider_context(source: ResolvedEyeGeometrySource) -> EyeGeometryPixelSourceContext:
+    return EyeGeometryPixelSourceContext(
+        source_zarr_path=source.source_zarr_path,
+        refined_run_name=source.refined_run_name,
+        refined_run_path=source.refined_run_path,
+        subject_mask_bundle_id=source.subject_mask_bundle_id,
+        row_count=source.row_count,
+        roi_shape_hw=source.roi_shape_hw,
+    )
 
 
 def _load_provider_factory(spec: str) -> Any:
@@ -925,12 +947,30 @@ def _load_provider_factory(spec: str) -> Any:
     return factory
 
 
+def default_pixel_reader_options(
+    *,
+    flat_roi_cache_manifests: Sequence[str | Path] = (),
+    discover_inference_caches: bool = True,
+    decoder_threads: int = 2,
+    max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
+) -> dict[str, Any]:
+    """Options of the verified CPU pixel reader used when no provider is given."""
+
+    return {
+        "flat_roi_cache_manifests": tuple(Path(p).expanduser().resolve() for p in flat_roi_cache_manifests),
+        "discover_inference_caches": bool(discover_inference_caches),
+        "decoder_threads": int(decoder_threads),
+        "max_block_rows": int(max_block_rows),
+    }
+
+
 def apply_eye_geometry_run(
     source_zarr_path: str | Path,
     *,
     run_name: str,
     recipe_id: str,
-    pixel_provider_factory: Any,
+    pixel_provider_factory: Any = None,
+    pixel_reader_options: Mapping[str, Any] | None = None,
     refined_run: str | None = None,
     subject_mask_bundle_id: str | None = None,
     allow_inactive_subject_mask_bundle: bool = False,
@@ -942,8 +982,21 @@ def apply_eye_geometry_run(
     native_threads: int = 1,
     command: str | None = None,
 ) -> dict[str, Any]:
-    """Plan, then write the run (into a standalone store or the source archive)."""
+    """Plan, then write the run (into a standalone store or the source archive).
 
+    Without ``pixel_provider_factory`` the verified CPU pixel reader is used
+    (``pixel_reader_options``, see :func:`default_pixel_reader_options`), and a
+    run with any unservable row is refused at plan time.  The provider is
+    built before the output store is opened, so a refusal writes nothing.
+    """
+
+    if pixel_provider_factory is not None and pixel_reader_options is not None:
+        raise EyeGeometryProducerError("pixel_reader_options apply only to the default reader provider.")
+    if pixel_provider_factory is None:
+        options = dict(pixel_reader_options or default_pixel_reader_options())
+        pixel_provider_factory = eye_geometry_pixel_reader_provider_factory(**options)
+    else:
+        options = None
     plan, source = _plan(
         source_zarr_path,
         run_name=run_name,
@@ -956,36 +1009,33 @@ def apply_eye_geometry_run(
         in_archive=in_archive,
         compute_rows=compute_rows,
         workers=workers,
+        pixel_reader_options=options,
     )
     source_path = Path(plan["source_archive"])
-    if in_archive:
-        output_root = open_zarr_root(source_path, mode="a")
-        # The contract resolves the run and its sources through one root.
-        source = replace(source, source_root=output_root)
-    else:
-        output_root = open_zarr_root(Path(plan["output_archive"]), mode="a")
-    provider = pixel_provider_factory(
-        EyeGeometryPixelSourceContext(
-            source_zarr_path=source_path,
-            refined_run_name=source.refined_run_name,
-            refined_run_path=source.refined_run_path,
-            subject_mask_bundle_id=source.subject_mask_bundle_id,
-            row_count=source.row_count,
-            roi_shape_hw=source.roi_shape_hw,
+    provider = pixel_provider_factory(_provider_context(source))
+    try:
+        if in_archive:
+            output_root = open_zarr_root(source_path, mode="a")
+            # The contract resolves the run and its sources through one root.
+            source = replace(source, source_root=output_root)
+        else:
+            output_root = open_zarr_root(Path(plan["output_archive"]), mode="a")
+        summary = write_eye_geometry_run(
+            source,
+            output_root=output_root,
+            pixel_provider=provider,
+            recipe_id=recipe_id,
+            run_name=run_name,
+            workers=workers,
+            compute_rows=compute_rows,
+            native_threads=native_threads,
+            command=command,
+            output_zarr_path=plan["output_archive"],
         )
-    )
-    summary = write_eye_geometry_run(
-        source,
-        output_root=output_root,
-        pixel_provider=provider,
-        recipe_id=recipe_id,
-        run_name=run_name,
-        workers=workers,
-        compute_rows=compute_rows,
-        native_threads=native_threads,
-        command=command,
-        output_zarr_path=plan["output_archive"],
-    )
+    finally:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            close()
     return {"plan": plan, **summary}
 
 
@@ -1015,11 +1065,30 @@ def _build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--compute-rows", type=int, default=DEFAULT_COMPUTE_ROWS)
         sub.add_argument("--workers", type=int, default=1)
         sub.add_argument("--json", action="store_true")
+        sub.add_argument(
+            "--pixel-provider",
+            help=(
+                "module:factory returning a pixel provider.  Default: the verified CPU "
+                "pixel reader (flat ROI cache, else the acquisition crop video via PyAV)."
+            ),
+        )
+        sub.add_argument(
+            "--flat-roi-cache-manifest",
+            action="append",
+            default=[],
+            type=Path,
+            help="Explicit flat ROI cache manifest of the pixel crop run (repeatable; default reader only).",
+        )
+        sub.add_argument(
+            "--no-discover-inference-caches",
+            action="store_true",
+            help="Do not use flat ROI caches recorded on the mask runs (default reader only).",
+        )
+        sub.add_argument("--decoder-threads", type=int, default=2, help="PyAV decoder threads (default reader only).")
 
     common(commands.add_parser("plan", help="Resolve and estimate; writes nothing."))
     apply = commands.add_parser("apply", help="Write and seal the run.")
     common(apply)
-    apply.add_argument("--pixel-provider", required=True, help="module:factory returning a pixel provider.")
     apply.add_argument("--native-threads", type=int, default=1)
     validate = commands.add_parser("validate", help="Validate a run (standalone: with its source).")
     validate.add_argument("zarr_path", type=Path)
@@ -1055,12 +1124,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "compute_rows": int(args.compute_rows),
         "workers": int(args.workers),
     }
+    reader_flags = bool(args.flat_roi_cache_manifest or args.no_discover_inference_caches)
+    if args.pixel_provider is not None and reader_flags:
+        raise EyeGeometryProducerError("Flat ROI cache options apply only to the default pixel reader.")
+    reader_options = (
+        None
+        if args.pixel_provider is not None
+        else default_pixel_reader_options(
+            flat_roi_cache_manifests=args.flat_roi_cache_manifest,
+            discover_inference_caches=not args.no_discover_inference_caches,
+            decoder_threads=int(args.decoder_threads),
+        )
+    )
     if args.command == "plan":
-        result = plan_eye_geometry_run(args.zarr_path, **selection)
+        result = plan_eye_geometry_run(
+            args.zarr_path,
+            custom_pixel_provider=args.pixel_provider is not None,
+            pixel_reader_options=reader_options,
+            **selection,
+        )
     else:
         result = apply_eye_geometry_run(
             args.zarr_path,
-            pixel_provider_factory=_load_provider_factory(args.pixel_provider),
+            pixel_provider_factory=(
+                None if args.pixel_provider is None else _load_provider_factory(args.pixel_provider)
+            ),
+            pixel_reader_options=reader_options,
             native_threads=int(args.native_threads),
             command=" ".join(["eye_geometry_runs", *(argv if argv is not None else sys.argv[1:])]),
             **selection,

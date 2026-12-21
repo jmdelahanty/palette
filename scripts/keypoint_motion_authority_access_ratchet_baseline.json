@@ -42,7 +42,7 @@
     "src/fisheye/shared/composite_subject_mask.py::_keyless_target_keys_from_manifest::fc8a2ef6acb982962492": 1,
     "src/fisheye/shared/composite_subject_mask.py::_run_source_signatures::8cf7cdac7d46e6c8bcdc": 1,
     "src/fisheye/shared/composite_subject_mask.py::validate_composite_subject_mask_run::8cf7cdac7d46e6c8bcdc": 1,
-    "src/fisheye/shared/eye_geometry_pixel_source.py::_legacy_mask_source_crop_run::2764eff9bedfd919d4c5": 1,
+    "src/fisheye/shared/eye_geometry_run_contract.py::_legacy_mask_source_crop_run::2764eff9bedfd919d4c5": 1,
     "src/fisheye/shared/refined_subject_mask_coordinate_publication.py::_assignment_keypoint_record::bcdb1df2037bbee7bf3c": 1,
     "src/fisheye/shared/subject_mask_profile.py::_resolve_run::06d5e3a96e8e61b209f8": 1,
     "src/fisheye/shared/subject_mask_profile.py::_resolve_run::2764eff9bedfd919d4c5": 1,

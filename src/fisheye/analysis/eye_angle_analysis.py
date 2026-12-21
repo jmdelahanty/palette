@@ -4058,8 +4058,9 @@ def _admit_v7_ellipse_source(
     components: list[Dict[str, object]] = []
     for component in ("eye_left", "eye_right"):
         group_path = f"{ellipse_source.group_path}/components/{component}"
-        node = ellipse_source.group.get(f"components/{component}")
-        attrs = dict(node.attrs) if isinstance(node, zarr.Group) else {}
+        # Sealed in the eye-geometry authority (component_attrs); the live or
+        # staged group attrs were checked against it when it was resolved.
+        attrs = dict(authority["component_attrs"][component])
         components.append(
             {
                 "component": component,

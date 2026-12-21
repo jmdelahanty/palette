@@ -24,9 +24,10 @@ Readers inspecting a run that may still be written must open the archive with
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import math
+from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
@@ -60,11 +61,16 @@ from fisheye.shared.roi_pixel_contract import (
 )
 from fisheye.shared.run_provenance import RUN_PROVENANCE_ATTR
 from fisheye.shared.subject_mask_chunks import SUBJECT_MASK_METRIC_ROW_CHUNK
-from fisheye.shared.zarr.crop_consumer import CROP_RUN_REFERENCE_SCHEMA_ID
+from fisheye.shared.zarr.crop_consumer import (
+    CROP_RUN_REFERENCE_SCHEMA_ID,
+    authoritative_crop_roi_pixel_contract,
+    build_crop_run_reference,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
     SUBJECT_MASK_CORE_RUN_MANIFEST_SCHEMA_ID,
+    read_persisted_subject_mask_core_source_receipt,
 )
 from fisheye.shared.zarr_run_completion import (
     AUTHORITATIVE_RUN_ATTR,
@@ -147,6 +153,25 @@ PIXELS_UNVERIFIED_REASONS = frozenset(
     {
         UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
         UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED,
+    }
+)
+# Closed v1 vocabulary: how the consumed uint8 rows were obtained.  The pixel
+# provider supplies it.  Equality with the decoder mask inference used (PyNvVC
+# on the GPU) is proven only where a recorded digest matches; an unverified
+# run records which decoder produced its pixels.
+DECODE_BACKEND_FLAT_ROI_CACHE = "flat_roi_cache_stored_uint8_bytes_v1"
+DECODE_BACKEND_PYAV_CPU_LUMA = "pyav_cpu_luma_plane_copy_v1"
+DECODE_BACKEND_CALLER_ARRAYS = "caller_supplied_uint8_arrays_v1"
+PIXEL_DECODE_BACKENDS = frozenset(
+    {
+        # Every row from one verified flat ROI cache bound to the pixel crop run.
+        DECODE_BACKEND_FLAT_ROI_CACHE,
+        # The acquisition crop video decoded on the CPU by PyAV, luma plane
+        # copied as stored; hybrid supplemental rows come from the crop run's
+        # own payload-verified supplemental flat ROI cache.
+        DECODE_BACKEND_PYAV_CPU_LUMA,
+        # Arrays handed over by the caller (tests, in-memory providers).
+        DECODE_BACKEND_CALLER_ARRAYS,
     }
 )
 
@@ -406,6 +431,616 @@ def mask_run_recorded_pixels_sha256(mask_run_group: Any) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Pixel digest scopes: which recorded pixel digest covers which refined rows.
+#
+# One owner for the proof that a consumed pixel row is the row mask inference
+# hashed.  The verified pixel reader (``fisheye.shared.eye_geometry_pixel_source``)
+# serves pixels in these scopes and the validator re-derives them from the
+# source archive, so a pixel binding can only name the scopes, mask runs and
+# recorded digests this function finds; nothing is taken from the caller.
+# ---------------------------------------------------------------------------
+
+REFINED_RUNS_PARENT = "refined_subject_masks_runs"
+RAW_SUBJECT_MASK_RUNS_PARENT = "subject_mask_runs"
+GEOMETRY_CROP_REBASE_ATTR = "source_geometry_crop_rebase"
+
+# How a digest scope was traced onto refined-run rows (first applicable wins).
+TRACE_REFINED_IDENTITY = "refined_scientific_identity_source_input_binding_v1"
+TRACE_REFINED_RAW_CORE_MEMBER = "refined_core_manifest_raw_core_member_v1"
+TRACE_REFINED_RECEIPT_WORKERS = "refined_source_validation_receipt_worker_intervals_v1"
+TRACE_RAW_RECEIPT_WORKERS = "raw_source_validation_receipt_worker_intervals_v1"
+TRACE_SHARD_RUN_PATHS_ATTR = "refined_attr_source_subject_mask_shard_run_paths_v1"
+TRACE_SOURCE_RUN_ATTR = "refined_attr_source_subject_mask_run_v1"
+
+# Where a scope's recorded digest was read.
+DIGEST_EVIDENCE_MASK_RUN = "mask_run_scientific_identity_or_attr"
+DIGEST_EVIDENCE_RECEIPT_WORKER = "mask_run_source_receipt_worker_scientific_identity"
+DIGEST_EVIDENCE_NONE = "none_recorded"
+
+
+class EyeGeometryPixelTraceError(ValueError):
+    """Refined rows cannot be mapped onto the mask runs that consumed their pixels."""
+
+
+@dataclass(frozen=True)
+class PixelDigestScope:
+    """One recorded digest scope (one inference run) mapped onto refined rows.
+
+    ``mask_run_path`` names the run whose rows ``[mask_row_start,
+    mask_row_stop)`` are refined rows ``[row_start, row_stop)``.  It is the
+    inference run itself, or an assembled raw run whose receipt worker for
+    exactly that interval carries the inference run's digest
+    (``digest_evidence``).  ``recorded_pixels_sha256`` is None when nothing
+    was recorded or the trace is not proven (``traced`` False, reason in
+    ``trace_detail``).
+    """
+
+    index: int
+    row_start: int
+    row_stop: int
+    mask_run_path: str
+    mask_row_start: int
+    mask_row_stop: int
+    recorded_pixels_sha256: str | None
+    traced: bool
+    trace: str
+    trace_detail: str | None
+    digest_evidence: str
+    source_run_path: str
+    pixel_crop_run: str
+    geometry_crop_run: str
+
+    @property
+    def row_count(self) -> int:
+        return self.row_stop - self.row_start
+
+    def comparison_fields(self) -> tuple[int, int, str, str | None]:
+        return (self.row_start, self.row_stop, self.mask_run_path, self.recorded_pixels_sha256)
+
+
+@dataclass(frozen=True)
+class PixelDigestTrace:
+    """Every digest scope of a refined run plus the one pixel crop they read."""
+
+    refined_run_name: str
+    row_count: int
+    scopes: tuple[PixelDigestScope, ...]
+    pixel_crop_run: str
+    pixel_contract_name: str
+    pixel_crop_group: Any = field(repr=False, compare=False)
+    pixel_rows: np.ndarray = field(repr=False, compare=False)
+
+    @property
+    def unverified_reason(self) -> str | None:
+        if any(not scope.traced for scope in self.scopes):
+            return UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED
+        if any(scope.recorded_pixels_sha256 is None for scope in self.scopes):
+            return UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST
+        return None
+
+    def crop_run_reference(self) -> dict[str, Any]:
+        """Reference of the crop run whose pixels the scopes read."""
+
+        return build_crop_run_reference(self.pixel_crop_group, run_id=self.pixel_crop_run)
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    row_start: int
+    row_stop: int
+    mask_run_path: str
+    expected_identity_digest: str | None
+    trace: str
+
+
+def archive_path_of(root: Any) -> Path | None:
+    """Filesystem root of a local Zarr root group, else None."""
+
+    if str(getattr(root, "path", "") or "").strip("/"):
+        return None
+    store_root = getattr(getattr(root, "store", None), "root", None)
+    return None if store_root is None else Path(str(store_root)).expanduser().resolve()
+
+
+def _node(root: Any, path: str) -> Any:
+    try:
+        return root[path]
+    except (KeyError, FileNotFoundError, ValueError):
+        return None
+
+
+def _identity_payload(value: Any, *, where: str) -> tuple[Mapping[str, Any], str]:
+    if not isinstance(value, Mapping):
+        raise EyeGeometryPixelTraceError(f"{where} lacks its scientific identity.")
+    payload = value.get("payload")
+    digest = value.get("digest")
+    if not isinstance(payload, Mapping) or canonical_json_sha256(payload) != digest:
+        raise EyeGeometryPixelTraceError(f"{where} scientific identity digest is invalid.")
+    return payload, str(digest)
+
+
+def _source_input_binding(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    pixels = payload.get("pixels")
+    binding = pixels.get("source_input_binding") if isinstance(pixels, Mapping) else None
+    if isinstance(binding, Mapping) and isinstance(binding.get("run_path"), str):
+        return binding
+    return None
+
+
+def _identity_pixels_sha256(payload: Mapping[str, Any]) -> str | None:
+    pixels = payload.get("pixels")
+    value = pixels.get("decoded_pixels_sha256") if isinstance(pixels, Mapping) else None
+    if value is not None and not _is_sha256(value):
+        raise EyeGeometryPixelTraceError("A recorded decoded_pixels_sha256 is malformed.")
+    return value
+
+
+def _verified_core_manifest(group: Any, *, where: str) -> Mapping[str, Any] | None:
+    manifest = _attrs(group).get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
+    if not isinstance(manifest, Mapping):
+        return None
+    payload = manifest.get("payload")
+    if not isinstance(payload, Mapping) or canonical_json_sha256(payload) != manifest.get("payload_digest"):
+        raise EyeGeometryPixelTraceError(f"{where} core run_manifest digest is invalid.")
+    return manifest
+
+
+def _receipt_workers(archive: Path | None, group: Any, *, where: str) -> list[Mapping[str, Any]] | None:
+    """Workers of the run's receipt-bound source-validation receipt, or None."""
+
+    manifest = _verified_core_manifest(group, where=where)
+    if manifest is None:
+        return None
+    source = manifest["payload"].get("source")
+    if not isinstance(source, Mapping) or not isinstance(source.get("validation_receipt"), Mapping):
+        return None
+    if archive is None:
+        raise EyeGeometryPixelTraceError(
+            f"{where} binds a source-validation receipt, but the archive path is unknown."
+        )
+    try:
+        receipt = read_persisted_subject_mask_core_source_receipt(archive, manifest)
+    except (OSError, ValueError) as exc:
+        raise EyeGeometryPixelTraceError(f"{where} source receipt is unusable: {exc}") from exc
+    evidence = receipt["payload"].get("producer_evidence")
+    workers = evidence.get("workers") if isinstance(evidence, Mapping) else None
+    if not isinstance(workers, list) or not workers:
+        return None
+    return workers
+
+
+def _worker_interval(worker: Mapping[str, Any]) -> tuple[int, int]:
+    interval = worker.get("global_row_interval")
+    if not isinstance(interval, Mapping):
+        raise EyeGeometryPixelTraceError("Receipt worker lacks global_row_interval.")
+    start, stop = interval.get("start_row"), interval.get("stop_row")
+    if type(start) is not int or type(stop) is not int or not 0 <= start < stop:
+        raise EyeGeometryPixelTraceError("Receipt worker global_row_interval is malformed.")
+    return start, stop
+
+
+def _require_tiled(intervals: Sequence[tuple[int, int]], start: int, stop: int) -> None:
+    cursor = start
+    for lo, hi in intervals:
+        if lo != cursor or hi <= lo:
+            raise EyeGeometryPixelTraceError("Digest scopes do not tile the refined rows in order.")
+        cursor = hi
+    if cursor != stop:
+        raise EyeGeometryPixelTraceError(f"Digest scopes end at row {cursor}, not {stop}.")
+
+
+def _refined_raw_core_member(root: Any, refined: Any) -> str | None:
+    """Raw core member a bundle-published refined core manifest binds, digest-checked."""
+
+    manifest = _verified_core_manifest(refined, where="Refined run")
+    if manifest is None:
+        return None
+    dependencies = manifest["payload"].get("coordinate_dependencies")
+    document = dependencies.get("document") if isinstance(dependencies, Mapping) else None
+    raw_core = document.get("raw_core") if isinstance(document, Mapping) else None
+    if not isinstance(raw_core, Mapping):
+        return None
+    run_id = raw_core.get("run_id")
+    digest = raw_core.get("manifest_payload_digest")
+    if not isinstance(run_id, str) or not run_id or "/" in run_id or not _is_sha256(digest):
+        raise EyeGeometryPixelTraceError("Refined core manifest binds a malformed raw_core member.")
+    path = f"{RAW_SUBJECT_MASK_RUNS_PARENT}/{run_id}"
+    raw = _node(root, path)
+    if not _is_group(raw):
+        raise EyeGeometryPixelTraceError(f"Raw core member {path!r} bound by the refined run is absent.")
+    raw_manifest = _verified_core_manifest(raw, where=f"Raw core member {path!r}")
+    if raw_manifest is None or raw_manifest.get("payload_digest") != digest:
+        raise EyeGeometryPixelTraceError(
+            f"Raw core member {path!r} differs from the one the refined core manifest binds."
+        )
+    return path
+
+
+def _refined_worker_bindings(workers: Sequence[Mapping[str, Any]]) -> list[tuple[int, int, str, str | None]]:
+    out = []
+    for worker in workers:
+        start, stop = _worker_interval(worker)
+        payload, _digest = _identity_payload(worker.get("scientific_identity"), where="Refined receipt worker")
+        binding = _source_input_binding(payload)
+        if binding is None:
+            raise EyeGeometryPixelTraceError("Refined receipt worker lacks source_input_binding.")
+        expected = binding.get("scientific_identity_digest")
+        out.append((start, stop, str(binding["run_path"]), None if expected is None else str(expected)))
+    return out
+
+
+def _legacy_mask_source_crop_run(attrs: Mapping[str, Any]) -> str:
+    """Crop run of a mask run that predates its scientific identity (and pixel digest).
+
+    Runs with an identity bind the crop run digest-verified in ``crop.run_id``;
+    only identity-less historical runs fall back to this lineage attr.
+    """
+
+    return str(attrs.get("source_crop_run") or "")
+
+
+def _candidates(root: Any, archive: Path | None, refined: Any, row_count: int) -> tuple[list[_Candidate], list | None]:
+    """Refined-row intervals and the mask runs that produced them, in trace order."""
+
+    identity = _attrs(refined).get(REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
+    if identity is not None:
+        payload, _digest = _identity_payload(identity, where="Refined run")
+        binding = _source_input_binding(payload)
+        if binding is not None:
+            expected = binding.get("scientific_identity_digest")
+            return [
+                _Candidate(0, row_count, str(binding["run_path"]),
+                           None if expected is None else str(expected), TRACE_REFINED_IDENTITY)
+            ], None
+    refined_workers = _receipt_workers(archive, refined, where="Refined run")
+    raw_core = _refined_raw_core_member(root, refined)
+    if raw_core is not None:
+        return [_Candidate(0, row_count, raw_core, None, TRACE_REFINED_RAW_CORE_MEMBER)], refined_workers
+    if refined_workers is not None:
+        return [
+            _Candidate(start, stop, path, expected, TRACE_REFINED_RECEIPT_WORKERS)
+            for start, stop, path, expected in _refined_worker_bindings(refined_workers)
+        ], None
+    shard_paths = _attrs(refined).get("source_subject_mask_shard_run_paths")
+    if isinstance(shard_paths, list) and shard_paths:
+        return _shard_list_candidates(root, refined, [str(p) for p in shard_paths]), None
+    source_run = _attrs(refined).get("source_subject_mask_run")
+    if isinstance(source_run, str) and source_run:
+        return [
+            _Candidate(0, row_count, f"{RAW_SUBJECT_MASK_RUNS_PARENT}/{source_run}", None, TRACE_SOURCE_RUN_ATTR)
+        ], None
+    raise EyeGeometryPixelTraceError("Refined run records no traceable raw subject-mask source.")
+
+
+def _shard_list_candidates(root: Any, refined: Any, shard_paths: Sequence[str]) -> list[_Candidate]:
+    """Place each historical shard by locating its instance keys in refined order."""
+
+    refined_keys = np.asarray(refined["instance_key"][:], dtype=np.uint64)
+    order = np.argsort(refined_keys, kind="stable")
+    sorted_keys = refined_keys[order]
+    placed = []
+    for path in shard_paths:
+        shard = _node(root, path)
+        if not _is_group(shard):
+            raise EyeGeometryPixelTraceError(f"Shard run {path!r} is absent.")
+        keys = np.asarray(shard["instance_key"][:], dtype=np.uint64)
+        positions = np.searchsorted(sorted_keys, keys)
+        if keys.size == 0 or np.any(positions >= sorted_keys.size) or not np.array_equal(sorted_keys[positions], keys):
+            raise EyeGeometryPixelTraceError(f"Shard run {path!r} rows are not all in the refined run.")
+        rows = order[positions]
+        start = int(rows[0])
+        if not np.array_equal(rows, np.arange(start, start + rows.size)):
+            raise EyeGeometryPixelTraceError(f"Shard run {path!r} rows are not one contiguous refined interval.")
+        placed.append(_Candidate(start, start + int(rows.size), path, None, TRACE_SHARD_RUN_PATHS_ATTR))
+    return sorted(placed, key=lambda item: item.row_start)
+
+
+@dataclass(frozen=True)
+class _ScopeSource:
+    """A candidate resolved to the group that carries its digest evidence."""
+
+    row_start: int
+    row_stop: int
+    mask_run_path: str
+    mask_row_start: int
+    mask_row_stop: int
+    recorded: str | None
+    evidence: str
+    payload: Mapping[str, Any]
+    source_run_path: str
+    source_identity_digest: str | None
+    trace: str
+    mask_run_rows: int
+
+
+def _mask_run_digest(mask: Any, mask_path: str) -> str | None:
+    try:
+        return mask_run_recorded_pixels_sha256(mask)
+    except ValueError as exc:
+        raise EyeGeometryPixelTraceError(f"Mask run {mask_path!r}: {exc}") from exc
+
+
+def _resolve_candidate(root: Any, archive: Path | None, candidate: _Candidate) -> list[_ScopeSource]:
+    """Resolve one candidate to digest evidence; expand an assembled raw run by its workers."""
+
+    path = candidate.mask_run_path
+    mask = _node(root, path)
+    if not _is_group(mask):
+        raise EyeGeometryPixelTraceError(
+            f"Mask run {path!r} that consumed rows [{candidate.row_start}, {candidate.row_stop}) is absent."
+        )
+    attrs = _attrs(mask)
+    identity = attrs.get(REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
+    payload: Mapping[str, Any] = {}
+    digest = None
+    if identity is not None:
+        payload, digest = _identity_payload(identity, where=f"Mask run {path!r}")
+        if candidate.expected_identity_digest is not None and digest != candidate.expected_identity_digest:
+            raise EyeGeometryPixelTraceError(
+                f"Mask run {path!r} identity {digest} is not the bound source {candidate.expected_identity_digest}."
+            )
+    elif candidate.expected_identity_digest is not None:
+        raise EyeGeometryPixelTraceError(f"Mask run {path!r} lacks the bound scientific identity.")
+    recorded = _mask_run_digest(mask, path)
+    rows = candidate.row_stop - candidate.row_start
+    direct = _ScopeSource(
+        candidate.row_start, candidate.row_stop, path, 0, rows, recorded,
+        DIGEST_EVIDENCE_MASK_RUN if recorded is not None else DIGEST_EVIDENCE_NONE,
+        payload, path, digest, candidate.trace, rows,
+    )
+    if identity is not None or recorded is not None:
+        return [direct]
+    workers = _receipt_workers(archive, mask, where=f"Mask run {path!r}")
+    if workers is None:
+        return [direct]
+    # An assembled raw run keeps the per-inference-run digests only in the
+    # worker entries of its receipt-bound source-validation receipt, each with
+    # the interval (in this run's rows) that inference run produced.
+    parts: list[_ScopeSource] = []
+    intervals = []
+    for worker in workers:
+        lo, hi = _worker_interval(worker)
+        intervals.append((lo, hi))
+        worker_payload, worker_digest = _identity_payload(
+            worker.get("scientific_identity"), where=f"Receipt worker of {path!r}"
+        )
+        worker_recorded = _identity_pixels_sha256(worker_payload)
+        worker_path = str(worker.get("run_path") or "")
+        shard = _node(root, worker_path) if worker_path else None
+        if _is_group(shard):
+            # The inference run is in this archive: it is the evidence, and it
+            # must be the run the receipt worker names.
+            shard_identity = _attrs(shard).get(REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
+            shard_payload, shard_digest = _identity_payload(shard_identity, where=f"Mask run {worker_path!r}")
+            shard_recorded = _mask_run_digest(shard, worker_path)
+            if shard_digest != worker_digest or shard_recorded != worker_recorded:
+                raise EyeGeometryPixelTraceError(
+                    f"Mask run {worker_path!r} differs from the receipt worker of {path!r} that names it."
+                )
+            parts.append(
+                _ScopeSource(
+                    candidate.row_start + lo, candidate.row_start + hi, worker_path, 0, hi - lo,
+                    shard_recorded,
+                    DIGEST_EVIDENCE_MASK_RUN if shard_recorded is not None else DIGEST_EVIDENCE_NONE,
+                    shard_payload, worker_path, shard_digest, TRACE_RAW_RECEIPT_WORKERS, hi - lo,
+                )
+            )
+        else:
+            parts.append(
+                _ScopeSource(
+                    candidate.row_start + lo, candidate.row_start + hi, path, lo, hi,
+                    worker_recorded,
+                    DIGEST_EVIDENCE_RECEIPT_WORKER if worker_recorded is not None else DIGEST_EVIDENCE_NONE,
+                    worker_payload, worker_path or path, worker_digest, TRACE_RAW_RECEIPT_WORKERS, rows,
+                )
+            )
+    _require_tiled(intervals, 0, rows)
+    return parts
+
+
+def _cross_check_refined_workers(
+    sources: Sequence[_ScopeSource], refined_workers: Sequence[Mapping[str, Any]]
+) -> None:
+    """Each refined receipt worker must name the inference run its scope came from."""
+
+    by_interval = {(item.row_start, item.row_stop): item for item in sources}
+    for start, stop, run_path, expected in _refined_worker_bindings(refined_workers):
+        item = by_interval.get((start, stop))
+        if (
+            item is None
+            or item.source_run_path != run_path
+            or (expected is not None and item.source_identity_digest != expected)
+        ):
+            raise EyeGeometryPixelTraceError(
+                f"Refined receipt worker rows [{start}, {stop}) bound to {run_path!r} do not match "
+                "a digest scope of the raw core member."
+            )
+
+
+def _scope_crops(root: Any, source: _ScopeSource) -> tuple[str, str, Any]:
+    """(pixel crop run, geometry crop run, mask group) of one scope."""
+
+    mask = root[source.mask_run_path]
+    attrs = _attrs(mask)
+    crop = source.payload.get("crop") if isinstance(source.payload.get("crop"), Mapping) else {}
+    geometry = str(crop.get("run_id") or "") if source.payload else _legacy_mask_source_crop_run(attrs)
+    pixel = str(attrs.get("source_pixel_crop_run") or geometry)
+    if not pixel:
+        raise EyeGeometryPixelTraceError(f"Mask run {source.mask_run_path!r} records no source crop run.")
+    return pixel, geometry, mask
+
+
+def _trace_detail(
+    mask: Any,
+    source: _ScopeSource,
+    refined_keys: np.ndarray,
+    pixel_rows: np.ndarray,
+    pixel_crop: str,
+    geometry_crop: str,
+) -> str | None:
+    """None when the recorded digest provably covers these rows in this order."""
+
+    if "instance_key" not in mask or "source_crop_row_ids" not in mask:
+        return "mask run lacks instance_key/source_crop_row_ids"
+    lo, hi = source.mask_row_start, source.mask_row_stop
+    keys = mask["instance_key"]
+    if int(keys.shape[0]) != source.mask_run_rows:
+        return "mask run row count differs from the traced rows"
+    mask_keys = np.asarray(keys[lo:hi], dtype=np.uint64)
+    if not np.array_equal(mask_keys, refined_keys):
+        return "mask run rows differ from the refined interval by instance_key"
+    pixels = source.payload.get("pixels") if isinstance(source.payload.get("pixels"), Mapping) else {}
+    decoded_shape = pixels.get("decoded_shape")
+    if isinstance(decoded_shape, list) and decoded_shape and int(decoded_shape[0]) != refined_keys.size:
+        return "recorded decoded_shape row count differs from the interval"
+    mask_crop_rows = np.asarray(mask["source_crop_row_ids"][lo:hi], dtype=np.int64)
+    if pixel_crop == geometry_crop:
+        if not np.array_equal(mask_crop_rows, pixel_rows):
+            return "mask source_crop_row_ids differ from the pixel crop rows"
+        return None
+    rebase = _attrs(mask).get(GEOMETRY_CROP_REBASE_ATTR)
+    if lo != 0 or not isinstance(rebase, Mapping) or (
+        rebase.get("pixel_source_crop_run") != pixel_crop
+        or rebase.get("geometry_crop_run") != geometry_crop
+        or rebase.get("row_count") != int(refined_keys.size)
+    ):
+        return "geometry rebase evidence is absent or binds other crops"
+    mapping = np.ascontiguousarray(np.column_stack((pixel_rows, mask_crop_rows)).astype("<i8", copy=False))
+    if hashlib.sha256(mapping.view(np.uint8)).hexdigest() != rebase.get("row_mapping_sha256"):
+        return "geometry rebase row mapping differs from the instance-key mapping"
+    return None
+
+
+def trace_pixel_digest_scopes(
+    root: Any, refined_run_name: str, *, archive_path: str | Path | None = None
+) -> PixelDigestTrace:
+    """Map every refined row onto the recorded pixel digest that covers it.
+
+    Scopes are found in this order (the first that applies is used):
+
+    1. the refined run's scientific identity ``pixels.source_input_binding``
+       (one scope, the bound identity digest must match the mask run's);
+    2. the raw core member the refined core ``run_manifest`` binds in
+       ``coordinate_dependencies.document.raw_core`` (bundle publication;
+       manifest payload digest checked).  When the refined run also has
+       receipt workers, each must name the inference run of exactly one
+       scope (interval, run path and identity digest);
+    3. the refined run's receipt-bound source-validation receipt workers (one
+       scope per ``global_row_interval``, mask run from each worker's
+       ``source_input_binding``);
+    4. the historical ``source_subject_mask_shard_run_paths`` attr, placed by
+       instance key; 5. the ``source_subject_mask_run`` attr.
+
+    A mask run that records neither an identity nor a digest but has receipt
+    workers (an assembled raw run) is expanded into one scope per worker.  A
+    worker's inference run that is present in the archive is named and is the
+    evidence (it must match the worker); otherwise the assembled run is named
+    with the worker's interval and the worker's identity digest is the
+    evidence.  A scope is traced only when the named rows equal the refined
+    interval by ``instance_key`` and their crop rows equal the pixel crop rows
+    (or the recorded geometry rebase reproduces the mapping); otherwise its
+    recorded digest is dropped and it is labelled not traced.  Every scope
+    must read one pixel crop run under one admitted pixel contract.
+    """
+
+    if not isinstance(refined_run_name, str) or not refined_run_name or "/" in refined_run_name:
+        raise EyeGeometryPixelTraceError("Refined run name must be one exact child name.")
+    archive = Path(archive_path).expanduser().resolve() if archive_path is not None else archive_path_of(root)
+    refined = _node(root, f"{REFINED_RUNS_PARENT}/{refined_run_name}")
+    if not _is_group(refined):
+        raise EyeGeometryPixelTraceError(f"Refined run {refined_run_name!r} does not exist.")
+    refined_keys = np.asarray(refined["instance_key"][:], dtype=np.uint64).reshape(-1)
+    row_count = int(refined_keys.size)
+    candidates, refined_workers = _candidates(root, archive, refined, row_count)
+    _require_tiled([(c.row_start, c.row_stop) for c in candidates], 0, row_count)
+    sources = [part for candidate in candidates for part in _resolve_candidate(root, archive, candidate)]
+    _require_tiled([(s.row_start, s.row_stop) for s in sources], 0, row_count)
+    if refined_workers is not None:
+        _cross_check_refined_workers(sources, refined_workers)
+
+    crops: dict[str, tuple[Any, np.ndarray, np.ndarray]] = {}
+    contract_names: set[str] = set()
+    scopes: list[PixelDigestScope] = []
+    pixel_rows: list[np.ndarray] = []
+    for index, source in enumerate(sources):
+        pixel_crop, geometry_crop, mask = _scope_crops(root, source)
+        if pixel_crop not in crops:
+            group = _node(root, f"crop_runs/{pixel_crop}")
+            if not _is_group(group):
+                raise EyeGeometryPixelTraceError(f"Pixel crop run {pixel_crop!r} is absent.")
+            keys = np.asarray(group["instance_key"][:], dtype=np.uint64)
+            order = np.argsort(keys, kind="stable")
+            sorted_keys = keys[order]
+            if sorted_keys.size and np.any(sorted_keys[1:] == sorted_keys[:-1]):
+                raise EyeGeometryPixelTraceError(f"Pixel crop run {pixel_crop!r} instance keys are not unique.")
+            crops[pixel_crop] = (group, sorted_keys, order)
+        group, sorted_keys, order = crops[pixel_crop]
+        try:
+            required = authoritative_crop_roi_pixel_contract(group, run_id=pixel_crop)
+        except ValueError as exc:
+            raise EyeGeometryPixelTraceError(f"Pixel crop run {pixel_crop!r}: {exc}") from exc
+        contract_name = None if required is None else required.get("name")
+        pixels = source.payload.get("pixels") if isinstance(source.payload.get("pixels"), Mapping) else {}
+        contract = pixels.get("pixel_contract")
+        recorded_contract = (
+            contract.get("name") if isinstance(contract, Mapping) and contract.get("name") is not None
+            else _attrs(mask).get("source_roi_pixel_contract_name")
+        )
+        # A mask run that predates contract recording inherits its crop's
+        # authority; a recorded contract must equal it.
+        if contract_name not in ADMITTED_PIXEL_CONTRACT_NAMES or (
+            recorded_contract is not None and recorded_contract != contract_name
+        ):
+            raise EyeGeometryPixelTraceError(
+                f"Mask run {source.mask_run_path!r} pixel contract {recorded_contract!r} and crop "
+                f"{pixel_crop!r} authority {contract_name!r} are not one admitted contract."
+            )
+        contract_names.add(str(contract_name))
+        interval_keys = refined_keys[source.row_start : source.row_stop]
+        positions = np.searchsorted(sorted_keys, interval_keys)
+        if np.any(positions >= sorted_keys.size) or not np.array_equal(sorted_keys[positions], interval_keys):
+            raise EyeGeometryPixelTraceError(
+                f"Pixel crop {pixel_crop!r} lacks rows of refined interval [{source.row_start}, {source.row_stop})."
+            )
+        rows = np.asarray(order[positions], dtype=np.int64)
+        detail = _trace_detail(mask, source, interval_keys, rows, pixel_crop, geometry_crop)
+        scopes.append(
+            PixelDigestScope(
+                index=index,
+                row_start=source.row_start,
+                row_stop=source.row_stop,
+                mask_run_path=source.mask_run_path,
+                mask_row_start=source.mask_row_start,
+                mask_row_stop=source.mask_row_stop,
+                recorded_pixels_sha256=source.recorded if detail is None else None,
+                traced=detail is None,
+                trace=source.trace,
+                trace_detail=detail,
+                digest_evidence=source.evidence,
+                source_run_path=source.source_run_path,
+                pixel_crop_run=pixel_crop,
+                geometry_crop_run=geometry_crop,
+            )
+        )
+        pixel_rows.append(rows)
+    if len(crops) != 1 or len(contract_names) != 1:
+        raise EyeGeometryPixelTraceError(
+            "Digest scopes read pixels from more than one crop run or pixel contract; "
+            "the pixel binding carries exactly one of each."
+        )
+    pixel_crop = next(iter(crops))
+    return PixelDigestTrace(
+        refined_run_name=refined_run_name,
+        row_count=row_count,
+        scopes=tuple(scopes),
+        pixel_crop_run=pixel_crop,
+        pixel_contract_name=next(iter(contract_names)),
+        pixel_crop_group=crops[pixel_crop][0],
+        pixel_rows=np.concatenate(pixel_rows) if pixel_rows else np.zeros(0, np.int64),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Binding record builders (used by the producer, the fixture and the validator)
 # ---------------------------------------------------------------------------
 
@@ -471,13 +1106,21 @@ def build_pixel_source_binding(
     crop_run_reference: Mapping[str, Any],
     comparisons: Sequence[Mapping[str, Any]],
     unverified_reason: str | None = None,
+    decode_backend: str | None = None,
 ) -> dict[str, Any]:
     """Bind the consumed pixels to the mask run(s)' recorded pixel digest(s).
 
     Each comparison is ``{row_start, row_stop, mask_run_path,
     mask_run_recorded_pixels_sha256 (or None), consumed_pixels_sha256}`` in
-    eye-geometry row space.  ``pixels_verified`` is derived: every recorded
-    digest present and equal to the consumed digest.  A mismatch is refused.
+    eye-geometry row space; the comparisons are exactly the digest scopes of
+    :func:`trace_pixel_digest_scopes`.  ``pixels_verified`` is derived: every
+    recorded digest present and equal to the consumed digest.  A mismatch is
+    refused.
+
+    ``crop_run_reference`` is the reference (``build_crop_run_reference``) of
+    the crop run whose PIXELS were read, which for a geometry-rebased or
+    hybrid recording is the pixel crop run, not the refined run's geometry
+    crop.  ``decode_backend`` is one of :data:`PIXEL_DECODE_BACKENDS`.
     """
 
     rows = [
@@ -496,6 +1139,10 @@ def build_pixel_source_binding(
             raise ValueError(
                 "Consumed pixels differ from the mask run's recorded digest; refusing."
             )
+    if decode_backend not in PIXEL_DECODE_BACKENDS:
+        raise ValueError(
+            f"decode_backend must be one of {sorted(PIXEL_DECODE_BACKENDS)}, got {decode_backend!r}."
+        )
     verified = bool(rows) and all(
         item["mask_run_recorded_pixels_sha256"] is not None for item in rows
     )
@@ -511,6 +1158,7 @@ def build_pixel_source_binding(
         "pixel_contract_name": str(pixel_contract_name),
         "value_mapping": PIXEL_VALUE_MAPPING,
         "crop_run_reference": dict(crop_run_reference),
+        "decode_backend": str(decode_backend),
         "digest_grammar": PIXEL_DIGEST_GRAMMAR,
         "comparisons": rows,
         "pixels_verified": verified,
@@ -518,11 +1166,14 @@ def build_pixel_source_binding(
     }
 
 
-def build_row_identity_binding(run: Any, root: Any) -> dict[str, Any]:
-    """Digest the carried row arrays and reference the refined frame offsets."""
+def build_row_identity_binding(run: Any, root: Any, *, source_root: Any | None = None) -> dict[str, Any]:
+    """Digest the carried row arrays and reference the refined frame offsets.
+
+    The refined run is read from ``source_root`` (default ``root``).
+    """
 
     refined_name = _attrs(run).get("source_refined_subject_masks_run")
-    refined = _get(root, f"refined_subject_masks_runs/{refined_name}")
+    refined = _get(root if source_root is None else source_root, f"refined_subject_masks_runs/{refined_name}")
     offsets = _get(refined, "frame_row_offsets") if _is_group(refined) else None
     return {
         "schema_id": EYE_GEOMETRY_ROW_IDENTITY_SCHEMA_ID,
@@ -777,12 +1428,14 @@ def seal_eye_geometry_run(
     scientific_identity: Mapping[str, Any],
     execution: Mapping[str, Any],
     run_provenance: Mapping[str, Any],
+    source_root: Any | None = None,
 ) -> str:
     """Stamp identity, execution and manifest, validate, then mark complete.
 
     The run stays selector-ineligible; no parent selector is touched.  Returns
     the manifest digest.  Raises :class:`EyeGeometryRunContractError` and
-    leaves the run ``running`` when validation fails.
+    leaves the run ``running`` when validation fails.  ``source_root``
+    (default ``root``) is the recording archive the run's sources live in.
     """
 
     run = root[eye_geometry_run_path(run_name)]
@@ -795,7 +1448,7 @@ def seal_eye_geometry_run(
     _stamp_record(run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, scientific_identity)
     _stamp_record(run, EYE_GEOMETRY_EXECUTION_ATTR, execution)
     digest = stamp_eye_geometry_run_manifest(run)
-    issues = validate_eye_geometry_run(root, run_name, require_complete=False)
+    issues = validate_eye_geometry_run(root, run_name, require_complete=False, source_root=source_root)
     if issues:
         raise EyeGeometryRunContractError(issues)
     mark_run_complete(
@@ -881,6 +1534,7 @@ _PIXEL_KEYS = frozenset(
         "pixel_contract_name",
         "value_mapping",
         "crop_run_reference",
+        "decode_backend",
         "digest_grammar",
         "comparisons",
         "pixels_verified",
@@ -1104,6 +1758,15 @@ def _check_refined(root: Any, run: Any, binding: Any, issues: list) -> None:
 
 
 def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_binding: Any, issues: list) -> bool | None:
+    """Check the pixel binding against the digest scopes re-traced from ``root``.
+
+    ``root`` is the source archive (refined run, mask runs, crop runs).  The
+    comparisons must be exactly the scopes of :func:`trace_pixel_digest_scopes`
+    (intervals, mask runs and the recorded digests the trace finds), the
+    unverified reason must be the one the trace implies, and the crop run
+    reference and pixel contract must be those of the pixel crop run.
+    """
+
     path = "identity.pixel_source"
     if not isinstance(binding, Mapping) or set(binding) != _PIXEL_KEYS:
         issues.append(_issue("pixel_binding_invalid", path, "Pixel binding fields are not exact."))
@@ -1115,6 +1778,7 @@ def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_bindin
         or binding.get("pixel_contract_name") not in ADMITTED_PIXEL_CONTRACT_NAMES
         or binding.get("value_mapping") != PIXEL_VALUE_MAPPING
         or binding.get("digest_grammar") != PIXEL_DIGEST_GRAMMAR
+        or binding.get("decode_backend") not in PIXEL_DECODE_BACKENDS
         or not isinstance(crop_ref, Mapping)
         or crop_ref.get("schema_id") != CROP_RUN_REFERENCE_SCHEMA_ID
         or not isinstance(crop_ref.get("run_id"), str)
@@ -1152,23 +1816,6 @@ def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_bindin
             any_missing = True
         elif recorded != consumed:
             issues.append(_issue("pixel_digest_mismatch", where, "Consumed pixels differ from the mask run's."))
-        mask_run = _get(root, str(item["mask_run_path"]))
-        if not _is_group(mask_run):
-            issues.append(_issue("pixel_mask_run_missing", where, f"{item['mask_run_path']!r} is absent."))
-            continue
-        try:
-            persisted = mask_run_recorded_pixels_sha256(mask_run)
-        except ValueError as exc:
-            issues.append(_issue("pixel_mask_digest_mismatch", where, str(exc)))
-            continue
-        scope_untraced = (
-            recorded is None
-            and binding.get("unverified_reason") == UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED
-        )
-        if persisted != recorded and not scope_untraced:
-            issues.append(
-                _issue("pixel_mask_digest_mismatch", where, "Recorded digest differs from the mask run's own.")
-            )
     if verified and (any_missing or binding.get("unverified_reason") is not None):
         issues.append(
             _issue("pixels_verified_without_digests", path, "pixels_verified needs every recorded digest.")
@@ -1180,20 +1827,69 @@ def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_bindin
             issues.append(
                 _issue("unverified_reason_invalid", path, "All digests are present; the binding is verifiable.")
             )
-    if len(comparisons) == 1 and isinstance(refined_binding, Mapping):
-        refined = _get(root, str(refined_binding.get("run_path")))
-        identity = _attrs(refined).get(REFINED_SUBJECT_MASK_SCIENTIFIC_IDENTITY_ATTR)
-        payload = identity.get("payload") if isinstance(identity, Mapping) else None
-        pixels = payload.get("pixels") if isinstance(payload, Mapping) else None
-        source = pixels.get("source_input_binding") if isinstance(pixels, Mapping) else None
-        if isinstance(source, Mapping) and source.get("run_path") != comparisons[0]["mask_run_path"]:
+    refined_name = refined_binding.get("run_name") if isinstance(refined_binding, Mapping) else None
+    if not isinstance(refined_name, str):
+        return verified
+    try:
+        trace = trace_pixel_digest_scopes(root, refined_name)
+    except EyeGeometryPixelTraceError as exc:
+        code = "pixel_mask_run_missing" if "is absent" in str(exc) else "pixel_trace_invalid"
+        issues.append(_issue(code, path, str(exc)))
+        return verified
+    expected = [scope.comparison_fields() for scope in trace.scopes]
+    observed = [
+        (item["row_start"], item["row_stop"], item["mask_run_path"], item["mask_run_recorded_pixels_sha256"])
+        for item in comparisons
+    ]
+    if [item[:3] for item in observed] != [item[:3] for item in expected]:
+        issues.append(
+            _issue(
+                "pixel_scope_mismatch",
+                f"{path}.comparisons",
+                "Comparisons are not the digest scopes traced from the refined run "
+                f"({[item[:3] for item in expected]}).",
+            )
+        )
+    else:
+        for index, (seen, wanted) in enumerate(zip(observed, expected)):
+            if seen[3] != wanted[3]:
+                issues.append(
+                    _issue(
+                        "pixel_mask_digest_mismatch",
+                        f"{path}.comparisons[{index}]",
+                        "Recorded digest differs from the traced evidence "
+                        f"({trace.scopes[index].digest_evidence}).",
+                    )
+                )
+    if binding.get("unverified_reason") != trace.unverified_reason:
+        issues.append(
+            _issue(
+                "unverified_reason_mismatch",
+                f"{path}.unverified_reason",
+                f"The traced scopes imply {trace.unverified_reason!r}.",
+            )
+        )
+    if binding.get("pixel_contract_name") != trace.pixel_contract_name:
+        issues.append(
+            _issue("pixel_contract_mismatch", f"{path}.pixel_contract_name", f"Expected {trace.pixel_contract_name!r}.")
+        )
+    try:
+        reference = trace.crop_run_reference()
+    except ValueError as exc:
+        issues.append(_issue("pixel_crop_reference_mismatch", f"{path}.crop_run_reference", str(exc)))
+    else:
+        if dict(crop_ref) != reference:
             issues.append(
-                _issue("pixel_mask_run_not_refined_source", path, "The mask run is not the refined run's source.")
+                _issue(
+                    "pixel_crop_reference_mismatch",
+                    f"{path}.crop_run_reference",
+                    f"Not the reference of the pixel crop run {trace.pixel_crop_run!r}.",
+                )
             )
     return verified
 
 
-def _check_identity(root: Any, run: Any, row_count: int | None, issues: list) -> tuple[Mapping[str, Any] | None, DarknessWeightedEyeGeometryRecipe | None]:
+def _check_identity(source_root: Any, run: Any, row_count: int | None, issues: list) -> tuple[Mapping[str, Any] | None, DarknessWeightedEyeGeometryRecipe | None]:
     identity = _check_record_digest(
         run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, issues, "scientific_identity_digest_mismatch"
     )
@@ -1209,8 +1905,10 @@ def _check_identity(root: Any, run: Any, row_count: int | None, issues: list) ->
         issues.append(_issue("scientific_identity_invalid", EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, "Header or fields differ."))
         return None, None
     recipe = _check_recipe(identity, issues)
-    _check_refined(root, run, identity.get("refined_source"), issues)
-    verified = _check_pixels(root, identity.get("pixel_source"), row_count, identity.get("refined_source"), issues)
+    _check_refined(source_root, run, identity.get("refined_source"), issues)
+    verified = _check_pixels(
+        source_root, identity.get("pixel_source"), row_count, identity.get("refined_source"), issues
+    )
     expected_status = (
         None
         if verified is None
@@ -1248,7 +1946,7 @@ def _check_identity(root: Any, run: Any, row_count: int | None, issues: list) ->
     return identity, recipe
 
 
-def _check_row_identity(root: Any, run: Any, identity: Mapping[str, Any] | None, issues: list) -> None:
+def _check_row_identity(source_root: Any, run: Any, identity: Mapping[str, Any] | None, issues: list) -> None:
     try:
         contract = validate_stamped_row_identity(run, run["instance_key"], verify_values=True)
     except (RowIdentityContractError, KeyError, ValueError) as exc:
@@ -1260,7 +1958,7 @@ def _check_row_identity(root: Any, run: Any, identity: Mapping[str, Any] | None,
         return
     binding = identity.get("row_identity")
     try:
-        expected = build_row_identity_binding(run, root)
+        expected = build_row_identity_binding(run, source_root)
     except Exception as exc:  # unreadable carried arrays are reported by inventory checks
         issues.append(_issue("row_identity_invalid", "identity.row_identity", str(exc)))
         return
@@ -1272,7 +1970,7 @@ def _check_row_identity(root: Any, run: Any, identity: Mapping[str, Any] | None,
         issues.append(
             _issue("row_array_digest_mismatch", "identity.row_identity", "Carried row arrays or refined offsets differ.")
         )
-    refined = _get(root, f"refined_subject_masks_runs/{_attrs(run).get('source_refined_subject_masks_run')}")
+    refined = _get(source_root, f"refined_subject_masks_runs/{_attrs(run).get('source_refined_subject_masks_run')}")
     if _is_group(refined):
         for spec in _ROW_ARRAYS:
             node = _get(refined, spec.relative_path)
@@ -1367,20 +2065,31 @@ def _check_values(run: Any, recipe: DarknessWeightedEyeGeometryRecipe | None, ro
 
 
 def validate_eye_geometry_run(
-    root: Any, run_name: str, *, require_complete: bool = True
+    root: Any,
+    run_name: str,
+    *,
+    require_complete: bool = True,
+    source_root: Any | None = None,
 ) -> tuple[EyeGeometryRunIssue, ...]:
     """Validate one persisted run; returns issues (empty when the run is valid).
+
+    ``root`` holds ``analysis/eye_geometry_runs/<run_name>``.  ``source_root``
+    (default ``root``) is the recording archive holding the refined run, the
+    mask runs, the crop runs and their receipts; a run written to a standalone
+    output store validates with ``root=output, source_root=recording``.
 
     Checks: completion and selector ineligibility; closed group, array and attr
     inventories; dtypes, shapes, fill values and the owner layout; record
     digests (scientific identity, execution, manifest) reproduce; the recipe is
     registered and its digest/record match; the refined binding matches the
-    persisted refined run; the pixel binding is consistent with the mask
-    run(s); the row identity contract and carried arrays; reasons decode;
-    params are NaN exactly where success is False.  Reads are row blocks of
-    one shard, except whole-array content digests.
+    persisted refined run; the pixel binding names exactly the digest scopes
+    traced from the refined run (:func:`trace_pixel_digest_scopes`), the pixel
+    crop run's reference and contract; the row identity contract and carried
+    arrays; reasons decode; params are NaN exactly where success is False.
+    Reads are row blocks of one shard, except whole-array content digests.
     """
 
+    source = root if source_root is None else source_root
     issues: list[EyeGeometryRunIssue] = []
     if not is_valid_eye_geometry_run_name(run_name):
         return (_issue("run_name_invalid", str(run_name), "Run name is not canonical."),)
@@ -1394,18 +2103,18 @@ def validate_eye_geometry_run(
         issues.append(_issue("row_count_invalid", "instance_key", "instance_key must be a nonempty 1-D array."))
         row_count = None
     inventory_ok = _check_inventory(run, row_count, issues)
-    identity, recipe = _check_identity(root, run, row_count, issues)
+    identity, recipe = _check_identity(source, run, row_count, issues)
     _check_component_attrs(run, recipe, issues)
     _check_execution(run, issues)
     if inventory_ok and row_count is not None:
-        _check_row_identity(root, run, identity, issues)
+        _check_row_identity(source, run, identity, issues)
         _check_manifest(run, issues)
         _check_values(run, recipe, row_count, issues)
     return tuple(issues)
 
 
-def require_valid_eye_geometry_run(root: Any, run_name: str) -> None:
-    issues = validate_eye_geometry_run(root, run_name)
+def require_valid_eye_geometry_run(root: Any, run_name: str, *, source_root: Any | None = None) -> None:
+    issues = validate_eye_geometry_run(root, run_name, source_root=source_root)
     if issues:
         raise EyeGeometryRunContractError(issues)
 
@@ -1431,6 +2140,7 @@ _AUTHORITY_KEYS = frozenset(
         "candidate_status",
         "ellipse_descriptor",
         "source_contract_attrs",
+        "component_attrs",
         "allowed_arrays",
         "closed_array_inventory",
         "normal_reader_authority",
@@ -1450,12 +2160,24 @@ _AUTHORITY_SOURCE_CONTRACT_ATTRS = (
     EYE_GEOMETRY_CANDIDATE_STATUS_ATTR,
     EYE_GEOMETRY_MANIFEST_ATTR + _DIGEST_SUFFIX,
 )
+_AUTHORITY_ARRAY_ENTRY_KEYS = frozenset(
+    {"array_ref", "relative_ref", "dtype", "shape", "content_sha256", "canonicalization"}
+)
 
 
-def build_eye_geometry_run_authority(root: Any, run_name: str) -> dict[str, Any]:
-    """Return the self-digested record a consumer seals; refuses an invalid run."""
+def build_eye_geometry_run_authority(
+    root: Any, run_name: str, *, source_root: Any | None = None
+) -> dict[str, Any]:
+    """Return the self-digested record a consumer seals; refuses an invalid run.
 
-    require_valid_eye_geometry_run(root, run_name)
+    The record seals the run manifest and scientific identity digests, the
+    consumer-facing run attrs, every per-eye component group attr
+    (``component_attrs``) and the content digests of the arrays a consumer
+    reads (``allowed_arrays``).  ``source_root`` as for
+    :func:`validate_eye_geometry_run`.
+    """
+
+    require_valid_eye_geometry_run(root, run_name, source_root=source_root)
     run_path = eye_geometry_run_path(run_name)
     run = root[run_path]
     attrs = _attrs(run)
@@ -1492,6 +2214,10 @@ def build_eye_geometry_run_authority(root: Any, run_name: str) -> dict[str, Any]
         "candidate_status": attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR],
         "ellipse_descriptor": dict(EYE_GEOMETRY_ELLIPSE_DESCRIPTOR),
         "source_contract_attrs": {name: attrs[name] for name in _AUTHORITY_SOURCE_CONTRACT_ATTRS},
+        "component_attrs": {
+            component: _attrs(run[f"components/{component}"])
+            for component in EYE_GEOMETRY_COMPONENT_ORDER
+        },
         "allowed_arrays": {
             path: dict(manifest["arrays"][path]) for path in EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS
         },
@@ -1502,9 +2228,14 @@ def build_eye_geometry_run_authority(root: Any, run_name: str) -> dict[str, Any]
 
 
 def validate_eye_geometry_run_authority(
-    record: Any, *, root: Any | None = None
+    record: Any, *, root: Any | None = None, source_root: Any | None = None
 ) -> tuple[EyeGeometryRunIssue, ...]:
-    """Validate an authority record; with ``root``, also require it is current."""
+    """Validate an authority record; with ``root``, also require it is current.
+
+    The current check rebuilds the record, which runs the full validator
+    (every array is read once and the pixel digest scopes are re-traced from
+    ``source_root``, default ``root``).
+    """
 
     issues: list[EyeGeometryRunIssue] = []
     if not isinstance(record, Mapping) or set(record) != _AUTHORITY_KEYS:
@@ -1522,9 +2253,35 @@ def validate_eye_geometry_run_authority(
         or set(record["allowed_arrays"]) != set(EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS)
     ):
         issues.append(_issue("authority_invalid", "$", "Authority header or array set differs."))
+    if not issues:
+        recipe_block = record.get("recipe")
+        try:
+            recipe = registered_eye_geometry_recipe(
+                recipe_block.get("recipe_id") if isinstance(recipe_block, Mapping) else None
+            )
+        except ValueError:
+            recipe = None
+        components = record.get("component_attrs")
+        if (
+            recipe is None
+            or recipe_block.get("recipe_sha256") != recipe.digest
+            or not isinstance(components, Mapping)
+            or set(components) != set(EYE_GEOMETRY_COMPONENT_ORDER)
+            or any(
+                dict(components[name]) != _component_attrs(name, recipe)
+                if isinstance(components[name], Mapping)
+                else True
+                for name in EYE_GEOMETRY_COMPONENT_ORDER
+            )
+        ):
+            issues.append(
+                _issue("authority_invalid", "component_attrs", "Component attrs are not the recipe's.")
+            )
     if root is not None and not issues:
         try:
-            current = build_eye_geometry_run_authority(root, record["source_eye_geometry_run"])
+            current = build_eye_geometry_run_authority(
+                root, record["source_eye_geometry_run"], source_root=source_root
+            )
         except (EyeGeometryRunContractError, KeyError, ValueError) as exc:
             issues.append(_issue("authority_source_invalid", "source_eye_geometry_run", str(exc)))
         else:
@@ -1532,3 +2289,113 @@ def validate_eye_geometry_run_authority(
                 issues.append(_issue("authority_stale", "$", "The persisted run no longer matches."))
     return tuple(issues)
 
+
+def _subset_descendant_array_paths(group: Any, prefix: str = "") -> list[str]:
+    paths = [f"{prefix}{name}" for name in sorted(group.array_keys())]
+    for name in sorted(group.group_keys()):
+        paths.extend(_subset_descendant_array_paths(group[name], f"{prefix}{name}/"))
+    return paths
+
+
+def validate_eye_geometry_run_authority_against_subset(
+    record: Any, run_group: Any, *, run_name: str, verify_payload: bool
+) -> tuple[EyeGeometryRunIssue, ...]:
+    """Validate a sealed authority against a staged subset of the run.
+
+    A consumer that stages only the authority's ``allowed_arrays`` (plus the
+    ancestor group metadata) checks, in order, and stops at the first failing
+    step: the record itself (:func:`validate_eye_geometry_run_authority`
+    without ``root``); that it names ``run_name``; the run attrs it seals
+    (complete, selector-ineligible) and every component group's attrs; the
+    closed array inventory; each array's ``array_ref``, dtype, shape and
+    canonicalization; and, with ``verify_payload``, each array's content
+    digest.  It reads no refined, mask or pixel source: that is the full
+    validator's job when the record was sealed.
+    """
+
+    if type(verify_payload) is not bool:
+        raise ValueError("verify_payload must be an exact bool.")
+    issues = validate_eye_geometry_run_authority(record)
+    if issues:
+        return issues
+    run_path = eye_geometry_run_path(run_name)
+    if (
+        record.get("source_eye_geometry_run") != run_name
+        or record.get("source_eye_geometry_run_ref") != f"/{run_path}"
+    ):
+        return (_issue("subset_run_mismatch", "$", "Staged eye-geometry run authority names a different run."),)
+    sealed = record["source_contract_attrs"]
+    group_attrs = _attrs(run_group)
+    if (
+        not isinstance(sealed, Mapping)
+        or sealed.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE
+        or sealed.get("stage_selector_eligible") is not False
+        or {name: group_attrs.get(name) for name in sealed} != dict(sealed)
+    ):
+        return (
+            _issue(
+                "subset_attrs_mismatch",
+                "source_contract_attrs",
+                "Staged eye-geometry run attrs differ from its authority, or the run is "
+                "not a complete selector-ineligible candidate.",
+            ),
+        )
+    for component in EYE_GEOMETRY_COMPONENT_ORDER:
+        node = _get(run_group, f"components/{component}")
+        if not _is_group(node) or _attrs(node) != dict(record["component_attrs"][component]):
+            return (
+                _issue(
+                    "subset_attrs_mismatch",
+                    f"components/{component}",
+                    "Staged eye-geometry run attrs differ from its authority "
+                    f"(component {component!r}).",
+                ),
+            )
+    allowed = record["allowed_arrays"]
+    observed = set(_subset_descendant_array_paths(run_group))
+    if observed != set(allowed):
+        return (
+            _issue(
+                "subset_inventory_mismatch",
+                "allowed_arrays",
+                "Staged eye-geometry subset has a noncanonical array inventory: "
+                f"missing={sorted(set(allowed) - observed)!r}, "
+                f"extra={sorted(observed - set(allowed))!r}.",
+            ),
+        )
+    row_count = record.get("row_count")
+    for relative_ref in EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS:
+        declared = allowed[relative_ref]
+        node = _get(run_group, relative_ref)
+        shape = declared.get("shape") if isinstance(declared, Mapping) else None
+        if (
+            not _is_array(node)
+            or not isinstance(declared, Mapping)
+            or set(declared) != _AUTHORITY_ARRAY_ENTRY_KEYS
+            or declared.get("array_ref") != f"/{run_path}/{relative_ref}"
+            or declared.get("relative_ref") != relative_ref
+            or declared.get("canonicalization") != ARRAY_PAYLOAD_CANONICALIZATION
+            or not isinstance(shape, list)
+            or not shape
+            or shape[0] != row_count
+            or declared.get("dtype") != np.dtype(node.dtype).str
+            or shape != [int(value) for value in node.shape]
+            or not _is_sha256(declared.get("content_sha256"))
+        ):
+            return (
+                _issue(
+                    "subset_array_metadata_mismatch",
+                    relative_ref,
+                    f"Staged eye-geometry metadata for {relative_ref!r} differs from its authority.",
+                ),
+            )
+        if verify_payload and array_payload_sha256(node) != declared["content_sha256"]:
+            return (
+                _issue(
+                    "subset_array_payload_mismatch",
+                    relative_ref,
+                    f"Staged eye-geometry array {relative_ref!r} differs from its "
+                    "authority's allowed_arrays content digest.",
+                ),
+            )
+    return ()

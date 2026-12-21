@@ -723,3 +723,215 @@ def test_reader_never_opens_a_gpu_decoder(tmp_path: Path, monkeypatch) -> None:
     with store.open() as reader:
         _serve_all(reader)
         assert reader.result().unverified_reason is None
+
+
+# ---------------------------------------------------------------------------
+# Receipt-worker digest evidence, bundle raw-core member, contract agreement
+# ---------------------------------------------------------------------------
+
+
+def _assembled_raw(store: Store, path: str = "subject_mask_runs/assembled") -> Any:
+    """An assembled raw run: all rows, no identity or digest, per-shard receipt workers."""
+
+    raw = store.root.require_group(path)
+    raw.create_array("instance_key", data=store.keys)
+    raw.create_array("source_crop_row_ids", data=np.arange(store.keys.size, dtype=np.int64))
+    workers = [
+        {
+            "global_row_interval": {"start_row": lo, "stop_row": hi},
+            "run_path": shard_path,
+            "scientific_identity": dict(store.root[shard_path].attrs["subject_mask_scientific_identity"]),
+        }
+        for (lo, hi), shard_path in zip(store.shard_bounds, store.shard_paths)
+    ]
+    _bind_receipt(store.path, raw, path, workers)
+    return raw
+
+
+def _drop_shards(store: Store) -> None:
+    for shard_path in store.shard_paths:
+        del store.root[shard_path]
+
+
+def _contract_trace(store: Store):
+    from fisheye.shared.eye_geometry_run_contract import trace_pixel_digest_scopes
+
+    return trace_pixel_digest_scopes(store.root, REFINED, archive_path=store.path)
+
+
+def test_assembled_raw_run_names_itself_when_its_inference_runs_are_absent(tmp_path: Path) -> None:
+    # Request (a): the per-shard digest is read from the receipt worker whose
+    # global_row_interval is the comparison's interval.
+    from fisheye.shared.eye_geometry_run_contract import DIGEST_EVIDENCE_RECEIPT_WORKER
+
+    store = build_store(tmp_path, shard_sizes=(10, 8))
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    _assembled_raw(store)
+    del refined.attrs["run_manifest"]
+    refined.attrs["source_subject_mask_run"] = "assembled"
+    _drop_shards(store)
+    with store.open() as reader:
+        assert {s.trace for s in reader.scopes} == {TRACE_RAW_RECEIPT_WORKERS}
+        assert [s.mask_run_path for s in reader.scopes] == ["subject_mask_runs/assembled"] * 2
+        assert [(s.mask_row_start, s.mask_row_stop) for s in reader.scopes] == store.shard_bounds
+        assert {s.digest_evidence for s in reader.scopes} == {DIGEST_EVIDENCE_RECEIPT_WORKER}
+        assert reader.scopes == _contract_trace(store).scopes
+        _serve_all(reader)
+        result = reader.result()
+    assert result.unverified_reason is None
+    assert [c["mask_run_recorded_pixels_sha256"] for c in result.comparisons] == [
+        _sha(store.pixels[lo:hi]) for lo, hi in store.shard_bounds
+    ]
+
+
+def test_receipt_worker_digest_that_disagrees_with_a_present_shard_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(10, 8))
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    _assembled_raw(store)
+    del refined.attrs["run_manifest"]
+    refined.attrs["source_subject_mask_run"] = "assembled"
+    store.root[store.shard_paths[1]].attrs["source_roi_pixels_sha256"] = "0" * 64
+    with pytest.raises(EyeGeometryPixelSourceError, match="inconsistent|differs from the receipt worker"):
+        store.open()
+
+
+def _bundle_like_refined(store: Store) -> None:
+    """Refined run without identity: core manifest binds raw_core + receipt workers."""
+
+    raw = _assembled_raw(store, "subject_mask_runs/raw_member")
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    manifest = dict(refined.attrs["run_manifest"])
+    payload = dict(manifest["payload"])
+    payload["coordinate_dependencies"] = {
+        "document": {
+            "raw_core": {
+                "run_id": "raw_member",
+                "manifest_payload_digest": raw.attrs["run_manifest"]["payload_digest"],
+            }
+        }
+    }
+    refined.attrs["run_manifest"] = {"payload": payload, "payload_digest": canonical_json_sha256(payload)}
+
+
+def test_bundle_refined_run_traces_through_its_raw_core_member(tmp_path: Path) -> None:
+    # Bundle gap: inference shard runs live outside the recording archive; the
+    # refined core manifest's raw_core member carries their digests.
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    _bundle_like_refined(store)
+    _drop_shards(store)
+    with store.open() as reader:
+        assert [s.mask_run_path for s in reader.scopes] == ["subject_mask_runs/raw_member"] * 3
+        assert [s.source_run_path for s in reader.scopes] == store.shard_paths
+        assert reader.scopes == _contract_trace(store).scopes
+        assert {s.trace for s in reader.scopes} == {TRACE_RAW_RECEIPT_WORKERS}
+        _serve_all(reader)
+        assert reader.result().unverified_reason is None
+
+
+def test_bundle_refined_workers_must_name_the_raw_members_inference_runs(tmp_path: Path) -> None:
+    # Request (b): with several comparisons each one is checked against the
+    # refined run's own receipt worker (interval and source_input_binding).
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    _bundle_like_refined(store)
+    raw = store.root["subject_mask_runs/raw_member"]
+    workers = [
+        {
+            "global_row_interval": {"start_row": lo, "stop_row": hi},
+            "run_path": path,
+            "scientific_identity": dict(store.root[path].attrs["subject_mask_scientific_identity"]),
+        }
+        for (lo, hi), path in zip(store.shard_bounds, [store.shard_paths[1], store.shard_paths[0], store.shard_paths[2]])
+    ]
+    _bind_receipt(store.path, raw, "subject_mask_runs/raw_member", workers)
+    _bundle_like_refined_rebind(store)
+    _drop_shards(store)
+    with pytest.raises(EyeGeometryPixelSourceError, match="Refined receipt worker"):
+        store.open()
+
+
+def _bundle_like_refined_rebind(store: Store) -> None:
+    refined = store.root[f"refined_subject_masks_runs/{REFINED}"]
+    payload = dict(refined.attrs["run_manifest"]["payload"])
+    payload["coordinate_dependencies"]["document"]["raw_core"]["manifest_payload_digest"] = store.root[
+        "subject_mask_runs/raw_member"
+    ].attrs["run_manifest"]["payload_digest"]
+    refined.attrs["run_manifest"] = {"payload": payload, "payload_digest": canonical_json_sha256(payload)}
+
+
+def test_raw_core_member_with_another_manifest_is_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    _bundle_like_refined(store)
+    raw = store.root["subject_mask_runs/raw_member"]
+    manifest = dict(raw.attrs["run_manifest"])
+    payload = {**manifest["payload"], "changed": True}
+    raw.attrs["run_manifest"] = {"payload": payload, "payload_digest": canonical_json_sha256(payload)}
+    with pytest.raises(EyeGeometryPixelSourceError, match="differs from the one the refined core manifest binds"):
+        store.open()
+
+
+# ---------------------------------------------------------------------------
+# The reader as the producer's pixel provider
+# ---------------------------------------------------------------------------
+
+
+def _context(store: Store):
+    from fisheye.shared.eye_geometry_pixel_provider import EyeGeometryPixelSourceContext
+
+    return EyeGeometryPixelSourceContext(
+        source_zarr_path=store.path,
+        refined_run_name=REFINED,
+        refined_run_path=f"refined_subject_masks_runs/{REFINED}",
+        subject_mask_bundle_id=None,
+        row_count=int(store.keys.size),
+        roi_shape_hw=(ROI_H, ROI_W),
+    )
+
+
+def test_reader_provider_serves_scopes_and_binding_inputs(tmp_path: Path) -> None:
+    from fisheye.shared.eye_geometry_pixel_provider import EyeGeometryPixelProvider
+    from fisheye.shared.eye_geometry_pixel_source import eye_geometry_pixel_reader_provider_factory
+    from fisheye.shared.eye_geometry_run_contract import DECODE_BACKEND_PYAV_CPU_LUMA
+
+    store = build_store(tmp_path, shard_sizes=(7, 6, 5))
+    provider = eye_geometry_pixel_reader_provider_factory(max_block_rows=4)(_context(store))
+    try:
+        assert isinstance(provider, EyeGeometryPixelProvider)
+        assert provider.comparison_row_ranges() == tuple(store.shard_bounds)
+        blocks = [provider.read_rows(lo, min(18, lo + 10)) for lo in range(0, 18, 10)]  # > max_block_rows
+        pixels = np.concatenate([b.pixels for b in blocks])
+        np.testing.assert_array_equal(pixels, store.pixels)
+        inputs = provider.pixel_binding_inputs()
+    finally:
+        provider.close()
+    assert inputs.decode_backend == DECODE_BACKEND_PYAV_CPU_LUMA
+    assert inputs.unverified_reason is None
+    assert [c["consumed_pixels_sha256"] for c in inputs.comparisons] == [
+        _sha(store.pixels[lo:hi]) for lo, hi in store.shard_bounds
+    ]
+
+
+def test_reader_provider_refuses_unservable_rows_with_count_and_reason(tmp_path: Path) -> None:
+    from fisheye.shared.eye_geometry_pixel_source import (
+        EyeGeometryPixelsUnavailableError,
+        eye_geometry_pixel_reader_provider_factory,
+    )
+
+    store = build_store(tmp_path)
+    store.supplemental_manifest.unlink()
+    with pytest.raises(EyeGeometryPixelsUnavailableError, match=r"18 of 18 rows .*pixel_source_open_failed"):
+        eye_geometry_pixel_reader_provider_factory()(_context(store))
+
+
+def test_reader_provider_uses_an_explicit_flat_cache(tmp_path: Path) -> None:
+    from fisheye.shared.eye_geometry_pixel_source import eye_geometry_pixel_reader_provider_factory
+    from fisheye.shared.eye_geometry_run_contract import DECODE_BACKEND_FLAT_ROI_CACHE
+
+    store = build_store(tmp_path, multi_shard=False)
+    cache = _main_cache(store, tmp_path)
+    provider = eye_geometry_pixel_reader_provider_factory(flat_roi_cache_manifests=[cache])(_context(store))
+    try:
+        assert provider.reader.pixel_source_kind == PIXEL_SOURCE_FLAT_ROI_CACHE
+        provider.read_rows(0, 18)
+        assert provider.pixel_binding_inputs().decode_backend == DECODE_BACKEND_FLAT_ROI_CACHE
+    finally:
+        provider.close()

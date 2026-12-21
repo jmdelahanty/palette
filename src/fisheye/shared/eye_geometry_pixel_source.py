@@ -12,12 +12,10 @@ the digest on the inference run (``subject_mask_scientific_identity`` payload
 inference run is one digest scope: a whole-recording work unit, or one clip
 shard of a clipped recording.  This reader:
 
-* traces each refined-run row interval to the inference run it came from
-  (the refined run's scientific identity ``source_input_binding``, else the
-  per-worker intervals of its receipt-bound source-validation receipt, else
-  the historical ``source_subject_mask_shard_run_paths`` /
-  ``source_subject_mask_run`` attrs) and proves the trace by exact
-  ``instance_key`` equality;
+* maps refined-run rows onto recorded digests with the eye-geometry
+  contract's :func:`~fisheye.shared.eye_geometry_run_contract.trace_pixel_digest_scopes`,
+  the same function the run validator re-runs, so the reader and the
+  validator agree on what counts as proof;
 * serves pixels only through Palette's sanctioned ``CropImageSource`` paths:
   a flat ROI cache bound to the pixel crop run (manifest, crop-run reference
   and payload SHA-256 verified), or the acquisition crop video read on CPU
@@ -43,12 +41,24 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import numpy as np
 
 from fisheye.shared.crop_image_source import CropImageSource
+from fisheye.shared.eye_geometry_pixel_provider import (
+    EyeGeometryPixelBindingInputs,
+    EyeGeometryPixelBlock,
+    EyeGeometryPixelSourceContext,
+)
 from fisheye.shared.eye_geometry_run_contract import (
-    ADMITTED_PIXEL_CONTRACT_NAMES,
-    UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED,
-    UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
+    DECODE_BACKEND_FLAT_ROI_CACHE,
+    DECODE_BACKEND_PYAV_CPU_LUMA,
+    TRACE_RAW_RECEIPT_WORKERS,
+    TRACE_REFINED_IDENTITY,
+    TRACE_REFINED_RAW_CORE_MEMBER,
+    TRACE_REFINED_RECEIPT_WORKERS,
+    TRACE_SHARD_RUN_PATHS_ATTR,
+    TRACE_SOURCE_RUN_ATTR,
+    EyeGeometryPixelTraceError,
+    PixelDigestScope,
     build_pixel_source_binding,
-    mask_run_recorded_pixels_sha256,
+    trace_pixel_digest_scopes,
 )
 from fisheye.shared.flat_roi_cache import (
     load_flat_roi_cache_manifest,
@@ -56,30 +66,20 @@ from fisheye.shared.flat_roi_cache import (
 )
 from fisheye.shared.hybrid_crop_provider import resolve_hybrid_crop_source_frame_shape
 from fisheye.shared.zarr.crop_consumer import (
-    authoritative_crop_roi_pixel_contract,
     build_crop_run_reference,
+    strict_crop_fixed_roi_shape,
     strict_crop_source_frame_shape,
 )
-from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_bundle_publication import (
     validate_subject_mask_bundle_manifest,
 )
 from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
-    read_persisted_subject_mask_core_source_receipt,
 )
+from fisheye.shared.zarr_io import open_zarr_root
 
 REFINED_RUNS_PARENT = "refined_subject_masks_runs"
 SUBJECT_MASK_BUNDLE_RUNS_PARENT = "subject_mask_bundle_runs"
-SCIENTIFIC_IDENTITY_ATTR = "subject_mask_scientific_identity"
-GEOMETRY_CROP_REBASE_ATTR = "source_geometry_crop_rebase"
-
-# How a digest scope was traced onto refined-run rows.
-TRACE_REFINED_IDENTITY = "refined_scientific_identity_source_input_binding_v1"
-TRACE_REFINED_RECEIPT_WORKERS = "refined_source_validation_receipt_worker_intervals_v1"
-TRACE_RAW_RECEIPT_WORKERS = "raw_source_validation_receipt_worker_intervals_v1"
-TRACE_SHARD_RUN_PATHS_ATTR = "refined_attr_source_subject_mask_shard_run_paths_v1"
-TRACE_SOURCE_RUN_ATTR = "refined_attr_source_subject_mask_run_v1"
 
 # Pixel source actually used for one pixel crop run.
 PIXEL_SOURCE_FLAT_ROI_CACHE = "flat_roi_cache"
@@ -241,25 +241,6 @@ def roi_in_frame_mask(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class PixelDigestScope:
-    """One recorded digest (one inference run) mapped onto refined rows."""
-
-    index: int
-    row_start: int
-    row_stop: int
-    mask_run_path: str
-    recorded_pixels_sha256: str | None
-    traced: bool
-    trace: str
-    trace_detail: str | None
-    pixel_crop_run: str
-
-    @property
-    def row_count(self) -> int:
-        return self.row_stop - self.row_start
-
-
 @dataclass
 class _PixelCrop:
     name: str
@@ -267,8 +248,6 @@ class _PixelCrop:
     roi_shape: tuple[int, int]
     frame_shape: tuple[int, int]
     origins: np.ndarray
-    sorted_keys: np.ndarray
-    key_order: np.ndarray
     source: CropImageSource | None = None
     source_kind: str = PIXEL_SOURCE_UNAVAILABLE
     unavailable_reason: str | None = None
@@ -306,6 +285,7 @@ class EyeGeometryPixelReaderResult:
     crop_run_reference: dict[str, Any]
     comparisons: tuple[dict[str, Any], ...]
     unverified_reason: str | None
+    decode_backend: str
 
 
 def _get(root: Any, path: str) -> Any:
@@ -317,84 +297,6 @@ def _get(root: Any, path: str) -> Any:
 
 def _is_group(node: Any) -> bool:
     return node is not None and hasattr(node, "attrs") and not hasattr(node, "dtype")
-
-
-def _identity_payload(value: Any, *, where: str) -> tuple[Mapping[str, Any], str]:
-    if not isinstance(value, Mapping):
-        raise EyeGeometryPixelSourceError(f"{where} lacks its scientific identity.")
-    payload = value.get("payload")
-    digest = value.get("digest")
-    if not isinstance(payload, Mapping) or canonical_json_sha256(payload) != digest:
-        raise EyeGeometryPixelSourceError(f"{where} scientific identity digest is invalid.")
-    return payload, str(digest)
-
-
-def _source_input_binding(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    pixels = payload.get("pixels")
-    binding = pixels.get("source_input_binding") if isinstance(pixels, Mapping) else None
-    if isinstance(binding, Mapping) and isinstance(binding.get("run_path"), str):
-        return binding
-    return None
-
-
-def _receipt_workers(root: Any, archive_path: Path, run_group: Any, *, where: str) -> list[Mapping[str, Any]] | None:
-    manifest = run_group.attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
-    if not isinstance(manifest, Mapping):
-        return None
-    payload = manifest.get("payload")
-    if not isinstance(payload, Mapping) or canonical_json_sha256(payload) != manifest.get("payload_digest"):
-        raise EyeGeometryPixelSourceError(f"{where} core run_manifest digest is invalid.")
-    source = payload.get("source")
-    if not isinstance(source, Mapping) or not isinstance(source.get("validation_receipt"), Mapping):
-        return None
-    try:
-        receipt = read_persisted_subject_mask_core_source_receipt(archive_path, manifest)
-    except (OSError, ValueError) as exc:
-        raise EyeGeometryPixelSourceError(f"{where} source receipt is unusable: {exc}") from exc
-    evidence = receipt["payload"].get("producer_evidence")
-    workers = evidence.get("workers") if isinstance(evidence, Mapping) else None
-    if not isinstance(workers, list) or not workers:
-        return None
-    return workers
-
-
-def _worker_candidates(workers: Sequence[Mapping[str, Any]], *, offset: int, refined: bool) -> list[tuple[int, int, str, str | None, str]]:
-    """Map receipt workers to (start, stop, mask_run_path, identity digest, trace)."""
-
-    candidates = []
-    for worker in workers:
-        interval = worker.get("global_row_interval")
-        if not isinstance(interval, Mapping):
-            raise EyeGeometryPixelSourceError("Receipt worker lacks global_row_interval.")
-        payload, digest = _identity_payload(worker.get("scientific_identity"), where="Receipt worker")
-        if refined:
-            binding = _source_input_binding(payload)
-            if binding is None:
-                raise EyeGeometryPixelSourceError("Refined receipt worker lacks source_input_binding.")
-            run_path, expected = str(binding["run_path"]), binding.get("scientific_identity_digest")
-            trace = TRACE_REFINED_RECEIPT_WORKERS
-        else:
-            run_path, expected, trace = str(worker.get("run_path") or ""), digest, TRACE_RAW_RECEIPT_WORKERS
-        candidates.append(
-            (
-                offset + int(interval["start_row"]),
-                offset + int(interval["stop_row"]),
-                run_path,
-                None if expected is None else str(expected),
-                trace,
-            )
-        )
-    return candidates
-
-
-def _require_tiled(candidates: Sequence[tuple[int, int, str, str | None, str]], start: int, stop: int) -> None:
-    cursor = start
-    for item in candidates:
-        if item[0] != cursor or item[1] <= item[0]:
-            raise EyeGeometryPixelSourceError("Digest scopes do not tile the refined rows in order.")
-        cursor = item[1]
-    if cursor != stop:
-        raise EyeGeometryPixelSourceError(f"Digest scopes end at row {cursor}, not {stop}.")
 
 
 def resolve_refined_run_from_bundle(root: Any, bundle_id: str) -> str:
@@ -441,9 +343,10 @@ class EyeGeometryPixelReader:
         row_count: int,
         roi_shape: tuple[int, int],
         scopes: Sequence[PixelDigestScope],
-        scope_pixel_rows: Sequence[np.ndarray],
+        pixel_rows: np.ndarray,
         pixel_crop: _PixelCrop,
         pixel_contract_name: str,
+        unverified_reason: str | None,
         max_block_rows: int,
     ) -> None:
         self.refined_run_name = refined_run_name
@@ -451,9 +354,10 @@ class EyeGeometryPixelReader:
         self.row_count = int(row_count)
         self.roi_shape = roi_shape
         self.scopes = tuple(scopes)
-        self._pixel_rows = np.concatenate(list(scope_pixel_rows)) if scope_pixel_rows else np.zeros(0, np.int64)
+        self._pixel_rows = np.asarray(pixel_rows, dtype=np.int64)
         self._crop = pixel_crop
         self.pixel_contract_name = pixel_contract_name
+        self._unverified_reason = unverified_reason
         self.crop_run_reference = build_crop_run_reference(pixel_crop.group, run_id=pixel_crop.name)
         self.max_block_rows = int(max_block_rows)
         self._states = [_ScopeState(scope) for scope in self.scopes]
@@ -488,54 +392,25 @@ class EyeGeometryPixelReader:
         refined = _get(root, f"{REFINED_RUNS_PARENT}/{refined_run_name}")
         if not _is_group(refined):
             raise EyeGeometryPixelSourceError(f"Refined run {refined_run_name!r} does not exist.")
-        refined_keys = np.asarray(refined["instance_key"][:], dtype=np.uint64).reshape(-1)
-        row_count = int(refined_keys.size)
         masks = refined.get("masks_roi") if hasattr(refined, "get") else None
         roi_shape_masks = tuple(int(v) for v in masks.shape[-2:]) if masks is not None else None
-
-        candidates = _scope_candidates(root, archive, refined, row_count)
-        _require_tiled(candidates, 0, row_count)
-        candidates = _expand_assembled_raw_candidates(root, archive, candidates)
-
-        crops: dict[str, _PixelCrop] = {}
-        scopes: list[PixelDigestScope] = []
-        scope_rows: list[np.ndarray] = []
-        contract_names: set[str] = set()
-        for index, (start, stop, mask_path, expected_identity, trace) in enumerate(candidates):
-            mask = _get(root, mask_path)
-            if not _is_group(mask):
-                raise EyeGeometryPixelSourceError(
-                    f"Mask run {mask_path!r} that consumed rows [{start}, {stop}) is absent."
-                )
-            scope, rows, contract_name = _resolve_scope(
-                root,
-                index=index,
-                start=start,
-                stop=stop,
-                mask_path=mask_path,
-                mask=mask,
-                expected_identity=expected_identity,
-                trace=trace,
-                refined_keys=refined_keys[start:stop],
-                crops=crops,
-            )
-            scopes.append(scope)
-            scope_rows.append(rows)
-            contract_names.add(contract_name)
-        if len(crops) != 1 or len(contract_names) != 1:
-            raise EyeGeometryPixelSourceError(
-                "Digest scopes read pixels from more than one crop run or pixel contract; "
-                "the pixel binding carries exactly one of each."
-            )
-        crop = next(iter(crops.values()))
+        try:
+            trace = trace_pixel_digest_scopes(root, refined_run_name, archive_path=archive)
+        except EyeGeometryPixelTraceError as exc:
+            raise EyeGeometryPixelSourceError(str(exc)) from exc
+        crop = _load_pixel_crop(
+            root,
+            trace.pixel_crop_run,
+            sorted({scope.geometry_crop_run for scope in trace.scopes if scope.geometry_crop_run}),
+        )
         if roi_shape_masks is not None and roi_shape_masks != crop.roi_shape:
             raise EyeGeometryPixelSourceError("Refined mask ROI shape differs from the pixel crop ROI shape.")
         # (path, explicit): an explicit cache of another crop run is refused;
         # a cache path recorded by inference is used only if it is this crop's.
         cache_paths = [(Path(path), True) for path in flat_roi_cache_manifests]
         if discover_inference_caches:
-            for scope in scopes:
-                attrs = _get(root, scope.mask_run_path).attrs
+            for path in dict.fromkeys(scope.mask_run_path for scope in trace.scopes):
+                attrs = _get(root, path).attrs
                 for attr in _CACHE_PATH_ATTRS:
                     value = attrs.get(attr)
                     if isinstance(value, str) and value and Path(value).is_file():
@@ -551,12 +426,13 @@ class EyeGeometryPixelReader:
         return cls(
             refined_run_name=refined_run_name,
             refined_group=refined,
-            row_count=row_count,
+            row_count=trace.row_count,
             roi_shape=crop.roi_shape,
-            scopes=scopes,
-            scope_pixel_rows=scope_rows,
+            scopes=trace.scopes,
+            pixel_rows=trace.pixel_rows,
             pixel_crop=crop,
-            pixel_contract_name=next(iter(contract_names)),
+            pixel_contract_name=trace.pixel_contract_name,
+            unverified_reason=trace.unverified_reason,
             max_block_rows=max_block_rows,
         )
 
@@ -578,6 +454,15 @@ class EyeGeometryPixelReader:
     def frame_shape(self) -> tuple[int, int]:
         return self._crop.frame_shape
 
+    @property
+    def decode_backend(self) -> str | None:
+        """The contract's decode-backend name for the open pixel source (None: unavailable)."""
+
+        return {
+            PIXEL_SOURCE_FLAT_ROI_CACHE: DECODE_BACKEND_FLAT_ROI_CACHE,
+            PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU: DECODE_BACKEND_PYAV_CPU_LUMA,
+        }.get(self._crop.source_kind)
+
     def describe(self) -> dict[str, Any]:
         """JSON-ready account of the resolution (for receipts and reports)."""
 
@@ -590,7 +475,9 @@ class EyeGeometryPixelReader:
             "pixel_contract_name": self.pixel_contract_name,
             "crop_run_reference": dict(self.crop_run_reference),
             "pixel_source_kind": self._crop.source_kind,
+            "decode_backend": self.decode_backend,
             "unavailable_reason": self._crop.unavailable_reason,
+            "unverified_reason": self._unverified_reason,
             "flat_roi_cache_manifest": self._crop.cache_manifest_path,
             "flat_roi_cache_payload_verification": self._crop.cache_payload_verification,
             "supplemental_cache_payload_verification": self._crop.supplemental_payload_verification,
@@ -599,7 +486,10 @@ class EyeGeometryPixelReader:
                     "row_start": s.row_start,
                     "row_stop": s.row_stop,
                     "mask_run_path": s.mask_run_path,
+                    "mask_rows": [s.mask_row_start, s.mask_row_stop],
                     "recorded_pixels_sha256": s.recorded_pixels_sha256,
+                    "digest_evidence": s.digest_evidence,
+                    "source_run_path": s.source_run_path,
                     "traced": s.traced,
                     "trace": s.trace,
                     "trace_detail": s.trace_detail,
@@ -736,16 +626,14 @@ class EyeGeometryPixelReader:
             }
             for s in self._states
         )
-        reason = None
-        if any(not s.traced for s in self.scopes):
-            reason = UNVERIFIED_MASK_RUN_DIGEST_SCOPE_NOT_TRACED
-        elif any(s.recorded_pixels_sha256 is None for s in self.scopes):
-            reason = UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST
+        if self.decode_backend is None:
+            raise EyeGeometryPixelVerificationError("No pixel source is open; nothing was decoded.")
         return EyeGeometryPixelReaderResult(
             pixel_contract_name=self.pixel_contract_name,
             crop_run_reference=dict(self.crop_run_reference),
             comparisons=comparisons,
-            unverified_reason=reason,
+            unverified_reason=self._unverified_reason,
+            decode_backend=self.decode_backend,
         )
 
     def pixel_source_binding(self) -> dict[str, Any]:
@@ -755,6 +643,7 @@ class EyeGeometryPixelReader:
             crop_run_reference=result.crop_run_reference,
             comparisons=list(result.comparisons),
             unverified_reason=result.unverified_reason,
+            decode_backend=result.decode_backend,
         )
 
     def close(self) -> None:
@@ -773,199 +662,14 @@ class EyeGeometryPixelReader:
 # ---------------------------------------------------------------------------
 
 
-def _scope_candidates(root: Any, archive: Path, refined: Any, row_count: int) -> list[tuple[int, int, str, str | None, str]]:
-    identity = refined.attrs.get(SCIENTIFIC_IDENTITY_ATTR)
-    if identity is not None:
-        payload, _digest = _identity_payload(identity, where="Refined run")
-        binding = _source_input_binding(payload)
-        if binding is not None:
-            expected = binding.get("scientific_identity_digest")
-            return [(0, row_count, str(binding["run_path"]), None if expected is None else str(expected), TRACE_REFINED_IDENTITY)]
-    workers = _receipt_workers(root, archive, refined, where="Refined run")
-    if workers is not None:
-        return _worker_candidates(workers, offset=0, refined=True)
-    shard_paths = refined.attrs.get("source_subject_mask_shard_run_paths")
-    if isinstance(shard_paths, list) and shard_paths:
-        return _shard_list_candidates(root, refined, [str(p) for p in shard_paths])
-    source_run = refined.attrs.get("source_subject_mask_run")
-    if isinstance(source_run, str) and source_run:
-        return [(0, row_count, f"subject_mask_runs/{source_run}", None, TRACE_SOURCE_RUN_ATTR)]
-    raise EyeGeometryPixelSourceError("Refined run records no traceable raw subject-mask source.")
-
-
-def _expand_assembled_raw_candidates(
-    root: Any, archive: Path, candidates: Sequence[tuple[int, int, str, str | None, str]]
-) -> list[tuple[int, int, str, str | None, str]]:
-    """Replace an assembled raw run that records no digest by its receipt workers.
-
-    A recording-assembled raw run keeps the per-shard pixel digests only in the
-    worker entries of its receipt-bound source-validation receipt; each worker
-    names its inference run and that run's interval in raw-row space.
-    """
-
-    expanded: list[tuple[int, int, str, str | None, str]] = []
-    for item in candidates:
-        start, stop, path, _expected, _trace = item
-        mask = _get(root, path)
-        if not _is_group(mask) or mask.attrs.get(SCIENTIFIC_IDENTITY_ATTR) is not None:
-            expanded.append(item)
-            continue
-        workers = _receipt_workers(root, archive, mask, where=f"Mask run {path!r}")
-        if workers is None:
-            expanded.append(item)
-            continue
-        parts = _worker_candidates(workers, offset=start, refined=False)
-        _require_tiled(parts, start, stop)
-        expanded.extend(parts)
-    return expanded
-
-
-def _shard_list_candidates(root: Any, refined: Any, shard_paths: Sequence[str]) -> list[tuple[int, int, str, str | None, str]]:
-    """Place each historical shard by locating its instance keys in refined order."""
-
-    refined_keys = np.asarray(refined["instance_key"][:], dtype=np.uint64)
-    order = np.argsort(refined_keys, kind="stable")
-    sorted_keys = refined_keys[order]
-    placed = []
-    for path in shard_paths:
-        shard = _get(root, path)
-        if not _is_group(shard):
-            raise EyeGeometryPixelSourceError(f"Shard run {path!r} is absent.")
-        keys = np.asarray(shard["instance_key"][:], dtype=np.uint64)
-        positions = np.searchsorted(sorted_keys, keys)
-        if keys.size == 0 or np.any(positions >= sorted_keys.size) or not np.array_equal(sorted_keys[positions], keys):
-            raise EyeGeometryPixelSourceError(f"Shard run {path!r} rows are not all in the refined run.")
-        rows = order[positions]
-        start = int(rows[0])
-        if not np.array_equal(rows, np.arange(start, start + rows.size)):
-            raise EyeGeometryPixelSourceError(f"Shard run {path!r} rows are not one contiguous refined interval.")
-        placed.append((start, start + int(rows.size), path, None, TRACE_SHARD_RUN_PATHS_ATTR))
-    return sorted(placed)
-
-
-def _resolve_scope(
-    root: Any,
-    *,
-    index: int,
-    start: int,
-    stop: int,
-    mask_path: str,
-    mask: Any,
-    expected_identity: str | None,
-    trace: str,
-    refined_keys: np.ndarray,
-    crops: dict[str, _PixelCrop],
-) -> tuple[PixelDigestScope, np.ndarray, str]:
-    attrs = mask.attrs
-    identity = attrs.get(SCIENTIFIC_IDENTITY_ATTR)
-    payload: Mapping[str, Any] = {}
-    if identity is not None:
-        payload, digest = _identity_payload(identity, where=f"Mask run {mask_path!r}")
-        if expected_identity is not None and digest != expected_identity:
-            raise EyeGeometryPixelSourceError(
-                f"Mask run {mask_path!r} identity {digest} is not the bound source {expected_identity}."
-            )
-    elif expected_identity is not None:
-        raise EyeGeometryPixelSourceError(f"Mask run {mask_path!r} lacks the bound scientific identity.")
-    try:
-        recorded = mask_run_recorded_pixels_sha256(mask)
-    except ValueError as exc:
-        raise EyeGeometryPixelSourceError(f"Mask run {mask_path!r}: {exc}") from exc
-    pixels = payload.get("pixels") if isinstance(payload.get("pixels"), Mapping) else {}
-    contract = pixels.get("pixel_contract")
-    recorded_contract = (
-        contract.get("name") if isinstance(contract, Mapping) else attrs.get("source_roi_pixel_contract_name")
-    )
-    identity_crop = payload.get("crop") if isinstance(payload.get("crop"), Mapping) else {}
-    geometry_crop = str(identity_crop.get("run_id") or "") if payload else _legacy_mask_source_crop_run(attrs)
-    pixel_crop_name = str(attrs.get("source_pixel_crop_run") or geometry_crop)
-    if not pixel_crop_name:
-        raise EyeGeometryPixelSourceError(f"Mask run {mask_path!r} records no source crop run.")
-    crop = crops.get(pixel_crop_name) or _load_pixel_crop(root, pixel_crop_name, geometry_crop)
-    crops[pixel_crop_name] = crop
-    required = authoritative_crop_roi_pixel_contract(crop.group, run_id=crop.name)
-    contract_name = None if required is None else required.get("name")
-    # A mask run that predates contract recording inherits its crop's authority;
-    # a recorded contract must equal it.
-    if contract_name not in ADMITTED_PIXEL_CONTRACT_NAMES or (
-        recorded_contract is not None and recorded_contract != contract_name
-    ):
-        raise EyeGeometryPixelSourceError(
-            f"Mask run {mask_path!r} pixel contract {recorded_contract!r} and crop "
-            f"{crop.name!r} authority {contract_name!r} are not one admitted contract."
-        )
-    # Pixel crop rows for the refined rows, by exact instance key.
-    positions = np.searchsorted(crop.sorted_keys, refined_keys)
-    if np.any(positions >= crop.sorted_keys.size) or not np.array_equal(crop.sorted_keys[positions], refined_keys):
-        raise EyeGeometryPixelSourceError(f"Pixel crop {crop.name!r} lacks rows of refined interval [{start}, {stop}).")
-    pixel_rows = np.asarray(crop.key_order[positions], dtype=np.int64)
-    detail = _trace_detail(mask, mask_path, refined_keys, pixel_rows, crop.name, geometry_crop, pixels)
-    scope = PixelDigestScope(
-        index=index,
-        row_start=start,
-        row_stop=stop,
-        mask_run_path=mask_path,
-        recorded_pixels_sha256=recorded if detail is None else None,
-        traced=detail is None,
-        trace=trace,
-        trace_detail=detail,
-        pixel_crop_run=crop.name,
-    )
-    return scope, pixel_rows, str(contract_name)
-
-
-def _legacy_mask_source_crop_run(attrs: Mapping[str, Any]) -> str:
-    """Crop run of a mask run that predates its scientific identity (and pixel digest).
-
-    Runs with an identity bind the crop run digest-verified in ``crop.run_id``;
-    only identity-less historical runs fall back to this lineage attr.
-    """
-
-    return str(attrs.get("source_crop_run") or "")
-
-
-def _trace_detail(
-    mask: Any,
-    mask_path: str,
-    refined_keys: np.ndarray,
-    pixel_rows: np.ndarray,
-    pixel_crop: str,
-    geometry_crop: str,
-    pixels: Mapping[str, Any],
-) -> str | None:
-    """Return None when the recorded digest provably covers these rows in this order."""
-
-    if "instance_key" not in mask or "source_crop_row_ids" not in mask:
-        return "mask run lacks instance_key/source_crop_row_ids"
-    mask_keys = np.asarray(mask["instance_key"][:], dtype=np.uint64)
-    if not np.array_equal(mask_keys, refined_keys):
-        return "mask run rows differ from the refined interval by instance_key"
-    decoded_shape = pixels.get("decoded_shape")
-    if isinstance(decoded_shape, list) and decoded_shape and int(decoded_shape[0]) != refined_keys.size:
-        return "recorded decoded_shape row count differs from the interval"
-    mask_crop_rows = np.asarray(mask["source_crop_row_ids"][:], dtype=np.int64)
-    if pixel_crop == geometry_crop:
-        if not np.array_equal(mask_crop_rows, pixel_rows):
-            return "mask source_crop_row_ids differ from the pixel crop rows"
-        return None
-    rebase = mask.attrs.get(GEOMETRY_CROP_REBASE_ATTR)
-    if not isinstance(rebase, Mapping) or (
-        rebase.get("pixel_source_crop_run") != pixel_crop
-        or rebase.get("geometry_crop_run") != geometry_crop
-        or rebase.get("row_count") != int(refined_keys.size)
-    ):
-        return "geometry rebase evidence is absent or binds other crops"
-    mapping = np.ascontiguousarray(np.column_stack((pixel_rows, mask_crop_rows)).astype("<i8", copy=False))
-    if hashlib.sha256(mapping.view(np.uint8)).hexdigest() != rebase.get("row_mapping_sha256"):
-        return "geometry rebase row mapping differs from the instance-key mapping"
-    return None
-
-
-def _load_pixel_crop(root: Any, name: str, geometry_crop: str) -> _PixelCrop:
+def _load_pixel_crop(root: Any, name: str, geometry_crops: Sequence[str]) -> _PixelCrop:
     group = _get(root, f"crop_runs/{name}")
     if not _is_group(group):
         raise EyeGeometryPixelSourceError(f"Pixel crop run {name!r} is absent.")
     roi_size = group.attrs.get("roi_size")
+    if roi_size is None:
+        # Strict crop-v2 runs state their ROI shape in the fixed-size policy.
+        roi_size = strict_crop_fixed_roi_shape(group, run_id=name)
     if not isinstance(roi_size, (list, tuple)) or len(roi_size) != 2:
         raise EyeGeometryPixelSourceError(f"Pixel crop run {name!r} lacks roi_size.")
     shapes = {
@@ -973,7 +677,7 @@ def _load_pixel_crop(root: Any, name: str, geometry_crop: str) -> _PixelCrop:
         for shape in (
             resolve_hybrid_crop_source_frame_shape(group, run_id=name),
             strict_crop_source_frame_shape(group, run_id=name),
-            _strict_geometry_frame_shape(root, geometry_crop) if geometry_crop != name else None,
+            *(_strict_geometry_frame_shape(root, crop) for crop in geometry_crops if crop != name),
         )
         if shape is not None
     }
@@ -981,19 +685,12 @@ def _load_pixel_crop(root: Any, name: str, geometry_crop: str) -> _PixelCrop:
         raise EyeGeometryPixelSourceError(
             f"Pixel crop run {name!r} has {'no' if not shapes else 'conflicting'} signed source-frame shape."
         )
-    keys = np.asarray(group["instance_key"][:], dtype=np.uint64)
-    order = np.argsort(keys, kind="stable")
-    sorted_keys = keys[order]
-    if sorted_keys.size and np.any(sorted_keys[1:] == sorted_keys[:-1]):
-        raise EyeGeometryPixelSourceError(f"Pixel crop run {name!r} instance keys are not unique.")
     return _PixelCrop(
         name=name,
         group=group,
         roi_shape=(int(roi_size[0]), int(roi_size[1])),
         frame_shape=tuple(int(v) for v in next(iter(shapes))),  # type: ignore[arg-type]
         origins=np.asarray(group["roi_coordinates_full"][:], dtype=np.int64),
-        sorted_keys=sorted_keys,
-        key_order=order,
     )
 
 
@@ -1078,10 +775,156 @@ def _open_pixel_source(
     crop.source_kind = PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU
 
 
+# ---------------------------------------------------------------------------
+# The reader as the producer's pixel provider
+# ---------------------------------------------------------------------------
+
+PIXELS_UNAVAILABLE_POLICY = "refuse_run_when_any_row_cannot_be_served_v1"
+
+
+class EyeGeometryPixelsUnavailableError(EyeGeometryPixelSourceError):
+    """Some rows' pixels cannot be served; this version refuses the whole run."""
+
+
+def require_all_rows_servable(reader: "EyeGeometryPixelReader") -> None:
+    """Refuse, from metadata alone, a run with any row whose pixels cannot be served.
+
+    The producer can store such rows as ``pixels_unavailable``, but the
+    reader cannot bind a digest scope with unserved rows, so for this first
+    version the run is refused before anything is written.
+    """
+
+    available = reader.row_availability(0, reader.row_count)
+    missing = int(available.size - np.count_nonzero(available))
+    if missing:
+        raise EyeGeometryPixelsUnavailableError(
+            f"{missing} of {reader.row_count} rows of {reader.refined_run_name!r} cannot be "
+            f"served on the CPU ({reader.unavailable_reason}); policy "
+            f"{PIXELS_UNAVAILABLE_POLICY}: no eye-geometry run is produced."
+        )
+
+
+class EyeGeometryPixelReaderProvider:
+    """:class:`~fisheye.shared.eye_geometry_pixel_provider.EyeGeometryPixelProvider` over the reader.
+
+    ``comparison_row_ranges`` are the reader's digest scopes.  ``read_rows``
+    serves any interval the producer asks for (split into reader blocks of at
+    most ``max_block_rows``); the reader hashes what it serves per scope and
+    the producer re-hashes what it receives, and the two digests must agree.
+    Unavailable rows are refused at construction.
+    """
+
+    def __init__(self, reader: "EyeGeometryPixelReader", *, row_count: int, roi_shape_hw: tuple[int, int]) -> None:
+        if reader.row_count != int(row_count) or tuple(reader.roi_shape) != tuple(int(v) for v in roi_shape_hw):
+            raise EyeGeometryPixelSourceError(
+                f"Reader serves {reader.row_count} rows of {reader.roi_shape}; the producer "
+                f"expects {row_count} rows of {tuple(roi_shape_hw)}."
+            )
+        require_all_rows_servable(reader)
+        self.reader = reader
+
+    def comparison_row_ranges(self) -> tuple[tuple[int, int], ...]:
+        return tuple((scope.row_start, scope.row_stop) for scope in self.reader.scopes)
+
+    def read_rows(self, row_start: int, row_stop: int) -> EyeGeometryPixelBlock:
+        parts = list(self.reader.iter_blocks(int(row_start), int(row_stop), self.reader.max_block_rows))
+        if not parts:
+            raise EyeGeometryPixelSourceError(f"Empty interval [{row_start}, {row_stop}).")
+        available = np.concatenate([part.available for part in parts])
+        if not bool(available.all()):
+            raise EyeGeometryPixelsUnavailableError(
+                f"Rows in [{row_start}, {row_stop}) became unavailable while reading."
+            )
+        return EyeGeometryPixelBlock(
+            pixels=np.concatenate([part.pixels for part in parts]),
+            in_frame=np.concatenate([part.in_frame for part in parts]),
+            available=available,
+        )
+
+    def pixel_binding_inputs(self) -> EyeGeometryPixelBindingInputs:
+        result = self.reader.result()
+        return EyeGeometryPixelBindingInputs(
+            pixel_contract_name=result.pixel_contract_name,
+            crop_run_reference=dict(result.crop_run_reference),
+            comparisons=tuple(dict(item) for item in result.comparisons),
+            unverified_reason=result.unverified_reason,
+            decode_backend=result.decode_backend,
+        )
+
+    def describe(self) -> dict[str, Any]:
+        return {**self.reader.describe(), "pixels_unavailable_policy": PIXELS_UNAVAILABLE_POLICY}
+
+    def close(self) -> None:
+        self.reader.close()
+
+
+def open_eye_geometry_pixel_reader(
+    context: EyeGeometryPixelSourceContext,
+    *,
+    flat_roi_cache_manifests: Sequence[str | Path] = (),
+    discover_inference_caches: bool = True,
+    verify_cache_payload: bool = True,
+    decoder_threads: int = 2,
+    max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
+) -> "EyeGeometryPixelReader":
+    """Open the reader for the producer's refined run, read-only."""
+
+    if context.source_zarr_path is None:
+        raise EyeGeometryPixelSourceError("The verified pixel reader needs a filesystem source archive.")
+    root = open_zarr_root(context.source_zarr_path, mode="r")
+
+    def reader_factory(video_path: Path) -> PyAvLumaFrameReader:
+        return PyAvLumaFrameReader(video_path, thread_count=int(decoder_threads))
+
+    return EyeGeometryPixelReader.open(
+        root,
+        archive_path=context.source_zarr_path,
+        refined_run_name=context.refined_run_name,
+        flat_roi_cache_manifests=tuple(flat_roi_cache_manifests),
+        discover_inference_caches=discover_inference_caches,
+        verify_cache_payload=verify_cache_payload,
+        acquisition_crop_reader_factory=reader_factory,
+        max_block_rows=max_block_rows,
+    )
+
+
+def eye_geometry_pixel_reader_provider_factory(
+    *,
+    flat_roi_cache_manifests: Sequence[str | Path] = (),
+    discover_inference_caches: bool = True,
+    verify_cache_payload: bool = True,
+    decoder_threads: int = 2,
+    max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
+) -> Callable[[EyeGeometryPixelSourceContext], EyeGeometryPixelReaderProvider]:
+    """Producer pixel-provider factory backed by :class:`EyeGeometryPixelReader`."""
+
+    def factory(context: EyeGeometryPixelSourceContext) -> EyeGeometryPixelReaderProvider:
+        reader = open_eye_geometry_pixel_reader(
+            context,
+            flat_roi_cache_manifests=flat_roi_cache_manifests,
+            discover_inference_caches=discover_inference_caches,
+            verify_cache_payload=verify_cache_payload,
+            decoder_threads=decoder_threads,
+            max_block_rows=max_block_rows,
+        )
+        try:
+            return EyeGeometryPixelReaderProvider(
+                reader, row_count=context.row_count, roi_shape_hw=context.roi_shape_hw
+            )
+        except BaseException:
+            reader.close()
+            raise
+
+    return factory
+
+
 __all__ = [
     "DEFAULT_MAX_BLOCK_ROWS",
     "EyeGeometryPixelDigestMismatchError",
     "EyeGeometryPixelReader",
+    "EyeGeometryPixelReaderProvider",
+    "EyeGeometryPixelsUnavailableError",
+    "PIXELS_UNAVAILABLE_POLICY",
     "EyeGeometryPixelReaderResult",
     "EyeGeometryPixelSourceError",
     "EyeGeometryPixelVerificationError",
@@ -1093,11 +936,15 @@ __all__ = [
     "PyAvLumaFrameReader",
     "TRACE_RAW_RECEIPT_WORKERS",
     "TRACE_REFINED_IDENTITY",
+    "TRACE_REFINED_RAW_CORE_MEMBER",
     "TRACE_REFINED_RECEIPT_WORKERS",
     "TRACE_SHARD_RUN_PATHS_ATTR",
     "TRACE_SOURCE_RUN_ATTR",
     "UNAVAILABLE_FULL_FRAME_GPU_ONLY",
     "UNAVAILABLE_SOURCE_OPEN_FAILED",
+    "eye_geometry_pixel_reader_provider_factory",
+    "open_eye_geometry_pixel_reader",
+    "require_all_rows_servable",
     "resolve_refined_run_from_bundle",
     "roi_in_frame_mask",
 ]

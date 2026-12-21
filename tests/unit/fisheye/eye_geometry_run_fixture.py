@@ -1,10 +1,11 @@
 """Test helper: write a minimal VALID ``analysis/eye_geometry_runs`` run.
 
 For tests only.  It writes, into a fresh Zarr archive under ``tmp_path``, the
-smallest upstream it needs (a raw subject-mask run carrying a recorded pixel
-digest, and a refined subject-mask run with a core ``run_manifest``, a
-scientific identity that chains to the raw run, and row arrays), then an
-eye-geometry run through the contract module's own writer mechanics.  The
+smallest upstream it needs (a signed pixel crop run with instance keys, a raw
+subject-mask run carrying a recorded pixel digest and its row arrays, and a
+refined subject-mask run with a core ``run_manifest``, a scientific identity
+that chains to the raw run, and row arrays), then an eye-geometry run through
+the contract module's own writer mechanics.  The
 upstream groups are stubs: only the attrs and arrays the eye-geometry contract
 binds are present.  Nothing here measures pixels or masks; ellipse values are
 synthetic.
@@ -21,6 +22,7 @@ import numpy as np
 import zarr
 
 from fisheye.shared.eye_geometry_run_contract import (
+    DECODE_BACKEND_CALLER_ARRAYS,
     EYE_GEOMETRY_COMPONENT_ORDER,
     UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
     build_coordinates_binding,
@@ -37,14 +39,13 @@ from fisheye.shared.eye_geometry_run_contract import (
     write_eye_geometry_row_identity,
 )
 from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
-from fisheye.shared.roi_pixel_contract import ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME
+from fisheye.shared.roi_pixel_contract import (
+    ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
+    SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
+)
 from fisheye.shared.subject_mask_attempt import build_subject_mask_scientific_identity
 from fisheye.shared.subject_shape_coordinate_publication import project_subject_shape_ellipses
-from fisheye.shared.zarr.crop_consumer import (
-    CROP_RUN_REFERENCE_SCHEMA_ID,
-    CROP_RUN_REFERENCE_SCHEMA_VERSION,
-    CROP_RUN_REFERENCE_STRICT_PROFILE,
-)
+from fisheye.shared.zarr.crop_consumer import build_crop_run_reference
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
@@ -57,6 +58,7 @@ FIXTURE_RAW_RUN = "raw_fixture"
 FIXTURE_OWNER_UUID = "0123456789abcdef0123456789abcdef"
 FIXTURE_COMMIT = "f" * 40
 FIXTURE_ROI_SHAPE = (8, 8)
+FIXTURE_CROP_RUN = "crop_fixture"
 
 
 @dataclass
@@ -135,6 +137,39 @@ def _synthetic_eye_rows(row_count: int, component: str) -> dict[str, np.ndarray]
     }
 
 
+def write_fixture_pixel_crop(root: Any, instance_key: np.ndarray, *, crop_run: str = FIXTURE_CROP_RUN) -> dict[str, Any]:
+    """A signed acquisition crop-video crop run whose rows are ``instance_key`` in order.
+
+    Holds only what the contract's pixel trace reads (instance keys, the
+    signed authority attrs); returns its crop run reference.
+    """
+
+    crop = root.require_group(f"crop_runs/{crop_run}")
+    crop.attrs.update(
+        {
+            "source_pixels": SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
+            "crop_signature": f"{crop_run}-signature",
+            "crop_revision": 1,
+        }
+    )
+    if "instance_key" not in crop:
+        crop.create_array("instance_key", data=np.asarray(instance_key, dtype=np.uint64))
+    return build_crop_run_reference(crop, run_id=crop_run)
+
+
+def write_fixture_mask_rows(mask_run: Any, instance_key: np.ndarray) -> None:
+    """Row arrays a raw mask run carries: its instance keys and pixel crop rows."""
+
+    keys = np.asarray(instance_key, dtype=np.uint64)
+    for name, values in (
+        ("instance_key", keys),
+        ("source_crop_row_ids", np.arange(keys.size, dtype=np.int64)),
+    ):
+        if name in mask_run:
+            del mask_run[name]
+        mask_run.create_array(name, data=values)
+
+
 def _write_upstream(root: Any, *, row_count: int, pixels_sha256: str, record_pixel_digest: bool) -> dict[str, np.ndarray]:
     raw_path = f"subject_mask_runs/{FIXTURE_RAW_RUN}"
     raw = root.require_group(raw_path)
@@ -161,6 +196,8 @@ def _write_upstream(root: Any, *, row_count: int, pixels_sha256: str, record_pix
         "source_acquisition_frame_index": np.arange(row_count, dtype=np.int64) * 2 + 7,
         "frame_row_offsets": np.arange(row_count + 1, dtype=np.int64),
     }
+    write_fixture_mask_rows(raw, rows["instance_key"])
+    write_fixture_pixel_crop(root, rows["instance_key"])
     refined = root.require_group(f"refined_subject_masks_runs/{FIXTURE_REFINED_RUN}")
     for name, values in rows.items():
         refined.create_array(name, data=values, chunks=values.shape)
@@ -243,13 +280,10 @@ def write_eye_geometry_run_fixture(
             written[f"components/{component}/{name}"] = array
     pixel_source = build_pixel_source_binding(
         pixel_contract_name=ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
-        crop_run_reference={
-            "schema_id": CROP_RUN_REFERENCE_SCHEMA_ID,
-            "schema_version": CROP_RUN_REFERENCE_SCHEMA_VERSION,
-            "profile": CROP_RUN_REFERENCE_STRICT_PROFILE,
-            "run_id": "crop_fixture",
-            "run_manifest_digest": "c" * 64,
-        },
+        crop_run_reference=build_crop_run_reference(
+            root[f"crop_runs/{FIXTURE_CROP_RUN}"], run_id=FIXTURE_CROP_RUN
+        ),
+        decode_backend=DECODE_BACKEND_CALLER_ARRAYS,
         comparisons=[
             {
                 "row_start": 0,

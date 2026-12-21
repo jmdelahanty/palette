@@ -47,9 +47,18 @@ What a provider must guarantee:
 * ``unverified_reason`` is None when every comparison carries a recorded
   digest, otherwise one of
   :data:`~fisheye.shared.eye_geometry_run_contract.PIXELS_UNVERIFIED_REASONS`.
-* ``pixel_contract_name`` is one of the contract's admitted pixel contracts and
-  ``crop_run_reference`` a crop run reference record
-  (``schema_id == CROP_RUN_REFERENCE_SCHEMA_ID`` with a string ``run_id``).
+* ``pixel_contract_name`` is one of the contract's admitted pixel contracts,
+  ``crop_run_reference`` the reference of the crop run whose pixels were read,
+  and ``decode_backend`` one of the contract's
+  :data:`~fisheye.shared.eye_geometry_run_contract.PIXEL_DECODE_BACKENDS`.
+* The comparisons must be exactly the digest scopes the contract traces from
+  the refined run (``trace_pixel_digest_scopes``); the validator re-traces
+  them from the source archive.
+
+The verified implementation is
+:class:`fisheye.shared.eye_geometry_pixel_source.EyeGeometryPixelReaderProvider`
+(factory ``eye_geometry_pixel_reader_provider_factory``), the command line's
+default.
 
 A provider factory (:data:`EyeGeometryPixelProviderFactory`) receives an
 :class:`EyeGeometryPixelSourceContext` naming the source archive and refined
@@ -64,6 +73,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 import numpy as np
+
+from fisheye.shared.eye_geometry_run_contract import DECODE_BACKEND_CALLER_ARRAYS
 
 __all__ = [
     "EyeGeometryPixelBindingInputs",
@@ -111,6 +122,7 @@ class EyeGeometryPixelBindingInputs:
     crop_run_reference: Mapping[str, Any]
     comparisons: tuple[Mapping[str, Any], ...]
     unverified_reason: str | None = None
+    decode_backend: str | None = None
 
 
 @runtime_checkable
@@ -205,6 +217,7 @@ class InMemoryEyeGeometryPixelProvider:
     available: np.ndarray | None = None
     unverified_reason: str | None = None
     consumed_digest_override: Mapping[int, str] | None = None
+    decode_backend: str = DECODE_BACKEND_CALLER_ARRAYS
     reads: list[tuple[int, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -269,4 +282,5 @@ class InMemoryEyeGeometryPixelProvider:
             crop_run_reference=dict(self.crop_run_reference),
             comparisons=comparisons,
             unverified_reason=self.unverified_reason,
+            decode_backend=self.decode_backend,
         )

@@ -292,7 +292,7 @@ def test_unverified_label_cannot_hide_a_recorded_digest(fx) -> None:
     assert "pixel_mask_digest_mismatch" in _codes(fx)
 
 
-def test_untraced_digest_scope_is_a_valid_unverified_label(fx) -> None:
+def _label_untraced(fx) -> None:
     identity = _identity(fx)
     pixel = identity["pixel_source"]
     pixel["comparisons"][0]["mask_run_recorded_pixels_sha256"] = None
@@ -301,6 +301,22 @@ def test_untraced_digest_scope_is_a_valid_unverified_label(fx) -> None:
     _restamp_identity(fx, identity)
     fx.run.attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] = EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE
     reseal_manifest(fx)
+
+
+def test_untraced_label_is_refused_when_the_scope_is_traceable(fx) -> None:
+    # Enforcement correction: the validator re-traces the scope itself, so a
+    # binding cannot drop a recorded digest by calling its scope untraced.
+    _label_untraced(fx)
+    assert {"pixel_mask_digest_mismatch", "unverified_reason_mismatch"} <= _codes(fx)
+
+
+def test_untraced_digest_scope_is_a_valid_unverified_label(fx) -> None:
+    # The raw run's rows no longer match the refined rows by instance key, so
+    # the trace cannot prove the recorded digest covers them.
+    raw = fx.root[fx.raw_run_path]
+    keys = np.asarray(raw["instance_key"][:])
+    raw["instance_key"][:] = keys[::-1]
+    _label_untraced(fx)
     assert _codes(fx) == set()
 
 
@@ -420,3 +436,113 @@ def test_authority_digest_changes_when_a_bound_array_changes(fx, component, arra
     path = f"{base}/{array}"
     assert after["allowed_arrays"][path]["content_sha256"] != before["allowed_arrays"][path]["content_sha256"]
     assert "authority_stale" in {i.code for i in validate_eye_geometry_run_authority(before, root=fx.root)}
+
+
+# ------------------------------------------------- pixel trace and binding
+
+
+def test_pixel_binding_names_the_traced_scope_only(fx) -> None:
+    identity = _identity(fx)
+    other = fx.root.require_group("subject_mask_runs/unrelated")
+    other.attrs.update(dict(fx.root[fx.raw_run_path].attrs))
+    identity["pixel_source"]["comparisons"][0]["mask_run_path"] = "subject_mask_runs/unrelated"
+    _restamp_identity(fx, identity)
+    assert "pixel_scope_mismatch" in _codes(fx)
+
+
+def test_pixel_binding_needs_a_closed_decode_backend(fx) -> None:
+    identity = _identity(fx)
+    identity["pixel_source"]["decode_backend"] = "nvdec_somewhere"
+    _restamp_identity(fx, identity)
+    assert "pixel_binding_invalid" in _codes(fx)
+    with pytest.raises(ValueError, match="decode_backend"):
+        build_pixel_source_binding(
+            pixel_contract_name="orange_mono_pynvvc_luma_uint8_v1",
+            crop_run_reference={},
+            comparisons=[],
+            unverified_reason="mask_run_records_no_pixel_digest",
+        )
+
+
+def test_crop_run_reference_must_be_the_pixel_crop_runs(fx) -> None:
+    identity = _identity(fx)
+    identity["pixel_source"]["crop_run_reference"]["crop_revision"] = 2
+    _restamp_identity(fx, identity)
+    assert "pixel_crop_reference_mismatch" in _codes(fx)
+    identity["pixel_source"]["crop_run_reference"]["crop_revision"] = 1
+    _restamp_identity(fx, identity)
+    assert _codes(fx) == set()
+    # Re-signing the crop run afterwards is caught too.
+    fx.root[f"crop_runs/{fixture_module.FIXTURE_CROP_RUN}"].attrs["crop_revision"] = 3
+    assert "pixel_crop_reference_mismatch" in _codes(fx)
+
+
+def test_standalone_store_validates_with_source_root(tmp_path) -> None:
+    import shutil
+
+    fx = write_eye_geometry_run_fixture(tmp_path / "archive.zarr")
+    output = tmp_path / "output.zarr"
+    out_root = zarr.open_group(str(output), mode="w")
+    out_root.require_group(EYE_GEOMETRY_RUNS_PARENT)
+    shutil.copytree(
+        fx.path / EYE_GEOMETRY_RUNS_PARENT / fx.run_name,
+        output / EYE_GEOMETRY_RUNS_PARENT / fx.run_name,
+    )
+    shutil.rmtree(fx.path / "analysis")
+    out_root = zarr.open_group(str(output), mode="r", use_consolidated=False)
+    source = zarr.open_group(str(fx.path), mode="r", use_consolidated=False)
+    alone = {issue.code for issue in validate_eye_geometry_run(out_root, fx.run_name)}
+    assert {"refined_run_missing", "pixel_trace_invalid"} & alone
+    assert validate_eye_geometry_run(out_root, fx.run_name, source_root=source) == ()
+    authority = build_eye_geometry_run_authority(out_root, fx.run_name, source_root=source)
+    assert validate_eye_geometry_run_authority(authority, root=out_root, source_root=source) == ()
+
+
+def test_component_attrs_are_sealed_in_the_authority(fx) -> None:
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    for component in ("eye_left", "eye_right"):
+        assert authority["component_attrs"][component] == dict(fx.run[f"components/{component}"].attrs)
+        assert authority["component_attrs"][component]["ellipse_recipe_sha256"] == (
+            DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.digest
+        )
+    forged = copy.deepcopy(authority)
+    forged["component_attrs"]["eye_left"]["ellipse_method"] = "contour_fit"
+    body = {k: v for k, v in forged.items() if k != "record_sha256"}
+    from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+    forged["record_sha256"] = canonical_json_sha256(body)
+    assert "authority_invalid" in {i.code for i in validate_eye_geometry_run_authority(forged)}
+
+
+def test_authority_against_subset(fx) -> None:
+    from fisheye.shared.eye_geometry_run_contract import (
+        validate_eye_geometry_run_authority_against_subset as against,
+    )
+
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    # The live run has more arrays than the closed consumer inventory.
+    issues = against(authority, fx.run, run_name=fx.run_name, verify_payload=True)
+    assert [i.code for i in issues] == ["subset_inventory_mismatch"]
+    subset = zarr.open_group(store={}, mode="w")
+    group = subset.require_group(f"{EYE_GEOMETRY_RUNS_PARENT}/{fx.run_name}")
+    group.attrs.update(dict(fx.run.attrs))
+    for component in ("eye_left", "eye_right"):
+        group.require_group(f"components/{component}").attrs.update(dict(fx.run[f"components/{component}"].attrs))
+    for path in EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS:
+        parent, _, name = path.rpartition("/")
+        target = group[parent] if parent else group
+        target.create_array(name, data=np.asarray(fx.run[path][...]))
+    assert against(authority, group, run_name=fx.run_name, verify_payload=True) == ()
+    group["components/eye_left"].attrs["ellipse_method"] = "contour_fit"
+    assert [i.code for i in against(authority, group, run_name=fx.run_name, verify_payload=True)] == [
+        "subset_attrs_mismatch"
+    ]
+    group["components/eye_left"].attrs["ellipse_method"] = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.recipe_id
+    group["components/eye_right/ellipse_success"][0] = not bool(group["components/eye_right/ellipse_success"][0])
+    assert against(authority, group, run_name=fx.run_name, verify_payload=False) == ()
+    assert [i.code for i in against(authority, group, run_name=fx.run_name, verify_payload=True)] == [
+        "subset_array_payload_mismatch"
+    ]
+    assert [i.code for i in against(authority, group, run_name="eye_geometry_2026-12-21_00-00-01", verify_payload=False)] == [
+        "subset_run_mismatch"
+    ]

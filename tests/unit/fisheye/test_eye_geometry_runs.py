@@ -42,15 +42,11 @@ from fisheye.shared.mask_geometry import (
 from fisheye.shared.mask_store import MaskStore, open_mask_store
 from fisheye.shared.roi_pixel_contract import ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME
 from fisheye.shared.subject_shape_coordinate_publication import project_subject_shape_ellipses
-from fisheye.shared.zarr.crop_consumer import (
-    CROP_RUN_REFERENCE_SCHEMA_ID,
-    CROP_RUN_REFERENCE_SCHEMA_VERSION,
-    CROP_RUN_REFERENCE_STRICT_PROFILE,
-)
 from tests.unit.fisheye.eye_geometry_run_fixture import (
     FIXTURE_RAW_RUN,
     FIXTURE_REFINED_RUN,
     _write_upstream,
+    write_fixture_pixel_crop,
 )
 
 RECIPE_ID = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID
@@ -58,13 +54,8 @@ RUN_NAME = "eye_geometry_2026-12-21_12-00-00"
 LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 ROI = 24
 RAW_PATH = f"subject_mask_runs/{FIXTURE_RAW_RUN}"
-CROP_REFERENCE = {
-    "schema_id": CROP_RUN_REFERENCE_SCHEMA_ID,
-    "schema_version": CROP_RUN_REFERENCE_SCHEMA_VERSION,
-    "profile": CROP_RUN_REFERENCE_STRICT_PROFILE,
-    "run_id": "crop_fixture",
-    "run_manifest_digest": "c" * 64,
-}
+# The fixture's signed pixel crop run reference (deterministic for its name).
+CROP_REFERENCE = write_fixture_pixel_crop(zarr.open_group(store={}, mode="w"), np.zeros(1, np.uint64))
 # Rows built to reach each failure reason the producer can store.
 SPECIAL_ROWS = {
     1: ("eye_left", "empty_mask"),
@@ -263,7 +254,7 @@ def _expected(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
             )
             success[row] = result.success
             if result.success:
-                params[row] = producer.wrap_float32_axis_angle(result.ellipse)
+                params[row] = result.ellipse
             reasons.append(result.failure_reason)
             ref[row], wsum[row] = result.reference_level, result.weight_sum
             pos[row], refc[row] = result.positive_weight_pixel_count, result.reference_pixel_count
@@ -310,8 +301,7 @@ def test_standalone_run_validates_and_matches_direct_calculation(tmp_path: Path)
     assert summary["status"] == "complete"
     assert summary["candidate_status"] == "pixels_verified_candidate"
     assert summary["output_mode"] == "standalone_output_store"
-    view = producer.eye_geometry_validation_root(source_root, output_root)
-    assert validate_eye_geometry_run(view, RUN_NAME) == ()
+    assert validate_eye_geometry_run(output_root, RUN_NAME, source_root=source_root) == ()
     assert producer.validate_standalone_eye_geometry_run(
         tmp_path / "source.zarr", tmp_path / "out.zarr", RUN_NAME
     ) == ()
@@ -333,7 +323,7 @@ def test_standalone_run_validates_and_matches_direct_calculation(tmp_path: Path)
 def test_standalone_run_cannot_validate_from_output_store_alone(tmp_path: Path) -> None:
     _source_root, output_root, _summary = _produce(tmp_path, _synthetic_rows(6))
     codes = {issue.code for issue in validate_eye_geometry_run(output_root, RUN_NAME)}
-    assert {"refined_run_missing", "pixel_mask_run_missing"} <= codes
+    assert {"refined_run_missing", "pixel_trace_invalid"} <= codes
 
 
 def test_centres_are_translated_and_axes_unchanged(tmp_path: Path) -> None:
@@ -351,7 +341,6 @@ def test_centres_are_translated_and_axes_unchanged(tmp_path: Path) -> None:
                 data["masks"][row, 2 - index],
                 data["in_frame"][row],
             ).ellipse
-            local = producer.wrap_float32_axis_angle(local)
             expected_centre = (local[:2].astype(np.float64) + data["offsets"][row]).astype(np.float32)
             np.testing.assert_array_equal(params[row, :2], expected_centre)
             np.testing.assert_array_equal(params[row, 2:], local[2:])
@@ -386,18 +375,6 @@ def test_every_producer_failure_reason_lands_on_its_row(tmp_path: Path) -> None:
     assert np.isnan(arrays[f"{left}/weight_sum"][6])
     assert arrays[f"{left}/positive_weight_pixel_count"][5] == 0
     assert np.isfinite(arrays[f"{left}/reference_level"][5])
-
-
-def test_float32_axis_angle_wrap_is_exact_and_narrow() -> None:
-    # The kernel's float64 ``theta % 180`` can round to 180.0 in float32.
-    below = np.nextafter(180.0, 0.0)
-    assert np.float32(below) == np.float32(180.0)
-    wrapped = producer.wrap_float32_axis_angle([1.0, 2.0, 5.0, 3.0, below])
-    assert wrapped.dtype == np.float32 and wrapped[4] == 0.0
-    np.testing.assert_array_equal(wrapped[:4], np.asarray([1, 2, 5, 3], np.float32))
-    for theta in (0.0, 45.5, float(np.nextafter(np.float32(180.0), np.float32(0.0)))):
-        values = np.asarray([1.0, 2.0, 5.0, 3.0, theta], np.float32)
-        assert producer.wrap_float32_axis_angle(values).tobytes() == values.tobytes()
 
 
 # ---------------------------------------------------------------------------
@@ -529,16 +506,48 @@ def test_unverified_provider_seals_pixels_unverified_candidate(tmp_path: Path) -
     source_root, output_root, summary = _produce(tmp_path, data, record_pixel_digest=False)
     assert summary["candidate_status"] == "pixels_unverified_candidate"
     assert summary["pixels_verified"] is False
-    view = producer.eye_geometry_validation_root(source_root, output_root)
-    assert validate_eye_geometry_run(view, RUN_NAME) == ()
+    assert validate_eye_geometry_run(output_root, RUN_NAME, source_root=source_root) == ()
+
+
+def _split_into_shard_runs(path: Path, bounds: list[tuple[int, int]]) -> list[str]:
+    """Make the refined run trace to historical shard runs (one digest scope each)."""
+
+    from fisheye.shared.subject_mask_attempt import build_subject_mask_scientific_identity
+
+    root = zarr.open_group(str(path), mode="a", use_consolidated=False)
+    refined = root[f"refined_subject_masks_runs/{FIXTURE_REFINED_RUN}"]
+    keys = np.asarray(refined["instance_key"][:])
+    del refined.attrs["subject_mask_scientific_identity"]
+    paths = []
+    for index, (lo, hi) in enumerate(bounds):
+        shard_path = f"subject_mask_shard_runs/shard_{index}"
+        shard = root.require_group(shard_path)
+        shard.create_array("instance_key", data=keys[lo:hi])
+        shard.create_array("source_crop_row_ids", data=np.arange(lo, hi, dtype=np.int64))
+        shard.attrs["subject_mask_scientific_identity"] = build_subject_mask_scientific_identity(
+            stage_kind="raw_subject_mask",
+            model={"role": "fixture"},
+            crop={"run_id": "crop_fixture"},
+            pixels={"decoded_dtype": "uint8"},
+            row_identity={"row_count": hi - lo},
+            inference_contract={"segmenter": "fixture"},
+            schema_version=1,
+        )
+        paths.append(shard_path)
+    refined.attrs["source_subject_mask_shard_run_paths"] = paths
+    return paths
 
 
 def test_multiple_comparison_ranges_are_hashed_per_range(tmp_path: Path) -> None:
     data = _synthetic_rows(9)
+    _write_source(tmp_path / "source.zarr", data, record_pixel_digest=False)
+    shard_paths = _split_into_shard_runs(tmp_path / "source.zarr", [(0, 4), (4, 9)])
     provider = _provider(data, recorded=None, ranges=[(0, 4), (4, 9)])
+    provider.comparisons = [dict(item, mask_run_path=path) for item, path in zip(provider.comparisons, shard_paths)]
     source_root, output_root, summary = _produce(
         tmp_path, data, record_pixel_digest=False, provider=provider, compute_rows=3
     )
+    assert validate_eye_geometry_run(output_root, RUN_NAME, source_root=source_root) == ()
     identity = dict(output_root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_scientific_identity"]
     consumed = [item["consumed_pixels_sha256"] for item in identity["pixel_source"]["comparisons"]]
     assert consumed == [_pixels_sha256(data["pixels"][0:4]), _pixels_sha256(data["pixels"][4:9])]
@@ -667,7 +676,7 @@ def test_plan_writes_nothing_and_estimates(tmp_path: Path, patched_resolution: d
     output = tmp_path / "plan_out.zarr"
     before = _tree_state(source)
     plan = producer.plan_eye_geometry_run(
-        source, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run=FIXTURE_REFINED_RUN, output_zarr_path=output
+        source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run=FIXTURE_REFINED_RUN, output_zarr_path=output
     )
     assert _tree_state(source) == before
     assert not output.exists()
@@ -676,14 +685,14 @@ def test_plan_writes_nothing_and_estimates(tmp_path: Path, patched_resolution: d
     assert plan["estimated_output_bytes_uncompressed"] == 6 * (24 + 2 * 101)
     assert plan["pixel_bytes_to_read"] == 6 * ROI * ROI
     with pytest.raises(producer.EyeGeometryProducerError, match="exactly one"):
-        producer.plan_eye_geometry_run(source, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run="x")
+        producer.plan_eye_geometry_run(source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run="x")
     with pytest.raises(producer.EyeGeometryProducerError, match="use in_archive"):
         producer.plan_eye_geometry_run(
-            source, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run="x", output_zarr_path=source
+            source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run="x", output_zarr_path=source
         )
     with pytest.raises(ValueError, match="Unknown eye-geometry recipe"):
         producer.plan_eye_geometry_run(
-            source, run_name=RUN_NAME, recipe_id="nope", refined_run="x", output_zarr_path=output
+            source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id="nope", refined_run="x", output_zarr_path=output
         )
     assert _tree_state(source) == before and not output.exists()
 
@@ -696,13 +705,12 @@ def test_cli_plan_apply_validate_standalone(
     common = [
         str(source), "--refined-run", FIXTURE_REFINED_RUN, "--run-name", RUN_NAME,
         "--recipe-id", RECIPE_ID, "--output-zarr", str(output), "--json",
+        "--pixel-provider", f"{__name__}:cli_provider_factory",
     ]
     before = _tree_state(source)
     assert producer.main(["plan", *common]) == 0
     assert not output.exists() and _tree_state(source) == before
-    assert producer.main(
-        ["apply", *common, "--pixel-provider", f"{__name__}:cli_provider_factory"]
-    ) == 0
+    assert producer.main(["apply", *common]) == 0
     assert _tree_state(source) == before
     capsys.readouterr()
     assert producer.main(["validate", str(source), "--output-zarr", str(output), "--run-name", RUN_NAME, "--json"]) == 0
@@ -729,8 +737,9 @@ def test_historical_refined_run_without_core_manifest_is_refused(tmp_path: Path)
         producer.resolve_eye_geometry_producer_source(root, source_zarr_path=archive, refined_run="r1")
 
 
-def test_bundle_published_refined_run_end_to_end(tmp_path: Path) -> None:
+def test_bundle_published_refined_run_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.unit.fisheye import test_subject_mask_recording_bundle_publication as bundle_tests
+    from fisheye.shared.roi_pixel_contract import orange_mono_pynvvc_luma_pixel_contract
 
     draft = bundle_tests._draft(
         tmp_path,
@@ -783,50 +792,84 @@ def test_bundle_published_refined_run_end_to_end(tmp_path: Path) -> None:
         allow_inactive_subject_mask_bundle=True,
         output_zarr_path=output,
     )
-    plan = producer.plan_eye_geometry_run(analysis, **selection)
-    assert plan["refined_run_path"] == "refined_subject_masks_runs/refined_v4"
-    assert plan["row_count"] == 4 and plan["roi_shape_hw"] == [8, 8]
-    assert not output.exists()
-
     published = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
-    # Bundle-published core members carry no subject_mask_scientific_identity,
-    # so the refined binding's scientific_identity_digest is None and the pixel
-    # comparison names the bundle's raw member directly.
+    # Fixture limitation: the bundle fixture's strict crop declares a pytest
+    # decode profile, which has no admitted pixel contract; stand in the
+    # production luma contract for it so the trace reaches the scopes.
+    original_authority = contract.authoritative_crop_roi_pixel_contract
+
+    def crop_authority(group: Any, *, run_id: str) -> Any:
+        if run_id == "crop_001":
+            return orange_mono_pynvvc_luma_pixel_contract()
+        return original_authority(group, run_id=run_id)
+
+    monkeypatch.setattr(contract, "authoritative_crop_roi_pixel_contract", crop_authority)
+    # Bundle-published core members carry no subject_mask_scientific_identity.
     assert "subject_mask_scientific_identity" not in published["refined_subject_masks_runs/refined_v4"].attrs
     raw_path = "subject_mask_runs/raw_v4"
     assert contract.mask_run_recorded_pixels_sha256(published[raw_path]) is None
+
+    # The contract ties the pixel scopes to the raw core member the refined core
+    # manifest binds; the per-clip digests come from its receipt workers,
+    # cross-checked against the refined run's own receipt workers.
+    trace = contract.trace_pixel_digest_scopes(published, "refined_v4")
+    assert [(s.row_start, s.row_stop, s.mask_run_path) for s in trace.scopes] == [
+        (0, 2, raw_path),
+        (2, 4, raw_path),
+    ]
+    assert [s.source_run_path for s in trace.scopes] == [
+        "subject_mask_shard_runs/raw_clip_a",
+        "subject_mask_shard_runs/raw_clip_b",
+    ]
+    assert {s.digest_evidence for s in trace.scopes} == {contract.DIGEST_EVIDENCE_RECEIPT_WORKER}
+    assert all(s.traced for s in trace.scopes), [s.trace_detail for s in trace.scopes]
+    assert [s.recorded_pixels_sha256 for s in trace.scopes] == ["b" * 64, "b" * 64]
+
+    # Default pixel reader: the fixture's strict crop binds the full-frame
+    # camera video (GPU only), so the plan refuses before anything is written.
+    with pytest.raises(ValueError, match=r"4 of 4 rows .*pixel_source_requires_full_frame_gpu_decode"):
+        producer.plan_eye_geometry_run(analysis, **selection)
+    assert not output.exists()
+
+    plan = producer.plan_eye_geometry_run(analysis, custom_pixel_provider=True, **selection)
+    assert plan["refined_run_path"] == "refined_subject_masks_runs/refined_v4"
+    assert plan["row_count"] == 4 and plan["roi_shape_hw"] == [8, 8]
+    assert not output.exists()
     pixels = np.random.default_rng(0).integers(0, 256, size=(4, 8, 8), dtype=np.uint8)
 
-    def factory(context: Any) -> InMemoryEyeGeometryPixelProvider:
-        assert context.refined_run_path == "refined_subject_masks_runs/refined_v4"
-        return InMemoryEyeGeometryPixelProvider(
-            pixels=pixels,
-            comparisons=[
-                {
-                    "row_start": 0,
-                    "row_stop": 4,
-                    "mask_run_path": raw_path,
-                    "mask_run_recorded_pixels_sha256": contract.mask_run_recorded_pixels_sha256(
-                        published[raw_path]
-                    ),
-                }
-            ],
-            pixel_contract_name=ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
-            crop_run_reference=CROP_REFERENCE,
-            unverified_reason=UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
-        )
+    def factory_for(comparisons: list[dict[str, Any]]):
+        def factory(context: Any) -> InMemoryEyeGeometryPixelProvider:
+            assert context.refined_run_path == "refined_subject_masks_runs/refined_v4"
+            return InMemoryEyeGeometryPixelProvider(
+                pixels=pixels,
+                comparisons=comparisons,
+                pixel_contract_name=trace.pixel_contract_name,
+                crop_run_reference=trace.crop_run_reference(),
+                unverified_reason=UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
+            )
 
-    summary = producer.apply_eye_geometry_run(
-        analysis, pixel_provider_factory=factory, command="pytest bundle", **selection
-    )
-    assert summary["candidate_status"] == "pixels_unverified_candidate"
-    assert producer.validate_standalone_eye_geometry_run(analysis, output, RUN_NAME) == ()
-    out_root = zarr.open_group(str(output), mode="r", use_consolidated=False)
-    identity = dict(out_root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_scientific_identity"]
-    assert identity["refined_source"]["source_subject_mask_bundle_id"] == "bundle_v4"
-    assert identity["refined_source"]["scientific_identity_digest"] is None
-    # The fixture's 8x8 eyes are single pixels: every row fails honestly.
-    for component in EYE_GEOMETRY_COMPONENT_ORDER:
-        reasons = decode_reason_bytes(out_root[eye_geometry_run_path(RUN_NAME)][f"components/{component}/failure_reason_bytes"][:])
-        assert set(reasons) == {"ellipse_insufficient_foreground_support"}
+        return factory
+
+    # The provider cannot name the raw member as one unverified scope: the
+    # validator re-traces two scopes with recorded digests.
+    with pytest.raises(contract.EyeGeometryRunContractError, match="pixel_scope_mismatch"):
+        producer.apply_eye_geometry_run(
+            analysis,
+            pixel_provider_factory=factory_for(
+                [{"row_start": 0, "row_stop": 4, "mask_run_path": raw_path, "mask_run_recorded_pixels_sha256": None}]
+            ),
+            command="pytest bundle",
+            **selection,
+        )
+    _assert_unsealed(zarr.open_group(str(output), mode="r", use_consolidated=False))
+    # Naming the traced scopes with their recorded digests: the fixture's
+    # recorded digests are not these pixels', so the run is refused.
+    second = dict(selection, run_name="eye_geometry_2026-12-21_12-00-01")
+    traced = [
+        {"row_start": s.row_start, "row_stop": s.row_stop, "mask_run_path": s.mask_run_path,
+         "mask_run_recorded_pixels_sha256": s.recorded_pixels_sha256}
+        for s in trace.scopes
+    ]
+    with pytest.raises(producer.EyeGeometryProducerError, match="Pixel binding refused"):
+        producer.apply_eye_geometry_run(analysis, pixel_provider_factory=factory_for(traced), command="pytest bundle", **second)
     assert "analysis" not in published or "eye_geometry_runs" not in published["analysis"]

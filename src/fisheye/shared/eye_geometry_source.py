@@ -70,12 +70,12 @@ from .zarr.subject_mask_validation_receipt import (
 )
 from .zarr_run_completion import resolve_authoritative_run_name
 from .eye_geometry_run_contract import (
-    EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS,
     EYE_GEOMETRY_RUNS_PARENT,
     EyeGeometryRunContractError,
     build_eye_geometry_run_authority,
     is_valid_eye_geometry_run_name,
     validate_eye_geometry_run_authority,
+    validate_eye_geometry_run_authority_against_subset,
 )
 
 EYE_GEOMETRY_STAGE_REFINED_SUBJECT = "refined_subject_masks_runs"
@@ -2572,73 +2572,28 @@ def _validated_staged_eye_geometry_run_authority(
     authority: Mapping[str, Any],
     verify_payload: bool,
 ) -> dict[str, Any]:
-    """Validate a sealed eye-geometry authority against an exact staged subset."""
+    """Validate a sealed eye-geometry authority against an exact staged subset.
+
+    The checks belong to the record's owner
+    (``validate_eye_geometry_run_authority_against_subset``); this wrapper
+    only raises with the owner's first issue.
+    """
 
     if type(verify_payload) is not bool:
         raise ValueError("Staged payload verification flag must be an exact bool.")
     if not isinstance(authority, Mapping):
         raise ValueError("Staged eye-geometry run authority must be a mapping.")
     canonical = _canonical_json_copy(dict(authority))
-    issues = validate_eye_geometry_run_authority(canonical)
+    issues = validate_eye_geometry_run_authority_against_subset(
+        canonical, group, run_name=run_name, verify_payload=verify_payload
+    )
     if issues:
-        raise ValueError(
-            "Staged eye-geometry run authority is invalid or tampered: "
-            f"{_issue_codes(issues)}."
-        )
-    run_path = f"{EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/{run_name}"
-    if (
-        canonical.get("source_eye_geometry_run") != run_name
-        or canonical.get("source_eye_geometry_run_ref") != f"/{run_path}"
-    ):
-        raise ValueError("Staged eye-geometry run authority names a different run.")
-    attrs = canonical.get("source_contract_attrs")
-    if (
-        not isinstance(attrs, Mapping)
-        or attrs.get("palette_run_completion_status") != "complete"
-        or attrs.get("stage_selector_eligible") is not False
-        or _canonical_json_copy({name: group.attrs.get(name) for name in attrs})
-        != attrs
-    ):
-        raise ValueError(
-            "Staged eye-geometry run attrs differ from its authority, or the run is "
-            "not a complete selector-ineligible candidate."
-        )
-    allowed = canonical["allowed_arrays"]
-    observed_inventory = set(_iter_descendant_array_paths(group))
-    if observed_inventory != set(allowed):
-        raise ValueError(
-            "Staged eye-geometry subset has a noncanonical array inventory: "
-            f"missing={sorted(set(allowed) - observed_inventory)!r}, "
-            f"extra={sorted(observed_inventory - set(allowed))!r}."
-        )
-    row_count = canonical.get("row_count")
-    for relative_ref in EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS:
-        declared = allowed[relative_ref]
-        node = _group_get(group, relative_ref)
-        expected_shape = declared.get("shape") if isinstance(declared, Mapping) else None
-        if (
-            node is None
-            or not isinstance(declared, Mapping)
-            or set(declared) != _ARRAY_MANIFEST_ENTRY_FIELDS
-            or declared.get("array_ref") != f"/{run_path}/{relative_ref}"
-            or declared.get("relative_ref") != relative_ref
-            or declared.get("canonicalization") != "numpy_dtype_shape_c_order_bytes_v1"
-            or not isinstance(expected_shape, list)
-            or not expected_shape
-            or expected_shape[0] != row_count
-            or declared.get("dtype") != np.dtype(node.dtype).str
-            or expected_shape != [int(value) for value in node.shape]
-            or not _is_sha256(declared.get("content_sha256"))
-        ):
+        if any(issue.code.startswith("authority_") for issue in issues):
             raise ValueError(
-                f"Staged eye-geometry metadata for {relative_ref!r} differs from its "
-                "authority."
+                "Staged eye-geometry run authority is invalid or tampered: "
+                f"{_issue_codes(issues)}."
             )
-        if verify_payload and array_payload_sha256(node) != declared["content_sha256"]:
-            raise ValueError(
-                f"Staged eye-geometry array {relative_ref!r} differs from its "
-                "authority's allowed_arrays content digest."
-            )
+        raise ValueError(issues[0].message)
     return canonical
 
 

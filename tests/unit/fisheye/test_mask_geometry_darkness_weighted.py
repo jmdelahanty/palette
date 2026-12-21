@@ -561,3 +561,66 @@ def test_same_inputs_same_bytes() -> None:
             second.weight_sum,
             second.positive_weight_pixel_count,
         )
+
+
+# ------------------------------------------------------------ angle domain
+
+
+def _tiny_tilt_case(dy: int, dx: int) -> tuple[np.ndarray, np.ndarray]:
+    """A dark horizontal eye plus one bright, floor-weighted mask pixel off-axis.
+
+    The off-axis pixel carries only the recipe's 1e-6 weight floor, so it
+    tilts the major axis by about 1e-8 degrees.  For a negative tilt the
+    moments kernel's float64 ``theta % 180`` is just below 180 and rounds to
+    exactly ``180.0`` in float32.
+    """
+
+    yy, xx = np.mgrid[:32, :32]
+    eye = (((yy - 16) / 2.5) ** 2 + ((xx - 16) / 6.0) ** 2) <= 1.0
+    image = np.full((32, 32), 200, np.uint8)
+    image[eye] = 60
+    mask = eye.copy()
+    mask[16 + dy, 16 + dx] = True
+    return image, mask
+
+
+def test_darkness_weighted_angle_is_always_below_180(monkeypatch) -> None:
+    import fisheye.shared.mask_geometry as module
+
+    kernel_angles: list[np.float32] = []
+    original = module.measure_mask_ellipse_moments
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        kernel_angles.append(result[1][4])
+        return result
+
+    monkeypatch.setattr(module, "measure_mask_ellipse_moments", spy)
+    wrapped = []
+    for dy, dx in ((-5, -9), (-5, 9), (5, -9), (5, 9)):
+        image, mask = _tiny_tilt_case(dy, dx)
+        kernel_angles.clear()
+        result = module.measure_mask_ellipse_darkness_weighted(image, mask)
+        assert result.success and result.ellipse.dtype == np.float32
+        assert np.float32(0.0) <= result.ellipse[4] < np.float32(180.0)
+        if kernel_angles[0] == np.float32(180.0):
+            # The shared kernel's own output is unchanged; only recipe C wraps it.
+            assert result.ellipse[4] == np.float32(0.0)
+            wrapped.append((dy, dx))
+        else:
+            assert result.ellipse[4] == kernel_angles[0]
+    # The constructed negative tilts really reach the float32 boundary.
+    assert wrapped == [(-5, 9), (5, -9)]
+
+
+def test_float32_angle_wrap_is_exact_and_narrow() -> None:
+    from fisheye.shared.mask_geometry import wrap_float32_major_axis_angle
+
+    below = np.nextafter(180.0, 0.0)
+    assert np.float32(below) == np.float32(180.0)
+    wrapped = wrap_float32_major_axis_angle(np.asarray([1.0, 2.0, 5.0, 3.0, below]))
+    assert wrapped.dtype == np.float32 and wrapped[4] == 0.0
+    np.testing.assert_array_equal(wrapped[:4], np.asarray([1, 2, 5, 3], np.float32))
+    for theta in (0.0, 45.5, float(np.nextafter(np.float32(180.0), np.float32(0.0)))):
+        values = np.asarray([1.0, 2.0, 5.0, 3.0, theta], np.float32)
+        assert wrap_float32_major_axis_angle(values).tobytes() == values.tobytes()

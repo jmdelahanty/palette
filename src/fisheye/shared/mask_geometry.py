@@ -691,6 +691,25 @@ def _darkness_failure(
     )
 
 
+def wrap_float32_major_axis_angle(ellipse: np.ndarray) -> np.ndarray:
+    """Return a float32 ``[cx, cy, major, minor, theta]`` copy with theta in ``[0, 180)``.
+
+    ``measure_mask_ellipse_moments`` wraps theta with ``% 180`` in float64 and
+    then casts to float32, so a float64 angle within half a float32 ulp below
+    180 becomes exactly ``180.0``.  That is the same major axis as ``0.0``, so
+    it is stored as ``0.0``; every other value is returned unchanged.  Only the
+    darkness-weighted (recipe C) path applies this; the shared moments kernel
+    keeps its output bytes for its other callers.
+    """
+
+    values = np.array(ellipse, dtype=np.float32, copy=True)
+    if values[4] >= np.float32(180.0):
+        values[4] = np.float32(values[4] - np.float32(180.0))
+    if not (np.float32(0.0) <= values[4] < np.float32(180.0)):
+        raise ValueError(f"Major-axis angle {values[4]!r} is outside [0, 180) after wrapping.")
+    return values
+
+
 def measure_mask_ellipse_darkness_weighted(
     image: np.ndarray | None,
     mask: np.ndarray,
@@ -787,6 +806,7 @@ def measure_mask_ellipse_darkness_weighted(
     )
     if not success:
         return _darkness_failure(str(reason), **qc)
+    ellipse = wrap_float32_major_axis_angle(ellipse)
     return DarknessWeightedEllipseResult(
         success=True, ellipse=ellipse, centroid=centroid, failure_reason=None, **qc
     )

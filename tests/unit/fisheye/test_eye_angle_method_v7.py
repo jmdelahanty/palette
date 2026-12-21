@@ -37,6 +37,7 @@ from fisheye.analytics_exports import validated_behavior_cohort as cohort
 from fisheye.analytics_exports.eye_trace_samples import bind_eye_trace_source
 from fisheye.shared import eye_geometry_source as egs
 from fisheye.shared.eye_geometry_run_contract import (
+    DECODE_BACKEND_CALLER_ARRAYS,
     EYE_GEOMETRY_COMPONENT_ORDER,
     EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
     UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
@@ -59,11 +60,6 @@ from fisheye.shared.subject_mask_attempt import build_subject_mask_scientific_id
 from fisheye.shared.subject_shape_coordinate_publication import (
     project_subject_shape_ellipses,
 )
-from fisheye.shared.zarr.crop_consumer import (
-    CROP_RUN_REFERENCE_SCHEMA_ID,
-    CROP_RUN_REFERENCE_SCHEMA_VERSION,
-    CROP_RUN_REFERENCE_STRICT_PROFILE,
-)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
@@ -74,6 +70,8 @@ from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 from tests.unit.fisheye.eye_geometry_run_fixture import (
     _synthetic_eye_rows,
     restamp_record,
+    write_fixture_mask_rows,
+    write_fixture_pixel_crop,
 )
 
 V5 = eye_writer.EYE_ANGLE_METHOD_VERSION_V5
@@ -141,6 +139,7 @@ def _publish_refined_run(root, refined_run: str, *, rows: int, instance_key, rec
     raw.attrs["subject_mask_scientific_identity"] = raw_identity
     if record_pixel_digest:
         raw.attrs["source_roi_pixels_sha256"] = pixels_sha256
+    write_fixture_mask_rows(raw, np.asarray(instance_key, dtype=np.uint64))
     refined = root.require_group(f"refined_subject_masks_runs/{refined_run}")
     row_arrays = {
         "instance_key": np.asarray(instance_key, dtype=np.uint64),
@@ -245,15 +244,11 @@ def write_eye_geometry_run(
         for name, array in values.items():
             run[f"components/{component}/{name}"][...] = array
             written[f"components/{component}/{name}"] = array
+    crop_reference = write_fixture_pixel_crop(root, keys)
     pixel_source = build_pixel_source_binding(
         pixel_contract_name=ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
-        crop_run_reference={
-            "schema_id": CROP_RUN_REFERENCE_SCHEMA_ID,
-            "schema_version": CROP_RUN_REFERENCE_SCHEMA_VERSION,
-            "profile": CROP_RUN_REFERENCE_STRICT_PROFILE,
-            "run_id": "crop_fixture",
-            "run_manifest_digest": "c" * 64,
-        },
+        crop_run_reference=crop_reference,
+        decode_backend=DECODE_BACKEND_CALLER_ARRAYS,
         comparisons=[
             {
                 "row_start": 0,
