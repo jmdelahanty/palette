@@ -10,6 +10,7 @@ import pytest
 
 from fisheye.shared.pose_inference_failure import PoseInferenceFailureCode
 from fisheye.shared.pose_model_schema_binding import validate_pose_model_schema_binding
+from fisheye.shared.pose_schema import load_schema
 from fisheye.shared.tailcyclenet_terminal_adapter import (
     TAILCYCLENET_PREPROCESSING_PROFILE_ID,
     TERMINAL_ARRAY_PATHS,
@@ -19,7 +20,7 @@ from fisheye.shared.tailcyclenet_terminal_adapter import (
     build_tailcyclenet_preprocessing,
     build_terminal_keypoint_arrays,
     limited_to_full_stretch_lut,
-    load_pose_schema,
+    pose_schema_labels_and_edges,
     load_tailcyclenet_predictions,
     whole_crop_boxes,
 )
@@ -30,7 +31,7 @@ from fisheye.utils.finalize_whole_recording_keypoint_v2 import _SOURCE_ARRAY_PAT
 
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = REPO / "configs" / "fisheye" / "pose_schemas" / "head_tail11_fins_v2.json"
-LABELS = load_pose_schema(SCHEMA)[1]
+LABELS = pose_schema_labels_and_edges(load_schema(SCHEMA))[0]
 K = len(LABELS)
 N = 40
 GROUP = "rows"
@@ -299,7 +300,7 @@ def test_binding_and_preprocessing_validate_under_the_existing_contracts() -> No
     digest = "2f" * 32
     binding = build_tailcyclenet_pose_model_binding(
         model_sha256=digest,
-        pose_schema_path=SCHEMA,
+        pose_schema=load_schema(SCHEMA),
         tailcyclenet_dataset_name="zebrafish-19pt-head-tail11-fins",
     )
     assert validate_pose_model_schema_binding(binding, expected_model_sha256=digest) == binding

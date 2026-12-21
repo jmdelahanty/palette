@@ -13,7 +13,6 @@ Nothing in this module writes a store or runs a model.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import tomllib
 from typing import Any, Mapping, Sequence
@@ -28,6 +27,7 @@ from fisheye.shared.pose_inference_failure import (
 from fisheye.shared.pose_model_schema_binding import (
     build_explicit_pose_model_schema_binding,
 )
+from fisheye.shared.pose_schema import PoseSchema
 from fisheye.shared.zarr.keypoint_manifest import KeypointPreprocessingReference
 
 
@@ -375,34 +375,33 @@ def build_terminal_keypoint_arrays(
     return arrays
 
 
-def load_pose_schema(path: Path) -> tuple[str, list[str], list[list[int]]]:
-    """Return (skeleton id, labels in index order, edges) from a pose-schema file."""
+def pose_schema_labels_and_edges(schema: PoseSchema) -> tuple[list[str], list[list[int]]]:
+    """Return labels in node-id order and edges from one loaded pose schema."""
 
-    document = json.loads(Path(path).read_text(encoding="utf-8"))
-    nodes = sorted(document["nodes"], key=lambda node: int(node["id"]))
-    if [int(node["id"]) for node in nodes] != list(range(len(nodes))):
+    nodes = sorted(schema.nodes, key=lambda node: int(node.id))
+    if [int(node.id) for node in nodes] != list(range(len(nodes))):
         raise TailCycleNetAdapterError("Pose-schema node ids are not contiguous.")
-    labels = [str(node["name"]) for node in nodes]
-    edges = [[int(a), int(b)] for a, b in document.get("edges", [])]
-    return str(document["name"]), labels, edges
+    labels = [str(node.name) for node in nodes]
+    edges = [[int(a), int(b)] for a, b in schema.edges]
+    return labels, edges
 
 
 def build_tailcyclenet_pose_model_binding(
     *,
     model_sha256: str,
-    pose_schema_path: Path,
+    pose_schema: PoseSchema,
     tailcyclenet_dataset_name: str,
 ) -> dict[str, Any]:
     """Bind the packaged TailCycleNet checkpoint to one Palette pose schema."""
 
-    skeleton, labels, edges = load_pose_schema(pose_schema_path)
+    labels, edges = pose_schema_labels_and_edges(pose_schema)
     dataset = str(tailcyclenet_dataset_name).strip()
     if not dataset:
         raise TailCycleNetAdapterError("The TailCycleNet dataset name is required.")
     return build_explicit_pose_model_schema_binding(
         model_sha256=model_sha256,
         assertion_id=f"tailcyclenet_dataset:{dataset}",
-        skeleton_id=skeleton,
+        skeleton_id=str(pose_schema.name),
         model_kpt_shape=[len(labels), 3],
         keypoint_labels=labels,
         edges=edges,
