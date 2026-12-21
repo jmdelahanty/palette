@@ -4,9 +4,11 @@ This is a training annotation surface, never a camera-coordinate publication.
 The immutable seed retains the original per-landmark origin after manual edits.
 """
 
+from collections.abc import Mapping
+
 import numpy as np
 
-from fisheye.shared.keypoint_origin import MANUAL_CODE
+from fisheye.shared.keypoint_origin import MANUAL, MANUAL_CODE
 from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
@@ -86,6 +88,37 @@ def validate_points_inside_crop(points, image_shape):
         and np.all(points[:, 1] < height)
     ):
         raise ValueError("Every training keypoint must be visible inside the crop")
+
+
+POINT_ORIGIN_ARRAYS = ("keypoint_origin", "keypoint_manual_edit")
+
+
+def anchored_point_origin_gaps(refined):
+    """Why an anchored run's per-point origin cannot be recorded; None if it has none.
+
+    A run without ``keypoint_origin`` and ``keypoint_manual_edit`` records no
+    per-point origin, and saves leave it exactly as before. A run with either
+    array must carry both, aligned (rows, points) with ``keypoints_roi``, and
+    declare ``manual`` with the codebook's code, so a correction is never
+    left marked with its old origin. Returns the list of problems (empty when
+    edits can be recorded).
+    """
+    present = [name for name in POINT_ORIGIN_ARRAYS if name in refined]
+    if not present:
+        return None
+    gaps = [f"missing {name}" for name in POINT_ORIGIN_ARRAYS if name not in present]
+    expected = tuple(refined["keypoints_roi"].shape[:2])
+    for name in present:
+        shape = tuple(refined[name].shape)
+        if shape != expected:
+            gaps.append(f"{name} shape {shape} is not (rows, points) {expected}")
+    codes = refined.attrs.get("keypoint_origin_codes")
+    declared = codes.get(MANUAL) if isinstance(codes, Mapping) else None
+    if declared != MANUAL_CODE:
+        gaps.append(
+            f"keypoint_origin_codes does not declare {MANUAL}={MANUAL_CODE}"
+        )
+    return gaps
 
 
 def record_point_edits(refined, row, old_points, new_points):
