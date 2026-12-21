@@ -3,6 +3,13 @@
 This terminal DAG stage deliberately does not update the registry or any Zarr
 selector.  Candidate activation is a separate reviewed operation after the
 first production-shaped canary has passed its consumer gate.
+
+It does not open the registry at all.  The registry has one writer, on the
+workstation, and opening a registry can migrate it, so this cluster job takes
+no registry path.  Its report repeats the plan's statement that the registry
+update is deferred to one workstation ``registry_rescan``.  The module and its
+entry point keep their historical "registry finalize" names because plans and
+the combined planner refer to this job by them.
 """
 
 from __future__ import annotations
@@ -21,7 +28,10 @@ from fisheye.cluster.keypoints.whole_recording import (
     PRODUCER_PLAN_SCHEMA,
 )
 from fisheye.cluster.lsf import write_json_snapshot
-from fisheye.registry.db import Registry
+from fisheye.cluster.registry_update_policy import (
+    DEFERRED_REGISTRY_UPDATE_KEY,
+    deferred_registry_update_record,
+)
 from fisheye.shared.batch_logging import utc_now
 from fisheye.shared.pose_model_schema_binding import EXPLICIT_DIGEST_BOUND_AUTHORITY
 from fisheye.shared.zarr.body_frame_manifest import (
@@ -51,7 +61,10 @@ from fisheye.utils.finalize_whole_recording_keypoint_v2 import (
 )
 
 
-REPORT_SCHEMA = "palette.whole_recording_keypoint_candidate_validator.v2"
+# v3: the job no longer opens the registry.  ``registry_path`` and the two
+# ``registry_integrity_*`` fields are gone; ``registry_access`` and the deferred
+# registry update record replace them.
+REPORT_SCHEMA = "palette.whole_recording_keypoint_candidate_validator.v3"
 _SELECTOR_ATTRS = (
     "latest",
     "latest_complete",
@@ -66,15 +79,6 @@ def _mapping(value: object, *, field: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(f"Plan field {field!r} must be an object.")
     return dict(value)
-
-
-def _check_registry_integrity(registry_path: Path) -> str:
-    registry = Registry(registry_path)
-    registry.conn.execute("PRAGMA busy_timeout=60000;")
-    try:
-        return str(registry.conn.execute("PRAGMA integrity_check;").fetchone()[0])
-    finally:
-        registry.close()
 
 
 def _planned_model_fields(
@@ -369,16 +373,16 @@ def _validate_target(target: Mapping[str, str]) -> dict[str, Any]:
 def finalize_registry(
     run_root: Path,
     *,
-    registry_path: Path,
     apply: bool,
 ) -> dict[str, Any]:
+    """Validate every planned target's four candidates; never open the registry."""
+
     if apply:
         raise RuntimeError(
             "Whole-recording keypoint-v2 candidates cannot be activated by the DAG. "
             "Run the separate reviewed selector/registry activation gate after canary approval."
         )
     resolved_run_root = run_root.expanduser().resolve()
-    resolved_registry = registry_path.expanduser().resolve()
     plan_path = resolved_run_root / "plan.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if not isinstance(plan, Mapping) or plan.get("schema") not in {
@@ -387,9 +391,9 @@ def finalize_registry(
     }:
         raise ValueError(f"Unsupported whole-recording plan schema in {plan_path}.")
     targets = _target_rows(plan)
-    integrity_before = _check_registry_integrity(resolved_registry)
-    if integrity_before != "ok":
-        raise RuntimeError(f"Registry integrity_check failed: {integrity_before}")
+    registry = str(plan.get("registry") or "").strip()
+    if not registry:
+        raise ValueError(f"Whole-recording plan names no registry: {plan_path}")
     validated: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     for target in targets:
@@ -403,7 +407,6 @@ def finalize_registry(
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             )
-    integrity_after = _check_registry_integrity(resolved_registry)
     return {
         "schema": REPORT_SCHEMA,
         "status": "ok" if not errors and len(validated) == len(targets) else "error",
@@ -411,11 +414,14 @@ def finalize_registry(
         "activation_performed": False,
         "run_root": str(resolved_run_root),
         "plan_path": str(plan_path),
-        "registry_path": str(resolved_registry),
+        "registry_access": "none",
+        DEFERRED_REGISTRY_UPDATE_KEY: deferred_registry_update_record(
+            registry_path=registry,
+            analysis_zarrs=[target["analysis_zarr"] for target in targets],
+            omitted_job_keys=(),
+        ),
         "target_count": len(targets),
         "validated_count": len(validated),
-        "registry_integrity_before": integrity_before,
-        "registry_integrity_after": integrity_after,
         "finished_at_utc": utc_now(),
         "errors": errors,
         "validated": validated,
@@ -425,7 +431,6 @@ def finalize_registry(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_root", type=Path)
-    parser.add_argument("--registry", required=True, type=Path)
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -437,9 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = finalize_registry(
-        args.run_root, registry_path=args.registry, apply=bool(args.apply)
-    )
+    report = finalize_registry(args.run_root, apply=bool(args.apply))
     if args.output_json is not None:
         write_json_snapshot(args.output_json.expanduser(), report)
     print(json.dumps(report, indent=2, sort_keys=True))

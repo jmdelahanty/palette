@@ -377,6 +377,12 @@ def test_tailcyclenet_records_state_the_producer_and_no_ultralytics_field(
     assert plan.model_set_id is None and plan.model_input_contract is None
     assert plan.targets[0].model is None
     assert plan.keypoint_producer_name == "tailcyclenet"
+    # A producer plan defers its registry update exactly as an Ultralytics plan does.
+    record = payload["deferred_registry_update"]
+    assert record["status"] == "deferred_to_workstation_rescan"
+    assert record["analysis_zarrs"] == [
+        target["target"]["analysis_zarr"] for target in payload["targets"]
+    ]
     # Every value is plain JSON: nothing is stringified on the way to disk.
     assert json.loads(json.dumps(payload)) == payload
 
@@ -1153,6 +1159,7 @@ def test_tailcyclenet_bundle_is_durable_and_apply_submits_through_the_shared_bac
     assert calls[1][calls[1].index("-w") + 1] == "done(201)"
     assert calls[2][calls[2].index("-w") + 1] == "done(202)"
     assert "fisheye.cluster.keypoints.registry_finalize" in calls[2]
+    assert "--registry" not in calls[2]
 
 
 def test_a_run_root_cannot_change_producer(tmp_path: Path, monkeypatch) -> None:
@@ -1291,15 +1298,14 @@ def test_candidate_validator_accepts_a_tailcyclenet_plan_and_reports_per_target(
 ) -> None:
     _ultralytics, plan, _checks = _plans(tmp_path, monkeypatch, target_count=1)
     planner.materialize_plan_bundle(plan)
-    monkeypatch.setattr(
-        registry_finalize_mod, "_check_registry_integrity", lambda _path: "ok"
-    )
 
-    report = registry_finalize_mod.finalize_registry(
-        plan.run_root, registry_path=plan.registry, apply=False
-    )
+    report = registry_finalize_mod.finalize_registry(plan.run_root, apply=False)
 
     # The plan is read; the target fails only because nothing was published.
+    assert report["registry_access"] == "none"
+    assert (
+        report["deferred_registry_update"] == plan.to_json()["deferred_registry_update"]
+    )
     assert report["target_count"] == 1 and report["validated_count"] == 0
     assert report["status"] == "error" and report["activation_performed"] is False
     assert report["errors"][0]["target_id"] == "target_0"
@@ -1327,9 +1333,7 @@ def test_candidate_validator_refuses_an_unknown_producer_or_schema(
     payload["schema"] = "palette.whole_recording_keypoint_bsub_plan.v7"
     _write_json(tmp_path / "other" / "plan.json", payload)
     with pytest.raises(ValueError, match="Unsupported whole-recording plan schema"):
-        registry_finalize_mod.finalize_registry(
-            tmp_path / "other", registry_path=tmp_path / "registry.sqlite", apply=False
-        )
+        registry_finalize_mod.finalize_registry(tmp_path / "other", apply=False)
 
 
 def test_pose_schema_used_here_has_the_19_tailcyclenet_points() -> None:

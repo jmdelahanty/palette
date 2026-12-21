@@ -1,5 +1,8 @@
 """Candidate validation of a whole-recording keypoint plan on a published chain.
 
+The job opens no registry: the registry has one writer, on the workstation, and
+the plan and the report say the update is deferred to a workstation rescan.
+
 ``fisheye.cluster.keypoints.registry_finalize`` is the last job of a
 whole-recording keypoint plan.  These tests run the unchanged finalizer on a
 small terminal artifact, so the four members are really published, and then
@@ -12,8 +15,10 @@ the finalizer the geometry run, and the published members bind that run.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -428,3 +433,192 @@ def _build_plan_from(tmp_path: Path):
         refine_memory_limit=None,
         finalizer_resources=LsfResources(queue="short", ncores=1, mem_gb=8),
     )
+
+
+# --- no registry access from the last job ------------------------------------
+
+
+def _forbid_any_registry_open(monkeypatch) -> None:
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("The candidate-validation job opened a registry.")
+
+    monkeypatch.setattr("fisheye.registry.db.Registry.__init__", refuse)
+    monkeypatch.setattr(sqlite3, "connect", refuse)
+
+
+def test_validation_of_a_published_chain_opens_no_registry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    chain = publish_candidate_chain(tmp_path, monkeypatch)
+    plan = plan_record(
+        chain, cache_crop_run=chain.geometry_crop_run, geometry_crop_run=None
+    )
+    write_json_atomic(chain.run_root / "plan.json", plan)
+    registry = Path(plan["registry"])
+    _forbid_any_registry_open(monkeypatch)
+
+    report = validator.finalize_registry(chain.run_root, apply=False)
+
+    assert report["schema"] == (
+        "palette.whole_recording_keypoint_candidate_validator.v3"
+    )
+    assert report["status"] == "ok" and report["errors"] == []
+    assert (report["target_count"], report["validated_count"]) == (1, 1)
+    assert report["apply"] is False and report["activation_performed"] is False
+    assert report["registry_access"] == "none"
+    assert report["deferred_registry_update"] == {
+        "schema_id": "palette.deferred_registry_update",
+        "schema_version": 1,
+        "registry_update": "none",
+        "status": "deferred_to_workstation_rescan",
+        "omitted_registry_job_keys": [],
+        "registry": str(registry),
+        "analysis_zarrs": [str(chain.archive)],
+        "rescan_argv": [
+            "scripts/py",
+            "-m",
+            "fisheye.utils.registry_rescan",
+            "--registry",
+            str(registry),
+            "--fail-on-error",
+            "--reconcile-step-status",
+            str(chain.archive),
+        ],
+    }
+    for removed in (
+        "registry_path",
+        "registry_integrity_before",
+        "registry_integrity_after",
+    ):
+        assert removed not in report
+    assert report["validated"][0]["registry_status"] == "unchanged_candidate_validated"
+    # The registry the plan names was never created, let alone opened.
+    assert not registry.exists()
+
+
+def test_validation_command_takes_no_registry_argument(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    chain = publish_candidate_chain(tmp_path, monkeypatch)
+    write_json_atomic(
+        chain.run_root / "plan.json",
+        plan_record(
+            chain, cache_crop_run=chain.geometry_crop_run, geometry_crop_run=None
+        ),
+    )
+    _forbid_any_registry_open(monkeypatch)
+    output = chain.run_root / "registry" / "registry_finalizer.manual.json"
+
+    assert validator.main([str(chain.run_root), "--output-json", str(output)]) == 0
+    written = json.loads(output.read_text(encoding="utf-8"))
+    assert written["status"] == "ok" and written["registry_access"] == "none"
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as raised:
+        validator.main(
+            [str(chain.run_root), "--registry", str(tmp_path / "registry.sqlite")]
+        )
+    assert raised.value.code == 2
+    assert "unrecognized arguments: --registry" in capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="separate reviewed selector/registry"):
+        validator.main([str(chain.run_root), "--apply"])
+
+
+def test_validator_module_imports_no_registry_code_of_its_own() -> None:
+    tree = ast.parse(Path(validator.__file__).read_text(encoding="utf-8"))
+    imported = {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    } | {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+
+    assert not any(name.startswith("fisheye.registry") for name in imported)
+    assert "sqlite3" not in imported
+    assert not hasattr(validator, "Registry")
+    assert not hasattr(validator, "_check_registry_integrity")
+
+
+def test_planned_validation_job_is_registry_free_and_the_plan_defers_the_update(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _build_plan(tmp_path, monkeypatch, target_count=2)
+    job = next(
+        job for job in plan.lsf_workflow.jobs if job.job_key == "registry_finalize"
+    )
+    separator = job.command.index("--")
+    wrapper, worker = job.command[:separator], job.command[separator + 1 :]
+
+    assert "--registry" not in job.command
+    assert not any(str(plan.registry) in argument for argument in job.command)
+    assert "PALETTE_DISABLE_REGISTRY_WRITES=1" in wrapper
+    assert worker[1:3] == ("-m", "fisheye.cluster.keypoints.registry_finalize")
+    # The job's own parser accepts exactly what the planner renders.
+    parsed = validator.build_parser().parse_args(list(worker[3:]))
+    assert parsed.run_root == plan.run_root and parsed.apply is False
+    assert dict(job.metadata) == {
+        "target_count": 2,
+        "candidate_validation_only": True,
+        "selector_activation": False,
+        "registry_mutation": False,
+        "registry_access": "none",
+        "palette_repo": str(plan.repo),
+        "palette_commit": "a" * 40,
+    }
+
+    zarrs = [str(target.target.analysis_zarr) for target in plan.targets]
+    assert plan.to_json()["deferred_registry_update"] == {
+        "schema_id": "palette.deferred_registry_update",
+        "schema_version": 1,
+        "registry_update": "none",
+        "status": "deferred_to_workstation_rescan",
+        "omitted_registry_job_keys": [],
+        "registry": str(plan.registry),
+        "analysis_zarrs": zarrs,
+        "rescan_argv": [
+            "scripts/py",
+            "-m",
+            "fisheye.utils.registry_rescan",
+            "--registry",
+            str(plan.registry),
+            "--fail-on-error",
+            "--reconcile-step-status",
+            *zarrs,
+        ],
+    }
+    # The historical attribute the combined planner filters on still names the
+    # job; the clearer alias is the same value.
+    assert plan.registry_finalizer_job_key == "registry_finalize"
+    assert plan.candidate_validation_job_key == plan.registry_finalizer_job_key
+
+
+def test_report_repeats_the_plans_deferred_registry_update(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _build_plan(tmp_path, monkeypatch, target_count=2)
+    planner.materialize_plan_bundle(plan)
+    _forbid_any_registry_open(monkeypatch)
+    monkeypatch.setattr(validator, "_validate_target", lambda target: dict(target))
+
+    report = validator.finalize_registry(plan.run_root, apply=False)
+
+    assert report["status"] == "ok" and report["validated_count"] == 2
+    assert (
+        report["deferred_registry_update"] == plan.to_json()["deferred_registry_update"]
+    )
+
+
+def test_validator_refuses_a_plan_that_names_no_registry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    plan = _build_plan(tmp_path, monkeypatch, target_count=1)
+    payload = plan.to_json()
+    del payload["registry"]
+    write_json_atomic(tmp_path / "other" / "plan.json", payload)
+
+    with pytest.raises(ValueError, match="names no registry"):
+        validator.finalize_registry(tmp_path / "other", apply=False)

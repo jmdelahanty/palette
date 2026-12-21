@@ -56,6 +56,11 @@ from fisheye.cluster.lsf import (
     write_json_snapshot,
 )
 from fisheye.cluster.lsf.runtime import RUNTIME_JOB_ID_TOKEN, build_runtime_command
+from fisheye.cluster.registry_update_policy import (
+    DEFERRED_REGISTRY_UPDATE_KEY,
+    deferred_registry_update_record,
+)
+from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
 from fisheye.shared.model_input_transform import (
     ModelInputTransform,
 )
@@ -232,6 +237,17 @@ class WholeRecordingWorkflowPlan:
     registry_finalizer_job_key: str
     lsf_workflow: LsfWorkflow
     keypoint_producer: TailCycleNetProducerBinding | None = None
+    deferred_registry_update: Mapping[str, Any] | None = None
+
+    @property
+    def candidate_validation_job_key(self) -> str:
+        """The last job's key, by what the job does.
+
+        ``registry_finalizer_job_key`` is the same value under its historical
+        name; the job validates candidates and does not open the registry.
+        """
+
+        return self.registry_finalizer_job_key
 
     @property
     def keypoint_producer_name(self) -> str:
@@ -284,6 +300,11 @@ class WholeRecordingWorkflowPlan:
             "targets": [target.to_json() for target in self.targets],
             "registry_finalizer_job_key": self.registry_finalizer_job_key,
             "lsf_workflow": self.lsf_workflow.to_json(),
+            **(
+                {DEFERRED_REGISTRY_UPDATE_KEY: dict(self.deferred_registry_update)}
+                if self.deferred_registry_update is not None
+                else {}
+            ),
         }
 
 
@@ -844,8 +865,6 @@ def build_plan(
         "-m",
         "fisheye.cluster.keypoints.registry_finalize",
         str(resolved_run_root),
-        "--registry",
-        str(resolved_registry),
         "--output-json",
         str(
             resolved_run_root
@@ -866,6 +885,7 @@ def build_plan(
         stage="candidate_validation",
         cwd=resolved_repo,
         environment_overrides={
+            REGISTRY_WRITES_DISABLED_ENV: "1",
             "PALETTE_REPO": str(resolved_repo),
             "PALETTE_COMMIT": normalized_palette_commit,
         },
@@ -895,7 +915,7 @@ def build_plan(
                 "candidate_validation_only": True,
                 "selector_activation": False,
                 "registry_mutation": False,
-                "registry": str(resolved_registry),
+                "registry_access": "none",
                 "palette_repo": str(resolved_repo),
                 "palette_commit": normalized_palette_commit,
             },
@@ -950,6 +970,16 @@ def build_plan(
         registry_finalizer_job_key=finalizer_job_key,
         lsf_workflow=workflow,
         keypoint_producer=producer,
+        # No job of this plan updates the registry, and its last job does not
+        # open it.  The registry has one writer, on the workstation: after the
+        # run, one registry_rescan over these Zarrs.
+        deferred_registry_update=deferred_registry_update_record(
+            registry_path=resolved_registry,
+            analysis_zarrs=[
+                planned.target.analysis_zarr for planned in planned_targets
+            ],
+            omitted_job_keys=(),
+        ),
     )
 
 
@@ -1057,6 +1087,12 @@ def _print_plan(plan: WholeRecordingWorkflowPlan) -> None:
     print(f"  pose_schema: {plan.pose_schema}")
     print(f"  minimum ROI size: {plan.min_roi_size}x{plan.min_roi_size}")
     print(f"  keypoint_storage: {plan.keypoint_storage['effective']}")
+    if plan.deferred_registry_update is not None:
+        print(f"  registry_update: {plan.deferred_registry_update['status']}")
+        print(
+            "  registry_rescan (workstation, after the run): "
+            f"{shell_join(plan.deferred_registry_update['rescan_argv'])}"
+        )
     print()
     print("DAG")
     for target in plan.targets:
