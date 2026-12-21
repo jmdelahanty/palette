@@ -1178,12 +1178,14 @@ def test_candidate_validator_reads_the_model_a_tailcyclenet_plan_names(
         ultralytics.to_json()
     )  # noqa: SLF001
 
-    # The Ultralytics row is what it was: same keys, in the same order.
+    # The Ultralytics row keeps its keys and their order; ``finalizer_crop_run``
+    # (the crop run the members must bind) was added beside ``crop_run``.
     assert list(reference) == [
         "target_id",
         "recording_id",
         "analysis_zarr",
         "crop_run",
+        "finalizer_crop_run",
         "model_set_id",
         "model_run_id",
         "model_sha256",
@@ -1202,6 +1204,7 @@ def test_candidate_validator_reads_the_model_a_tailcyclenet_plan_names(
         "recording_id",
         "analysis_zarr",
         "crop_run",
+        "finalizer_crop_run",
         "keypoint_producer",
         "model_sha256",
         "pose_model_schema_binding_sha256",

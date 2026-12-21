@@ -156,11 +156,20 @@ def _target_rows(plan: Mapping[str, Any]) -> list[dict[str, str]]:
         )
         model_fields = _planned_model_fields(plan, planned, index=index)
         cache = _mapping(planned.get("cache"), field=f"targets[{index}].cache")
+        cache_crop_run = str(cache.get("crop_run") or "")
         row = {
             "target_id": str(target.get("target_id") or ""),
             "recording_id": str(target.get("recording_id") or ""),
             "analysis_zarr": str(target.get("analysis_zarr") or ""),
-            "crop_run": str(cache.get("crop_run") or ""),
+            # The crop run whose pixels the terminal job read (the cache's).
+            "crop_run": cache_crop_run,
+            # The crop run the finalizer was given, which the published members
+            # bind: the target's crop-geometry run when it names one, otherwise
+            # the cache's crop run.  The planner applies the same rule when it
+            # builds the finalize job.
+            "finalizer_crop_run": (
+                str(target.get("geometry_crop_run") or "") or cache_crop_run
+            ),
             **model_fields,
             "raw_run": str(run_names.get("keypoint_run") or ""),
             "quality_run": str(run_names.get("keypoint_quality_run") or ""),
@@ -308,7 +317,7 @@ def _validate_target(target: Mapping[str, str]) -> dict[str, Any]:
     body_payload = body["payload"]
     _require_planned_model(raw_payload["pose_model_schema_binding"], target)
     crop_source = raw_payload["source_crop_snapshot"]
-    if crop_source.get("run_id") != target["crop_run"]:
+    if crop_source.get("run_id") != target["finalizer_crop_run"]:
         raise RuntimeError("Raw keypoint manifest binds a different crop run.")
     raw_digest = canonical_json_sha256(raw)
     quality_digest = canonical_json_sha256(quality)
@@ -325,7 +334,7 @@ def _validate_target(target: Mapping[str, str]) -> dict[str, Any]:
         or sources["raw_keypoint_snapshot"].get("manifest_digest") != raw_digest
         or sources["quality_snapshot"].get("run_id") != target["quality_run"]
         or sources["quality_snapshot"].get("manifest_digest") != quality_digest
-        or sources["crop_snapshot"].get("run_id") != target["crop_run"]
+        or sources["crop_snapshot"].get("run_id") != target["finalizer_crop_run"]
     ):
         raise RuntimeError("Refined candidate source bindings do not match its chain.")
     body_source = body_payload["source_keypoint_snapshot"]
