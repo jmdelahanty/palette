@@ -1,13 +1,19 @@
 ---
 name: palette-pipeline-map
-description: Map of Palette's pipeline from rig recording to cohort release — which stage follows which, what host each runs on, which hand-offs are automatic today and which need a person. Use to orient before running any stage, to answer "what comes next for this recording", or to find the skill for a step.
+description: Map of Palette's pipeline from rig recording to eye angles and export — which stage follows which for a current-layout ("unified") recording, what host each runs on, which hand-offs are automatic, which need Jeremy, and which are unproven or not possible yet. Use to orient before running any stage, to answer "what comes next for this recording", or to find the skill for a step.
 ---
 
 # Palette pipeline map
 
-Reference only. This skill runs nothing. It was assembled on 2026-11-17 from
-code at main `8d5d7809` and from the agents operating each part. Automation
-state changes; re-check an edge before relying on it.
+Reference only. This skill runs nothing. First assembled 2026-11-17 from code
+at main `8d5d7809`. The route for current-layout recordings was rewritten on
+2026-12-21 from the records of the first run of that route (19 to 21 December
+2026) and the code at `fb8620266` (head of pull request #557, not on main when
+written). Automation state changes; re-check an edge before relying on it.
+
+A **current-layout** recording, also called "unified" or "v2", is anything
+recorded since October 2026. Its recording id starts `source_recording_`. A
+**store** is the recording's `<name>_analysis.zarr`.
 
 ## The short version
 
@@ -15,136 +21,184 @@ state changes; re-check an edge before relying on it.
   registered without a person.
 - The transfer that puts the delivery in staging is run by hand on the rig.
 - Nothing fires after registration. Every later stage is launched by a person
-  who writes a manifest and picks the models.
-- Inside one launched DAG, the jobs chain themselves through LSF dependencies.
-- Unified v2 recordings (everything recorded since October 2026) have intake
-  products only. No detection, pose, mask or analysis run exists for them.
+  from ws1, with Jeremy's go-ahead, from a commit-pinned deployment.
+- Inside one launched plan, the jobs chain themselves through LSF
+  dependencies.
+- One step is Jeremy's and no one else's: accepting the dish in the review
+  app.
+- For current-layout recordings the route now runs from intake to eye angles.
+  It reached eye angles on one recording. No export can be made yet.
+
+How far the route had run on 2026-12-21, of about 254 current-layout
+recordings:
+
+| Reached | Recordings |
+|---|---|
+| Detect run and arena geometry | 44 |
+| Dish accepted, gated refined detection | 42 |
+| Crop runs | 31 |
+| Keypoints and masks, validated and registered | 30 (28 non-pigmented, 2 pigmented) |
+| Keypoints and masks in the current plan order, mask bundle active, subject shape, eye angles | 1 |
+| Any Parquet export | 0 |
 
 ## Workload diagram
 
 Thick arrows run automatically today. Thin arrows are launched by a person.
-Dotted arrows are designed but not built. Hexagons are human decisions.
+Dotted arrows are not possible yet. Hexagons are human decisions.
 
 ```mermaid
 flowchart TD
   subgraph RIG["Rig (pancake0 / omnifin0)"]
-    record["Record session<br/>Orange video + Citrus H5"]
+    record["Record session<br/>full-frame video, live crop video<br/>and crop record, Citrus H5"]
     sealrig["Finalize and seal folder<br/>receipts, validation log"]
     transfer{{"Operator runs transfer<br/>transfer_as_domain_user.sh"}}
   end
 
-  subgraph WS1["delahantyj-ws1 — only registry writer, no bsub"]
+  subgraph WS1["delahantyj-ws1 — registry writer, planners run here, no bsub"]
     poller["Poller, cron every 5 min<br/>claims marker in staging"]
     registrar["Registrar, cron every 5 min<br/>register_completed_imports"]
     registry[("palette_registry.sqlite")]
-    geomreview{{"Arena geometry review<br/>apply_geometry_review_approval"}}
+    accept{{"Jeremy accepts the dish<br/>review app, one Accept button"}}
+    maskact{{"Mask bundle activation<br/>plan, then apply"}}
+    rescan["Registry rescan<br/>after a stage validates"]
     labeling{{"Labeling review<br/>web app, Apply, palette approve"}}
-    kpactivate{{"Activate keypoint bundle<br/>reviewed plan"}}
-    cohortspec{{"Cohort spec and<br/>chaser authority manifest"}}
     train["Train model<br/>ws1 GPU only, no LSF path yet"]
     promote{{"Promote model package<br/>promote_registered_model"}}
   end
 
   subgraph LSF["LSF cluster, reached through login1-citrus-poller"]
     import["Import job<br/>organize, per-camera Zarr, receipt"]
-    geometry["Arena geometry<br/>import, fit, compare"]
-    detect["Detect"]
-    detectq["Detect quality"]
-    refdetect["Refined detect"]
-    crop["Crop + flat ROI cache"]
-    keypoints["Keypoints + finalize<br/>raw, quality, refined, body frame"]
-    masks["Subject masks + finalize<br/>inactive bundle"]
-    tracks["Arena assignment, tracks"]
-    analysis["Analysis workflow DAG<br/>kinematics, bouts, shape, eyes, tail"]
-    chaser["Chaser analytics array"]
-    finalize["Registry finalizer job"]
-    cohort["Cohort release<br/>collection, export, statistics, report"]
+    livedetect["Detect run from the rig's<br/>live crop record (one CPU job)"]
+    detect["Offline whole-video detection<br/>(GPU)"]
+    geometry["Arena geometry campaign<br/>rig dish + Palette's rim fit"]
+    gated["Gate, detect quality,<br/>gated refined detection"]
+    crop["Crop stage<br/>hybrid crop, crop geometry,<br/>targets file"]
+    kp["ROI cache, keypoints,<br/>keypoint bundle activation,<br/>coordinate successor"]
+    masks["Mask inference, finalization,<br/>bundle publication, validation"]
+    shape["Subject shape"]
+    eyes["Eye angles v6<br/>plan with receipt, then apply"]
+    behavior["Tracks, kinematics,<br/>bouts, tail"]
+    export["Parquet export"]
     trainzarr["Training Zarr import<br/>and review bootstrap"]
   end
-
-  share{{"Collaborator share<br/>copy, README, approved email"}}
 
   record ==> sealrig --> transfer
   transfer ==> poller ==> import ==> registrar ==> registry
 
-  registry -.->|"no trigger exists"| detect
-  registry --> geometry --> geomreview
+  registry -.->|"no trigger exists"| livedetect
+  registry --> livedetect --> rescan
   registry --> detect
-  detect ==> detectq ==> refdetect
-  refdetect --> crop
-  crop ==> keypoints
-  crop ==> masks
-  keypoints ==> masks
-  keypoints --> kpactivate
-  refdetect --> tracks
-  tracks --> analysis
-  kpactivate --> analysis
-  masks --> analysis
-  geomreview --> analysis
-  analysis ==> finalize ==> registry
-  analysis --> chaser ==> finalize
-  chaser --> cohortspec --> cohort
-  registry --> share
-  cohort --> share
+  registry --> geometry
+  livedetect --> accept
+  detect --> accept
+  geometry --> accept
+  accept ==> gated
+  gated --> crop
+  crop --> kp
+  kp ==> masks
+  masks --> rescan --> registry
+  masks --> maskact --> shape --> eyes
+  eyes -.->|"v6 runs not eligible"| export
+  masks -.->|"never run on current layout"| behavior -.-> export
 
   registry --> trainzarr --> labeling
-  keypoints --> labeling
+  kp --> labeling
   masks --> labeling
   labeling --> train --> promote
   promote --> detect
-  promote --> keypoints
+  promote --> kp
   promote -->|"Orange builds TensorRT engine"| record
 ```
 
-## Stages
+## Stages for a current-layout recording
 
-| Stage | Host | Started by | Automatic hand-off to the next stage |
-|---|---|---|---|
-| Record, finalize, seal | rig | operator or Citrus completion | Yes, up to the sealed folder |
-| Transfer to staging | rig | operator, by hand | — |
-| Intake: poll, import, register | ws1 cron + LSF | marker in staging | Yes, through registration. Nothing after. |
-| Arena geometry | LSF, then review on ws1 | operator | No. Human approval writes the selection. |
-| Detect → quality → refined detect | LSF | operator | Within one launched DAG |
-| Crop + ROI cache | LSF | operator | Within one launched DAG |
-| Keypoints and subject masks | LSF GPU | operator | Within one launched DAG |
-| Activation of keypoint / mask bundles | ws1 | operator | No. Keypoints need a reviewed plan. No standalone mask activator exists. |
-| Analysis workflow DAG | LSF, one job per recording | operator | Its registry finalizer chains |
-| Chaser analytics | LSF array | operator | Its registry finalizer chains |
-| Cohort freeze, export, report | ws1 + LSF | operator | The four release stages chain |
-| Collaborator share | ws1 | operator, each email approved | No. No export contract or marker exists. |
-| Labeling, training, promotion | ws1 | operator | No |
+"Jeremy" in the fourth column means his explicit go-ahead in the session
+doing the work (see `palette-cluster-run-rules`). "His decision" means the
+act itself is his.
 
-## What intake produces, and how detection picks it up
+| # | Stage | Where it runs | Started by | State on 2026-12-21 | Skill |
+|---|---|---|---|---|---|
+| 0 | Record, finalize, seal | rig | operator | Routine | — |
+| 0 | Transfer to staging | rig | operator, by hand | Routine | — |
+| 1 | Intake: poll, import, register | ws1 cron + LSF | marker in staging | Automatic through registration; nothing after | `palette-intake-status` |
+| 2a | Detect run from the rig's live crop record | one LSF CPU job, then a ws1 registry rescan | agent, Jeremy's go | Proven on 1 clean recording | `palette-run-recording-to-crops` |
+| 2b | Offline whole-video detection | LSF GPU | agent, Jeremy's go | Ran on 43 | `palette-detect-whole-video` |
+| 3 | Arena geometry campaign | LSF (one GPU job per recording) | agent, Jeremy's go | Ran on 44; single-clip recordings only | `palette-run-recording-to-crops` |
+| 4 | Dish acceptance | review app on ws1 | Jeremy: his decision | 42 accepted | `palette-run-recording-to-crops` |
+| 5 | Gate, detect quality, gated refined detection | LSF | automatic on Accept | Ran on 42 | `palette-run-recording-to-crops` |
+| 6 | Crop stage: hybrid crop, crop geometry, targets file | LSF | agent, Jeremy's go | Ran on 31 | `palette-run-recording-to-crops` |
+| 7 | ROI cache, keypoints, keypoint bundle activation, coordinate successor | LSF GPU + CPU | agent, Jeremy's go; one plan with stage 8 | Current order ran on 1; older order on 30 | `palette-run-keypoints-and-masks` |
+| 8 | Mask inference, finalization, bundle publication, validation | LSF GPU + CPU | automatic inside the plan of stage 7 | Same | `palette-run-keypoints-and-masks` |
+| 9 | Registry rescan | ws1 only | agent, Jeremy's go | Ran after every validated session | `palette-run-keypoints-and-masks` |
+| 10 | Mask bundle activation | ws1 | agent, Jeremy's go; plan reviewed first | Ran on 1 | `palette-run-eye-angles` |
+| 11 | Subject shape | LSF | agent, Jeremy's go | Ran on 1 | `palette-run-eye-angles` |
+| 12 | Eye angles v6 | LSF, two jobs | agent, Jeremy's go | Ran on 1; values checked by the eye-angle owner | `palette-run-eye-angles` |
+| 13 | Parquet export | — | — | Not possible yet | `palette-run-eye-angles`, "What is not possible yet" |
 
-Read this before touching detection on anything recorded since October 2026.
-Checked against main `82e692ab` and the live registry on 2026-11-30.
+What is automatic, in one place: stage 1; stage 5 once Jeremy presses Accept;
+the jobs inside each launched plan (stage 6's three, stages 7 and 8 together).
+Everything else waits for a person.
 
-What intake leaves behind for one camera of a unified (Citrus/Orange v2)
-recording:
+What is unproven or blocked, in one place:
+
+- Recordings stored as several clips stop at stage 3.
+- A recording with no rig-registered dish cannot pass stage 4. Approval from
+  Palette's fit alone exists as core code and has never run on real data.
+- A recording with no full-frame video cannot pass stage 3.
+- Stage 2a was proven on one recording with no failed crops.
+- Pigmented fish are on hold at stage 7 until a new pose model is trained.
+- 28 recordings have keypoints and masks from the older order. They validated
+  and cannot feed stage 12; they are to be run again.
+- Stage 13: the single-recording export takes only selector-eligible eye-angle
+  runs and v6 runs are not eligible yet; the cohort export needs tracks,
+  kinematics and bouts, which have never run on a current-layout recording.
+
+Each of the four `palette-run-*` skills ends with its own "not proven" list.
+
+## Older recordings
+
+Recordings from before October 2026 (GoodCopBadCop, GoodBatBadBat, sleepyfish
+and others) went further along an older route, launched stage by stage:
+
+| Stage | Host | Automatic hand-off to the next stage |
+|---|---|---|
+| Detect → quality → refined detect | LSF | Within one launched DAG |
+| Crop + ROI cache | LSF | Within one launched DAG |
+| Keypoints and subject masks | LSF GPU | Within one launched DAG |
+| Analysis workflow DAG (kinematics, bouts, shape, eyes, tail) | LSF, one job per recording | Its registry finalizer chains |
+| Chaser analytics | LSF array | Its registry finalizer chains |
+| Cohort freeze, export, report | ws1 + LSF | The four release stages chain |
+| Collaborator share | ws1 | No. Each email approved. |
+| Labeling, training, promotion | ws1 | No |
+
+None of the analysis, chaser or cohort stages has run on a current-layout
+recording.
+
+## What intake produces, and how the later stages find it
+
+What intake leaves behind for one camera of a current-layout recording:
 
 - `recordings/<session>_Cam<serial>/` with `cams/`, `raw/`, `derived/`,
   `zarr/<name>_analysis.zarr` and `recording_manifest.json`.
-- `derived/recording_frame_index/recording_clip_index.json`. This is where
-  the video paths are.
+- `cams/acquisition/external_recorder/`: the full-frame video
+  `Cam<serial>_external.mp4` with its `_summary.json` and `_keyframes.json`.
+  `cams/acquisition/external_crop_recorder/`: the rig's live crop video.
+- `derived/recording_frame_index/recording_clip_index.json`: where the video
+  paths are.
+- `raw/recording_geometry_bundle/`: the rig's registered dish for the day.
+- In the store: the frame clock, the camera-frame record, the crop stream with
+  its ledger (one row per frame: where the rig cropped), and the rig's
+  realtime detection record.
 - Registry rows: a dataset, and stream rows in `acquisition_video_streams`.
 
-Every unified recording is stored as a clip collection (contract
+Every current-layout recording is stored as a clip collection (contract
 `source_profile: rolling_clip_collection_v1`), including ordinary single-file
-recordings. A whole video is a collection with one clip. Of 148 full-frame
-streams, 140 have one clip and 8 have 2 to 10.
+recordings: a whole video is a collection with one clip. Counted on
+2026-11-30: of 148 full-frame streams, 140 had one clip and 8 had 2 to 10.
 
-In the registry stream rows for unified recordings, `role`, `video_path` and
-`source` are NULL. Legacy recordings carry a role
-(`ingest_authoritative_full_frame` for the full frame,
-`runtime_derived_acquisition_input` for the rig's crop video) and a
-`video_path`. Do not read the NULLs as damage; read the clip index.
-
-Palette has two detection planners:
-
-| Planner | Finds targets by | Unified recordings |
-|---|---|---|
-| `fisheye.cluster.whole_video_detection` | Registry query; role and `video_path` for legacy, the clip index for unified | Accepted since `19322674`; refused with "found 0" before it |
-| Clipped path: `fisheye.cluster.clipped_inference`, `clipped_detection`, `clipped_detection_evidence` | A hand-written target manifest | Built for clips: one work unit per clip as an LSF array, per-clip evidence, then one recording-level `detect_runs` |
+In the registry stream rows for these recordings, `role`, `video_path` and
+`source` are NULL. Older recordings carry a role and a `video_path`. Do not
+read the NULLs as damage; read the clip index.
 
 The contract that turns a recording's layout into planner targets is
 `fisheye.cluster.recording_layout`. The rules live in the code and in
@@ -152,51 +206,28 @@ The contract that turns a recording's layout into planner targets is
 `docs/production_dag_recording_layout_design.md`; read those rather than
 relying on this summary.
 
-**Merged, never run on a GPU:** PR #491 merged as `19322674` on
-2026-12-01. As described by the `intake-workflow` agent, which wrote it:
-
-- `fisheye.cluster.whole_video_detection` plans legacy streams as before and
-  unified streams as one job per clip, for any clip count.
-- Each clip maps to recording frames through
-  `derived/recording_frame_index/recording_frame_index.parquet`, which is
-  sealed by digest in the recording's canonical acquisition record.
-- Clips go through the existing per-clip detection and are assembled into one
-  recording-level `detect_runs`.
-- Refused by name: camera mismatch, frame counts that do not sum, member
-  drift, a missing clip, a tampered index, and a stream with neither a role
-  nor a clip index.
-
-Before running it on a unified recording:
-
-- Use a deployment at or after `19322674`. The live intake pin has included
-  it since 2026-12-01 (`9ffce752`, then `c9f9e192` on 2026-12-02), but the
-  intake pin only governs intake. Detection runs from whatever deployment is
-  passed as `--repo`.
-- Submitting any analysis on unified recordings overrides Jeremy's
-  2026-11-15 intake-only rule. It needs his explicit word each time, not a
-  relayed one.
-- Nothing has run on a GPU. No unified recording has detections. The longest
-  clip is 544,032 frames, estimated at about 93 minutes against the 2 hour
-  GPU run limit; a test on it was proposed and not approved.
-- `clipped_inference` and `native_detection_campaign` still expect the index
-  files at the recording root and do not accept unified recordings.
-
 Which registry table owns which field, per the `intake-workflow` agent:
 recording context in `recordings`, camera fields in `provenance`, encoder
-settings in `acquisition_video_stream_encoders`. The rule is to land in
-`docs/registry_data_governance_policy.md` with PR #487; it was not in that
-file on main at `82e692ab`.
+settings in `acquisition_video_stream_encoders`.
 
 ## What decides that a stage is complete
 
 The Zarr run group is the source of truth: its completion attributes together
-with the parent's `latest` / `latest_complete` selectors or a complete
-`authoritative_run`. The registry table `recording_step_status` is a
-projection of that and can lag well behind. Sentinel files and the intake
-ledger are caches. An exit code of 0 is not proof.
+with the parent's `latest` / `latest_complete` selectors, a complete
+`authoritative_run`, or a root authority record (`keypoint_bundle_authority`,
+`subject_mask_authority`). The registry table `recording_step_status` is a
+projection of that, refreshed by a rescan, and can lag. Sentinel files and the
+intake ledger are caches. An exit code of 0 is not proof.
+
+Many runs on the current route are complete and selector-ineligible on
+purpose, and their parents have no `latest`: refined detections, both crop
+runs, keypoint and mask members, the candidate subject-shape run, v6 eye
+angles. The next stage is given their names explicitly. Do not read a missing
+`latest` as a missing stage, and do not resolve `latest` where a skill tells
+you to name the run.
 
 `palette plan <recording>` reads the Zarr and reports the next runnable stage.
-Nothing automated calls it.
+Nothing automated calls it, and it still suggests retired commands.
 
 ## What is missing before arrival can drive the whole chain
 
@@ -204,18 +235,21 @@ Nothing automated calls it.
 2. A trigger after registration.
 3. A recipe that says which detection, pose, mask and analysis workloads a
    recording gets. Protocol identity reaches Palette but nothing maps it to
-   work, and the registry's protocol hash is empty for unified recordings.
+   work, and the registry's protocol hash is empty for current-layout
+   recordings.
 4. Manifest generation from registry and Zarr state, and a pinned production
-   model per stage.
-5. Human decisions as explicit waits with a notification: geometry approval,
-   labeling review, bundle activation, cohort membership.
-6. Registry writes between stages routed through the workstation writer.
+   model per stage. Today each manifest is written per batch by a small script
+   in an operations folder.
+5. Human decisions as explicit waits with a notification: dish acceptance,
+   labeling review, mask bundle activation, cohort membership.
+6. Registry writes between stages routed through the workstation writer. Done
+   for the crop and keypoint-and-mask planners; the geometry, approval and
+   detection workflows still write from a node.
 7. Alerting. Today a Kerberos expiry on ws1 stops intake silently.
-8. Downstream stages that accept unified v2 and multi-fish recordings. See
-   "What intake produces, and how detection picks it up" above. One further
-   point from code reading only: the clipped planners look for
-   `recording_clip_index.json` at the recording root while intake writes it
-   under `derived/recording_frame_index/`.
+8. One planner from masks to eye angles, and the behaviour stages (tracks,
+   kinematics, bouts) on current-layout recordings.
+9. Recordings stored as several clips, with no rig dish, or with no
+   full-frame video.
 
 ## Where this is going
 
@@ -231,19 +265,34 @@ New stage automation should therefore be written as Snakemake rules on the
 existing runner (`src/fisheye/flow/`), not as new shell launchers or new cron
 lines.
 
-## Detection entry points: which ones work
+Jeremy on 2026-12-21, on detection: the rig's live crop record should be the
+detect run, because detecting again afterwards is wasteful and recordings
+with no full-frame video are coming. Stage 2a is the first step of that.
 
-Use the structured planners, run on ws1 with `--dry-run` and then `--apply`,
-from a commit-pinned deployment. `--dry-run` is not read-only: it writes the
-plan into the run root and opens the live registry read-write, which applies
-any migration the deployment has that the registry lacks. The whole-video
-planner's last job writes the registry from an LSF node. Both are covered in
-`palette-detect-whole-video`.
+## Entry points: which ones work
 
-- Whole video: `scripts/py -m fisheye.cluster.whole_video_detection`
-- Clipped: `scripts/run_clipped_inference_dag.sh --workflow-scope detection|full`
-- Detection only: `scripts/py -m fisheye.cluster.native_detection_campaign`
-- Geometry: `scripts/py -m fisheye.cluster.arena_geometry_campaign`
+Run on ws1 from a commit-pinned deployment, dry run or plan first.
+`--dry-run` is not read-only: it writes the plan into the run root and opens
+the live registry, which applies any migration the deployment has that the
+registry lacks (`palette-cluster-run-rules`, rule 2).
+
+| Stage | Entry point |
+|---|---|
+| 2a | `scripts/py -m fisheye.utils.publish_acquisition_live_detect_run` |
+| 2b | `scripts/py -m fisheye.cluster.whole_video_detection` |
+| 3 | `scripts/py -m fisheye.cluster.arena_geometry_campaign` |
+| 4, 5 | `scripts/run_geometry_review.sh` (the app; Accept submits the jobs) |
+| 6 | `scripts/py -m fisheye.cluster.whole_recording_crop` |
+| 7, 8 | `scripts/py -m fisheye.cluster.whole_recording_analysis` |
+| 9 | `scripts/py -m fisheye.utils.registry_rescan` |
+| 10 | `scripts/py -m fisheye.cluster.subject_masks.activate_recording_bundle` |
+| 11 | `scripts/py -m fisheye.analysis_workflows.materializers.subject_shape` |
+| 12 | `scripts/py -m fisheye.analysis_workflows.materializers.eye_angles` |
+
+For recordings in the older clipped layout only:
+`scripts/run_clipped_inference_dag.sh --workflow-scope detection|full` and
+`scripts/py -m fisheye.cluster.native_detection_campaign`. They take a
+hand-written manifest and have no skill.
 
 Do not use these. They are retired or refuse at run time, and several docs and
 the `palette plan` suggestions still point at them:
@@ -256,35 +305,11 @@ the `palette plan` suggestions still point at them:
   refiner
 
 `scripts/submit_whole_recording_analysis_bsub.sh` is keypoint and mask
-inference, despite its name.
+inference, despite its name; use the Python planner with `--submit-host`.
 
 Launchers differ in polarity. Most only render until given `--submit` or
 `--apply`; `scripts/submit_chaser_analytics_bsub.sh` submits unless given
 `--dry-run`. Check before running any launcher.
-
-## Keypoints and subject masks: blocked, no skill
-
-Checked 2026-12-02 against main `a4ece1b9`. The planner is
-`fisheye.cluster.whole_recording_analysis`
-(`scripts/submit_whole_recording_analysis_bsub.sh`). It has no skill, by
-Jeremy's decision on 2026-12-03, until the first point below is fixed.
-
-- `--apply` runs `bsub` on the machine it is started on, so it has to run on
-  an LSF login node; ws1 has no `bsub`. Planning opens the registry
-  read-write, which can apply migrations. Together that means a registry open
-  from a host that is not ws1. The detection planner submits over SSH from ws1
-  (`build_ssh_bsub_runner`); this planner does not yet.
-- The pose model is not settled. An August 2026 doc
-  (`docs/whole_recording_keypoint_v2_production_adapter_20260805.md`) rejects
-  the pose model of that time for broad inference. The newest registered pose
-  model, `pose_head_192_recovered_reviewed_v001` (2026-09-15), takes a
-  192 x 192 head crop; whether the planner's model-input contract can feed it
-  from Palette's crop runs has not been checked. Jeremy plans to train a model
-  for 384 x 384 crops. No registered pose model has a 384 input.
-- It needs a hand-written target manifest and a model-input contract file per
-  run. Nothing generates either.
-- It needs a crop run, and no unified recording has detections or crops.
-- The planner was last changed on 2026-08-16.
 
 ## Training
 
@@ -313,8 +338,8 @@ archived as a git bundle in
 They are not on GitHub.
 
 The Python LSF kernel in `src/fisheye/cluster/lsf/` exports `PALETTE_COMMIT`
-but nothing on the node checks it. Only the shell launchers re-check the
-commit inside the job.
+but nothing on the node checks it. Only the shell launchers and the one-off
+job files in operations folders re-check the commit inside the job.
 
 To see what training data, skeletons, models and per-recording outputs exist,
 or to give a collaborator read access in place, use
@@ -330,13 +355,16 @@ merged export, and a new or changed file format needs Jeremy's word first.
 
 | Step | Skill |
 |---|---|
+| The rules every cluster run follows, and why | `palette-cluster-run-rules` |
 | Is intake running, did a delivery register | `palette-intake-status` |
 | A delivery failed or was refused: diagnose, pick a recovery | `palette-intake-triage` |
 | Move live intake to a new commit, or roll back | `palette-intake-repin` |
-| Detect, detect quality, refined detect and crop geometry for registered recordings | `palette-detect-whole-video` |
 | Find recordings by species, dpf, line, protocol/assay or fish, and their video paths (read-only) | `palette-find-recording` |
+| From a registered recording to crop runs: detect run (live or offline), arena geometry, Jeremy's dish acceptance, crop stage | `palette-run-recording-to-crops` |
+| Offline whole-video detection in detail | `palette-detect-whole-video` |
+| Keypoints and masks for whole recordings, validation, registry rescan | `palette-run-keypoints-and-masks` |
+| Mask bundle activation, subject shape, eye angles; what cannot be exported | `palette-run-eye-angles` |
 | Find training sets, skeletons, models and model outputs; catalogue them read-only for a collaborator | `palette-training-data-export` |
 | Rules for training zarrs, splits, merged sets and new file formats (read before writing any) | `palette-training-data-layout` |
 
-More are being added one step at a time. A step without a skill here has no
-verified procedure yet.
+A step without a skill here has no verified procedure yet.

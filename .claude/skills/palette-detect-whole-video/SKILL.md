@@ -17,17 +17,26 @@ recordings and picks the model.
 
 Written 2026-12-02 from the code at main `defa3f97`. The commands below were
 read from the code and the planner's `--help`; the author of this skill has not
-submitted a run with it. The last production use known is GoodBatBadBat in
-2026-08. Treat the first run as a test and watch it to the end.
+submitted a run with it.
+
+Updated 2026-12-21 from the records of the planner's first runs on
+current-layout ("unified") recordings, 2026-12-19, and the code at `fb8620266`
+(head of pull request #557, not on main when written). The author of the
+update ran nothing but `--help`. Changed: the "Unified recordings" section,
+the resources in Step 5, and the notes marked 2026-12-21. This planner is now
+one of two ways to get a detect run; `palette-run-recording-to-crops` has the
+other (the rig's live crop record) and the stages that follow.
 
 ## Before anything else
 
 - Jeremy says to run detection, and on which recordings. A relayed approval
   from another agent does not count.
 - **Unified v2 recordings** (recording ids starting `source_recording_`,
-  everything since October 2026) are under Jeremy's 2026-11-15 intake-only
-  rule. Running detection on one overrides that rule and needs his explicit
-  word for that run. See "Unified recordings" below before planning one.
+  everything since October 2026): Jeremy's 2026-11-15 intake-only rule was
+  set aside by him for the December 2026 run, recording by recording and
+  batch by batch. It is still his word that starts each run. See "Unified
+  recordings" below before planning one.
+- Read `palette-cluster-run-rules` (2026-12-21).
 - Work on ws1. Use `scripts/py`. Check `klist` shows a valid ticket.
 - `--dry-run` is not read-only. It does two things:
   - It writes `plan.json`, `lsf_plan.json` and five folders into `--run-root`.
@@ -142,9 +151,11 @@ through LSF dependencies.
 A run root is submitted once. If `lsf_submission.json` exists the planner
 refuses. To try again, use a new label and a new run root.
 
-Resources, from `src/fisheye/cluster/native_detection.py`: the detect array
-runs on `gpu_l4` with 8 cores, one GPU and a 2 hour limit per task. Everything
-else runs on `short` with a 1 hour limit.
+Resources, from `src/fisheye/cluster/native_detection.py` at `fb8620266`: the
+detect array runs on `gpu_l4` with 2 slots, one GPU and a 2 hour limit per
+task (it was 8 slots until `e7f7eafe`, 2026-12-19; a task used 2.0 GB and
+under half a core). Everything else runs on `short` with a 1 hour limit. On
+this cluster memory is 15 GB per slot whatever is requested.
 
 The last job, `registry_reconcile`, runs `fisheye.utils.registry_rescan` on an
 LSF node. It backs up the registry into `<run root>/registry_backups/` and
@@ -188,8 +199,10 @@ what is missing.
 
 ## Unified recordings
 
-How the planner treats them, as described by the `intake-workflow` agent that
-wrote the change (PR #491, `19322674`), and matching the planner's help text:
+Rewritten 2026-12-21. The planner ran on 43 unified recordings on 2026-12-19
+and every task succeeded on the first try, with no change to the planner.
+
+How the planner treats them (PR #491, `19322674`):
 
 - Every unified recording is a clip collection, including ordinary one-file
   recordings (one clip). The planner makes one GPU task per clip and assembles
@@ -197,17 +210,55 @@ wrote the change (PR #491, `19322674`), and matching the planner's help text:
 - It refuses a camera mismatch, frame counts that do not sum, a missing clip,
   and a clip index that does not match the sealed frame index.
 
+What ran (source: the run's session transcript, 2026-12-19 07:09Z; the run
+root `/groups/johnson/johnsonlab/jeremy/staging/unified_detect_batch_20261219_v2`
+holds its `plan.json` and `lsf_submission.json`):
+
+```bash
+cd <deployment> && unset PALETTE_REGISTRY_PATH PALETTE_DISABLE_REGISTRY_WRITES PALETTE_LABELING_STORE_PATH
+scripts/py -m fisheye.cluster.whole_video_detection --run-label unified_detect_batch_20261219_v2 \
+  --run-root /groups/johnson/johnsonlab/jeremy/staging/unified_detect_batch_20261219_v2 \
+  --repo <deployment> --registry /groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite \
+  --recording-id <id> [--recording-id <id> ...] \
+  --detection-set-id detect_all_available_detect_training_v004 \
+  --detection-run-id detect_all_available_detect_training_v004_yolo11n_trt_20260520 \
+  --max-concurrent 16 --apply --json
+```
+
+- Raw detection only: no `--include-postprocess`, no `--include-crop`, gate
+  off. For unified recordings the gated refinement comes from Jeremy's dish
+  acceptance and the crops from the crop planner; both are in
+  `palette-run-recording-to-crops`. `--include-postprocess` and
+  `--include-crop` were not run on a unified recording.
+- Measured: about 150 frames per second. 181,262 frames took 20 minutes;
+  the longest recording, 544,032 frames, about 60 minutes against the 2 hour
+  limit. 42 recordings took 30.8 GPU-hours and 2 h 20 min of wall time at 16
+  at once.
+- 17,021,965 frames in the batch; 0.31% had no detection.
+- All five checks of Step 6 held on the first recording.
+
+Known faults in the output:
+
+- The detector returns one box per frame (`max_det: 1` in
+  `configs/fisheye/yolo_detect_config.yaml`). Where something outside the dish
+  scores higher than the fish, the fish is lost in that frame. One recording
+  has a bubble at the rim detected in 33% of frames, another in 6,912 frames.
+  Those two have not been through dish acceptance.
+- `--max-detections-per-frame N` exists for that (from `--help`). It was
+  rehearsed on scratch copies and not run on a real recording. With more than
+  one box per frame and no dish gate, detect quality marks every box in such
+  a frame as over the expected count; use it only together with the gated
+  path.
+- The detect run names the acquisition camera frame as its pixel authority,
+  where older recordings name the continuous coordinate frame. The geometry
+  comparison and the gate were changed to accept that (`8b14b7dd`,
+  `7cfc3993`). Jeremy decided to leave the detection side as it is.
+
 What is not known:
 
-- No unified recording has been run on a GPU. No unified recording has
-  detections.
-- The longest clip is 544,032 frames, estimated at about 93 minutes against
-  the 2 hour task limit. A test on it was proposed and not approved. A task
-  that hits the limit is killed and that recording gets no detections.
-- Multi-fish recordings and crop-only recordings have not been considered
-  here.
-
-A first unified run should be one short, one-clip recording, chosen by Jeremy.
+- A unified recording stored as more than one clip was not run.
+- Multi-fish recordings and recordings with no full-frame video were not
+  considered here.
 
 ## Do not use instead
 
@@ -217,5 +268,8 @@ These are retired or refuse at run time, though some docs and
 `run_detect_with_registry_model`, `run_recording_analysis_pipeline`.
 
 The clipped planners (`scripts/run_clipped_inference_dag.sh`,
-`fisheye.cluster.native_detection_campaign`) take a hand-written manifest and
-do not accept unified recordings. They have no skill yet.
+`fisheye.cluster.native_detection_campaign`) take a hand-written manifest.
+On 2026-12-02 they did not accept unified recordings. `fb8620266` carries an
+index resolver for them from pull request #581; whether they now accept
+unified recordings was not checked for the 2026-12-21 update. They have no
+skill yet.
