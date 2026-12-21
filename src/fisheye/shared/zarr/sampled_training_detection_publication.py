@@ -26,8 +26,16 @@ from fisheye.shared.atomic_run_publisher import (
 from fisheye.shared.detection_producer_lifecycle import (
     ARTIFACT_PAYLOAD_INVENTORY_SEAL_ATTR,
     DETECTION_ARTIFACT_RUN_FAMILY,
+    UNBOUND_PRODUCER_MANIFESTS,
     require_detection_artifact_parent,
     validate_artifact_payload_inventory_seal,
+)
+from fisheye.shared.zarr.training_detection_producer_artifact import (
+    MANIFEST_ID_BY_PRODUCER_KIND,
+    SCORE_SEMANTICS_DETECTOR_CONFIDENCE,
+    TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID,
+    TRAINING_STORE_REFERENCE_NODE_PATH,
+    array_payload_sha256,
 )
 from fisheye.shared.instance_keys import mint_detection_instance_keys
 from fisheye.shared.run_provenance import build_writer_run_provenance
@@ -300,6 +308,14 @@ def _artifact_evidence(
         raise FileNotFoundError(f"Detection artifact run not found: {path}")
     artifact = zarr.open_group(str(path), mode="r", use_consolidated=False)
     seal = validate_artifact_payload_inventory_seal(artifact)
+    if artifact.attrs.get("schema_id") == TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID:
+        return artifact, _producer_artifact_evidence(
+            artifact,
+            artifact_run_id=artifact_run_id,
+            seal=seal,
+            raw=raw,
+            dimensions=dimensions,
+        )
     if artifact.attrs.get("schema_id") != "palette.training_detection_artifact.v1":
         raise ValueError("Artifact is not a sampled-training detector output.")
     if artifact.attrs.get("stage_selector_eligible") is not False:
@@ -335,6 +351,91 @@ def _artifact_evidence(
         "model_registry_run_id": str(artifact.attrs.get("model_registry_run_id")),
         "model_registry_set_id": artifact.attrs.get("model_registry_set_id"),
         "model_path": str(artifact.attrs.get("model_path")),
+    }
+
+
+def _producer_artifact_evidence(
+    artifact: Any,
+    *,
+    artifact_run_id: str,
+    seal: Mapping[str, Any],
+    raw: Any,
+    dimensions: SampledTrainingDetectionDimensions,
+) -> dict[str, Any]:
+    """Evidence for a detector output whose boxes no model run on the store made.
+
+    The payload seal has already validated the output's registered manifest,
+    its source evidence digest and that evidence against the run binding.
+    What is checked here is that the evidence is about THIS store as it is
+    now: the same frame axis, the same frame mapping, the same camera extent.
+    """
+
+    manifest_id = str(seal.get("unbound_numeric_manifest_id") or "")
+    if manifest_id not in MANIFEST_ID_BY_PRODUCER_KIND.values():
+        raise ValueError(
+            "Detector output declares a manifest that is not a registered "
+            f"training-store producer: {manifest_id!r}."
+        )
+    manifest = UNBOUND_PRODUCER_MANIFESTS[manifest_id]
+    if artifact.attrs.get("stage_selector_eligible") is not False:
+        raise ValueError("Detection artifact must remain selector-ineligible.")
+    if artifact.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+        raise ValueError("Detection artifact is not complete.")
+    evidence = artifact.attrs.get(manifest.source_evidence_attr)
+    evidence_sha256 = str(
+        artifact.attrs.get(f"{manifest.source_evidence_attr}_sha256") or ""
+    )
+    if not isinstance(evidence, Mapping) or evidence_sha256 != canonical_json_sha256(
+        dict(evidence)
+    ):
+        raise ValueError("Detector output source evidence is absent or stale.")
+    producer = evidence.get("producer")
+    if (
+        not isinstance(producer, Mapping)
+        or MANIFEST_ID_BY_PRODUCER_KIND.get(str(producer.get("kind") or "")) != manifest_id
+        or artifact.attrs.get("producer_kind") != producer.get("kind")
+    ):
+        raise ValueError("Detector output producer declaration is inconsistent.")
+    extent = evidence.get("source_camera_extent")
+    mapping_evidence = evidence.get("original_frame_mapping")
+    if (
+        evidence.get("reference_node_path") != TRAINING_STORE_REFERENCE_NODE_PATH
+        or evidence.get("frame_row_count") != dimensions.n_frames
+        or not isinstance(extent, Mapping)
+        or extent.get("width") != dimensions.source_width
+        or extent.get("height") != dimensions.source_height
+    ):
+        raise ValueError(
+            "Detector output was made for another frame axis or camera extent."
+        )
+    if not isinstance(mapping_evidence, Mapping) or mapping_evidence.get(
+        "source_payload_sha256"
+    ) != array_payload_sha256(np.asarray(raw["original_frame_indices"][:])):
+        raise ValueError(
+            "Detector output was made for another frame mapping than the store's."
+        )
+    if producer.get("score_semantics") != SCORE_SEMANTICS_DETECTOR_CONFIDENCE:
+        raise ValueError("Detector output does not declare its score semantics.")
+    return {
+        "artifact_path": f"{DETECTION_ARTIFACT_RUN_FAMILY}/{artifact_run_id}",
+        "artifact_schema_id": TRAINING_DETECTION_PRODUCER_ARTIFACT_SCHEMA_ID,
+        "artifact_payload_inventory_seal_sha256": str(
+            artifact.attrs.get(f"{ARTIFACT_PAYLOAD_INVENTORY_SEAL_ATTR}_sha256")
+        ),
+        "artifact_payload_inventory": seal,
+        "unbound_numeric_manifest_id": manifest_id,
+        "producer_family_id": manifest.producer_family_id,
+        "producer": dict(producer),
+        "source_evidence_sha256": evidence_sha256,
+        "frame_source_binding": {
+            "schema_id": _FRAME_SOURCE_BINDING_SCHEMA_ID,
+            "artifact_frame_source_path": None,
+            "coordinate_mapping": "source_camera_normalized_identity_declared_by_producer",
+            "source_shape_hw": [dimensions.source_height, dimensions.source_width],
+            "stored_shape_hw": None,
+            "downsample_transform": None,
+            "downsample_transform_sha256": None,
+        },
     }
 
 

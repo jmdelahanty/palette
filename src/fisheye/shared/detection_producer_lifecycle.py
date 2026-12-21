@@ -154,8 +154,190 @@ _IMPORT_SOURCE_DIGEST_KIND = (
 )
 
 
+# Detector outputs in a sampled training store whose boxes were NOT made by a
+# model run on the store's own frames. The first such family is the rig's
+# realtime detector, read from the recording's canonical crop ledger. Its
+# boxes are in the source camera's full frame, on the store's sampled frame
+# axis. A family declares where its boxes came from in its source evidence
+# (``producer``). ``_training_store_producer_profiles`` is written so that a
+# further family (a table of boxes that predate the store) differs only in
+# its derivations.
+_TRAINING_STORE_REFERENCE_KIND = "training_store_source_camera_frame"
+_TRAINING_LEDGER_SOURCE_DIGEST_KIND = (
+    "canonical_json_training_detection_acquisition_ledger_source_evidence_v1"
+)
+TRAINING_LEDGER_SOURCE_EVIDENCE_SCHEMA = (
+    "palette.training_detection_acquisition_ledger_source_evidence.v1"
+)
+TRAINING_LEDGER_MANIFEST_ID = "training_detection_from_acquisition_ledger.v1"
+TRAINING_LEDGER_PRODUCER_KIND = "acquisition_realtime_detector"
+TRAINING_STORE_PRODUCER_SOURCE_EVIDENCE_ATTR = "training_detection_source_evidence"
+# Source evidence schema -> (producer kind it must declare, SHA-256 fields that
+# identify the source).
+_TRAINING_STORE_PRODUCER_EVIDENCE: Mapping[str, tuple[str, tuple[str, ...]]] = (
+    MappingProxyType(
+        {
+            TRAINING_LEDGER_SOURCE_EVIDENCE_SCHEMA: (
+                TRAINING_LEDGER_PRODUCER_KIND,
+                (
+                    "ledger_record_sha256",
+                    "ledger_source_metadata_sha256",
+                    "realtime_products_record_sha256",
+                ),
+            ),
+        }
+    )
+)
+
+
+def _training_store_producer_profiles(
+    prefix: str,
+    *,
+    source_sha256_kind: str,
+    frame_index_derivation: str,
+    bbox_derivation: str,
+    score_space: str,
+    score_derivation: str,
+    class_space: str,
+    class_derivation: str,
+) -> dict[str, UnboundNumericProfile]:
+    """One family's array profiles; the families differ only in derivation."""
+
+    def row(**fields: Any) -> UnboundNumericProfile:
+        return _profile(
+            axis_0_domain="observation_rows",
+            temporal_domain_id=_TRAINING_TEMPORAL_DOMAIN,
+            reference_kind=_TRAINING_STORE_REFERENCE_KIND,
+            source_sha256_kind=source_sha256_kind,
+            **fields,
+        )
+
+    def count(derivation_operation_id: str) -> UnboundNumericProfile:
+        return _profile(
+            numeric_space_id="selected_training_frame_row_count",
+            geometry_type="frame_observation_count",
+            components=("artifact_row_count",),
+            component_units=("count",),
+            axis_0_domain="dense_frame_rows",
+            row_frame_binding_kind=_DENSE_FRAME_BINDING,
+            temporal_domain_id=_TRAINING_TEMPORAL_DOMAIN,
+            reference_kind=_TRAINING_STORE_REFERENCE_KIND,
+            source_sha256_kind=source_sha256_kind,
+            derivation_operation_id=derivation_operation_id,
+            axes=_NONSPATIAL_AXES,
+            dtype="int32",
+            trailing_shape=(),
+        )
+
+    return {
+        f"{prefix}.artifact_row_id.v1": row(
+            numeric_space_id="run_local_artifact_row",
+            geometry_type="row_identifier",
+            components=("artifact_row_id",),
+            component_units=("artifact_row_index",),
+            row_frame_binding_kind="axis_0_index_equals_artifact_row_id",
+            derivation_operation_id=(
+                "dense_zero_based_uint64_arange_from_output_row_count_v1"
+            ),
+            axes=_NONSPATIAL_AXES,
+            dtype="uint64",
+            trailing_shape=(),
+        ),
+        f"{prefix}.frame_indices.v1": row(
+            numeric_space_id="selected_training_frame_row",
+            geometry_type="frame_index",
+            components=("frame_index",),
+            component_units=("frame_index",),
+            row_frame_binding_kind="values_bind_observation_rows_to_temporal_domain",
+            derivation_operation_id=frame_index_derivation,
+            axes=_NONSPATIAL_AXES,
+            dtype="int32",
+            trailing_shape=(),
+        ),
+        f"{prefix}.bbox_norm_cxcywh.v1": row(
+            numeric_space_id="source_camera_frame_normalized_xy",
+            geometry_type="bbox_cxcywh",
+            components=("center_x", "center_y", "width", "height"),
+            component_units=("normalized",) * 4,
+            row_frame_binding_kind=_OBSERVATION_VALUE_BINDING,
+            derivation_operation_id=bbox_derivation,
+            axes=_IMAGE_AXES_CONTINUOUS,
+            dtype="float64",
+            trailing_shape=(4,),
+        ),
+        f"{prefix}.scores.v1": row(
+            numeric_space_id=score_space,
+            geometry_type="score",
+            components=("confidence",),
+            component_units=("unitless",),
+            row_frame_binding_kind=_OBSERVATION_VALUE_BINDING,
+            derivation_operation_id=score_derivation,
+            axes=_NONSPATIAL_AXES,
+            dtype="float32",
+            trailing_shape=(),
+        ),
+        f"{prefix}.class_ids.v1": row(
+            numeric_space_id=class_space,
+            geometry_type="class_index",
+            components=("class_id",),
+            component_units=("class_index",),
+            row_frame_binding_kind=_OBSERVATION_VALUE_BINDING,
+            derivation_operation_id=class_derivation,
+            axes=_NONSPATIAL_AXES,
+            dtype="int32",
+            trailing_shape=(),
+        ),
+        f"{prefix}.frame_counts.v1": count("bincount_frame_indices_full_domain_v1"),
+        f"{prefix}.n_detections.v1": count("exact_alias_of_frame_counts_v1"),
+        f"{prefix}.source_frame_indices.v1": row(
+            numeric_space_id="unbound_recording_source_frame_index",
+            geometry_type="frame_index",
+            components=("source_frame_index",),
+            component_units=("frame_index",),
+            row_frame_binding_kind=_OBSERVATION_VALUE_BINDING,
+            derivation_operation_id=(
+                "index_original_frame_indices_by_training_frame_row_v1"
+            ),
+            axes=_NONSPATIAL_AXES,
+            dtype="int64",
+            trailing_shape=(),
+            source_mapping_sha256_policy="required",
+        ),
+    }
+
+
+def _training_store_producer_array_profiles(prefix: str) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (name, f"{prefix}.{profile}.v1")
+        for name, profile in (
+            ("artifact_row_id", "artifact_row_id"),
+            ("frame_indices", "frame_indices"),
+            ("bbox_norm_coords", "bbox_norm_cxcywh"),
+            ("scores", "scores"),
+            ("class_ids", "class_ids"),
+            ("frame_counts", "frame_counts"),
+            ("n_detections", "n_detections"),
+            ("source_frame_indices", "source_frame_indices"),
+        )
+    )
+
+
 UNBOUND_NUMERIC_PROFILES: Mapping[str, UnboundNumericProfile] = MappingProxyType(
     {
+        **_training_store_producer_profiles(
+            "training_ledger",
+            source_sha256_kind=_TRAINING_LEDGER_SOURCE_DIGEST_KIND,
+            frame_index_derivation=(
+                "training_frame_row_of_ledger_recording_frame_v1"
+            ),
+            bbox_derivation=(
+                "ledger_full_frame_xywh_top_left_to_normalized_cxcywh_v1"
+            ),
+            score_space="realtime_detector_confidence",
+            score_derivation="copy_ledger_source_detection_confidence_v1",
+            class_space="declared_single_class_index",
+            class_derivation="constant_declared_class_index_v1",
+        ),
         "training.artifact_row_id.v1": _profile(
             numeric_space_id="run_local_artifact_row",
             geometry_type="row_identifier",
@@ -736,6 +918,18 @@ UNBOUND_PRODUCER_MANIFESTS: Mapping[str, UnboundProducerManifest] = MappingProxy
                 "recording_frame_id_to_palette_frame_index"
             ),
         ),
+        TRAINING_LEDGER_MANIFEST_ID: UnboundProducerManifest(
+            producer_family_id="training_acquisition_realtime_detection",
+            array_profiles=_training_store_producer_array_profiles("training_ledger"),
+            row_array_names=(*_TRAINING_ROW_ARRAYS, "source_frame_indices"),
+            count_array_names=_COUNT_ARRAYS,
+            source_mapping_array_names=("source_frame_indices",),
+            source_evidence_attr=TRAINING_STORE_PRODUCER_SOURCE_EVIDENCE_ATTR,
+            source_evidence_schema_id=TRAINING_LEDGER_SOURCE_EVIDENCE_SCHEMA,
+            source_mapping_direction=(
+                "training_frame_row_to_recording_source_frame_index"
+            ),
+        ),
     }
 )
 
@@ -1118,6 +1312,7 @@ _CONTROLLED_REFERENCE_KINDS = frozenset(
         "selected_training_frame_array",
         "raw_video_images_ds_array",
         "manifest_declared_full_frame",
+        _TRAINING_STORE_REFERENCE_KIND,
     }
 )
 _CONTROLLED_SOURCE_EVIDENCE_SCHEMAS = frozenset(
@@ -1125,6 +1320,7 @@ _CONTROLLED_SOURCE_EVIDENCE_SCHEMAS = frozenset(
         "palette.training_detection_artifact_frame_source_lineage.v1",
         "palette.traditional_detection_artifact_source_lineage.v1",
         "palette.external_detection_source_frame_evidence.v1",
+        TRAINING_LEDGER_SOURCE_EVIDENCE_SCHEMA,
     }
 )
 
@@ -1550,6 +1746,28 @@ def _validate_run_binding_record(
     return record
 
 
+def require_training_store_producer_declaration(schema_id: str, producer: Any) -> None:
+    """Refuse a ``producer`` block that does not identify its registered source.
+
+    Public so that a writer can refuse a malformed declaration before it
+    starts a run; the same rule is applied to every stored output on read.
+    """
+
+    registered = _TRAINING_STORE_PRODUCER_EVIDENCE.get(schema_id)
+    if registered is None:
+        raise ValueError(
+            f"Not a training-store producer source evidence schema: {schema_id!r}."
+        )
+    producer_kind, sha256_fields = registered
+    if not isinstance(producer, Mapping) or producer.get("kind") != producer_kind:
+        raise ValueError(
+            "Training-store detector output does not declare the producer "
+            f"its manifest requires ({producer_kind!r})."
+        )
+    for name in sha256_fields:
+        _require_sha256(producer.get(name), field_name=f"producer.{name}")
+
+
 def _validate_source_evidence_internal_consistency(
     evidence: Mapping[str, Any],
     *,
@@ -1623,6 +1841,31 @@ def _validate_source_evidence_internal_consistency(
             )
         for name in ("crop_meta_sha256", "recording_manifest_sha256"):
             _require_sha256(evidence.get(name), field_name=name)
+    elif schema_id in _TRAINING_STORE_PRODUCER_EVIDENCE:
+        extent = evidence.get("source_camera_extent")
+        original_mapping = evidence.get("original_frame_mapping")
+        if (
+            evidence.get("reference_node_path") != reference["node_path"]
+            or evidence.get("frame_row_count") != temporal["source_frame_count"]
+            or not isinstance(extent, Mapping)
+            or extent.get("width") != reference["width"]
+            or extent.get("height") != reference["height"]
+        ):
+            raise ValueError(
+                "Training-store producer source/reference evidence disagrees."
+            )
+        if (
+            mapping is None
+            or not isinstance(original_mapping, Mapping)
+            or original_mapping.get("direction") != mapping["direction"]
+            or original_mapping.get("source_payload_sha256") != mapping["sha256"]
+        ):
+            raise ValueError(
+                "Training-store producer source mapping evidence disagrees."
+            )
+        require_training_store_producer_declaration(
+            schema_id, evidence.get("producer")
+        )
     else:  # pragma: no cover - registry validation makes this unreachable
         raise RuntimeError(f"Unsupported artifact source evidence schema: {schema_id!r}.")
 
@@ -2950,6 +3193,11 @@ class DetectionProducerAttempt:
 
 
 __all__ = [
+    "TRAINING_LEDGER_MANIFEST_ID",
+    "TRAINING_LEDGER_PRODUCER_KIND",
+    "TRAINING_LEDGER_SOURCE_EVIDENCE_SCHEMA",
+    "TRAINING_STORE_PRODUCER_SOURCE_EVIDENCE_ATTR",
+    "require_training_store_producer_declaration",
     "ARTIFACT_PAYLOAD_INVENTORY_SEAL_ATTR",
     "ARTIFACT_PAYLOAD_INVENTORY_SEAL_SCHEMA",
     "DETECTION_ARTIFACT_FAMILY_CONTRACT",
