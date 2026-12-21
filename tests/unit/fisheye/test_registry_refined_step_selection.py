@@ -51,6 +51,7 @@ from fisheye.shared.zarr.refined_subject_mask_extensions import (
 )
 from fisheye.shared.zarr.subject_mask_bundle_publication import (
     build_subject_mask_bundle_manifest,
+    resolve_active_subject_mask_bundle_from_root,
     validate_subject_mask_bundle_admission,
 )
 from tests.unit.fisheye import (
@@ -594,7 +595,8 @@ def test_unreadable_bundle_is_not_ok_and_does_not_fail_the_dataset() -> None:
 
 def test_root_subject_mask_authority_is_not_second_guessed_by_bundle_route() -> None:
     root = _mask_root()
-    # Only presence is read: the registry has no resolver for the envelope.
+    # An envelope its owner's resolver does not accept: nothing is chosen in
+    # its place, although one usable bundle binds the only raw run.
     root.attrs["subject_mask_authority"] = {"bundle_id": BUNDLE}
 
     row = _step(root, "refined_subject_masks")
@@ -606,6 +608,14 @@ def test_root_subject_mask_authority_is_not_second_guessed_by_bundle_route() -> 
     assert details["latest_selector"] == "subject_mask_authority_unresolved"
     assert details["root_subject_mask_authority_present"] is True
     assert "authority_activation_state" not in details
+    assert details["subject_mask_authority_errors"] == [
+        "SubjectMaskBundleAuthorityError: Subject-mask bundle authority fields "
+        "are not exact."
+    ]
+    raw = _step(root, "subject_masks")
+    assert raw["status"] == "na"
+    assert raw["run_name"] is None
+    assert raw["details"]["reason"] == "subject_mask_authority_unresolved"
 
 
 def test_historical_flat_attribute_refined_subject_masks_row_is_unchanged() -> None:
@@ -1219,10 +1229,6 @@ def test_activated_refined_member_that_became_incomplete_is_not_ok(
 def test_owner_resolver_reads_the_committed_authority_of_an_open_root(
     tmp_path: Path,
 ) -> None:
-    from fisheye.shared.zarr.subject_mask_bundle_publication import (
-        resolve_active_subject_mask_bundle_from_root,
-    )
-
     archive = _published_mask_store(tmp_path, activate=ACTIVE_LABEL)
     root = _open(archive)
 
@@ -1250,10 +1256,6 @@ def test_owner_resolver_reads_the_committed_authority_of_an_open_root(
 
 
 def test_owner_resolver_returns_none_without_a_root_authority(tmp_path: Path) -> None:
-    from fisheye.shared.zarr.subject_mask_bundle_publication import (
-        resolve_active_subject_mask_bundle_from_root,
-    )
-
     archive = _published_mask_store(tmp_path, activate=None)
 
     assert resolve_active_subject_mask_bundle_from_root(_open(archive)) is None
