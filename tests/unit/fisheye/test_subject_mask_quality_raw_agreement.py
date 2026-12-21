@@ -35,11 +35,16 @@ from fisheye.shared.zarr.subject_mask_quality_publication import (
     publish_selector_ineligible_subject_mask_quality_snapshot,
 )
 from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
+    COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION,
+    COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION,
     COMPONENT_FLAG_RAW_SOURCE_COMPONENT_UNAVAILABLE,
     COMPONENT_FLAG_STORED_OUTSIDE_RAW_SOURCE,
     DEFAULT_MINIMUM_EYE_PAIR_AREA_RATIO,
     DEFAULT_RAW_EYE_SIZEABLE_BLOB_MINIMUM_AREA_PX,
     DEFAULT_RAW_EYE_SIZEABLE_BLOB_MINIMUM_FRACTION_OF_LARGEST,
+    DEFAULT_SHAVED_EYE_RECORDED_KEPT_FRACTION,
+    DEFAULT_SHAVED_EYE_UNUSABLE_KEPT_FRACTION,
+    OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION,
     OBSERVATION_FLAG_EYE_PAIR_AREA_IMBALANCE,
     OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB,
     OBSERVATION_FLAG_EYE_PAIR_SEPARATION_BELOW_MINIMUM,
@@ -80,10 +85,10 @@ FROZEN_DIR = (
 # First values of the provisional recipe.  Not yet persisted anywhere; a
 # change before stage 3 must update these deliberately.
 GOLDEN_RAW_AGREEMENT_POLICY_DIGEST = (
-    "6650054b9aae4154f45c186cd72696e5db9ce6679fc0e59648a471ce9d94fdfe"
+    "3412e1cbca89d71844bd46e345385cc6f4af8574d7ae75cac0a04508c1de2caf"
 )
 GOLDEN_RAW_AGREEMENT_PROFILE_DIGEST = (
-    "e13893738a520ab966924a537cbf2f752dad3abb445ffec51d5ef69a4630561e"
+    "c0d3599901cbf5a0037544f1b565d34b00f182b85f368d98008ab6df0c7d9ef5"
 )
 
 # 6x6 raw eye blobs (36 px each) inside a body that covers rows 2..21.
@@ -235,6 +240,14 @@ def test_halves_of_one_blob_with_an_unlabelled_blob_are_unusable() -> None:
         assert _comp(payload, 0, eye, 0) == 2.0
         assert _comp(payload, 0, eye, 1) == 1.0
         assert _comp(payload, 0, eye, 2) == pytest.approx(0.5)
+        assert _comp(payload, 0, eye, 3) == pytest.approx(0.5)
+        # Both eyes share one primary blob: the shaved rule is not evaluated;
+        # this row is unusable through the cut-eye rule alone.
+        assert not int(payload.component_quality_flags[0, eye]) & (
+            COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION
+            | COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+        )
+    assert not flags & OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
     # The existing profile alone calls this row clean.
     base = compute_subject_mask_quality_block(
         masks, available_channels=np.ones((4,), dtype=bool), components=_components()
@@ -379,6 +392,8 @@ def test_stored_pixels_outside_the_raw_foreground_are_recorded() -> None:
     )
     assert _comp(payload, 0, LEFT, 1) == pytest.approx(36.0 / 37.0)
     assert _comp(payload, 0, LEFT, 2) == pytest.approx(37.0 / 36.0)
+    # Kept fraction counts only stored pixels inside the blob: capped at 1.
+    assert _comp(payload, 0, LEFT, 3) == 1.0
     assert bool(payload.proposed_observation_usable[0])
     assert payload.proposed_component_usable[0].all()
     _assert_schema_valid(payload, 1)
@@ -403,7 +418,11 @@ def test_raw_channel_unavailable_records_and_leaves_existing_proposals() -> None
         assert int(payload.component_quality_flags[0, eye]) & (
             COMPONENT_FLAG_RAW_SOURCE_COMPONENT_UNAVAILABLE
         )
-        for offset in range(3):
+        assert not int(payload.component_quality_flags[0, eye]) & (
+            COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION
+            | COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+        )
+        for offset in range(4):
             assert np.isnan(_comp(payload, 0, eye, offset))
             assert not payload.component_metric_valid[
                 0, eye, BASE_COMPONENT_METRICS + offset
@@ -443,6 +462,165 @@ def test_area_imbalance_is_recorded_only() -> None:
     )
     assert _obs(payload, 0, 6) == pytest.approx(0.25)
     assert bool(payload.proposed_observation_usable[0])
+
+
+SHAVED_RECORDED = COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION
+SHAVED_UNUSABLE = COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+SHAVED_OBSERVATION = OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+
+
+def _shaved_left_row(blob: tuple[slice, slice], *drop: tuple[int, int]):
+    """Stored left eye = raw blob minus ``drop`` pixels; right eye = BLOB_C whole."""
+
+    left = _plane(blob)
+    for y, x in drop:
+        assert left[y, x]
+        left[y, x] = False
+    return _row(left=left, right=_plane(BLOB_C), raw=_plane(blob, BLOB_C))
+
+
+def test_shaved_eye_kept_fraction_flags_and_proposals() -> None:
+    blob40 = (slice(4, 8), slice(4, 14))  # 40 px
+    column_12 = [(y, 12) for y in range(4, 8)]
+    column_13 = [(y, 13) for y in range(4, 8)]
+    masks, raw = _block(
+        [
+            _shaved_left_row(blob40),  # 100%
+            _shaved_left_row(blob40, (7, 12), (7, 13)),  # 38/40 = 95%
+            _shaved_left_row(blob40, *column_12, *column_13),  # 32/40 = 80%
+        ]
+    )
+    payload = _compute(masks, raw)
+
+    assert [_comp(payload, row, LEFT, 3) for row in range(3)] == pytest.approx(
+        [1.0, 0.95, 0.80]
+    )
+    for row in range(3):
+        assert _comp(payload, row, RIGHT, 3) == 1.0
+        assert not int(payload.component_quality_flags[row, RIGHT]) & (
+            SHAVED_RECORDED | SHAVED_UNUSABLE
+        )
+        assert bool(payload.proposed_component_usable[row, RIGHT])
+
+    # 100%: nothing.
+    assert int(payload.component_quality_flags[0, LEFT]) == 0
+    assert int(payload.observation_quality_flags[0]) == 0
+    assert bool(payload.proposed_observation_usable[0])
+    # 95%: recorded only; eye and observation stay usable.
+    assert int(payload.component_quality_flags[1, LEFT]) == SHAVED_RECORDED
+    assert not int(payload.observation_quality_flags[1]) & SHAVED_OBSERVATION
+    assert bool(payload.proposed_component_usable[1, LEFT])
+    assert bool(payload.proposed_observation_usable[1])
+    # 80%: both flags; only the shaved eye unusable; observation unusable.
+    assert int(payload.component_quality_flags[2, LEFT]) == (
+        SHAVED_RECORDED | SHAVED_UNUSABLE
+    )
+    assert int(payload.observation_quality_flags[2]) & SHAVED_OBSERVATION
+    assert payload.proposed_component_usable[2].tolist() == [True, False, True, True]
+    assert not bool(payload.proposed_observation_usable[2])
+
+    # The existing profile alone calls all three rows clean.
+    base = compute_subject_mask_quality_block(
+        masks, available_channels=np.ones((4,), dtype=bool), components=_components()
+    )
+    assert base.proposed_observation_usable.all()
+    assert base.proposed_component_usable.all()
+    _assert_base_prefix_identical(masks, payload)
+    _assert_schema_valid(payload, 3)
+
+    # Thresholds are digest-bound policy inputs.
+    relaxed = _compute(
+        masks,
+        raw,
+        shaved_eye_recorded_kept_fraction=0.79,
+        shaved_eye_unusable_kept_fraction=0.79,
+    )
+    assert int(relaxed.component_quality_flags[2, LEFT]) == 0
+    assert relaxed.proposed_observation_usable.all()
+
+
+def test_shaved_eye_thresholds_are_strict_at_the_boundary() -> None:
+    blob50 = (slice(4, 9), slice(4, 14))  # 50 px
+    column_13 = [(y, 13) for y in range(4, 9)]
+    masks, raw = _block(
+        [
+            _shaved_left_row(blob50, (8, 13)),  # 49/50 = 0.98 exactly
+            _shaved_left_row(blob50, (8, 13), (8, 12)),  # 48/50 = 0.96
+            _shaved_left_row(blob50, *column_13),  # 45/50 = 0.90 exactly
+            _shaved_left_row(blob50, *column_13, (8, 12)),  # 44/50 = 0.88
+        ]
+    )
+    payload = _compute(masks, raw)
+    left_flags = [int(payload.component_quality_flags[row, LEFT]) for row in range(4)]
+
+    assert DEFAULT_SHAVED_EYE_RECORDED_KEPT_FRACTION == 0.98
+    assert DEFAULT_SHAVED_EYE_UNUSABLE_KEPT_FRACTION == 0.90
+    # A ratio exactly equal to a threshold is NOT below it.
+    assert left_flags == [
+        0,
+        SHAVED_RECORDED,
+        SHAVED_RECORDED,
+        SHAVED_RECORDED | SHAVED_UNUSABLE,
+    ]
+    assert payload.proposed_observation_usable.tolist() == [True, True, True, False]
+    assert payload.proposed_component_usable[:, LEFT].tolist() == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    _assert_schema_valid(payload, 4)
+
+
+def test_kept_fraction_ignores_stored_pixels_outside_the_raw_blob() -> None:
+    blob40 = (slice(4, 8), slice(4, 14))
+    left = _plane((slice(4, 8), slice(4, 12)))  # 32 px of the 40 px blob
+    left[8, 4:12] = True  # 8 stored pixels outside the raw foreground
+    masks, raw = _block(
+        [_row(left=left, right=_plane(BLOB_C), raw=_plane(blob40, BLOB_C))]
+    )
+    payload = _compute(masks, raw)
+
+    # Area over blob area reads a whole eye; the kept fraction does not.
+    assert _comp(payload, 0, LEFT, 2) == pytest.approx(1.0)
+    assert _comp(payload, 0, LEFT, 3) == pytest.approx(0.8)
+    flags = int(payload.component_quality_flags[0, LEFT])
+    assert flags & SHAVED_RECORDED and flags & SHAVED_UNUSABLE
+    assert flags & COMPONENT_FLAG_STORED_OUTSIDE_RAW_SOURCE
+    assert not bool(payload.proposed_observation_usable[0])
+
+
+def test_fused_blob_split_in_half_is_not_a_shaved_eye() -> None:
+    masks, raw = _block(
+        [
+            _row(
+                left=_plane(A_LEFT_HALF),
+                right=_plane(A_RIGHT_HALF),
+                raw=_plane(BLOB_A),
+            ),
+            # Unequal split of one fused blob: 12/36 and 24/36.
+            _row(
+                left=_plane((slice(4, 10), slice(4, 6))),
+                right=_plane((slice(4, 10), slice(6, 10))),
+                raw=_plane(BLOB_A),
+            ),
+        ]
+    )
+    payload = _compute(masks, raw)
+
+    for row in range(2):
+        assert int(payload.observation_quality_flags[row]) & (
+            OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
+        )
+        assert not int(payload.observation_quality_flags[row]) & SHAVED_OBSERVATION
+        for eye in (LEFT, RIGHT):
+            assert _comp(payload, row, eye, 3) < 0.9  # recorded, not evaluated
+            assert not int(payload.component_quality_flags[row, eye]) & (
+                SHAVED_RECORDED | SHAVED_UNUSABLE
+            )
+            assert bool(payload.proposed_component_usable[row, eye])
+        assert bool(payload.proposed_observation_usable[row])
+    assert _obs(payload, 0, 4) == pytest.approx(1.0)  # pair-level coverage
 
 
 def test_thresholding_matches_the_encoding_helper_and_finalizer_at_every_uint8() -> (
@@ -530,6 +708,7 @@ def test_new_profile_extends_the_existing_profile_without_changing_it() -> None:
         "raw_source_sizeable_blob_count_8",
         "stored_fraction_inside_raw_source",
         "stored_area_over_primary_raw_blob_area",
+        "primary_raw_blob_fraction_kept_by_stored",
     ]
     assert [
         m.metric_id for m in profile.observation_metrics[BASE_OBSERVATION_METRICS:]
@@ -549,9 +728,29 @@ def test_new_profile_extends_the_existing_profile_without_changing_it() -> None:
     assert policy.payload()["base_policy"] == (
         SubjectV1LrObservationQualityPolicy().as_manifest()
     )
-    assert policy.payload()["observation_proposal_unusable_flags"][-1] == (
-        "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob"
+    assert policy.payload()["observation_proposal_unusable_flags"][-2:] == [
+        "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob",
+        "eye_kept_primary_raw_blob_below_unusable_fraction",
+    ]
+    assert profile.component_flag_map[128] == (
+        "kept_primary_raw_blob_below_recorded_fraction"
     )
+    assert profile.component_flag_map[256] == (
+        "kept_primary_raw_blob_below_unusable_fraction"
+    )
+    assert profile.observation_flag_map[4096] == (
+        "eye_kept_primary_raw_blob_below_unusable_fraction"
+    )
+    assert sorted(profile.component_flag_map) == [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    assert sorted(profile.observation_flag_map) == [2**bit for bit in range(13)]
+    payload = policy.payload()
+    assert payload["shaved_eye_recorded_kept_fraction"] == 0.98
+    assert payload["shaved_eye_unusable_kept_fraction"] == 0.90
+    assert payload["uncalibrated_thresholds"][-2:] == [
+        "shaved_eye_recorded_kept_fraction",
+        "shaved_eye_unusable_kept_fraction",
+    ]
+    assert "same_primary_raw_blob" in payload["shaved_eye_shared_primary_blob_rule"]
 
 
 def test_policy_thresholds_are_digest_bound_and_borrowed_values_match() -> None:
@@ -571,6 +770,8 @@ def test_policy_thresholds_are_digest_bound_and_borrowed_values_match() -> None:
         {"maximum_stored_outside_raw_source_fraction": 0.01},
         {"minimum_eye_pair_separation_over_equivalent_diameter": 0.8},
         {"minimum_eye_pair_area_ratio": 0.2},
+        {"shaved_eye_recorded_kept_fraction": 0.97},
+        {"shaved_eye_unusable_kept_fraction": 0.85},
         {
             "base_policy": SubjectV1LrObservationQualityPolicy(
                 maximum_outside_body_fraction=0.01
@@ -591,6 +792,23 @@ def test_policy_thresholds_are_digest_bound_and_borrowed_values_match() -> None:
     ):
         with pytest.raises(ValueError):
             SubjectV1LrRawAgreementQualityPolicy(**bad)
+    for bad in (
+        {"shaved_eye_unusable_kept_fraction": 0.0},
+        {"shaved_eye_unusable_kept_fraction": -0.1},
+        {"shaved_eye_unusable_kept_fraction": 0.99},  # above recorded 0.98
+        {"shaved_eye_recorded_kept_fraction": 1.01},
+        {"shaved_eye_recorded_kept_fraction": float("nan")},
+        {"shaved_eye_unusable_kept_fraction": float("inf")},
+    ):
+        with pytest.raises(ValueError, match="shaved-eye kept fractions"):
+            SubjectV1LrRawAgreementQualityPolicy(**bad)
+    # Equal thresholds and the closed upper end are allowed.
+    SubjectV1LrRawAgreementQualityPolicy(
+        shaved_eye_recorded_kept_fraction=1.0, shaved_eye_unusable_kept_fraction=1.0
+    )
+    SubjectV1LrRawAgreementQualityPolicy(
+        shaved_eye_recorded_kept_fraction=0.9, shaved_eye_unusable_kept_fraction=0.9
+    )
 
 
 def test_existing_profile_is_still_selected_by_default() -> None:

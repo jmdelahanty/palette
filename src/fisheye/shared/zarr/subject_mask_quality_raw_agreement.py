@@ -66,6 +66,13 @@ DEFAULT_MINIMUM_EYE_PAIR_SEPARATION_OVER_EQUIVALENT_DIAMETER = 0.70
 # Exact, like the existing relation tolerances: unedited stored eyes are a
 # subset of the raw foreground.
 DEFAULT_MAXIMUM_STORED_OUTSIDE_RAW_SOURCE_FRACTION = 0.0
+# Owner decision, NOT calibrated: a stored eye keeping less than this share of
+# its primary raw blob is flagged (recorded only).  Old-split recordings put
+# 7-13% of rows under it; the corrected split none.
+DEFAULT_SHAVED_EYE_RECORDED_KEPT_FRACTION = 0.98
+# Owner decision, NOT calibrated: keeping less than this share proposes the
+# eye (and the observation) unusable.
+DEFAULT_SHAVED_EYE_UNUSABLE_KEPT_FRACTION = 0.90
 
 _N_BASE_COMPONENT_METRICS = 8
 _N_BASE_OBSERVATION_METRICS = 7
@@ -73,6 +80,8 @@ _N_BASE_OBSERVATION_METRICS = 7
 # Component flags appended after the existing five bits (1..16).
 COMPONENT_FLAG_STORED_OUTSIDE_RAW_SOURCE = 32
 COMPONENT_FLAG_RAW_SOURCE_COMPONENT_UNAVAILABLE = 64
+COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION = 128
+COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION = 256
 
 # Observation flags appended after the existing seven bits (1..64).
 OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB = 128
@@ -80,11 +89,18 @@ OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB = 256
 OBSERVATION_FLAG_SIZEABLE_RAW_EYE_BLOB_UNLABELLED = 512
 OBSERVATION_FLAG_EYE_PAIR_SEPARATION_BELOW_MINIMUM = 1024
 OBSERVATION_FLAG_EYE_PAIR_AREA_IMBALANCE = 2048
+OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION = 4096
 
 _APPENDED_COMPONENT_FLAGS = {
     COMPONENT_FLAG_STORED_OUTSIDE_RAW_SOURCE: "stored_outside_raw_source",
     COMPONENT_FLAG_RAW_SOURCE_COMPONENT_UNAVAILABLE: (
         "raw_source_component_unavailable"
+    ),
+    COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION: (
+        "kept_primary_raw_blob_below_recorded_fraction"
+    ),
+    COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION: (
+        "kept_primary_raw_blob_below_unusable_fraction"
     ),
 }
 _APPENDED_OBSERVATION_FLAGS = {
@@ -99,6 +115,9 @@ _APPENDED_OBSERVATION_FLAGS = {
         "eye_pair_separation_below_minimum"
     ),
     OBSERVATION_FLAG_EYE_PAIR_AREA_IMBALANCE: "eye_pair_area_imbalance",
+    OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION: (
+        "eye_kept_primary_raw_blob_below_unusable_fraction"
+    ),
 }
 _EXISTING_OBSERVATION_UNUSABLE_FLAGS = (
     "missing_required_component",
@@ -145,6 +164,12 @@ class SubjectV1LrRawAgreementQualityPolicy:
         DEFAULT_MINIMUM_EYE_PAIR_SEPARATION_OVER_EQUIVALENT_DIAMETER
     )
     minimum_eye_pair_area_ratio: float = DEFAULT_MINIMUM_EYE_PAIR_AREA_RATIO
+    shaved_eye_recorded_kept_fraction: float = (
+        DEFAULT_SHAVED_EYE_RECORDED_KEPT_FRACTION
+    )
+    shaved_eye_unusable_kept_fraction: float = (
+        DEFAULT_SHAVED_EYE_UNUSABLE_KEPT_FRACTION
+    )
     policy_version: int = SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -174,6 +199,20 @@ class SubjectV1LrRawAgreementQualityPolicy:
         object.__setattr__(
             self, "minimum_eye_pair_separation_over_equivalent_diameter", separation
         )
+        recorded = float(self.shaved_eye_recorded_kept_fraction)
+        unusable = float(self.shaved_eye_unusable_kept_fraction)
+        if not (
+            math.isfinite(recorded)
+            and math.isfinite(unusable)
+            and 0.0 < unusable <= recorded <= 1.0
+        ):
+            raise ValueError(
+                "shaved-eye kept fractions must satisfy "
+                "0 < shaved_eye_unusable_kept_fraction <= "
+                "shaved_eye_recorded_kept_fraction <= 1."
+            )
+        object.__setattr__(self, "shaved_eye_recorded_kept_fraction", recorded)
+        object.__setattr__(self, "shaved_eye_unusable_kept_fraction", unusable)
         if type(self.policy_version) is not int or self.policy_version <= 0:
             raise ValueError("policy_version must be a positive exact integer.")
 
@@ -216,16 +255,33 @@ class SubjectV1LrRawAgreementQualityPolicy:
                 self.minimum_eye_pair_separation_over_equivalent_diameter
             ),
             "minimum_eye_pair_area_ratio": self.minimum_eye_pair_area_ratio,
+            "shaved_eye_kept_fraction_rule": (
+                "stored_eye_pixels_inside_primary_raw_blob_over_primary_raw_blob_"
+                "area_flag_when_strictly_less_than_threshold_compared_in_float64"
+            ),
+            "shaved_eye_recorded_kept_fraction": (
+                self.shaved_eye_recorded_kept_fraction
+            ),
+            "shaved_eye_unusable_kept_fraction": (
+                self.shaved_eye_unusable_kept_fraction
+            ),
+            "shaved_eye_shared_primary_blob_rule": (
+                "not_evaluated_for_either_eye_when_both_stored_eyes_have_the_"
+                "same_primary_raw_blob"
+            ),
             "uncalibrated_thresholds": [
                 "raw_eye_sizeable_blob_minimum_area_px",
                 "raw_eye_sizeable_blob_minimum_fraction_of_largest",
                 "label_primary_blob_minimum_share",
                 "minimum_eye_pair_separation_over_equivalent_diameter",
                 "minimum_eye_pair_area_ratio",
+                "shaved_eye_recorded_kept_fraction",
+                "shaved_eye_unusable_kept_fraction",
             ],
             "component_proposal_unusable_flags": [
                 "source_component_unavailable",
                 "missing_component",
+                "kept_primary_raw_blob_below_unusable_fraction",
             ],
             "component_proposal_unusable_observation_flags": {
                 "eye_left": ["eye_pair_on_one_raw_blob_with_unlabelled_raw_blob"],
@@ -234,6 +290,7 @@ class SubjectV1LrRawAgreementQualityPolicy:
             "observation_proposal_unusable_flags": [
                 *_EXISTING_OBSERVATION_UNUSABLE_FLAGS,
                 "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob",
+                "eye_kept_primary_raw_blob_below_unusable_fraction",
             ],
             "recorded_only_flags": [
                 "multiple_components",
@@ -241,6 +298,7 @@ class SubjectV1LrRawAgreementQualityPolicy:
                 "touches_roi_border",
                 "stored_outside_raw_source",
                 "raw_source_component_unavailable",
+                "kept_primary_raw_blob_below_recorded_fraction",
                 "eye_pair_shares_raw_blob",
                 "sizeable_raw_eye_blob_unlabelled",
                 "eye_pair_separation_below_minimum",
@@ -289,6 +347,17 @@ _APPENDED_COMPONENT_METRICS = (
         description=(
             "Stored component area divided by the area of the raw blob holding "
             "most of its pixels; about 1 for a whole eye and 0.5 for a half."
+        ),
+    ),
+    SubjectMaskQualityMetricDefinition(
+        metric_id="primary_raw_blob_fraction_kept_by_stored",
+        metric_version=1,
+        units="fraction",
+        higher_is_worse=False,
+        description=(
+            "Stored component pixels inside the raw blob holding most of its "
+            "pixels, divided by that blob's area; never above 1, so stored "
+            "pixels outside the raw foreground cannot hide a shaved eye."
         ),
     ),
 )
@@ -478,6 +547,7 @@ def compute_subject_mask_raw_agreement_quality_block(
     c_raw_count = _N_BASE_COMPONENT_METRICS
     c_inside = _N_BASE_COMPONENT_METRICS + 1
     c_primary = _N_BASE_COMPONENT_METRICS + 2
+    c_kept = _N_BASE_COMPONENT_METRICS + 3
     o_count = _N_BASE_OBSERVATION_METRICS
     o_both = o_count + 1
     o_unlabelled = o_count + 2
@@ -553,8 +623,11 @@ def compute_subject_mask_raw_agreement_quality_block(
         )
 
         primary_label: dict[int, int | None] = {}
+        primary_blob: dict[int, int | None] = {}
+        kept_fraction: dict[int, float] = {}
         for eye in eye_indexes:
             primary_label[eye] = None
+            primary_blob[eye] = None
             if not bool(available[eye]):
                 continue
             _set_metric(
@@ -593,8 +666,40 @@ def compute_subject_mask_raw_agreement_quality_block(
                 c_primary,
                 area / float(blob_areas[primary]),
             )
+            kept = int(shares[primary]) / float(blob_areas[primary])
+            _set_metric(
+                component_values[row, eye], component_valid[row, eye], c_kept, kept
+            )
+            primary_blob[eye] = primary
+            kept_fraction[eye] = kept
             if shares[primary] / float(area) >= policy.label_primary_blob_minimum_share:
                 primary_label[eye] = primary
+
+        # Shaved eye: the stored eye keeps only part of its primary raw blob.
+        # When both stored eyes have the SAME primary raw blob (the fused-pair
+        # case) each legitimately holds about half of it, so neither eye's
+        # per-eye ratio is evaluated; the pair-level coverage stays recorded
+        # in eye_pair_stored_area_over_raw_eye_area.  Thresholds are strict
+        # (< threshold) and compared in float64, so a ratio exactly equal to
+        # a threshold is not flagged.
+        shared_primary = (
+            primary_blob[left_index] is not None
+            and primary_blob[left_index] == primary_blob[right_index]
+        )
+        if not shared_primary:
+            for eye, kept in kept_fraction.items():
+                if kept < policy.shaved_eye_recorded_kept_fraction:
+                    component_flags[row, eye] |= np.uint16(
+                        COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION
+                    )
+                if kept < policy.shaved_eye_unusable_kept_fraction:
+                    component_flags[row, eye] |= np.uint16(
+                        COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+                    )
+                    component_usable[row, eye] = False
+                    observation_flags[row] |= np.uint16(
+                        OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+                    )
 
         if not eyes_available:
             continue
@@ -650,6 +755,7 @@ def compute_subject_mask_raw_agreement_quality_block(
     unusable_observation_mask = np.uint16(
         _EXISTING_OBSERVATION_UNUSABLE_MASK
         | OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB
+        | OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
     )
     return SubjectMaskQualityPayload(
         component_metric_values=component_values,
@@ -665,6 +771,8 @@ def compute_subject_mask_raw_agreement_quality_block(
 
 
 __all__ = [
+    "COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION",
+    "COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION",
     "COMPONENT_FLAG_RAW_SOURCE_COMPONENT_UNAVAILABLE",
     "COMPONENT_FLAG_STORED_OUTSIDE_RAW_SOURCE",
     "DEFAULT_LABEL_PRIMARY_BLOB_MINIMUM_SHARE",
@@ -673,6 +781,9 @@ __all__ = [
     "DEFAULT_MINIMUM_EYE_PAIR_SEPARATION_OVER_EQUIVALENT_DIAMETER",
     "DEFAULT_RAW_EYE_SIZEABLE_BLOB_MINIMUM_AREA_PX",
     "DEFAULT_RAW_EYE_SIZEABLE_BLOB_MINIMUM_FRACTION_OF_LARGEST",
+    "DEFAULT_SHAVED_EYE_RECORDED_KEPT_FRACTION",
+    "DEFAULT_SHAVED_EYE_UNUSABLE_KEPT_FRACTION",
+    "OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION",
     "OBSERVATION_FLAG_EYE_PAIR_AREA_IMBALANCE",
     "OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB",
     "OBSERVATION_FLAG_EYE_PAIR_SEPARATION_BELOW_MINIMUM",
