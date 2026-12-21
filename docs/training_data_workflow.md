@@ -128,6 +128,40 @@ takes), and each run is imported whole by the atomic run publisher. A retried
 seal, completion and frame checks; it never binds an unfinished one. The stored image must be a plain resize with no padding for
 the detector step, so square cameras use a 640x640 import config.
 
+### Starting a store from the rig's realtime boxes
+
+A store's detector run does not have to come from running a detector on the
+stored frames. The rig's own detector already chose one box per frame while the
+recording was made, and intake keeps those boxes in the recording's analysis
+Zarr (the canonical crop ledger) with the detector that made them.
+`detect_from_realtime_ledger` publishes them as the store's detector run:
+
+```bash
+scripts/py -m fisheye.utils.detect_from_realtime_ledger \
+  /path/to/<recording>/zarr/<recording>_training.zarr \
+  --scratch-root "$NODE_SCRATCH" \
+  --artifact-run-id detect_artifact_live_<tag> \
+  --detect-run-id detect_live_<tag> \
+  --apply
+```
+
+- It takes the place of the `detect` step only. The base before it and the
+  review run, box review, acceptance and crops after it are the same.
+- It reads the recording's Zarr only (the one `*_analysis.zarr` beside the
+  store, or `--analysis-zarr`). No CSV or JSON is read. It refuses a recording
+  whose Zarr does not hold a complete current ledger, does not name the
+  detector, or is for another recording or frame size.
+- Each box keeps the detector's confidence. A frame with no ledger row, no
+  detection, or a box that leaves the camera frame gets no box; the counts are
+  in the run's record and the reviewer draws those. Nothing is clipped.
+- The run records where its boxes came from: the ledger run and its digests,
+  the realtime-products record digest and the detector it names.
+- Needs no GPU and no detector model. Without `--apply` it reports what it
+  would do. `--reuse-artifact-if-present` lets a retried job finish.
+- The boxes are the realtime detector's, so a store built this way shows what
+  the rig saw. Use the registered offline detector (the `training_store`
+  chain's `detect` step) when the boxes should come from a newer model.
+
 ### 1) Sampled import for training frames (full + downsampled)
 Use the batch wrapper for new sampled training Zarrs. PyNvVC luma is the only
 supported import backend; it decodes with PyNvVideoCodec, stores raw
