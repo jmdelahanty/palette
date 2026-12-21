@@ -2159,6 +2159,9 @@ _AUTHORITY_SOURCE_CONTRACT_ATTRS = (
     EYE_GEOMETRY_OWNER_ATTR,
     EYE_GEOMETRY_CANDIDATE_STATUS_ATTR,
     EYE_GEOMETRY_MANIFEST_ATTR + _DIGEST_SUFFIX,
+    # The producing commit and its dirty flag (sealed by the manifest), so a
+    # consumer can record them and refuse a dirty producer (eye angles v7).
+    EYE_GEOMETRY_EXECUTION_ATTR,
 )
 _AUTHORITY_ARRAY_ENTRY_KEYS = frozenset(
     {"array_ref", "relative_ref", "dtype", "shape", "content_sha256", "canonicalization"}

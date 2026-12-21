@@ -2697,6 +2697,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-dirty-eye-geometry-producer",
+        action="store_true",
+        help=(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} only: admit an eye-geometry run produced "
+            "from a dirty tree (tests and development only). Refused by default; the "
+            "producing commit and dirty flag are always recorded in ellipse_source."
+        ),
+    )
+    parser.add_argument(
         "--chunk-size",
         type=int,
         default=8192,
@@ -4055,6 +4064,26 @@ def _admit_v7_ellipse_source(
             "run: " + "; ".join(mismatches) + "."
         )
 
+    # The producing commit and its dirty flag, as sealed by the run manifest
+    # and carried in the authority.  Recorded here; a dirty producer is
+    # refused at the admission entry points (require_clean_eye_geometry_producer)
+    # unless an explicit, recorded override is given.
+    execution = authority["source_contract_attrs"].get("eye_geometry_execution")
+    if (
+        not isinstance(execution, Mapping)
+        or not isinstance(execution.get("producing_commit"), str)
+        or type(execution.get("producing_commit_dirty")) is not bool
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: its authority carries no "
+            "producing commit and dirty flag."
+        )
+    producer = {
+        "producing_commit": str(execution["producing_commit"]),
+        "producing_commit_dirty": bool(execution["producing_commit_dirty"]),
+        "fisheye_version": execution.get("fisheye_version"),
+    }
+
     components: list[Dict[str, object]] = []
     for component in ("eye_left", "eye_right"):
         group_path = f"{ellipse_source.group_path}/components/{component}"
@@ -4093,6 +4122,7 @@ def _admit_v7_ellipse_source(
             "pixels_verified": bool(authority["pixels_verified"]),
             "candidate_status": authority["candidate_status"],
             "selector_eligible": False,
+            "producer": producer,
             "ellipse_descriptor": authority["ellipse_descriptor"],
             "ellipse_axis_definition": (
                 "weighted second-moment axes: full axis length = 4 * sqrt(eigenvalue) "
@@ -4124,6 +4154,41 @@ def _admit_v7_ellipse_source(
             "components": components,
         }
     )
+
+
+def require_clean_eye_geometry_producer(
+    ellipse_source_contract: Any,
+    *,
+    allow_dirty_eye_geometry_producer: bool = False,
+) -> None:
+    """Refuse a v7 ellipse source produced from a dirty tree, unless overridden.
+
+    The admitted ``ellipse_source`` block records the eye-geometry run's
+    producing commit and dirty flag.  A run produced from uncommitted code is
+    refused by default; ``allow_dirty_eye_geometry_producer`` (tests and
+    development only) admits it, and the caller records that override.
+    """
+
+    if type(allow_dirty_eye_geometry_producer) is not bool:
+        raise ValueError("allow_dirty_eye_geometry_producer must be an exact bool.")
+    producer = (
+        ellipse_source_contract.get("producer")
+        if isinstance(ellipse_source_contract, Mapping)
+        else None
+    )
+    if not isinstance(producer, Mapping) or type(producer.get("producing_commit_dirty")) is not bool:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source records no producing commit "
+            "dirty flag."
+        )
+    if producer["producing_commit_dirty"] and not allow_dirty_eye_geometry_producer:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses eye-geometry run "
+            f"{ellipse_source_contract.get('run_name')!r}: it was produced from a dirty "
+            f"tree at commit {producer.get('producing_commit')!r}. Re-run the producer "
+            "from a clean commit, or pass --allow-dirty-eye-geometry-producer "
+            "(tests and development only; recorded in the plan)."
+        )
 
 
 def _resolve_eye_angle_inputs(
@@ -6521,6 +6586,19 @@ def run(
         if _staged_input_integrity_receipt is not None
         else None
     )
+    allow_dirty_producer = bool(getattr(args, "allow_dirty_eye_geometry_producer", False))
+    if method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        # Receipt-backed execution replays a materializer plan that already
+        # applied (and recorded) this gate; the direct writer applies it here.
+        if _staged_input_integrity_receipt is None:
+            require_clean_eye_geometry_producer(
+                context.ellipse_source_contract,
+                allow_dirty_eye_geometry_producer=allow_dirty_producer,
+            )
+    elif allow_dirty_producer:
+        raise ValueError(
+            f"--allow-dirty-eye-geometry-producer applies only to {EYE_ANGLE_METHOD_VERSION_V7}."
+        )
     eye_geometry = context.eye_geometry
     initial_input_identity = _resolved_eye_angle_input_identity(context)
     source_authority_mode = str(

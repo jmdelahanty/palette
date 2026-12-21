@@ -1,4 +1,10 @@
-"""Eye geometry end to end: verified pixels -> producer -> contract -> eye angles v7.
+"""Eye geometry end to end: verified pixels -> producer -> import -> eye angles v7.
+
+The supported route is exercised with no hand consolidation anywhere between
+the producer and v7: the producer writes a STANDALONE store, ``import``
+publishes the validated run into the recording archive (atomic publication,
+root consolidation as its final visibility step), and the v7 materializer
+plans, stages and publishes from the archive as it stands.
 
 What is real and what is a fixture
 ----------------------------------
@@ -16,6 +22,13 @@ Fixtures: the recording store is synthetic (written here); the producer's
 source resolution is replaced by a hand-built ``ResolvedEyeGeometrySource``
 (offsets from the refined run's ``source_crop_xywh``), because the real
 resolver needs a published refined core manifest and coordinate surfaces.
+In the main chain the raw mask run's recorded pixel digest is computed by the
+real inference hashing path (``infer_unet_subject_masks._write_subject_mask_outputs``
+over ``CropImageSource`` on the CPU, with a stand-in model): the digest grammar,
+row order and dtype are inference's own.  Inference decodes acquisition crop
+video with PyNvVC on the GPU; here both sides decode on the CPU, so GPU/CPU
+decode equality is not covered (that is what ``verify-pixels`` checks on a
+real recording).
 The subject-shape run is the v6 materializer test fixture (body frame plus a
 synthetic coordinate publication accepted by ``accept_v6_publication``), not
 a run of the subject-shape producer.  v6's version-2 refined eye-assignment
@@ -36,14 +49,17 @@ import pytest
 import zarr
 
 import fisheye.analysis.eye_geometry_runs as producer
+import fisheye.shared.atomic_run_publisher as publisher
 import fisheye.shared.eye_geometry_run_contract as contract
 from fisheye.analysis_workflows.materializers import eye_angles as mod
 from fisheye.shared.eye_geometry_pixel_provider import EyeGeometryPixelSourceContext
 from fisheye.shared.eye_geometry_pixel_source import (
     EyeGeometryPixelDigestMismatchError,
+    PyAvLumaFrameReader,
     eye_geometry_pixel_reader_provider_factory,
     roi_in_frame_mask,
 )
+from fisheye.shared.crop_image_source import CropImageSource
 from fisheye.shared.eye_geometry_run_contract import (
     DECODE_BACKEND_FLAT_ROI_CACHE,
     DECODE_BACKEND_PYAV_CPU_LUMA,
@@ -93,6 +109,9 @@ SUPPLEMENTAL_ROW = 4
 RECIPE = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
 
 
+PRODUCING_COMMIT = "c" * 40
+
+
 @pytest.fixture(autouse=True)
 def _no_registry(monkeypatch):
     monkeypatch.setattr(tv7.eye_writer, "emit_eye_angle_stage_completion", lambda *a, **k: False)
@@ -100,6 +119,18 @@ def _no_registry(monkeypatch):
         mod,
         "emit_eye_angle_stage_completion",
         lambda *a, **k: pytest.fail("a v7 publication emitted a registry update"),
+    )
+    # The producer seals the commit it runs from; pin a clean one so the
+    # chain does not depend on this checkout's state (the dirty case has its
+    # own test).
+    _producer_identity(monkeypatch, dirty=False)
+
+
+def _producer_identity(monkeypatch, *, dirty: bool) -> None:
+    monkeypatch.setattr(
+        producer,
+        "git_identity",
+        lambda: {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": dirty},
     )
 
 
@@ -232,10 +263,67 @@ def _write_crop_run(root: Any, archive: Path, scene: dict[str, np.ndarray], keys
     crop.attrs["supplemental_roi_cache_manifest"] = str(manifest)
 
 
-def _write_mask_chain(root: Any, scene: dict[str, np.ndarray], keys: np.ndarray, *, record_digest: bool) -> None:
+def inference_pixel_digest(root: Any, archive: Path) -> str:
+    """The pixel digest mask inference records, computed by inference's own code.
+
+    ``_write_subject_mask_outputs`` hashes every ``read_slice`` block of the
+    crop source in row order (uint8, C order) into ``input_pixels_sha256``;
+    a stand-in model replaces the U-Net (outputs are discarded).
+    """
+
+    import torch
+
+    from fisheye.segmentation import infer_unet_subject_masks as infer
+
+    class _Model(torch.nn.Module):
+        def forward(self, imgs: torch.Tensor) -> torch.Tensor:
+            batch, _channels, height, width = imgs.shape
+            return torch.zeros((batch, len(LABELS), height, width), dtype=torch.float32)
+
+    crop_source = CropImageSource.open(
+        root,
+        crop_run=CROP,
+        zarr_path=archive,
+        roi_cache_policy="never",
+        acquisition_crop_reader_factory=PyAvLumaFrameReader,
+    )
+    digest = hashlib.sha256()
+    try:
+        infer._write_subject_mask_outputs(
+            zarr.open_group(store={}, mode="w"),
+            _Model(),
+            crop_source,
+            batch_size=5,
+            device=torch.device("cpu"),
+            mask_labels=LABELS,
+            mask_probs_chunk_rois=4,
+            mask_probs_shard_rois=None,
+            mask_probs_dtype="uint8",
+            write_masks_roi=False,
+            async_output=False,
+            output_queue_size=2,
+            model_input_transform=infer.resolve_model_input_transform((ROI_H, ROI_W)),
+            show_progress=False,
+            console=infer.Console(),
+            timing_profiler=None,
+            input_pixels_sha256=digest,
+        )
+    finally:
+        crop_source.close()
+    return digest.hexdigest()
+
+
+def _write_mask_chain(
+    root: Any,
+    scene: dict[str, np.ndarray],
+    keys: np.ndarray,
+    *,
+    record_digest: bool,
+    digest: str | None = None,
+) -> None:
     """Raw run that consumed the crop pixels; refined run (the v7 fixture's shape) derived from it."""
 
-    digest = _sha(scene["pixels"])
+    digest = _sha(scene["pixels"]) if digest is None else digest
     raw = root.require_group(RAW_RUN_PATH)
     pixels: dict[str, Any] = {
         "decoded_shape": [ROWS, ROI_H, ROI_W],
@@ -305,14 +393,31 @@ def _write_mask_chain(root: Any, scene: dict[str, np.ndarray], keys: np.ndarray,
     )
 
 
-def build_recording(monkeypatch, source: Path, *, record_digest: bool = True) -> dict[str, np.ndarray]:
+def build_recording(
+    monkeypatch,
+    source: Path,
+    *,
+    record_digest: bool = True,
+    digest_from_inference: bool = False,
+    seed: int = 3,
+) -> dict[str, np.ndarray]:
+    """Synthetic recording; its metadata is consolidated once, as published.
+
+    With ``digest_from_inference`` the raw run records the digest computed by
+    the real inference hashing path (``inference_pixel_digest``).
+    """
+
     tmv6.build_v6_source(monkeypatch, source, rows=ROWS)
     tv7.install_published_evidence_seam(monkeypatch)
     root = zarr.open_group(str(source), mode="a", use_consolidated=False)
     keys = np.asarray(root[f"{tm._SHAPE_RUN_PATH}/instance_key"][:], dtype=np.uint64)
-    scene = _scene()
+    scene = _scene(seed)
     _write_crop_run(root, source, scene, keys)
-    _write_mask_chain(root, scene, keys, record_digest=record_digest)
+    digest = inference_pixel_digest(root, source.resolve()) if digest_from_inference else None
+    scene["inference_digest"] = digest
+    _write_mask_chain(root, scene, keys, record_digest=record_digest, digest=digest)
+    # The recording as published: one immutable consolidated generation.  No
+    # test consolidates again between the producer and v7.
     zarr.consolidate_metadata(str(source))
     return scene
 
@@ -403,18 +508,45 @@ def _counting(monkeypatch) -> dict[str, int]:
     return counts
 
 
-def _apply_v7(source: Path, tmp_path: Path, run_name: str = "eye_v7") -> dict[str, Any]:
-    return tm._apply_receipt_bound_eye_angles(
+def _plan_v7(source: Path, tmp_path: Path, run_name: str = "eye_v7", **kwargs: Any):
+    return mod.build_eye_angle_materialization_plan(
         source,
         scratch_root=tmp_path / f"scratch_{run_name}",
         run_name=run_name,
         eye_angle_method_version=tv7.V7,
         eye_geometry_run=RUN_NAME,
-        copy_backend="python",
-        apply=True,
-        check_capacity=False,
         **tmv6._MATERIALIZE_ARGS,
+        **kwargs,
     )
+
+
+def _apply_v7(source: Path, tmp_path: Path, run_name: str = "eye_v7", **kwargs: Any) -> dict[str, Any]:
+    """v7 plan, admission receipt and apply on the archive as it stands.
+
+    Unlike ``tm._apply_receipt_bound_eye_angles`` this does not consolidate
+    the archive first: the imported run must already be visible.
+    """
+
+    plan = _plan_v7(source, tmp_path, run_name, **kwargs)
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    return mod.apply_eye_angle_materialization_plan(receipt, copy_backend="python", check_capacity=False)
+
+
+def _standalone(tmp_path: Path, name: str = "standalone.zarr") -> tuple[Path, Any]:
+    output = tmp_path / name
+    return output, zarr.open_group(str(output), mode="a", use_consolidated=False)
+
+
+def _import(source: Path, output: Path, **kwargs: Any) -> dict[str, Any]:
+    return producer.import_eye_geometry_run(source, standalone_zarr_path=output, run_name=RUN_NAME, **kwargs)
+
+
+def _run_dir(store: Path) -> Path:
+    return store.joinpath(*eye_geometry_run_path(RUN_NAME).split("/"))
+
+
+def _archive_state(path: Path) -> Any:
+    return publisher.tree_inventory(path, hash_content=True)
 
 
 # ---------------------------------------------------------------------------
@@ -422,29 +554,41 @@ def _apply_v7(source: Path, tmp_path: Path, run_name: str = "eye_v7") -> dict[st
 # ---------------------------------------------------------------------------
 
 
-def test_verified_pixels_through_producer_contract_and_v7(tmp_path: Path, monkeypatch) -> None:
+def test_verified_pixels_through_producer_import_and_v7(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "rec" / "analysis.zarr"
     source.parent.mkdir()
-    scene = build_recording(monkeypatch, source)
-    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    scene = build_recording(monkeypatch, source, digest_from_inference=True)
+    # Inference's own hashing path yields exactly the reader's digest grammar.
+    assert scene["inference_digest"] == _sha(scene["pixels"])
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    archive_before = _archive_state(source)
 
-    summary = _produce(source, root, root)
+    # (1) Producer, standalone store only; the recording is not written.
+    output, out_root = _standalone(tmp_path)
+    summary = _produce(source, out_root, source_root)
     assert summary["candidate_status"] == "pixels_verified_candidate"
     assert summary["pixels_verified"] is True
     assert summary["decode_backend"] == DECODE_BACKEND_PYAV_CPU_LUMA
-    assert validate_eye_geometry_run(root, RUN_NAME) == ()
-    run = root[eye_geometry_run_path(RUN_NAME)]
+    assert summary["output_mode"] == "standalone_output_store"
+    assert _archive_state(source) == archive_before
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+    run = out_root[eye_geometry_run_path(RUN_NAME)]
     pixel_source = dict(run.attrs)["eye_geometry_scientific_identity"]["pixel_source"]
     assert pixel_source["comparisons"] == [
         {
             "row_start": 0,
             "row_stop": ROWS,
             "mask_run_path": RAW_RUN_PATH,
-            "mask_run_recorded_pixels_sha256": _sha(scene["pixels"]),
-            "consumed_pixels_sha256": _sha(scene["pixels"]),
+            "mask_run_recorded_pixels_sha256": scene["inference_digest"],
+            "consumed_pixels_sha256": scene["inference_digest"],
         }
     ]
     assert pixel_source["crop_run_reference"]["run_id"] == CROP
+    # The supplemental cache's payload SHA-256 was recorded and verified.
+    params = dict(run.attrs)["run_provenance"]["params"]
+    assert [item["status"] for item in params["pixel_cache_payload_authentication"]] == [
+        "payload_sha256_verified"
+    ]
 
     # Values: exactly recipe C on the same pixels and masks.
     expected = _expected_arrays(scene)
@@ -454,8 +598,37 @@ def test_verified_pixels_through_producer_contract_and_v7(tmp_path: Path, monkey
     for component in EYE_GEOMETRY_COMPONENT_ORDER:
         success = expected[f"components/{component}/ellipse_success"]
         assert success.sum() >= ROWS - 2, component  # most rows measure; edge rows may fail honestly
-    zarr.consolidate_metadata(str(source))
 
+    # (2) Import: dry description writes nothing; apply publishes it.
+    described = producer.plan_eye_geometry_run_import(source, standalone_zarr_path=output, run_name=RUN_NAME)
+    assert described["mutates_archive"] is False and described["selectors_touched"] == []
+    assert described["parent_groups_to_create"] == ["analysis/eye_geometry_runs"]
+    assert described["producing_commit"] == PRODUCING_COMMIT
+    assert _archive_state(source) == archive_before
+    imported = _import(source, output)
+    assert imported["status"] == "imported" and imported["selector_eligible"] is False
+    assert imported["content_sha256"] == described["content_sha256"]
+    # The imported run's bytes are the standalone run's bytes.
+    standalone_bytes = publisher.tree_inventory(_run_dir(output), hash_content=True)
+    archive_bytes = publisher.tree_inventory(_run_dir(source), hash_content=True)
+    assert archive_bytes.files == standalone_bytes.files
+    assert archive_bytes.content_sha256 == standalone_bytes.content_sha256
+    # Visible from the archive root alone, in both metadata views, with no
+    # selector, latest or registry entry touched.
+    for consolidated in (False, True):
+        view = zarr.open_group(str(source), mode="r", use_consolidated=consolidated)
+        assert validate_eye_geometry_run(view, RUN_NAME) == ()
+        parent = dict(view["analysis/eye_geometry_runs"].attrs)
+        assert not {"latest", "latest_complete", "authoritative_run"} & set(parent)
+        assert view[eye_geometry_run_path(RUN_NAME)].attrs["stage_selector_eligible"] is False
+    assert (
+        contract.build_eye_geometry_run_authority(
+            zarr.open_group(str(source), mode="r", use_consolidated=True), RUN_NAME
+        )
+        == contract.build_eye_geometry_run_authority(out_root, RUN_NAME, source_root=source_root)
+    )
+
+    # (3) v7 on the archive as it stands (no consolidation by the test).
     counts = _counting(monkeypatch)
     result = _apply_v7(source, tmp_path)
     assert result["status"] == "complete"
@@ -473,6 +646,8 @@ def test_verified_pixels_through_producer_contract_and_v7(tmp_path: Path, monkey
     assert ellipse_source["pixels_verified"] is True
     assert ellipse_source["candidate_status"] == "pixels_verified_candidate"
     assert ellipse_source["selector_eligible"] is False
+    assert ellipse_source["producer"]["producing_commit"] == PRODUCING_COMMIT
+    assert ellipse_source["producer"]["producing_commit_dirty"] is False
     assert [c["ellipse_source_contract"]["ellipse_recipe_sha256"] for c in ellipse_source["components"]] == [
         RECIPE.digest,
         RECIPE.digest,
@@ -555,14 +730,15 @@ def test_mask_run_without_digest_seals_unverified_and_v7_records_it(tmp_path: Pa
     source = tmp_path / "rec" / "analysis.zarr"
     source.parent.mkdir()
     build_recording(monkeypatch, source, record_digest=False)
-    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
-    summary = _produce(source, root, root)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    summary = _produce(source, out_root, source_root)
     assert summary["candidate_status"] == "pixels_unverified_candidate"
-    identity = dict(root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_scientific_identity"]
+    identity = dict(out_root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_scientific_identity"]
     assert identity["pixel_source"]["unverified_reason"] == "mask_run_records_no_pixel_digest"
     assert identity["pixel_source"]["decode_backend"] == DECODE_BACKEND_PYAV_CPU_LUMA
-    assert validate_eye_geometry_run(root, RUN_NAME) == ()
-    zarr.consolidate_metadata(str(source))
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+    assert _import(source, output)["pixels_verified"] is False
     result = _apply_v7(source, tmp_path)
     assert result["status"] == "complete"
     v7_run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
@@ -582,3 +758,205 @@ def test_unservable_rows_refuse_the_run_before_anything_is_written(tmp_path: Pat
     with pytest.raises(ValueError, match=rf"{ROWS} of {ROWS} rows .*pixel_source_open_failed"):
         _produce(source, None, source_root)
     assert not output.exists()
+
+
+# ---------------------------------------------------------------------------
+# Import refusals and failure atomicity
+# ---------------------------------------------------------------------------
+
+
+def _produced(tmp_path: Path, monkeypatch, **build: Any) -> tuple[Path, Path, Any]:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source, **build)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    _produce(source, out_root, source_root)
+    return source, output, out_root
+
+
+def test_import_refuses_a_run_that_validates_against_another_recording(tmp_path: Path, monkeypatch) -> None:
+    source, output, _out_root = _produced(tmp_path, monkeypatch)
+    other = tmp_path / "other" / "analysis.zarr"
+    other.parent.mkdir()
+    # Same layout and row keys, different pixels and raw identity.
+    build_recording(monkeypatch, other, seed=11)
+    before = _archive_state(other)
+    for call in (
+        lambda: producer.plan_eye_geometry_run_import(other, standalone_zarr_path=output, run_name=RUN_NAME),
+        lambda: _import(other, output),
+    ):
+        with pytest.raises(producer.EyeGeometryImportError, match="does not validate against recording"):
+            call()
+    assert _archive_state(other) == before
+    # Into its own recording it imports.
+    assert _import(source, output)["status"] == "imported"
+
+
+def test_import_refuses_a_tampered_standalone_run(tmp_path: Path, monkeypatch) -> None:
+    source, output, out_root = _produced(tmp_path, monkeypatch)
+    before = _archive_state(source)
+    params = out_root[f"{eye_geometry_run_path(RUN_NAME)}/components/eye_left/ellipse_params"]
+    values = np.asarray(params[...])
+    values[0, 0] += 1.0
+    params[...] = values
+    with pytest.raises(producer.EyeGeometryImportError, match="does not validate against recording.*manifest"):
+        _import(source, output)
+    assert _archive_state(source) == before
+
+
+def test_import_refuses_an_existing_target_name(tmp_path: Path, monkeypatch) -> None:
+    source, output, _out_root = _produced(tmp_path, monkeypatch)
+    # Through the command line: the dry description writes nothing, --apply publishes.
+    before = _archive_state(source)
+    cli = ["import", str(source), "--output-zarr", str(output), "--run-name", RUN_NAME, "--json"]
+    assert producer.main(cli) == 0
+    assert _archive_state(source) == before
+    assert producer.main([*cli, "--apply"]) == 0
+    assert producer.main(["validate", str(source), "--run-name", RUN_NAME, "--json"]) == 0
+    after_first = _archive_state(source)
+    for call in (
+        lambda: producer.plan_eye_geometry_run_import(source, standalone_zarr_path=output, run_name=RUN_NAME),
+        lambda: _import(source, output),
+    ):
+        with pytest.raises(producer.EyeGeometryImportError, match="already exists .* never replaces"):
+            call()
+    assert _archive_state(source) == after_first
+
+
+def test_failed_copy_leaves_the_archive_unchanged(tmp_path: Path, monkeypatch) -> None:
+    source, output, _out_root = _produced(tmp_path, monkeypatch)
+    before = _archive_state(source)
+    original = publisher._copy_tree
+
+    def corrupting_copy(src: Path, dst: Path, *, backend: str) -> None:
+        original(src, dst, backend=backend)
+        victim = next(path for path in sorted(dst.rglob("*")) if path.is_file() and path.name != "zarr.json")
+        payload = bytearray(victim.read_bytes())
+        payload[0] ^= 0xFF
+        victim.write_bytes(bytes(payload))
+
+    monkeypatch.setattr(publisher, "_copy_tree", corrupting_copy)
+    with pytest.raises(RuntimeError, match="content digest differs"):
+        _import(source, output)
+    # Nothing visible: identical bytes, no hidden sibling, no new parent group.
+    assert _archive_state(source) == before
+    assert not (source / "analysis" / "eye_geometry_runs").exists()
+    monkeypatch.setattr(publisher, "_copy_tree", original)
+    assert _import(source, output)["status"] == "imported"
+
+
+def test_failure_after_rename_leaves_a_refused_failed_tombstone(tmp_path: Path, monkeypatch) -> None:
+    source, output, _out_root = _produced(tmp_path, monkeypatch)
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("injected visibility failure")
+
+    monkeypatch.setattr(producer, "validate_direct_consolidated_subtree", broken)
+    with pytest.raises(RuntimeError, match="injected visibility failure"):
+        _import(source, output)
+    for consolidated in (False, True):
+        view = zarr.open_group(str(source), mode="r", use_consolidated=consolidated)
+        run = view[eye_geometry_run_path(RUN_NAME)]
+        assert run.attrs["palette_run_completion_status"] == "failed"
+        assert run.attrs["stage_selector_eligible"] is False
+        assert validate_eye_geometry_run(view, RUN_NAME) != ()
+    with pytest.raises(ValueError, match="not a complete, valid eye-geometry run"):
+        _plan_v7(source, tmp_path)
+
+
+def test_dirty_producer_is_refused_by_v7_unless_explicitly_overridden(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    _producer_identity(monkeypatch, dirty=True)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    _produce(source, out_root, source_root)
+    _import(source, output)
+    with pytest.raises(ValueError, match="produced from a dirty tree"):
+        _plan_v7(source, tmp_path)
+    plan = _plan_v7(source, tmp_path, allow_dirty_eye_geometry_producer=True)
+    assert plan.to_json()["allow_dirty_eye_geometry_producer"] is True
+    producer_block = plan.source_contracts["ellipse_source"]["producer"]
+    assert producer_block == {
+        "producing_commit": PRODUCING_COMMIT,
+        "producing_commit_dirty": True,
+        "fisheye_version": producer_block["fisheye_version"],
+    }
+    # The override is part of the receipt-bound plan; the plan round-trips.
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    reparsed = mod.EyeAngleMaterializationPlan.from_json(receipt["payload"])
+    assert reparsed.allow_dirty_eye_geometry_producer is True
+    # A receipt payload that drops the override is refused at admission.
+    payload = dict(receipt["payload"])
+    del payload["allow_dirty_eye_geometry_producer"]
+    with pytest.raises(ValueError, match="dirty tree"):
+        mod.EyeAngleMaterializationPlan.from_json(payload)
+    result = mod.apply_eye_angle_materialization_plan(receipt, copy_backend="python", check_capacity=False)
+    assert result["status"] == "complete"
+
+
+def test_supplement_without_payload_sha_is_produced_verified_and_recorded(tmp_path: Path, monkeypatch) -> None:
+    """The 10-17 walkthrough supplement records ``array.sha256: null``; the run still verifies."""
+
+    import json
+
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    manifest = Path(source_root[f"crop_runs/{CROP}"].attrs["supplemental_roi_cache_manifest"])
+    document = json.loads(manifest.read_text())
+    document["array"]["sha256"] = None
+    manifest.write_text(json.dumps(document))
+    output, out_root = _standalone(tmp_path)
+    summary = _produce(source, out_root, source_root)
+    assert summary["pixels_verified"] is True
+    params = dict(out_root[eye_geometry_run_path(RUN_NAME)].attrs)["run_provenance"]["params"]
+    [entry] = params["pixel_cache_payload_authentication"]
+    assert entry["cache_role"] == "hybrid_supplemental_flat_roi_cache"
+    assert entry["payload_sha256_recorded"] is False and entry["rows_served"] == 1
+    assert entry["status"] == "payload_sha256_absent_rows_covered_by_recorded_scope_digest"
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+
+
+def test_verify_pixels_serves_every_row_and_writes_only_its_report(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    scene = build_recording(monkeypatch, source)
+    resolved = _resolved(zarr.open_group(str(source), mode="r", use_consolidated=False), source)
+    monkeypatch.setattr(
+        producer,
+        "resolve_eye_geometry_producer_source",
+        lambda source_root, **_kwargs: producer.ResolvedEyeGeometrySource(
+            **{**resolved.__dict__, "source_root": source_root}
+        ),
+    )
+    before = _archive_state(source)
+    report = tmp_path / "reports" / "verify.json"
+    for refused in (source / "inside.json", tmp_path / "store.zarr" / "r.json"):
+        with pytest.raises(producer.EyeGeometryProducerError, match="Report path"):
+            producer.verify_eye_geometry_pixels(source, subject_mask_bundle_id="b", report_path=refused)
+    result = producer.verify_eye_geometry_pixels(
+        source, subject_mask_bundle_id="b", block_rows=5, report_path=report
+    )
+    assert result["status"] == "verified" and result["writes"] == [str(report.resolve())]
+    [scope] = result["scopes"]
+    assert scope["rows_served"] == ROWS and scope["matches"] is True
+    assert scope["recorded_pixels_sha256"] == scope["consumed_pixels_sha256"] == _sha(scene["pixels"])
+    assert scope["seconds"] >= 0 and scope["error"] is None
+    assert result["pixel_source"]["decode_backend"] == DECODE_BACKEND_PYAV_CPU_LUMA
+    assert _archive_state(source) == before
+    assert sorted(path.name for path in report.parent.iterdir()) == ["verify.json"]
+
+    # A changed supplemental row (re-sealed cache) is reported per scope, exit 1.
+    manifest = Path(zarr.open_group(str(source), mode="r")[f"crop_runs/{CROP}"].attrs["supplemental_roi_cache_manifest"])
+    changed = scene["pixels"][[SUPPLEMENTAL_ROW]].copy()
+    changed[0, 10, 10] ^= 1
+    _reseal_flat_cache(manifest, changed)
+    result = producer.verify_eye_geometry_pixels(source, subject_mask_bundle_id="b")
+    assert result["status"] == "mismatch" and result["failed_scope_count"] == 1
+    assert result["scopes"][0]["matches"] is False
+    assert "EyeGeometryPixelDigestMismatchError" in result["scopes"][0]["error"]
+    assert producer.main(["verify-pixels", str(source), "--subject-mask-bundle-id", "b", "--json"]) == 1

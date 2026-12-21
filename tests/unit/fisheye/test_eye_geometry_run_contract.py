@@ -320,6 +320,23 @@ def test_untraced_digest_scope_is_a_valid_unverified_label(fx) -> None:
     assert _codes(fx) == set()
 
 
+def test_trace_requires_mask_crop_rows_to_equal_the_pixel_crop_rows(fx) -> None:
+    """Same instance keys, other crop rows: the digest cannot be traced to these pixels."""
+
+    from fisheye.shared.eye_geometry_run_contract import trace_pixel_digest_scopes
+
+    raw = fx.root[fx.raw_run_path]
+    rows = np.asarray(raw["source_crop_row_ids"][:])
+    raw["source_crop_row_ids"][:] = rows[::-1]
+    [scope] = trace_pixel_digest_scopes(fx.root, fx.refined_run_name).scopes
+    assert scope.traced is False and scope.recorded_pixels_sha256 is None
+    assert scope.trace_detail == "mask source_crop_row_ids differ from the pixel crop rows"
+    # The sealed binding still names the recorded digest, which the re-trace refuses.
+    assert "pixel_mask_digest_mismatch" in _codes(fx)
+    _label_untraced(fx)
+    assert _codes(fx) == set()
+
+
 def test_candidate_status_must_match_pixel_binding(fx) -> None:
     fx.run.attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR] = EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE
     assert "candidate_status_mismatch" in _codes(fx)
@@ -394,6 +411,14 @@ def test_run_name_rule(fx) -> None:
 
 
 # ---------------------------------------------------------------- authority
+
+
+def test_authority_seals_the_producing_commit_and_dirty_flag(fx) -> None:
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    execution = authority["source_contract_attrs"]["eye_geometry_execution"]
+    assert execution["producing_commit"] == fixture_module.FIXTURE_COMMIT
+    assert execution["producing_commit_dirty"] is False
+    assert validate_eye_geometry_run_authority(authority, root=fx.root) == ()
 
 
 def test_authority_builds_and_validates(fx) -> None:

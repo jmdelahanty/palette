@@ -221,6 +221,10 @@ class EyeAngleMaterializationPlan:
     # supplying the ellipses.  Serialized only for v7, so v5/v6 plans keep
     # their bytes.
     eye_geometry_run: str | None = None
+    # eye_angle_analysis.v7 only: explicit, recorded override admitting an
+    # eye-geometry run produced from a dirty tree.  Serialized only when True,
+    # so default plans keep their bytes.
+    allow_dirty_eye_geometry_producer: bool = False
 
     @property
     def files_manifest_path(self) -> Path:
@@ -315,6 +319,8 @@ class EyeAngleMaterializationPlan:
             payload["eye_angle_method_version"] = self.eye_angle_method_version
         if self.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
             payload["eye_geometry_run"] = self.eye_geometry_run
+        if self.allow_dirty_eye_geometry_producer:
+            payload["allow_dirty_eye_geometry_producer"] = True
         return json_attr_safe(payload)
 
     def to_receipt_payload(self) -> dict[str, Any]:
@@ -428,6 +434,18 @@ class EyeAngleMaterializationPlan:
                     "Eye-angle v7 plan must name one exact eye-geometry run."
                 )
             eye_geometry_run = raw_geometry_run
+        allow_dirty_eye_geometry_producer = False
+        if "allow_dirty_eye_geometry_producer" in payload:
+            # Serialized only when set, and only for v7.
+            if (
+                payload["allow_dirty_eye_geometry_producer"] is not True
+                or eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+            ):
+                raise ValueError(
+                    "Eye-angle plan allow_dirty_eye_geometry_producer is not one v7 override."
+                )
+            allow_dirty_eye_geometry_producer = True
+            expected_fields = expected_fields | {"allow_dirty_eye_geometry_producer"}
         if set(payload) != expected_fields:
             raise ValueError("Eye-angle materialization plan fields are not exact.")
         if (
@@ -669,6 +687,15 @@ class EyeAngleMaterializationPlan:
                 "Eye-angle plan method version differs from its sealed receipt or "
                 "source contract."
             )
+        if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
+            # A dirty producer is admitted only with the recorded override.
+            try:
+                eye_writer.require_clean_eye_geometry_producer(
+                    source_contracts.get("ellipse_source"),
+                    allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
+                )
+            except ValueError as exc:
+                raise ValueError(f"Eye-angle v7 plan admission is invalid: {exc}") from exc
         candidate_admission = payload["subject_shape_candidate_admission"]
         candidate_digest = payload["subject_shape_candidate_admission_sha256"]
         if candidate_admission is None:
@@ -755,6 +782,7 @@ class EyeAngleMaterializationPlan:
             staged_input_integrity_receipt=dict(staged_receipt),
             eye_angle_method_version=eye_angle_method_version,
             eye_geometry_run=eye_geometry_run,
+            allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
         )
         if plan.to_receipt_payload() != payload:
             raise ValueError(
@@ -1406,6 +1434,7 @@ def build_eye_angle_materialization_plan(
     _receipt_capture_telemetry: dict[str, Any] | None = None,
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
+    allow_dirty_eye_geometry_producer: bool = False,
 ) -> EyeAngleMaterializationPlan:
     """Resolve exact inputs without creating scratch or mutating the archive.
 
@@ -1428,6 +1457,16 @@ def build_eye_angle_materialization_plan(
     elif eye_geometry_run is not None:
         raise ValueError(
             "--eye-geometry-run applies only to "
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}."
+        )
+    if type(allow_dirty_eye_geometry_producer) is not bool:
+        raise ValueError("allow_dirty_eye_geometry_producer must be an exact bool.")
+    if (
+        allow_dirty_eye_geometry_producer
+        and eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+    ):
+        raise ValueError(
+            "--allow-dirty-eye-geometry-producer applies only to "
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}."
         )
 
@@ -1532,6 +1571,11 @@ def build_eye_angle_materialization_plan(
         method_version=eye_angle_method_version,
         eye_geometry_run=eye_geometry_run,
     )
+    if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
+        eye_writer.require_clean_eye_geometry_producer(
+            contracts.get("ellipse_source"),
+            allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
+        )
     resolved_name = _validate_run_name(run_name)
     existing_parent = source_root.get("analysis/eye_angle_runs")
     latest_before = (
@@ -1677,6 +1721,7 @@ def build_eye_angle_materialization_plan(
             if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7
             else None
         ),
+        allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
     )
 
 
@@ -1710,6 +1755,7 @@ def _validate_reused_plan_request(
     smoothing_window: int | None,
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
+    allow_dirty_eye_geometry_producer: bool = False,
 ) -> None:
     """Require an apply request to equal every receipt-bound plan setting."""
 
@@ -1725,6 +1771,11 @@ def _validate_reused_plan_request(
     if requested_geometry_run != plan.eye_geometry_run:
         raise ValueError(
             "Eye-angle admission receipt eye_geometry_run differs from request."
+        )
+    if bool(allow_dirty_eye_geometry_producer) != plan.allow_dirty_eye_geometry_producer:
+        raise ValueError(
+            "Eye-angle admission receipt allow_dirty_eye_geometry_producer differs "
+            "from request."
         )
 
     current_identity = git_identity()
@@ -3508,6 +3559,7 @@ def materialize_eye_angles(
     admission_receipt_output: str | Path | None = None,
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
+    allow_dirty_eye_geometry_producer: bool = False,
 ) -> dict[str, Any]:
     """Plan or execute the complete staged eye-angle materialization."""
 
@@ -3583,6 +3635,7 @@ def materialize_eye_angles(
                 smoothing_window=smoothing_window,
                 eye_angle_method_version=eye_angle_method_version,
                 eye_geometry_run=eye_geometry_run,
+                allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
             )
             receipt_source_check = _validate_reused_plan_source(receipt_plan)
             plan = receipt_plan
@@ -3610,6 +3663,7 @@ def materialize_eye_angles(
                 _receipt_capture_telemetry=receipt_capture_telemetry,
                 eye_angle_method_version=eye_angle_method_version,
                 eye_geometry_run=eye_geometry_run,
+                allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
             )
     telemetry.context["plan_resolution"] = {
         "mode": receipt_reuse_mode,
@@ -4155,6 +4209,7 @@ def apply_eye_angle_materialization_plan(
         admission_receipt=receipt,
         eye_angle_method_version=plan.eye_angle_method_version,
         eye_geometry_run=plan.eye_geometry_run,
+        allow_dirty_eye_geometry_producer=plan.allow_dirty_eye_geometry_producer,
     )
     if receipt_path is not None:
         result["admission_receipt_path"] = str(receipt_path)
@@ -4205,6 +4260,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only (required there): the "
             "exact analysis/eye_geometry_runs/<run> supplying the ellipses."
+        ),
+    )
+    parser.add_argument(
+        "--allow-dirty-eye-geometry-producer",
+        action="store_true",
+        help=(
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only: admit an eye-geometry run "
+            "produced from a dirty tree (tests and development only). Refused by "
+            "default; when set it is recorded in the plan and must be repeated at apply."
         ),
     )
     parser.add_argument(
@@ -4303,6 +4367,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         admission_receipt_output=args.admission_receipt_output,
         eye_angle_method_version=args.eye_angle_method_version,
         eye_geometry_run=args.eye_geometry_run,
+        allow_dirty_eye_geometry_producer=bool(args.allow_dirty_eye_geometry_producer),
     )
     if args.report is not None:
         _write_json_atomic(args.report.expanduser().resolve(), result)

@@ -22,7 +22,10 @@ shard of a clipped recording.  This reader:
   through ``acquisition_crop_reader_factory`` with hybrid supplemental rows
   served from the crop run's own contract-checked supplemental flat cache.
   Full-frame camera video (GPU decode) is never used: such rows are reported
-  unavailable, never substituted;
+  unavailable, never substituted.  A cache manifest without a payload SHA-256
+  is accepted: its rows are proven by their digest scope when that scope has
+  a recorded digest and are recorded as unproven otherwise
+  (``cache_payload_authentication``);
 * re-hashes served rows per scope in the inference grammar and compares with
   the recorded digest at the end of each scope.  A mismatch raises.  Rows
   served out of order, twice, or with a gap inside a scope raise.
@@ -88,6 +91,26 @@ PIXEL_SOURCE_UNAVAILABLE = "unavailable"
 
 UNAVAILABLE_FULL_FRAME_GPU_ONLY = "pixel_source_requires_full_frame_gpu_decode"
 UNAVAILABLE_SOURCE_OPEN_FAILED = "pixel_source_open_failed"
+
+# How the payload bytes of a flat ROI cache the reader serves rows from are
+# authenticated (one entry per cache, ``cache_payload_authentication``).
+CACHE_ROLE_WHOLE_RUN = "flat_roi_cache"
+CACHE_ROLE_HYBRID_SUPPLEMENT = "hybrid_supplemental_flat_roi_cache"
+# The manifest records array.sha256: apply hashes the payload before use (a
+# mismatch raises); the plan reads metadata only and reports it as pending.
+CACHE_PAYLOAD_SHA256_VERIFIED = "payload_sha256_verified"
+CACHE_PAYLOAD_SHA256_PENDING = "payload_sha256_recorded_verified_when_opened_for_apply"
+# The manifest records no array.sha256 (the supplement inference wrote for the
+# 10-17 walkthrough recording does this).  Not fatal: the rows it serves are
+# still hashed into their digest scope.
+CACHE_PAYLOAD_SHA256_ABSENT_NO_ROWS = "payload_sha256_absent_no_rows_served"
+# Every digest scope holding rows served from the cache has a recorded
+# inference digest, so the scope comparison proves those bytes.
+CACHE_PAYLOAD_SHA256_ABSENT_COVERED = "payload_sha256_absent_rows_covered_by_recorded_scope_digest"
+# Some digest scope holding such rows has no recorded digest: those bytes are
+# unproven.  The run is already labelled unverified by that scope; this note
+# says that the cache payload itself was not authenticated either.
+CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN = "payload_sha256_absent_rows_unproven_scope_has_no_recorded_digest"
 
 DEFAULT_MAX_BLOCK_ROWS = 4096
 
@@ -253,6 +276,9 @@ class _PixelCrop:
     unavailable_reason: str | None = None
     cache_manifest_path: str | None = None
     cache_payload_verification: dict[str, Any] | None = None
+    cache_payload_sha256_recorded: bool | None = None
+    supplemental_manifest_path: str | None = None
+    supplemental_payload_sha256_recorded: bool | None = None
     supplemental_payload_verification: dict[str, Any] | None = None
 
 
@@ -348,8 +374,10 @@ class EyeGeometryPixelReader:
         pixel_contract_name: str,
         unverified_reason: str | None,
         max_block_rows: int,
+        cache_payload_authentication: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         self.refined_run_name = refined_run_name
+        self.cache_payload_authentication = tuple(dict(item) for item in cache_payload_authentication)
         self._refined = refined_group
         self.row_count = int(row_count)
         self.roi_shape = roi_shape
@@ -380,7 +408,14 @@ class EyeGeometryPixelReader:
         acquisition_crop_reader_factory: Callable[[Path], Any] = PyAvLumaFrameReader,
         max_block_rows: int = DEFAULT_MAX_BLOCK_ROWS,
     ) -> "EyeGeometryPixelReader":
-        """Resolve digest scopes and open the CPU pixel source; reads no pixels."""
+        """Resolve digest scopes and open the CPU pixel source; reads no pixels.
+
+        ``verify_cache_payload`` hashes the payload of every flat ROI cache
+        whose manifest records ``array.sha256`` (a mismatch raises).  Whether a
+        manifest records one is read from metadata in both modes, so a plan
+        (``verify_cache_payload=False``) and an apply agree on acceptance; see
+        ``cache_payload_authentication`` in :meth:`describe`.
+        """
 
         if (refined_run_name is None) == (bundle_id is None):
             raise ValueError("Pass exactly one of refined_run_name or bundle_id.")
@@ -423,6 +458,7 @@ class EyeGeometryPixelReader:
             verify_cache_payload=verify_cache_payload,
             reader_factory=acquisition_crop_reader_factory,
         )
+        authentication = _cache_payload_authentication(crop, trace)
         return cls(
             refined_run_name=refined_run_name,
             refined_group=refined,
@@ -434,6 +470,7 @@ class EyeGeometryPixelReader:
             pixel_contract_name=trace.pixel_contract_name,
             unverified_reason=trace.unverified_reason,
             max_block_rows=max_block_rows,
+            cache_payload_authentication=authentication,
         )
 
     # -- introspection ------------------------------------------------------
@@ -481,6 +518,7 @@ class EyeGeometryPixelReader:
             "flat_roi_cache_manifest": self._crop.cache_manifest_path,
             "flat_roi_cache_payload_verification": self._crop.cache_payload_verification,
             "supplemental_cache_payload_verification": self._crop.supplemental_payload_verification,
+            "cache_payload_authentication": [dict(item) for item in self.cache_payload_authentication],
             "scopes": [
                 {
                     "row_start": s.row_start,
@@ -636,6 +674,36 @@ class EyeGeometryPixelReader:
             decode_backend=self.decode_backend,
         )
 
+    def scope_status(self) -> list[dict[str, Any]]:
+        """Per digest scope: rows served so far, recorded and consumed digests, failure.
+
+        Read-only progress report (``verify-pixels``); never raises for an
+        unfinished scope.  ``matches`` is None until the scope is complete or
+        when no digest was recorded.
+        """
+
+        report: list[dict[str, Any]] = []
+        for state in self._states:
+            scope = state.scope
+            recorded = scope.recorded_pixels_sha256
+            report.append(
+                {
+                    "row_start": scope.row_start,
+                    "row_stop": scope.row_stop,
+                    "mask_run_path": scope.mask_run_path,
+                    "rows_served": int(state.cursor),
+                    "recorded_pixels_sha256": recorded,
+                    "consumed_pixels_sha256": state.consumed,
+                    "matches": (
+                        None
+                        if recorded is None or state.consumed is None
+                        else state.consumed == recorded
+                    ),
+                    "failure": state.failure,
+                }
+            )
+        return report
+
     def pixel_source_binding(self) -> dict[str, Any]:
         result = self.result()
         return build_pixel_source_binding(
@@ -730,7 +798,10 @@ def _open_pixel_source(
             raise EyeGeometryPixelSourceError(
                 f"Flat ROI cache {resolved} does not bind crop run reference {reference}."
             )
-        verification = verify_flat_roi_cache_payload(resolved) if verify_cache_payload else None
+        recorded = _flat_cache_payload_sha256(resolved) is not None
+        verification = (
+            verify_flat_roi_cache_payload(resolved) if verify_cache_payload and recorded else None
+        )
         crop.source = CropImageSource.open(
             root,
             crop_run=crop.name,
@@ -743,15 +814,26 @@ def _open_pixel_source(
         crop.source_kind = PIXEL_SOURCE_FLAT_ROI_CACHE
         crop.cache_manifest_path = str(resolved)
         crop.cache_payload_verification = verification
+        crop.cache_payload_sha256_recorded = recorded
         return
     if "source_crop_video_frame_indices" not in crop.group:
         crop.unavailable_reason = UNAVAILABLE_FULL_FRAME_GPU_ONLY
         return
-    supplemental = crop.group.attrs.get("supplemental_roi_cache_manifest")
+    # The attr names CropImageSource reads, in its order.
+    supplemental = crop.group.attrs.get("supplemental_roi_cache_manifest") or crop.group.attrs.get(
+        "supplemental_flat_roi_cache_manifest"
+    )
     try:
-        if verify_cache_payload and isinstance(supplemental, str) and supplemental:
-            # A missing supplement makes rows unavailable; a changed one is refused.
-            crop.supplemental_payload_verification = verify_flat_roi_cache_payload(supplemental)
+        if isinstance(supplemental, str) and supplemental:
+            # A missing supplement makes rows unavailable; a changed one is
+            # refused; one without a recorded payload SHA-256 is accepted and
+            # its rows are proven (or not) by their digest scopes.
+            supplemental_path = Path(supplemental).expanduser().resolve()
+            recorded = _flat_cache_payload_sha256(supplemental_path) is not None
+            crop.supplemental_manifest_path = str(supplemental_path)
+            crop.supplemental_payload_sha256_recorded = recorded
+            if verify_cache_payload and recorded:
+                crop.supplemental_payload_verification = verify_flat_roi_cache_payload(supplemental_path)
     except FileNotFoundError as exc:
         crop.unavailable_reason = f"{UNAVAILABLE_SOURCE_OPEN_FAILED}: {type(exc).__name__}: {exc}"
         return
@@ -773,6 +855,83 @@ def _open_pixel_source(
         crop.unavailable_reason = UNAVAILABLE_FULL_FRAME_GPU_ONLY
         return
     crop.source_kind = PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU
+
+
+def _flat_cache_payload_sha256(manifest_path: Path) -> str | None:
+    """The payload SHA-256 a flat ROI cache manifest records; None when absent.
+
+    Metadata only.  A present but malformed value is refused (by plan and
+    apply alike); ``verify_flat_roi_cache_payload`` hashes the payload.
+    """
+
+    manifest = load_flat_roi_cache_manifest(manifest_path)
+    array = manifest.get("array") if isinstance(manifest.get("array"), Mapping) else {}
+    value = array.get("sha256")
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise EyeGeometryPixelSourceError(
+            f"Flat ROI cache {manifest_path} records array.sha256 {value!r}, which is not "
+            "lowercase hexadecimal SHA-256."
+        )
+    return value
+
+
+def _cache_payload_authentication(crop: _PixelCrop, trace: Any) -> list[dict[str, Any]]:
+    """Per flat ROI cache the open source serves rows from: how its bytes are proven.
+
+    A cache whose manifest records ``array.sha256`` is hashed before use at
+    apply.  A cache without one is accepted; the refined rows it serves are
+    proven when every digest scope holding them has a recorded inference
+    digest (the scope comparison then covers those bytes), and are recorded
+    as unproven otherwise (the run is then unverified through that scope).
+    """
+
+    if crop.source_kind == PIXEL_SOURCE_FLAT_ROI_CACHE:
+        role = CACHE_ROLE_WHOLE_RUN
+        path = crop.cache_manifest_path
+        recorded = crop.cache_payload_sha256_recorded
+        verification = crop.cache_payload_verification
+        served = np.ones(int(trace.row_count), dtype=bool)
+    elif crop.source_kind == PIXEL_SOURCE_ACQUISITION_CROP_VIDEO_CPU and crop.supplemental_manifest_path:
+        role = CACHE_ROLE_HYBRID_SUPPLEMENT
+        path = crop.supplemental_manifest_path
+        recorded = crop.supplemental_payload_sha256_recorded
+        verification = crop.supplemental_payload_verification
+        kinds = crop.group.get("source_pixel_kind_codes") if hasattr(crop.group, "get") else None
+        if kinds is None:
+            served = np.zeros(int(trace.row_count), dtype=bool)
+        else:
+            served = np.asarray(kinds[:], dtype=np.int64)[np.asarray(trace.pixel_rows, dtype=np.int64)] != 0
+    else:
+        return []
+    holding = [scope for scope in trace.scopes if bool(served[scope.row_start : scope.row_stop].any())]
+    without_digest = [scope for scope in holding if scope.recorded_pixels_sha256 is None]
+    rows_served = int(np.count_nonzero(served))
+    if recorded:
+        status = CACHE_PAYLOAD_SHA256_VERIFIED if verification is not None else CACHE_PAYLOAD_SHA256_PENDING
+    elif rows_served == 0:
+        status = CACHE_PAYLOAD_SHA256_ABSENT_NO_ROWS
+    elif without_digest:
+        status = CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN
+    else:
+        status = CACHE_PAYLOAD_SHA256_ABSENT_COVERED
+    return [
+        {
+            "cache_role": role,
+            "manifest_path": str(path),
+            "payload_sha256_recorded": bool(recorded),
+            "payload_sha256_verified": verification is not None,
+            "rows_served": rows_served,
+            "digest_scopes_holding_rows": len(holding),
+            "digest_scopes_holding_rows_without_recorded_digest": len(without_digest),
+            "status": status,
+        }
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +1078,13 @@ def eye_geometry_pixel_reader_provider_factory(
 
 
 __all__ = [
+    "CACHE_PAYLOAD_SHA256_ABSENT_COVERED",
+    "CACHE_PAYLOAD_SHA256_ABSENT_NO_ROWS",
+    "CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN",
+    "CACHE_PAYLOAD_SHA256_PENDING",
+    "CACHE_PAYLOAD_SHA256_VERIFIED",
+    "CACHE_ROLE_HYBRID_SUPPLEMENT",
+    "CACHE_ROLE_WHOLE_RUN",
     "DEFAULT_MAX_BLOCK_ROWS",
     "EyeGeometryPixelDigestMismatchError",
     "EyeGeometryPixelReader",

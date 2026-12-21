@@ -12,6 +12,15 @@ Captured at HEAD 4dc9c3c22 (unmodified source) so that adding
 
 v5 is pinned by the existing goldens in ``test_eye_angle_method_v6`` and
 ``test_eye_angle_materializer_v6``.
+
+Baseline: 4dc9c3c22 sits on top of commit 5840cf7ca ("v6 is
+selector-eligible on the production path"), which is not on ``main``.  That
+commit changes two v6 run attrs (``stage_selector_eligible`` becomes True and
+``publication_scope`` is no longer written) and therefore the run
+fingerprint.  These goldens pin v6 relative to that commit, not relative to
+``main``: they are not expected to reproduce on ``main`` before 5840cf7ca
+lands (on ``main`` the fingerprint tests fail while the arrays, the receipt
+and the plan still match).
 """
 
 from __future__ import annotations

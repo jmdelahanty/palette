@@ -935,3 +935,109 @@ def test_reader_provider_uses_an_explicit_flat_cache(tmp_path: Path) -> None:
         assert provider.pixel_binding_inputs().decode_backend == DECODE_BACKEND_FLAT_ROI_CACHE
     finally:
         provider.close()
+
+
+# ---------------------------------------------------------------------------
+# Flat ROI cache manifests without a payload SHA-256 (plan and apply agree)
+# ---------------------------------------------------------------------------
+
+
+def _set_payload_sha(manifest: Path, value: Any) -> None:
+    document = json.loads(manifest.read_text())
+    document["array"]["sha256"] = value
+    manifest.write_text(json.dumps(document))
+
+
+def _authentication(reader: EyeGeometryPixelReader) -> list[dict[str, Any]]:
+    return reader.describe()["cache_payload_authentication"]
+
+
+def test_supplement_without_payload_sha_is_proven_by_recorded_scope_digests(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    _set_payload_sha(store.supplemental_manifest, None)
+    for verify in (False, True):  # the plan's open and apply's open agree
+        with store.open(verify_cache_payload=verify) as reader:
+            [entry] = _authentication(reader)
+            assert entry["cache_role"] == pix_mod.CACHE_ROLE_HYBRID_SUPPLEMENT
+            assert entry["manifest_path"] == str(store.supplemental_manifest.resolve())
+            assert entry["payload_sha256_recorded"] is False and entry["payload_sha256_verified"] is False
+            # Supplemental rows 3 and 11 lie in shards 0 and 1, both with recorded digests.
+            assert entry["rows_served"] == 2 and entry["digest_scopes_holding_rows"] == 2
+            assert entry["digest_scopes_holding_rows_without_recorded_digest"] == 0
+            assert entry["status"] == pix_mod.CACHE_PAYLOAD_SHA256_ABSENT_COVERED
+            np.testing.assert_array_equal(_serve_all(reader), store.pixels)
+            assert reader.result().unverified_reason is None
+
+
+def test_supplement_without_payload_sha_cannot_hide_a_changed_row(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    manifest = json.loads(store.supplemental_manifest.read_text())
+    payload = store.supplemental_manifest.parent / manifest["array"]["bin_path"]
+    data = bytearray(payload.read_bytes())
+    data[5] ^= 0x01  # supplement row 0 = refined row 3, shard 0
+    payload.write_bytes(bytes(data))
+    _set_payload_sha(store.supplemental_manifest, None)
+    with store.open() as reader:
+        assert _authentication(reader)[0]["status"] == pix_mod.CACHE_PAYLOAD_SHA256_ABSENT_COVERED
+        with pytest.raises(EyeGeometryPixelDigestMismatchError, match="shard_00"):
+            reader.read_rows(0, 7)
+
+
+def test_supplement_without_payload_sha_in_an_unrecorded_scope_is_unproven_not_refused(tmp_path: Path) -> None:
+    store = build_store(tmp_path, record_digest=False)
+    _set_payload_sha(store.supplemental_manifest, None)
+    with store.open() as reader:
+        [entry] = _authentication(reader)
+        assert entry["status"] == pix_mod.CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN
+        assert entry["digest_scopes_holding_rows_without_recorded_digest"] == 2
+        np.testing.assert_array_equal(_serve_all(reader), store.pixels)
+        assert reader.result().unverified_reason == UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST
+        assert reader.pixel_source_binding()["pixels_verified"] is False
+
+
+def test_supplement_with_payload_sha_is_verified_at_apply_and_pending_in_plan(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    with store.open(verify_cache_payload=False) as reader:
+        assert _authentication(reader)[0]["status"] == pix_mod.CACHE_PAYLOAD_SHA256_PENDING
+    with store.open() as reader:
+        [entry] = _authentication(reader)
+        assert entry["status"] == pix_mod.CACHE_PAYLOAD_SHA256_VERIFIED
+        assert entry["payload_sha256_recorded"] is True and entry["payload_sha256_verified"] is True
+
+
+def test_malformed_payload_sha_is_refused_by_plan_and_apply(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    _set_payload_sha(store.supplemental_manifest, "ABC")
+    for verify in (False, True):
+        with pytest.raises(EyeGeometryPixelSourceError, match="not lowercase hexadecimal"):
+            store.open(verify_cache_payload=verify)
+
+
+def test_explicit_whole_run_cache_without_payload_sha(tmp_path: Path) -> None:
+    for record_digest, status, unverified in (
+        (True, pix_mod.CACHE_PAYLOAD_SHA256_ABSENT_COVERED, None),
+        (False, pix_mod.CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN, UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST),
+    ):
+        directory = tmp_path / str(record_digest)
+        directory.mkdir()
+        store = build_store(directory, record_digest=record_digest)
+        manifest = _main_cache(store, directory)
+        _set_payload_sha(manifest, None)
+        for verify in (False, True):
+            with store.open(flat_roi_cache_manifests=[manifest], verify_cache_payload=verify) as reader:
+                assert reader.pixel_source_kind == PIXEL_SOURCE_FLAT_ROI_CACHE
+                [entry] = _authentication(reader)
+                assert entry["cache_role"] == pix_mod.CACHE_ROLE_WHOLE_RUN
+                assert entry["rows_served"] == 18 and entry["status"] == status
+                np.testing.assert_array_equal(_serve_all(reader), store.pixels)
+                assert reader.result().unverified_reason == unverified
+
+
+def test_scope_status_reports_recorded_and_consumed_digests(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    with store.open() as reader:
+        assert [item["rows_served"] for item in reader.scope_status()] == [0, 0, 0]
+        reader.read_rows(0, 7)
+        first = reader.scope_status()[0]
+        assert first["matches"] is True and first["consumed_pixels_sha256"] == _sha(store.pixels[:7])
+        assert reader.scope_status()[1]["matches"] is None

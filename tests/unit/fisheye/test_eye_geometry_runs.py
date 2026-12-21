@@ -50,6 +50,7 @@ from tests.unit.fisheye.eye_geometry_run_fixture import (
 )
 
 RECIPE_ID = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID
+BUNDLE = "subject_mask_bundle_fixture"  # resolution is patched in the plan/CLI tests
 RUN_NAME = "eye_geometry_2026-12-21_12-00-00"
 LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 ROI = 24
@@ -614,23 +615,61 @@ def test_existing_run_name_is_refused(tmp_path: Path) -> None:
     data = _synthetic_rows(4)
     _source_root, output_root, _summary = _produce(tmp_path, data)
     before = dict(output_root[eye_geometry_run_path(RUN_NAME)].attrs)
-    with pytest.raises(producer.EyeGeometryProducerError, match="already exists"):
+    with pytest.raises(producer.EyeGeometryProducerError, match="already exists \\(status 'complete'\\)\\.$"):
         _produce(tmp_path, data)
     after = zarr.open_group(str(tmp_path / "out.zarr"), mode="r", use_consolidated=False)
     assert dict(after[eye_geometry_run_path(RUN_NAME)].attrs) == before
 
 
-def test_in_archive_output_validates_with_plain_root(tmp_path: Path) -> None:
+def test_crash_debris_refusal_says_how_to_remove_it(tmp_path: Path) -> None:
+    """A hard kill leaves a ``running`` run; the rerun refusal names the manual removal."""
+
+    data = _synthetic_rows(4)
+    output = tmp_path / "out.zarr"
+    output_root = zarr.open_group(str(output), mode="a", use_consolidated=False)
+    contract.create_eye_geometry_run_group(
+        output_root,
+        RUN_NAME,
+        row_count=4,
+        owner_uuid="0" * 32,
+        refined_run_name=FIXTURE_REFINED_RUN,
+        recipe=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    )
+    debris = output.joinpath(*eye_geometry_run_path(RUN_NAME).split("/"))
+    with pytest.raises(producer.EyeGeometryProducerError) as excinfo:
+        _produce(tmp_path, data)
+    message = str(excinfo.value)
+    assert "status 'running'" in message and "unsealed" in message
+    assert f"remove the directory {debris.resolve()}" in message
+    # Following the instruction clears the name.
+    import shutil
+
+    shutil.rmtree(debris)
+    _source_root, rerun_root, summary = _produce(tmp_path, data)
+    assert summary["status"] == "complete"
+
+
+def test_in_archive_output_is_refused(tmp_path: Path) -> None:
     data = _synthetic_rows(5)
     path = tmp_path / "source.zarr"
     _write_source(path, data)
-    root = zarr.open_group(str(path), mode="a", use_consolidated=False)
-    source = producer.ResolvedEyeGeometrySource(**{**_resolved(path, data).__dict__, "source_root": root})
-    summary = producer.write_eye_geometry_run(
-        source, output_root=root, pixel_provider=_provider(data), recipe_id=RECIPE_ID, run_name=RUN_NAME
-    )
-    assert summary["output_mode"] == "in_archive"
-    assert validate_eye_geometry_run(root, RUN_NAME) == ()
+    for root in (
+        zarr.open_group(str(path), mode="a", use_consolidated=False),
+        None,
+    ):
+        resolved = _resolved(path, data)
+        output_root = root if root is not None else zarr.open_group(str(path), mode="a", use_consolidated=False)
+        source = (
+            producer.ResolvedEyeGeometrySource(**{**resolved.__dict__, "source_root": root})
+            if root is not None
+            else resolved
+        )
+        with pytest.raises(producer.EyeGeometryProducerError, match="standalone output store.*`import`"):
+            producer.write_eye_geometry_run(
+                source, output_root=output_root, pixel_provider=_provider(data), recipe_id=RECIPE_ID, run_name=RUN_NAME
+            )
+    after = zarr.open_group(str(path), mode="r", use_consolidated=False)
+    assert "analysis" not in after
 
 
 # ---------------------------------------------------------------------------
@@ -676,7 +715,7 @@ def test_plan_writes_nothing_and_estimates(tmp_path: Path, patched_resolution: d
     output = tmp_path / "plan_out.zarr"
     before = _tree_state(source)
     plan = producer.plan_eye_geometry_run(
-        source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run=FIXTURE_REFINED_RUN, output_zarr_path=output
+        source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, subject_mask_bundle_id=BUNDLE, output_zarr_path=output
     )
     assert _tree_state(source) == before
     assert not output.exists()
@@ -684,15 +723,18 @@ def test_plan_writes_nothing_and_estimates(tmp_path: Path, patched_resolution: d
     assert plan["row_count"] == 6 and plan["write_row_block"] == 6 and plan["write_block_count"] == 1
     assert plan["estimated_output_bytes_uncompressed"] == 6 * (24 + 2 * 101)
     assert plan["pixel_bytes_to_read"] == 6 * ROI * ROI
-    with pytest.raises(producer.EyeGeometryProducerError, match="exactly one"):
-        producer.plan_eye_geometry_run(source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run="x")
-    with pytest.raises(producer.EyeGeometryProducerError, match="use in_archive"):
+    with pytest.raises(producer.EyeGeometryProducerError, match="standalone output store.*is required"):
         producer.plan_eye_geometry_run(
-            source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, refined_run="x", output_zarr_path=source
+            source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, subject_mask_bundle_id=BUNDLE, output_zarr_path=None
         )
+    for inside in (source, source / "nested.zarr", tmp_path):
+        with pytest.raises(producer.EyeGeometryProducerError, match="standalone store outside the source archive"):
+            producer.plan_eye_geometry_run(
+                source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id=RECIPE_ID, subject_mask_bundle_id=BUNDLE, output_zarr_path=inside
+            )
     with pytest.raises(ValueError, match="Unknown eye-geometry recipe"):
         producer.plan_eye_geometry_run(
-            source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id="nope", refined_run="x", output_zarr_path=output
+            source, custom_pixel_provider=True, run_name=RUN_NAME, recipe_id="nope", subject_mask_bundle_id=BUNDLE, output_zarr_path=output
         )
     assert _tree_state(source) == before and not output.exists()
 
@@ -703,7 +745,7 @@ def test_cli_plan_apply_validate_standalone(
     source = tmp_path / "source.zarr"
     output = tmp_path / "cli_out.zarr"
     common = [
-        str(source), "--refined-run", FIXTURE_REFINED_RUN, "--run-name", RUN_NAME,
+        str(source), "--subject-mask-bundle-id", BUNDLE, "--run-name", RUN_NAME,
         "--recipe-id", RECIPE_ID, "--output-zarr", str(output), "--json",
         "--pixel-provider", f"{__name__}:cli_provider_factory",
     ]
@@ -718,6 +760,10 @@ def test_cli_plan_apply_validate_standalone(
     # A second plan now refuses the existing run name.
     with pytest.raises(producer.EyeGeometryProducerError, match="already exists"):
         producer.main(["plan", *common])
+    # The by-name refined route and the in-archive mode no longer exist.
+    for removed in (["--refined-run", FIXTURE_REFINED_RUN], ["--in-archive"]):
+        with pytest.raises(SystemExit):
+            producer.main(["plan", *common, *removed])
 
 
 # ---------------------------------------------------------------------------
@@ -725,16 +771,38 @@ def test_cli_plan_apply_validate_standalone(
 # ---------------------------------------------------------------------------
 
 
-def test_historical_refined_run_without_core_manifest_is_refused(tmp_path: Path) -> None:
+def test_canonical_owner_refined_run_has_no_core_manifest_so_no_by_name_route(tmp_path: Path) -> None:
+    """Why the by-name refined route was removed (see the bundle test for the other half).
+
+    The canonical refined coordinate loader the by-name route used accepts
+    only selector-eligible canonical runs carrying a publication owner; such
+    a run (the canonical fixture) carries no core ``run_manifest``, which the
+    eye-geometry contract requires.  Core-published runs are always
+    selector-ineligible bundle members without that owner.
+    """
+
     import shutil
 
+    from fisheye.shared.refined_subject_mask_coordinate_publication import (
+        REFINED_SUBJECT_MASK_PUBLICATION_OWNER_ATTR,
+        load_persisted_refined_subject_mask_coordinate_surfaces,
+    )
     from tests.unit.fisheye.subject_shape_test_fixtures import resolve_canonical_refined_archive_template
 
     archive = tmp_path / "canonical.zarr"
     shutil.copytree(resolve_canonical_refined_archive_template(), archive)
     root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
-    with pytest.raises(producer.EyeGeometryProducerError, match="no core run_manifest"):
-        producer.resolve_eye_geometry_producer_source(root, source_zarr_path=archive, refined_run="r1")
+    attrs = dict(root["refined_subject_masks_runs/r1"].attrs)
+    assert isinstance(attrs.get(REFINED_SUBJECT_MASK_PUBLICATION_OWNER_ATTR), str)
+    assert attrs.get("stage_selector_eligible") is True
+    load_persisted_refined_subject_mask_coordinate_surfaces(root, "refined_subject_masks_runs/r1")
+    assert "run_manifest" not in attrs
+    with pytest.raises(TypeError):
+        producer.resolve_eye_geometry_producer_source(  # type: ignore[call-arg]
+            root, source_zarr_path=archive, refined_run="r1"
+        )
+    with pytest.raises(producer.EyeGeometryProducerError, match="subject-mask bundle"):
+        producer.resolve_eye_geometry_producer_source(root, source_zarr_path=archive, subject_mask_bundle_id="")
 
 
 def test_bundle_published_refined_run_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -806,6 +874,17 @@ def test_bundle_published_refined_run_end_to_end(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(contract, "authoritative_crop_roi_pixel_contract", crop_authority)
     # Bundle-published core members carry no subject_mask_scientific_identity.
     assert "subject_mask_scientific_identity" not in published["refined_subject_masks_runs/refined_v4"].attrs
+    # A published refined member is selector-ineligible and carries no canonical
+    # refined publication owner: the canonical loader the removed by-name route
+    # used refuses it, exactly as it refused every real refined run.
+    from fisheye.shared.refined_subject_mask_coordinate_publication import (
+        load_persisted_refined_subject_mask_coordinate_surfaces,
+    )
+
+    member_attrs = dict(published["refined_subject_masks_runs/refined_v4"].attrs)
+    assert member_attrs["stage_selector_eligible"] is False and "run_manifest" in member_attrs
+    with pytest.raises(Exception, match="unguessable publication owner|selector eligibility"):
+        load_persisted_refined_subject_mask_coordinate_surfaces(published, "refined_subject_masks_runs/refined_v4")
     raw_path = "subject_mask_runs/raw_v4"
     assert contract.mask_run_recorded_pixels_sha256(published[raw_path]) is None
 

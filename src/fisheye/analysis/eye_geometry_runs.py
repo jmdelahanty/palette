@@ -11,9 +11,37 @@ candidates; nothing here touches ``latest``/``latest_complete``/
 ``authoritative_run``.  A failed row is NaN with its stored reason; there is no
 fallback to another estimator.
 
+Supported route (one recording)
+-------------------------------
+1. ``verify-pixels`` (optional, read-only): open the pixel reader exactly as
+   apply would and serve every row once, reporting each digest scope's
+   recorded and consumed digest; writes nothing but an optional JSON report
+   outside any store.
+2. ``plan`` then ``apply``: produce the run into a STANDALONE output store
+   (never the recording archive); masks and pixels are read from the
+   recording read-only.
+3. ``validate --output-zarr``: validate the standalone run against the
+   recording.
+4. ``import`` (dry description) then ``import --apply``: re-validate the
+   standalone run fully against the recording, then publish it into the
+   recording archive as an immutable, selector-ineligible candidate through
+   :func:`fisheye.shared.atomic_run_publisher.atomic_publish_run_group`
+   (archive publication lock, hidden sibling copy verified by SHA-256,
+   atomic rename, root consolidation as the final visibility step, then
+   validation of the imported run from the archive root alone in both the
+   direct and the consolidated metadata view).  No selector, ``latest`` or
+   registry entry is touched.  Eye angles v7 then reads the imported run.
+
+The refined run is selected only through a subject-mask bundle
+(``--subject-mask-bundle-id``): a published refined run is a bundle member
+(selector-ineligible, core ``run_manifest``, no canonical refined coordinate
+publication owner), and the canonical refined coordinate loader a by-name
+route would need accepts only selector-eligible canonical runs, which never
+carry a core ``run_manifest``.  There is no in-archive write mode.
+
 Execution model
 ---------------
-* The driver resolves the refined run (by name, or through a named subject-mask
+* The driver resolves the refined run (through a named subject-mask
   bundle) read-only, creates the run, and walks rows in write blocks of
   ``eye_geometry_write_row_block(N)`` rows: one whole shard of every array.
 * Each write block is split into compute blocks of at most ``compute_rows``
@@ -33,9 +61,11 @@ Execution model
 
 Standalone output
 -----------------
-With ``output_zarr_path`` distinct from the source archive, masks are read from
-the recording archive opened read-only and the run is written to a separate
-store at the same relative path ``analysis/eye_geometry_runs/<run>``.  The
+The output store must be distinct from the source archive; masks are read
+from the recording archive opened read-only and the run is written to the
+separate store at the same relative path ``analysis/eye_geometry_runs/<run>``.
+An interrupted apply leaves an unsealed (``running`` or ``failed``) run there;
+the refusal of a rerun under that name says how to remove it.  The
 contract's sealer and validator take ``source_root=`` (the recording archive)
 for the refined run, mask runs, crop runs and receipts, so a standalone run
 validates with ``validate_eye_geometry_run(output_root, name,
@@ -56,7 +86,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import importlib
 import json
@@ -77,9 +107,15 @@ from ..shared.eye_geometry_pixel_provider import (
     require_comparison_row_ranges,
     require_pixel_block,
 )
+from ..shared.atomic_run_publisher import (
+    AtomicRunPublishSpec,
+    atomic_publish_run_group,
+    tree_inventory,
+)
 from ..shared.eye_geometry_pixel_source import (
     DEFAULT_MAX_BLOCK_ROWS,
     PIXELS_UNAVAILABLE_POLICY,
+    EyeGeometryPixelVerificationError,
     eye_geometry_pixel_reader_provider_factory,
     open_eye_geometry_pixel_reader,
     require_all_rows_servable,
@@ -87,8 +123,12 @@ from ..shared.eye_geometry_pixel_source import (
 from ..shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_ARRAY_SPECS,
     EYE_GEOMETRY_COMPONENT_ORDER,
+    EYE_GEOMETRY_OWNER_ATTR,
     EYE_GEOMETRY_RUNS_PARENT,
+    EyeGeometryRunContractError,
+    archive_path_of,
     build_coordinates_binding,
+    build_eye_geometry_run_authority,
     build_eye_geometry_execution_record,
     build_eye_geometry_scientific_identity,
     build_pixel_source_binding,
@@ -99,6 +139,7 @@ from ..shared.eye_geometry_run_contract import (
     eye_geometry_run_path,
     eye_geometry_write_row_block,
     is_valid_eye_geometry_run_name,
+    require_eye_geometry_runs_parent,
     seal_eye_geometry_run,
     validate_eye_geometry_run,
     write_eye_geometry_row_identity,
@@ -109,33 +150,46 @@ from ..shared.mask_geometry import (
     registered_eye_geometry_recipe,
 )
 from ..shared.mask_store import MaskStore, open_mask_store
-from ..shared.refined_subject_mask_coordinate_publication import (
-    load_persisted_refined_subject_mask_coordinate_surfaces,
-)
 from ..shared.run_provenance import build_writer_run_provenance, fisheye_version, git_identity
-from ..shared.subject_shape_coordinate_publication import (
-    project_subject_shape_ellipses,
-    require_translation_only_refined_placement,
-)
+from ..shared.subject_shape_coordinate_publication import project_subject_shape_ellipses
 from ..shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
     validate_subject_mask_core_run_manifest,
 )
+from ..shared.zarr.metadata_equivalence import validate_direct_consolidated_subtree
 from ..shared.zarr.subject_shape_bundle_source import load_subject_shape_bundle_source
+from ..shared.zarr_helpers import (
+    archive_metadata_publication_lock,
+    archive_metadata_publication_lock_path,
+    consolidate_metadata_capture_expected_warnings,
+)
 from ..shared.zarr_io import open_zarr_root
-from ..shared.zarr_run_completion import mark_run_failed
+from ..shared.zarr_run_completion import (
+    AUTHORITATIVE_RUN_ATTR,
+    COMPLETION_EPOCH_ATTR,
+    PALETTE_STORE_EPOCH_ATTR,
+    RUN_COMPLETION_STATUS_ATTR,
+    RUN_LATEST_COMPLETE_ATTR,
+    RUN_STATUS_COMPLETE,
+    mark_run_failed,
+)
 
 __all__ = [
     "DEFAULT_COMPUTE_ROWS",
+    "EYE_GEOMETRY_IMPORT_PUBLISH_SCHEMA_ID",
+    "EyeGeometryImportError",
     "EyeGeometryProducerError",
     "ResolvedEyeGeometrySource",
     "main",
     "measure_eye_geometry_block",
     "plan_eye_geometry_run",
+    "plan_eye_geometry_run_import",
     "apply_eye_geometry_run",
     "default_pixel_reader_options",
+    "import_eye_geometry_run",
     "resolve_eye_geometry_producer_source",
     "validate_standalone_eye_geometry_run",
+    "verify_eye_geometry_pixels",
     "write_eye_geometry_run",
 ]
 
@@ -158,6 +212,14 @@ _COMPONENT_ARRAY_NAMES = (
 
 class EyeGeometryProducerError(ValueError):
     """The producer refused its inputs or aborted before sealing."""
+
+
+class EyeGeometryImportError(EyeGeometryProducerError):
+    """An import of a standalone run into a recording archive was refused."""
+
+
+EYE_GEOMETRY_IMPORT_PUBLISH_SCHEMA_ID = "palette.eye_geometry_run_import.v1"
+_IMPORT_LOCK_SUFFIX = "eye-geometry-import"
 
 
 # ---------------------------------------------------------------------------
@@ -222,52 +284,42 @@ def resolve_eye_geometry_producer_source(
     source_root: Any,
     *,
     source_zarr_path: str | Path | None,
-    refined_run: str | None = None,
-    subject_mask_bundle_id: str | None = None,
+    subject_mask_bundle_id: str,
     allow_inactive_subject_mask_bundle: bool = False,
     assignment_keypoint_rebinding_run_id: str | None = None,
 ) -> ResolvedEyeGeometrySource:
     """Resolve the refined run, its eye channels and offsets; read-only.
 
-    Exactly one of ``refined_run`` (an explicit child name; no selector
-    inference) or ``subject_mask_bundle_id`` selects the run.  The bundle path
-    reuses ``load_subject_shape_bundle_source``; the named path reuses
-    ``load_persisted_refined_subject_mask_coordinate_surfaces`` and
-    ``require_translation_only_refined_placement``.  Both then require the
-    refined run's core ``run_manifest`` to validate.
+    The refined run is the refined member of the named subject-mask bundle
+    (``load_subject_shape_bundle_source``, which also supplies the
+    translation offsets); its core ``run_manifest`` must validate.  There is
+    no by-name route: a published refined run is a bundle member
+    (selector-ineligible, no canonical refined coordinate publication owner),
+    which the canonical refined coordinate loader refuses by design, and the
+    selector-eligible canonical runs that loader accepts never carry a core
+    ``run_manifest`` (see the module docstring).
     """
 
-    if (refined_run is None) == (subject_mask_bundle_id is None):
+    if not isinstance(subject_mask_bundle_id, str) or not subject_mask_bundle_id.strip():
         raise EyeGeometryProducerError(
-            "Name exactly one of refined_run or subject_mask_bundle_id."
+            "Name the refined run through its subject-mask bundle (subject_mask_bundle_id)."
         )
-    if allow_inactive_subject_mask_bundle and subject_mask_bundle_id is None:
-        raise EyeGeometryProducerError("allow_inactive_subject_mask_bundle needs a bundle id.")
     path = Path(source_zarr_path).expanduser().resolve() if source_zarr_path is not None else None
-    if subject_mask_bundle_id is not None:
-        if path is None:
-            raise EyeGeometryProducerError("Bundle resolution needs a filesystem source archive.")
-        bundle = load_subject_shape_bundle_source(
-            path,
-            bundle_id=str(subject_mask_bundle_id),
-            allow_inactive=bool(allow_inactive_subject_mask_bundle),
-            assignment_keypoint_rebinding_run_id=assignment_keypoint_rebinding_run_id,
-        )
-        refined_run_path = str(bundle.authority.refined_run_path)
-        prefix = f"{REFINED_RUNS_PARENT}/"
-        name = refined_run_path[len(prefix):]
-        if not refined_run_path.startswith(prefix) or not name or "/" in name:
-            raise EyeGeometryProducerError(f"Bundle refined member path {refined_run_path!r} is invalid.")
-        offsets = np.asarray(bundle.translation_offsets(), dtype=np.float64)
-        bundle_id: str | None = str(bundle.bundle_id)
-    else:
-        name = str(refined_run)
-        if not name or "/" in name or name.strip().lower() == "latest":
-            raise EyeGeometryProducerError("refined_run must be one explicit child name.")
-        refined_run_path = f"{REFINED_RUNS_PARENT}/{name}"
-        surfaces = load_persisted_refined_subject_mask_coordinate_surfaces(source_root, refined_run_path)
-        offsets, _edge = require_translation_only_refined_placement(surfaces)
-        bundle_id = None
+    if path is None:
+        raise EyeGeometryProducerError("Bundle resolution needs a filesystem source archive.")
+    bundle = load_subject_shape_bundle_source(
+        path,
+        bundle_id=str(subject_mask_bundle_id),
+        allow_inactive=bool(allow_inactive_subject_mask_bundle),
+        assignment_keypoint_rebinding_run_id=assignment_keypoint_rebinding_run_id,
+    )
+    refined_run_path = str(bundle.authority.refined_run_path)
+    prefix = f"{REFINED_RUNS_PARENT}/"
+    name = refined_run_path[len(prefix):]
+    if not refined_run_path.startswith(prefix) or not name or "/" in name:
+        raise EyeGeometryProducerError(f"Bundle refined member path {refined_run_path!r} is invalid.")
+    offsets = np.asarray(bundle.translation_offsets(), dtype=np.float64)
+    bundle_id = str(bundle.bundle_id)
     refined_group = source_root.get(refined_run_path)
     if refined_group is None or not hasattr(refined_group, "group_keys"):
         raise EyeGeometryProducerError(f"{refined_run_path} does not exist.")
@@ -527,6 +579,31 @@ def _producing_code_identity() -> tuple[str, bool]:
     return sha, dirty
 
 
+def _require_standalone_output(source: ResolvedEyeGeometrySource, output_root: Any) -> None:
+    """Refuse writing into the recording archive (no in-archive write mode)."""
+
+    source_paths = {
+        Path(path).expanduser().resolve()
+        for path in (source.source_zarr_path, archive_path_of(source.source_root))
+        if path is not None
+    }
+    output_path = archive_path_of(output_root)
+    if output_root is source.source_root or (output_path is not None and output_path in source_paths):
+        raise EyeGeometryProducerError(
+            "The eye-geometry producer writes only into a standalone output store, never "
+            "into the recording archive; publish a validated standalone run into the "
+            "recording with `import`."
+        )
+
+
+def _provider_cache_authentication(provider: Any) -> list[dict[str, Any]] | None:
+    describe = getattr(provider, "describe", None)
+    if not callable(describe):
+        return None
+    value = describe().get("cache_payload_authentication")
+    return [dict(item) for item in value] if isinstance(value, (list, tuple)) else None
+
+
 def _require_new_run(output_root: Any, run_name: str) -> None:
     if not is_valid_eye_geometry_run_name(run_name):
         raise EyeGeometryProducerError(f"Eye-geometry run name {run_name!r} is not canonical.")
@@ -536,7 +613,22 @@ def _require_new_run(output_root: Any, run_name: str) -> None:
     except Exception:
         existing = None
     if existing is not None:
-        raise EyeGeometryProducerError(f"{eye_geometry_run_path(run_name)} already exists.")
+        status = dict(getattr(existing, "attrs", {})).get(RUN_COMPLETION_STATUS_ATTR)
+        message = f"{eye_geometry_run_path(run_name)} already exists (status {status!r})."
+        if status != RUN_STATUS_COMPLETE:
+            store = archive_path_of(output_root)
+            location = (
+                str(store.joinpath(*eye_geometry_run_path(run_name).split("/")))
+                if store is not None
+                else eye_geometry_run_path(run_name)
+            )
+            message += (
+                " It is an unsealed run left by an interrupted or failed apply. This "
+                "producer writes only standalone output stores, so it is not inside a "
+                f"recording archive: remove the directory {location} by hand (for "
+                "example `rm -r` on that path) and rerun, or choose a new run name."
+            )
+        raise EyeGeometryProducerError(message)
 
 
 def write_eye_geometry_run(
@@ -554,10 +646,11 @@ def write_eye_geometry_run(
 ) -> dict[str, Any]:
     """Compute, write and seal one eye-geometry run; returns a summary.
 
-    ``output_root`` is the writable source archive (in-archive) or a separate
-    store (standalone).  ``workers > 1`` needs a filesystem source archive.
-    On any failure after the run group exists the run is marked ``failed``
-    (never sealed) and the error is re-raised.
+    ``output_root`` is a standalone output store, never the recording archive
+    (publish into the recording with :func:`import_eye_geometry_run`).
+    ``workers > 1`` needs a filesystem source archive.  On any failure after
+    the run group exists the run is marked ``failed`` (never sealed) and the
+    error is re-raised.
     """
 
     recipe = registered_eye_geometry_recipe(recipe_id)
@@ -568,10 +661,10 @@ def write_eye_geometry_run(
     if workers > 1 and source.source_zarr_path is None:
         raise EyeGeometryProducerError("workers > 1 needs a filesystem source archive path.")
     provider = _require_provider(pixel_provider)
+    _require_standalone_output(source, output_root)
     _require_new_run(output_root, run_name)
     row_count = int(source.row_count)
     ranges = require_comparison_row_ranges(provider.comparison_row_ranges(), row_count=row_count)
-    standalone = output_root is not source.source_root
     refined_group = source.source_root[source.refined_run_path]
     mask_store = _open_eye_mask_store(refined_group, source.refined_run_path)
     if (int(mask_store.n_rows), *mask_store.shape_hw) != (row_count, *source.roi_shape_hw):
@@ -710,7 +803,7 @@ def write_eye_geometry_run(
         params = {
             "recipe_id": recipe.recipe_id,
             "recipe_sha256": recipe.digest,
-            "output_mode": "standalone_output_store" if standalone else "in_archive",
+            "output_mode": "standalone_output_store",
             "source_archive": str(source.source_zarr_path) if source.source_zarr_path else None,
             "output_archive": str(Path(output_zarr_path).expanduser().resolve()) if output_zarr_path else None,
             "subject_mask_bundle_id": source.subject_mask_bundle_id,
@@ -720,6 +813,10 @@ def write_eye_geometry_run(
             "native_threads": int(native_threads),
             "mask_encoding": source.mask_encoding,
             "decode_backend": pixel_source["decode_backend"],
+            # How the bytes of any flat ROI cache the rows came from were
+            # authenticated (payload SHA-256, or the digest scope when the
+            # cache manifest records none); see eye_geometry_pixel_source.
+            "pixel_cache_payload_authentication": _provider_cache_authentication(provider),
         }
         run_provenance = build_writer_run_provenance(
             command=command or (" ".join(sys.argv) if sys.argv else "eye_geometry_runs"),
@@ -784,10 +881,9 @@ def write_eye_geometry_run(
 # ---------------------------------------------------------------------------
 
 
-def _same_store(source_zarr_path: Path, output_zarr_path: Path | None) -> bool:
-    if output_zarr_path is None:
-        return True
-    return Path(output_zarr_path).expanduser().resolve() == Path(source_zarr_path).expanduser().resolve()
+def _paths_overlap(left: Path, right: Path) -> bool:
+    left, right = Path(left).expanduser().resolve(), Path(right).expanduser().resolve()
+    return left == right or left in right.parents or right in left.parents
 
 
 def plan_eye_geometry_run(
@@ -817,26 +913,32 @@ def _plan(
     *,
     run_name: str,
     recipe_id: str,
-    refined_run: str | None = None,
-    subject_mask_bundle_id: str | None = None,
+    subject_mask_bundle_id: str,
+    output_zarr_path: str | Path,
     allow_inactive_subject_mask_bundle: bool = False,
     assignment_keypoint_rebinding_run_id: str | None = None,
-    output_zarr_path: str | Path | None = None,
-    in_archive: bool = False,
     compute_rows: int = DEFAULT_COMPUTE_ROWS,
     workers: int = 1,
     pixel_reader_options: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], ResolvedEyeGeometrySource]:
     """Resolve and estimate.  With ``pixel_reader_options`` (the default reader
     provider), also open the verified pixel reader from metadata (no pixels,
-    no cache payload hash) and refuse a run with any unservable row."""
+    no cache payload hash; whether each cache manifest records a payload
+    SHA-256 is read, so plan and apply agree) and refuse a run with any
+    unservable row."""
 
     source_path = Path(source_zarr_path).expanduser().resolve()
-    output_path = Path(output_zarr_path).expanduser().resolve() if output_zarr_path is not None else None
-    if in_archive == (output_path is not None):
-        raise EyeGeometryProducerError("Choose exactly one of in_archive or output_zarr_path.")
-    if output_path is not None and _same_store(source_path, output_path):
-        raise EyeGeometryProducerError("output_zarr_path is the source archive; use in_archive instead.")
+    if output_zarr_path is None:
+        raise EyeGeometryProducerError(
+            "output_zarr_path (a standalone output store) is required; the producer never "
+            "writes into the recording archive (publish with `import`)."
+        )
+    output_path = Path(output_zarr_path).expanduser().resolve()
+    if _paths_overlap(source_path, output_path):
+        raise EyeGeometryProducerError(
+            "output_zarr_path must be a standalone store outside the source archive (and not "
+            "contain it); publish into the recording with `import`."
+        )
     recipe = registered_eye_geometry_recipe(recipe_id)
     if not is_valid_eye_geometry_run_name(run_name):
         raise EyeGeometryProducerError(f"Eye-geometry run name {run_name!r} is not canonical.")
@@ -844,18 +946,13 @@ def _plan(
     source = resolve_eye_geometry_producer_source(
         source_root,
         source_zarr_path=source_path,
-        refined_run=refined_run,
         subject_mask_bundle_id=subject_mask_bundle_id,
         allow_inactive_subject_mask_bundle=allow_inactive_subject_mask_bundle,
         assignment_keypoint_rebinding_run_id=assignment_keypoint_rebinding_run_id,
     )
-    if in_archive:
-        _require_new_run(source_root, run_name)
-        output_exists = True
-    else:
-        output_exists = output_path.exists()
-        if output_exists:
-            _require_new_run(open_zarr_root(output_path, mode="r"), run_name)
+    output_exists = output_path.exists()
+    if output_exists:
+        _require_new_run(open_zarr_root(output_path, mode="r"), run_name)
     rows = source.row_count
     write_rows = eye_geometry_write_row_block(rows)
     height, width = source.roi_shape_hw
@@ -863,8 +960,8 @@ def _plan(
         "status": "planned",
         "mutates_archive": False,
         "source_archive": str(source_path),
-        "output_mode": "in_archive" if in_archive else "standalone_output_store",
-        "output_archive": str(source_path if in_archive else output_path),
+        "output_mode": "standalone_output_store",
+        "output_archive": str(output_path),
         "output_archive_exists": bool(output_exists),
         "run_path": eye_geometry_run_path(run_name),
         "refined_run_path": source.refined_run_path,
@@ -907,6 +1004,7 @@ def _plan(
                     "unverified_reason",
                     "flat_roi_cache_manifest",
                     "frame_shape_hw",
+                    "cache_payload_authentication",
                 )
             }
             plan["pixel_source"]["digest_scope_count"] = len(description["scopes"])
@@ -969,25 +1067,25 @@ def apply_eye_geometry_run(
     *,
     run_name: str,
     recipe_id: str,
+    subject_mask_bundle_id: str,
+    output_zarr_path: str | Path,
     pixel_provider_factory: Any = None,
     pixel_reader_options: Mapping[str, Any] | None = None,
-    refined_run: str | None = None,
-    subject_mask_bundle_id: str | None = None,
     allow_inactive_subject_mask_bundle: bool = False,
     assignment_keypoint_rebinding_run_id: str | None = None,
-    output_zarr_path: str | Path | None = None,
-    in_archive: bool = False,
     compute_rows: int = DEFAULT_COMPUTE_ROWS,
     workers: int = 1,
     native_threads: int = 1,
     command: str | None = None,
 ) -> dict[str, Any]:
-    """Plan, then write the run (into a standalone store or the source archive).
+    """Plan, then write the run into a standalone output store.
 
     Without ``pixel_provider_factory`` the verified CPU pixel reader is used
     (``pixel_reader_options``, see :func:`default_pixel_reader_options`), and a
     run with any unservable row is refused at plan time.  The provider is
     built before the output store is opened, so a refusal writes nothing.
+    Publish the validated run into the recording with
+    :func:`import_eye_geometry_run`.
     """
 
     if pixel_provider_factory is not None and pixel_reader_options is not None:
@@ -1001,25 +1099,17 @@ def apply_eye_geometry_run(
         source_zarr_path,
         run_name=run_name,
         recipe_id=recipe_id,
-        refined_run=refined_run,
         subject_mask_bundle_id=subject_mask_bundle_id,
         allow_inactive_subject_mask_bundle=allow_inactive_subject_mask_bundle,
         assignment_keypoint_rebinding_run_id=assignment_keypoint_rebinding_run_id,
         output_zarr_path=output_zarr_path,
-        in_archive=in_archive,
         compute_rows=compute_rows,
         workers=workers,
         pixel_reader_options=options,
     )
-    source_path = Path(plan["source_archive"])
     provider = pixel_provider_factory(_provider_context(source))
     try:
-        if in_archive:
-            output_root = open_zarr_root(source_path, mode="a")
-            # The contract resolves the run and its sources through one root.
-            source = replace(source, source_root=output_root)
-        else:
-            output_root = open_zarr_root(Path(plan["output_archive"]), mode="a")
+        output_root = open_zarr_root(Path(plan["output_archive"]), mode="a")
         summary = write_eye_geometry_run(
             source,
             output_root=output_root,
@@ -1039,39 +1129,529 @@ def apply_eye_geometry_run(
     return {"plan": plan, **summary}
 
 
+# ---------------------------------------------------------------------------
+# verify-pixels: serve every row through the reader, write nothing
+# ---------------------------------------------------------------------------
+
+
+def _require_report_path_outside_stores(report_path: Path, *stores: Path) -> Path:
+    path = Path(report_path).expanduser().resolve()
+    for store in stores:
+        if _paths_overlap(path, store):
+            raise EyeGeometryProducerError(f"Report path {path} is inside or contains store {store}.")
+    for ancestor in (path, *path.parents):
+        if ancestor.suffix == ".zarr" or (ancestor != path and (ancestor / "zarr.json").is_file()):
+            raise EyeGeometryProducerError(f"Report path {path} is inside a Zarr store ({ancestor}).")
+    return path
+
+
+def _write_report(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+    temporary.replace(path)
+
+
+def verify_eye_geometry_pixels(
+    source_zarr_path: str | Path,
+    *,
+    subject_mask_bundle_id: str,
+    allow_inactive_subject_mask_bundle: bool = False,
+    assignment_keypoint_rebinding_run_id: str | None = None,
+    pixel_reader_options: Mapping[str, Any] | None = None,
+    block_rows: int | None = None,
+    report_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Serve every row through the verified pixel reader; write nothing.
+
+    Opens the reader exactly as apply does (same factory and options,
+    payload SHA-256 of every cache that records one verified), serves each
+    digest scope's rows once in order, and reports per scope the recorded
+    and consumed digest, whether they match, and the time taken.  A mismatch
+    in one scope is reported and the next scope is still read.  Nothing is
+    written except, when ``report_path`` is given, a JSON report at a path
+    outside any Zarr store.  Use it before a long apply when one digest scope
+    covers all rows, where a decode mismatch would otherwise surface only
+    after the whole run is measured.
+    """
+
+    source_path = Path(source_zarr_path).expanduser().resolve()
+    report = None
+    if report_path is not None:
+        report = _require_report_path_outside_stores(Path(report_path), source_path)
+    options = dict(pixel_reader_options or default_pixel_reader_options())
+    source_root = open_zarr_root(source_path, mode="r")
+    source = resolve_eye_geometry_producer_source(
+        source_root,
+        source_zarr_path=source_path,
+        subject_mask_bundle_id=subject_mask_bundle_id,
+        allow_inactive_subject_mask_bundle=allow_inactive_subject_mask_bundle,
+        assignment_keypoint_rebinding_run_id=assignment_keypoint_rebinding_run_id,
+    )
+    provider = eye_geometry_pixel_reader_provider_factory(**options)(_provider_context(source))
+    reader = provider.reader
+    started = time.perf_counter()
+    try:
+        block = min(int(block_rows or reader.max_block_rows), reader.max_block_rows)
+        if block < 1:
+            raise EyeGeometryProducerError("block_rows must be a positive integer.")
+        description = reader.describe()
+        scopes: list[dict[str, Any]] = []
+        for position, scope in enumerate(reader.scopes):
+            scope_started = time.perf_counter()
+            error: str | None = None
+            try:
+                for start in range(scope.row_start, scope.row_stop, block):
+                    reader.read_rows(start, min(scope.row_stop, start + block))
+            except EyeGeometryPixelVerificationError as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            seconds = time.perf_counter() - scope_started
+            status = reader.scope_status()[position]
+            scopes.append(
+                {
+                    **status,
+                    "trace": scope.trace,
+                    "traced": scope.traced,
+                    "seconds": seconds,
+                    "rows_per_second": (status["rows_served"] / seconds) if seconds > 0 else None,
+                    "error": error,
+                }
+            )
+    finally:
+        provider.close()
+    failed = [scope for scope in scopes if scope["error"] is not None or scope["matches"] is False]
+    unverifiable = [scope for scope in scopes if scope["recorded_pixels_sha256"] is None]
+    result = {
+        "status": "mismatch" if failed else ("unverifiable_scopes" if unverifiable else "verified"),
+        "writes": [str(report)] if report is not None else [],
+        "source_archive": str(source_path),
+        "refined_run_path": source.refined_run_path,
+        "subject_mask_bundle_id": source.subject_mask_bundle_id,
+        "row_count": int(reader.row_count),
+        "block_rows": int(block),
+        "pixel_source": {
+            key: description[key]
+            for key in (
+                "pixel_crop_run",
+                "pixel_contract_name",
+                "pixel_source_kind",
+                "decode_backend",
+                "unverified_reason",
+                "flat_roi_cache_manifest",
+                "cache_payload_authentication",
+            )
+        },
+        "scopes": scopes,
+        "failed_scope_count": len(failed),
+        "unverifiable_scope_count": len(unverifiable),
+        "total_seconds": time.perf_counter() - started,
+    }
+    if report is not None:
+        _write_report(report, result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# import: publish a validated standalone run into the recording archive
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ImportPaths:
+    source: Path
+    standalone: Path
+    run_name: str
+    run_path: str
+    local_run: Path
+    target_run: Path
+
+
+def _import_paths(source_zarr_path: str | Path, standalone_zarr_path: str | Path, run_name: str) -> _ImportPaths:
+    if not is_valid_eye_geometry_run_name(run_name):
+        raise EyeGeometryImportError(f"Eye-geometry run name {run_name!r} is not canonical.")
+    source = Path(source_zarr_path).expanduser().resolve()
+    standalone = Path(standalone_zarr_path).expanduser().resolve()
+    for label, path in (("Recording archive", source), ("Standalone store", standalone)):
+        if not path.is_dir():
+            raise FileNotFoundError(f"{label} not found: {path}")
+    if _paths_overlap(source, standalone):
+        raise EyeGeometryImportError(
+            "The standalone store and the recording archive must be distinct, non-nested stores."
+        )
+    run_path = eye_geometry_run_path(run_name)
+    local_run = standalone.joinpath(*run_path.split("/"))
+    if not local_run.is_dir() or local_run.is_symlink():
+        raise EyeGeometryImportError(f"Standalone run {local_run} does not exist.")
+    links = [path for path in local_run.rglob("*") if path.is_symlink()]
+    if links:
+        raise EyeGeometryImportError(f"Standalone run {local_run} contains symbolic links: {links[:3]}.")
+    return _ImportPaths(
+        source=source,
+        standalone=standalone,
+        run_name=run_name,
+        run_path=run_path,
+        local_run=local_run,
+        target_run=source.joinpath(*run_path.split("/")),
+    )
+
+
+def _target_presence(paths: _ImportPaths) -> list[str]:
+    """Where the target run name is already present (disk, direct or consolidated view)."""
+
+    found: list[str] = []
+    if paths.target_run.exists() or paths.target_run.is_symlink():
+        found.append(f"directory {paths.target_run}")
+    for consolidated in (False, True):
+        try:
+            root = open_zarr_root(paths.source, mode="r", use_consolidated=consolidated)
+        except Exception:
+            if consolidated:
+                continue  # no consolidated metadata generation yet
+            raise
+        try:
+            node = root.get(paths.run_path)
+        except Exception:
+            node = None
+        if node is not None:
+            found.append("consolidated metadata" if consolidated else "direct metadata")
+    return found
+
+
+def _validate_standalone_for_import(paths: _ImportPaths) -> tuple[tuple[Any, ...], Any, dict[str, Any] | None]:
+    """Full validation of the standalone run against the recording, bytes pinned.
+
+    Returns ``(issues, inventory, authority)``; the inventory (every file's
+    path, size and SHA-256) is taken before and after the validation and
+    must not change in between.
+    """
+
+    before = tree_inventory(paths.local_run, hash_content=True)
+    source_root = open_zarr_root(paths.source, mode="r")
+    standalone_root = open_zarr_root(paths.standalone, mode="r")
+    issues: tuple[Any, ...] = ()
+    authority: dict[str, Any] | None = None
+    try:
+        authority = build_eye_geometry_run_authority(
+            standalone_root, paths.run_name, source_root=source_root
+        )
+    except EyeGeometryRunContractError as exc:
+        issues = tuple(exc.issues)
+    after = tree_inventory(paths.local_run, hash_content=True)
+    if before != after:
+        raise EyeGeometryImportError("The standalone run changed while it was being validated.")
+    return issues, before, authority
+
+
+def _issue_summary(issues: Sequence[Any]) -> str:
+    codes = sorted({str(getattr(issue, "code", issue)) for issue in issues})
+    first = getattr(issues[0], "message", "") if issues else ""
+    return f"{', '.join(codes)} (first: {first})"
+
+
+def plan_eye_geometry_run_import(
+    source_zarr_path: str | Path,
+    *,
+    standalone_zarr_path: str | Path,
+    run_name: str,
+) -> dict[str, Any]:
+    """Describe the import of a standalone run into a recording; writes nothing.
+
+    Fully validates the standalone run against the recording (as apply will
+    before copying) and refuses an existing target name.
+    """
+
+    paths = _import_paths(source_zarr_path, standalone_zarr_path, run_name)
+    present = _target_presence(paths)
+    if present:
+        raise EyeGeometryImportError(
+            f"{paths.run_path} already exists in {paths.source} ({', '.join(present)}); an "
+            "import never replaces a run. Choose another run name."
+        )
+    issues, inventory, authority = _validate_standalone_for_import(paths)
+    if issues or authority is None:
+        raise EyeGeometryImportError(
+            f"Standalone run {paths.local_run} does not validate against recording "
+            f"{paths.source}: {_issue_summary(issues)}."
+        )
+    direct = open_zarr_root(paths.source, mode="r")
+    missing_parents = [
+        path for path in ("analysis", EYE_GEOMETRY_RUNS_PARENT) if direct.get(path) is None
+    ]
+    execution = authority["source_contract_attrs"]["eye_geometry_execution"]
+    return {
+        "status": "import_planned",
+        "mutates_archive": False,
+        "source_archive": str(paths.source),
+        "standalone_archive": str(paths.standalone),
+        "run_name": paths.run_name,
+        "run_path": paths.run_path,
+        "standalone_run_path": str(paths.local_run),
+        "target_run_path": str(paths.target_run),
+        "file_count": len(inventory.files),
+        "physical_bytes": inventory.physical_bytes,
+        "content_sha256": inventory.content_sha256,
+        "candidate_status": authority["candidate_status"],
+        "pixels_verified": authority["pixels_verified"],
+        "run_manifest_sha256": authority["run_manifest"]["record_sha256"],
+        "authority_sha256": authority["record_sha256"],
+        "producing_commit": execution["producing_commit"],
+        "producing_commit_dirty": execution["producing_commit_dirty"],
+        "parent_groups_to_create": missing_parents,
+        "apply_writes": [
+            *[f"{path} (empty runs-parent group)" for path in missing_parents],
+            f"{paths.run_path} (byte-identical SHA-256-verified copy, published by atomic rename)",
+            "zarr.json at the archive root (consolidated metadata; final visibility step)",
+        ],
+        "selectors_touched": [],
+        "registry_touched": False,
+        "publication_lock": str(archive_metadata_publication_lock_path(paths.source)),
+    }
+
+
+def _remove_created_empty_parents(source: Path, created: Sequence[str]) -> list[str]:
+    """Undo runs-parent groups this import created, when nothing else is in them."""
+
+    allowed_attrs = {COMPLETION_EPOCH_ATTR, PALETTE_STORE_EPOCH_ATTR}
+    removed: list[str] = []
+    with archive_metadata_publication_lock(source):
+        for relative in sorted(created, key=lambda item: item.count("/"), reverse=True):
+            directory = source.joinpath(*relative.split("/"))
+            if not directory.is_dir() or sorted(p.name for p in directory.iterdir()) != ["zarr.json"]:
+                continue
+            try:
+                document = json.loads((directory / "zarr.json").read_text())
+            except (OSError, ValueError):
+                continue
+            if document.get("node_type") != "group" or not set(document.get("attributes") or {}) <= allowed_attrs:
+                continue
+            (directory / "zarr.json").unlink()
+            directory.rmdir()
+            removed.append(relative)
+    return removed
+
+
+def import_eye_geometry_run(
+    source_zarr_path: str | Path,
+    *,
+    standalone_zarr_path: str | Path,
+    run_name: str,
+    copy_backend: str = "python",
+) -> dict[str, Any]:
+    """Publish one validated standalone run into the recording archive.
+
+    The run becomes an immutable, selector-ineligible candidate at
+    ``analysis/eye_geometry_runs/<run_name>``; no ``latest``, selector or
+    registry entry is touched.  Through :func:`atomic_publish_run_group`,
+    under the archive metadata publication lock:
+
+    1. the standalone run is fully re-validated against the recording
+       (``source_root`` = the recording) and its bytes are pinned by SHA-256;
+    2. the target name must not exist; the run is copied to a hidden sibling
+       and every file's SHA-256 is compared with the standalone run's; the
+       hidden copy must be byte-identical to the validated bytes;
+    3. an atomic rename makes it a child of ``analysis/eye_geometry_runs``;
+    4. the archive root is consolidated (the final visibility step), the
+       subtree's direct and consolidated declarations are compared, and the
+       imported run is validated from the archive root alone in both views;
+       both authorities must equal the standalone run's.
+
+    A failure before the rename leaves the archive unchanged (runs-parent
+    groups this call created are removed again).  A failure after it leaves
+    the publisher's failed, selector-ineligible tombstone at the target name
+    (consistent in both metadata views); the contract validator refuses it
+    and a new run name is required.
+    """
+
+    paths = _import_paths(source_zarr_path, standalone_zarr_path, run_name)
+    present = _target_presence(paths)
+    if present:
+        raise EyeGeometryImportError(
+            f"{paths.run_path} already exists in {paths.source} ({', '.join(present)}); an "
+            "import never replaces a run. Choose another run name."
+        )
+    direct_before = open_zarr_root(paths.source, mode="r")
+    created_parents = [
+        path for path in ("analysis", EYE_GEOMETRY_RUNS_PARENT) if direct_before.get(path) is None
+    ]
+    state: dict[str, Any] = {}
+    selector_names = ("latest", RUN_LATEST_COMPLETE_ATTR, AUTHORITATIVE_RUN_ATTR)
+
+    def byte_identical(path: Path) -> dict[str, Any]:
+        inventory = tree_inventory(path, hash_content=True)
+        expected = state.get("inventory")
+        same = (
+            expected is not None
+            and inventory.files == expected.files
+            and inventory.content_sha256 == expected.content_sha256
+        )
+        return {
+            "valid": bool(same),
+            "check": "byte_identical_to_validated_standalone_run",
+            "content_sha256": inventory.content_sha256,
+            "file_count": len(inventory.files),
+        }
+
+    def validate_run(path: Path) -> dict[str, Any]:
+        path = Path(path)
+        if path.resolve() == paths.local_run.resolve():
+            issues, inventory, authority = _validate_standalone_for_import(paths)
+            state.update(inventory=inventory, authority=authority, local_issues=issues)
+            return {
+                "valid": not issues and authority is not None,
+                "check": "full_contract_validation_against_recording",
+                "issues": [issue.as_manifest() for issue in issues],
+                "content_sha256": inventory.content_sha256,
+                "authority_sha256": None if authority is None else authority["record_sha256"],
+            }
+        # The hidden sibling and the renamed target: the bytes must be the
+        # validated standalone bytes (nothing is written into the run after
+        # the copy).  The full validation from the archive root follows the
+        # root consolidation (finalize_visibility).
+        return byte_identical(path)
+
+    def prepare_parents(root: Any) -> tuple[Any, ...]:
+        parent = require_eye_geometry_runs_parent(root)
+        if "parent_attrs" not in state:
+            state["parent_attrs"] = json.loads(json.dumps(dict(parent.attrs), default=str))
+        return (parent,)
+
+    def require_parent_unchanged(parent: Any, label: str) -> None:
+        attrs = json.loads(json.dumps(dict(parent.attrs), default=str))
+        if attrs != state["parent_attrs"] or any(attrs.get(name) == paths.run_name for name in selector_names):
+            raise RuntimeError(f"{label} analysis/eye_geometry_runs selectors or attrs changed during import.")
+
+    def complete_run(_root: Any, parent: Any, run: Any) -> None:
+        # The run was sealed complete in the standalone store; nothing is written.
+        attrs = dict(run.attrs)
+        if attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE or attrs.get("stage_selector_eligible") is not False:
+            raise RuntimeError("Imported eye-geometry run is not a complete selector-ineligible candidate.")
+        require_parent_unchanged(parent, "Direct")
+
+    def verify_pointers(root: Any) -> None:
+        require_parent_unchanged(root[EYE_GEOMETRY_RUNS_PARENT], "Direct")
+
+    def finalize_visibility(_root: Any, _parent: Any, _run: Any) -> None:
+        consolidate_metadata_capture_expected_warnings(paths.source)
+        receipt = validate_direct_consolidated_subtree(paths.source, subtree_path=paths.run_path)
+        authorities: dict[str, Any] = {}
+        for label, consolidated in (("direct", False), ("consolidated", True)):
+            view = open_zarr_root(paths.source, mode="r", use_consolidated=consolidated)
+            require_parent_unchanged(view[EYE_GEOMETRY_RUNS_PARENT], label.capitalize())
+            try:
+                # The archive root alone: the run and its sources in one root.
+                authorities[label] = build_eye_geometry_run_authority(view, paths.run_name)
+            except EyeGeometryRunContractError as exc:
+                raise RuntimeError(
+                    f"Imported run does not validate from the archive root ({label} view): "
+                    f"{_issue_summary(exc.issues)}."
+                ) from exc
+        if authorities["direct"] != authorities["consolidated"]:
+            raise RuntimeError("Imported run's direct and consolidated authorities differ.")
+        if authorities["direct"] != state.get("authority"):
+            raise RuntimeError("Imported run's authority differs from the validated standalone run's.")
+        state["metadata_receipt"] = receipt
+        state["archive_authority"] = authorities["direct"]
+
+    def repair_failed_publication_visibility(target_run_path: Path) -> None:
+        if Path(target_run_path).resolve() != paths.target_run.resolve():
+            raise RuntimeError("Eye-geometry import repair received an unexpected target.")
+        consolidate_metadata_capture_expected_warnings(paths.source)
+
+    try:
+        publication = atomic_publish_run_group(
+            AtomicRunPublishSpec(
+                source_zarr=paths.source,
+                local_run_path=paths.local_run,
+                target_run_path=paths.target_run,
+                run_name=paths.run_name,
+                lock_suffix=_IMPORT_LOCK_SUFFIX,
+                publish_schema_id=EYE_GEOMETRY_IMPORT_PUBLISH_SCHEMA_ID,
+                policy=(
+                    "validated_standalone_run_sha256_verified_copy_atomic_rename_"
+                    "then_root_consolidation_then_archive_root_validation"
+                ),
+                rollback_policy="retain_failed_public_tombstone_leave_parent_selectors_untouched",
+                content_checksum=True,
+                # The sealed run's attrs are a closed inventory: the operational
+                # receipt is returned, never written into the run.
+                persist_run_receipt=False,
+                publication_owner_attr=EYE_GEOMETRY_OWNER_ATTR,
+            ),
+            copy_backend=copy_backend,
+            validate_run=validate_run,
+            prepare_parents=prepare_parents,
+            complete_run=complete_run,
+            verify_pointers=verify_pointers,
+            activate_run=finalize_visibility,
+            repair_failed_publication_visibility=repair_failed_publication_visibility,
+            accept_persisted_activation_on_callback_error=False,
+            payload_metadata={"standalone_archive": str(paths.standalone)},
+        )
+    except BaseException as exc:
+        if not (paths.target_run.exists() or paths.target_run.is_symlink()) and created_parents:
+            _remove_created_empty_parents(paths.source, created_parents)
+        if state.get("local_issues") or ("inventory" in state and state.get("authority") is None):
+            raise EyeGeometryImportError(
+                f"Standalone run {paths.local_run} does not validate against recording "
+                f"{paths.source}: {_issue_summary(state.get('local_issues') or ())}."
+            ) from exc
+        raise
+    final = byte_identical(paths.target_run)
+    if not final["valid"]:
+        raise EyeGeometryImportError("Imported run bytes differ from the validated standalone run.")
+    authority = state["archive_authority"]
+    receipt = state["metadata_receipt"]
+    return {
+        "status": "imported",
+        "source_archive": str(paths.source),
+        "standalone_archive": str(paths.standalone),
+        "run_name": paths.run_name,
+        "run_path": paths.run_path,
+        "target_run_path": str(paths.target_run),
+        "content_sha256": final["content_sha256"],
+        "file_count": final["file_count"],
+        "candidate_status": authority["candidate_status"],
+        "pixels_verified": authority["pixels_verified"],
+        "authority_sha256": authority["record_sha256"],
+        "selector_eligible": False,
+        "selectors_touched": [],
+        "registry_touched": False,
+        "direct_consolidated_metadata": {
+            "array_count": receipt.array_count,
+            "declarations_sha256": receipt.declarations_sha256,
+        },
+        "publication": publication,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fisheye.analysis.eye_geometry_runs",
         description=(
-            "Plan, apply or validate analysis/eye_geometry_runs/<run> (darkness-weighted "
-            "eye ellipses from refined eye masks and crop pixels). Runs are "
-            "selector-ineligible candidates."
+            "Verify pixels, plan, apply (into a standalone store), validate or import "
+            "analysis/eye_geometry_runs/<run> (darkness-weighted eye ellipses from refined "
+            "eye masks and crop pixels). Runs are selector-ineligible candidates."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def common(sub: argparse.ArgumentParser) -> None:
+    def selection(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("zarr_path", type=Path, help="Source recording analysis archive (read-only).")
-        selection = sub.add_mutually_exclusive_group(required=True)
-        selection.add_argument("--refined-run", help="Explicit refined_subject_masks_runs/<run>.")
-        selection.add_argument("--subject-mask-bundle-id", help="Resolve the refined run through this bundle.")
+        sub.add_argument(
+            "--subject-mask-bundle-id",
+            required=True,
+            help="Resolve the refined run through this subject-mask bundle (the only route).",
+        )
         sub.add_argument("--allow-inactive-subject-mask-bundle", action="store_true")
         sub.add_argument("--assignment-keypoint-rebinding-run")
-        sub.add_argument("--run-name", required=True, help="eye_geometry_YYYY-MM-DD_HH-MM-SS[_<8 hex>]")
-        sub.add_argument("--recipe-id", required=True, help="A registered eye-geometry recipe id.")
-        output = sub.add_mutually_exclusive_group(required=True)
-        output.add_argument("--output-zarr", type=Path, help="Standalone output store (created if absent).")
-        output.add_argument("--in-archive", action="store_true", help="Write into the source archive.")
-        sub.add_argument("--compute-rows", type=int, default=DEFAULT_COMPUTE_ROWS)
-        sub.add_argument("--workers", type=int, default=1)
         sub.add_argument("--json", action="store_true")
-        sub.add_argument(
-            "--pixel-provider",
-            help=(
-                "module:factory returning a pixel provider.  Default: the verified CPU "
-                "pixel reader (flat ROI cache, else the acquisition crop video via PyAV)."
-            ),
-        )
+
+    def reader(sub: argparse.ArgumentParser) -> None:
         sub.add_argument(
             "--flat-roi-cache-manifest",
             action="append",
@@ -1086,8 +1666,37 @@ def _build_parser() -> argparse.ArgumentParser:
         )
         sub.add_argument("--decoder-threads", type=int, default=2, help="PyAV decoder threads (default reader only).")
 
+    def common(sub: argparse.ArgumentParser) -> None:
+        selection(sub)
+        sub.add_argument("--run-name", required=True, help="eye_geometry_YYYY-MM-DD_HH-MM-SS[_<8 hex>]")
+        sub.add_argument("--recipe-id", required=True, help="A registered eye-geometry recipe id.")
+        sub.add_argument(
+            "--output-zarr",
+            type=Path,
+            required=True,
+            help="Standalone output store (created if absent; never the recording archive).",
+        )
+        sub.add_argument("--compute-rows", type=int, default=DEFAULT_COMPUTE_ROWS)
+        sub.add_argument("--workers", type=int, default=1)
+        sub.add_argument(
+            "--pixel-provider",
+            help=(
+                "module:factory returning a pixel provider.  Default: the verified CPU "
+                "pixel reader (flat ROI cache, else the acquisition crop video via PyAV)."
+            ),
+        )
+        reader(sub)
+
+    verify = commands.add_parser(
+        "verify-pixels",
+        help="Read-only: serve every row through the pixel reader and compare each scope's digest.",
+    )
+    selection(verify)
+    reader(verify)
+    verify.add_argument("--block-rows", type=int, default=None)
+    verify.add_argument("--report", type=Path, help="Optional JSON report path (outside any store).")
     common(commands.add_parser("plan", help="Resolve and estimate; writes nothing."))
-    apply = commands.add_parser("apply", help="Write and seal the run.")
+    apply = commands.add_parser("apply", help="Write and seal the run into the standalone output store.")
     common(apply)
     apply.add_argument("--native-threads", type=int, default=1)
     validate = commands.add_parser("validate", help="Validate a run (standalone: with its source).")
@@ -1095,30 +1704,85 @@ def _build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--run-name", required=True)
     validate.add_argument("--output-zarr", type=Path)
     validate.add_argument("--json", action="store_true")
+    importer = commands.add_parser(
+        "import",
+        help=(
+            "Describe (default) or, with --apply, publish a validated standalone run into the "
+            "recording archive as a selector-ineligible candidate."
+        ),
+    )
+    importer.add_argument("zarr_path", type=Path, help="Recording analysis archive (the import target).")
+    importer.add_argument("--output-zarr", type=Path, required=True, help="Standalone store holding the run.")
+    importer.add_argument("--run-name", required=True)
+    importer.add_argument("--apply", action="store_true", help="Publish; without it nothing is written.")
+    importer.add_argument("--copy-backend", choices=("python", "rsync"), default="python")
+    importer.add_argument("--json", action="store_true")
     return parser
+
+
+def _reader_options(args: argparse.Namespace) -> dict[str, Any]:
+    return default_pixel_reader_options(
+        flat_roi_cache_manifests=args.flat_roi_cache_manifest,
+        discover_inference_caches=not args.no_discover_inference_caches,
+        decoder_threads=int(args.decoder_threads),
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+
+    def emit(result: Any) -> None:
+        print(json.dumps(result, indent=None if args.json else 2, sort_keys=True, default=str))
+
     if args.command == "validate":
         if args.output_zarr is not None:
             issues = validate_standalone_eye_geometry_run(args.zarr_path, args.output_zarr, args.run_name)
         else:
-            issues = validate_eye_geometry_run(open_zarr_root(args.zarr_path, mode="r"), args.run_name)
-        result: dict[str, Any] = {
-            "run_name": args.run_name,
-            "valid": not issues,
-            "issues": [issue.as_manifest() for issue in issues],
-        }
-        print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
+            # An imported (published, immutable) run: read the consolidated view.
+            issues = validate_eye_geometry_run(
+                open_zarr_root(args.zarr_path, mode="r", use_consolidated=True), args.run_name
+            )
+        emit(
+            {
+                "run_name": args.run_name,
+                "valid": not issues,
+                "metadata_view": "standalone_direct" if args.output_zarr is not None else "consolidated",
+                "issues": [issue.as_manifest() for issue in issues],
+            }
+        )
         return 0 if not issues else 1
-    selection = {
-        "refined_run": args.refined_run,
+    if args.command == "import":
+        if args.apply:
+            result = import_eye_geometry_run(
+                args.zarr_path,
+                standalone_zarr_path=args.output_zarr,
+                run_name=args.run_name,
+                copy_backend=args.copy_backend,
+            )
+        else:
+            result = plan_eye_geometry_run_import(
+                args.zarr_path, standalone_zarr_path=args.output_zarr, run_name=args.run_name
+            )
+        emit(result)
+        return 0
+    bundle = {
         "subject_mask_bundle_id": args.subject_mask_bundle_id,
         "allow_inactive_subject_mask_bundle": bool(args.allow_inactive_subject_mask_bundle),
         "assignment_keypoint_rebinding_run_id": args.assignment_keypoint_rebinding_run,
+    }
+    if args.command == "verify-pixels":
+        result = verify_eye_geometry_pixels(
+            args.zarr_path,
+            pixel_reader_options=_reader_options(args),
+            block_rows=args.block_rows,
+            report_path=args.report,
+            **bundle,
+        )
+        emit(result)
+        return 0 if result["status"] != "mismatch" else 1
+    selection = {
+        **bundle,
         "output_zarr_path": args.output_zarr,
-        "in_archive": bool(args.in_archive),
         "run_name": args.run_name,
         "recipe_id": args.recipe_id,
         "compute_rows": int(args.compute_rows),
@@ -1127,15 +1791,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     reader_flags = bool(args.flat_roi_cache_manifest or args.no_discover_inference_caches)
     if args.pixel_provider is not None and reader_flags:
         raise EyeGeometryProducerError("Flat ROI cache options apply only to the default pixel reader.")
-    reader_options = (
-        None
-        if args.pixel_provider is not None
-        else default_pixel_reader_options(
-            flat_roi_cache_manifests=args.flat_roi_cache_manifest,
-            discover_inference_caches=not args.no_discover_inference_caches,
-            decoder_threads=int(args.decoder_threads),
-        )
-    )
+    reader_options = None if args.pixel_provider is not None else _reader_options(args)
     if args.command == "plan":
         result = plan_eye_geometry_run(
             args.zarr_path,
@@ -1154,7 +1810,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command=" ".join(["eye_geometry_runs", *(argv if argv is not None else sys.argv[1:])]),
             **selection,
         )
-    print(json.dumps(result, indent=None if args.json else 2, sort_keys=True, default=str))
+    emit(result)
     return 0
 
 

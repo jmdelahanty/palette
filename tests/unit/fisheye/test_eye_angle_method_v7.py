@@ -199,6 +199,7 @@ def write_eye_geometry_run(
     instance_key=None,
     record_pixel_digest: bool = True,
     run_name: str = GEOMETRY_RUN,
+    producing_commit_dirty: bool = False,
 ) -> dict[str, np.ndarray]:
     """Write a valid eye-geometry run (contract writer sequence) into ``root``."""
 
@@ -276,7 +277,9 @@ def write_eye_geometry_run(
         run_name,
         scientific_identity=identity,
         execution=build_eye_geometry_execution_record(
-            producing_commit="f" * 40, producing_commit_dirty=False, fisheye_version=None
+            producing_commit="f" * 40,
+            producing_commit_dirty=producing_commit_dirty,
+            fisheye_version=None,
         ),
         run_provenance={
             "git_sha": "f" * 40,
@@ -785,6 +788,74 @@ def test_refined_run_mismatch_is_refused(tmp_path, monkeypatch) -> None:
     context_error = pytest.raises(ValueError, match="bundle-sourced subject-shape run")
     with context_error:
         _resolve(_open(source), V7, eye_geometry_run=GEOMETRY_RUN)
+
+
+def test_refined_path_mismatch_is_refused_even_when_digests_agree(tmp_path, monkeypatch) -> None:
+    """The refined-run path is compared on its own, not only through the digest."""
+
+    import dataclasses
+
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    context = _resolve(_open(source), V7, eye_geometry_run=GEOMETRY_RUN)
+    authority = dict(context.ellipse_source.source_authority)
+    authority["refined_source"] = {
+        **authority["refined_source"],
+        "run_path": "refined_subject_masks_runs/refined_other",
+    }
+    renamed = dataclasses.replace(context.ellipse_source, source_authority=authority)
+    with pytest.raises(ValueError, match="refined run 'refined_subject_masks_runs/refined_other'"):
+        eye_writer._admit_v7_ellipse_source(
+            eye_geometry=context.eye_geometry,
+            body_frame_supplier=context.body_frame_supplier,
+            ellipse_source=renamed,
+            row_count=ROWS,
+        )
+
+
+def test_v7_records_the_producer_and_refuses_a_dirty_one(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source, producing_commit_dirty=True)
+    context = _resolve(_open(source), V7, eye_geometry_run=GEOMETRY_RUN)
+    assert context.ellipse_source_contract["producer"] == {
+        "producing_commit": "f" * 40,
+        "producing_commit_dirty": True,
+        "fisheye_version": None,
+    }
+    with pytest.raises(ValueError, match="produced from a dirty tree"):
+        _plan(source, tmp_path)
+    plan = _plan(source, tmp_path, allow_dirty_eye_geometry_producer=True)
+    assert plan.to_json()["allow_dirty_eye_geometry_producer"] is True
+    # The direct writer applies the same gate.
+    argv = [
+        str(source), "--subject-shape-run", "shape_1", "--keypoint-run", "kp_raw_1",
+        "--run-name", "eye_direct", "--fps", "100", "--chunk-size", "3",
+        "--smoothing-window", "3", "--quiet", "--eye-angle-method-version", V7,
+        "--eye-geometry-run", GEOMETRY_RUN,
+    ]
+    with pytest.raises(ValueError, match="produced from a dirty tree"):
+        eye_writer.run(eye_writer.build_parser().parse_args(argv))
+    eye_writer.run(eye_writer.build_parser().parse_args([*argv, "--allow-dirty-eye-geometry-producer"]))
+    direct = _open(source)["analysis/eye_angle_runs/eye_direct"]
+    assert direct.attrs["eye_angle_source_contracts"]["ellipse_source"]["producer"]["producing_commit_dirty"] is True
+
+
+def test_default_plan_bytes_carry_no_override_and_v5_v6_refuse_it(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    plan = _plan(source, tmp_path)
+    assert "allow_dirty_eye_geometry_producer" not in plan.to_json()
+    assert plan.source_contracts["ellipse_source"]["producer"]["producing_commit_dirty"] is False
+    for version in (V5, V6):
+        with pytest.raises(ValueError, match="applies only to"):
+            mod.build_eye_angle_materialization_plan(
+                source,
+                scratch_root=tmp_path / f"scratch_{version}",
+                run_name="eye_other",
+                eye_angle_method_version=version,
+                allow_dirty_eye_geometry_producer=True,
+                **tmv6._MATERIALIZE_ARGS,
+            )
 
 
 def test_row_identity_and_row_count_mismatch_are_refused(tmp_path, monkeypatch) -> None:
