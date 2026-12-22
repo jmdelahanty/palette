@@ -19,6 +19,7 @@ import zarr
 
 from fisheye.flow import chain, probes
 from fisheye.refinement import refine_detect
+from fisheye.shared.sampled_training_frame_list import read_sampled_training_frame_list_document
 from fisheye.shared.zarr.sampled_training_detection_publication import (
     build_sampled_training_detection_candidate,
     publish_detection_artifact_run,
@@ -602,6 +603,120 @@ def test_a_recording_that_already_has_a_training_store_is_refused_at_sealing(
     first = seal.seal_stream(analysis, **arguments)
     store.mkdir()
     assert seal.seal_stream(analysis, **arguments) == first
+
+
+def _frame_list(path: Path, frames: list[int], *, selection: dict | None = None) -> Path:
+    document: dict = {"schema_id": "palette.sampled_training_frame_list",
+                      "schema_version": 2 if selection else 1, "source_frame_indices": frames}
+    if selection:
+        document["selection"] = selection
+    path.write_text(json.dumps(document))
+    return path
+
+
+def test_supplied_frame_lists_become_the_stores_frames_and_are_named_by_digest(
+    tmp_path: Path, ledger_is_current
+) -> None:
+    analysis = _recording(tmp_path)
+    campaign = tmp_path / "campaign"
+    picked = _frame_list(tmp_path / "picked.json", [5, 40, 399])
+    ranked = _frame_list(tmp_path / "ranked.json", [0, 40, 120],
+                         selection={"method_id": "example.ranked", "method_version": 3})
+
+    result = seal.seal_stream(
+        analysis, campaign_dir=campaign, detector_model_spec=_model_spec(tmp_path),
+        import_config="configs/fisheye/import_batman_training_canary.yaml",
+        run_tag="nov_v1", frame_lists=[picked, ranked],
+    )
+
+    assert result["frames"] == 5 and result["supplied_frame_lists"] == 2
+    assert "moving_frames" not in result
+    values = json.loads((campaign / "tasks" / f"{RECORDING}.json").read_text())["values"]
+    definition = chain.parse_definition(json.loads(DEFINITION_PATH.read_text()))
+    assert set(values) == set(definition.task_keys)
+    sealed = Path(values["frame_list"])
+    assert hashlib.sha256(sealed.read_bytes()).hexdigest() == values["frame_list_sha256"]
+    # The sealed list is one the publisher and the base check read as written.
+    document = read_sampled_training_frame_list_document(sealed)
+    assert document.source_frame_indices == (0, 5, 40, 120, 399)
+    assert document.selection == {
+        "method_id": "palette.supplied_frame_lists",
+        "method_version": 1,
+        "source_frame_count": 400,
+        "counts": {"selected": 5},
+        "sources": [
+            {"path": str(picked), "sha256": hashlib.sha256(picked.read_bytes()).hexdigest(),
+             "schema_version": 1, "frame_count": 3},
+            {"path": str(ranked), "sha256": hashlib.sha256(ranked.read_bytes()).hexdigest(),
+             "schema_version": 2, "frame_count": 3,
+             "selection": {"method_id": "example.ranked", "method_version": 3}},
+        ],
+    }
+
+    arguments = dict(
+        campaign_dir=campaign, detector_model_spec=_model_spec(tmp_path),
+        import_config="configs/fisheye/import_batman_training_canary.yaml", run_tag="nov_v1",
+    )
+    # Sealing again is a no-op; a list whose content changed is a changed decision.
+    assert seal.seal_stream(analysis, frame_lists=[picked, ranked], **arguments) == result
+    _frame_list(picked, [5, 41, 399])
+    with pytest.raises(FileExistsError, match="already exists with different content"):
+        seal.seal_stream(analysis, frame_lists=[picked, ranked], **arguments)
+
+
+@pytest.mark.parametrize(
+    ("frames", "message"),
+    [
+        ([5, 400], "does not fit this video.*asks for frame 400"),
+        ([7, 7], "does not fit this video.*strictly increasing"),
+        ([], "does not fit this video.*empty"),
+    ],
+)
+def test_a_supplied_list_that_does_not_fit_the_video_is_refused_before_anything_is_sealed(
+    tmp_path: Path, ledger_is_current, frames: list[int], message: str
+) -> None:
+    analysis = _recording(tmp_path)
+    arguments = dict(
+        campaign_dir=tmp_path / "campaign", detector_model_spec=_model_spec(tmp_path),
+        import_config="configs/fisheye/import_batman_training_canary.yaml", run_tag="nov_v1",
+    )
+    bad = _frame_list(tmp_path / "bad.json", frames)
+    with pytest.raises(ValueError, match=message):
+        seal.seal_stream(analysis, frame_lists=[bad], **arguments)
+    with pytest.raises(FileNotFoundError, match="Frame list not found"):
+        seal.seal_stream(analysis, frame_lists=[tmp_path / "absent.json"], **arguments)
+    good = _frame_list(tmp_path / "good.json", [1, 2])
+    with pytest.raises(ValueError, match="given twice"):
+        seal.seal_stream(analysis, frame_lists=[good, good], **arguments)
+    with pytest.raises(ValueError, match="not both"):
+        seal.seal_stream(analysis, frame_lists=[good], parameters=SELECTOR, **arguments)
+    with pytest.raises(ValueError, match="No frame list was given"):
+        seal.seal_stream(analysis, frame_lists=[], **arguments)
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_the_command_takes_frame_lists_for_one_stream_and_never_with_the_selector(
+    tmp_path: Path, ledger_is_current, capsys, monkeypatch
+) -> None:
+    monkeypatch.setattr(seal, "read_model_spec_document", lambda _path: None)
+    analysis = _recording(tmp_path)
+    picked = _frame_list(tmp_path / "picked.json", [5, 40, 399])
+    common = ["--campaign-dir", str(tmp_path / "campaign"),
+              "--detector-model-spec", str(_model_spec(tmp_path)),
+              "--import-config", "configs/fisheye/import_batman_training_canary.yaml",
+              "--run-tag", "nov_v1", "--frame-list", str(picked)]
+
+    with pytest.raises(SystemExit):
+        seal.main([*common, "--analysis-zarr", str(analysis), "--analysis-zarr", str(analysis)])
+    assert "give exactly one --analysis-zarr" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        seal.main([*common, "--analysis-zarr", str(analysis), "--moving-count", "3"])
+    assert "do not also give --moving-count" in capsys.readouterr().err
+    assert not (tmp_path / "campaign").exists()
+
+    assert seal.main([*common, "--analysis-zarr", str(analysis)]) == 0
+    sealed = json.loads(capsys.readouterr().out)["sealed"]
+    assert [(entry["frames"], entry["supplied_frame_lists"]) for entry in sealed] == [(3, 1)]
 
 
 def test_the_command_refuses_a_config_that_is_not_in_the_deployment(
