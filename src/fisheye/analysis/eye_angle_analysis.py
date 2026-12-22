@@ -254,6 +254,10 @@ EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS = frozenset(
 )
 EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_ID = "palette.eye_angle_ellipse_source"
 EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_VERSION = 1
+# Flat ``source_geometry_kind`` of a v7 run: its ellipses come from an
+# ``analysis/eye_geometry_runs/<run>``.  Same grammar as the v5/v6 kinds
+# (``<source family>_eye_geometry``).
+EYE_ANGLE_V7_SOURCE_GEOMETRY_KIND = "eye_geometry_run_eye_geometry"
 EYE_ANGLE_V6_BODY_FRAME_RECIPE = "subject_shape_body_frame_with_keypoint_fallback_v1"
 EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR = (
     "subject_shape_mask_centroid_axis_with_keypoint_head_axis_fallback"
@@ -459,7 +463,106 @@ def _source_geometry_kind(stage_group: str) -> str:
     return {
         EYE_GEOMETRY_STAGE_SUBJECT_SHAPE: "subject_shape_eye_geometry",
         EYE_GEOMETRY_STAGE_REFINED_SUBJECT: "refined_subject_eye_geometry",
+        EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN: EYE_ANGLE_V7_SOURCE_GEOMETRY_KIND,
     }.get(str(stage_group), "unknown_eye_geometry")
+
+
+def _flat_eye_geometry_source_attrs(context: "EyeAngleInputContext") -> Dict[str, object]:
+    """The flat ``source_eye_geometry_*`` run attrs: the source of the ellipses.
+
+    v5/v6 read the ellipses from the subject-shape (or refined-subject) source,
+    which is also ``context.eye_geometry``; their attrs are unchanged.  v7
+    reads them from the admitted eye-geometry run, so its flat attrs name that
+    run (the subject-shape run stays in ``source_subject_shape_run``).
+    """
+
+    if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        contract = context.ellipse_source_contract
+        if not isinstance(contract, Mapping) or context.ellipse_source is None:
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} context lacks its admitted "
+                "eye-geometry ellipse source."
+            )
+        if (
+            contract.get("stage_group") != EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN
+            or contract.get("run_name") != context.ellipse_source.run_name
+        ):
+            raise ValueError(
+                f"{EYE_ANGLE_METHOD_VERSION_V7} admitted ellipse source does not "
+                "name the resolved eye-geometry run."
+            )
+        stage_group = EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN
+        run_name = context.ellipse_source.run_name
+    else:
+        stage_group = context.eye_geometry.stage_group
+        run_name = context.eye_geometry.run_name
+    return {
+        "source_eye_geometry_stage": stage_group,
+        "source_eye_geometry_run": run_name,
+        "source_geometry_kind": _source_geometry_kind(stage_group),
+    }
+
+
+_V7_PRE_RELEASE_ATTR_FORM_MESSAGE = (
+    "it was written with the pre-release eye_angle_analysis.v7 attribute form "
+    "(flat source_eye_geometry_stage/source_eye_geometry_run naming the "
+    "subject-shape run instead of the eye-geometry run that supplied the "
+    "ellipses) and must be re-made with the current writer"
+)
+
+
+def v7_ellipse_eye_geometry_run_from_attrs(attrs: Mapping[str, Any]) -> str:
+    """Return the eye-geometry run a v7 eye-angle run's flat attrs name.
+
+    Requires the flat ``source_eye_geometry_stage``/``source_eye_geometry_run``/
+    ``source_geometry_kind`` to name the eye-geometry run sealed in
+    ``eye_angle_source_contracts.ellipse_source``.  A run written with the
+    pre-release form (flat attrs naming the subject-shape run) is refused with
+    a message that says so; there is no compatibility reading of that form.
+    """
+
+    if attrs.get("method_version") != EYE_ANGLE_METHOD_VERSION_V7:
+        raise ValueError(
+            f"Only {EYE_ANGLE_METHOD_VERSION_V7} runs read ellipses from an "
+            f"eye-geometry run; got {attrs.get('method_version')!r}."
+        )
+    stage = attrs.get("source_eye_geometry_stage")
+    run = attrs.get("source_eye_geometry_run")
+    if stage == EYE_GEOMETRY_STAGE_SUBJECT_SHAPE:
+        raise ValueError(
+            f"Eye-angle run refused: {_V7_PRE_RELEASE_ATTR_FORM_MESSAGE}."
+        )
+    source_contracts = attrs.get("eye_angle_source_contracts")
+    ellipse_source = (
+        source_contracts.get("ellipse_source")
+        if isinstance(source_contracts, Mapping)
+        else None
+    )
+    sealed_run = (
+        ellipse_source.get("run_name") if isinstance(ellipse_source, Mapping) else None
+    )
+    if (
+        not isinstance(sealed_run, str)
+        or not sealed_run
+        or not isinstance(ellipse_source, Mapping)
+        or ellipse_source.get("stage_group") != EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} eye-angle run lacks its sealed "
+            "eye_angle_source_contracts.ellipse_source eye-geometry run."
+        )
+    if (
+        stage != EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN
+        or run != sealed_run
+        or attrs.get("source_geometry_kind") != EYE_ANGLE_V7_SOURCE_GEOMETRY_KIND
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} eye-angle run flat source attrs "
+            f"({stage!r}, {run!r}, {attrs.get('source_geometry_kind')!r}) do not "
+            f"name its sealed eye-geometry run {EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/"
+            f"{sealed_run}."
+        )
+    return sealed_run
 
 
 def _eye_angle_variant_schema() -> Dict[str, object]:
@@ -8080,9 +8183,8 @@ def run(
             "row_axis": EYE_ANGLE_ROW_AXIS,
             "report_version": "2.0",
             "reason_code_map": eye_angle_reason_code_map(context.method_version),
-            "source_eye_geometry_stage": eye_geometry.stage_group,
-            "source_eye_geometry_run": eye_geometry.run_name,
-            "source_geometry_kind": _source_geometry_kind(eye_geometry.stage_group),
+            # The source of the ellipses (the eye-geometry run on v7).
+            **_flat_eye_geometry_source_attrs(context),
             "source_subject_shape_run": eye_geometry.source_subject_shape_run,
             "source_refined_eye_run": eye_geometry.source_refined_eye_run,
             "source_refined_subject_masks_run": eye_geometry.source_refined_subject_run,

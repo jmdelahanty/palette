@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from fisheye.analysis.eye_angle_analysis import (
+    EYE_ANGLE_METHOD_VERSION_V7,
+    v7_ellipse_eye_geometry_run_from_attrs,
     validate_eye_angle_persisted_contract_manifests,
 )
 from fisheye.analysis.eye_angle_io import (
@@ -314,7 +316,17 @@ def _verify_eye_angles(
             raise ValueError(
                 "eye-angle executable contract failed: " + "; ".join(manifest_errors)
             )
-        if (
+        if attrs.get("method_version") == EYE_ANGLE_METHOD_VERSION_V7:
+            # v7: the flat eye-geometry attrs name the eye-geometry run sealed
+            # in ellipse_source (refusing the pre-release form that named the
+            # subject-shape run); the body frame stays the planned subject shape.
+            v7_ellipse_eye_geometry_run_from_attrs(attrs)
+            if attrs.get("source_subject_shape_run") != source_subject_shape_run:
+                raise ValueError(
+                    "Eye-angle publication does not match the planned subject-shape "
+                    "authority."
+                )
+        elif (
             attrs.get("source_eye_geometry_stage") != EYE_GEOMETRY_STAGE_SUBJECT_SHAPE
             or attrs.get("source_eye_geometry_run") != source_subject_shape_run
             or attrs.get("source_subject_shape_run") != source_subject_shape_run

@@ -60,6 +60,24 @@ Execution model
   (``adopt_scope_outcome``: same digest rule, same binding) and is the only
   writer: it writes whole write blocks in row order, because scope
   boundaries do not align with write blocks (``docs/dask_zarr_write_safety.md``).
+* Shared GPU requirement: in ``digest_scope_workers`` mode with the PyNvVC
+  decoder (acquisition crop videos), every worker opens its own NVIDIA
+  hardware decoder on the same GPU, which works only when that GPU is in the
+  ``Default`` (shared) compute mode.  In ``Exclusive_Process`` (the cluster's
+  default for a GPU job) the second worker fails with
+  ``CUDA_ERROR_DEVICE_UNAVAILABLE``.  Request a shared-mode GPU (LSF:
+  ``bsub -gpu "num=1:mode=shared:j_exclusive=yes"``) or run with
+  ``--workers 1``.  ``plan`` and ``apply`` probe the compute mode with
+  ``nvidia-smi`` (:mod:`fisheye.shared.gpu_compute_mode`; the devices named
+  by ``CUDA_VISIBLE_DEVICES``, else every GPU) and report it in
+  ``parallelism.gpu_shared_mode``; ``apply`` refuses before creating any
+  output when a considered GPU is not in ``Default`` mode, and proceeds,
+  recording ``unknown``, when the probe cannot tell.  A worker that still
+  dies or reports an unavailable CUDA device is re-raised with this cause and
+  both remedies.  Flat-ROI-cache reads, ``serial`` and
+  ``driver_reads_workers_measure`` open at most one decoder and are never
+  refused.  The observation is execution provenance in the report only; it
+  is not stored in the run and changes no array, digest or identity.
 * ``workers > 1`` otherwise (``driver_reads_workers_measure``: a custom
   provider, or a single digest scope): the driver reads and hashes pixels
   serially as in ``serial`` and spawned workers only measure.  A single
@@ -149,6 +167,7 @@ from ..shared.eye_geometry_pixel_source import (
     require_all_rows_servable,
 )
 from ..shared.eye_geometry_run_contract import (
+    DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA,
     EYE_GEOMETRY_ARRAY_SPECS,
     EYE_GEOMETRY_COMPONENT_ORDER,
     EYE_GEOMETRY_OWNER_ATTR,
@@ -171,6 +190,12 @@ from ..shared.eye_geometry_run_contract import (
     seal_eye_geometry_run,
     validate_eye_geometry_run,
     write_eye_geometry_row_identity,
+)
+from ..shared.gpu_compute_mode import (
+    GPU_COMPUTE_MODE_NOT_SHARED,
+    GPU_COMPUTE_MODE_SHARED,
+    probe_gpu_compute_mode,
+    unknown_gpu_compute_mode,
 )
 from ..shared.mask_geometry import (
     DarknessWeightedEyeGeometryRecipe,
@@ -629,6 +654,152 @@ def _pixel_read_parallelism(workers: int, scope_count: int | None, scope_workers
     }
 
 
+# Decode backends whose readers open an NVIDIA hardware video decoder (a CUDA
+# context) per process.  Scope workers reading through one of these need the
+# GPU in the Default (shared) compute mode.
+GPU_DECODER_BACKENDS = frozenset({DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA})
+SHARED_GPU_LSF_REQUEST = '-gpu "num=1:mode=shared:j_exclusive=yes"'
+_GPU_SHARED_MODE_REMEDIES = (
+    "Either request a GPU in the shared (Default) compute mode (on LSF: "
+    f"bsub {SHARED_GPU_LSF_REQUEST}), or run with one worker (--workers 1), "
+    "which reads every digest scope through a single decoder."
+)
+_CUDA_DEVICE_UNAVAILABLE_MARKERS = (
+    "cuda_error_device_unavailable",
+    "cudaerrordevicesunavailable",
+    "busy or unavailable",
+)
+
+
+def _observe_gpu_compute_mode(probe: Any) -> dict[str, Any]:
+    """Run ``probe`` (default :func:`probe_gpu_compute_mode`); a failing probe is ``unknown``."""
+
+    try:
+        observation = (probe or probe_gpu_compute_mode)()
+    except Exception as exc:  # noqa: BLE001 - best effort; the reason is recorded
+        return unknown_gpu_compute_mode(
+            f"GPU compute-mode probe failed: {type(exc).__name__}: {exc}",
+            method="injected" if probe is not None else "nvidia-smi",
+        )
+    if not isinstance(observation, Mapping) or "status" not in observation:
+        return unknown_gpu_compute_mode(f"GPU compute-mode probe returned {observation!r}.")
+    return dict(observation)
+
+
+def _memoized_gpu_probe(probe: Any) -> Any:
+    """One observation per apply: plan, the pre-flight and the writer see the same record."""
+
+    cache: list[dict[str, Any]] = []
+
+    def observe() -> dict[str, Any]:
+        if not cache:
+            cache.append(_observe_gpu_compute_mode(probe))
+        return cache[0]
+
+    return observe
+
+
+def _provider_parallelism(provider: Any, workers: int, scope_count: int) -> dict[str, Any]:
+    """``_pixel_read_parallelism`` for ``provider`` (scope workers need its reopen hooks)."""
+
+    return _pixel_read_parallelism(
+        workers,
+        scope_count,
+        callable(getattr(provider, "scope_worker_spec", None))
+        and callable(getattr(provider, "adopt_scope_outcome", None)),
+    )
+
+
+def _provider_decode_backend(provider: Any) -> str | None:
+    describe = getattr(provider, "describe", None)
+    if not callable(describe):
+        return None
+    value = describe().get("decode_backend")
+    return None if value is None else str(value)
+
+
+def _gpu_shared_mode_preflight(
+    parallelism: Mapping[str, Any], decode_backend: str | None, probe: Any
+) -> dict[str, Any]:
+    """Whether scope workers need a shared-mode GPU, what the probe saw, and the decision.
+
+    ``decision`` is ``not_required`` (at most one decoder, or a backend that
+    opens no GPU decoder), ``proceed`` (shared, or unknown: recorded) or
+    ``refuse`` (the GPU is in a non-shared compute mode).  An undeclared
+    decode backend in scope-worker mode is treated as a GPU decoder.  This is
+    an execution-resource record; it is never part of the run's scientific
+    identity, recipe or stored provenance parameters.
+    """
+
+    mode = parallelism["pixel_read_mode"]
+    base = {"requirement": "Default (shared) GPU compute mode for per-scope decoders", "decode_backend": decode_backend}
+    if mode != PIXEL_READ_MODE_DIGEST_SCOPE_WORKERS:
+        return {
+            **base,
+            "required": False,
+            "decision": "not_required",
+            "reason": f"pixel_read_mode {mode!r} opens at most one pixel decoder.",
+            "observation": None,
+            "message": None,
+        }
+    if decode_backend is not None and decode_backend not in GPU_DECODER_BACKENDS:
+        return {
+            **base,
+            "required": False,
+            "decision": "not_required",
+            "reason": f"Decode backend {decode_backend!r} opens no GPU video decoder.",
+            "observation": None,
+            "message": None,
+        }
+    observation = _observe_gpu_compute_mode(probe)
+    processes = int(parallelism["effective_pixel_read_processes"])
+    if observation.get("status") == GPU_COMPUTE_MODE_NOT_SHARED:
+        modes = ", ".join(
+            f"GPU {device.get('index')} ({device.get('uuid')}) is in {device.get('compute_mode')} mode"
+            for device in observation.get("not_shared_devices", [])
+        ) or "a visible GPU is not in the Default compute mode"
+        message = (
+            f"Refusing parallel apply before writing anything: pixel_read_mode 'digest_scope_workers' "
+            f"would open one NVIDIA hardware video decoder in each of {processes} worker processes on "
+            "the same GPU, which needs the GPU in the Default (shared) compute mode, but "
+            f"{modes} (observed with {observation.get('method')}). In a non-shared mode only one "
+            "process may use the GPU and the other workers fail with CUDA_ERROR_DEVICE_UNAVAILABLE. "
+            + _GPU_SHARED_MODE_REMEDIES
+        )
+        decision, reason = "refuse", "The GPU is not in the Default (shared) compute mode."
+    elif observation.get("status") == GPU_COMPUTE_MODE_SHARED:
+        message, decision, reason = None, "proceed", "The GPU is in the Default (shared) compute mode."
+    else:
+        message, decision = None, "proceed"
+        reason = (
+            "The GPU compute mode is unknown, so apply proceeds; if a worker fails with "
+            "CUDA_ERROR_DEVICE_UNAVAILABLE the GPU is not in shared mode. "
+            f"Probe: {observation.get('unknown_reason')}"
+        )
+    return {
+        **base,
+        "required": True,
+        "decision": decision,
+        "reason": reason,
+        "observation": observation,
+        "message": message,
+    }
+
+
+def _looks_like_cuda_device_unavailable(exc: BaseException) -> bool:
+    """True if ``exc`` or its chain (incl. a worker's remote traceback) names an unavailable CUDA device."""
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = f"{type(current).__name__}: {current}".lower()
+        if any(marker in text for marker in _CUDA_DEVICE_UNAVAILABLE_MARKERS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class _OrderedBlockWriter:
     """Driver-side writer of contiguous row results in whole write blocks, in row order."""
 
@@ -832,6 +1003,7 @@ def write_eye_geometry_run(
     native_threads: int = 1,
     command: str | None = None,
     output_zarr_path: str | Path | None = None,
+    gpu_compute_mode_probe: Any = None,
 ) -> dict[str, Any]:
     """Compute, write and seal one eye-geometry run; returns a summary.
 
@@ -844,6 +1016,13 @@ def write_eye_geometry_run(
     workers only measure.  On any failure after the run group exists,
     including a digest mismatch in any scope or a worker process that dies,
     the run is marked ``failed`` (never sealed) and the error is re-raised.
+
+    Scope workers reading through a GPU decoder (``GPU_DECODER_BACKENDS``)
+    need the GPU in the Default (shared) compute mode: when
+    ``gpu_compute_mode_probe`` (default :func:`probe_gpu_compute_mode`)
+    reports another mode, the run is refused before its group is created;
+    an unknown mode proceeds and is recorded in the summary's
+    ``parallelism.gpu_shared_mode`` (never in the stored run).
     """
 
     recipe = registered_eye_geometry_recipe(recipe_id)
@@ -869,12 +1048,12 @@ def write_eye_geometry_run(
     }
     producing_commit, producing_dirty = _producing_code_identity()
     write_rows = eye_geometry_write_row_block(row_count)
-    scope_worker_spec = getattr(provider, "scope_worker_spec", None)
-    parallelism = _pixel_read_parallelism(
-        workers,
-        len(ranges),
-        callable(scope_worker_spec) and callable(getattr(provider, "adopt_scope_outcome", None)),
+    parallelism = _provider_parallelism(provider, workers, len(ranges))
+    gpu_shared_mode = _gpu_shared_mode_preflight(
+        parallelism, _provider_decode_backend(provider), gpu_compute_mode_probe
     )
+    if gpu_shared_mode["decision"] == "refuse":
+        raise EyeGeometryProducerError(gpu_shared_mode["message"])
     mode = parallelism["pixel_read_mode"]
 
     owner = uuid.uuid4().hex
@@ -937,6 +1116,7 @@ def write_eye_geometry_run(
                 native_threads=native_threads,
                 writer=_OrderedBlockWriter(row_count, write_rows, _record_write),
                 timings=timings,
+                gpu_decoders=bool(gpu_shared_mode["required"]),
             )
         elif workers == 1:
             previous_threads = int(cv2.getNumThreads())
@@ -1090,6 +1270,8 @@ def write_eye_geometry_run(
         "duration_seconds": duration,
         "rows_per_second": row_count / duration if duration > 0 else None,
         "timings": timings,
+        # Report only: execution-resource facts, not stored in the run.
+        "parallelism": {**parallelism, "gpu_shared_mode": gpu_shared_mode},
         **params,
     }
 
@@ -1105,6 +1287,7 @@ def _write_scope_parallel(
     native_threads: int,
     writer: _OrderedBlockWriter,
     timings: dict[str, float],
+    gpu_decoders: bool = False,
 ) -> list[str]:
     """Read and measure each digest scope in its own worker; write in row order.
 
@@ -1113,8 +1296,18 @@ def _write_scope_parallel(
     row order and at most ``2 x processes`` are submitted or held unmerged
     at once; outcomes are merged (``adopt_scope_outcome``) and written in
     scope order.  The first failure raises; scopes not yet started are
-    cancelled.
+    cancelled.  A worker failing with an unavailable-CUDA-device error, or
+    (with ``gpu_decoders``: each worker opens a GPU decoder) a worker process
+    that dies, is re-raised as :class:`EyeGeometryProducerError` naming the
+    likely cause (a GPU not in the shared compute mode) and its remedies, the
+    original exception chained.
     """
+
+    gpu_hint = (
+        " Likely cause: the GPU is not in the Default (shared) compute mode, so only one "
+        "worker process could open a decoder on it (CUDA_ERROR_DEVICE_UNAVAILABLE). "
+        + _GPU_SHARED_MODE_REMEDIES
+    )
 
     spec = provider.scope_worker_spec()
     scopes = tuple(spec["scopes"])
@@ -1154,8 +1347,15 @@ def _write_scope_parallel(
                 except BrokenProcessPool as exc:
                     raise EyeGeometryProducerError(
                         f"A pixel worker process died while digest scope {index} was in flight; "
-                        "no scope it held was verified."
+                        "no scope it held was verified." + (gpu_hint if gpu_decoders else "")
                     ) from exc
+                except Exception as exc:
+                    if _looks_like_cuda_device_unavailable(exc):
+                        raise EyeGeometryProducerError(
+                            f"A pixel worker could not use the GPU while reading digest scope {index} "
+                            f"({type(exc).__name__}: {exc})." + gpu_hint
+                        ) from exc
+                    raise
             while next_merge in ready:
                 outcome = ready.pop(next_merge)
                 scope = scopes[next_merge]
@@ -1224,12 +1424,15 @@ def _plan(
     compute_rows: int = DEFAULT_COMPUTE_ROWS,
     workers: int = 1,
     pixel_reader_options: Mapping[str, Any] | None = None,
+    gpu_compute_mode_probe: Any = None,
 ) -> tuple[dict[str, Any], ResolvedEyeGeometrySource]:
     """Resolve and estimate.  With ``pixel_reader_options`` (the default reader
     provider), also open the verified pixel reader from metadata (no pixels,
     no cache payload hash; whether each cache manifest records a payload
     SHA-256 is read, so plan and apply agree) and refuse a run with any
-    unservable row."""
+    unservable row.  ``plan["parallelism"]["gpu_shared_mode"]`` reports
+    whether per-scope workers need a shared-mode GPU, what
+    ``gpu_compute_mode_probe`` observed and the decision apply will take."""
 
     source_path = Path(source_zarr_path).expanduser().resolve()
     if output_zarr_path is None:
@@ -1296,6 +1499,14 @@ def _plan(
                 "Custom pixel provider: apply reads per digest scope only if the provider offers "
                 "scope_worker_spec; otherwise the driver reads and workers only measure."
             ),
+            "gpu_shared_mode": {
+                "requirement": "Default (shared) GPU compute mode for per-scope decoders",
+                "required": None,
+                "decision": "evaluated_at_apply",
+                "reason": "The pixel read mode of a custom provider is known only at apply.",
+                "observation": None,
+                "message": None,
+            },
         }
     if pixel_reader_options is not None:
         reader = open_eye_geometry_pixel_reader(
@@ -1330,7 +1541,13 @@ def _plan(
             plan["pixel_source"]["largest_digest_scope_rows"] = max(
                 int(scope["row_stop"]) - int(scope["row_start"]) for scope in description["scopes"]
             )
-            plan["parallelism"] = _pixel_read_parallelism(int(workers), len(description["scopes"]), True)
+            parallelism = _pixel_read_parallelism(int(workers), len(description["scopes"]), True)
+            # Reported, not refused, here: apply refuses (before creating any
+            # output) when the decision is "refuse".
+            parallelism["gpu_shared_mode"] = _gpu_shared_mode_preflight(
+                parallelism, description["decode_backend"], gpu_compute_mode_probe
+            )
+            plan["parallelism"] = parallelism
             plan["pixels_verifiable"] = description["unverified_reason"] is None
             if reader.row_count != source.row_count or tuple(reader.roi_shape) != tuple(source.roi_shape_hw):
                 raise EyeGeometryProducerError("The pixel reader's rows or ROI shape differ from the refined run's.")
@@ -1399,6 +1616,7 @@ def apply_eye_geometry_run(
     workers: int = 1,
     native_threads: int = 1,
     command: str | None = None,
+    gpu_compute_mode_probe: Any = None,
 ) -> dict[str, Any]:
     """Plan, then write the run into a standalone output store.
 
@@ -1408,7 +1626,17 @@ def apply_eye_geometry_run(
     built before the output store is opened, so a refusal writes nothing.
     Publish the validated run into the recording with
     :func:`import_eye_geometry_run`.
+
+    Pre-flight: when per-scope workers would each open a GPU decoder
+    (``digest_scope_workers`` with a GPU decode backend) and
+    ``gpu_compute_mode_probe`` (default :func:`probe_gpu_compute_mode`, run
+    at most once per apply) reports a GPU not in the Default (shared)
+    compute mode, apply refuses before the output store is opened.  An
+    unknown mode proceeds; the observation is in the report's
+    ``parallelism.gpu_shared_mode``.
     """
+
+    probe = _memoized_gpu_probe(gpu_compute_mode_probe)
 
     if pixel_provider_factory is not None and pixel_reader_options is not None:
         raise EyeGeometryProducerError("pixel_reader_options apply only to the default reader provider.")
@@ -1428,9 +1656,18 @@ def apply_eye_geometry_run(
         compute_rows=compute_rows,
         workers=workers,
         pixel_reader_options=options,
+        gpu_compute_mode_probe=probe,
     )
     provider = pixel_provider_factory(_provider_context(source))
     try:
+        ranges = require_comparison_row_ranges(
+            _require_provider(provider).comparison_row_ranges(), row_count=int(source.row_count)
+        )
+        parallelism = _provider_parallelism(provider, workers, len(ranges))
+        gpu_shared_mode = _gpu_shared_mode_preflight(parallelism, _provider_decode_backend(provider), probe)
+        plan["parallelism"] = {**plan.get("parallelism", {}), **parallelism, "gpu_shared_mode": gpu_shared_mode}
+        if gpu_shared_mode["decision"] == "refuse":
+            raise EyeGeometryProducerError(gpu_shared_mode["message"])
         output_root = open_zarr_root(Path(plan["output_archive"]), mode="a")
         summary = write_eye_geometry_run(
             source,
@@ -1443,6 +1680,7 @@ def apply_eye_geometry_run(
             native_threads=native_threads,
             command=command,
             output_zarr_path=plan["output_archive"],
+            gpu_compute_mode_probe=probe,
         )
     finally:
         close = getattr(provider, "close", None)
@@ -2005,7 +2243,10 @@ def _build_parser() -> argparse.ArgumentParser:
             help=(
                 "Worker processes.  With the default reader and several digest scopes (one per "
                 "clip) each worker reads whole scopes with its own GPU decoder; a single scope "
-                "is read serially by the driver and workers only measure."
+                "is read serially by the driver and workers only measure.  Per-scope GPU "
+                "decoders need the GPU in the Default (shared) compute mode (LSF: "
+                f"bsub {SHARED_GPU_LSF_REQUEST}); apply refuses on a GPU observed in another "
+                "mode, so use --workers 1 there."
             ),
         )
         sub.add_argument(
