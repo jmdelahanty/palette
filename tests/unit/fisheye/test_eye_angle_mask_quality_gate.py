@@ -413,7 +413,10 @@ def build_gated_v6_source(
     return source, members
 
 
-def build_gated_v7_source(tmp_path: Path, monkeypatch):
+def build_gated_v7_source(tmp_path: Path, monkeypatch, *, record_pixel_digest: bool = True):
+    """``record_pixel_digest=False`` makes the eye-geometry run a
+    ``pixels_unverified_candidate`` (its mask run recorded no pixel digest)."""
+
     source = tmp_path / "source.zarr"
     _build_v6_base(monkeypatch, source, FRAMES)
     tv7.install_published_evidence_seam(monkeypatch)
@@ -434,7 +437,7 @@ def build_gated_v7_source(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(tv7, "_publish_refined_run", publish_then_install)
     root = zarr.open_group(str(source), mode="a", use_consolidated=False)
-    tv7.write_eye_geometry_run(root, rows=ROWS)
+    tv7.write_eye_geometry_run(root, rows=ROWS, record_pixel_digest=record_pixel_digest)
     raw_group = root.require_group(f"subject_mask_runs/{RAW_RUN}")
     raw_group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(members.raw.manifest)
     zarr.consolidate_metadata(str(source))
@@ -697,6 +700,121 @@ def test_gated_v7_direct_run(tmp_path, monkeypatch, backend) -> None:
         eye_writer.EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE,
         eye_writer.EYE_ANGLE_MASK_QUALITY_SEALED_BY_EYE_GEOMETRY,
     ]
+    # Verified eye-geometry pixels are admitted by default, and the gated
+    # algorithm contract carries the v7 pixel admission exactly as the
+    # ungated one does, beside the gate block; the persisted-contract rebuild
+    # reproduces both.
+    contract = attrs["eye_angle_algorithm_contract"]
+    pixels = contract["ellipse_input"]["eye_geometry_pixels"]
+    assert pixels == dict(plain.attrs)["eye_angle_algorithm_contract"]["ellipse_input"][
+        "eye_geometry_pixels"
+    ]
+    assert pixels["pixels_verified"] is True
+    assert pixels["pixels_verified_required"] is True
+    assert pixels["allow_unverified_eye_geometry_pixels"] is False
+    assert "mask_quality_gate" in contract
+    assert eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs) == contract
+
+
+UNVERIFIED_FLAG = eye_writer.EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG
+UNVERIFIED_MESSAGE = (
+    r"'pixels_unverified_candidate' eye-geometry run.*--allow-unverified-eye-geometry-pixels"
+)
+
+
+def test_gated_v7_unverified_pixels_refused_by_default_and_admitted_by_opt_in(
+    tmp_path, monkeypatch
+) -> None:
+    """The gate neither bypasses nor replaces the v7 pixel admission: a gated
+    v7 run over an unverified-pixel eye-geometry run is refused unless the
+    opt-in is given, in the direct writer and the materializer, and the opt-in
+    reaches the gated path and is recorded beside the gate block."""
+
+    source, members = build_gated_v7_source(tmp_path, monkeypatch, record_pixel_digest=False)
+    zarr.consolidate_metadata(str(source))
+    # Direct writer, gated, no opt-in: refused before anything is written.
+    with pytest.raises(ValueError, match=UNVERIFIED_MESSAGE):
+        run_writer(source, "eye_gated", V7, *gate_args(members))
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    assert "eye_gated" not in (root.get("analysis/eye_angle_runs") or {})
+    # Materializer plan, gated, no opt-in: refused.
+    with pytest.raises(ValueError, match=UNVERIFIED_MESSAGE):
+        mod.build_eye_angle_materialization_plan(
+            source,
+            scratch_root=tmp_path / "scratch_refused",
+            run_name="eye_gated_m",
+            eye_angle_method_version=V7,
+            mask_quality_run=QUALITY_RUN,
+            mask_quality_store=members.store,
+            eye_geometry_run=tv7.GEOMETRY_RUN,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+
+    expected_pixels = {
+        "pixels_verified": False,
+        "candidate_status": "pixels_unverified_candidate",
+        "pixels_verified_required": False,
+        "allow_unverified_eye_geometry_pixels": True,
+        "rule": (
+            "an eye-geometry run whose crop pixels were not verified against the "
+            "digest mask inference recorded is refused unless "
+            "--allow-unverified-eye-geometry-pixels is given"
+        ),
+    }
+    # Direct writer with the opt-in: admitted, gated and recorded.
+    plain = run_writer(source, "eye_plain", V7, UNVERIFIED_FLAG)
+    gated = run_writer(source, "eye_gated", V7, *gate_args(members), UNVERIFIED_FLAG)
+    _assert_gated_against_ungated(gated, plain, distinct_eye_ellipses=False)
+    attrs = dict(gated.attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    assert attrs["stage_selector_eligible"] is False
+    contract = attrs["eye_angle_algorithm_contract"]
+    assert contract["ellipse_input"]["eye_geometry_pixels"] == expected_pixels
+    assert "mask_quality_gate" in contract
+    assert eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs) == contract
+    admission = attrs["eye_angle_source_contracts"]["ellipse_source"]["admission"]
+    assert admission["allow_unverified_eye_geometry_pixels"] is True
+    assert admission["pixels_verified_required"] is False
+
+    # Materializer with the opt-in: the plan seals it, apply passes it to the
+    # gated writer, and the materialized run equals the direct gated run.
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch_plan",
+        run_name="eye_gated_m",
+        eye_angle_method_version=V7,
+        mask_quality_run=QUALITY_RUN,
+        mask_quality_store=members.store,
+        eye_geometry_run=tv7.GEOMETRY_RUN,
+        allow_unverified_eye_geometry_pixels=True,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    payload = plan.to_receipt_payload()
+    assert payload["allow_unverified_eye_geometry_pixels"] is True
+    assert payload["mask_quality_run"] == QUALITY_RUN
+    assert plan.staged_input_integrity_receipt["schema_version"] == 5
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+    result = _materialize(
+        source, tmp_path, V7, members, allow_unverified_eye_geometry_pixels=True
+    )
+    assert result["status"] == "complete"
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    materialized = root["analysis/eye_angle_runs/eye_gated_m"]
+    m_attrs = dict(materialized.attrs)
+    assert m_attrs["stage_selector_eligible"] is False
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(m_attrs) == ()
+    assert m_attrs["eye_angle_algorithm_contract"]["ellipse_input"][
+        "eye_geometry_pixels"
+    ] == expected_pixels
+    assert m_attrs["eye_angle_algorithm_contract"]["mask_quality_gate"] == (
+        contract["mask_quality_gate"]
+    )
+    assert m_attrs["eye_angle_source_contracts"]["mask_quality"] == (
+        attrs["eye_angle_source_contracts"]["mask_quality"]
+    )
+    m_out, g_out = _decoded(materialized), _decoded(gated)
+    for name, values in g_out.items():
+        np.testing.assert_array_equal(m_out[name], values, err_msg=name)
 
 
 _COPY_BACKENDS = [
@@ -1599,6 +1717,13 @@ CONNECTIVITY_FLAG = 8192
 E2E_FUSED = 7  # one blob cut by a line into eye_left and eye_right (mid-chunk)
 E2E_EMPTY_LEFT = 3  # eye_left stored empty (chunk start)
 E2E_QUALITY_RUN = "quality_conn_e2e_001"
+E2E_PRODUCING_COMMIT = "c0ffee" + "0" * 34
+E2E_PRODUCER_IDENTITY = {
+    "git_sha": E2E_PRODUCING_COMMIT,
+    "git_short_sha": E2E_PRODUCING_COMMIT[:7],
+    "git_dirty": False,
+    "code_identity_source": "git",
+}
 
 
 def _e2e_masks() -> np.ndarray:
@@ -1638,24 +1763,36 @@ def build_e2e_source(tmp_path: Path, monkeypatch, method: str):
     tv7.install_published_evidence_seam(monkeypatch)
     scratch = tmp_path / "scratch_quality"
     scratch.mkdir()
-    status = driver.main(
-        [
-            "apply",
-            "--analysis-zarr",
-            str(source),
-            "--refined-run",
-            REFINED_RUN,
-            "--quality-recipe",
-            CONNECTIVITY_ID,
-            "--output-run",
-            E2E_QUALITY_RUN,
-            "--output-root",
-            str(tmp_path / "shadow"),
-            "--scratch-root",
-            str(scratch),
-            "--json",
-        ]
-    )
+    # The driver refuses a dirty producing tree and records the producing
+    # commit; pin a clean identity for the driver call only (as the driver's
+    # own tests do), so this test does not depend on the state of the
+    # checkout that runs it.  The eye-angle writers below are not patched.
+    from fisheye.shared import run_provenance
+
+    def clean_identity(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return dict(E2E_PRODUCER_IDENTITY)
+
+    with monkeypatch.context() as pinned:
+        pinned.setattr(driver, "git_identity", clean_identity)
+        pinned.setattr(run_provenance, "git_identity", clean_identity)
+        status = driver.main(
+            [
+                "apply",
+                "--analysis-zarr",
+                str(source),
+                "--refined-run",
+                REFINED_RUN,
+                "--quality-recipe",
+                CONNECTIVITY_ID,
+                "--output-run",
+                E2E_QUALITY_RUN,
+                "--output-root",
+                str(tmp_path / "shadow"),
+                "--scratch-root",
+                str(scratch),
+                "--json",
+            ]
+        )
     assert status == 0
     store = tmp_path / "shadow" / f"{E2E_QUALITY_RUN}.zarr"
     if method == V7:
@@ -1701,6 +1838,13 @@ def test_end_to_end_connectivity_quality_from_the_real_driver(
     assert not usable[E2E_EMPTY_LEFT, 1] and usable[E2E_EMPTY_LEFT, 2]
     others = [row for row in range(ROWS) if row not in (E2E_FUSED, E2E_EMPTY_LEFT)]
     assert usable[others][:, [1, 2]].all()
+    # The driver's run carries its producing-code binding (run_provenance),
+    # and the gate below admits such a run.
+    from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+
+    producer = driver.quality_run_producer(quality)
+    assert producer["producing_commit"] == E2E_PRODUCING_COMMIT
+    assert producer["producing_commit_dirty"] is False
 
     store_before = _file_digests(store)
     zarr.consolidate_metadata(str(source))
@@ -1805,6 +1949,41 @@ def test_end_to_end_connectivity_quality_from_the_real_driver(
     # (patched only after the run, never on its admission path).
     monkeypatch.setattr(eye_writer, "EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES", frozenset())
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs)
+
+
+def test_driver_run_provenance_is_bound_through_the_quality_manifest(
+    tmp_path, monkeypatch
+) -> None:
+    """The verdict record carries no producing-code fields of its own; the
+    driver's run_provenance attribute is bound through the quality manifest
+    (its metadata declarations), which the admission validates.  A copy of
+    the driver's store is admitted; the same copy with run_provenance edited
+    (direct and consolidated metadata both rewritten) is refused."""
+
+    source, store = build_e2e_source(tmp_path, monkeypatch, V6)
+    zarr.consolidate_metadata(str(source))
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    copied = tmp_path / "copied" / store.name
+    shutil.copytree(store, copied)
+    record = build_subject_mask_quality_eye_verdict_record(
+        root, E2E_QUALITY_RUN, quality_store=copied
+    )
+    assert record["quality_store"] == str(copied.resolve())
+    run = zarr.open_group(
+        str(copied / "subject_mask_quality_runs" / E2E_QUALITY_RUN),
+        mode="a",
+        use_consolidated=False,
+    )
+    provenance = copy.deepcopy(dict(run.attrs["run_provenance"]))
+    provenance["git_sha"] = "d" * 40
+    run.attrs["run_provenance"] = provenance
+    zarr.consolidate_metadata(str(copied))
+    with pytest.raises(
+        ValueError, match="fails publication validation.*metadata digest mismatch"
+    ):
+        build_subject_mask_quality_eye_verdict_record(
+            root, E2E_QUALITY_RUN, quality_store=copied
+        )
 
 
 @pytest.mark.parametrize("copy_backend", _COPY_BACKENDS)
