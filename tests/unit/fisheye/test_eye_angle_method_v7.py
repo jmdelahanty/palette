@@ -1095,3 +1095,244 @@ def test_full_payload_source_audit_replays_the_planned_method(tmp_path, monkeypa
     for plan in (v7_plan, v6_plan):
         audit = mod.audit_eye_angle_source_revision_full_payload(plan)
         assert audit["status"] == "current", audit["errors"]
+
+
+# ---------------------------------------------------------------------------
+# (g) Flat source attrs: on v7 they name the eye-geometry run that supplied the
+# ellipses; v5/v6 keep naming the subject-shape run.  Readers and the runtime
+# verifier refuse the pre-release v7 form (flat attrs naming subject shape).
+# ---------------------------------------------------------------------------
+
+_FLAT_SOURCE_ATTRS = (
+    "source_eye_geometry_stage",
+    "source_eye_geometry_run",
+    "source_geometry_kind",
+    "source_subject_shape_run",
+    "source_refined_eye_run",
+    "source_refined_subject_masks_run",
+)
+
+
+def _materialize_v7(tmp_path: Path, monkeypatch, *, run_name: str = "eye_v7") -> Path:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    result = tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch",
+        run_name=run_name,
+        eye_angle_method_version=V7,
+        eye_geometry_run=GEOMETRY_RUN,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert result["status"] == "complete"
+    return source
+
+
+def _old_form(attrs: dict[str, Any]) -> dict[str, Any]:
+    """The pre-release v7 flat attrs: the subject-shape run as the source."""
+
+    return {
+        **attrs,
+        "source_eye_geometry_stage": "analysis/subject_shape_runs",
+        "source_eye_geometry_run": "shape_1",
+        "source_geometry_kind": "subject_shape_eye_geometry",
+    }
+
+
+def test_v7_flat_source_attrs_name_the_eye_geometry_run(tmp_path, monkeypatch) -> None:
+    from fisheye.shared.run_lineage_fingerprint import (
+        build_best_effort_run_lineage_payload,
+    )
+
+    source = _materialize_v7(tmp_path, monkeypatch)
+    run = _open(source)["analysis/eye_angle_runs/eye_v7"]
+    attrs = dict(run.attrs)
+    assert {name: attrs[name] for name in _FLAT_SOURCE_ATTRS} == {
+        "source_eye_geometry_stage": "analysis/eye_geometry_runs",
+        "source_eye_geometry_run": GEOMETRY_RUN,
+        "source_geometry_kind": "eye_geometry_run_eye_geometry",
+        "source_subject_shape_run": "shape_1",
+        "source_refined_eye_run": None,
+        "source_refined_subject_masks_run": attrs["eye_angle_source_contracts"][
+            "eye_geometry"
+        ]["source_refined_subject_masks_run"],
+    }
+    assert eye_writer.EYE_ANGLE_V7_SOURCE_GEOMETRY_KIND == "eye_geometry_run_eye_geometry"
+    assert eye_writer.v7_ellipse_eye_geometry_run_from_attrs(attrs) == GEOMETRY_RUN
+    # The sealed contract records are unchanged in shape: eye_geometry is the
+    # subject-shape supplier, ellipse_source the eye-geometry run.
+    contracts = attrs["eye_angle_source_contracts"]
+    assert contracts["eye_geometry"]["run_name"] == "shape_1"
+    assert contracts["eye_geometry"]["geometry_kind"] == "subject_shape_eye_geometry"
+    assert contracts["ellipse_source"]["run_name"] == GEOMETRY_RUN
+    # Provenance arguments and the manifest input ids are deliberately unchanged.
+    assert attrs["provenance"]["arguments"]["eye_geometry_run"] == "shape_1"
+    assert attrs["provenance"]["arguments"]["ellipse_eye_geometry_run"] == GEOMETRY_RUN
+    # The best-effort lineage source refs now carry the true ellipse source.
+    refs = build_best_effort_run_lineage_payload("eye_angle_run", run)["source_refs"]
+    assert refs["source_eye_geometry_run"] == GEOMETRY_RUN
+    assert refs["source_subject_shape_run"] == "shape_1"
+
+
+def test_v7_direct_writer_flat_source_attrs_match_the_materializer(
+    tmp_path, monkeypatch
+) -> None:
+    source = _materialize_v7(tmp_path, monkeypatch)
+    args = eye_writer.build_parser().parse_args(
+        [
+            str(source), "--subject-shape-run", "shape_1", "--keypoint-run", "kp_raw_1",
+            "--run-name", "eye_direct", "--fps", "100", "--chunk-size", "3",
+            "--smoothing-window", "3", "--quiet", "--eye-angle-method-version", V7,
+            "--eye-geometry-run", GEOMETRY_RUN,
+        ]
+    )
+    eye_writer.run(args)
+    parent = _open(source)["analysis/eye_angle_runs"]
+    direct = dict(parent["eye_direct"].attrs)
+    materialized = dict(parent["eye_v7"].attrs)
+    assert {name: direct[name] for name in _FLAT_SOURCE_ATTRS} == {
+        name: materialized[name] for name in _FLAT_SOURCE_ATTRS
+    }
+    assert direct["source_eye_geometry_run"] == GEOMETRY_RUN
+
+
+def test_v6_flat_source_attrs_still_name_the_subject_shape_run(tmp_path, monkeypatch) -> None:
+    """v6 (and v5, same branch) write the flat attrs exactly as before v7."""
+
+    from fisheye.shared.run_lineage_fingerprint import (
+        build_best_effort_run_lineage_payload,
+    )
+
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    monkeypatch.setattr(mod, "emit_eye_angle_stage_completion", lambda *a, **k: True)
+    for version, run_name in ((V6, "eye_v6"), (V5, "eye_v5")):
+        result = tm._apply_receipt_bound_eye_angles(
+            source,
+            scratch_root=tmp_path / f"scratch_{run_name}",
+            run_name=run_name,
+            eye_angle_method_version=version,
+            copy_backend="python",
+            apply=True,
+            check_capacity=False,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+        assert result["status"] == "complete"
+        run = _open(source)[f"analysis/eye_angle_runs/{run_name}"]
+        attrs = dict(run.attrs)
+        geometry = attrs["eye_angle_source_contracts"]["eye_geometry"]
+        # The pre-change expressions: the subject-shape source names itself.
+        expected = {
+            "source_eye_geometry_stage": geometry["stage_group"],
+            "source_eye_geometry_run": geometry["run_name"],
+            "source_geometry_kind": geometry["geometry_kind"],
+            "source_subject_shape_run": geometry["source_subject_shape_run"],
+        }
+        assert {name: attrs[name] for name in expected} == expected
+        assert expected == {
+            "source_eye_geometry_stage": "analysis/subject_shape_runs",
+            "source_eye_geometry_run": "shape_1",
+            "source_geometry_kind": "subject_shape_eye_geometry",
+            "source_subject_shape_run": "shape_1",
+        }
+        refs = build_best_effort_run_lineage_payload("eye_angle_run", run)["source_refs"]
+        assert {name: refs[name] for name in expected} == expected
+        with pytest.raises(ValueError, match="Only eye_angle_analysis.v7"):
+            eye_writer.v7_ellipse_eye_geometry_run_from_attrs(attrs)
+
+
+def _rewrite_run_attrs(source: Path, run_name: str, updates: dict[str, Any]) -> None:
+    root = _open(source, "a")
+    root[f"analysis/eye_angle_runs/{run_name}"].attrs.update(updates)
+    zarr.consolidate_metadata(str(source))
+
+
+def _verify_v7(source: Path, subject_shape: str = "shape_1"):
+    from fisheye.analysis_workflows.execution_profiles import (
+        SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    from fisheye.analysis_workflows.runtime_verification import (
+        verify_persisted_stage_output,
+    )
+
+    return verify_persisted_stage_output(
+        source,
+        "eye_angles",
+        requested_run="eye_v7",
+        dependency_runs={"subject_shape": subject_shape},
+        execution_profile_id=SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+
+
+def test_runtime_verifier_binds_v7_flat_attrs_to_the_eye_geometry_run(
+    tmp_path, monkeypatch
+) -> None:
+    source = _materialize_v7(tmp_path, monkeypatch)
+    accepted = _verify_v7(source)
+    assert accepted.available is True, accepted.reason
+
+    wrong_shape = _verify_v7(source, subject_shape="another_shape")
+    assert wrong_shape.available is False
+    assert "planned subject-shape authority" in (wrong_shape.reason or "")
+
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    _rewrite_run_attrs(source, "eye_v7", _old_form(attrs))
+    old_form = _verify_v7(source)
+    assert old_form.available is False
+    assert "pre-release eye_angle_analysis.v7 attribute form" in (old_form.reason or "")
+    assert "re-made" in (old_form.reason or "")
+
+    _rewrite_run_attrs(
+        source,
+        "eye_v7",
+        {
+            "source_eye_geometry_stage": "analysis/eye_geometry_runs",
+            "source_eye_geometry_run": "eye_geometry_2026-12-21_99-99-99",
+            "source_geometry_kind": "eye_geometry_run_eye_geometry",
+        },
+    )
+    other_run = _verify_v7(source)
+    assert other_run.available is False
+    assert "do not name its sealed eye-geometry run" in (other_run.reason or "")
+
+    # The subject-shape run in the eye-geometry attrs with a correct stage is
+    # still refused (it is not the sealed eye-geometry run).
+    _rewrite_run_attrs(
+        source, "eye_v7", {"source_eye_geometry_run": "shape_1"}
+    )
+    shape_in_geometry_attr = _verify_v7(source)
+    assert shape_in_geometry_attr.available is False
+
+    _rewrite_run_attrs(
+        source,
+        "eye_v7",
+        {name: attrs[name] for name in _FLAT_SOURCE_ATTRS},
+    )
+    assert _verify_v7(source).available is True
+
+
+def test_overlay_and_gaze_review_refuse_v7_without_falling_back(tmp_path, monkeypatch) -> None:
+    from fisheye.analysis import gaze_convention_validation as gaze
+    from fisheye.visualization import visualize_eye_angle_overlays as overlays
+
+    source = _materialize_v7(tmp_path, monkeypatch)
+    root = _open(source)
+    attrs = dict(root["analysis/eye_angle_runs/eye_v7"].attrs)
+
+    with pytest.raises(RuntimeError, match="overlays are not supported") as excinfo:
+        overlays._resolve_eye_angle_geometry_source(root, run_attrs=attrs)
+    assert GEOMETRY_RUN in str(excinfo.value)
+    with pytest.raises(ValueError, match="review overlays are not supported"):
+        gaze._resolve_review_geometry(root, attrs, allow_ineligible_candidate=True)
+
+    old = _old_form(attrs)
+    with pytest.raises(ValueError, match="pre-release eye_angle_analysis.v7 attribute form"):
+        overlays._resolve_eye_angle_geometry_source(root, run_attrs=old)
+    with pytest.raises(ValueError, match="pre-release eye_angle_analysis.v7 attribute form"):
+        gaze._resolve_review_geometry(root, old, allow_ineligible_candidate=True)
+
+    # v6/v5 attrs pass the v7 guard untouched.
+    assert overlays._refuse_v7_overlay(dict(attrs, method_version=V6)) is None
