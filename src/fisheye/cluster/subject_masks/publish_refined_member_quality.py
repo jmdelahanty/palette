@@ -123,6 +123,10 @@ from fisheye.shared.zarr_run_completion import (
 REPORT_SCHEMA_ID = "palette.subject_mask_quality.refined_member_driver_report"
 REPORT_SCHEMA_VERSION = 1
 CREATED_BY = "publish_refined_member_quality"
+# Bound on each git call that reads the producing-code identity. The default
+# 2 s is too short for a first ``git status`` on a cold /groups worktree
+# (measured 2.0-2.3 s), and the driver refuses without a known identity.
+PRODUCING_CODE_GIT_TIMEOUT_SECONDS = 60.0
 REFINED_FAMILY = "refined_subject_masks_runs"
 QUALITY_FAMILY = "subject_mask_quality_runs"
 QUALITY_SOURCE_PATHS = (
@@ -570,17 +574,31 @@ def _active_authority_refined_run(recording: Path) -> str | None:
     return str(run_id) if run_id else None
 
 
+def _require_known_producing_code(identity: Mapping[str, Any]) -> tuple[str, bool]:
+    """The identity's commit and dirty flag, or a refusal that says why not."""
+
+    sha = identity.get("git_sha")
+    dirty = identity.get("git_dirty")
+    if isinstance(sha, str) and len(sha) == 40 and type(dirty) is bool:
+        return sha, dirty
+    reasons = [
+        f"{key}: {identity[key]}"
+        for key in ("git_unavailable_reason", "git_dirty_unavailable_reason")
+        if identity.get(key)
+    ]
+    raise _refuse(
+        "The producing commit and its dirty state must be known to publish a "
+        f"quality run (commit {sha!r}, dirty {dirty!r}; "
+        + ("; ".join(reasons) if reasons else "git reported no reason")
+        + f"; each git call is bounded by {PRODUCING_CODE_GIT_TIMEOUT_SECONDS:g} s)."
+    )
+
+
 def _producing_code_identity() -> tuple[str, bool, str | None]:
     """The commit and dirty state of the code running this driver."""
 
-    identity = git_identity()
-    sha = identity.get("git_sha")
-    dirty = identity.get("git_dirty")
-    if not isinstance(sha, str) or len(sha) != 40 or type(dirty) is not bool:
-        raise _refuse(
-            "The producing commit and its dirty state must be known to publish a "
-            "quality run."
-        )
+    identity = git_identity(git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS)
+    sha, dirty = _require_known_producing_code(identity)
     source = identity.get("code_identity_source")
     return sha, dirty, (str(source) if source is not None else None)
 
@@ -631,7 +649,16 @@ def _environment_record() -> dict[str, Any]:
 def build_quality_run_provenance(
     plan: "RefinedMemberQualityPlan", *, command: str | None = None
 ) -> dict[str, Any]:
-    """The ``run_provenance`` record sealed into the driver's quality run."""
+    """The ``run_provenance`` record sealed into the driver's quality run.
+
+    The record reads the producing-code identity again (same git bound as the
+    plan) and refuses unless its commit and dirty flag equal those the plan
+    recorded. ``apply`` builds its plan in the same process immediately before
+    this call, so both reads happen at the start of ``apply``, before any
+    quality is computed: the check guards against the two reads disagreeing.
+    It does not compare against a separate earlier ``plan`` invocation, and it
+    does not detect a change to the checkout while the run is being computed.
+    """
 
     profile = plan.recipe.profile(plan.policy)
     provenance = build_writer_run_provenance(
@@ -658,7 +685,11 @@ def build_quality_run_provenance(
                 "manifest_payload_digest": plan.source_manifest.get("payload_digest"),
             }
         ],
+        git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
     )
+    _require_known_producing_code(provenance)
+    # The plan's commit and dirty flag against the identity just read (both
+    # at apply start; see the docstring), not against an earlier plan run.
     if (
         provenance.get("git_sha") != plan.producing_commit
         or provenance.get("git_dirty") is not plan.producing_commit_dirty

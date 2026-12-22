@@ -710,6 +710,67 @@ def _publish_connectivity_quality(tmp_path: Path, refined, **kwargs):
     )
 
 
+def test_publisher_adopts_only_partitions_made_with_its_connectivity_policy(
+    tmp_path: Path,
+) -> None:
+    """The publisher's own non-default policy-equality check (not the assembly
+    validator, which accepts this recipe's default-policy assembly) refuses a
+    publication whose connectivity policy differs from the partitions'."""
+
+    fixture = rb._worker_fixture()  # noqa: SLF001
+    receipt = rb._partition(fixture, tmp_path / "partition", recipe=CONN_ID)  # noqa: SLF001
+    assembly = build_subject_mask_quality_partition_assembly(
+        [receipt],
+        n_rois=4,
+        producer_commit="c" * 40,
+        source_producer_evidence=rb._evidence([fixture], raw=False),  # noqa: SLF001
+    )
+    # The assembly passes the validator the publisher calls first.
+    validate_subject_mask_quality_partition_assembly(
+        assembly, n_rois=4, quality_recipe=CONN_RECIPE
+    )
+    arrays = dict(load_subject_mask_quality_partition_arrays(tmp_path / "partition"))
+    refined = rb._publish_refined(tmp_path / "recordings")  # noqa: SLF001
+    refined_run = rb._open_run(refined, "refined_subject_masks_runs")  # noqa: SLF001
+    changed = SubjectV1LrEyePairConnectivityQualityPolicy(
+        base_policy=SubjectV1LrObservationQualityPolicy(
+            maximum_outside_body_fraction=0.01
+        )
+    )
+    assert subject_mask_quality_recipe_for_policy(changed) is CONN_RECIPE
+
+    def publish(policy: Any, name: str):
+        root = tmp_path / name
+        return publish_selector_ineligible_subject_mask_quality_snapshot(
+            {path: refined_run[path] for path in rb._SOURCE_PATHS},  # noqa: SLF001
+            n_frames=4,
+            components=_components(),
+            source=rb._refined_quality_source(refined),  # noqa: SLF001
+            source_manifest=refined.manifest,
+            destination=root / f"{name}.zarr",
+            run_id=name,
+            shadow_root=root,
+            policy=policy,
+            source_compute_block_bytes=4 * H * W,
+            created_by="pytest",
+            precomputed_arrays=arrays,
+            worker_assembly=assembly,
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "^Quality partitions were not made with this publication's recipe "
+            "policy: subject-mask quality worker assembly policy differs from the "
+            "publication policy$"
+        ),
+    ):
+        publish(changed, "quality_changed")
+    assert not (tmp_path / "quality_changed").exists()
+    published = publish(SubjectV1LrEyePairConnectivityQualityPolicy(), "quality_same")
+    assert validate_subject_mask_quality_run_manifest(published.manifest) == ()
+
+
 def test_inline_publication_round_trips_through_manifest_v2(tmp_path: Path) -> None:
     refined = rb._publish_refined(tmp_path)  # noqa: SLF001
     quality = _publish_connectivity_quality(tmp_path, refined)

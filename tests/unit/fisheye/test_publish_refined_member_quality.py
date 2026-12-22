@@ -23,6 +23,7 @@ import zarr
 
 from fisheye.cluster.subject_masks import activate_recording_bundle as activation
 from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+from fisheye.shared.run_provenance import git_identity as REAL_GIT_IDENTITY
 from fisheye.shared.zarr.benchmark_runtime import sha256_array
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
@@ -831,6 +832,71 @@ def test_unknown_producing_commit_is_refused(
         match="producing commit and its dirty state must be known",
     ):
         driver.plan_refined_member_quality(**_options(recording, tmp_path))
+
+
+def test_producing_code_identity_uses_the_long_git_bound_in_plan_and_apply(
+    recording: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan and the apply-time provenance read both ask git with the 60 s bound."""
+
+    from fisheye.shared import run_provenance
+
+    bounds: list[Any] = []
+
+    def identity(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        bounds.append(kwargs.get("git_timeout_seconds"))
+        return _code_identity(dirty=False)
+
+    monkeypatch.setattr(driver, "git_identity", identity)
+    monkeypatch.setattr(run_provenance, "git_identity", identity)
+    assert driver.PRODUCING_CODE_GIT_TIMEOUT_SECONDS == 60.0
+    options = _options(recording, tmp_path)
+    driver.plan_refined_member_quality(**options)
+    assert bounds == [60.0]
+    driver.apply_refined_member_quality(**options)
+    assert bounds == [60.0, 60.0, 60.0]
+
+
+def test_timed_out_git_status_is_refused_with_its_reason_before_any_output(
+    recording: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from fisheye.shared import run_provenance
+
+    timeouts: list[Any] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        timeouts.append(kwargs.get("timeout"))
+        if command[1] == "status":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        stdout = CLEAN_COMMIT[:9] if "--short" in command else CLEAN_COMMIT
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    # The real ``git_identity`` (not the autouse pin), with git simulated.
+    monkeypatch.setattr(driver, "git_identity", REAL_GIT_IDENTITY)
+    monkeypatch.setattr(run_provenance, "git_identity", REAL_GIT_IDENTITY)
+    monkeypatch.setattr(
+        run_provenance.system_metadata, "image_identity_for", lambda _cwd: None
+    )
+    monkeypatch.setattr(run_provenance.subprocess, "run", fake_run)
+    options = _options(recording, tmp_path)
+    message = (
+        r"^The producing commit and its dirty state must be known to publish a "
+        rf"quality run \(commit '{CLEAN_COMMIT}', dirty None; "
+        r"git_dirty_unavailable_reason: Command .*status.* timed out after 60\.0 "
+        r"seconds; each git call is bounded by 60 s\)\.$"
+    )
+    for call in (driver.plan_refined_member_quality, driver.apply_refined_member_quality):
+        timeouts.clear()
+        with pytest.raises(driver.RefinedMemberQualityRefusal, match=message):
+            call(**options)
+        assert timeouts == [60.0, 60.0, 60.0]
+    assert not Path(options["output_root"]).exists() or not any(
+        Path(options["output_root"]).iterdir()
+    )
+    assert driver.main(_argv("apply", recording, tmp_path)) == 2
+    assert not (tmp_path / "shadow" / "quality_cli_001.zarr").exists()
 
 
 def test_default_publisher_call_writes_no_provenance_attribute(tmp_path: Path) -> None:

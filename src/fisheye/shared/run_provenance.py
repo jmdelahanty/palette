@@ -27,6 +27,8 @@ CODE_IDENTITY_SOURCE_GIT = "git"
 CODE_IDENTITY_SOURCE_IMAGE = "image_identity"
 # `git rev-parse --short HEAD` prints 9 characters in this repository today.
 IMAGE_IDENTITY_SHORT_SHA_LENGTH = 9
+# Default bound on each git call made by ``git_identity``.
+DEFAULT_GIT_TIMEOUT_SECONDS = 2.0
 # Set by the launcher outside the container. Recorded verbatim; this process
 # cannot verify them.
 CONTAINER_DECLARED_ENV_VARS = (
@@ -109,7 +111,12 @@ def _git_command_cwd(cwd: Path | None) -> Path | None:
     return _find_git_root(Path.cwd())
 
 
-def _run_git(args: Sequence[str], *, cwd: Path | None) -> tuple[str | None, str | None]:
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path | None,
+    timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> tuple[str | None, str | None]:
     try:
         completed = subprocess.run(
             ["git", *args],
@@ -117,7 +124,7 @@ def _run_git(args: Sequence[str], *, cwd: Path | None) -> tuple[str | None, str 
             check=False,
             capture_output=True,
             text=True,
-            timeout=2.0,
+            timeout=timeout,
         )
     except Exception as exc:
         return None, str(exc)
@@ -127,7 +134,11 @@ def _run_git(args: Sequence[str], *, cwd: Path | None) -> tuple[str | None, str 
     return completed.stdout.strip(), None
 
 
-def git_identity(*, cwd: Path | None = None) -> dict[str, Any]:
+def git_identity(
+    *,
+    cwd: Path | None = None,
+    git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     """Return the code identity visible to this process.
 
     In a container image (source tree without ``.git`` and an accepted
@@ -140,6 +151,11 @@ def git_identity(*, cwd: Path | None = None) -> dict[str, Any]:
     Everywhere else git answers as before. A source root with ``.git`` never
     reads the identity file, and an explicit ``cwd`` outside the source tree
     asks git about that directory.
+
+    ``git_timeout_seconds`` bounds each git call (default 2 s). A caller that
+    refuses to run without a known identity can pass a longer bound: a first
+    ``git status`` on a cold network-filesystem checkout can exceed 2 s. A call
+    that times out reports ``None`` and its reason, as any other git failure.
     """
 
     identity = system_metadata.image_identity_for(cwd)
@@ -156,9 +172,15 @@ def git_identity(*, cwd: Path | None = None) -> dict[str, Any]:
         return out
 
     git_cwd = _git_command_cwd(cwd)
-    sha, sha_error = _run_git(["rev-parse", "HEAD"], cwd=git_cwd)
-    short, _short_error = _run_git(["rev-parse", "--short", "HEAD"], cwd=git_cwd)
-    status, dirty_error = _run_git(["status", "--porcelain"], cwd=git_cwd)
+    sha, sha_error = _run_git(
+        ["rev-parse", "HEAD"], cwd=git_cwd, timeout=git_timeout_seconds
+    )
+    short, _short_error = _run_git(
+        ["rev-parse", "--short", "HEAD"], cwd=git_cwd, timeout=git_timeout_seconds
+    )
+    status, dirty_error = _run_git(
+        ["status", "--porcelain"], cwd=git_cwd, timeout=git_timeout_seconds
+    )
     dirty = None if status is None else bool(status.strip())
     out = {
         "git_sha": sha,
@@ -364,13 +386,19 @@ def build_run_provenance(
     input_artifacts: Sequence[Mapping[str, Any]] | None = None,
     cwd: Path | None = None,
     include_system_context: bool = True,
+    git_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
+    # Only an explicit bound is passed on, so every existing call reaches
+    # ``git_identity`` exactly as before (and with its default 2 s bound).
+    git_options: dict[str, Any] = (
+        {} if git_timeout_seconds is None else {"git_timeout_seconds": git_timeout_seconds}
+    )
     normalized_params = json_ready(dict(params))
     normalized_input_run_ids = json_ready(dict(input_run_ids or {}))
     normalized_input_artifacts = json_ready(list(input_artifacts or []))
     provenance = {
         "schema": RUN_PROVENANCE_SCHEMA,
-        **git_identity(cwd=cwd),
+        **git_identity(cwd=cwd, **git_options),
         "fisheye_version": fisheye_version(),
         "config_hash": sha256_payload(normalized_params),
         "params": normalized_params,
@@ -398,6 +426,7 @@ def build_writer_run_provenance(
     input_artifacts: Sequence[Mapping[str, Any]] | None = None,
     cwd: Path | None = None,
     include_system_context: bool = False,
+    git_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Build finalization provenance for direct writer paths.
 
@@ -414,6 +443,7 @@ def build_writer_run_provenance(
         input_artifacts=input_artifacts or [],
         cwd=cwd,
         include_system_context=include_system_context,
+        git_timeout_seconds=git_timeout_seconds,
     )
 
 
