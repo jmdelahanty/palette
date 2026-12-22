@@ -81,6 +81,7 @@ from .acquisition_batches import (
     RegistryAcquisitionBatchMixin,
     validate_acquisition_batch_id,
 )
+from .keypoint_quality_skeleton import KEYPOINT_QUALITY_SKELETON_COLUMNS
 from .migration_bodies import RegistryMigrationMixin
 from .migrations import bind_migrations
 from .recording_identity_authority import (
@@ -6051,6 +6052,7 @@ class Registry(
                 "review_notes": "TEXT",
                 "review_policy_id": "TEXT",
                 "review_policy_version": "INTEGER",
+                **KEYPOINT_QUALITY_SKELETON_COLUMNS,
             },
         )
         with self._maybe_transaction():
@@ -6059,11 +6061,9 @@ class Registry(
                 payload = dict(record)
                 payload["dataset_id"] = str(dataset_id)
                 payload.setdefault("quality_updated_utc", _utc_now())
-                payload.setdefault("review_method", None)
-                payload.setdefault("review_notes", None)
-                payload.setdefault("review_policy_id", None)
-                payload.setdefault("review_policy_version", None)
-                payload.setdefault("zarr_mtime_ns", None)
+                for optional in ("review_method", "review_notes", "review_policy_id", "review_policy_version",
+                                 "zarr_mtime_ns", "skeleton_id", "keypoint_count"):
+                    payload.setdefault(optional, None)
                 self.conn.execute(
                     """
                     INSERT INTO keypoint_quality (
@@ -6072,7 +6072,7 @@ class Registry(
                         review_policy_id, review_policy_version, review_timestamp_utc,
                         usable_keypoints, total_keypoints, usable_keypoints_rate,
                         raw_keypoints_success_rate, raw_keypoints_successful,
-                        quality_updated_utc, zarr_mtime_ns
+                        quality_updated_utc, zarr_mtime_ns, skeleton_id, keypoint_count
                     )
                     VALUES (
                         :dataset_id, :refined_run, :refined_created_utc, :source_keypoint_run, :keypoint_method,
@@ -6080,7 +6080,7 @@ class Registry(
                         :review_policy_id, :review_policy_version, :review_timestamp_utc,
                         :usable_keypoints, :total_keypoints, :usable_keypoints_rate,
                         :raw_keypoints_success_rate, :raw_keypoints_successful,
-                        :quality_updated_utc, :zarr_mtime_ns
+                        :quality_updated_utc, :zarr_mtime_ns, :skeleton_id, :keypoint_count
                     );
                     """,
                     payload,

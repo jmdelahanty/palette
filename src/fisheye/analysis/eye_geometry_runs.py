@@ -1,9 +1,13 @@
-"""Producer of ``analysis/eye_geometry_runs/<run>`` (darkness-weighted eye ellipses).
+"""Producer of ``analysis/eye_geometry_runs/<run>`` (moment-equivalent eye ellipses).
 
 For every row of a recording's refined subject-mask run this measures the
-``eye_left`` and ``eye_right`` ellipses with a registered recipe from
-:mod:`fisheye.shared.mask_geometry` (recipe C), from the refined binary eye
-masks and the crop pixels those masks were predicted from.  The persisted
+``eye_left`` and ``eye_right`` moment-equivalent ellipses with a registered
+recipe from :mod:`fisheye.shared.mask_geometry` (recipe C), from the refined
+binary eye masks and the crop pixels those masks were predicted from: the
+ellipse with the same darkness-weighted second-order image moments as the
+mask's pixels (weighted centroid, 4 * sqrt(eigenvalue) axis lengths, principal
+axis angle).  Nothing is fitted to an outline, and the lengths describe the
+spread of the weighted pixels, not the eye's extent.  The persisted
 layout, records and validator belong to
 :mod:`fisheye.shared.eye_geometry_run_contract`; this module only computes and
 writes through that contract's writer sequence.  Runs are selector-ineligible
@@ -2194,8 +2198,9 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python -m fisheye.analysis.eye_geometry_runs",
         description=(
             "Verify pixels, plan, apply (into a standalone store), validate or import "
-            "analysis/eye_geometry_runs/<run> (darkness-weighted eye ellipses from refined "
-            "eye masks and crop pixels). Runs are selector-ineligible candidates."
+            "analysis/eye_geometry_runs/<run> (moment-equivalent eye ellipses: darkness-weighted "
+            "second-order image moments of refined eye-mask pixels, not a fit to the outline). "
+            "Runs are selector-ineligible candidates."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)

@@ -41,6 +41,7 @@ from ...analysis.eye_angle_schema import (
     validate_eye_angle_value_aliases,
     build_eye_angle_array_declarations,
     is_median_filtered_method_version,
+    is_moment_equivalent_ellipse_method_version,
 )
 from ...analysis.eye_angle_storage import (
     EYE_ANGLE_LEGACY_EXPLICIT_STORAGE,
@@ -3293,6 +3294,9 @@ def _validate_eye_angle_run(
                 median_filtered=is_median_filtered_method_version(
                     attrs.get("method_version")
                 ),
+                moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                    attrs.get("method_version")
+                ),
             ),
         )
         errors.extend(
@@ -3507,6 +3511,9 @@ def publish_eye_angle_run(
             n_frames=int(plan.frame_count),
             angle_block_width=int(plan.angle_chunk_columns),
             median_filtered=median_filtered,
+            moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                plan.eye_angle_method_version
+            ),
         )
 
     def validate(path: Path) -> dict[str, Any]:
@@ -4427,6 +4434,11 @@ def materialize_eye_angles(
                         median_filtered=is_median_filtered_method_version(
                             plan.eye_angle_method_version
                         ),
+                        moment_equivalent_ellipses=(
+                            is_moment_equivalent_ellipse_method_version(
+                                plan.eye_angle_method_version
+                            )
+                        ),
                     ),
                     label="Node-local",
                 )
@@ -4665,14 +4677,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "selector-eligible like v5, except that a run from a subject-shape "
             "candidate stays selector-ineligible and never moves latest. "
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} is v6 with ellipses from "
-            "--eye-geometry-run; its runs are always selector-ineligible."
+            "--eye-geometry-run (moment-equivalent ellipses from weighted second "
+            "moments, not fitted); its runs are always selector-ineligible."
         ),
     )
     parser.add_argument(
         "--eye-geometry-run",
         help=(
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only (required there): the "
-            "exact analysis/eye_geometry_runs/<run> supplying the ellipses."
+            "exact analysis/eye_geometry_runs/<run> supplying the moment-equivalent "
+            "ellipses (weighted second moments, not fitted)."
         ),
     )
     parser.add_argument(

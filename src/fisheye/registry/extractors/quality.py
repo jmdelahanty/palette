@@ -10,6 +10,7 @@ import numpy as np
 import zarr
 
 from fisheye.shared.batch_logging import utc_now
+from fisheye.shared.pose_schema import resolve_skeleton_identity_from_attrs
 from fisheye.shared.type_conversions import normalize_attr as _decode_attr
 
 
@@ -112,6 +113,14 @@ def _extract_keypoint_quality_rows(root: zarr.Group, *, zarr_path: Path) -> List
                 or _decode_attr(refined_group.attrs.get("method"))
             )
         )
+        # The skeleton the refined run's own points follow; a refined run can
+        # widen its source run's skeleton (5 points to 10).
+        refined_points = refined_group.get("keypoints_roi")
+        refined_shape = tuple(getattr(refined_points, "shape", ()))
+        keypoint_count = int(refined_shape[1]) if len(refined_shape) >= 2 else None
+        skeleton_id = resolve_skeleton_identity_from_attrs(
+            dict(refined_group.attrs), keypoint_count=keypoint_count
+        ).skeleton_id
         review_status = _coerce_mapping(refined_group.attrs.get("keypoint_review_status"))
         review_state = _decode_attr(review_status.get("state")) if review_status else None
         review_method = _decode_attr(review_status.get("method")) if review_status else None
@@ -188,6 +197,8 @@ def _extract_keypoint_quality_rows(root: zarr.Group, *, zarr_path: Path) -> List
                 ),
                 "source_keypoint_run": source_keypoint_run,
                 "keypoint_method": keypoint_method,
+                "skeleton_id": skeleton_id,
+                "keypoint_count": keypoint_count,
                 "review_state": review_state,
                 "review_method": review_method,
                 "review_intended_use": review_intended_use,

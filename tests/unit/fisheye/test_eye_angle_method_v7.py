@@ -18,7 +18,9 @@ replaced here by a seam that returns the same evidence fields
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +41,9 @@ from fisheye.shared import eye_geometry_source as egs
 from fisheye.shared.eye_geometry_run_contract import (
     DECODE_BACKEND_CALLER_ARRAYS,
     EYE_GEOMETRY_COMPONENT_ORDER,
+    EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
+    EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT,
     UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
     build_coordinates_binding,
     build_eye_geometry_execution_record,
@@ -68,6 +72,7 @@ from fisheye.shared.zarr.subject_mask_core_publication import (
 from tests.unit.fisheye import test_eye_angle_materializer as tm
 from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 from tests.unit.fisheye.eye_geometry_run_fixture import (
+    PRE_RELEASE_ELLIPSE_DESCRIPTOR,
     _synthetic_eye_rows,
     restamp_record,
     write_fixture_mask_rows,
@@ -421,8 +426,15 @@ def test_v7_plan_seals_eye_geometry_authority_contract_and_receipt_v3(
     assert contract["candidate_status"] == "pixels_verified_candidate"
     assert contract["selector_eligible"] is False
     assert contract["ellipse_descriptor"] == live_authority["ellipse_descriptor"]
+    assert contract["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
     assert contract["source_authority"] == live_authority
     assert "4 * sqrt(eigenvalue)" in contract["ellipse_axis_definition"]
+    assert contract["ellipse_axis_definition"].startswith("moment-equivalent ellipse, not fitted")
+    assert contract["subject_shape_shared_layout_fields"] == sorted(
+        EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT
+    )
+    for component in contract["components"]:
+        assert component["ellipse_source_contract"]["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
     assert contract["circularity_gate"]["threshold"] == 0.95
     admission = contract["admission"]
     assert admission["refined_run_path"] == f"refined_subject_masks_runs/{REFINED_RUN}"
@@ -471,6 +483,10 @@ def test_v7_algorithm_contract_restates_the_ellipse_estimator(tmp_path, monkeypa
     ellipse = v7["ellipse_input"]
     assert "cv2.fitEllipse" not in ellipse["parameter_normalization"]
     assert "4 * sqrt(eigenvalue)" in ellipse["parameter_normalization"]
+    assert ellipse["ellipse_kind"] == "moment_equivalent_not_fitted"
+    assert "not fitted" in ellipse["estimator"]
+    assert "not the eye's extent" in ellipse["axis_length_definition"]
+    assert "ellipse_kind" not in v6["ellipse_input"]
     assert ellipse["circularity_threshold"] == v6["ellipse_input"]["circularity_threshold"] == 0.95
     assert "not retuned" in ellipse["circularity_gate_statement"]
     assert ellipse["component_sources"] == context.ellipse_source_contract["components"]
@@ -907,6 +923,58 @@ def test_subject_shape_authorities_cannot_stand_in_for_the_eye_geometry_run(
             eye_writer._canonical_staged_input_integrity_receipt(forged)
 
 
+def test_v7_admission_requires_the_exact_eye_geometry_descriptor(tmp_path, monkeypatch) -> None:
+    """Admission compares the sealed descriptor with the eye-geometry one exactly
+    and refuses a pre-release one by name (staged and direct)."""
+
+    import dataclasses
+
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    live = egs.resolve_eye_geometry_run_ellipse_source(_open(source), eye_geometry_run=GEOMETRY_RUN)
+
+    def admit(descriptor):
+        authority = {**live.source_authority, "ellipse_descriptor": descriptor}
+        return eye_writer._admit_v7_ellipse_source(
+            eye_geometry=None,
+            body_frame_supplier={},
+            ellipse_source=dataclasses.replace(live, source_authority=authority),
+            row_count=ROWS,
+        )
+
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor.*must be re-made"):
+        admit(dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR))
+    with pytest.raises(ValueError, match="not the eye-geometry moment-equivalent descriptor"):
+        admit({**EYE_GEOMETRY_ELLIPSE_DESCRIPTOR, "ellipse_kind": "fitted_to_outline"})
+    with pytest.raises(ValueError, match="not the eye-geometry moment-equivalent descriptor"):
+        admit({**EYE_GEOMETRY_ELLIPSE_DESCRIPTOR, "profile_id": "roi_local_px.top_left_y_down.v1"})
+
+    # A staged authority sealed from a pre-release run (descriptor and
+    # component attrs) is refused by name before any array is compared.
+    plan = _plan(source, tmp_path)
+    mod.stage_eye_angle_sources(plan, copy_backend="python", check_capacity=False)
+    authority = plan.staged_input_integrity_receipt["eye_geometry_run_authority"]
+    old_components = {
+        name: {**attrs, "ellipse_descriptor": dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR)}
+        for name, attrs in authority["component_attrs"].items()
+    }
+    old = _resign(
+        {
+            **authority,
+            "ellipse_descriptor": dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR),
+            "component_attrs": old_components,
+        }
+    )
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor"):
+        egs.resolve_eye_geometry_run_ellipse_source(
+            _open(plan.staged_zarr),
+            eye_geometry_run=GEOMETRY_RUN,
+            _staged_eye_geometry_run_authority=old,
+        )
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor"):
+        egs.validate_live_eye_geometry_run_authority(_open(source), old)
+
+
 def test_tampered_eye_geometry_authority_is_refused(tmp_path, monkeypatch) -> None:
     source = tmp_path / "source.zarr"
     build_v7_source(monkeypatch, source)
@@ -1244,6 +1312,35 @@ def test_v6_flat_source_attrs_still_name_the_subject_shape_run(tmp_path, monkeyp
             eye_writer.v7_ellipse_eye_geometry_run_from_attrs(attrs)
 
 
+def test_v7_eye_angle_run_sealed_from_a_pre_release_eye_geometry_run_is_refused(
+    tmp_path, monkeypatch
+) -> None:
+    """Readers of a v7 run's flat attrs (runtime verifier, cohort export,
+    overlays) refuse one whose sealed ellipse source carries the pre-release
+    eye-geometry descriptor."""
+
+    source = _materialize_v7(tmp_path, monkeypatch)
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    assert eye_writer.v7_ellipse_eye_geometry_run_from_attrs(attrs) == GEOMETRY_RUN
+    contracts = attrs["eye_angle_source_contracts"]
+    old = {
+        **attrs,
+        "eye_angle_source_contracts": {
+            **contracts,
+            "ellipse_source": {
+                **contracts["ellipse_source"],
+                "ellipse_descriptor": dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR),
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor.*re-make"):
+        eye_writer.v7_ellipse_eye_geometry_run_from_attrs(old)
+    _rewrite_run_attrs(source, "eye_v7", {"eye_angle_source_contracts": old["eye_angle_source_contracts"]})
+    refused = _verify_v7(source)
+    assert refused.available is False
+    assert "pre-release eye-geometry descriptor" in (refused.reason or "")
+
+
 def _rewrite_run_attrs(source: Path, run_name: str, updates: dict[str, Any]) -> None:
     root = _open(source, "a")
     root[f"analysis/eye_angle_runs/{run_name}"].attrs.update(updates)
@@ -1336,3 +1433,172 @@ def test_overlay_and_gaze_review_refuse_v7_without_falling_back(tmp_path, monkey
 
     # v6/v5 attrs pass the v7 guard untouched.
     assert overlays._refuse_v7_overlay(dict(attrs, method_version=V6)) is None
+
+
+# ---------------------------------------------------------------------------
+# (g) Array-schema text: v7 says moment-equivalent; v5/v6 bytes unchanged.
+# ---------------------------------------------------------------------------
+
+from fisheye.shared import eye_angle_schema as eas  # noqa: E402
+
+_V7_SUPPORT_FILLS = {
+    "support/ellipse_major": (
+        "finite positive moment-equivalent major-axis length when available: "
+        "4 * sqrt(largest eigenvalue) of the weighted position covariance of the "
+        "eye-geometry run (a spread of the weighted pixels, not the eye's extent; "
+        "not fitted); NaN is the only unavailable or invalid sentinel"
+    ),
+    "support/ellipse_minor": (
+        "finite positive moment-equivalent minor-axis length when available: "
+        "4 * sqrt(smallest eigenvalue) of the weighted position covariance of the "
+        "eye-geometry run (a spread of the weighted pixels, not the eye's extent; "
+        "not fitted); NaN is the only unavailable or invalid sentinel"
+    ),
+    "support/ellipse_ratio": (
+        "finite moment-equivalent minor divided by moment-equivalent major when "
+        "available; NaN is the only unavailable or invalid sentinel"
+    ),
+}
+_V6_SUPPORT_FILLS = {
+    "support/ellipse_major": (
+        "finite positive fitted major-axis length when available; NaN is the only "
+        "unavailable or invalid sentinel"
+    ),
+    "support/ellipse_minor": (
+        "finite positive fitted minor-axis length when available; NaN is the only "
+        "unavailable or invalid sentinel"
+    ),
+    "support/ellipse_ratio": (
+        "finite minor divided by major when available; NaN is the only "
+        "unavailable or invalid sentinel"
+    ),
+}
+# canonical_exact_json_bytes SHA-256 of eye_angle_array_schema_manifest for 37
+# rows, 11 frames, bundle width 16, captured before the v7 text change: the
+# v5/v6 array-schema attribute bytes must never move.
+_PINNED_ARRAY_SCHEMA_SHA256 = {
+    ("eye_angle_analysis.v5", False): "f2e7804e70e439ce29b2296fe15d95f67af820bdf4a140e3b75053c7bf9bbb43",
+    ("eye_angle_analysis.v5", True): "03709df059f039b301ebbfd5ab85b1cda419fd0ba262b148fff51c76696e97b1",
+    ("eye_angle_analysis.v6", False): "8186532f69424a06f325371e282204f1871c71639637f0aa530ba41fecdc6028",
+    ("eye_angle_analysis.v6", True): "a595b199924604b3e3f935100ff809cf261332b05ef9393f1296567f33e9ad5f",
+    ("eye_angle_analysis.v7", False): "8a7dd7fa5737705158feecb8a84e8738b86a2f4e80d1e96d2ef51ede68f05a21",
+    ("eye_angle_analysis.v7", True): "9aab6f2e038906c599aea3f58b40fb5966871973377c6d0867d1ca6aac7ebb1a",
+}
+
+
+def _dimensions_for(method_version: str) -> eas.EyeAngleDimensions:
+    return eas.eye_angle_dimensions_from_run_attrs(
+        {
+            "method_version": method_version,
+            "num_detections": 37,
+            "num_frames": 11,
+            "angle_column_order_contract": {"semantic_bundle_width": 16},
+        }
+    )
+
+
+@pytest.mark.parametrize(("method_version", "adopted"), sorted(_PINNED_ARRAY_SCHEMA_SHA256))
+def test_array_schema_bytes_are_pinned_per_method_version(method_version, adopted) -> None:
+    manifest = eas.eye_angle_array_schema_manifest(
+        _dimensions_for(method_version), byte_planner_adopted=adopted
+    )
+    digest = hashlib.sha256(eas.canonical_exact_json_bytes(manifest)).hexdigest()
+    assert digest == _PINNED_ARRAY_SCHEMA_SHA256[(method_version, adopted)]
+
+
+def test_v7_array_schema_says_moment_equivalent_and_only_that_differs() -> None:
+    v6 = eas.eye_angle_array_schema_manifest(_dimensions_for(V6))
+    v7 = eas.eye_angle_array_schema_manifest(_dimensions_for(V7))
+    assert _dimensions_for(V7).moment_equivalent_ellipses is True
+    assert _dimensions_for(V6).moment_equivalent_ellipses is False
+    v6_arrays = {item["path"]: item for item in v6["arrays"]}
+    v7_arrays = {item["path"]: item for item in v7["arrays"]}
+    assert list(v6_arrays) == list(v7_arrays) and len(v7_arrays) == 47
+    for path, fill in _V7_SUPPORT_FILLS.items():
+        assert v7_arrays[path]["fill_semantics"] == fill
+        assert v6_arrays[path]["fill_semantics"] == _V6_SUPPORT_FILLS[path]
+        assert {k: v for k, v in v7_arrays[path].items() if k != "fill_semantics"} == {
+            k: v for k, v in v6_arrays[path].items() if k != "fill_semantics"
+        }
+    for path in set(v7_arrays) - set(_V7_SUPPORT_FILLS):
+        assert v7_arrays[path] == v6_arrays[path], path
+    assert {k: v for k, v in v7.items() if k != "arrays"} == {
+        k: v for k, v in v6.items() if k != "arrays"
+    }
+    assert "positive fitted" not in json.dumps(v7["arrays"])
+    with pytest.raises(ValueError, match="median-filtered"):
+        eas.EyeAngleDimensions(n_roi_rows=1, n_frames=1, moment_equivalent_ellipses=True)
+
+
+def test_array_schema_text_is_refused_across_method_versions() -> None:
+    v6_dims, v7_dims = _dimensions_for(V6), _dimensions_for(V7)
+
+    def manifest_issues(dimensions, persisted):
+        issues = eas.validate_eye_angle_compact_arrays(
+            {}, dimensions=dimensions, persisted_manifest=persisted
+        )
+        return [i for i in issues if i.path == eas.EYE_ANGLE_ARRAY_SCHEMA_ATTR]
+
+    # A v7 run carrying the v6 (fitted) text: the named pre-release refusal.
+    for adopted in (False, True):
+        issues = manifest_issues(
+            v7_dims, eas.eye_angle_array_schema_manifest(v6_dims, byte_planner_adopted=adopted)
+        )
+        assert [i.code for i in issues] == [eas.EYE_ANGLE_PRE_RELEASE_V7_ARRAY_SCHEMA_ISSUE]
+        assert "pre-release eye-angle array schema" in issues[0].message
+        assert "must be re-made" in issues[0].message
+    # A v6 run carrying the v7 text: refused as a mismatch.
+    issues = manifest_issues(v6_dims, eas.eye_angle_array_schema_manifest(v7_dims))
+    assert [i.code for i in issues] == ["array_schema_manifest_mismatch"]
+    # Each version accepts its own.
+    assert manifest_issues(v7_dims, eas.eye_angle_array_schema_manifest(v7_dims)) == []
+    assert manifest_issues(v6_dims, eas.eye_angle_array_schema_manifest(v6_dims)) == []
+
+
+def test_v7_run_persists_the_moment_equivalent_schema_and_readers_accept_it(
+    tmp_path, monkeypatch
+) -> None:
+    from fisheye.analysis.eye_angle_schema import validate_eye_angle_compact_run
+
+    source = _materialize_v7(tmp_path, monkeypatch)
+    run = _open(source)["analysis/eye_angle_runs/eye_v7"]
+    attrs = dict(run.attrs)
+    persisted = attrs[eas.EYE_ANGLE_ARRAY_SCHEMA_ATTR]
+    fills = {item["path"]: item["fill_semantics"] for item in persisted["arrays"]}
+    for path, fill in _V7_SUPPORT_FILLS.items():
+        assert fills[path] == fill
+    assert validate_eye_angle_compact_run(run) == ()
+    assert _verify_v7(source).available is True
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    canary = bind_eye_trace_source(
+        root,
+        zarr_path=source,
+        eye_angle_run="eye_v7",
+        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    )
+    assert canary["source_method_version"] == V7
+
+    # The same run rewritten with the pre-release (v6, fitted) text is refused
+    # by the validator, the runtime verifier and the eye-trace binding.
+    pre_release = eas.eye_angle_array_schema_manifest(
+        dataclasses.replace(
+            eas.eye_angle_dimensions_from_run_attrs(attrs), moment_equivalent_ellipses=False
+        ),
+        byte_planner_adopted=persisted["byte_planner_adopted"],
+    )
+    _rewrite_run_attrs(source, "eye_v7", {eas.EYE_ANGLE_ARRAY_SCHEMA_ATTR: pre_release})
+    run = _open(source)["analysis/eye_angle_runs/eye_v7"]
+    codes = {i.code for i in validate_eye_angle_compact_run(run)}
+    assert eas.EYE_ANGLE_PRE_RELEASE_V7_ARRAY_SCHEMA_ISSUE in codes
+    assert "array_schema_manifest_mismatch" not in codes
+    refused = _verify_v7(source)
+    assert refused.available is False
+    assert "pre-release eye-angle array schema" in (refused.reason or "")
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    with pytest.raises(EyeAngleIOError, match="pre-release eye-angle array schema"):
+        bind_eye_trace_source(
+            root,
+            zarr_path=source,
+            eye_angle_run="eye_v7",
+            authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+        )
