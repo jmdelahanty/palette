@@ -1,0 +1,208 @@
+"""Boxes centred on a reviewed keypoint become an unreviewed candidate run."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.tune import detect_review_backend as backend
+from fisheye.utils import accept_detect_review
+from fisheye.utils import seed_refined_detect_from_keypoint_anchor as seed
+
+from tests.unit.fisheye import test_reviewed_keypoint_selection as keypoint_fixtures
+from tests.unit.fisheye import test_training_store_chain as chain_fixtures
+from tests.unit.fisheye.test_training_store_chain import (  # noqa: F401  (fixtures)
+    _node_scratch_outside_tmp,
+    no_registry,
+)
+
+KEYPOINTS_RUN = "head_reviewed_v1"
+NEW_RUN = "refined_swim_bladder_boxes_v1"
+# The fixture camera frame is 120 wide and 90 high; its three accepted boxes are
+# 20 x 20 px, centred at (20, 30); each crop is 16 x 16 px with its corner at (12, 22).
+FRAME_W, FRAME_H = 120.0, 90.0
+SWIM_BLADDER_IN_CROP = [(4.0, 9.0), (15.0, 2.0), (8.5, 8.5)]
+SKELETON = "pose_skel_anchor_test_v1"
+LABELS = ["swim_bladder", "eye_left", "eye_right"]
+
+
+def _open(store: Path, mode: str = "r") -> zarr.Group:
+    return zarr.open_group(str(store), mode=mode, use_consolidated=False)
+
+
+def _store(tmp_path: Path, monkeypatch, *, state: str | None = "approved",
+           usable=(True, True, True), swim_bladder=SWIM_BLADDER_IN_CROP) -> Path:
+    """A store built by the real tools up to crops, plus a reviewed keypoint run."""
+
+    store, _ = chain_fixtures._store_with_detector_run(tmp_path, monkeypatch)
+    chain_fixtures._seed_review(store)
+    chain_fixtures._review_and_accept(store, monkeypatch)
+    chain_fixtures._add_crops(store, tmp_path)
+    root = _open(store, "r+")
+    root.attrs["sampled_training_base_publication"] = {"publication_status": "complete"}
+    points = np.full((3, len(LABELS), 2), 1.0, dtype=np.float64)
+    points[:, LABELS.index("swim_bladder"), :] = np.asarray(swim_bladder, dtype=np.float64)
+    keypoint_fixtures._add_run(
+        root, KEYPOINTS_RUN, crop=chain_fixtures.CROP_RUN, skeleton=SKELETON,
+        labels=LABELS, state=state, usable=usable, points=points,
+    )
+    return store
+
+
+def _seed(store: Path, **overrides):
+    arguments = dict(keypoints_run=KEYPOINTS_RUN, anchor="swim_bladder", run_name=NEW_RUN)
+    arguments.update(overrides)
+    return seed.seed_refined_detect_from_keypoint_anchor(store, **arguments)
+
+
+def _tree_bytes(folder: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes()
+            for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def test_a_dry_run_reports_the_boxes_and_writes_nothing(
+    tmp_path: Path, monkeypatch, no_registry: Path
+) -> None:
+    store = _store(tmp_path, monkeypatch)
+    before = _tree_bytes(store)
+
+    report = _seed(store)
+
+    assert report["status"] == "would_write"
+    assert (report["boxes"], report["frames_with_boxes"]) == (3, 3)
+    assert report["source_refined_run"] == chain_fixtures.REFINED_RUN
+    assert report["crop_run"] == chain_fixtures.CROP_RUN
+    assert report["box_size_px"] == pytest.approx([20.0, 20.0])
+    assert report["boxes_cut_at_frame_edge"] == 0
+    assert _tree_bytes(store) == before
+    assert not no_registry.exists()
+
+
+def test_apply_writes_one_candidate_box_per_accepted_box_centred_on_the_keypoint(
+    tmp_path: Path, monkeypatch, no_registry: Path, capsys
+) -> None:
+    store = _store(tmp_path, monkeypatch)
+    accepted = store / "refined_detect_runs" / chain_fixtures.REFINED_RUN
+    crops = store / "crop_runs" / chain_fixtures.CROP_RUN
+    accepted_before, crops_before = _tree_bytes(accepted), _tree_bytes(crops)
+
+    report = _seed(store, apply=True)
+
+    assert report["status"] == "written"
+    root = _open(store)
+    run = root["refined_detect_runs"][NEW_RUN]
+    instances = run["instances"]
+    boxes = np.asarray(instances["bbox_norm_coords"][:], dtype=np.float64)
+    # Crop corner plus the labelled position, over the camera frame.
+    expected_centres = [((12 + x) / FRAME_W, (22 + y) / FRAME_H) for x, y in SWIM_BLADDER_IN_CROP]
+    assert boxes[:, :2] == pytest.approx(np.asarray(expected_centres), abs=1e-6)
+    assert boxes[:, 2:] == pytest.approx(np.tile([20 / FRAME_W, 20 / FRAME_H], (3, 1)), abs=1e-6)
+    assert np.asarray(instances["frame_indices"][:]).tolist() == [0, 1, 2]
+    assert not np.asarray(instances["manual_edit_flags"][:]).any()
+
+    # An unreviewed candidate: never selected, never a review.
+    assert run.attrs["stage_selector_eligible"] is False
+    assert "detect_review_status" not in run.attrs
+    for selector in ("latest", "latest_complete", "authoritative_run"):
+        assert root["refined_detect_runs"].attrs.get(selector) != NEW_RUN
+    assert f"detect_frame_decision_runs/{NEW_RUN}" not in root
+    record = run.attrs[seed.SOURCE_ANCHOR_ATTR]
+    assert record["schema_id"] == "palette.refined_detect_keypoint_anchor_boxes"
+    assert record["review_state"] == "unreviewed_candidate"
+    assert record["anchor"] == "swim_bladder"
+    assert record["keypoints_run"] == f"refined_keypoints_runs/{KEYPOINTS_RUN}"
+    assert record["source_refined_run"] == f"refined_detect_runs/{chain_fixtures.REFINED_RUN}"
+    assert record["keypoints_review_status"]["state"] == "approved"
+    assert record["size_rule"] == seed.SIZE_RULE
+    assert (record["box_count"], record["boxes_cut_at_frame_edge"]) == (3, 0)
+
+    # The accepted review and the crops cut from it are byte for byte as they were.
+    assert _tree_bytes(accepted) == accepted_before
+    assert _tree_bytes(crops) == crops_before
+
+    # The new run goes through the same review and acceptance as any other.
+    backend.resolve_review_context(str(store), refined_run=NEW_RUN, include_all=True)
+    assert accept_detect_review.main([
+        str(store), "--refined-run", NEW_RUN, "--strict", "--state", "approved",
+        "--intended-use", "training", "--reviewer", "tester",
+        "--selector-ineligible-candidate", "--json",
+    ]) == 0
+    assert _open(store)["refined_detect_runs"][NEW_RUN].attrs["detect_review_status"]["state"] == "approved"
+    # A second run of the same name is refused.
+    with pytest.raises(ValueError, match="already exists"):
+        _seed(store, apply=True)
+    assert not no_registry.exists()
+    capsys.readouterr()
+
+
+def test_a_box_that_would_cross_the_frame_edge_is_cut_at_the_edge(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _store(tmp_path, monkeypatch, swim_bladder=[(4.0, 9.0), (15.0, 2.0), (3.0, 4.0)])
+    origin = _open(store, "r+")["crop_runs"][chain_fixtures.CROP_RUN]["roi_coordinates_full"]
+    values = np.asarray(origin[:])
+    values[2] = (0, 0)  # this crop sits in the frame's corner
+    origin[:] = values
+
+    report = _seed(store, apply=True)
+
+    assert report["boxes_cut_at_frame_edge"] == 1
+    box = np.asarray(_open(store)["refined_detect_runs"][NEW_RUN]["instances"]["bbox_norm_coords"][2])
+    # Centred on (3, 4), a 20 px box runs from -7 to 13 and from -6 to 14.
+    assert box == pytest.approx([6.5 / FRAME_W, 7.0 / FRAME_H, 13 / FRAME_W, 14 / FRAME_H], abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("store_options", "seed_options", "message"),
+    [
+        ({"state": "needs_review"}, {}, "is not approved for training"),
+        ({"state": None}, {}, "is not approved for training"),
+        ({}, {"keypoints_run": "absent"}, "has no refined keypoint run 'absent'"),
+        ({}, {"anchor": "tail_tip"}, "has no point named 'tail_tip'"),
+        ({"swim_bladder": [(4.0, 9.0), (np.nan, np.nan), (8.5, 8.5)]}, {},
+         "1 reviewed row.s. have no 'swim_bladder' position"),
+        ({"usable": (True, False, True)}, {}, "1 of 3 accepted boxes have no reviewed keypoint row"),
+    ],
+)
+def test_the_seed_is_refused_when_the_labels_do_not_cover_every_accepted_box(
+    tmp_path: Path, monkeypatch, store_options: dict, seed_options: dict, message: str
+) -> None:
+    store = _store(tmp_path, monkeypatch, **store_options)
+    before = _tree_bytes(store)
+    with pytest.raises(ValueError, match=message):
+        _seed(store, apply=True, **seed_options)
+    assert _tree_bytes(store) == before
+
+
+def test_the_seed_is_refused_on_a_box_review_nobody_accepted_and_on_an_unpublished_base(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _store(tmp_path, monkeypatch)
+    root = _open(store, "r+")
+    run = root["refined_detect_runs"][chain_fixtures.REFINED_RUN]
+    status = dict(run.attrs["detect_review_status"])
+    run.attrs["detect_review_status"] = {**status, "state": "pending"}
+    with pytest.raises(ValueError, match="is not accepted for training"):
+        _seed(store, apply=True)
+    run.attrs["detect_review_status"] = status
+
+    del root.attrs["sampled_training_base_publication"]
+    with pytest.raises(ValueError, match="not a published sampled training base"):
+        _seed(store, apply=True)
+    assert NEW_RUN not in _open(store)["refined_detect_runs"]
+
+
+def test_the_command_is_a_dry_run_unless_told_to_apply(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    store = _store(tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert seed.main([str(store), "--keypoints-run", KEYPOINTS_RUN,
+                      "--run-name", NEW_RUN, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["status"], report["anchor"], report["boxes"]) == ("would_write", "swim_bladder", 3)
+    assert NEW_RUN not in _open(store)["refined_detect_runs"]
