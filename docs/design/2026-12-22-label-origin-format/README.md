@@ -126,10 +126,16 @@ Schema change to merged training sets, additive and versioned. Must stay identic
 ## Open questions
 
 1. **Untouched model predictions on an approved row.** By the 2026-12-19 rule they count as reviewed, like untouched mask-derived points, and would be exported as labels with origin `model_prediction`. Is that what you want for TailCycleNet candidates, or should an approved row export only the points a person placed or changed?
+   - tailcycle-net's reading (2026-12-22, against `annotation_format.md` at 6f39088): TailCycleNet declares who made the labels once per session (`labels = "annotated" | "tracked"`), not per point, and says a session that is both should be split. If untouched predictions export as labels, its converter must do one of:
+     - (a) drop untouched `model_prediction` points and keep `manual` and `manual_not_visible`, leaving mask-derived and the other historical origins as they are;
+     - (b) call the whole session "annotated", which lets machine points in under a human label;
+     - (c) split each row's points into a "tracked" session and an "annotated" session over the same pixels, which duplicates the groups.
+   - For TailCycleNet candidates, its own predictions fed back as "annotated" targets teach it nothing new. tailcycle-net is putting the choice to the user. `origin_code` serves any of the three.
 2. **"Inspected".** Should the editor start recording that a person viewed a row, so a later version can carry the flag? It is new work in the labeling servers.
 3. **Mask components.** Which origins matter for a mask component (model output, a person's edit, copied from another frame)? There is no shared codebook for masks yet.
-4. **Rows with a hidden point.** Merged pose sets leave them out today. TailCycleNet wants "a person marked it hidden" as a label. Should a new pose contract version admit such rows with per-point visibility, or do those labels only ever travel through the per-recording converter?
+4. **Rows with a hidden point.** Merged pose sets leave them out today. TailCycleNet wants "a person marked it hidden" as a label. Should a new pose contract version admit such rows with per-point visibility, or do those labels only ever travel through the per-recording converter? tailcycle-net confirmed its converter takes the per-recording route, so this question matters only for other consumers of merged pose sets.
 
 ## Decision log
 
+- 2026-12-22: tailcycle-net read the draft against its annotation format: nothing contradicts it (code 6 maps to its `missing`, code 0 to no row, `-1` to unknown). Its per-session label source is recorded under open question 1.
 - 2026-12-22: opened as a draft. Chosen without asking, because they follow from earlier decisions: codes are never renumbered; `-1` marks "origin not recorded" in merged sets only; all or nothing per set; no backfill; "inspected" is not derived.
