@@ -38,7 +38,12 @@ Eyes and swim bladder on other fish have so far been compared only with unreview
 
 ### The stage
 
-One command, for example `python -m fisheye.segmentation.seed_subject_masks_promptable`, with everything scientific given by the sealed task: store path, crop run, output run name, the model (registered run id, weights path, weights sha256), prompt recipe id, score threshold.
+Two commands, because `sam3` needs Python 3.12 and Palette runs on 3.11 and the two must not share an interpreter (revised 2026-12-22):
+
+- `infer` runs the model under the pinned SAM 3 environment, imports no Palette code, reads the crops and writes a **job intermediate**: one file per task under the campaign's job-output root on shared storage, holding per-row masks and scores for the three prompts and the crop run's `source_row_signature` rows. It is not a store and not a training artifact; it is removed by the campaign's cleanup once `seed` has validated. It is one file, with no helper module beside it, because such a step runs with only its own environment and the sealed `pythonpath` importable.
+- `seed`, for example `python -m fisheye.segmentation.seed_subject_masks_promptable`, runs under Palette's environment and is the only step that touches the store. It refuses an intermediate whose digest or row signatures differ from the sealed crop run, applies the count rules and the eye-side rule below, and writes the run.
+
+Everything scientific is given by the sealed task: store path, crop run, output run name, the model (registered run id, weights path, weights sha256, base weights sha256), the environment identity digest, prompt recipe id, score threshold.
 
 - **Input:** `crop_runs/<run>/roi_images` of the training store. No keypoints, no detection box. The stage refuses a crop run whose pixel contract or crop size is not one the model's record lists as trained on.
 - **Model call:** three text prompts per crop ("fish", "eye", "swim bladder" in recipe v1), detections kept at the recipe's score threshold.
@@ -94,14 +99,18 @@ Seeding is **its own chain, `subject_mask_seed`**, not a step appended to `train
 
 | Step | Where | Command | Validator |
 |---|---|---|---|
-| `seed` | lsf, GPU | the stage above; destination `subject_mask_runs/<run>` | `validate_subject_mask_seed_run` (new, in Palette) |
-| `editable_run` | lsf or local | `prepare_refined_subject_run`; destination `refined_subject_masks_runs/<run>` | `validate_refined_subject_mask_contract` (exists) |
+| `infer` | lsf, GPU, own environment | one-file script run by the SAM 3 interpreter; destination the job intermediate | a probe in `fisheye.flow.probes`: row count and `source_row_signature` equal to the sealed crop run; returns the file's sha256 |
+| `seed` | lsf | the Palette command above; destination `subject_mask_runs/<run>` | `validate_subject_mask_seed_run` (new, in Palette) |
+| `editable_run` | lsf or local, needs `seed` | `prepare_refined_subject_run`; destination `refined_subject_masks_runs/<run>` | `validate_refined_subject_mask_contract` (exists) |
+| `keypoint_candidate` | lsf or local, needs `seed` | owned by `palette-training-data` (design PR #617): keypoint candidates derived from the seed masks | theirs |
 
-The person comes after the second step, as in the box chain. Importing tasks stays an operator action with the labeling owner.
+`editable_run` and `keypoint_candidate` both need `seed` and not each other, so a failure in one cannot keep the other from the annotator.
+
+The person comes after `editable_run`, as in the box chain. Importing tasks stays an operator action with the labeling owner.
 
 No validator exists for a raw `subject_mask_runs` run, so this design adds `validate_subject_mask_seed_run` in Palette (not in the runner). It checks schema and channel availability, row identity against the crop run (`crop.frame_indices[source_crop_row_ids] == frame_indices`), dense masks present, per-row validity present, per-component provenance and the completion marker. It refuses a run whose model binding (run id, weights digest, status at sealing) does not match the sealed task, and it returns a 64-hex digest of what it checked, as the chain requires of every validator.
 
-**Environment.** `sam3` needs Python 3.12 and Palette runs on 3.11, so the `seed` step needs its own pinned image holding both. `fisheye.flow.chain` (PR #579) runs `scripts/py` from the pinned deployment and has no per-step image; `fisheye.flow.lsf` already supports a pinned image for the training workflow. The stage therefore **depends on a small addition to the chain module**, which the runner's owner (`intake-workflow`) reviews.
+**Environment.** The `infer` step uses the chain's per-step environment (PR #615, merged as d804123ce): an `environment` block of kind `pinned_env_dir` whose interpreter, identity file, identity sha256 and `pythonpath` (the `sam3` clone) are sealed task keys. ws1 checks the identity file's digest before submitting and the node checks it again; the child runs without Palette's source, `LD_LIBRARY_PATH` or `LD_PRELOAD`, with `HOME` and the cache directory in job scratch. The environment is `/groups/johnson/johnsonlab/jeremy/envs/sam3/f6e51f59500a-torch270cu128`. **This is weaker than the per-step image the user asked for on 2026-12-20:** the pin proves which environment was named, not that its files are unchanged. A `.sif` pinned by its own sha256 is a second `kind` for the same block, to be added when an image exists; the chain definition changes in that block only.
 
 ### Re-seeding masks that have not been reviewed
 
@@ -134,7 +143,7 @@ The training stores being built from Li and Xiao's recordings are the first use.
 1. Registry task type and resolver (`cluster-training-workload`).
 2. Eye-instance assignment method in `subject_eye_assignment`, with tests on reviewed rows.
 3. The stage and `validate_subject_mask_seed_run`, with the writer census regenerated and the two contract documents extended.
-4. The per-step image in `fisheye.flow.chain` (reviewed by `intake-workflow`).
+4. The per-step environment in `fisheye.flow.chain`: done by `palette-training-data`, PR #615. The `infer` script and its probe.
 5. The chain definition file under `workflows/chains/` and the sealing command, which resolves the model on ws1.
 6. A training export for a promotable model: left/right schema passed explicitly, a split by recording in the builder, and the COCO conversion step.
 
@@ -144,7 +153,7 @@ No hand-labelled masks of the new fish are needed. In the order expected to bind
 
 ## Open questions for the user
 
-None on 2026-12-20. Two things are unverified and are named where they arise: that assembly accepts a union-schema body in a `subject_v1_lr` run, and how the model behaves on Li and Xiao's fish.
+Two for the user on 2026-12-22: whether the environment-folder pin is acceptable for seeds or seeding waits for an image, and whether the job intermediate between `infer` and `seed` is acceptable. Two things are unverified and are named where they arise: that assembly accepts a union-schema body in a `subject_v1_lr` run, and how the model behaves on Li and Xiao's fish.
 
 ## Decision log
 
@@ -155,3 +164,4 @@ None on 2026-12-20. Two things are unverified and are named where they arise: th
 - 2026-12-20: the user chose registered per-recording stores as the only training inputs for a promotable model, and moved the first use to the stores built from Li and Xiao's recordings; re-seeding existing unreviewed masks waits.
 - 2026-12-20: re-seeding rules corrected after `palette-training-data` read the assembly code: approval is carried only through `promote_source_review`, with a byte-identity check.
 - 2026-12-20: revised after review by `palette-training-data`: seeding is its own two-step chain; the model is resolved at sealing on ws1 because no node step may open the registry; empty seeds are carried as per-row validity into the export; the per-step image is named as a dependency on the chain module; question 5 is put as two routes.
+- 2026-12-22: the stage split into `infer` (SAM 3 environment, no Palette code, writes a job intermediate) and `seed` (Palette environment, the only writer to the store), because a chain step is one command with one environment; the per-step environment landed as PR #615 in its environment-folder form; `keypoint_candidate` (PR #617) added as a sibling of `editable_run`. The user ruled out a one-off writer with an unregistered model. A no-write dry run of the model on the November crops was run first.
