@@ -1,0 +1,17 @@
+{
+  "base_commit": "bbe40d046",
+  "fixture_numerical_environment": {
+    "numpy_version": "fixture-numpy",
+    "opencv_build_information_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "opencv_version": "fixture-opencv"
+  },
+  "numeric_golden": "eye_angle_v7_run_bbe40d046",
+  "plan": "83ad84742b3108d24d42af84453e598c027d4e478ba811c784ff8cbb752ad7af",
+  "plan_receipt": "b24cf79dd601ab167078944925dd7d456625a581ce183d43556a0649a5479f49",
+  "receipt": [
+    "b24cf79dd601ab167078944925dd7d456625a581ce183d43556a0649a5479f49",
+    "5b465e8fe8bdad35aaf83c4122639f691849f52df08e8de9f0cb55165aab0a38"
+  ],
+  "run_dask_worker_chunks": "cda7570f5f4ee7cb6ab0ebde6a443ecdbb2198570b13ab8498a720ffdc0a3da2",
+  "run_serial_driver": "cda7570f5f4ee7cb6ab0ebde6a443ecdbb2198570b13ab8498a720ffdc0a3da2"
+}
