@@ -21,6 +21,11 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from .promptable_mask_prompt_recipes import (
+    UnknownPromptRecipe,
+    effective_inference_parameters,
+    prompt_recipe,
+)
 from ..shared.subject_mask_seed_validity import (
     SEED_METHOD_PREFIX,
     SEED_RUN_SEMANTICS,
@@ -115,14 +120,15 @@ def validate_subject_mask_seed_run(
     model_run_id: str,
     weights_sha256: str,
     model_status_at_seal: str,
-    score_threshold: float,
-    part_outside_body_max_fraction: float,
+    score_threshold: float | None = None,
+    part_outside_body_max_fraction: float | None = None,
 ) -> str:
     """Return the evidence digest of a valid seed run, or raise why not.
 
     ``score_threshold`` and ``part_outside_body_max_fraction`` are the sealed
     task's: the run must record exactly those, and every valid eye and swim
-    bladder seed must lie in a valid body within that fraction.
+    bladder seed must lie in a valid body within that fraction. Left out,
+    they are the defaults of the prompt recipe the run records.
     """
 
     from ..shared.zarr_helpers import open_zarr_group_direct
@@ -168,6 +174,19 @@ def validate_subject_mask_seed_run(
     ):
         if str(binding.get(key)) != expected:
             _fail(f"{label} model binding {key} is {binding.get(key)!r}; the task sealed {expected!r}")
+    try:
+        recipe = prompt_recipe(str(binding.get("prompt_recipe_id")))
+    except UnknownPromptRecipe as exc:
+        _fail(f"{label} model binding: {exc}")
+    if binding.get("prompts") != [list(item) for item in recipe.prompts]:
+        _fail(f"{label} model binding prompts differ from recipe {recipe.recipe_id!r}")
+    effective = effective_inference_parameters(
+        recipe.recipe_id,
+        score_threshold=score_threshold,
+        part_outside_body_max_fraction=part_outside_body_max_fraction,
+    )
+    score_threshold = effective["score_threshold"]
+    part_outside_body_max_fraction = effective["part_outside_body_max_fraction"]
     for key, expected_number in (
         ("score_threshold", score_threshold),
         ("part_outside_body_max_fraction", part_outside_body_max_fraction),

@@ -82,6 +82,7 @@ from ..shared.zarr_run_completion import (
     mark_run_started,
     require_runs_parent,
 )
+from .promptable_mask_prompt_recipes import effective_inference_parameters
 from .promptable_mask_seed_intermediate import (
     PROMPT_RECIPES,
     SeedIntermediate,
@@ -353,14 +354,19 @@ def seed_subject_masks_promptable(
     environment_identity_sha256: str,
     model_status_at_seal: str,
     prompt_recipe_id: str,
-    score_threshold: float,
-    part_outside_body_max_fraction: float,
+    score_threshold: float | None = None,
+    part_outside_body_max_fraction: float | None = None,
     intermediate_sha256: str | None = None,
     keypoint_group: str | None = None,
     keypoint_run: str | None = None,
     command: str | None = None,
 ) -> dict[str, Any]:
-    """Write ``subject_mask_runs/<run_name>``; return a summary. Raises ``SeedRefused``."""
+    """Write ``subject_mask_runs/<run_name>``; return a summary. Raises ``SeedRefused``.
+
+    ``score_threshold`` and ``part_outside_body_max_fraction`` default to the
+    prompt recipe's values; the effective values are recorded in the run's
+    model binding either way.
+    """
 
     started = time.perf_counter()
     store = Path(store)
@@ -375,7 +381,13 @@ def seed_subject_masks_promptable(
         raise SeedRefused("model run id is empty")
     if prompt_recipe_id not in PROMPT_RECIPES:
         raise SeedRefused(f"unknown prompt recipe {prompt_recipe_id!r}")
-    part_outside_body_max_fraction = float(part_outside_body_max_fraction)
+    effective = effective_inference_parameters(
+        prompt_recipe_id,
+        score_threshold=score_threshold,
+        part_outside_body_max_fraction=part_outside_body_max_fraction,
+    )
+    score_threshold = effective["score_threshold"]
+    part_outside_body_max_fraction = effective["part_outside_body_max_fraction"]
     if not 0.0 <= part_outside_body_max_fraction < 1.0:
         raise SeedRefused("part outside-body max fraction must be in [0, 1)")
     if (keypoint_group is None) != (keypoint_run is None):
@@ -745,10 +757,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--environment-identity-sha256", required=True)
     parser.add_argument("--model-status-at-seal", required=True, choices=MODEL_STATUSES_AT_SEAL)
     parser.add_argument("--prompt-recipe-id", required=True)
-    parser.add_argument("--score-threshold", type=float, required=True)
-    parser.add_argument("--part-outside-body-max-fraction", type=float, required=True,
+    parser.add_argument("--score-threshold", type=float, default=None,
+                        help="keep detections scoring above this; default: the prompt recipe's")
+    parser.add_argument("--part-outside-body-max-fraction", type=float, default=None,
                         help="drop an eye or swim bladder instance with more than this fraction "
-                             "of its pixels outside the accepted body (research used 0.2)")
+                             "of its pixels outside the accepted body; default: the prompt "
+                             "recipe's (0.2 for sam3_text_prompts_v1)")
     parser.add_argument("--keypoint-group")
     parser.add_argument("--keypoint-run")
     return parser

@@ -29,15 +29,14 @@ import zipfile
 
 import numpy as np
 
+from .promptable_mask_prompt_recipes import PROMPT_RECIPE_DEFINITIONS
+
 INTERMEDIATE_SCHEMA = "palette.promptable_mask_seed_intermediate.v1"
 HEADER_KEY = "header_json"
 SIGNATURE_KEY = "source_row_signature"
+# Prompts per recipe, from the recipe definitions (the script keeps a copy).
 PROMPT_RECIPES: dict[str, tuple[tuple[str, str], ...]] = {
-    "sam3_text_prompts_v1": (
-        ("fish", "fish"),
-        ("eye", "eye"),
-        ("swim_bladder", "swim bladder"),
-    ),
+    recipe_id: recipe.prompts for recipe_id, recipe in PROMPT_RECIPE_DEFINITIONS.items()
 }
 SCORE_RULE = "score_greater_than_threshold"
 ARRAY_SUFFIXES = ("row", "score", "mask_packed", "prob", "empty_dropped")
