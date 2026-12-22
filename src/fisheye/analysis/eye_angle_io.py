@@ -736,14 +736,40 @@ def load_eye_angle_run_tables(
     *,
     run_name: str | None = None,
     legacy_compatibility: bool = False,
+    authority_profile_id: str = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
 ) -> EyeAngleRunTables:
-    """Load logical angle, QA, and support arrays for one eye-angle run."""
+    """Load logical angle, QA, and support arrays for one eye-angle run.
 
-    run_group, resolved_run, run_path = resolve_eye_angle_run(
-        root,
-        run_name,
-        legacy_compatibility=legacy_compatibility,
-    )
+    The default profile resolves selector-eligible runs only.  The
+    selector-ineligible canary profile reads one exact named complete
+    candidate, never a selector, and never with legacy compatibility.
+    """
+
+    if authority_profile_id == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1:
+        if legacy_compatibility:
+            raise EyeAngleIOError(
+                "Selector-ineligible eye-angle authority cannot be combined with "
+                "legacy compatibility."
+            )
+        if not isinstance(run_name, str):
+            raise EyeAngleIOError(
+                "Selector-ineligible eye-angle authority requires one explicit run; "
+                "latest discovery is forbidden."
+            )
+        run_group, resolved_run, run_path = resolve_completed_ineligible_eye_angle_run(
+            root,
+            run_name,
+        )
+    elif authority_profile_id == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1:
+        run_group, resolved_run, run_path = resolve_eye_angle_run(
+            root,
+            run_name,
+            legacy_compatibility=legacy_compatibility,
+        )
+    else:
+        raise EyeAngleIOError(
+            f"Unsupported eye-angle authority profile {authority_profile_id!r}."
+        )
     _require_eye_angle_payload_contract(
         run_group,
         legacy_compatibility=legacy_compatibility,
@@ -1564,6 +1590,27 @@ def aligned_frame_values(
     return np.asarray(values[frame_indices], dtype=dtype)
 
 
+def _candidate_eye_angle_source_identity(tables: EyeAngleRunTables) -> dict[str, Any]:
+    """Name the exact candidate eye-angle attempt a consumer read.
+
+    A selected run is identified by its name and path because the selector
+    binds them; a candidate has no selector, so its consumer records the
+    profile it was read under and the lifecycle it had at read time.
+    """
+
+    eligible = tables.attrs.get("stage_selector_eligible")
+    if eligible is not False:
+        raise EyeAngleIOError(
+            f"Eye-angle run {tables.run_name!r} is not selector-ineligible."
+        )
+    return {
+        "source_eye_angle_authority_profile": (
+            EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
+        ),
+        "source_eye_angle_selector_eligible": False,
+    }
+
+
 def load_eye_gaze_frame_series(
     root: zarr.Group,
     *,
@@ -1572,8 +1619,14 @@ def load_eye_gaze_frame_series(
     frames: np.ndarray,
     allowed_families: tuple[str, ...],
     legacy_compatibility: bool = False,
+    authority_profile_id: str = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """Load frame-aligned gaze series for bout-level eye summaries."""
+    """Load frame-aligned gaze series for bout-level eye summaries.
+
+    Under the selector-ineligible canary profile the returned source refs
+    additionally record the profile and the candidate's lifecycle; refs read
+    under the default profile keep their existing field set.
+    """
 
     family = str(eye_angle_family).strip()
     if family not in allowed_families:
@@ -1584,6 +1637,7 @@ def load_eye_gaze_frame_series(
         root,
         run_name=eye_angle_run,
         legacy_compatibility=legacy_compatibility,
+        authority_profile_id=authority_profile_id,
     )
     if tables.schema_version < 2:
         raise EyeAngleIOError(
@@ -1651,6 +1705,8 @@ def load_eye_gaze_frame_series(
         "source_eye_angle_family": family,
         "source_eye_angle_arrays": source_arrays,
     }
+    if authority_profile_id == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1:
+        source_refs.update(_candidate_eye_angle_source_identity(tables))
     return series, source_refs
 
 

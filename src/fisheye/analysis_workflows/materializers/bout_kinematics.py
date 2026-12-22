@@ -31,6 +31,9 @@ from ...analysis.bout_kinematics import (
     LAYOUT_COMPACT_TABULAR_V2,
     resolve_bout_kinematics_tables,
 )
+from ...analysis.eye_angle_io import (
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+)
 from ...analysis.bout_kinematics_schema import (
     validate_bout_kinematics_array_manifest,
 )
@@ -61,6 +64,10 @@ COMPUTE_PUBLISH_SCHEMA_ID = "palette.bout_kinematics_compute_publish.v1"
 PROMOTION_SCHEMA_ID = "palette.bout_kinematics_candidate_promotion.v1"
 DEFAULT_OUTPUT_SHARD_ROWS = 262_144
 COMMON_LOCK_SUFFIX = "bout-kinematics-publish"
+COMPUTE_CANDIDATE_PUBLICATION_POLICY = (
+    "atomic_publish_named_candidate_without_pointer_update"
+)
+EYE_ANGLE_AUTHORITY_PROFILE_ARGUMENT = "--eye-angle-authority-profile"
 MANAGED_COMPUTE_WRITER_ARGUMENTS = {
     "--output-zarr-path",
     "--output-shard-rows",
@@ -111,13 +118,16 @@ class BoutKinematicsComputePlan:
     target_run_path: Path
     output_shard_rows: int
     writer_arguments: tuple[str, ...]
+    selector_ineligible: bool = False
+    latest_before: str | None = None
+    latest_complete_before: str | None = None
 
     @property
     def local_run_path(self) -> Path:
         return self.local_zarr / "analysis" / "bout_kinematics_runs" / self.run_name
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_id": COMPUTE_MATERIALIZATION_SCHEMA_ID,
             "source_zarr": str(self.source_zarr),
             "source_access": "read_only_during_compute",
@@ -130,6 +140,14 @@ class BoutKinematicsComputePlan:
             "writer_arguments": list(self.writer_arguments),
             "publication_policy": "atomic_publish_then_complete_and_promote",
         }
+        if self.selector_ineligible:
+            # Keys added only for a candidate plan; a promoting plan keeps
+            # its existing bytes.
+            payload["publication_policy"] = COMPUTE_CANDIDATE_PUBLICATION_POLICY
+            payload["selector_eligible"] = False
+            payload["latest_before"] = self.latest_before
+            payload["latest_complete_before"] = self.latest_complete_before
+        return payload
 
 
 def _safe_run_name(value: str, *, label: str) -> str:
@@ -221,8 +239,18 @@ def build_bout_kinematics_compute_plan(
     run_name: str,
     output_shard_rows: int = DEFAULT_OUTPUT_SHARD_ROWS,
     writer_arguments: Sequence[str] = (),
+    selector_ineligible: bool = False,
 ) -> BoutKinematicsComputePlan:
-    """Build a read-only fresh-computation plan without creating paths."""
+    """Build a read-only fresh-computation plan without creating paths.
+
+    ``selector_ineligible`` publishes the computed run as a named candidate:
+    complete, not selectable, parent selectors unchanged.  A candidate
+    eye-angle input is admitted only for such a plan, so a candidate can never
+    feed a promoted run.
+    """
+
+    if type(selector_ineligible) is not bool:
+        raise TypeError("selector_ineligible must be an exact bool")
 
     source = Path(source_zarr).expanduser().resolve()
     scratch = Path(scratch_root).expanduser().resolve()
@@ -248,11 +276,32 @@ def build_bout_kinematics_compute_plan(
             "Bout-kinematics compute materializer owns these writer arguments: "
             + ", ".join(forbidden)
         )
+    eye_profile = _forwarded_eye_angle_authority_profile(forwarded)
+    if (
+        eye_profile == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
+        and not selector_ineligible
+    ):
+        raise ValueError(
+            "A selector-ineligible eye-angle run cannot feed a promoted "
+            "bout-kinematics run; add --selector-ineligible to publish the "
+            "result as a named candidate."
+        )
     target = source / "analysis" / "bout_kinematics_runs" / name
     if target.exists():
         raise FileExistsError(
             f"Refusing to replace existing authoritative run: {target}"
         )
+    latest_before: str | None = None
+    latest_complete_before: str | None = None
+    if selector_ineligible:
+        parent = open_zarr_root(source, mode="r").get("analysis/bout_kinematics_runs")
+        if isinstance(parent, zarr.Group):
+            latest = parent.attrs.get("latest")
+            latest_complete = parent.attrs.get("latest_complete")
+            latest_before = None if latest is None else str(latest)
+            latest_complete_before = (
+                None if latest_complete is None else str(latest_complete)
+            )
     return BoutKinematicsComputePlan(
         source_zarr=source,
         scratch_root=scratch,
@@ -261,7 +310,30 @@ def build_bout_kinematics_compute_plan(
         target_run_path=target,
         output_shard_rows=int(output_shard_rows),
         writer_arguments=forwarded,
+        selector_ineligible=selector_ineligible,
+        latest_before=latest_before,
+        latest_complete_before=latest_complete_before,
     )
+
+
+def _forwarded_eye_angle_authority_profile(arguments: Sequence[str]) -> str | None:
+    """Return the eye-angle lifecycle profile named in forwarded writer arguments."""
+
+    values: list[str] = []
+    for index, argument in enumerate(arguments):
+        if argument == EYE_ANGLE_AUTHORITY_PROFILE_ARGUMENT:
+            if index + 1 >= len(arguments):
+                raise ValueError(
+                    f"{EYE_ANGLE_AUTHORITY_PROFILE_ARGUMENT} requires a value."
+                )
+            values.append(str(arguments[index + 1]))
+        elif argument.startswith(EYE_ANGLE_AUTHORITY_PROFILE_ARGUMENT + "="):
+            values.append(argument.split("=", 1)[1])
+    if len(set(values)) > 1:
+        raise ValueError(
+            f"{EYE_ANGLE_AUTHORITY_PROFILE_ARGUMENT} was given conflicting values."
+        )
+    return values[0] if values else None
 
 
 def _iter_arrays(group: zarr.Group, prefix: str = ""):
@@ -491,22 +563,19 @@ def _consolidate_and_validate_bout_visibility(
             )
 
 
-def publish_bout_kinematics_candidate(
-    plan: BoutKinematicsStoragePlan,
+def _named_candidate_publication_callbacks(
     *,
-    source_logical_sha256: str,
-    materialization_payload: Mapping[str, Any],
-    copy_backend: str,
-) -> dict[str, Any]:
-    """Atomically publish one validated candidate without moving pointers."""
+    source_zarr: Path,
+    run_name: str,
+    latest_before: str | None,
+    latest_complete_before: str | None,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Return the publish callbacks that keep one run a named candidate.
 
-    def validate(path: Path) -> dict[str, Any]:
-        return _validate_bout_run(
-            path,
-            expected_logical_sha256=source_logical_sha256,
-            expected_run_name=plan.run_name,
-            require_small_run_profile=True,
-        )
+    The run is completed without a parent, the parent selectors must still
+    hold their planned values, and the run must stay selector-ineligible
+    through consolidation.
+    """
 
     def prepare(root: zarr.Group) -> tuple[zarr.Group]:
         return (
@@ -524,20 +593,20 @@ def publish_bout_kinematics_candidate(
         mark_run_complete(
             run_group,
             parent_group=None,
-            run_name=plan.run_name,
+            run_name=run_name,
             run_provenance=run_group.attrs.get("run_provenance"),
         )
 
     def verify(root: zarr.Group) -> None:
         parent = root["analysis/bout_kinematics_runs"]
         if (
-            parent.attrs.get("latest") != plan.latest_before
-            or parent.attrs.get("latest_complete") != plan.latest_complete_before
+            parent.attrs.get("latest") != latest_before
+            or parent.attrs.get("latest_complete") != latest_complete_before
         ):
             raise RuntimeError(
                 "Non-promoting publication changed bout-kinematics parent pointers."
             )
-        candidate = parent.get(plan.run_name)
+        candidate = parent.get(run_name)
         if not isinstance(candidate, zarr.Group):
             raise RuntimeError("Published bout-kinematics candidate is missing.")
         if (
@@ -555,8 +624,8 @@ def publish_bout_kinematics_candidate(
         run_group: zarr.Group,
     ) -> None:
         if (
-            parent.attrs.get("latest") != plan.latest_before
-            or parent.attrs.get("latest_complete") != plan.latest_complete_before
+            parent.attrs.get("latest") != latest_before
+            or parent.attrs.get("latest_complete") != latest_complete_before
             or run_group.attrs.get("palette_run_completion_status") != "complete"
             or run_group.attrs.get("stage_selector_eligible") is not False
         ):
@@ -565,15 +634,44 @@ def publish_bout_kinematics_candidate(
                 "pointer-preserving state before consolidation."
             )
         _consolidate_and_validate_bout_visibility(
-            plan.source_zarr,
-            run_name=plan.run_name,
+            source_zarr,
+            run_name=run_name,
             expected_selector_eligible=False,
-            expected_latest=plan.latest_before,
-            expected_latest_complete=plan.latest_complete_before,
+            expected_latest=latest_before,
+            expected_latest_complete=latest_complete_before,
         )
 
     def repair_failed_visibility(_target_run_path: Path) -> None:
-        consolidate_metadata_capture_expected_warnings(plan.source_zarr)
+        consolidate_metadata_capture_expected_warnings(source_zarr)
+
+    return prepare, complete, verify, activate, repair_failed_visibility
+
+
+def publish_bout_kinematics_candidate(
+    plan: BoutKinematicsStoragePlan,
+    *,
+    source_logical_sha256: str,
+    materialization_payload: Mapping[str, Any],
+    copy_backend: str,
+) -> dict[str, Any]:
+    """Atomically publish one validated candidate without moving pointers."""
+
+    def validate(path: Path) -> dict[str, Any]:
+        return _validate_bout_run(
+            path,
+            expected_logical_sha256=source_logical_sha256,
+            expected_run_name=plan.run_name,
+            require_small_run_profile=True,
+        )
+
+    prepare, complete, verify, activate, repair_failed_visibility = (
+        _named_candidate_publication_callbacks(
+            source_zarr=plan.source_zarr,
+            run_name=plan.run_name,
+            latest_before=plan.latest_before,
+            latest_complete_before=plan.latest_complete_before,
+        )
+    )
 
     return atomic_publish_run_group(
         AtomicRunPublishSpec(
@@ -718,6 +816,70 @@ def publish_computed_bout_kinematics_run(
     )
 
 
+def publish_computed_bout_kinematics_candidate(
+    plan: BoutKinematicsComputePlan,
+    *,
+    logical_sha256: str,
+    materialization_payload: Mapping[str, Any],
+    copy_backend: str,
+) -> dict[str, Any]:
+    """Publish one freshly computed local run as a named candidate.
+
+    The run becomes complete and stays selector-ineligible; ``latest`` and
+    ``latest_complete`` keep the values recorded in the plan.
+    """
+
+    if not plan.selector_ineligible:
+        raise ValueError(
+            "Candidate publication requires a selector-ineligible compute plan."
+        )
+
+    def validate(path: Path) -> dict[str, Any]:
+        return _validate_bout_run(
+            path,
+            expected_logical_sha256=logical_sha256,
+            expected_run_name=plan.run_name,
+            require_small_run_profile=True,
+        )
+
+    prepare, complete, verify, activate, repair_failed_visibility = (
+        _named_candidate_publication_callbacks(
+            source_zarr=plan.source_zarr,
+            run_name=plan.run_name,
+            latest_before=plan.latest_before,
+            latest_complete_before=plan.latest_complete_before,
+        )
+    )
+
+    return atomic_publish_run_group(
+        AtomicRunPublishSpec(
+            source_zarr=plan.source_zarr,
+            local_run_path=plan.local_run_path,
+            target_run_path=plan.target_run_path,
+            run_name=plan.run_name,
+            lock_suffix=COMMON_LOCK_SUFFIX,
+            publish_schema_id=COMPUTE_PUBLISH_SCHEMA_ID,
+            policy="node_local_compute_atomic_nonpromoting_publish",
+            rollback_policy=(
+                "retain_failed_public_tombstone_leave_unleased_parent_state_untouched"
+            ),
+        ),
+        copy_backend=copy_backend,
+        validate_run=validate,
+        prepare_parents=prepare,
+        complete_run=complete,
+        verify_pointers=verify,
+        activate_run=activate,
+        repair_failed_publication_visibility=repair_failed_visibility,
+        payload_metadata={
+            "copy_backend": copy_backend,
+            "promotion_policy": "named_candidate_only_parent_pointers_unchanged",
+            "materialization": json_attr_safe(dict(materialization_payload)),
+        },
+        accept_persisted_activation_on_callback_error=False,
+    )
+
+
 def materialize_bout_kinematics_compute(
     source_zarr: str | Path,
     *,
@@ -728,8 +890,14 @@ def materialize_bout_kinematics_compute(
     copy_backend: str = "rsync",
     apply: bool = False,
     keep_scratch: bool = False,
+    selector_ineligible: bool = False,
 ) -> dict[str, Any]:
-    """Compute locally from read-only inputs and atomically publish the run."""
+    """Compute locally from read-only inputs and atomically publish the run.
+
+    By default the published run is promoted.  With ``selector_ineligible``
+    it is published as a named candidate and the parent selectors are left
+    unchanged.
+    """
 
     plan = build_bout_kinematics_compute_plan(
         source_zarr,
@@ -737,6 +905,7 @@ def materialize_bout_kinematics_compute(
         run_name=run_name,
         output_shard_rows=output_shard_rows,
         writer_arguments=writer_arguments,
+        selector_ineligible=selector_ineligible,
     )
     result: dict[str, Any] = {
         "schema_id": COMPUTE_MATERIALIZATION_SCHEMA_ID,
@@ -789,7 +958,12 @@ def materialize_bout_kinematics_compute(
             "local_validation": local_validation,
         }
         local_group.attrs["node_local_materialization"] = json_attr_safe(local_payload)
-        publish = publish_computed_bout_kinematics_run(
+        publisher = (
+            publish_computed_bout_kinematics_candidate
+            if plan.selector_ineligible
+            else publish_computed_bout_kinematics_run
+        )
+        publish = publisher(
             plan,
             logical_sha256=str(logical["logical_sha256"]),
             materialization_payload=local_payload,
@@ -800,7 +974,7 @@ def materialize_bout_kinematics_compute(
                 "status": "complete",
                 "local_materialization": local_payload,
                 "publish": publish,
-                "promoted": True,
+                "promoted": not plan.selector_ineligible,
             }
         )
         succeeded = True
@@ -1131,6 +1305,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate and promote an existing named candidate without copying it.",
     )
+    parser.add_argument(
+        "--selector-ineligible",
+        action="store_true",
+        help=(
+            "With --compute: publish the computed run as a named candidate "
+            "(complete, not selectable, latest and latest_complete unchanged). "
+            "Required when the bout writer reads a selector-ineligible "
+            "eye-angle run."
+        ),
+    )
     parser.add_argument("--source-run", default="latest_complete")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--scratch-root", type=Path)
@@ -1155,6 +1339,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args, remaining = parser.parse_known_args(argv)
     if remaining and not args.compute:
         parser.error("writer arguments after -- are supported only with --compute")
+    if args.selector_ineligible and not args.compute:
+        parser.error("--selector-ineligible is supported only with --compute")
     if remaining and remaining[0] != "--":
         parser.error(
             "unrecognized materializer arguments; place bout-writer arguments after --"
@@ -1181,6 +1367,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             copy_backend=args.copy_backend,
             apply=bool(args.apply),
             keep_scratch=bool(args.keep_scratch),
+            selector_ineligible=bool(args.selector_ineligible),
         )
     else:
         result = materialize_bout_kinematics_storage(
