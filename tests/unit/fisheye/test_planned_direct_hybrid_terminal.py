@@ -407,6 +407,29 @@ def _hybrid_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **options):
     )
 
 
+def test_downstream_package_cleanup_waits_for_bundle_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _layout, plan = _hybrid_plan(
+        tmp_path,
+        monkeypatch,
+        canonical_keypoints_from_hybrid_provider=True,
+        hybrid_crop_native_shape_hw=(384, 384),
+        activate_subject_mask_bundle=True,
+    )
+    jobs = {job.job_key: job for job in plan.lsf_workflow.jobs}
+    activation_key = plan.target_plans[0]["subject_mask_bundle_activation"]["job_key"]
+    validation_key = "validate:sleepyfish_cam2010093"
+
+    assert plan.cleanup_nrs_after_success is True
+    assert plan.lsf_workflow.jobs[-1] is jobs["nrs_cleanup"]
+    # With activation planned, the target's terminal job is the activation,
+    # which itself waits for validation; packages outlive both.
+    assert activation_key != validation_key
+    assert jobs["nrs_cleanup"].dependency.upstream_job_keys == (activation_key,)
+    assert validation_key in jobs[activation_key].dependency.upstream_job_keys
+
+
 def test_hybrid_canonical_keypoint_option_renders_the_full_canonical_chain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -416,6 +439,8 @@ def test_hybrid_canonical_keypoint_option_renders_the_full_canonical_chain(
         canonical_keypoints_from_hybrid_provider=True,
         hybrid_crop_native_shape_hw=(384, 384),
         activate_subject_mask_bundle=True,
+        # The golden pins the plan without the default package cleanup job.
+        cleanup_nrs_after_success=False,
     )
     t = "sleepyfish_cam2010093"
     order = [job.job_key for job in plan.lsf_workflow.topological_jobs()]
