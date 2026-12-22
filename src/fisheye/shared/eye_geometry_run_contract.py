@@ -1,10 +1,14 @@
 """Single owner of the ``analysis/eye_geometry_runs`` persisted contract.
 
-An eye-geometry run stores one ellipse per eye and row, measured from a
-recording's refined eye masks and the crop pixels those masks were inferred
-from, with a registered recipe from :mod:`fisheye.shared.mask_geometry`.
+An eye-geometry run stores, per eye and row, the moment-equivalent ellipse
+of the eye mask: centre, two axis lengths and angle derived from weighted
+second-order image moments of the refined eye mask's pixels (weights from the
+crop pixels those masks were inferred from), with a registered recipe from
+:mod:`fisheye.shared.mask_geometry`.  No ellipse is fitted to an outline; the
+lengths describe the spread of the weighted pixels, not the eye's extent
+(``EYE_GEOMETRY_ELLIPSE_DESCRIPTOR`` states this in machine-readable form).
 
-It reuses the eye-geometry grammar subject shape already publishes and eye
+It reuses the numeric layout subject shape already publishes and eye
 angles already read: per eye ``ellipse_params`` float32 ``[row, 5]``
 (``ellipse_cxcy_wh_angle``: px, px, px, px, deg; NaN-filled) and
 ``ellipse_success`` bool, plus the subject-shape failure-reason codec (UTF-8,
@@ -187,11 +191,55 @@ PIXEL_DECODE_BACKENDS = frozenset(
 # declarable: they are recorded only for the paths that really produce them.
 INJECTED_FRAME_READER_DECODE_BACKENDS = frozenset({DECODE_BACKEND_INJECTED_FRAME_READER})
 
-# Coordinates: identical descriptor id/units to subject shape's ellipse arrays.
+# Coordinates: the same numeric layout as subject shape's ellipse arrays.
 ELLIPSE_CENTER_COORDINATE_SPACE = "source_camera_image_px"
 ELLIPSE_CENTER_TRANSLATION_POLICY = "add_row_xy_to_center_only"
 ELLIPSE_TRANSFORM_POLICY = "translation_only_roi_to_source_camera_v1"
+# The fields that must agree with subject shape's ``ellipse_params`` for one
+# numeric layout to hold (eye angles v7 reads both through the v6 kernel):
+# the canonical coordinate geometry type, components, units, pixel convention
+# and coordinate profile subject shape publishes for its ellipse arrays, and
+# the angle convention (degrees of the major axis in [0, 180), y down).
+# ``geometry_type`` names that five-component layout in the closed canonical
+# coordinate vocabulary; it does not say how the numbers were estimated.
+EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT: dict[str, Any] = {
+    "geometry_type": "ellipse_cxcy_wh_angle",
+    "components": ["center_x", "center_y", "width", "height", "angle"],
+    "units": ["px", "px", "px", "px", "deg"],
+    "pixel_convention": "continuous",
+    "profile_id": "source_camera_image_px.top_left_y_down.v1",
+    "angle_semantics": "major_axis_degrees_0_to_180_y_down",
+}
+# What the five numbers are.  Subject shape fits an ellipse to the mask
+# outline (cv2.fitEllipse); an eye-geometry run does not fit anything: its
+# numbers are the ellipse with the same weighted second-order image moments
+# as the recipe-weighted pixels of the eye mask.  Centre = weighted centroid;
+# width/height = 4 * sqrt(eigenvalues) of the weighted position covariance,
+# major then minor (the convention under which a uniformly filled ellipse
+# gets its true full axis lengths; for a weighted region they measure the
+# spread of the weighted pixels, not the eye's extent); angle = the principal
+# (largest-eigenvalue) axis, same convention as subject shape's.
 EYE_GEOMETRY_ELLIPSE_DESCRIPTOR: dict[str, Any] = {
+    "geometry_type": "ellipse_cxcy_wh_angle",
+    "components": ["center_x", "center_y", "width", "height", "angle"],
+    "units": ["px", "px", "px", "px", "deg"],
+    "pixel_convention": "continuous",
+    "profile_id": "source_camera_image_px.top_left_y_down.v1",
+    "ellipse_kind": "moment_equivalent_ellipse_same_weighted_second_moments_not_fitted",
+    "estimator": "recipe_weighted_second_order_image_moments_of_eye_mask_pixels",
+    "center_semantics": "weighted_centroid",
+    "width_height_semantics": "4_sqrt_weighted_position_covariance_eigenvalues_major_then_minor",
+    "width_height_meaning": (
+        "spread_of_weighted_pixels_not_eye_extent_equal_to_full_axis_lengths_"
+        "only_for_a_uniformly_filled_ellipse"
+    ),
+    "angle_semantics": "major_axis_degrees_0_to_180_y_down",
+    "angle_axis": "principal_axis_largest_eigenvalue_of_weighted_position_covariance",
+}
+# The descriptor runs were written with before this correction (never
+# released).  Kept only so such a run is refused with a message that names
+# the cause; there is no compatibility reading of it.
+EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR: dict[str, Any] = {
     "geometry_type": "ellipse_cxcy_wh_angle",
     "components": ["center_x", "center_y", "width", "height", "angle"],
     "units": ["px", "px", "px", "px", "deg"],
@@ -200,6 +248,14 @@ EYE_GEOMETRY_ELLIPSE_DESCRIPTOR: dict[str, Any] = {
     "width_height_semantics": "full_axis_lengths_major_then_minor",
     "angle_semantics": "major_axis_degrees_0_to_180_y_down",
 }
+EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE = "pre_release_ellipse_descriptor"
+EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE = (
+    "this eye-geometry run was written with the pre-release eye-geometry "
+    "descriptor, which described its moment-derived numbers as an ellipse's "
+    "full axis lengths without saying they are weighted second moments and not "
+    "a fit; it is refused and must be re-made with the current eye-geometry "
+    "code (there is no compatibility reading of pre-release runs)"
+)
 
 # Reason codec: the subject-shape fixed-width codec.
 REASON_BYTES_WIDTH = 64
@@ -331,6 +387,25 @@ def _issue(code: str, path: str, message: str) -> EyeGeometryRunIssue:
     return EyeGeometryRunIssue(code=code, path=path, message=message)
 
 
+def _pre_release_descriptor_issue(path: str) -> EyeGeometryRunIssue:
+    return _issue(
+        EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE,
+        path,
+        EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE[0].upper()
+        + EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE[1:]
+        + ".",
+    )
+
+
+def pre_release_descriptor_refusal(issues: Sequence[Any]) -> str | None:
+    """The plain refusal message when ``issues`` name a pre-release run, else None."""
+
+    for issue in issues:
+        if getattr(issue, "code", None) == EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE:
+            return str(issue.message)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -376,6 +451,27 @@ def _is_array(node: Any) -> bool:
 
 def _attrs(node: Any) -> dict[str, Any]:
     return dict(getattr(node, "attrs", {}) or {})
+
+
+def _pre_release_descriptor_paths(run: Any) -> list[str]:
+    """Where a run carries the pre-release ellipse descriptor (empty if nowhere)."""
+
+    paths: list[str] = []
+    identity = _attrs(run).get(EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR)
+    coordinates = identity.get("coordinates") if isinstance(identity, Mapping) else None
+    if (
+        isinstance(coordinates, Mapping)
+        and coordinates.get("ellipse_descriptor") == EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR
+    ):
+        paths.append(f"{EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR}.coordinates.ellipse_descriptor")
+    for component in EYE_GEOMETRY_COMPONENT_ORDER:
+        group = _get(run, f"components/{component}")
+        if (
+            _is_group(group)
+            and _attrs(group).get("ellipse_descriptor") == EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR
+        ):
+            paths.append(f"components/{component}@ellipse_descriptor")
+    return paths
 
 
 def _stamp_record(node: Any, attr_name: str, record: Mapping[str, Any]) -> str:
@@ -2108,6 +2204,10 @@ def validate_eye_geometry_run(
     run = _get(root, eye_geometry_run_path(run_name))
     if not _is_group(run):
         return (_issue("run_missing", eye_geometry_run_path(run_name), "Run group is absent."),)
+    pre_release = _pre_release_descriptor_paths(run)
+    if pre_release:
+        # Refused outright, with the cause named; no further check can admit it.
+        return (_pre_release_descriptor_issue(pre_release[0]),)
     _check_run_attrs(run, run_name, root, require_complete, issues)
     key = _get(run, "instance_key")
     row_count = int(key.shape[0]) if _is_array(key) and len(key.shape) == 1 else None
@@ -2255,6 +2355,17 @@ def validate_eye_geometry_run_authority(
     issues: list[EyeGeometryRunIssue] = []
     if not isinstance(record, Mapping) or set(record) != _AUTHORITY_KEYS:
         return (_issue("authority_invalid", "$", "Authority fields are not exact."),)
+    sealed_components = record.get("component_attrs")
+    if record.get("ellipse_descriptor") == EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR or (
+        isinstance(sealed_components, Mapping)
+        and any(
+            isinstance(attrs, Mapping)
+            and attrs.get("ellipse_descriptor") == EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR
+            for attrs in sealed_components.values()
+        )
+    ):
+        # Sealed from a pre-release run: refused outright, with the cause named.
+        return (_pre_release_descriptor_issue("ellipse_descriptor"),)
     body = {k: v for k, v in record.items() if k != "record_sha256"}
     if record.get("record_sha256") != canonical_json_sha256(body):
         issues.append(_issue("authority_digest_mismatch", "record_sha256", "Self-digest does not reproduce."))
@@ -2268,6 +2379,10 @@ def validate_eye_geometry_run_authority(
         or set(record["allowed_arrays"]) != set(EYE_GEOMETRY_AUTHORITY_ARRAY_PATHS)
     ):
         issues.append(_issue("authority_invalid", "$", "Authority header or array set differs."))
+    if record.get("ellipse_descriptor") != EYE_GEOMETRY_ELLIPSE_DESCRIPTOR:
+        issues.append(
+            _issue("authority_invalid", "ellipse_descriptor", "Not the eye-geometry ellipse descriptor.")
+        )
     if not issues:
         recipe_block = record.get("recipe")
         try:

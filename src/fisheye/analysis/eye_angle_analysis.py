@@ -74,6 +74,11 @@ from fisheye.shared.eye_geometry_source import (
     resolve_subject_shape_assignment_keypoint_authority_pointer,
 )
 from fisheye.shared.eye_geometry_run_contract import (
+    EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
+    EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE,
+    EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR,
+    EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT,
+    pre_release_descriptor_refusal,
     validate_eye_geometry_run_authority,
 )
 from fisheye.shared.subject_shape_coordinate_publication import (
@@ -174,6 +179,7 @@ from fisheye.shared.eye_angle_schema import (
     eye_qa_channel_metadata,
     eye_vector_channel_metadata,
     is_median_filtered_method_version,
+    is_moment_equivalent_ellipse_method_version,
     _formula_for_angle_channel as _schema_formula_for_angle_channel,
     semantic_angle_channel_order as _schema_semantic_angle_channel_order,
     validate_eye_angle_compact_arrays,
@@ -232,8 +238,10 @@ EYE_ANGLE_METHOD_VERSION_V5 = "eye_angle_analysis.v5"
 EYE_ANGLE_METHOD_VERSION_V6 = "eye_angle_analysis.v6"
 # v7: exactly v6 (subject-shape body frame with keypoint fallback, stored
 # median arrays), except that the per-eye ellipse inputs are read from an
-# explicitly named analysis/eye_geometry_runs/<run> (darkness-weighted second
-# moments inside the refined eye masks).  Always a selector-ineligible
+# explicitly named analysis/eye_geometry_runs/<run>: moment-equivalent
+# ellipses (darkness-weighted second-order image moments of the refined eye
+# mask's pixels), not ellipses fitted to the mask outline as v5/v6 read.  Same
+# numeric layout, so the v6 kernel reads them unchanged.  Always a selector-ineligible
 # candidate: the eye-geometry family is candidate-only.
 EYE_ANGLE_METHOD_VERSION_V7 = "eye_angle_analysis.v7"
 EYE_ANGLE_METHOD_VERSION = EYE_ANGLE_METHOD_VERSION_V5
@@ -519,6 +527,8 @@ def v7_ellipse_eye_geometry_run_from_attrs(attrs: Mapping[str, Any]) -> str:
     ``eye_angle_source_contracts.ellipse_source``.  A run written with the
     pre-release form (flat attrs naming the subject-shape run) is refused with
     a message that says so; there is no compatibility reading of that form.
+    A run whose sealed ellipse source carries the pre-release eye-geometry
+    ellipse descriptor is refused the same way.
     """
 
     if attrs.get("method_version") != EYE_ANGLE_METHOD_VERSION_V7:
@@ -561,6 +571,12 @@ def v7_ellipse_eye_geometry_run_from_attrs(attrs: Mapping[str, Any]) -> str:
             f"({stage!r}, {run!r}, {attrs.get('source_geometry_kind')!r}) do not "
             f"name its sealed eye-geometry run {EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/"
             f"{sealed_run}."
+        )
+    if ellipse_source.get("ellipse_descriptor") == EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR:
+        raise ValueError(
+            f"Eye-angle run refused: its ellipses come from {EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/"
+            f"{sealed_run}, and {EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE}; re-make "
+            "that run, then this eye-angle run."
         )
     return sealed_run
 
@@ -1418,7 +1434,7 @@ def _build_eye_angle_algorithm_contract(
 
 def _v7_ellipse_input_contract(v6_ellipse_input: Mapping[str, Any]) -> Dict[str, object]:
     """eye_angle_analysis.v7 ellipse inputs: the v6 block, with its estimator
-    restated for the eye-geometry run's weighted second-moment ellipses.
+    restated for the eye-geometry run's moment-equivalent (not fitted) ellipses.
 
     The circularity gate is deliberately unchanged (recorded, not retuned).
     """
@@ -1432,18 +1448,24 @@ def _v7_ellipse_input_contract(v6_ellipse_input: Mapping[str, Any]) -> Dict[str,
                 "candidate bound by its detached authority record)"
             ),
             "estimator": (
-                "darkness-weighted second moments of the pixels inside the refined "
-                "eye mask, with the eye-geometry run's registered recipe "
+                "moment-equivalent ellipse (the ellipse with the same darkness-weighted "
+                "second-order image moments as the pixels inside the refined eye mask), "
+                "with the eye-geometry run's registered recipe "
                 "(eye_angle_source_contracts.ellipse_source.recipe_id and "
-                "recipe_sha256); not cv2.fitEllipse"
+                "recipe_sha256); not fitted to the mask outline, not cv2.fitEllipse"
             ),
+            "ellipse_kind": "moment_equivalent_not_fitted",
             "parameter_normalization": (
-                "weighted second-moment ellipse: full axis lengths are "
-                "4 * sqrt(eigenvalue) of the weighted pixel-centre covariance, "
-                "reordered so major >= minor; major-axis angle normalized to "
-                "[0, 180) degrees, y-down"
+                "moment-equivalent ellipse: centre is the weighted centroid; axis "
+                "lengths are 4 * sqrt(eigenvalue) of the weighted pixel-centre "
+                "covariance, major then minor; angle is the principal (major) axis "
+                "normalized to [0, 180) degrees, y-down"
             ),
-            "axis_length_definition": "4 * sqrt(eigenvalue) of the weighted covariance",
+            "axis_length_definition": (
+                "4 * sqrt(eigenvalue) of the weighted position covariance: the spread "
+                "of the weighted pixels, not the eye's extent (equal to the full axis "
+                "lengths only for a uniformly filled ellipse)"
+            ),
             "failed_row_rule": (
                 "ellipse_success false (NaN params) rows are ellipse-invalid with the "
                 "same reason bits as v6; there is no contour-fit fallback"
@@ -1451,7 +1473,7 @@ def _v7_ellipse_input_contract(v6_ellipse_input: Mapping[str, Any]) -> Dict[str,
             "circularity_gate_statement": (
                 f"ellipse_ratio > {ELLIPSE_CIRCULARITY_THRESHOLD} is rejected exactly as "
                 "in v6; the threshold was set for cv2.fitEllipse contour axes and is "
-                "applied unchanged (not retuned) to weighted second-moment axes"
+                "applied unchanged (not retuned) to the moment-equivalent axes"
             ),
             "recipe_change_rule": (
                 "a recipe parameter change is a new eye-geometry recipe digest and run "
@@ -2480,13 +2502,15 @@ def _write_compact_dense_layout(
     median_filtered: bool = False,
     median_window_frames: int = 0,
     median_min_finite: int = 0,
+    moment_equivalent_ellipses: bool = False,
 ) -> None:
     """Pack completed hierarchical eye-angle outputs into compact dense arrays.
 
     ``median_filtered`` (eye_angle_analysis.v6) also stores the median-filtered
     variant of the unsmoothed channels as ``roi_angles_median`` /
     ``frame_angles_median`` (array schema version 2); the packed angle block
-    is unchanged.
+    is unchanged.  ``moment_equivalent_ellipses`` (eye_angle_analysis.v7)
+    selects the array-schema text for moment-equivalent ellipse support arrays.
     """
 
     if int(dense_chunk_rows) <= 0:
@@ -2708,6 +2732,7 @@ def _write_compact_dense_layout(
             n_frames=int(num_frames),
             angle_block_width=int(dense_chunk_columns),
             median_filtered=bool(median_filtered),
+            moment_equivalent_ellipses=bool(moment_equivalent_ellipses),
         )
         byte_planner_adopted = storage_plan is not None
         manifest = eye_angle_array_schema_manifest(
@@ -2786,7 +2811,8 @@ def build_parser() -> argparse.ArgumentParser:
             f"made with {EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD}; its runs "
             "are selector-eligible under the same rules as v5. "
             f"{EYE_ANGLE_METHOD_VERSION_V7} is v6 with the per-eye ellipses read "
-            "from --eye-geometry-run; its runs are always selector-ineligible "
+            "from --eye-geometry-run (moment-equivalent ellipses from weighted "
+            "second moments, not fitted); its runs are always selector-ineligible "
             "candidates."
         ),
     )
@@ -2795,7 +2821,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             f"{EYE_ANGLE_METHOD_VERSION_V7} only (required there, refused otherwise): "
-            "the exact analysis/eye_geometry_runs/<run> whose ellipses are read. "
+            "the exact analysis/eye_geometry_runs/<run> whose moment-equivalent "
+            "ellipses (weighted second moments, not fitted) are read. "
             "It must derive from the subject-shape run's refined mask run and rows."
         ),
     )
@@ -4091,6 +4118,26 @@ def _admit_v7_ellipse_source(
             f"{sorted(EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS)}."
         )
 
+    # The numbers' description: exactly the eye-geometry descriptor (moment
+    # equivalent, not fitted), and the fields that make it one numeric layout
+    # with subject shape's ellipse arrays, which the v6 kernel reads.
+    descriptor = authority.get("ellipse_descriptor")
+    if descriptor == EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: "
+            f"{EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE}."
+        )
+    if descriptor != EYE_GEOMETRY_ELLIPSE_DESCRIPTOR or any(
+        descriptor.get(key) != value
+        for key, value in EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT.items()
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: its ellipse descriptor "
+            "is not the eye-geometry moment-equivalent descriptor sharing subject "
+            "shape's ellipse layout "
+            f"({sorted(EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT)})."
+        )
+
     # Same rows: count and row-identity contract digest.
     geometry_rows = int(authority.get("row_count", -1))
     if (
@@ -4228,8 +4275,13 @@ def _admit_v7_ellipse_source(
             "producer": producer,
             "ellipse_descriptor": authority["ellipse_descriptor"],
             "ellipse_axis_definition": (
-                "weighted second-moment axes: full axis length = 4 * sqrt(eigenvalue) "
-                "of the darkness-weighted covariance inside the refined eye mask"
+                "moment-equivalent ellipse, not fitted: centre = weighted centroid; "
+                "axis length = 4 * sqrt(eigenvalue) of the darkness-weighted position "
+                "covariance inside the refined eye mask (a spread of the weighted "
+                "pixels, not the eye's extent); angle = principal axis"
+            ),
+            "subject_shape_shared_layout_fields": sorted(
+                EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT
             ),
             "circularity_gate": {
                 "threshold": float(ELLIPSE_CIRCULARITY_THRESHOLD),
@@ -5820,6 +5872,9 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
     if receipt_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7:
         geometry_run_authority = canonical.get("eye_geometry_run_authority")
         issues = validate_eye_geometry_run_authority(geometry_run_authority)
+        refusal = pre_release_descriptor_refusal(issues)
+        if refusal is not None:
+            raise ValueError(f"Nested eye-geometry run authority refused: {refusal}")
         if issues or canonical.get("eye_geometry_run_authority_sha256") != (
             geometry_run_authority.get("record_sha256")
         ):
@@ -6844,6 +6899,9 @@ def run(
                 n_frames=int(num_frames),
                 angle_block_width=int(args.dense_chunk_columns),
                 median_filtered=is_median_filtered_method_version(method_version),
+                moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                    method_version
+                ),
             )
         )
 
@@ -8027,6 +8085,9 @@ def run(
             ),
             median_min_finite=(
                 int(median_contract["min_finite"]) if median_contract else 0
+            ),
+            moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                method_version
             ),
         )
         phase_seconds["compact_dense_packing"] = float(

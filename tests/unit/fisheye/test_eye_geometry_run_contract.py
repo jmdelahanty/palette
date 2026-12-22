@@ -18,6 +18,8 @@ from fisheye.shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_CANDIDATE_STATUS_ATTR,
     EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_MANIFEST_ATTR,
+    EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE,
+    EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT,
     EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE,
     EYE_GEOMETRY_PIXELS_VERIFIED_CANDIDATE,
     EYE_GEOMETRY_ROWS_PER_SHARD,
@@ -36,6 +38,8 @@ from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V
 from fisheye.shared.zarr_run_completion import RUN_COMPLETION_STATUS_ATTR
 from tests.unit.fisheye import eye_geometry_run_fixture as fixture_module
 from tests.unit.fisheye.eye_geometry_run_fixture import (
+    PRE_RELEASE_ELLIPSE_DESCRIPTOR,
+    pre_release_descriptor_writer,
     reseal_manifest,
     restamp_record,
     write_eye_geometry_run_fixture,
@@ -110,16 +114,128 @@ def test_written_values_round_trip(fx) -> None:
 # ------------------------------------------------- grammar shared with others
 
 
-def test_descriptor_matches_subject_shape_ellipse_descriptor(tmp_path) -> None:
+def test_descriptor_shares_subject_shape_ellipse_layout(tmp_path) -> None:
+    """The fields that make one numeric layout agree with subject shape's."""
+
     from fisheye.shared.subject_shape_coordinate_publication import _geometry_specs
 
     run = zarr.open_group(str(tmp_path / "s.zarr"), mode="w")
     run.require_group("components/eye_left").create_array("ellipse_params", shape=(1, 5), dtype="float32")
     spec = _geometry_specs(run, ("eye_left",))["components/eye_left/ellipse_params"]
-    assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["geometry_type"] == spec["geometry_type"]
-    assert tuple(EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["components"]) == spec["components"]
-    assert tuple(EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["units"]) == spec["units"]
-    assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR["pixel_convention"] == spec["pixel_convention"]
+    layout = EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT
+    assert set(layout) == {
+        "geometry_type",
+        "components",
+        "units",
+        "pixel_convention",
+        "profile_id",
+        "angle_semantics",
+    }
+    assert layout["geometry_type"] == spec["geometry_type"]
+    assert tuple(layout["components"]) == spec["components"]
+    assert tuple(layout["units"]) == spec["units"]
+    assert layout["pixel_convention"] == spec["pixel_convention"]
+    # Subject shape's ellipse arrays take the publication's default profile.
+    assert "profile_id" not in spec
+    assert layout["profile_id"] == "source_camera_image_px.top_left_y_down.v1"
+    # The angle convention is the recipe's (and v5/v6's): major axis, [0, 180), y down.
+    moments = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.record()["moments"]
+    assert layout["angle_semantics"] == moments["theta"]
+    for key, value in layout.items():
+        assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR[key] == value, key
+
+
+def test_descriptor_is_pinned_and_says_moment_equivalent_not_fitted() -> None:
+    assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR == {
+        "geometry_type": "ellipse_cxcy_wh_angle",
+        "components": ["center_x", "center_y", "width", "height", "angle"],
+        "units": ["px", "px", "px", "px", "deg"],
+        "pixel_convention": "continuous",
+        "profile_id": "source_camera_image_px.top_left_y_down.v1",
+        "ellipse_kind": "moment_equivalent_ellipse_same_weighted_second_moments_not_fitted",
+        "estimator": "recipe_weighted_second_order_image_moments_of_eye_mask_pixels",
+        "center_semantics": "weighted_centroid",
+        "width_height_semantics": "4_sqrt_weighted_position_covariance_eigenvalues_major_then_minor",
+        "width_height_meaning": (
+            "spread_of_weighted_pixels_not_eye_extent_equal_to_full_axis_lengths_"
+            "only_for_a_uniformly_filled_ellipse"
+        ),
+        "angle_semantics": "major_axis_degrees_0_to_180_y_down",
+        "angle_axis": "principal_axis_largest_eigenvalue_of_weighted_position_covariance",
+    }
+    # It agrees with what the registered recipe computes.
+    moments = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.record()["moments"]
+    assert moments["axes"] == "4_sqrt_covariance_eigenvalues_full_length_px"
+    assert EYE_GEOMETRY_ELLIPSE_DESCRIPTOR != PRE_RELEASE_ELLIPSE_DESCRIPTOR
+
+
+def test_written_run_carries_the_descriptor_everywhere(fx) -> None:
+    identity = fx.run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR]
+    assert identity["coordinates"]["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
+    for component in ("eye_left", "eye_right"):
+        attrs = fx.run[f"components/{component}"].attrs
+        assert attrs["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    assert authority["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
+
+
+# ------------------------------------------- pre-release descriptor refusal
+
+
+def _pre_release_fixture(tmp_path, monkeypatch):
+    with pre_release_descriptor_writer(monkeypatch):
+        fx = write_eye_geometry_run_fixture(tmp_path / "old.zarr")
+        # The pre-release writer's own validator accepted it.
+        assert validate_eye_geometry_run(fx.root, fx.run_name) == ()
+        authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    return fx, authority
+
+
+def _assert_pre_release_message(message: str) -> None:
+    assert "pre-release eye-geometry descriptor" in message
+    assert "must be re-made" in message
+
+
+def test_pre_release_run_is_refused_at_validate_with_the_named_message(tmp_path, monkeypatch) -> None:
+    fx, _authority = _pre_release_fixture(tmp_path, monkeypatch)
+    identity = fx.run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR]
+    assert identity["coordinates"]["ellipse_descriptor"] == PRE_RELEASE_ELLIPSE_DESCRIPTOR
+    issues = validate_eye_geometry_run(fx.root, fx.run_name)
+    assert [issue.code for issue in issues] == [EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE]
+    _assert_pre_release_message(issues[0].message)
+    with pytest.raises(EyeGeometryRunContractError, match="pre-release eye-geometry descriptor"):
+        build_eye_geometry_run_authority(fx.root, fx.run_name)
+
+
+def test_pre_release_descriptor_in_component_attrs_alone_is_refused(fx) -> None:
+    fx.run["components/eye_right"].attrs["ellipse_descriptor"] = dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR)
+    issues = validate_eye_geometry_run(fx.root, fx.run_name)
+    assert [(i.code, i.path) for i in issues] == [
+        (EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE, "components/eye_right@ellipse_descriptor")
+    ]
+
+
+def test_pre_release_authority_record_is_refused(tmp_path, monkeypatch) -> None:
+    fx, authority = _pre_release_fixture(tmp_path, monkeypatch)
+    assert authority["ellipse_descriptor"] == PRE_RELEASE_ELLIPSE_DESCRIPTOR
+    for issues in (
+        validate_eye_geometry_run_authority(authority),
+        validate_eye_geometry_run_authority(authority, root=fx.root),
+    ):
+        assert [i.code for i in issues] == [EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE]
+        _assert_pre_release_message(issues[0].message)
+
+
+def test_authority_with_another_descriptor_is_refused(fx) -> None:
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    forged = copy.deepcopy(authority)
+    forged["ellipse_descriptor"]["ellipse_kind"] = "fitted_to_outline"
+    body = {k: v for k, v in forged.items() if k != "record_sha256"}
+    from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+    forged["record_sha256"] = canonical_json_sha256(body)
+    issues = validate_eye_geometry_run_authority(forged)
+    assert ("authority_invalid", "ellipse_descriptor") in {(i.code, i.path) for i in issues}
 
 
 def test_reason_codec_is_byte_identical_to_subject_shape() -> None:

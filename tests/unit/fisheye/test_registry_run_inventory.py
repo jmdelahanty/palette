@@ -487,7 +487,8 @@ def test_migration_086_upgrades_an_085_registry_without_touching_rows(tmp_path: 
               for table in counted}
     for table in RUN_INVENTORY_TABLES:
         registry.conn.execute(f"DROP TABLE {table};")
-    registry.conn.execute("DELETE FROM schema_version WHERE version = 86;")
+    # Rewind every migration after 85, so the reopen has them all to apply.
+    registry.conn.execute("DELETE FROM schema_version WHERE version >= 86;")
     registry.conn.execute("PRAGMA user_version = 85;")
     registry.conn.commit()
     registry.close()

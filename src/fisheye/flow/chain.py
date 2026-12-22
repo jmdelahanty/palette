@@ -34,6 +34,15 @@ to retry, up to the step's attempt cap).
 
 This version runs ``lsf`` steps only. ``local`` steps and registry-writer steps
 are described in the addendum and refused here until a chain needs them.
+
+A step's command runs under Palette's own interpreter unless the step declares
+an ``environment``: another Python environment, named and pinned in the sealed
+task, for a model whose dependencies Palette's environment cannot hold. Such a
+step imports no Palette code. The job is still ``node-run`` at the pinned
+Palette commit; only the child process uses the other interpreter. One kind
+exists, ``pinned_env_dir`` (an environment folder with an identity file whose
+SHA-256 is sealed). A container image pinned by its own SHA-256 is a second
+kind, refused here until a chain needs it.
 """
 
 from __future__ import annotations
@@ -100,7 +109,20 @@ _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 _DEFINITION_KEYS = frozenset({"schema", "chain_id", "task_keys", "steps"})
-_STEP_KEYS = frozenset({"name", "needs", "where", "destination", "argv", "validator", "gate"})
+_STEP_KEYS = frozenset({
+    "name", "needs", "where", "destination", "argv", "validator", "gate", "environment",
+})
+ENVIRONMENT_KIND_PINNED_ENV_DIR = "pinned_env_dir"
+_ENVIRONMENT_KEYS = frozenset({"kind", "python", "identity_file", "identity_sha256", "pythonpath"})
+# Never passed from the job to a step's own interpreter: they point Python, or
+# the loader of its compiled extensions, at Palette's environment or at the
+# user's. The job starts through scripts/py, which puts Palette's environment
+# first on PYTHONPATH and on LD_LIBRARY_PATH; a model's own torch and NumPy
+# must not load Palette's libstdc++, OpenMP or CUDA libraries.
+_FOREIGN_ENV_DROPPED = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE",
+                        "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+                        "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                        "LD_LIBRARY_PATH", "LD_PRELOAD")
 _PROBE_KEYS = frozenset({"name", "task_keys"})
 _CONFIG_KEYS = frozenset({
     "schema", "chain_id", "campaign_id", "flow_root", "tasks_dir", "ops_deployment",
@@ -131,6 +153,37 @@ class ProbeRef:
 
 
 @dataclass(frozen=True)
+class StepEnvironment:
+    """The task keys that name a step's own Python environment."""
+
+    kind: str
+    python: str
+    identity_file: str
+    identity_sha256: str
+    pythonpath: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ResolvedEnvironment:
+    """A step's environment with the sealed task's values filled in."""
+
+    kind: str
+    python: Path
+    identity_file: Path
+    identity_sha256: str
+    pythonpath: tuple[Path, ...]
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "python": str(self.python),
+            "identity_file": str(self.identity_file),
+            "identity_sha256": self.identity_sha256,
+            "pythonpath": [str(path) for path in self.pythonpath],
+        }
+
+
+@dataclass(frozen=True)
 class Step:
     name: str
     needs: tuple[str, ...]
@@ -138,6 +191,7 @@ class Step:
     argv: tuple[str, ...]
     validator: ProbeRef
     gate: ProbeRef | None
+    environment: StepEnvironment | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +266,88 @@ def _checked_argv(raw: Any, *, label: str, task_keys: Sequence[str]) -> tuple[st
     return tuple(raw)
 
 
+def _step_environment(raw: Any, *, label: str, task_keys: Sequence[str]) -> StepEnvironment:
+    if not isinstance(raw, dict):
+        raise FlowConfigError(f"{label} must be an object")
+    _only_keys(raw, _ENVIRONMENT_KEYS, label=label)
+    if raw.get("kind") != ENVIRONMENT_KIND_PINNED_ENV_DIR:
+        raise FlowConfigError(
+            f"{label} 'kind' must be {ENVIRONMENT_KIND_PINNED_ENV_DIR!r}; "
+            "no other kind is implemented in this version"
+        )
+    keys = {name: raw.get(name) for name in ("python", "identity_file", "identity_sha256")}
+    pythonpath = raw.get("pythonpath", [])
+    if not isinstance(pythonpath, list):
+        raise FlowConfigError(f"{label} 'pythonpath' must be a list of task keys")
+    for name, key in (*keys.items(), *(("pythonpath", key) for key in pythonpath)):
+        if not isinstance(key, str) or key not in task_keys:
+            raise FlowConfigError(f"{label} '{name}' must name a declared task key")
+    return StepEnvironment(kind=raw["kind"], pythonpath=tuple(pythonpath), **keys)
+
+
+def resolve_environment(step: Step, values: Mapping[str, str]) -> ResolvedEnvironment | None:
+    """Fill a step's environment from the sealed task. Reads no file."""
+
+    declared = step.environment
+    if declared is None:
+        return None
+    return require_environment_shape(
+        ResolvedEnvironment(
+            kind=declared.kind,
+            python=Path(values[declared.python]),
+            identity_file=Path(values[declared.identity_file]),
+            identity_sha256=values[declared.identity_sha256],
+            pythonpath=tuple(Path(values[key]) for key in declared.pythonpath),
+        ),
+        label=f"step {step.name!r} environment",
+    )
+
+
+def require_environment_shape(environment: ResolvedEnvironment, *, label: str) -> ResolvedEnvironment:
+    """Refuse an environment whose values are not well formed. Reads no file."""
+
+    if environment.kind != ENVIRONMENT_KIND_PINNED_ENV_DIR:
+        raise FlowConfigError(f"{label}: kind {environment.kind!r} is not implemented")
+    named = (("python", environment.python), ("identity_file", environment.identity_file),
+             *(("pythonpath", path) for path in environment.pythonpath))
+    for name, path in named:
+        if not path.is_absolute() or ".." in path.parts or os.pathsep in str(path):
+            raise FlowConfigError(f"{label}: '{name}' is not a plain absolute path: {path}")
+    if not isinstance(environment.identity_sha256, str) or not _SHA256.fullmatch(
+        environment.identity_sha256
+    ):
+        raise FlowConfigError(f"{label}: 'identity_sha256' is not 64 lowercase hex characters")
+    # The identity file describes the folder it is in; an interpreter whose
+    # path is outside that folder is not the environment the file identifies.
+    # This compares paths as written and does not follow symbolic links.
+    if environment.identity_file.parent not in environment.python.parents:
+        raise FlowConfigError(
+            f"{label}: the interpreter's path is not below the folder that holds "
+            "its identity file"
+        )
+    return environment
+
+
+def check_environment(environment: ResolvedEnvironment) -> None:
+    """Refuse an environment that is not the one the task sealed."""
+
+    try:
+        actual = hashlib.sha256(environment.identity_file.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise FlowConfigError(f"environment identity file cannot be read: {exc}") from exc
+    if actual != environment.identity_sha256:
+        raise FlowConfigError(
+            f"environment identity file {environment.identity_file} has sha256 {actual}; "
+            f"the task sealed {environment.identity_sha256}"
+        )
+    if not environment.python.is_file() or not os.access(environment.python, os.X_OK):
+        raise FlowConfigError(f"environment interpreter is not an executable file: "
+                              f"{environment.python}")
+    for path in environment.pythonpath:
+        if not path.is_dir():
+            raise FlowConfigError(f"environment pythonpath entry is not a folder: {path}")
+
+
 def parse_definition(raw: Any) -> ChainDefinition:
     if not isinstance(raw, dict) or raw.get("schema") != DEFINITION_SCHEMA:
         raise FlowConfigError(f"chain definition schema must be {DEFINITION_SCHEMA!r}")
@@ -260,6 +396,9 @@ def parse_definition(raw: Any) -> ChainDefinition:
             gate=_probe_ref(step_raw["gate"], label=f"{label} gate",
                             registry=probes.GATES, task_keys=task_keys)
             if step_raw.get("gate") is not None else None,
+            environment=_step_environment(step_raw["environment"],
+                                          label=f"{label} environment", task_keys=task_keys)
+            if "environment" in step_raw else None,
         ))
     return ChainDefinition(chain_id=chain_id, task_keys=task_keys, steps=tuple(steps),
                            sha256=_canonical_sha256(raw))
@@ -555,7 +694,10 @@ def plan(config: ChainFlowConfig) -> dict[str, Any]:
 
 
 def job_argv(step: Step, values: Mapping[str, str]) -> list[str]:
-    """The LSF payload: ``node-run`` wrapping the step's command."""
+    """The LSF payload: ``node-run`` wrapping the step's command.
+
+    A step with its own environment passes it to ``node-run`` before ``--``.
+    """
 
     def fill(entry: str) -> str:
         def one(match: re.Match[str]) -> str:
@@ -568,7 +710,16 @@ def job_argv(step: Step, values: Mapping[str, str]) -> list[str]:
 
         return _PLACEHOLDER.sub(one, entry)
 
-    return ["-m", "fisheye.flow.chain", "node-run", "--", *(fill(entry) for entry in step.argv)]
+    environment = resolve_environment(step, values)
+    options: list[str] = []
+    if environment is not None:
+        options = ["--python", str(environment.python),
+                   "--identity-file", str(environment.identity_file),
+                   "--identity-sha256", environment.identity_sha256]
+        for path in environment.pythonpath:
+            options += ["--pythonpath", str(path)]
+    return ["-m", "fisheye.flow.chain", "node-run", *options, "--",
+            *(fill(entry) for entry in step.argv)]
 
 
 def _tracked_changes(deployment: Path, runner: Exec) -> str | None:
@@ -637,6 +788,11 @@ def run_step(
         say(str(exc))
         return EXIT_REFUSED
     values: Mapping[str, str] = task["values"]
+    try:
+        environment = resolve_environment(step, values)
+    except FlowConfigError as exc:
+        say(str(exc))
+        return EXIT_REFUSED
     missing = [need for need in step.needs
                if not config.sentinel_path(recording_id, need).is_file()]
     if missing:
@@ -690,6 +846,15 @@ def run_step(
             if _attempt_count(step_dir) >= cap:
                 say(f"attempt cap reached ({cap}); the destination is still absent")
                 return EXIT_REFUSED
+            # A step's own environment must be the one the task sealed before
+            # a job is spent on it. The node checks again before it launches,
+            # so an attempt that is already running is attached to unchecked.
+            if environment is not None:
+                try:
+                    check_environment(environment)
+                except FlowConfigError as exc:
+                    say(str(exc))
+                    return EXIT_REFUSED
         # Check 3 (attach to a live attempt) or check 4 (submit one).
         settings = config.steps[step_name].lsf
         cache = cache or BjobsCache(config.lsf_state_dir,
@@ -747,6 +912,9 @@ def run_step(
         "deployment_commit": lsf_commit,
         "ops_deployment": str(config.ops_deployment),
         "ops_deployment_commit": ops_commit,
+        # Only a step that declares its own environment records one, so the
+        # sentinels of every other step are what they were.
+        **({"environment": environment.record()} if environment is not None else {}),
         "completed_at_utc": datetime.now(timezone.utc).isoformat(),
         "recorded_at": time.time(),
     })
@@ -766,15 +934,26 @@ class _Terminated(Exception):
 def node_run(
     argv: Sequence[str],
     *,
+    environment: ResolvedEnvironment | None = None,
     environ: Mapping[str, str] = os.environ,
     scratch_base: Callable[..., Path] = node_scratch_base,
     run: Callable[..., Any] = subprocess.run,
 ) -> int:
-    """Run one step command with job-local scratch; never leave scratch behind."""
+    """Run one step command with job-local scratch; never leave scratch behind.
+
+    With ``environment`` the command runs under that interpreter instead of
+    Palette's, after the environment is checked against what the task sealed.
+    """
 
     if not argv:
         print("node-run needs a command after '--'", file=sys.stderr)
         return EXIT_REFUSED
+    if environment is not None:
+        try:
+            check_environment(environment)
+        except FlowConfigError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
 
     def terminated(signum, _frame):
         raise _Terminated(signal.Signals(signum).name)
@@ -793,7 +972,26 @@ def node_run(
         # must stay absent, switch writes off, and fail if anything creates it.
         guard = scratch / REGISTRY_GUARD_NAME
         env = {**environ, "PALETTE_REGISTRY_PATH": str(guard), REGISTRY_WRITES_DISABLED_ENV: "1"}
-        command = [sys.executable,
+        interpreter = sys.executable
+        if environment is not None:
+            # The other interpreter sees its own packages and the sealed
+            # folders only: not Palette's source tree, not the user's site.
+            interpreter = str(environment.python)
+            for name in _FOREIGN_ENV_DROPPED:
+                env.pop(name, None)
+            env["PYTHONNOUSERSITE"] = "1"
+            # Neither the deployment (the working directory) nor the script's
+            # own folder goes on sys.path: only the sealed folders do.
+            env["PYTHONSAFEPATH"] = "1"
+            # A model library writes caches (compiled kernels, config) under
+            # HOME; give it one in job scratch, removed with the job.
+            home = scratch / "home"
+            home.mkdir()
+            env["HOME"] = str(home)
+            env["XDG_CACHE_HOME"] = str(home / ".cache")
+            if environment.pythonpath:
+                env["PYTHONPATH"] = os.pathsep.join(str(path) for path in environment.pythonpath)
+        command = [interpreter,
                    *(entry.replace(NODE_SCRATCH_PLACEHOLDER, str(work)) for entry in argv)]
         code = int(run(command, env=env).returncode)
         if guard.exists():
@@ -862,7 +1060,28 @@ def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments[:1] == ["node-run"]:
         rest = arguments[1:]
-        return node_run(rest[1:] if rest[:1] == ["--"] else rest)
+        if rest[:1] == ["--"] or "--" not in rest:
+            return node_run(rest[1:] if rest[:1] == ["--"] else rest)
+        # Options before '--' name the step's own environment (see job_argv).
+        split = rest.index("--")
+        options = argparse.ArgumentParser(prog="python -m fisheye.flow.chain node-run")
+        options.add_argument("--python", type=Path, required=True)
+        options.add_argument("--identity-file", type=Path, required=True)
+        options.add_argument("--identity-sha256", required=True)
+        options.add_argument("--pythonpath", type=Path, action="append", default=[])
+        named = options.parse_args(rest[:split])
+        try:
+            environment = require_environment_shape(ResolvedEnvironment(
+                kind=ENVIRONMENT_KIND_PINNED_ENV_DIR,
+                python=named.python,
+                identity_file=named.identity_file,
+                identity_sha256=named.identity_sha256,
+                pythonpath=tuple(named.pythonpath),
+            ), label="node-run environment")
+        except FlowConfigError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        return node_run(rest[split + 1:], environment=environment)
     parser = argparse.ArgumentParser(prog="python -m fisheye.flow.chain")
     parser.add_argument("command", choices=("plan", "step", "status", "controller"))
     parser.add_argument("recording_id", nargs="?")

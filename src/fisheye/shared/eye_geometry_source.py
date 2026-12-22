@@ -74,6 +74,7 @@ from .eye_geometry_run_contract import (
     EyeGeometryRunContractError,
     build_eye_geometry_run_authority,
     is_valid_eye_geometry_run_name,
+    pre_release_descriptor_refusal,
     validate_eye_geometry_run_authority,
     validate_eye_geometry_run_authority_against_subset,
 )
@@ -2588,6 +2589,9 @@ def _validated_staged_eye_geometry_run_authority(
         canonical, group, run_name=run_name, verify_payload=verify_payload
     )
     if issues:
+        refusal = pre_release_descriptor_refusal(issues)
+        if refusal is not None:
+            raise ValueError(f"Staged eye-geometry run {run_name!r} refused: {refusal}")
         if any(issue.code.startswith("authority_") for issue in issues):
             raise ValueError(
                 "Staged eye-geometry run authority is invalid or tampered: "
@@ -2639,6 +2643,9 @@ def resolve_eye_geometry_run_ellipse_source(
                 build_eye_geometry_run_authority(root, run_name)
             )
         except EyeGeometryRunContractError as exc:
+            refusal = pre_release_descriptor_refusal(exc.issues)
+            if refusal is not None:
+                raise ValueError(f"Eye-geometry run {run_path!r} refused: {refusal}") from exc
             raise ValueError(
                 f"Eye-geometry run {run_path!r} is not a complete, valid eye-geometry "
                 f"run: {_issue_codes(exc.issues)}."
@@ -2678,6 +2685,9 @@ def validate_live_eye_geometry_run_authority(
         _canonical_json_copy(dict(authority)), root=root
     )
     if issues:
+        refusal = pre_release_descriptor_refusal(issues)
+        if refusal is not None:
+            raise ValueError(f"Sealed eye-geometry run authority refused: {refusal}")
         raise ValueError(
             "Sealed eye-geometry run authority is not current: "
             f"{_issue_codes(issues)}."
