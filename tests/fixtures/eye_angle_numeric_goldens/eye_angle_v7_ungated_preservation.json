@@ -1,17 +1,17 @@
 {
-  "base_commit": "bbe40d046",
+  "base_commit": "d5a01d240",
   "fixture_numerical_environment": {
     "numpy_version": "fixture-numpy",
     "opencv_build_information_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "opencv_version": "fixture-opencv"
   },
-  "numeric_golden": "eye_angle_v7_run_bbe40d046",
-  "plan": "83ad84742b3108d24d42af84453e598c027d4e478ba811c784ff8cbb752ad7af",
-  "plan_receipt": "b24cf79dd601ab167078944925dd7d456625a581ce183d43556a0649a5479f49",
+  "numeric_golden": "eye_angle_v7_run_d5a01d240",
+  "plan": "a3dcd65c84441c474bbb82b9e087870c880e81f8b57b254f2940ca8e4e5154ee",
+  "plan_receipt": "52afe4a04f8db4ce2f06b6b6d55ddf1b308d5b881624c96b99ebd29b625b1323",
   "receipt": [
-    "b24cf79dd601ab167078944925dd7d456625a581ce183d43556a0649a5479f49",
-    "5b465e8fe8bdad35aaf83c4122639f691849f52df08e8de9f0cb55165aab0a38"
+    "52afe4a04f8db4ce2f06b6b6d55ddf1b308d5b881624c96b99ebd29b625b1323",
+    "569a5cfe0a1b5725347fd0b6c4af629596707f2c10ee24b566a799ebdd6d194b"
   ],
-  "run_dask_worker_chunks": "cda7570f5f4ee7cb6ab0ebde6a443ecdbb2198570b13ab8498a720ffdc0a3da2",
-  "run_serial_driver": "cda7570f5f4ee7cb6ab0ebde6a443ecdbb2198570b13ab8498a720ffdc0a3da2"
+  "run_dask_worker_chunks": "f2107ce0af929e82e6ec6b3a6f53ec459cbd9522ecb288ee5ee939e63908a003",
+  "run_serial_driver": "f2107ce0af929e82e6ec6b3a6f53ec459cbd9522ecb288ee5ee939e63908a003"
 }
