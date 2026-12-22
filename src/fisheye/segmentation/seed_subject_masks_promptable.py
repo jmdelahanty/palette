@@ -229,16 +229,24 @@ def _eye_keypoints_by_crop_row(
     """Per crop row, the eye-left and eye-right keypoints (NaN where unavailable)."""
 
     from ..refinement.assemble_refined_subject_masks import _resolve_eye_keypoint_indices
+    from ..shared.keypoint_motion_authority import (
+        KeypointMotionAuthorityError,
+        keypoint_source_crop_run_from_attributes,
+    )
     from ..shared.keypoint_success_authority import resolve_keypoint_success_array
 
     try:
         group = root[str(keypoint_group)][str(keypoint_run)]
     except KeyError as exc:
         raise SeedRefused(f"keypoint run is absent: {keypoint_group}/{keypoint_run}") from exc
-    if str(group.attrs.get("source_crop_run") or "") != str(crop_run):
+    try:
+        keypoint_crop_run = keypoint_source_crop_run_from_attributes(group.attrs)
+    except KeypointMotionAuthorityError as exc:
+        raise SeedRefused(f"{keypoint_group}/{keypoint_run}: {exc}") from exc
+    if keypoint_crop_run != str(crop_run):
         raise SeedRefused(
             f"{keypoint_group}/{keypoint_run} was made from crop run "
-            f"{group.attrs.get('source_crop_run')!r}, not {crop_run!r}"
+            f"{keypoint_crop_run!r}, not {crop_run!r}"
         )
     if "keypoints_roi" not in group or "source_crop_row_ids" not in group:
         raise SeedRefused(f"{keypoint_group}/{keypoint_run} lacks keypoints_roi or source_crop_row_ids")

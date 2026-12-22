@@ -133,8 +133,10 @@ def validate_subject_mask_seed_run(
         _fail(f"{label} label_schema_id is {attrs.get('label_schema_id')!r}, not {SEED_LABEL_SCHEMA_ID!r}")
     if [str(v) for v in attrs.get("mask_labels") or []] != list(SEED_MASK_LABELS):
         _fail(f"{label} mask_labels are {attrs.get('mask_labels')!r}")
-    if attrs.get("source_crop_run") != str(crop_run):
-        _fail(f"{label} was made from crop run {attrs.get('source_crop_run')!r}, not {crop_run!r}")
+    # The seed's own crop binding, which prepare_refined_subject_run follows.
+    seeded_from = attrs.get("source_crop_run")
+    if seeded_from != str(crop_run):
+        _fail(f"{label} was made from crop run {seeded_from!r}, not {crop_run!r}")
 
     # Model binding: exactly the model the task sealed.
     binding = attrs.get(SEED_MODEL_BINDING_ATTR)
@@ -223,14 +225,14 @@ def validate_subject_mask_seed_run(
             node = group["components"][component]["provenance"]
         except KeyError:
             _fail(f"{label}/components/{component}/provenance is missing")
-        node_attrs = dict(node.attrs)
-        missing = [key for key in _PROVENANCE_REQUIRED if not node_attrs.get(key)]
+        recorded = {key: node.attrs.get(key) for key in _PROVENANCE_REQUIRED}
+        missing = [key for key, value in recorded.items() if not value]
         if missing:
             _fail(f"{label}/components/{component}/provenance lacks {missing}")
-        if node_attrs["source_crop_run"] != str(crop_run):
+        if recorded["source_crop_run"] != str(crop_run):
             _fail(f"{label}/components/{component}/provenance names crop run "
-                  f"{node_attrs['source_crop_run']!r}")
-        provenance[component] = {key: node_attrs[key] for key in _PROVENANCE_REQUIRED}
+                  f"{recorded['source_crop_run']!r}")
+        provenance[component] = recorded
 
     return _digest({
         "run": str(run),

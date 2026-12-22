@@ -405,6 +405,39 @@ This distinction matters because multiple methods may produce the same kind of
 raw subject-mask run, while downstream tools and registry views often need to
 query the artifact meaning rather than the exact algorithm label.
 
+### Promptable-model mask seed runs
+
+Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
+`fisheye.segmentation.seed_subject_masks_promptable` (the `seed` step of the
+`subject_mask_seed` chain) from the job intermediate of
+`workflows/chains/scripts/sam3_mask_seed_infer.py`, and validated by
+`fisheye.segmentation.subject_mask_seed_validation.validate_subject_mask_seed_run`.
+
+- `method = "promptable_subject_mask_seed_v1"`,
+  `run_semantics = "promptable_subject_mask_seed"`,
+  `label_schema_id = "subject_v1_lr"`, `available_channels` all true,
+  `stage_selector_eligible = false` (a seed is a candidate, never mask
+  authority; writing it does not move `latest`).
+- Dense `masks_roi` (uint8, the model's instance mask) and `mask_probs_roi`
+  (float16, that instance's probability) of shape `(N, 4, H, W)`, row-aligned
+  with the crop run (`source_crop_row_ids` is the identity).
+- `seed_valid` `(N, 4)` bool and `seed_reason_code` `(N, 4)` uint8: a component
+  is written only when its count is right (one fish, two eyes, one swim
+  bladder). Otherwise its mask and probabilities are zero, `seed_valid` is
+  false and the reason is stored (`seed_validity_contract.reason_labels`). An
+  empty seed is not a valid "absent".
+- Eyes are named by `subject_eye_instances_mask_heading_assignment_v1`
+  (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
+  `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`).
+- `seed_model_binding`: registered model run id, weights sha256, base weights
+  sha256, environment identity sha256, `model_status_at_seal`, prompt recipe
+  and score threshold. `seed_intermediate` records the intermediate's sha256.
+  `seed_payload_sha256` covers `masks_roi`, `mask_probs_roi`, `seed_valid` and
+  `seed_reason_code` as written.
+- Not yet carried by the editable run made from a seed: `seed_valid`. Until the
+  training export maps it to `target_valid_channels`, an approved component
+  would treat an empty seed row as supervised.
+
 ### U-Net subject-mask inference attrs
 
 When a `subject_mask_runs/<run>` entry is produced by the unified U-Net
