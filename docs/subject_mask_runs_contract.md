@@ -446,9 +446,12 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   valid body, and a valid one with more than that fraction outside the body. `seed_intermediate` records the intermediate's sha256.
   `seed_payload_sha256` covers `masks_roi`, `mask_probs_roi`, `seed_valid` and
   `seed_reason_code` as written.
-- Not yet carried by the editable run made from a seed: `seed_valid`. Until the
-  training export maps it to `target_valid_channels`, an approved component
-  would treat an empty seed row as supervised.
+- The editable run made from a seed by `prepare_refined_subject_run` carries
+  `seed_valid` (see "`seed_valid` semantics" in
+  `docs/refined_subject_masks_runs_contract.md`), and the training export
+  sets `target_valid_channels` false where the seed was invalid and no edit
+  was applied. A seed run exported directly is supervised only where
+  `seed_valid` is true.
 
 ### U-Net subject-mask inference attrs
 

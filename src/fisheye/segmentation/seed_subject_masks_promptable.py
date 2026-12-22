@@ -103,6 +103,7 @@ from .subject_mask_seed_validation import (
     SEED_REASON_LABELS,
     SEED_RUN_SEMANTICS,
     SEED_VALID_ARRAY,
+    SEED_VALIDITY_CONTRACT_ATTR,
     seed_payload_sha256,
 )
 
@@ -616,7 +617,7 @@ def _write_run(
         SEED_MODEL_BINDING_ATTR: dict(binding),
         "model_info": dict(binding),
         SEED_INTERMEDIATE_ATTR: intermediate_record,
-        "seed_validity_contract": {
+        SEED_VALIDITY_CONTRACT_ATTR: {
             "array": SEED_VALID_ARRAY,
             "reason_array": SEED_REASON_ARRAY,
             "reason_labels": {str(code): label for code, label in SEED_REASON_LABELS.items()},

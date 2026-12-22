@@ -21,6 +21,12 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from ..shared.subject_mask_seed_validity import (
+    SEED_METHOD_PREFIX,
+    SEED_RUN_SEMANTICS,
+    SEED_VALID_ARRAY,
+    SEED_VALIDITY_CONTRACT_ATTR,
+)
 from ..shared.zarr_run_completion import (
     RUN_COMPLETED_AT_ATTR,
     RUN_COMPLETION_STATUS_ATTR,
@@ -32,14 +38,12 @@ SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 # v2 (2026-12-22): eye and swim bladder instances lying mostly outside the
 # accepted body are dropped before counting, and no part is seeded on a row
 # without a valid body. v1 runs were only ever written to scratch copies.
-SEED_METHOD = "promptable_subject_mask_seed_v2"
-SEED_RUN_SEMANTICS = "promptable_subject_mask_seed"
+SEED_METHOD = f"{SEED_METHOD_PREFIX}v2"
 # Applied against the accepted body only, before the count rules.
 PART_OUTSIDE_BODY_RULE = "drop_eye_and_swim_bladder_instances_with_outside_body_fraction_above_max"
 SEED_MODEL_BINDING_ATTR = "seed_model_binding"
 SEED_PAYLOAD_DIGEST_ATTR = "seed_payload_sha256"
 SEED_INTERMEDIATE_ATTR = "seed_intermediate"
-SEED_VALID_ARRAY = "seed_valid"
 SEED_REASON_ARRAY = "seed_reason_code"
 MODEL_STATUSES_AT_SEAL = ("awaiting_promotion", "success")
 # Per-row, per-component reason codes. 0 means the component was seeded.
@@ -296,6 +300,8 @@ __all__ = [
     "SEED_REASON_CODES",
     "SEED_REASON_LABELS",
     "SEED_RUN_SEMANTICS",
+    "SEED_VALID_ARRAY",
+    "SEED_VALIDITY_CONTRACT_ATTR",
     "SubjectMaskSeedValidationError",
     "seed_payload_sha256",
     "validate_subject_mask_seed_run",

@@ -943,6 +943,28 @@ This field is intended to support:
 It does not by itself imply manual editing; the review payload should carry the
 review method.
 
+## `seed_valid` semantics (editable runs made from a mask seed)
+
+An editable run that `prepare_refined_subject_run` makes from a promptable
+mask seed (`subject_mask_runs/<run>` with `run_semantics =
+"promptable_subject_mask_seed"`; see `docs/subject_mask_runs_contract.md`)
+also carries:
+
+    seed_valid                              (N, C) bool
+    attrs["seed_validity"]                  schema palette.refined_subject_mask_seed_validity.v1
+
+`seed_valid[n, c]` is the seed's own validity for that row and component,
+copied once when the run is made and never edited (its sha256 is recorded in
+`attrs["seed_validity"]["seed_valid_sha256"]`, with the seed run name and the
+seed's payload digest). An empty seed is not a reviewed absent: approving a
+component approves every row, including empty seed rows nobody drew. The
+training export (`fisheye.utils.export_subject_mask_training_zarr`)
+therefore supervises a row and component only where
+`seed_valid | edit_applied`; elsewhere `target_valid_channels` is false.
+Runs without `seed_valid` export as before. A run whose provenance names a
+mask seed but that carries no `seed_valid` is refused by the export. The
+owner of these rules is `fisheye.shared.subject_mask_seed_validity`.
+
 ## Current Consumer Status
 
 As of 2026-06-20, Crimson's refined subject-mask reader has been smoke-tested

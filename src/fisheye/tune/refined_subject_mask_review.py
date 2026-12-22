@@ -74,6 +74,11 @@ from ..shared.subject_mask_chunks import (
     refined_subject_mask_storage_chunks,
 )
 from ..shared.subject_mask_stale import sync_source_subject_mask_stale_payload
+from ..shared.subject_mask_seed_validity import (
+    EDITABLE_SEED_VALIDITY_ATTR,
+    SEED_VALID_ARRAY,
+    editable_run_seed_validity,
+)
 from ..shared.run_provenance import build_run_provenance_from_stage_record
 from ..shared.stage_provenance import build_stage_provenance, write_stage_provenance
 from ..shared.zarr_run_completion import (
@@ -1881,7 +1886,16 @@ def _create_refined_subject_run_from_component_seeds(
     stage_command: Optional[str] = None,
     extra_attrs: Optional[Mapping[str, object]] = None,
     provenance_inputs: Optional[Mapping[str, object]] = None,
+    seed_validity: Optional[tuple[np.ndarray, Mapping[str, object]]] = None,
 ) -> RefinedSubjectMaskRun:
+    """Create a refined run from per-component seeds.
+
+    ``seed_validity`` (from ``editable_run_seed_validity``) is given only when
+    the source is a mask seed: its ``(N, C)`` per-row, per-component validity
+    is written as ``seed_valid`` with the ``seed_validity`` attr, so that the
+    training export can leave empty, unedited seed rows unsupervised.
+    """
+
     if reference_source.canonical_coordinates:
         raise RuntimeError(
             "Canonical coordinate-bound mask sources require an immutable refined "
@@ -1932,6 +1946,15 @@ def _create_refined_subject_run_from_component_seeds(
         overwrite=True,
     )
     run_group.create_array("edit_applied", data=edit_applied, chunks=metric_chunks, overwrite=True)
+    if seed_validity is not None:
+        seed_valid, seed_validity_attr = seed_validity
+        seed_valid = np.asarray(seed_valid, dtype=bool)
+        if seed_valid.shape != edit_applied.shape:
+            raise ValueError(
+                f"seed validity shape {tuple(seed_valid.shape)} != {tuple(edit_applied.shape)}"
+            )
+        run_group.create_array(SEED_VALID_ARRAY, data=seed_valid, chunks=metric_chunks, overwrite=False)
+        run_group.attrs[EDITABLE_SEED_VALIDITY_ATTR] = dict(seed_validity_attr)
     copy_row_lineage_arrays_from_sources(
         run_group,
         {
@@ -2287,6 +2310,13 @@ def _open_or_create_refined_subject_run(
 
     component_names = tuple(components)
     component_seeds = _build_single_source_component_seeds(source, component_names)
+    seed_validity = editable_run_seed_validity(
+        source.group,
+        source_run=source.run_name,
+        source_labels=source.mask_labels,
+        component_names=component_names,
+        rows=int(source.masks_roi.shape[0]),
+    )
     return _create_refined_subject_run_from_component_seeds(
         refined_parent=refined_parent,
         target_run=target_run,
@@ -2297,6 +2327,7 @@ def _open_or_create_refined_subject_run(
         coarse_source_subject_mask_method=source.source_method,
         source_keypoints_run=source.source_keypoints_run,
         source_keypoint_group=source.source_keypoint_group,
+        seed_validity=seed_validity,
     )
 
 
