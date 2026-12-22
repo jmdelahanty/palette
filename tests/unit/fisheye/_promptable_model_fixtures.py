@@ -11,7 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from fisheye.registry import promptable_mask_models as models
 from fisheye.registry import training_run_inputs as inputs
@@ -56,11 +56,16 @@ def insert_dataset(registry_path: Path, dataset_id: str, zarr_path: Path, *, kin
         conn.close()
 
 
-def make_world(tmp_path: Path) -> dict[str, Any]:
+def make_world(tmp_path: Path, *, make_store: Callable[[Path, bytes], Path] = _store) -> dict[str, Any]:
+    """A registry with training set SET_ID over two registered stores, and a manifest.
+
+    ``make_store(path, payload)`` builds each store (default: two small files).
+    """
+
     registry_path = tmp_path / "registry.sqlite"
     registry = registry_from_empty_template(registry_path)
-    store_a = _store(tmp_path / "recordings" / "recA" / "zarr" / "recA_training.zarr", b"a")
-    store_b = _store(tmp_path / "recordings" / "recB" / "zarr" / "recB_recovered_training.zarr", b"b")
+    store_a = make_store(tmp_path / "recordings" / "recA" / "zarr" / "recA_training.zarr", b"a")
+    store_b = make_store(tmp_path / "recordings" / "recB" / "zarr" / "recB_recovered_training.zarr", b"b")
     try:
         registry.upsert_training_set(
             set_id=SET_ID, name="promptable test set", task_type=models.TASK_TYPE,

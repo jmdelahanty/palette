@@ -24,6 +24,9 @@ else. Design: `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generi
   (`fisheye.utils.prepare_refined_subject_mask_run`) makes
   `refined_subject_masks_runs/<editable_run>` from it, carrying the seed's
   per-row validity. A step that needs only `seed` (for example keypoint
-  candidates) can be added beside `editable_run`. The sealing command for this
-  chain is not written yet: it must resolve the model in the registry on ws1
-  and seal every key in `task_keys`.
+  candidates) can be added beside `editable_run`. Tasks are sealed on ws1 by
+  `fisheye.utils.seal_subject_mask_seed_tasks`, which looks the model up by
+  run id in the registry opened read-only (models are registered by
+  `fisheye.utils.register_promptable_mask_model`), re-hashes the weights, base
+  weights and environment identity file, and refuses a crop run whose size or
+  pixel contract the model was not trained on.

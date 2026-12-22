@@ -25,6 +25,51 @@ registry is never opened through ``Registry()``, so it is never migrated.
   ``--receipt-dir``. Refused inside an LSF job.
 
 Exit codes: 0 done, 65 refused, 2 usage.
+
+Manifest (every key required except ``metrics`` and ``final_metrics``)::
+
+    {
+      "schema": "palette.promptable_mask_model_registration.v1",
+      "run_id": "subject_masks_promptable_<run>",
+      "set_id": "<registered training set, task type subject_masks_promptable>",
+      "status": "awaiting_promotion",            # or "success" (all inputs registered stores)
+      "model": {"path": "/abs/finetuned_state.pt", "sha256": "<64 hex>"},
+      "base_weights": {"path": "/abs/sam3.pt", "sha256": "<64 hex>"},
+      "trainer_config": {"path": "/abs/resolved_config.yaml", "sha256": "<64 hex>"},
+      "metrics": {"path": "/abs/metrics.json", "sha256": "<64 hex>"},
+      "final_metrics": {"val_iou": 0.93},       # never subject_mask_model_summary
+      "sam3": {"commit": "<40 hex>", "local_patch_sha256": "<64 hex>"},
+      "environment": {"identity_path": "/abs/env/IDENTITY.json", "identity_sha256": "<64 hex>",
+                      "python": "/abs/env/env/bin/python", "pythonpath": "/abs/env/sam3"},
+      "prompt_recipe_id": "sam3_text_prompts_v1",
+      "eye_assignment_method": "subject_eye_instances_mask_heading_assignment_v1",
+      "held_out_recordings": ["<recording>"],
+      "trained_on_crops": [{"roi_height": 384, "roi_width": 384,
+                            "pixel_contract": "orange_mono_pynvvc_luma_uint8_v1"}],
+      "training_lineage": [
+        {"job_id": "<lsf job>", "launcher_sha256": "<64 hex>", "first_epoch": 0,
+         "last_epoch": 9, "resumed_from_sha256": null},
+        {"job_id": "<lsf job>", "launcher_sha256": "<64 hex>", "first_epoch": 10,
+         "last_epoch": 19, "resumed_from_sha256": "<checkpoint 64 hex>"}
+      ],
+      "inputs": [
+        {"role": "base_weights", "input_key": "sam3_base", "presence": "present",
+         "current_path": "/abs/sam3.pt"},
+        {"role": "training_store", "input_key": "<dataset id>", "presence": "present",
+         "current_path": "/abs/<rec>_training.zarr"},
+        {"role": "training_store", "input_key": "<dataset id>", "presence": "absent",
+         "recorded_path": "/old/path.zarr",
+         "recorded_digest": {"digest_schema_id": "palette.tree_sha256.path_size_content.v1",
+                             "tree_sha256": "<64 hex>", "file_count": 10, "byte_count": 1000}},
+        {"role": "training_data_export", "input_key": "<name>", "presence": "present",
+         "current_path": "/abs/coco_export", "evidence": {"exporter_commit": "<sha>"}}
+      ]
+    }
+
+One ``training_store`` input per dataset id of the training set, exactly one
+``base_weights`` input; ``training_data_export`` inputs (data that is not a
+registered per-recording store) keep the model at ``awaiting_promotion``. A
+present input may carry ``recorded_digest``; it must equal the digest now.
 """
 
 from __future__ import annotations
