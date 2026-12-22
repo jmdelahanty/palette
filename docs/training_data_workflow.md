@@ -160,6 +160,14 @@ takes), and each run is imported whole by the atomic run publisher. A retried
 seal, completion and frame checks; it never binds an unfinished one. The stored image must be a plain resize with no padding for
 the detector step, so square cameras use a 640x640 import config.
 
+A frame on which the detector found more than one box is expected. The
+detector run keeps every box, in the detector's own order inside a frame; the
+review run made by `review_seed` holds the top-scoring box of each frame, and
+that is the box a person reviews and the crops are cut from. The crop gate
+requires the reviewed table to be ordered by frame and then by `instance_key`.
+It requires the raw detector table only to be in frame order, because that
+table is the detector's output as published and is never rewritten.
+
 Known limit: if a job is lost while the publisher is finishing a run folder in
 the store (after the folder is renamed into place and before it is marked
 complete), the folder stays, marked failed. It is never bound or reused and no
