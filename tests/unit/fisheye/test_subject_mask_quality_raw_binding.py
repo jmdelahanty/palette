@@ -1574,11 +1574,14 @@ def test_clipped_planner_renders_the_recipe_only_when_selected(
         assert _recipe_args(command) == [RAW_ID]
 
     # Naming the default recipe explicitly renders nothing: same plan bytes.
+    # The downstream golden is pinned without the default package cleanup job
+    # (see planner_fingerprints in test_eye_assignment_method_planners).
     explicit_default = _clipped_plan_with_recipe(
         tmp_path / "default",
         monkeypatch,
         "subject_v1_lr_observation_local",
         workflow_scope=scope,
+        **({} if scope == "full" else {"cleanup_nrs_after_success": False}),
     )
     assert "subject_mask_quality_recipe" not in explicit_default.to_json()
     assert _normalized(explicit_default.to_json(), tmp_path / "default") == (
