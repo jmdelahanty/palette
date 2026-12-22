@@ -1399,3 +1399,191 @@ def test_prepare_keypoint_from_registry_filters_to_requested_skeleton(
             "reason": "skeleton_id_mismatch:pose_skel_traditional_v1!=pose_skel_traditional_v2",
         }
     ]
+
+
+TWO_SKELETON_OLD = "pose_skel_traditional_v1"
+TWO_SKELETON_NEW = "pose_skel_traditional_v2"
+
+
+def _two_skeleton_registry(
+    tmp_path: Path, *, new_review_state: str
+) -> tuple[Path, Path, Path]:
+    """One source run refined twice: an approved 3-point run, then a 5-point run."""
+
+    zarr_path = tmp_path / "pose_two_skeletons.zarr"
+    _create_minimal_pose_zarr(
+        zarr_path,
+        session_uuid="session_pose_two",
+        create_refined_run=True,
+        refined_usable_rows=3,
+        review_state="approved",
+        review_intended_use="training",
+        refined_run_name="refined_old_001",
+        refined_keypoint_count=3,
+        refined_skeleton_id=TWO_SKELETON_OLD,
+        refined_runtime_kpt_shape=(3, 2),
+    )
+    root = zarr.open_group(str(zarr_path), mode="a")
+    refined_parent = root["refined_keypoints_runs"]
+    old = refined_parent["refined_old_001"]
+    new = refined_parent.create_group("refined_new_001")
+    new.attrs.update(
+        source_keypoints_run="kp_pose_001",
+        created_utc="2026-02-08T00:00:00+00:00",
+        keypoint_labels=[f"refined_kpt_{idx}" for idx in range(5)],
+        skeleton_id=TWO_SKELETON_NEW,
+        kpt_shape=[5, 2],
+        pose_schema={
+            "name": "traditional_v2",
+            "skeleton_id": TWO_SKELETON_NEW,
+            "kpt_shape": [5, 2],
+            "edges": _test_skeleton(5),
+        },
+        keypoint_skeleton=_test_skeleton(5),
+        # Test fixture only: production writes this through
+        # fisheye.shared.keypoint_review_state.write_keypoint_review_status.
+        keypoint_review_status={
+            "state": new_review_state,
+            "intended_use": "training",
+            "timestamp": "2026-02-08T00:00:00+00:00",
+        },
+    )
+    rows = int(old["keypoints_roi"].shape[0])
+    new.create_array(
+        "keypoints_roi", data=np.zeros((rows, 5, 2), dtype=np.float32), chunks=(1, 5, 2)
+    )
+    new.create_array(
+        "usable_keypoints", data=np.asarray(old["usable_keypoints"][:]), chunks=(rows,)
+    )
+    refined_parent.attrs["latest"] = "refined_new_001"
+
+    registry_path = tmp_path / "registry.sqlite"
+    _seed_registry(registry_path, zarr_path)
+    base_config_path = tmp_path / "pose_base.yaml"
+    _write_base_pose_config(base_config_path)
+    return zarr_path, registry_path, base_config_path
+
+
+def _two_skeleton_argv(
+    registry_path: Path, base_config_path: Path, out_manifest: Path
+) -> list[str]:
+    return [
+        "--registry",
+        str(registry_path),
+        "--base-config",
+        str(base_config_path),
+        "--input-format",
+        "gray",
+        "--require-review-state",
+        "approved",
+        "--require-review-intended-use",
+        "training",
+        "--out-manifest",
+        str(out_manifest),
+    ]
+
+
+def test_prepare_keypoint_from_registry_selects_older_skeleton_under_a_newer_run(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """A newer run of another skeleton no longer hides an approved run."""
+
+    zarr_path, registry_path, base_config_path = _two_skeleton_registry(
+        tmp_path, new_review_state="needs_review"
+    )
+    _mock_invocation_sources(monkeypatch)
+    monkeypatch.setenv("PALETTE_TRAINING_DATASETS_ROOT", str(tmp_path / "datasets"))
+
+    db = Registry(registry_path)
+    try:
+        # The pre-087 view keeps one run per method: the newer, unapproved one.
+        assert [
+            row["refined_run"] for row in db.query_keypoint_quality_current()
+        ] == ["refined_new_001"]
+    finally:
+        db.close()
+
+    out_manifest = tmp_path / "pose_manifest.json"
+    argv = _two_skeleton_argv(registry_path, base_config_path, out_manifest)
+
+    # Only the 3-point run is approved, so no skeleton needs to be named.
+    assert wrapper.main(argv) == 0
+    dataset = json.loads(out_manifest.read_text(encoding="utf-8"))["datasets"][0]
+    assert dataset["quality_registry_refined_run"] == "refined_old_001"
+    assert dataset["skeleton_id"] == TWO_SKELETON_OLD
+
+    # Naming the unapproved skeleton excludes the dataset on its review state.
+    with pytest.raises(
+        SystemExit, match="No datasets remain after keypoint quality filtering"
+    ):
+        wrapper.main([*argv, "--skeleton-id", TWO_SKELETON_NEW])
+    assert "[review_state_mismatch:needs_review!=approved]" in capsys.readouterr().out
+    # Naming a skeleton the dataset has no run of says so.
+    with pytest.raises(
+        SystemExit, match="No datasets remain after keypoint quality filtering"
+    ):
+        wrapper.main([*argv, "--skeleton-id", "pose_skel_other", "--dry-run"])
+    assert (
+        f"[skeleton_id_mismatch:{TWO_SKELETON_OLD},{TWO_SKELETON_NEW}!=pose_skel_other]"
+        in capsys.readouterr().out
+    )
+
+
+def test_prepare_keypoint_from_registry_refuses_two_approved_skeletons_unnamed(
+    monkeypatch, tmp_path: Path
+) -> None:
+    zarr_path, registry_path, base_config_path = _two_skeleton_registry(
+        tmp_path, new_review_state="approved"
+    )
+    _mock_invocation_sources(monkeypatch)
+    monkeypatch.setenv("PALETTE_TRAINING_DATASETS_ROOT", str(tmp_path / "datasets"))
+    out_manifest = tmp_path / "pose_manifest.json"
+    argv = _two_skeleton_argv(registry_path, base_config_path, out_manifest)
+
+    with pytest.raises(SystemExit) as refusal:
+        wrapper.main(argv)
+    message = str(refusal.value)
+    assert "more than one skeleton" in message and "--skeleton-id" in message
+    assert f"session_pose_two: {TWO_SKELETON_OLD}, {TWO_SKELETON_NEW}" in message
+    assert not out_manifest.exists()
+
+    for skeleton_id, refined_run, labels in (
+        (TWO_SKELETON_OLD, "refined_old_001", 3),
+        (TWO_SKELETON_NEW, "refined_new_001", 5),
+    ):
+        assert wrapper.main([*argv, "--skeleton-id", skeleton_id]) == 0
+        manifest = json.loads(out_manifest.read_text(encoding="utf-8"))
+        dataset = manifest["datasets"][0]
+        assert dataset["quality_registry_refined_run"] == refined_run
+        assert dataset["skeleton_id"] == skeleton_id
+        assert len(manifest["pose_schema"]["keypoint_labels"]) == labels
+
+
+def test_prepare_keypoint_from_registry_reads_rows_with_no_recorded_skeleton(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Rows written before migration 087 have no skeleton until a refresh."""
+
+    zarr_path, registry_path, base_config_path = _two_skeleton_registry(
+        tmp_path, new_review_state="approved"
+    )
+    db = Registry(registry_path)
+    db.conn.execute("UPDATE keypoint_quality SET skeleton_id = NULL;")
+    db.conn.commit()
+    db.close()
+    _mock_invocation_sources(monkeypatch)
+    monkeypatch.setenv("PALETTE_TRAINING_DATASETS_ROOT", str(tmp_path / "datasets"))
+    out_manifest = tmp_path / "pose_manifest.json"
+    argv = _two_skeleton_argv(registry_path, base_config_path, out_manifest)
+
+    # With no skeleton recorded the registry offers one run per method, the
+    # newer one, exactly as before migration 087; the Zarr states its skeleton.
+    assert wrapper.main([*argv, "--skeleton-id", TWO_SKELETON_NEW]) == 0
+    dataset = json.loads(out_manifest.read_text(encoding="utf-8"))["datasets"][0]
+    assert dataset["quality_registry_refined_run"] == "refined_new_001"
+
+    # The Zarr check still excludes it when another skeleton is asked for.
+    out_manifest.unlink()
+    with pytest.raises(SystemExit, match="No datasets remain after skeleton filtering"):
+        wrapper.main([*argv, "--skeleton-id", TWO_SKELETON_OLD])
+    assert not out_manifest.exists()

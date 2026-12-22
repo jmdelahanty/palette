@@ -1223,3 +1223,66 @@ def test_profile_mtime_mismatch_fail_closed_unless_allowed(
     assert rc_allow == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["audit_freshness"]["zarr_mtime_mismatch_count"] == 1
+
+
+def test_quality_row_follows_the_manifest_skeleton(tmp_path: Path) -> None:
+    """One source run refined into two skeletons: the manifest says which."""
+
+    from fisheye.registry.keypoint_quality_skeleton import set_keypoint_quality_skeletons
+
+    zarr_path = tmp_path / "pose_training.zarr"
+    zarr_path.mkdir()
+    db = Registry(tmp_path / "registry.sqlite")
+    try:
+        _seed_dataset(db, dataset_id="dataset_pose", recording_id="rec_pose", zarr_path=zarr_path)
+        for refined_run, created in (
+            ("refined_five", "2026-02-24T00:00:00+00:00"),
+            ("refined_ten", "2026-02-25T00:00:00+00:00"),
+        ):
+            db.upsert_keypoint_quality(
+                dataset_id="dataset_pose",
+                refined_run=refined_run,
+                refined_created_utc=created,
+                source_keypoint_run="kp_001",
+                keypoint_method="traditional_pose",
+                review_state="approved",
+                review_intended_use="training",
+                review_reviewer="pytest",
+                review_timestamp_utc=created,
+                usable_keypoints=3,
+                total_keypoints=4,
+                usable_keypoints_rate=0.75,
+                raw_keypoints_success_rate=0.75,
+                raw_keypoints_successful=3,
+                zarr_mtime_ns=int(zarr_path.stat().st_mtime_ns),
+            )
+        set_keypoint_quality_skeletons(
+            db.conn,
+            "dataset_pose",
+            [
+                {"refined_run": "refined_five", "skeleton_id": "skel_five", "keypoint_count": 5},
+                {"refined_run": "refined_ten", "skeleton_id": "skel_ten", "keypoint_count": 10},
+            ],
+        )
+        db.conn.commit()
+
+        def selected_run(manifest_row: dict[str, object]) -> str:
+            ref = mod.DatasetRef(
+                dataset_id="dataset_pose",
+                zarr_path=zarr_path,
+                manifest_row={"keypoint_run_resolved": "kp_001", **manifest_row},
+                resolved_by_registry=True,
+            )
+            rows = mod._select_quality_rows(db, dataset_refs=[ref])  # noqa: SLF001
+            return str(rows["dataset_pose"]["refined_run"])
+
+        # The pre-087 view offers only the newer run, whatever the manifest says.
+        assert [row["refined_run"] for row in db.query_keypoint_quality_current()] == ["refined_ten"]
+        assert selected_run({"skeleton_id": "skel_five"}) == "refined_five"
+        assert selected_run({"skeleton_id": "skel_ten"}) == "refined_ten"
+        # A manifest that names no skeleton, or one the registry has no run of,
+        # gets the newest reviewed run, as before.
+        assert selected_run({}) == "refined_ten"
+        assert selected_run({"skeleton_id": "skel_other"}) == "refined_ten"
+    finally:
+        db.close()

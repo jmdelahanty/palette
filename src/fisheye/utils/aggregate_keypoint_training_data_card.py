@@ -16,6 +16,10 @@ import zarr
 
 from fisheye.shared.batch_logging import utc_now
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.registry.keypoint_quality_skeleton import (
+    keep_one_skeleton_per_dataset,
+    query_keypoint_quality_by_skeleton,
+)
 
 try:  # Optional until plotting utility lands.
     from fisheye.utils import plot_keypoint_training_data_card as plot_data_card
@@ -857,7 +861,11 @@ def _select_quality_rows(
     dataset_refs: Sequence[DatasetRef],
 ) -> dict[str, dict[str, Any]]:
     dataset_ids = [ref.dataset_id for ref in dataset_refs]
-    rows = registry.query_keypoint_quality_current(dataset_ids=dataset_ids)
+    # One current run per (dataset, method, skeleton); the manifest row's
+    # skeleton narrows the candidates below.
+    rows = query_keypoint_quality_by_skeleton(
+        registry.conn, dataset_ids=dataset_ids, current_only=True
+    )
     by_dataset: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         payload = dict(row)
@@ -871,6 +879,12 @@ def _select_quality_rows(
         candidates = by_dataset.get(ref.dataset_id, [])
         if not candidates:
             continue
+        manifest_skeleton = _normalize_text(ref.manifest_row.get("skeleton_id"))
+        if manifest_skeleton is not None:
+            of_skeleton, _ = keep_one_skeleton_per_dataset(
+                candidates, skeleton_id=manifest_skeleton
+            )
+            candidates = of_skeleton or candidates
         desired_run = _normalize_text(ref.manifest_row.get("keypoint_run_resolved")) or _normalize_text(
             ref.manifest_row.get("keypoint_run")
         )
