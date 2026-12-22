@@ -1,0 +1,262 @@
+"""Validate a promptable-model mask seed run (``subject_mask_runs/<run>``).
+
+Design: docs/design/2026-12-20-sam3-mask-seeds/README.md ("The chain").
+
+No validator existed for a raw ``subject_mask_runs`` run. This one is for the
+seed runs written by ``fisheye.segmentation.seed_subject_masks_promptable``
+only: it checks schema and channel availability, row identity against the
+crop run (``crop.frame_indices[source_crop_row_ids] == frame_indices``),
+dense masks and probabilities, per-row per-component validity and its
+consistency with the masks, per-component provenance, the completion marker,
+the payload digest the writer sealed, and that the run was made by the model
+the task sealed. It returns a 64-hex digest of what it checked.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+
+from ..shared.zarr_run_completion import (
+    RUN_COMPLETED_AT_ATTR,
+    RUN_COMPLETION_STATUS_ATTR,
+    RUN_STATUS_COMPLETE,
+)
+
+SEED_LABEL_SCHEMA_ID = "subject_v1_lr"
+SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
+SEED_METHOD = "promptable_subject_mask_seed_v1"
+SEED_RUN_SEMANTICS = "promptable_subject_mask_seed"
+SEED_MODEL_BINDING_ATTR = "seed_model_binding"
+SEED_PAYLOAD_DIGEST_ATTR = "seed_payload_sha256"
+SEED_INTERMEDIATE_ATTR = "seed_intermediate"
+SEED_VALID_ARRAY = "seed_valid"
+SEED_REASON_ARRAY = "seed_reason_code"
+MODEL_STATUSES_AT_SEAL = ("awaiting_promotion", "success")
+# Per-row, per-component reason codes. 0 means the component was seeded.
+SEED_REASON_LABELS: dict[int, str] = {
+    0: "seeded",
+    1: "no_detection",
+    2: "too_many_detections",
+    3: "one_eye_only",
+    4: "eyes_coincident",
+    5: "heading_undefined",
+    6: "eyes_on_heading_axis",
+}
+SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
+# Arrays covered by the sealed payload digest, in this order.
+SEED_PAYLOAD_ARRAYS = ("masks_roi", "mask_probs_roi", SEED_VALID_ARRAY, SEED_REASON_ARRAY)
+_PROVENANCE_REQUIRED = (
+    "source_stage", "source_run", "source_method", "source_channels", "source_crop_run",
+)
+_DIGEST_ROW_BLOCK = 64
+
+
+class SubjectMaskSeedValidationError(ValueError):
+    """The seed run is not a valid seed of the sealed crop run and model."""
+
+
+def seed_payload_sha256(run_group: Any) -> str:
+    """Digest of the seed's payload arrays as stored (row blocks, C order)."""
+
+    digest = hashlib.sha256()
+    for name in SEED_PAYLOAD_ARRAYS:
+        array = run_group[name]
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(np.dtype(array.dtype).str.encode("ascii") + b"\0")
+        digest.update(json.dumps([int(v) for v in array.shape]).encode("ascii") + b"\0")
+        rows = int(array.shape[0])
+        for start in range(0, rows, _DIGEST_ROW_BLOCK):
+            block = np.ascontiguousarray(np.asarray(array[start:start + _DIGEST_ROW_BLOCK]))
+            digest.update(block.tobytes(order="C"))
+    return digest.hexdigest()
+
+
+def _digest(document: Any) -> str:
+    text = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fail(message: str) -> None:
+    raise SubjectMaskSeedValidationError(message)
+
+
+def _exact(group: Any, name: str, *, dtype: Any, shape: tuple[int, ...], label: str) -> Any:
+    if name not in group:
+        _fail(f"{label}/{name} is missing")
+    array = group[name]
+    if np.dtype(array.dtype) != np.dtype(dtype) or tuple(int(v) for v in array.shape) != shape:
+        _fail(f"{label}/{name} must be {shape} {np.dtype(dtype)}; got "
+              f"{tuple(array.shape)} {np.dtype(array.dtype)}")
+    return array
+
+
+def validate_subject_mask_seed_run(
+    store: Path | str,
+    *,
+    run: str,
+    crop_run: str,
+    model_run_id: str,
+    weights_sha256: str,
+    model_status_at_seal: str,
+) -> str:
+    """Return the evidence digest of a valid seed run, or raise why not."""
+
+    from ..shared.zarr_helpers import open_zarr_group_direct
+
+    store = Path(store)
+    if not (store / "zarr.json").is_file():
+        _fail(f"store is absent: {store}")
+    root = open_zarr_group_direct(store, mode="r")
+    label = f"subject_mask_runs/{run}"
+    try:
+        group = root["subject_mask_runs"][str(run)]
+    except KeyError:
+        _fail(f"{label} is absent")
+    try:
+        crop = root["crop_runs"][str(crop_run)]
+    except KeyError:
+        _fail(f"crop_runs/{crop_run} is absent")
+    attrs = dict(group.attrs)
+
+    if attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+        _fail(f"{label} is not marked complete ({attrs.get(RUN_COMPLETION_STATUS_ATTR)!r})")
+    if attrs.get("stage_selector_eligible") is not False:
+        _fail(f"{label} must be selector-ineligible (a seed is a candidate)")
+    if attrs.get("method") != SEED_METHOD or attrs.get("run_semantics") != SEED_RUN_SEMANTICS:
+        _fail(f"{label} is not a promptable seed run (method {attrs.get('method')!r})")
+    if attrs.get("label_schema_id") != SEED_LABEL_SCHEMA_ID:
+        _fail(f"{label} label_schema_id is {attrs.get('label_schema_id')!r}, not {SEED_LABEL_SCHEMA_ID!r}")
+    if [str(v) for v in attrs.get("mask_labels") or []] != list(SEED_MASK_LABELS):
+        _fail(f"{label} mask_labels are {attrs.get('mask_labels')!r}")
+    if attrs.get("source_crop_run") != str(crop_run):
+        _fail(f"{label} was made from crop run {attrs.get('source_crop_run')!r}, not {crop_run!r}")
+
+    # Model binding: exactly the model the task sealed.
+    binding = attrs.get(SEED_MODEL_BINDING_ATTR)
+    if not isinstance(binding, Mapping):
+        _fail(f"{label} carries no {SEED_MODEL_BINDING_ATTR}")
+    for key, expected in (
+        ("registered_run_id", str(model_run_id)),
+        ("weights_sha256", str(weights_sha256)),
+        ("model_status_at_seal", str(model_status_at_seal)),
+    ):
+        if str(binding.get(key)) != expected:
+            _fail(f"{label} model binding {key} is {binding.get(key)!r}; the task sealed {expected!r}")
+    if binding.get("model_status_at_seal") not in MODEL_STATUSES_AT_SEAL:
+        _fail(f"{label} model_status_at_seal {binding.get('model_status_at_seal')!r} is not allowed")
+    for key in ("base_weights_sha256", "environment_identity_sha256", "weights_sha256"):
+        value = str(binding.get(key) or "")
+        if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            _fail(f"{label} model binding {key} is not a sha256")
+    intermediate = attrs.get(SEED_INTERMEDIATE_ATTR)
+    if not isinstance(intermediate, Mapping) or len(str(intermediate.get("file_sha256") or "")) != 64:
+        _fail(f"{label} does not record the intermediate it was made from")
+
+    # Shapes and row identity against the crop run.
+    if "roi_images" not in crop or "frame_indices" not in crop:
+        _fail(f"crop_runs/{crop_run} lacks roi_images or frame_indices")
+    crop_rows, height, width = (int(v) for v in crop["roi_images"].shape)
+    if "masks_roi" not in group:
+        _fail(f"{label}/masks_roi (dense masks) is missing")
+    rows = int(group["masks_roi"].shape[0])
+    components = len(SEED_MASK_LABELS)
+    masks = _exact(group, "masks_roi", dtype=np.uint8, shape=(rows, components, height, width), label=label)
+    probs = _exact(group, "mask_probs_roi", dtype=np.float16, shape=(rows, components, height, width), label=label)
+    valid = np.asarray(_exact(group, SEED_VALID_ARRAY, dtype=bool, shape=(rows, components), label=label)[:])
+    reasons = np.asarray(_exact(group, SEED_REASON_ARRAY, dtype=np.uint8, shape=(rows, components), label=label)[:])
+    available = np.asarray(_exact(group, "available_channels", dtype=bool, shape=(components,), label=label)[:])
+    if not available.all():
+        _fail(f"{label} available_channels must all be true")
+    row_ids = np.asarray(_exact(group, "source_crop_row_ids", dtype=np.int64, shape=(rows,), label=label)[:])
+    frame_indices = np.asarray(group["frame_indices"][:]) if "frame_indices" in group else None
+    if frame_indices is None or frame_indices.shape != (rows,):
+        _fail(f"{label}/frame_indices must have {rows} rows")
+    if rows and (row_ids.min() < 0 or row_ids.max() >= crop_rows):
+        _fail(f"{label}/source_crop_row_ids name rows outside crop_runs/{crop_run}")
+    crop_frames = np.asarray(crop["frame_indices"][:])
+    if not np.array_equal(crop_frames[row_ids], frame_indices):
+        _fail(f"{label} row identity differs from crop_runs/{crop_run} "
+              "(crop.frame_indices[source_crop_row_ids] != frame_indices)")
+
+    # Validity: codes known, valid iff seeded, consistent with the masks.
+    if not set(np.unique(reasons).tolist()) <= set(SEED_REASON_LABELS):
+        _fail(f"{label}/{SEED_REASON_ARRAY} holds unknown codes")
+    if not np.array_equal(valid, reasons == 0):
+        _fail(f"{label}/{SEED_VALID_ARRAY} disagrees with {SEED_REASON_ARRAY}")
+    present = np.zeros((rows, components), dtype=bool)
+    for start in range(0, rows, _DIGEST_ROW_BLOCK):
+        block = np.asarray(masks[start:start + _DIGEST_ROW_BLOCK])
+        if block.size and block.max() > 1:
+            _fail(f"{label}/masks_roi must be binary 0/1")
+        present[start:start + block.shape[0]] = block.reshape(block.shape[0], components, -1).any(axis=2)
+        prob_block = np.asarray(probs[start:start + _DIGEST_ROW_BLOCK], dtype=np.float32)
+        if not np.all(np.isfinite(prob_block)) or prob_block.min(initial=0.0) < 0 or prob_block.max(initial=0.0) > 1:
+            _fail(f"{label}/mask_probs_roi must be finite in [0, 1]")
+        empty_rows = ~valid[start:start + block.shape[0]]
+        if np.any(prob_block.reshape(block.shape[0], components, -1).any(axis=2) & empty_rows):
+            _fail(f"{label} has probabilities for a component whose seed is not valid")
+    if np.any(present & ~valid):
+        _fail(f"{label} has mask pixels for a component whose seed is not valid")
+    if np.any(valid & ~present):
+        _fail(f"{label} marks an empty mask as a valid seed")
+    metrics = group.get("metrics")
+    if metrics is None or "mask_present" not in metrics:
+        _fail(f"{label}/metrics/mask_present is missing")
+    if not np.array_equal(np.asarray(metrics["mask_present"][:], dtype=bool), present):
+        _fail(f"{label}/metrics/mask_present disagrees with masks_roi")
+
+    # Sealed payload digest.
+    sealed = str(attrs.get(SEED_PAYLOAD_DIGEST_ATTR) or "")
+    actual = seed_payload_sha256(group)
+    if actual != sealed:
+        _fail(f"{label} payload digest {actual} differs from the sealed {sealed or None!r}")
+
+    # Per-component provenance.
+    provenance: dict[str, dict[str, Any]] = {}
+    for component in SEED_MASK_LABELS:
+        try:
+            node = group["components"][component]["provenance"]
+        except KeyError:
+            _fail(f"{label}/components/{component}/provenance is missing")
+        node_attrs = dict(node.attrs)
+        missing = [key for key in _PROVENANCE_REQUIRED if not node_attrs.get(key)]
+        if missing:
+            _fail(f"{label}/components/{component}/provenance lacks {missing}")
+        if node_attrs["source_crop_run"] != str(crop_run):
+            _fail(f"{label}/components/{component}/provenance names crop run "
+                  f"{node_attrs['source_crop_run']!r}")
+        provenance[component] = {key: node_attrs[key] for key in _PROVENANCE_REQUIRED}
+
+    return _digest({
+        "run": str(run),
+        "crop_run": str(crop_run),
+        "rows": rows,
+        "roi_shape": [height, width],
+        "payload_sha256": actual,
+        "model_binding": dict(binding),
+        "intermediate_file_sha256": str(intermediate["file_sha256"]),
+        "seed_valid_counts": [int(v) for v in valid.sum(axis=0)],
+        "component_provenance": provenance,
+        "completed_at": attrs.get(RUN_COMPLETED_AT_ATTR),
+    })
+
+
+__all__ = [
+    "MODEL_STATUSES_AT_SEAL",
+    "SEED_LABEL_SCHEMA_ID",
+    "SEED_MASK_LABELS",
+    "SEED_METHOD",
+    "SEED_MODEL_BINDING_ATTR",
+    "SEED_PAYLOAD_DIGEST_ATTR",
+    "SEED_REASON_CODES",
+    "SEED_REASON_LABELS",
+    "SEED_RUN_SEMANTICS",
+    "SubjectMaskSeedValidationError",
+    "seed_payload_sha256",
+    "validate_subject_mask_seed_run",
+]

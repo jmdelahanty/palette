@@ -204,12 +204,78 @@ def training_store_crop_run(values: Mapping[str, str]) -> str:
     return str(bound.binding["payload_digest"])
 
 
+# --------------------------------------------------------------------------
+# the mask-seed chain (docs/design/2026-12-20-sam3-mask-seeds)
+
+
+def promptable_mask_seed_intermediate(values: Mapping[str, str]) -> str:
+    """The ``infer`` step's job intermediate belongs to the sealed crop run.
+
+    Row count and every ``source_row_signature`` row equal the crop run's; the
+    file's own payload digest holds. Returns the file's sha256.
+    """
+
+    from fisheye.segmentation.promptable_mask_seed_intermediate import (
+        SeedIntermediateError,
+        check_seed_intermediate_against_crop_run,
+        read_seed_intermediate,
+    )
+
+    store = _store(values)
+    crop_run = values["crop_run"]
+    if not (store / "crop_runs" / crop_run / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"crop run is absent: {store / 'crop_runs' / crop_run}")
+    path = Path(values["seed_intermediate"])
+    if not path.is_file():
+        raise ProbeNotSatisfied(f"seed intermediate is absent: {path}")
+    try:
+        intermediate = read_seed_intermediate(path)
+        if str(intermediate.header["store_path"]) != str(store):
+            raise SeedIntermediateError(
+                f"intermediate was made from store {intermediate.header['store_path']!r}, "
+                f"not {str(store)!r}"
+            )
+        check_seed_intermediate_against_crop_run(
+            intermediate, _open(store)["crop_runs"][crop_run], crop_run=crop_run
+        )
+    except (SeedIntermediateError, KeyError, OSError) as exc:
+        raise ProbeNotSatisfied(f"not the sealed crop run's seed intermediate: {exc}") from exc
+    return intermediate.file_sha256
+
+
+def subject_mask_seed_run(values: Mapping[str, str]) -> str:
+    """The ``seed`` step's ``subject_mask_runs/<run>`` is valid and bound to the sealed model."""
+
+    from fisheye.segmentation.subject_mask_seed_validation import (
+        SubjectMaskSeedValidationError,
+        validate_subject_mask_seed_run,
+    )
+
+    store = _store(values)
+    run_path = store / "subject_mask_runs" / values["seed_run"]
+    if not (run_path / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"seed run is absent: {run_path}")
+    try:
+        return validate_subject_mask_seed_run(
+            store,
+            run=values["seed_run"],
+            crop_run=values["crop_run"],
+            model_run_id=values["model_run_id"],
+            weights_sha256=values["model_weights_sha256"],
+            model_status_at_seal=values["model_status_at_seal"],
+        )
+    except SubjectMaskSeedValidationError as exc:
+        raise ProbeNotSatisfied(f"not a valid seed run: {exc}") from exc
+
+
 # Step validators: "this step's destination is published and valid".
 VALIDATORS: dict[str, Probe] = {
     "sampled_training_base": sampled_training_base,
     "sampled_training_detection_run": sampled_training_detection_run,
     "refined_detect_review_run": refined_detect_review_run,
     "training_store_crop_run": training_store_crop_run,
+    "promptable_mask_seed_intermediate": promptable_mask_seed_intermediate,
+    "subject_mask_seed_run": subject_mask_seed_run,
 }
 
 # Gates: "this recording may proceed", decided from validated evidence in the
