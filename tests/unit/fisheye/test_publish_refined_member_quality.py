@@ -1,0 +1,661 @@
+"""Standalone quality run for one named published refined subject-mask member.
+
+Real Zarr stores under ``tmp_path`` only.  Two synthetic recordings:
+
+* a refined member published by the core publisher (whole-array identity),
+  which is a member of no bundle and therefore not any authority;
+* an analysis Zarr built by the whole-recording bundle publisher from the
+  shared draft fixture (composable identity, imported members, default
+  quality member), first inactive and then activated.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.cluster.subject_masks import activate_recording_bundle as activation
+from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+from fisheye.shared.zarr.benchmark_runtime import sha256_array
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
+    OBSERVATION_FLAG_EYE_PAIR_UNION_SINGLE_COMPONENT,
+    SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID,
+    SubjectV1LrEyePairConnectivityQualityPolicy,
+    compute_subject_mask_eye_pair_connectivity_quality_block,
+    eye_pair_connectivity_quality_profile_for_policy,
+)
+from fisheye.shared.zarr.subject_mask_quality_producer import SUBJECT_V1_LR_COMPONENTS
+from fisheye.shared.zarr.subject_mask_quality_schema import (
+    SUBJECT_MASK_QUALITY_SCHEMA_V1,
+)
+from fisheye.shared.zarr.subject_mask_schema import SubjectMaskComponentRegistry
+from tests.unit.fisheye import test_subject_mask_quality_eye_pair_connectivity as conn
+from tests.unit.fisheye import test_subject_mask_quality_raw_binding as rb
+
+CONN_ID = SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID
+DEFAULT_ID = "subject_v1_lr_observation_local"
+FLAG = OBSERVATION_FLAG_EYE_PAIR_UNION_SINGLE_COMPONENT
+SMALL_BLOCK = 4 * 24 * 24
+
+
+def _tree_digest(root: Path) -> dict[str, str]:
+    """Every file and directory below ``root`` with its content digest."""
+
+    result: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_dir():
+            result[relative + "/"] = "dir"
+        else:
+            result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def _options(recording: Path, tmp_path: Path, **overrides: Any) -> dict[str, Any]:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+    options: dict[str, Any] = {
+        "analysis_zarr": recording,
+        "refined_run": "refined_001",
+        "quality_recipe": CONN_ID,
+        "quality_recipe_version": None,
+        "output_run": "quality_conn_member_001",
+        "output_root": tmp_path / "shadow",
+        "scratch_root": scratch,
+        "compute_workers": 2,
+        "source_compute_block_bytes": SMALL_BLOCK,
+    }
+    options.update(overrides)
+    return options
+
+
+def _validate_options(options: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: options[key]
+        for key in (
+            "analysis_zarr",
+            "refined_run",
+            "output_run",
+            "output_root",
+            "quality_recipe",
+            "quality_recipe_version",
+        )
+    }
+
+
+def _quality_arrays(store: Path, run_name: str) -> dict[str, np.ndarray]:
+    run = zarr.open_group(
+        str(store / "subject_mask_quality_runs" / run_name),
+        mode="r",
+        use_consolidated=False,
+    )
+    return {
+        path: np.asarray(run[path][...])
+        for path in SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths
+    }
+
+
+def _expected_summary(masks: np.ndarray) -> dict[str, Any]:
+    """Counts from the pure kernel, independent of the publisher and driver."""
+
+    payload = compute_subject_mask_eye_pair_connectivity_quality_block(
+        masks,
+        available_channels=np.ones((4,), dtype=bool),
+        components=SubjectMaskComponentRegistry(SUBJECT_V1_LR_COMPONENTS),
+    )
+    arrays = payload.as_arrays()
+    component_usable = np.asarray(arrays["proposed_component_usable"], dtype=bool)
+    flags = np.asarray(arrays["observation_quality_flags"]).astype(np.uint64)
+    profile = eye_pair_connectivity_quality_profile_for_policy(
+        SubjectV1LrEyePairConnectivityQualityPolicy()
+    )
+    return {
+        "eye_left": int(np.count_nonzero(~component_usable[:, 1])),
+        "eye_right": int(np.count_nonzero(~component_usable[:, 2])),
+        "observation_unusable": int(
+            np.count_nonzero(~np.asarray(arrays["proposed_observation_usable"]))
+        ),
+        "flags": {
+            int(bit): int(np.count_nonzero(flags & np.uint64(bit)))
+            for bit in profile.observation_flag_map
+        },
+        "names": {int(bit): name for bit, name in profile.observation_flag_map.items()},
+    }
+
+
+@pytest.fixture()
+def recording(tmp_path: Path) -> Path:
+    """A refined member that belongs to no bundle (so it is not the authority)."""
+
+    publication = rb._publish_refined(tmp_path / "recordings")  # noqa: SLF001
+    return publication.output_path
+
+
+# --- plan -----------------------------------------------------------------
+
+
+def test_plan_creates_nothing_and_reports_the_member(
+    recording: Path, tmp_path: Path
+) -> None:
+    options = _options(recording, tmp_path)
+    before = _tree_digest(tmp_path)
+    plan = driver.plan_refined_member_quality(**options)
+    report = plan.as_report()
+    assert _tree_digest(tmp_path) == before
+    assert not (tmp_path / "shadow").exists()
+
+    assert report["refined_run"] == "refined_001"
+    assert report["refined_run_path"] == "refined_subject_masks_runs/refined_001"
+    assert report["n_rows"] == 4 and report["n_frames"] == 4
+    assert report["source_identity_kind"] == "whole_array_sha256"
+    assert report["refined_member_is_active_authority"] is False
+    assert report["source_arrays"]["masks_roi"] == {
+        "shape": [4, 4, 24, 24],
+        "dtype": "uint8",
+    }
+    assert report["decoded_read_bytes"]["masks_roi"] == 4 * 4 * 24 * 24
+    assert report["decoded_read_bytes"]["identity_arrays"] == 8 * (3 * 4 + 5) + 4
+    profile = eye_pair_connectivity_quality_profile_for_policy(
+        SubjectV1LrEyePairConnectivityQualityPolicy()
+    )
+    assert report["recipe"] == {
+        "profile_id": CONN_ID,
+        "profile_version": 1,
+        "policy_digest": profile.policy_digest,
+        "profile_digest": profile.profile_digest,
+        "policy": "registered default policy of the recipe",
+    }
+    assert report["destination"]["store"] == str(
+        (tmp_path / "shadow" / "quality_conn_member_001.zarr").resolve()
+    )
+    assert report["compute"]["source_compute_block_rows"] == 1
+    assert report["compute"]["source_compute_block_count"] == 4
+    json.dumps(report)
+
+
+# --- apply / validate on the whole-array member ---------------------------
+
+
+def test_apply_seals_a_run_that_validate_accepts_and_binds_the_member(
+    recording: Path, tmp_path: Path
+) -> None:
+    options = _options(recording, tmp_path)
+    before = _tree_digest(recording)
+    result = driver.apply_refined_member_quality(**options)
+    assert _tree_digest(recording) == before
+
+    store = tmp_path / "shadow" / "quality_conn_member_001.zarr"
+    assert result["status"] == "sealed"
+    assert result["destination"]["store"] == str(store.resolve())
+    assert result["destination"]["selector_eligible"] is False
+    assert result["recipe"]["profile_id"] == CONN_ID
+    assert result["manifest"]["schema_version"] == 2
+
+    member = zarr.open_group(
+        str(recording / "refined_subject_masks_runs/refined_001"),
+        mode="r",
+        use_consolidated=False,
+    )
+    member_manifest = dict(member.attrs["run_manifest"])
+    bindings = result["source_bindings"]
+    assert bindings["run_name"] == "refined_001"
+    assert bindings["run_path"] == "refined_subject_masks_runs/refined_001"
+    assert bindings["manifest_digest"] == canonical_json_sha256(member_manifest)
+    assert bindings["dense_array_values_sha256"] == sha256_array(
+        np.asarray(member["masks_roi"][...])
+    )
+    assert bindings["source_array_values_sha256"] == {
+        path: sha256_array(np.asarray(member[path][...]))
+        for path in driver.QUALITY_SOURCE_PATHS
+    }
+
+    run_root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    assert run_root.attrs["selector_eligible"] is False
+    run = run_root["subject_mask_quality_runs/quality_conn_member_001"]
+    assert run.attrs["stage_selector_eligible"] is False
+    assert run.attrs["status"] == "complete"
+
+    validated = driver.validate_refined_member_quality(**_validate_options(options))
+    assert validated["status"] == "valid"
+    assert validated["summary"] == result["summary"]
+    assert validated["manifest"] == result["manifest"]
+    assert validated["source_bindings"] == bindings
+
+    # Validation against another member's manifest is refused.
+    other = rb._publish_refined(tmp_path / "other", run_id="refined_001")  # noqa: SLF001
+    tampered = dict(_validate_options(options), analysis_zarr=other.output_path)
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="does not validate"):
+        driver.validate_refined_member_quality(**tampered)
+    # A recipe mismatch at validate is refused.
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="was made with"):
+        driver.validate_refined_member_quality(
+            **dict(_validate_options(options), quality_recipe=DEFAULT_ID)
+        )
+
+
+def test_summary_counts_match_the_kernel_on_a_fused_pair(
+    recording: Path, tmp_path: Path
+) -> None:
+    result = driver.apply_refined_member_quality(**_options(recording, tmp_path))
+    masks, _ = rb._surfaces()  # noqa: SLF001
+    expected = _expected_summary(masks)
+    summary = result["summary"]
+    assert summary["n_rows"] == 4
+    assert summary["rows_proposed_unusable_by_component"] == {
+        "eye_left": expected["eye_left"],
+        "eye_right": expected["eye_right"],
+    }
+    assert summary["rows_observation_unusable"] == expected["observation_unusable"]
+    counts = {item["bit"]: item for item in summary["observation_flag_counts"]}
+    assert set(counts) == set(expected["flags"])
+    for bit, rows in expected["flags"].items():
+        assert counts[bit]["rows"] == rows
+        assert counts[bit]["name"] == expected["names"][bit]
+    assert summary["observation_flag_rows_with_undeclared_bits"] == 0
+    # The fused pair (one blob cut by a line, row CUT) is the one unusable row.
+    assert counts[FLAG]["rows"] == 1
+    assert summary["rows_observation_unusable"] == 1
+    arrays = _quality_arrays(
+        tmp_path / "shadow" / "quality_conn_member_001.zarr", "quality_conn_member_001"
+    )
+    assert arrays["observation_quality_flags"][rb.CUT] & FLAG
+    assert not arrays["proposed_observation_usable"][rb.CUT]
+    assert arrays["proposed_observation_usable"][[rb.CLEAN, rb.SHAVED, 3]].all()
+
+
+def test_two_applies_with_different_run_names_give_identical_verdicts(
+    recording: Path, tmp_path: Path
+) -> None:
+    first = driver.apply_refined_member_quality(**_options(recording, tmp_path))
+    second = driver.apply_refined_member_quality(
+        **_options(
+            recording, tmp_path, output_run="quality_conn_member_002", compute_workers=1
+        )
+    )
+    left = _quality_arrays(
+        Path(first["destination"]["store"]), "quality_conn_member_001"
+    )
+    right = _quality_arrays(
+        Path(second["destination"]["store"]), "quality_conn_member_002"
+    )
+    assert left.keys() == right.keys()
+    for path in left:
+        np.testing.assert_array_equal(left[path], right[path], err_msg=path)
+    assert first["summary"] == second["summary"]
+    assert first["source_bindings"] == second["source_bindings"]
+
+
+def test_default_recipe_is_allowed(recording: Path, tmp_path: Path) -> None:
+    result = driver.apply_refined_member_quality(
+        **_options(recording, tmp_path, quality_recipe=DEFAULT_ID)
+    )
+    assert result["recipe"]["profile_id"] == DEFAULT_ID
+    assert result["manifest"]["schema_version"] == 2
+
+
+# --- refusals -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("refined_run", ""),
+        ("refined_run", "latest"),
+        ("refined_run", "LATEST_COMPLETE"),
+        ("refined_run", "authoritative_run"),
+        ("refined_run", "active"),
+        ("refined_run", " refined_001"),
+        ("refined_run", "refined_subject_masks_runs/refined_001"),
+        ("output_run", ""),
+        ("output_run", "latest"),
+        ("output_run", "a b"),
+        ("output_run", ".hidden"),
+    ],
+)
+def test_selector_words_and_bad_names_are_refused(
+    recording: Path, tmp_path: Path, field: str, value: str
+) -> None:
+    options = _options(recording, tmp_path, **{field: value})
+    before = _tree_digest(tmp_path)
+    with pytest.raises(driver.RefinedMemberQualityRefusal):
+        driver.plan_refined_member_quality(**options)
+    with pytest.raises(driver.RefinedMemberQualityRefusal):
+        driver.apply_refined_member_quality(**options)
+    assert _tree_digest(tmp_path) == before
+
+
+def test_missing_incomplete_and_manifestless_members_are_refused(
+    recording: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="missing"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, refined_run="refined_nope")
+        )
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="not a Zarr v3 store"):
+        driver.plan_refined_member_quality(
+            **_options(tmp_path / "absent.zarr", tmp_path)
+        )
+
+    def edited_copy(name: str, edit) -> Path:
+        copy = tmp_path / "edited" / f"{name}.zarr"
+        shutil.copytree(recording, copy)
+        metadata = copy / "refined_subject_masks_runs/refined_001/zarr.json"
+        document = json.loads(metadata.read_text(encoding="utf-8"))
+        edit(document["attributes"])
+        metadata.write_text(json.dumps(document), encoding="utf-8")
+        return copy
+
+    incomplete = edited_copy(
+        "incomplete",
+        lambda attrs: attrs.update({"palette_run_completion_status": "running"}),
+    )
+    manifestless = edited_copy("manifestless", lambda attrs: attrs.pop("run_manifest"))
+
+    def tamper(attrs: dict[str, Any]) -> None:
+        attrs["run_manifest"]["payload"]["run_id"] = "someone_else"
+
+    tampered = edited_copy("tampered", tamper)
+    for path in (incomplete, manifestless, tampered):
+        with pytest.raises(
+            driver.RefinedMemberQualityRefusal,
+            match="incomplete or lacks a valid run manifest",
+        ):
+            driver.plan_refined_member_quality(**_options(path, tmp_path))
+    assert not (tmp_path / "shadow").exists()
+
+
+def test_destination_refusals(recording: Path, tmp_path: Path) -> None:
+    with pytest.raises(
+        driver.RefinedMemberQualityRefusal, match="inside the recording"
+    ):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, output_root=recording / "quality_shadow")
+        )
+    inside_other_store = tmp_path / "some_store.zarr" / "nested"
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="inside a Zarr store"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, output_root=inside_other_store)
+        )
+    not_a_directory = tmp_path / "file_root"
+    not_a_directory.write_text("x", encoding="utf-8")
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="not a directory"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, output_root=not_a_directory)
+        )
+    assert not (recording / "quality_shadow").exists()
+    assert not inside_other_store.exists()
+
+    options = _options(recording, tmp_path)
+    driver.apply_refined_member_quality(**options)
+    for call in (
+        driver.plan_refined_member_quality,
+        driver.apply_refined_member_quality,
+    ):
+        with pytest.raises(driver.RefinedMemberQualityRefusal, match="already exists"):
+            call(**options)
+
+
+def test_recipe_refusals(recording: Path, tmp_path: Path) -> None:
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="Unknown"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, quality_recipe="no_such_recipe")
+        )
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="No subject-mask"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, quality_recipe_version=2)
+        )
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="raw-bound"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, quality_recipe=rb.RAW_ID)
+        )
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="raw-bound"):
+        driver.apply_refined_member_quality(
+            **_options(recording, tmp_path, quality_recipe=rb.RAW_ID)
+        )
+    assert not (tmp_path / "shadow").exists()
+    # An explicit matching version is accepted.
+    plan = driver.plan_refined_member_quality(
+        **_options(recording, tmp_path, quality_recipe_version=1)
+    )
+    assert plan.recipe.key == (CONN_ID, 1)
+
+
+def test_scratch_refusals(recording: Path, tmp_path: Path) -> None:
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="existing directory"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, scratch_root=tmp_path / "no_scratch")
+        )
+    assert not (tmp_path / "no_scratch").exists()
+    a_file = tmp_path / "scratch_file"
+    a_file.write_text("x", encoding="utf-8")
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="existing directory"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, scratch_root=a_file)
+        )
+    # An existing, writable directory on a shared (non node-local) mount.
+    shared = Path(__file__).resolve().parents[3]
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="node-local"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, scratch_root=shared)
+        )
+    with pytest.raises(
+        driver.RefinedMemberQualityRefusal, match="inside the recording"
+    ):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, scratch_root=recording)
+        )
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="positive"):
+        driver.plan_refined_member_quality(
+            **_options(recording, tmp_path, compute_workers=0)
+        )
+
+
+def test_failed_apply_leaves_nothing_that_validates(
+    recording: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.shared.zarr import subject_mask_quality_publication as publication
+
+    options = _options(recording, tmp_path)
+    before = _tree_digest(recording)
+    monkeypatch.setattr(
+        publication,
+        "validate_subject_mask_quality_publication",
+        lambda *args, **kwargs: ("forced gate failure",),
+    )
+    with pytest.raises(RuntimeError, match="forced gate failure"):
+        driver.apply_refined_member_quality(**options)
+    monkeypatch.undo()
+    assert _tree_digest(recording) == before
+    store = tmp_path / "shadow" / "quality_conn_member_001.zarr"
+    assert store.exists()  # the failed run is left as evidence, marked failed
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="does not validate"):
+        driver.validate_refined_member_quality(**_validate_options(options))
+    # Scratch is cleaned up.
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+# --- CLI ------------------------------------------------------------------
+
+
+def _argv(command: str, recording: Path, tmp_path: Path, *extra: str) -> list[str]:
+    (tmp_path / "scratch").mkdir(exist_ok=True)
+    argv = [
+        command,
+        "--analysis-zarr",
+        str(recording),
+        "--refined-run",
+        "refined_001",
+        "--output-run",
+        "quality_cli_001",
+        "--output-root",
+        str(tmp_path / "shadow"),
+        "--json",
+    ]
+    if command != "validate":
+        argv += [
+            "--quality-recipe",
+            CONN_ID,
+            "--scratch-root",
+            str(tmp_path / "scratch"),
+            "--compute-workers",
+            "2",
+            "--source-compute-block-bytes",
+            str(SMALL_BLOCK),
+        ]
+    return [*argv, *extra]
+
+
+def test_cli_parser_and_verbs(
+    recording: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parser = driver.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args([])
+    parsed = parser.parse_args(_argv("plan", recording, tmp_path))
+    assert parsed.command == "plan"
+    assert parsed.quality_recipe == CONN_ID
+    assert parsed.compute_workers == 2
+    assert parsed.quality_recipe_version is None
+    full = _argv("plan", recording, tmp_path)
+    for option in (
+        "--quality-recipe",
+        "--scratch-root",
+        "--refined-run",
+        "--output-run",
+    ):
+        index = full.index(option)
+        with pytest.raises(SystemExit):  # every one of these is required
+            parser.parse_args(full[:index] + full[index + 2 :])
+    validate_args = parser.parse_args(_argv("validate", recording, tmp_path))
+    assert validate_args.quality_recipe is None
+
+    assert driver.main(_argv("plan", recording, tmp_path)) == 0
+    planned = json.loads(capsys.readouterr().out)
+    assert planned["command"] == "plan" and planned["status"] == "planned"
+    assert not (tmp_path / "shadow").exists()
+
+    assert driver.main(_argv("apply", recording, tmp_path)) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["status"] == "sealed"
+
+    assert driver.main(_argv("validate", recording, tmp_path)) == 0
+    validated = json.loads(capsys.readouterr().out)
+    assert validated["status"] == "valid"
+    assert validated["summary"] == applied["summary"]
+
+    assert driver.main(_argv("apply", recording, tmp_path)) == 2
+    refused = json.loads(capsys.readouterr().err)
+    assert refused["status"] == "refused" and "already exists" in refused["error"]
+
+    argv = _argv("plan", recording, tmp_path)
+    argv[argv.index("refined_001")] = "latest"
+    assert driver.main(argv) == 2
+    assert "selector word" in json.loads(capsys.readouterr().err)["error"]
+
+
+# --- bundle-published recording (composable member, authority or not) -----
+
+
+def test_bundle_member_works_inactive_and_after_activation(tmp_path: Path) -> None:
+    from fisheye.cluster.subject_masks.publish_recording_bundle import (
+        publish_recording_subject_mask_bundle,
+    )
+
+    fixture = conn._recording_publisher_fixture(tmp_path)  # noqa: SLF001
+    analysis = fixture["analysis"]
+    publish_recording_subject_mask_bundle(
+        raw_run="raw_member",
+        refined_run="refined_member",
+        quality_run="quality_default_member",
+        cache_run="cache_member",
+        bundle_id="bundle_member",
+        local_output_root=tmp_path / "bundle_outputs",
+        quality_scratch_root=tmp_path / "bundle_scratch",
+        quality_partition_roots=fixture["default"],
+        **fixture["common"],
+    )
+    options = _options(
+        analysis,
+        tmp_path,
+        refined_run="refined_member",
+        output_run="quality_conn_inactive",
+        source_compute_block_bytes=4 * 8 * 8,
+    )
+
+    # Not the active authority: the bundle is imported but not activated.
+    plan = driver.plan_refined_member_quality(**options)
+    assert plan.as_report()["source_identity_kind"] == "composable_logical_units"
+    assert plan.as_report()["refined_member_is_active_authority"] is False
+    before = _tree_digest(analysis)
+    inactive = driver.apply_refined_member_quality(**options)
+    assert _tree_digest(analysis) == before
+
+    archive = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
+    member_manifest = dict(
+        archive["refined_subject_masks_runs/refined_member"].attrs["run_manifest"]
+    )
+    default_quality = archive["subject_mask_quality_runs/quality_default_member"].attrs[
+        "run_manifest"
+    ]
+    bindings = inactive["source_bindings"]
+    assert bindings["run_name"] == "refined_member"
+    assert bindings["manifest_digest"] == canonical_json_sha256(member_manifest)
+    assert (
+        default_quality["payload"]["source_refined_subject_mask_snapshot"][
+            "manifest_digest"
+        ]
+        == bindings["manifest_digest"]
+    )
+    member = archive["refined_subject_masks_runs/refined_member"]
+    assert bindings["dense_array_values_sha256"] == sha256_array(
+        np.asarray(member["masks_roi"][...])
+    )
+    assert bindings["source_array_values_sha256"] == {
+        path: sha256_array(np.asarray(member[path][...]))
+        for path in driver.QUALITY_SOURCE_PATHS
+    }
+    masks = np.asarray(member["masks_roi"][...])
+    expected = _expected_summary(masks)
+    summary = inactive["summary"]
+    assert summary["rows_observation_unusable"] == expected["observation_unusable"] == 1
+    assert summary["rows_proposed_unusable_by_component"] == {
+        "eye_left": expected["eye_left"],
+        "eye_right": expected["eye_right"],
+    }
+    flags = {item["bit"]: item["rows"] for item in summary["observation_flag_counts"]}
+    assert flags == expected["flags"] and flags[FLAG] == 1
+    assert (
+        driver.validate_refined_member_quality(**_validate_options(options))["status"]
+        == "valid"
+    )
+
+    # The active authority: activation is a separate, explicit step.
+    activated = activation.activate_recording_bundle(
+        analysis_zarr=analysis, bundle_id="bundle_member", apply=True
+    )
+    assert activated["status"] == "activated"
+    active_options = dict(options, output_run="quality_conn_active")
+    assert (
+        driver.plan_refined_member_quality(**active_options).as_report()[
+            "refined_member_is_active_authority"
+        ]
+        is True
+    )
+    before = _tree_digest(analysis)
+    active = driver.apply_refined_member_quality(**active_options)
+    assert _tree_digest(analysis) == before
+    left = _quality_arrays(
+        Path(inactive["destination"]["store"]), "quality_conn_inactive"
+    )
+    right = _quality_arrays(Path(active["destination"]["store"]), "quality_conn_active")
+    for path in left:
+        np.testing.assert_array_equal(left[path], right[path], err_msg=path)
+    assert active["source_bindings"] == bindings
