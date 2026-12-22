@@ -468,7 +468,7 @@ def seed_subject_masks_promptable(
         except Exception:
             pass
         raise
-    _publish_consolidated_view(store, run_name=str(run_name))
+    publish_consolidated_run_view(store, stage=STAGE, run_name=str(run_name))
     return summary
 
 
@@ -706,11 +706,16 @@ def _write_run(
     }
 
 
-def _publish_consolidated_view(store: Path, *, run_name: str) -> None:
-    """Re-consolidate a consolidated store root and check it shows the run complete."""
+def publish_consolidated_run_view(store: Path, *, stage: str, run_name: str) -> None:
+    """Re-consolidate a consolidated store root and check it shows ``stage/run_name`` complete.
+
+    A store root without consolidated metadata is left as it is. Shared with
+    ``fisheye.utils.prepare_refined_subject_mask_run`` so both steps that write
+    into a training store publish it the same way.
+    """
 
     try:
-        root_meta = json.loads((store / "zarr.json").read_text(encoding="utf-8"))
+        root_meta = json.loads((Path(store) / "zarr.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"store root metadata unreadable after the write: {exc}") from exc
     if root_meta.get("consolidated_metadata") is None:
@@ -720,11 +725,11 @@ def _publish_consolidated_view(store: Path, *, run_name: str) -> None:
 
     view = zarr.open_group(str(store), mode="r", use_consolidated=True)
     try:
-        status = view[STAGE][run_name].attrs.get(RUN_COMPLETION_STATUS_ATTR)
+        status = view[stage][run_name].attrs.get(RUN_COMPLETION_STATUS_ATTR)
     except KeyError as exc:
-        raise RuntimeError("the consolidated view does not show the seed run") from exc
+        raise RuntimeError(f"the consolidated view does not show {stage}/{run_name}") from exc
     if status != RUN_STATUS_COMPLETE:
-        raise RuntimeError(f"the consolidated view shows the seed run as {status!r}")
+        raise RuntimeError(f"the consolidated view shows {stage}/{run_name} as {status!r}")
 
 
 def _parser() -> argparse.ArgumentParser:

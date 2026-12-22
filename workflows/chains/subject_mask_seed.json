@@ -1,0 +1,101 @@
+{
+  "schema": "palette.flow.chain_definition.v1",
+  "chain_id": "subject_mask_seed",
+  "task_keys": [
+    "training_zarr",
+    "crop_run",
+    "seed_intermediate",
+    "seed_run",
+    "seed_run_path",
+    "editable_run",
+    "editable_run_path",
+    "model_run_id",
+    "model_status_at_seal",
+    "model_weights",
+    "model_weights_sha256",
+    "model_base_weights",
+    "model_base_weights_sha256",
+    "prompt_recipe_id",
+    "score_threshold",
+    "part_outside_body_max_fraction",
+    "sam3_python",
+    "sam3_identity_file",
+    "sam3_identity_sha256",
+    "sam3_pythonpath"
+  ],
+  "steps": [
+    {
+      "name": "infer",
+      "needs": [],
+      "where": "lsf",
+      "destination": "seed_intermediate",
+      "environment": {
+        "kind": "pinned_env_dir",
+        "python": "sam3_python",
+        "identity_file": "sam3_identity_file",
+        "identity_sha256": "sam3_identity_sha256",
+        "pythonpath": ["sam3_pythonpath"]
+      },
+      "argv": [
+        "workflows/chains/scripts/sam3_mask_seed_infer.py",
+        "--store", "{task.training_zarr}",
+        "--crop-run", "{task.crop_run}",
+        "--base-weights", "{task.model_base_weights}",
+        "--base-weights-sha256", "{task.model_base_weights_sha256}",
+        "--finetuned-state", "{task.model_weights}",
+        "--finetuned-state-sha256", "{task.model_weights_sha256}",
+        "--score-threshold", "{task.score_threshold}",
+        "--prompt-recipe-id", "{task.prompt_recipe_id}",
+        "--output", "{task.seed_intermediate}"
+      ],
+      "validator": {
+        "name": "promptable_mask_seed_intermediate",
+        "task_keys": ["training_zarr", "crop_run", "seed_intermediate"]
+      }
+    },
+    {
+      "name": "seed",
+      "needs": ["infer"],
+      "where": "lsf",
+      "destination": "seed_run_path",
+      "argv": [
+        "-m", "fisheye.segmentation.seed_subject_masks_promptable",
+        "{task.training_zarr}",
+        "--crop-run", "{task.crop_run}",
+        "--run-name", "{task.seed_run}",
+        "--intermediate", "{task.seed_intermediate}",
+        "--model-run-id", "{task.model_run_id}",
+        "--weights-sha256", "{task.model_weights_sha256}",
+        "--base-weights-sha256", "{task.model_base_weights_sha256}",
+        "--environment-identity-sha256", "{task.sam3_identity_sha256}",
+        "--model-status-at-seal", "{task.model_status_at_seal}",
+        "--prompt-recipe-id", "{task.prompt_recipe_id}",
+        "--score-threshold", "{task.score_threshold}",
+        "--part-outside-body-max-fraction", "{task.part_outside_body_max_fraction}"
+      ],
+      "validator": {
+        "name": "subject_mask_seed_run",
+        "task_keys": [
+          "training_zarr", "seed_run", "crop_run", "model_run_id", "model_weights_sha256",
+          "model_status_at_seal", "score_threshold", "part_outside_body_max_fraction"
+        ]
+      }
+    },
+    {
+      "name": "editable_run",
+      "needs": ["seed"],
+      "where": "lsf",
+      "destination": "editable_run_path",
+      "argv": [
+        "-m", "fisheye.utils.prepare_refined_subject_mask_run",
+        "{task.training_zarr}",
+        "--subject-run", "{task.seed_run}",
+        "--refined-run", "{task.editable_run}"
+      ],
+      "validator": {
+        "name": "refined_subject_mask_editable_run",
+        "task_keys": ["training_zarr", "editable_run", "seed_run"]
+      }
+    }
+  ]
+}

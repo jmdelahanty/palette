@@ -270,6 +270,51 @@ def subject_mask_seed_run(values: Mapping[str, str]) -> str:
         raise ProbeNotSatisfied(f"not a valid seed run: {exc}") from exc
 
 
+def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
+    """The ``editable_run`` step's run passes the refined contract and carries its seed's validity.
+
+    Calls ``validate_refined_subject_mask_contract`` and
+    ``check_editable_run_seed_validity``, and requires the run to name the
+    sealed seed run as its source.
+    """
+
+    from fisheye.shared.subject_mask_seed_validity import (
+        SeedValidityError,
+        check_editable_run_seed_validity,
+    )
+    from fisheye.utils.validate_refined_subject_mask_contract import (
+        validate_refined_subject_mask_contract,
+    )
+
+    store = _store(values)
+    run, seed_run = values["editable_run"], values["seed_run"]
+    run_path = store / "refined_subject_masks_runs" / run
+    if not (run_path / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"editable run is absent: {run_path}")
+    report = validate_refined_subject_mask_contract(store, run_name=run)
+    if not report.get("valid") or report.get("run_name") != run:
+        errors = [str(issue.get("message")) for issue in report.get("errors") or []]
+        raise ProbeNotSatisfied("; ".join(errors) or f"editable run {run!r} is not valid")
+    root = _open(store)
+    source = root["refined_subject_masks_runs"][run].attrs.get("source_subject_mask_run")
+    if source != seed_run:
+        raise ProbeNotSatisfied(
+            f"the editable run was made from {source!r}, not the sealed seed run {seed_run!r}"
+        )
+    try:
+        carried = check_editable_run_seed_validity(root, editable_run=run, seed_run=seed_run)
+    except SeedValidityError as exc:
+        raise ProbeNotSatisfied(f"the editable run does not carry its seed's validity: {exc}") from exc
+    return _digest({
+        "run_name": run,
+        "seed_run": seed_run,
+        "mask_labels": report["mask_labels"],
+        "available_components": report["available_components"],
+        "warnings": report["warnings"],
+        "seed_validity": carried,
+    })
+
+
 # Step validators: "this step's destination is published and valid".
 VALIDATORS: dict[str, Probe] = {
     "sampled_training_base": sampled_training_base,
@@ -278,6 +323,7 @@ VALIDATORS: dict[str, Probe] = {
     "training_store_crop_run": training_store_crop_run,
     "promptable_mask_seed_intermediate": promptable_mask_seed_intermediate,
     "subject_mask_seed_run": subject_mask_seed_run,
+    "refined_subject_mask_editable_run": refined_subject_mask_editable_run,
 }
 
 # Gates: "this recording may proceed", decided from validated evidence in the
