@@ -351,6 +351,10 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
         86,
         "run_inventory",
         "_migration_086_run_inventory",
+    ),    (
+        87,
+        "keypoint_quality_skeleton",
+        "_migration_087_keypoint_quality_skeleton",
     ),
 )
 
@@ -363,7 +367,7 @@ MIGRATION_METHODS: tuple[tuple[int, str, str], ...] = (
 # applied migration is recorded additive (schema_compatibility_problem). A
 # migration not listed here is treated as non-additive: list it only when that
 # holds.
-ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86})
+ADDITIVE_MIGRATIONS = frozenset({76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87})
 LATEST_MIGRATION_VERSION = MIGRATION_METHODS[-1][0]
 
 
