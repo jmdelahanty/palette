@@ -822,6 +822,18 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                 "Quality partitions do not bind the raw member: "
                 + "; ".join(raw_assembly_errors)
             )
+        if raw_source is None and recipe is not default_subject_mask_quality_recipe():
+            # Any other non-default recipe (for example eye-pair connectivity)
+            # likewise adopts only partitions made with this publication's
+            # policy.  The default recipe's adoption path stays unchanged.
+            policy_errors = subject_mask_quality_assembly_policy_errors(
+                worker_assembly, policy=policy
+            )
+            if policy_errors:
+                raise ValueError(
+                    "Quality partitions were not made with this publication's "
+                    "recipe policy: " + "; ".join(policy_errors)
+                )
         expected_precomputed = set(SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths) - {
             "frame_row_offsets"
         }

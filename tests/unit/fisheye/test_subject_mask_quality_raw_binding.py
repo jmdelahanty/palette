@@ -323,6 +323,7 @@ def test_default_versions_and_recipe_names_are_unchanged() -> None:
     assert SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION == 5
     assert subject_mask_quality_recipe_names() == (
         "subject_v1_lr_observation_local",
+        "subject_v1_lr_eye_pair_connectivity_observation_local",
         RAW_ID,
     )
 
