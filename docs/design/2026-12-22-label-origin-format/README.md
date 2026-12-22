@@ -164,7 +164,8 @@ No store records that a person looked at a row without changing it. No exporter 
 
 ## Open questions
 
-1. **Untouched machine-made labels on an approved row.** By the 2026-12-19 rule they count as reviewed and would be exported as labels with their machine origin. Is that what you want, or should an approved row export only what a person placed or changed? Draft #617 asks the same about untouched mask-derived points; one answer should cover both.
+1. **Untouched machine-made labels on an approved row. Answered 2026-12-22: they count as labels.** The user's reply, given in the palette-training-data session to "whether untouched model or mask-derived points on an approved row count as labels", was "That does imply approved." Approval covers every point on the row, including one nobody moved, and the point's origin stays what it was. This keeps the 2026-12-19 rule and also answers draft #617's question. What is still open is only how TailCycleNet's converter handles such points:
+   - A real case, read from the Zarr on 2026-12-22: the TailCycleNet candidate run `tailcyclenet_seed_20261221_v1` in `2026_11_05_17_58_18_Cam2010094_training.zarr`, approved for training that day, has 133 usable rows and 2,527 points: 2,185 `manual` and 342 `model_prediction` left unchanged, none missing or marked not visible.
    - tailcycle-net's reading (against `annotation_format.md` at 6f39088): TailCycleNet declares who made the labels once per session (`labels = "annotated" | "tracked"`), not per point, and says a session that is both should be split. If untouched predictions export as labels, its converter must do one of:
      - (a) drop untouched `model_prediction` points and keep `manual` and `manual_not_visible`, leaving mask-derived and the other historical origins as they are;
      - (b) call the whole session "annotated", which lets machine points in under a human label;
@@ -177,6 +178,7 @@ No store records that a person looked at a row without changing it. No exporter 
 
 ## Decision log
 
+- 2026-12-22: open question 1 answered by the user (relayed by palette-training-data, which recorded it in #617 at 06c617d73): untouched machine-made points on an approved row count as labels, origin unchanged. The converter choice for TailCycleNet stays open with tailcycle-net.
 - 2026-12-22: second revision after palette-training-data's review, each point checked in the code:
   - merged detect sets already carry `source_kind_codes` and `manual_edit_flags`, and invent them for sources that lack them;
   - merged mask sets already have `source_index/label_origin_codes` with its own codebook, always `auto`;
