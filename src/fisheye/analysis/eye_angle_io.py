@@ -1594,20 +1594,55 @@ def _candidate_eye_angle_source_identity(tables: EyeAngleRunTables) -> dict[str,
     """Name the exact candidate eye-angle attempt a consumer read.
 
     A selected run is identified by its name and path because the selector
-    binds them; a candidate has no selector, so its consumer records the
-    profile it was read under and the lifecycle it had at read time.
+    binds them.  A candidate has no selector, so its consumer records the
+    profile it was read under, the lifecycle it had at read time, and the
+    identity of that one publication: its publication owner, its method
+    version, and the physical content digest the publisher recorded.  The
+    digest is copied as recorded at publication; it is not re-hashed here and
+    is not a logical array digest.  A candidate missing any of them is refused.
     """
 
-    eligible = tables.attrs.get("stage_selector_eligible")
-    if eligible is not False:
+    attrs = tables.attrs
+    if attrs.get("stage_selector_eligible") is not False:
         raise EyeAngleIOError(
             f"Eye-angle run {tables.run_name!r} is not selector-ineligible."
+        )
+    staging = attrs.get("cluster_output_staging")
+    physical_copy = staging.get("physical_copy") if isinstance(staging, Mapping) else None
+    identity = {
+        "source_eye_angle_publication_owner_uuid": attrs.get(
+            "atomic_publication_owner_uuid"
+        ),
+        "source_eye_angle_method_version": attrs.get("method_version"),
+        "source_eye_angle_publication_physical_content_sha256": (
+            physical_copy.get("content_sha256")
+            if isinstance(physical_copy, Mapping)
+            else None
+        ),
+    }
+    missing = sorted(
+        name
+        for name, value in identity.items()
+        if not isinstance(value, str) or not value.strip()
+    )
+    if missing:
+        raise EyeAngleIOError(
+            f"Candidate eye-angle run {tables.run_name!r} does not record "
+            + ", ".join(missing)
+            + "; its publication identity cannot be bound."
+        )
+    digest = identity["source_eye_angle_publication_physical_content_sha256"]
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise EyeAngleIOError(
+            f"Candidate eye-angle run {tables.run_name!r} records a malformed "
+            "publication content digest."
         )
     return {
         "source_eye_angle_authority_profile": (
             EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
         ),
         "source_eye_angle_selector_eligible": False,
+        **identity,
     }
 
 

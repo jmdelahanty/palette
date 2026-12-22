@@ -9,6 +9,7 @@ alone.  A candidate input must never reach a promoted output.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ import pytest
 import zarr
 
 from fisheye.analysis import bout_kinematics as bout_writer_module
+from fisheye.analysis import eye_angle_io
 from fisheye.analysis.bout_kinematics import (
     LAYOUT_COMPACT_TABULAR_V2,
     compute_and_save_bout_kinematics,
@@ -177,6 +179,56 @@ def test_real_candidate_eye_run_is_read_only_under_the_candidate_profile(
     assert source_refs["source_eye_angle_path"] == "analysis/eye_angle_runs/eye_v7"
     assert source_refs["source_eye_angle_authority_profile"] == CANDIDATE
     assert source_refs["source_eye_angle_selector_eligible"] is False
+    run_attrs = dict(root["analysis/eye_angle_runs/eye_v7"].attrs)
+    assert source_refs["source_eye_angle_publication_owner_uuid"] == (
+        run_attrs["atomic_publication_owner_uuid"]
+    )
+    assert source_refs["source_eye_angle_method_version"] == tv7.V7
+    assert source_refs["source_eye_angle_publication_physical_content_sha256"] == (
+        run_attrs["cluster_output_staging"]["physical_copy"]["content_sha256"]
+    )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "atomic_publication_owner_uuid",
+        "method_version",
+        "cluster_output_staging",
+    ],
+)
+def test_candidate_eye_run_without_its_publication_identity_is_refused(
+    tmp_path: Path, monkeypatch, missing: str
+) -> None:
+    source = _publish_v7_candidate(tmp_path, monkeypatch)
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    tables = load_eye_angle_run_tables(
+        root, run_name="eye_v7", authority_profile_id=CANDIDATE
+    )
+    attrs = dict(tables.attrs)
+    del attrs[missing]
+
+    with pytest.raises(EyeAngleIOError, match="publication identity cannot be bound"):
+        eye_angle_io._candidate_eye_angle_source_identity(
+            dataclasses.replace(tables, attrs=attrs)
+        )
+
+
+def test_candidate_eye_run_with_a_malformed_content_digest_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _publish_v7_candidate(tmp_path, monkeypatch)
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    tables = load_eye_angle_run_tables(
+        root, run_name="eye_v7", authority_profile_id=CANDIDATE
+    )
+    attrs = dict(tables.attrs)
+    attrs["cluster_output_staging"] = {"physical_copy": {"content_sha256": "not-a-digest"}}
+
+    with pytest.raises(EyeAngleIOError, match="malformed publication content digest"):
+        eye_angle_io._candidate_eye_angle_source_identity(
+            dataclasses.replace(tables, attrs=attrs)
+        )
 
 
 # ---------------------------------------------------------------------------
