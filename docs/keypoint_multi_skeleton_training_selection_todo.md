@@ -192,6 +192,22 @@ Longer-term:
 - show effective annotation source vs raw lineage
 - avoid ambiguous “latest” semantics when multiple skeletons coexist
 
+Status, 2026-12-22:
+
+- Registry migration 087 records `skeleton_id` and `keypoint_count` on each
+  `keypoint_quality` row and adds the view
+  `keypoint_quality_current_by_skeleton`: one current run per
+  (dataset, keypoint method, skeleton). `keypoint_quality_current` is unchanged.
+- `prepare_keypoint_training_from_registry` reads the by-skeleton view when a
+  review or usable-rate filter is given:
+  - with `--skeleton-id`, it takes the dataset's current run of that skeleton,
+    even when a newer run of another skeleton exists;
+  - without `--skeleton-id`, it stops if one dataset has runs of more than one
+    skeleton that pass the filters, and names the datasets and skeletons;
+  - a row with no recorded skeleton (written before 087 and not refreshed yet)
+    is still offered, and the skeleton check against the Zarr decides.
+- The other readers of `keypoint_quality_current` have not moved yet.
+
 ## Acceptance Criteria
 
 - A zarr may contain both `traditional_v1` and `traditional_v2` runs.
