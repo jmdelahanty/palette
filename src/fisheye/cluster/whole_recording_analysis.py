@@ -53,6 +53,11 @@ from fisheye.cluster.whole_recording_analysis_cache_cleanup import (
     DEFAULT_ALLOWED_ROOT as DEFAULT_ROI_CACHE_CLEANUP_ROOT,
 )
 from fisheye.registry.write_policy import REGISTRY_WRITES_DISABLED_ENV
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    default_subject_mask_quality_recipe,
+    subject_mask_quality_recipe_by_name,
+    subject_mask_quality_recipe_names,
+)
 from fisheye.refinement.subject_eye_assignment import (
     EYES_UNION_ASSIGNMENT_METHOD,
     EYES_UNION_ASSIGNMENT_METHODS,
@@ -695,6 +700,7 @@ def _build_subject_mask_publication_job(
     finalization_job: LsfJob,
     expected_work_units_manifest: Path,
     geometry_crop_run: str,
+    quality_recipe: str | None = None,
 ) -> LsfJob:
     """Build the one recording-level, selector-ineligible bundle publication.
 
@@ -766,6 +772,9 @@ def _build_subject_mask_publication_job(
         "--cache-compute-workers",
         str(workers),
         "--json",
+        # Rendered only when an opt-in recipe is selected, so default jobs
+        # keep their exact command.
+        *(("--quality-recipe", str(quality_recipe)) if quality_recipe else ()),
     )
     command = build_runtime_command(
         worker,
@@ -811,6 +820,7 @@ def _build_subject_mask_publication_job(
             "publication_contract": "atomic_inactive_subject_mask_bundle_v1",
             "publication_workers": workers,
             "quality_compute_workers": SUBJECT_MASK_PUBLICATION_QUALITY_COMPUTE_WORKERS,
+            **({"quality_recipe": str(quality_recipe)} if quality_recipe else {}),
             "native_thread_environment": dict(SUBJECT_MASK_JOB_THREAD_ENV),
             "requested_resources": resources.to_json(),
             "estimated_memory_total_gb": subject_mask_publication_memory_gb(
@@ -1133,6 +1143,7 @@ def build_plan(
     roi_cache_cleanup_resources: LsfResources | None = None,
     roi_cache_bundles: Sequence[Mapping[str, Any]] = (),
     mask_eye_assignment_method: str = EYES_UNION_ASSIGNMENT_METHOD,
+    mask_quality_recipe: str | None = None,
     keypoint_activation_resources: LsfResources = DEFAULT_KEYPOINT_ACTIVATION_RESOURCES,
     keypoint_successor_resources: LsfResources = DEFAULT_KEYPOINT_SUCCESSOR_RESOURCES,
     replace_active_keypoint_raw_runs: Sequence[str] = (),
@@ -1147,6 +1158,16 @@ def build_plan(
         raise ValueError(
             "mask_eye_assignment_method must be one of "
             f"{EYES_UNION_ASSIGNMENT_METHODS!r}; got {mask_eye_assignment_method!r}."
+        )
+    if mask_quality_recipe is not None:
+        resolved_quality_recipe = subject_mask_quality_recipe_by_name(
+            mask_quality_recipe
+        )
+        # Naming the default recipe renders nothing: default plans keep bytes.
+        mask_quality_recipe = (
+            None
+            if resolved_quality_recipe is default_subject_mask_quality_recipe()
+            else resolved_quality_recipe.profile_id
         )
     run_root = run_root.expanduser().resolve()
     if max_active_targets is not None and int(max_active_targets) <= 0:
@@ -1277,6 +1298,7 @@ def build_plan(
             finalization_job=finalization_job,
             expected_work_units_manifest=expected_work_units_manifest,
             geometry_crop_run=geometry_crop_run,
+            quality_recipe=mask_quality_recipe,
         )
         jobs.extend(
             (
@@ -1740,6 +1762,15 @@ def _build_parser() -> argparse.ArgumentParser:
             f"(default: {EYES_UNION_ASSIGNMENT_METHOD})."
         ),
     )
+    parser.add_argument(
+        "--mask-quality-recipe",
+        choices=subject_mask_quality_recipe_names(),
+        default=None,
+        help=(
+            "Opt-in subject-mask quality recipe rendered into each bundle "
+            "publication job (default: the existing recipe, nothing rendered)."
+        ),
+    )
     parser.add_argument("--handoff-package-dir", type=Path)
     parser.add_argument(
         "--replace-active-keypoint-raw-run",
@@ -2029,6 +2060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mask_batch_size=args.batch_size_sm,
         mask_finalize_num_workers=SUBJECT_MASK_FINALIZATION_WORKERS,
         mask_eye_assignment_method=args.mask_eye_assignment_method,
+        mask_quality_recipe=args.mask_quality_recipe,
         replace_active_keypoint_raw_runs=tuple(args.replace_active_keypoint_raw_run),
         model_coverage_class=args.mask_model_coverage_class,
         model_component_coverage_key=args.mask_model_component_coverage_key,

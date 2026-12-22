@@ -36,6 +36,7 @@ from fisheye.shared.zarr.subject_mask_schema import (
 SUBJECT_MASK_QUALITY_POLICY_SCHEMA_ID = "palette.subject_mask_quality.policy"
 SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION = 1
 SUBJECT_V1_LR_QUALITY_PROFILE_ID = "subject_v1_lr_observation_local"
+SUBJECT_V1_LR_QUALITY_PROFILE_VERSION = 1
 SUBJECT_V1_LR_COMPONENTS = (
     "subject_body",
     "eye_left",
@@ -141,7 +142,7 @@ def quality_profile_for_policy(
 
     return SubjectMaskQualityProfile(
         profile_id=SUBJECT_V1_LR_QUALITY_PROFILE_ID,
-        profile_version=1,
+        profile_version=SUBJECT_V1_LR_QUALITY_PROFILE_VERSION,
         policy_digest=policy.policy_digest,
         component_metrics=(
             SubjectMaskQualityMetricDefinition(
@@ -1149,6 +1150,7 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION",
     "SUBJECT_V1_LR_COMPONENTS",
     "SUBJECT_V1_LR_QUALITY_PROFILE_ID",
+    "SUBJECT_V1_LR_QUALITY_PROFILE_VERSION",
     "SubjectV1LrObservationQualityPolicy",
     "SubjectMaskQualityPayload",
     "compute_subject_mask_quality_block",

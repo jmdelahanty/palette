@@ -69,6 +69,14 @@ from fisheye.shared.zarr.subject_mask_quality_partition import (
     load_subject_mask_quality_partition_arrays,
     validate_subject_mask_quality_partition,
 )
+from fisheye.shared.zarr.subject_mask_quality_raw_source import (
+    SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    selected_subject_mask_quality_recipe_name,
+    subject_mask_quality_recipe_by_name,
+    subject_mask_quality_recipe_names,
+)
 from fisheye.shared.zarr.subject_mask_final_layout_units import (
     SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
 )
@@ -576,8 +584,14 @@ def _quality_partition_inputs(
     source_producer_evidence: Mapping[str, Any],
     n_rois: int,
     producer_commit: str,
+    raw_source_producer_evidence: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, object]]:
-    """Validate and concatenate receipt-bound observation-local QC partitions."""
+    """Validate and concatenate receipt-bound observation-local QC partitions.
+
+    ``raw_source_producer_evidence`` (the raw member's recording producer
+    evidence) is supplied only for a recipe that reads the raw member; each
+    partition is then also validated against its exact raw worker receipt.
+    """
 
     if len(runs) != len(partition_roots) or not runs:
         raise ValueError(
@@ -592,6 +606,16 @@ def _quality_partition_inputs(
         for worker in evidence_workers
         if isinstance(worker, Mapping)
     }
+    raw_receipt_by_path: dict[str, Any] = {}
+    if raw_source_producer_evidence is not None:
+        raw_workers = raw_source_producer_evidence.get("workers")
+        if not isinstance(raw_workers, list):
+            raise ValueError("Raw producer evidence lacks its worker inventory.")
+        raw_receipt_by_path = {
+            str(worker.get("run_path")): worker.get("worker_receipt")
+            for worker in raw_workers
+            if isinstance(worker, Mapping)
+        }
     validated: list[tuple[dict[str, Any], Path]] = []
     for partition_root in partition_roots:
         receipt_path = partition_root.expanduser().resolve() / "receipt.json"
@@ -604,10 +628,22 @@ def _quality_partition_inputs(
             dense_receipt_by_path.get(str(run_path)), Mapping
         ):
             raise ValueError("Quality partition does not identify one refined worker.")
+        raw_kwargs: dict[str, Any] = {}
+        if raw_source_producer_evidence is not None:
+            raw_binding = payload.get("source_raw_worker")
+            raw_path = (
+                raw_binding.get("run_path")
+                if isinstance(raw_binding, Mapping)
+                else None
+            )
+            if not isinstance(raw_receipt_by_path.get(str(raw_path)), Mapping):
+                raise ValueError("Quality partition does not identify one raw worker.")
+            raw_kwargs["raw_worker_receipt"] = raw_receipt_by_path[str(raw_path)]
         validated_receipt = validate_subject_mask_quality_partition(
             partition_root,
             source_worker_receipt=dense_receipt_by_path[str(run_path)],
             verify_values=True,
+            **raw_kwargs,
         )
         validated.append((validated_receipt, partition_root.expanduser().resolve()))
     ordered = sorted(
@@ -632,6 +668,12 @@ def _quality_partition_inputs(
         n_rois=int(n_rois),
         producer_commit=str(producer_commit),
         source_producer_evidence=source_producer_evidence,
+        # Passed only for the raw-bound recipe so the default call is unchanged.
+        **(
+            {"raw_source_producer_evidence": raw_source_producer_evidence}
+            if raw_source_producer_evidence is not None
+            else {}
+        ),
     )
     return arrays, assembly
 
@@ -753,7 +795,25 @@ def publish_recording_subject_mask_bundle(
     allow_signed_hybrid_crop_rebase: bool = False,
     expected_work_units: Sequence[Mapping[str, Any]] | None = None,
     copy_backend: str = "python",
+    quality_recipe: str | None = None,
 ) -> dict[str, object]:
+    # Resolve the opt-in quality recipe before any work.  ``None`` (or the
+    # default recipe named explicitly) keeps every existing call and byte.
+    quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
+    selected_quality_recipe = (
+        subject_mask_quality_recipe_by_name(quality_recipe)
+        if quality_recipe is not None
+        else None
+    )
+    quality_raw_bound = bool(
+        selected_quality_recipe is not None
+        and selected_quality_recipe.required_extra_inputs
+    )
+    if quality_raw_bound and cache_run is None:
+        raise ValueError(
+            "A quality recipe that reads the raw member requires --cache-run "
+            "(raw-bound quality publishes only as the four-member bundle v5)."
+        )
     if type(core_physical_unit_workers) is not int or core_physical_unit_workers <= 0:
         raise ValueError("core_physical_unit_workers must be a positive integer.")
     if type(quality_compute_workers) is not int or quality_compute_workers <= 0:
@@ -1143,6 +1203,15 @@ def publish_recording_subject_mask_bundle(
             raise ValueError(
                 "Refined source receipt lacks worker evidence for quality partitions."
             )
+        raw_producer_evidence = (
+            raw_receipt["payload"].get("producer_evidence")
+            if quality_raw_bound
+            else None
+        )
+        if quality_raw_bound and not isinstance(raw_producer_evidence, Mapping):
+            raise ValueError(
+                "Raw source receipt lacks worker evidence for raw-bound quality."
+            )
         precomputed_quality_arrays, quality_partition_assembly = (
             _quality_partition_inputs(
                 refined_drafts,
@@ -1150,7 +1219,28 @@ def publish_recording_subject_mask_bundle(
                 source_producer_evidence=producer_evidence,
                 n_rois=refined_dimensions.n_rois,
                 producer_commit=str(quality_partition_producer_commit),
+                **(
+                    {"raw_source_producer_evidence": raw_producer_evidence}
+                    if quality_raw_bound
+                    else {}
+                ),
             )
+        )
+    quality_recipe_kwargs: dict[str, Any] = {}
+    if selected_quality_recipe is not None:
+        quality_recipe_kwargs["policy"] = selected_quality_recipe.default_policy()
+    if quality_raw_bound:
+        raw_published_run = open_zarr_root(raw_store, mode="r")[
+            f"subject_mask_runs/{raw_run}"
+        ]
+        quality_recipe_kwargs.update(
+            {
+                "raw_source_arrays": {
+                    path: raw_published_run[path]
+                    for path in SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS
+                },
+                "raw_source_manifest": raw_publication.manifest,
+            }
         )
     quality_publication = publish_selector_ineligible_subject_mask_quality_snapshot(
         {
@@ -1176,6 +1266,7 @@ def publish_recording_subject_mask_bundle(
         precomputed_arrays=precomputed_quality_arrays,
         worker_assembly=quality_partition_assembly,
         created_by="publish_recording_subject_mask_bundle",
+        **quality_recipe_kwargs,
     )
     cache_publication = None
     if cache_run is not None:
@@ -1353,6 +1444,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exact Palette commit recorded by every quality partition receipt.",
     )
     parser.add_argument(
+        "--quality-recipe",
+        choices=subject_mask_quality_recipe_names(),
+        default=None,
+        help=(
+            "Opt-in subject-mask quality recipe. Omit for the default recipe "
+            f"({subject_mask_quality_recipe_names()[0]}); a recipe that reads "
+            "the raw member also binds it (quality manifest v4, bundle v5)."
+        ),
+    )
+    parser.add_argument(
         "--expected-work-units-manifest",
         type=Path,
         help=(
@@ -1516,6 +1617,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         activate=bool(args.activate),
         expected_work_units=expected_work_units,
         copy_backend=args.copy_backend,
+        # Passed only when selected so the default call is unchanged.
+        **(
+            {"quality_recipe": args.quality_recipe}
+            if args.quality_recipe is not None
+            else {}
+        ),
     )
     print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
     return 0
