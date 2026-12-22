@@ -13,11 +13,18 @@ run read through it is never recorded as PyNvVC.  It is importable by name,
 so spawned eye-geometry workers can open it.  :class:`CrashingLumaFrameReader`
 kills (``os._exit``) or raises in a worker process at a frame named by
 environment variables, to exercise worker failure.
+
+``$RENDEZVOUS_DIR_ENV`` makes a test's claim "more than one process read
+pixels" independent of scheduling: a reader opening its video registers its
+process there and waits until a second process has registered (or a timeout),
+so one fast worker cannot drain every digest scope before a slower worker has
+started.
 """
 
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +36,19 @@ CRASH_VIDEO_ENV = "PALETTE_TEST_EYE_GEOMETRY_CRASH_VIDEO"
 CRASH_MODE_ENV = "PALETTE_TEST_EYE_GEOMETRY_CRASH_MODE"
 DRIVER_PID_ENV = "PALETTE_TEST_EYE_GEOMETRY_DRIVER_PID"
 READ_LOG_ENV = "PALETTE_TEST_EYE_GEOMETRY_READ_LOG"
+RENDEZVOUS_DIR_ENV = "PALETTE_TEST_EYE_GEOMETRY_RENDEZVOUS_DIR"
+RENDEZVOUS_TIMEOUT_SECONDS = 120.0
+
+
+def _wait_for_second_reader_process(directory: Path) -> None:
+    """Register this process in ``directory`` and wait for a second one (bounded)."""
+
+    (directory / str(os.getpid())).touch()
+    deadline = time.monotonic() + RENDEZVOUS_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if sum(1 for _entry in directory.iterdir()) >= 2:
+            return
+        time.sleep(0.01)
 
 
 def write_synthetic_video(path: Path, frames: np.ndarray | list[np.ndarray]) -> Path:
@@ -60,6 +80,9 @@ class SyntheticLumaFrameReader:
             if not self.video_path.is_file():
                 raise FileNotFoundError(f"Acquisition crop video not found: {self.video_path}")
             self._frames = np.load(self.video_path, mmap_mode="r", allow_pickle=False)
+            rendezvous = os.environ.get(RENDEZVOUS_DIR_ENV)
+            if rendezvous:
+                _wait_for_second_reader_process(Path(rendezvous))
         if target >= self._frames.shape[0]:
             raise RuntimeError(f"Acquisition crop video ended before frame {target}: {self.video_path}")
         self.frames_decoded += 1
