@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import time
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -1357,6 +1357,245 @@ def assign_eyes_union_components_to_lr(
     )
 
 
+# --------------------------------------------------------------------------
+# Eye instances from a promptable model (no eyes_union, no keypoints needed)
+#
+# Design: docs/design/2026-12-20-sam3-mask-seeds/README.md, "Left and right
+# eye".  A promptable model returns separate eye instance masks without a side.
+# The side comes from the masks of the same row: heading runs from the swim
+# bladder centroid (body centroid when the bladder is absent) to the midpoint
+# of the two eye centroids, and the eye on the anatomical left of that heading
+# (``heading_convention.left_axis``) is ``eye_left``.  Keypoints are never
+# needed and never override; when given they are only compared.
+
+EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD = (
+    "subject_eye_instances_mask_heading_assignment_v1"
+)
+EYE_INSTANCE_REFERENCE_SWIM_BLADDER = "swim_bladder_mask_centroid"
+EYE_INSTANCE_REFERENCE_SUBJECT_BODY = "subject_body_mask_centroid"
+EYE_INSTANCE_REFERENCE_ORDER = (
+    EYE_INSTANCE_REFERENCE_SWIM_BLADDER,
+    EYE_INSTANCE_REFERENCE_SUBJECT_BODY,
+)
+# Per-row refusal reasons.  The three count reasons are the seed stage's count
+# vocabulary for the eye component; the geometric ones belong to this rule.
+EYE_INSTANCE_REASON_NO_DETECTION = "no_detection"
+EYE_INSTANCE_REASON_ONE_EYE_ONLY = "one_eye_only"
+EYE_INSTANCE_REASON_TOO_MANY = "too_many_detections"
+EYE_INSTANCE_REASON_COINCIDENT = "eyes_coincident"
+EYE_INSTANCE_REASON_HEADING_UNDEFINED = "heading_undefined"
+EYE_INSTANCE_REASON_ON_HEADING_AXIS = "eyes_on_heading_axis"
+EYE_INSTANCE_REASONS = (
+    EYE_INSTANCE_REASON_NO_DETECTION,
+    EYE_INSTANCE_REASON_ONE_EYE_ONLY,
+    EYE_INSTANCE_REASON_TOO_MANY,
+    EYE_INSTANCE_REASON_COINCIDENT,
+    EYE_INSTANCE_REASON_HEADING_UNDEFINED,
+    EYE_INSTANCE_REASON_ON_HEADING_AXIS,
+)
+# Keypoint cross-check outcomes (stored, never acted on).
+KEYPOINT_CHECK_NOT_REQUESTED = "not_requested"
+KEYPOINT_CHECK_NOT_AVAILABLE = "not_available"
+KEYPOINT_CHECK_NOT_APPLICABLE = "not_applicable"
+KEYPOINT_CHECK_AGREE = "agree"
+KEYPOINT_CHECK_DISAGREE = "disagree"
+KEYPOINT_CHECK_UNDEFINED = "undefined"
+KEYPOINT_CHECK_OUTCOMES = (
+    KEYPOINT_CHECK_NOT_REQUESTED,
+    KEYPOINT_CHECK_NOT_AVAILABLE,
+    KEYPOINT_CHECK_NOT_APPLICABLE,
+    KEYPOINT_CHECK_AGREE,
+    KEYPOINT_CHECK_DISAGREE,
+    KEYPOINT_CHECK_UNDEFINED,
+)
+
+
+@dataclass(frozen=True)
+class EyeInstanceAssignment:
+    """One row's side assignment for two unlabelled eye instance masks."""
+
+    assigned: bool
+    reason: str | None
+    # Indices into the eye masks passed in; ``None`` when not assigned.
+    left_index: int | None
+    right_index: int | None
+    # Which mask's centroid was the heading reference (``None`` when the row
+    # was refused before a reference was needed, or none was available).
+    reference: str | None
+    body_fallback_used: bool
+    keypoint_check: str
+    source_channels: tuple[str, ...]
+
+
+def eye_instance_assignment_parameters() -> dict[str, object]:
+    """The provenance fields of ``subject_eye_instances_mask_heading_assignment_v1``."""
+
+    return {
+        "assignment_method": EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD,
+        "required_eye_instance_count": 2,
+        "heading_reference_order": list(EYE_INSTANCE_REFERENCE_ORDER),
+        "heading": "reference_mask_centroid_to_eye_centroid_midpoint",
+        "centroid": "foreground_pixel_mean_xy",
+        "left_rule": "dot(eye_centroid - midpoint, heading_convention.left_axis(heading)) > 0",
+        "handedness": "forward_cross_left_negative_source_camera_xy",
+        "keypoint_role": "cross_check_only_never_overrides",
+        "keypoint_check_rule": (
+            "sign of dot(eye_left_keypoint - eye_right_keypoint, "
+            "assigned_left_centroid - assigned_right_centroid)"
+        ),
+        "refusal_reasons": list(EYE_INSTANCE_REASONS),
+    }
+
+
+def _foreground_centroid(mask: np.ndarray) -> np.ndarray | None:
+    array = np.asarray(mask)
+    if array.ndim != 2:
+        raise ValueError(f"masks must be 2-D (H,W); got shape {tuple(array.shape)}.")
+    if not np.any(array):
+        return None
+    return np.asarray(_mask_pixel_centroid(array > 0), dtype=np.float64)
+
+
+def _finite_point(value: object | None) -> np.ndarray | None:
+    if value is None:
+        return None
+    point = np.asarray(value, dtype=np.float64).reshape(-1)
+    if point.shape[0] < 2 or not np.all(np.isfinite(point[:2])):
+        return None
+    return point[:2]
+
+
+def assign_eye_instances_by_mask_heading(
+    eye_masks: Sequence[np.ndarray],
+    *,
+    swim_bladder_mask: np.ndarray | None = None,
+    body_mask: np.ndarray | None = None,
+    eye_left_keypoint: object | None = None,
+    eye_right_keypoint: object | None = None,
+) -> EyeInstanceAssignment:
+    """Name two eye instance masks left and right from the row's own masks.
+
+    Method ``subject_eye_instances_mask_heading_assignment_v1``:
+
+    * exactly two non-empty eye masks are required (``no_detection``,
+      ``one_eye_only`` or ``too_many_detections`` otherwise);
+    * the heading reference is the swim bladder mask centroid, or the body
+      mask centroid when the bladder mask is absent or empty
+      (``body_fallback_used``); neither gives ``heading_undefined``;
+    * heading = reference centroid -> midpoint of the two eye centroids
+      (``heading_undefined`` when the two coincide; ``eyes_coincident`` when
+      the eye centroids coincide);
+    * the eye whose centroid lies on ``left_axis(heading)`` from the midpoint
+      is ``eye_left``. In image coordinates (y down) that is
+      ``cross(heading, eye - midpoint) < 0``. An eye exactly on the heading
+      line has no side (``eyes_on_heading_axis``).
+
+    Eye keypoints, when both are given and finite, are compared with the
+    assignment and the outcome stored in ``keypoint_check``. They never change
+    the assignment.
+    """
+
+    masks = [np.asarray(mask) for mask in eye_masks]
+    for mask in masks:
+        if mask.ndim != 2:
+            raise ValueError(f"eye masks must be 2-D (H,W); got shape {tuple(mask.shape)}.")
+        if not np.any(mask):
+            raise ValueError("eye instance masks must be non-empty; drop empty detections first.")
+    keypoints_requested = eye_left_keypoint is not None or eye_right_keypoint is not None
+    refused_check = (
+        KEYPOINT_CHECK_NOT_APPLICABLE if keypoints_requested else KEYPOINT_CHECK_NOT_REQUESTED
+    )
+    source_channels: list[str] = ["eye"]
+
+    def refuse(reason: str, *, reference: str | None = None, fallback: bool = False):
+        return EyeInstanceAssignment(
+            assigned=False,
+            reason=reason,
+            left_index=None,
+            right_index=None,
+            reference=reference,
+            body_fallback_used=fallback,
+            keypoint_check=refused_check,
+            source_channels=tuple(source_channels),
+        )
+
+    if len(masks) == 0:
+        return refuse(EYE_INSTANCE_REASON_NO_DETECTION)
+    if len(masks) == 1:
+        return refuse(EYE_INSTANCE_REASON_ONE_EYE_ONLY)
+    if len(masks) > 2:
+        return refuse(EYE_INSTANCE_REASON_TOO_MANY)
+    if masks[0].shape != masks[1].shape:
+        raise ValueError("the two eye masks must have one shape.")
+    for name, other in (("swim_bladder_mask", swim_bladder_mask), ("body_mask", body_mask)):
+        if other is not None and np.asarray(other).shape != masks[0].shape:
+            raise ValueError(f"{name} must have the eye masks' shape {masks[0].shape}.")
+
+    reference: str | None = None
+    reference_xy: np.ndarray | None = None
+    fallback = False
+    bladder_xy = _foreground_centroid(swim_bladder_mask) if swim_bladder_mask is not None else None
+    if bladder_xy is not None:
+        reference, reference_xy = EYE_INSTANCE_REFERENCE_SWIM_BLADDER, bladder_xy
+        source_channels.append("swim_bladder")
+    else:
+        body_xy = _foreground_centroid(body_mask) if body_mask is not None else None
+        if body_xy is not None:
+            reference, reference_xy = EYE_INSTANCE_REFERENCE_SUBJECT_BODY, body_xy
+            fallback = True
+            source_channels.append("subject_body")
+    if reference_xy is None:
+        return refuse(EYE_INSTANCE_REASON_HEADING_UNDEFINED)
+
+    first = _foreground_centroid(masks[0])
+    second = _foreground_centroid(masks[1])
+    assert first is not None and second is not None  # non-empty checked above
+    separation = second - first
+    if float(np.hypot(separation[0], separation[1])) <= _AXIS_EPS:
+        return refuse(EYE_INSTANCE_REASON_COINCIDENT, reference=reference, fallback=fallback)
+    midpoint = (first + second) / 2.0
+    heading = midpoint - reference_xy
+    heading_norm = float(np.hypot(heading[0], heading[1]))
+    if not np.isfinite(heading_norm) or heading_norm <= _AXIS_EPS:
+        return refuse(EYE_INSTANCE_REASON_HEADING_UNDEFINED, reference=reference, fallback=fallback)
+    left_x, left_y = _left_axis(heading[0], heading[1])
+    offset = first - midpoint
+    side = float(offset[0] * float(left_x) + offset[1] * float(left_y))
+    offset_norm = float(np.hypot(offset[0], offset[1]))
+    if abs(side) <= _AXIS_EPS * heading_norm * offset_norm:
+        return refuse(EYE_INSTANCE_REASON_ON_HEADING_AXIS, reference=reference, fallback=fallback)
+    left_index, right_index = (0, 1) if side > 0 else (1, 0)
+
+    keypoint_check = KEYPOINT_CHECK_NOT_REQUESTED
+    if keypoints_requested:
+        left_kp = _finite_point(eye_left_keypoint)
+        right_kp = _finite_point(eye_right_keypoint)
+        if left_kp is None or right_kp is None:
+            keypoint_check = KEYPOINT_CHECK_NOT_AVAILABLE
+        else:
+            centroids = (first, second)
+            mask_axis = centroids[left_index] - centroids[right_index]
+            keypoint_axis = left_kp - right_kp
+            agreement = float(np.dot(mask_axis, keypoint_axis))
+            if float(np.hypot(keypoint_axis[0], keypoint_axis[1])) <= _AXIS_EPS or agreement == 0.0:
+                keypoint_check = KEYPOINT_CHECK_UNDEFINED
+            elif agreement > 0.0:
+                keypoint_check = KEYPOINT_CHECK_AGREE
+            else:
+                keypoint_check = KEYPOINT_CHECK_DISAGREE
+
+    return EyeInstanceAssignment(
+        assigned=True,
+        reason=None,
+        left_index=left_index,
+        right_index=right_index,
+        reference=reference,
+        body_fallback_used=fallback,
+        keypoint_check=keypoint_check,
+        source_channels=tuple(source_channels),
+    )
+
+
 __all__ = [
     "DEFAULT_EYE_COMPONENT_MINIMUM_AREA_PX",
     "DEFAULT_EYE_PAIR_MINIMUM_AREA_RATIO",
@@ -1365,9 +1604,16 @@ __all__ = [
     "EYES_UNION_ASSIGNMENT_METHOD",
     "EYES_UNION_ASSIGNMENT_METHODS",
     "EYES_UNION_COMPONENT_ASSIGNMENT_METHOD",
+    "EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD",
+    "EYE_INSTANCE_REASONS",
+    "EYE_INSTANCE_REFERENCE_ORDER",
+    "EyeInstanceAssignment",
     "EyesUnionAssignmentResult",
+    "KEYPOINT_CHECK_OUTCOMES",
+    "assign_eye_instances_by_mask_heading",
     "assign_eyes_union_components_to_lr",
     "assign_eyes_union_to_lr",
     "eye_assignment_method_parameters",
+    "eye_instance_assignment_parameters",
     "reconcile_keypoint_mask_row_identity",
 ]
