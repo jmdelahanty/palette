@@ -73,6 +73,7 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SubjectMaskQualityRecipe,
     selected_subject_mask_quality_recipe_name,
     subject_mask_quality_recipe_by_name,
     subject_mask_quality_recipe_names,
@@ -585,8 +586,12 @@ def _quality_partition_inputs(
     n_rois: int,
     producer_commit: str,
     raw_source_producer_evidence: Mapping[str, Any] | None = None,
+    quality_recipe: SubjectMaskQualityRecipe | None = None,
 ) -> tuple[dict[str, Any], dict[str, object]]:
     """Validate and concatenate receipt-bound observation-local QC partitions.
+
+    Every partition must have been computed under ``quality_recipe`` (the
+    default recipe when omitted).
 
     ``raw_source_producer_evidence`` (the raw member's recording producer
     evidence) is supplied only for a recipe that reads the raw member; each
@@ -643,6 +648,7 @@ def _quality_partition_inputs(
             partition_root,
             source_worker_receipt=dense_receipt_by_path[str(run_path)],
             verify_values=True,
+            quality_recipe=quality_recipe,
             **raw_kwargs,
         )
         validated.append((validated_receipt, partition_root.expanduser().resolve()))
@@ -1219,6 +1225,7 @@ def publish_recording_subject_mask_bundle(
                 source_producer_evidence=producer_evidence,
                 n_rois=refined_dimensions.n_rois,
                 producer_commit=str(quality_partition_producer_commit),
+                quality_recipe=selected_quality_recipe,
                 **(
                     {"raw_source_producer_evidence": raw_producer_evidence}
                     if quality_raw_bound

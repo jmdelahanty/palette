@@ -78,6 +78,7 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     build_subject_mask_quality_raw_source_reference,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE,
     subject_mask_quality_recipe_names,
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
@@ -93,6 +94,7 @@ from fisheye.shared.zarr.subject_mask_validation_receipt import (
 )
 
 RAW_ID = SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID
+RAW_RECIPE = SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE
 H = W = 24
 BODY, LEFT, RIGHT, BLADDER = range(4)
 RAW_LABELS = ("subject_body", "eyes_union", "swim_bladder")
@@ -355,7 +357,7 @@ def test_raw_bound_partition_records_the_binding_and_new_flags(tmp_path: Path) -
     validate_subject_mask_quality_partition(
         tmp_path / "partition",
         source_worker_receipt=fixture["refined_receipt"],
-        raw_worker_receipt=fixture["raw_receipt"],
+        raw_worker_receipt=fixture["raw_receipt"], quality_recipe=RAW_RECIPE
     )
     arrays = load_subject_mask_quality_partition_arrays(tmp_path / "partition")
     flags = np.asarray(arrays["observation_quality_flags"])
@@ -402,7 +404,9 @@ def test_partition_refuses_a_raw_worker_receipt_from_another_run(
     # A receipt of another raw run cannot even form a binding for this path.
     with pytest.raises(ValueError, match="lacks a valid raw worker binding"):
         validate_subject_mask_quality_partition(
-            tmp_path / "b", raw_worker_receipt=other["raw_receipt"]
+            tmp_path / "b",
+            raw_worker_receipt=other["raw_receipt"],
+            quality_recipe=RAW_RECIPE,
         )
     # A valid receipt of the same raw run path with other probabilities forms
     # a binding, but not the one the partition sealed.
@@ -411,7 +415,9 @@ def test_partition_refuses_a_raw_worker_receipt_from_another_run(
     same_path = _worker_fixture(raw_probabilities=probabilities)
     with pytest.raises(ValueError, match="^Quality partition binds another raw worker"):
         validate_subject_mask_quality_partition(
-            tmp_path / "b", raw_worker_receipt=same_path["raw_receipt"]
+            tmp_path / "b",
+            raw_worker_receipt=same_path["raw_receipt"],
+            quality_recipe=RAW_RECIPE,
         )
 
 
@@ -484,7 +490,11 @@ def test_assembly_joins_raw_workers_and_refuses_gaps_and_mixed_profiles(
     assert assembly["payload"]["raw_source_producer_evidence_digest"] == (
         canonical_json_sha256(raw_evidence)
     )
-    validate_subject_mask_quality_partition_assembly(assembly, n_rois=4)
+    validate_subject_mask_quality_partition_assembly(
+        assembly,
+        n_rois=4,
+        quality_recipe=RAW_RECIPE,
+    )
 
     # Raw-bound partitions without raw evidence, and the reverse, refuse.
     with pytest.raises(ValueError, match="Raw producer evidence"):
@@ -1286,8 +1296,11 @@ def test_recording_publisher_opt_in_recipe_binds_raw_through_bundle_v5(
         require_worker_quality=True,
         quality_partition_producer_commit="b" * 40,
     )
-    # Raw-bound partitions are refused by the default recipe.
-    with pytest.raises(ValueError, match="Raw producer evidence must be supplied"):
+    # Raw-bound partitions are refused by the default recipe: each adopted
+    # partition must declare the publication's (default) recipe.
+    with pytest.raises(
+        ValueError, match="^Quality partition component or quality contract differs"
+    ):
         publish_recording_subject_mask_bundle(
             raw_run="raw_refused",
             refined_run="refined_refused",

@@ -41,6 +41,30 @@ from tests.unit.fisheye import test_subject_mask_quality_eye_pair_connectivity a
 from tests.unit.fisheye import test_subject_mask_quality_raw_binding as rb
 
 CONN_ID = SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID
+CLEAN_COMMIT = "c0ffee" + "0" * 34
+
+
+def _code_identity(*, dirty: bool) -> dict[str, Any]:
+    return {
+        "git_sha": CLEAN_COMMIT,
+        "git_short_sha": CLEAN_COMMIT[:7],
+        "git_dirty": dirty,
+        "code_identity_source": "git",
+    }
+
+
+@pytest.fixture(autouse=True)
+def clean_producer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the producing-code identity: these tests must not depend on the
+    state of the checkout that runs them."""
+
+    from fisheye.shared import run_provenance
+
+    def identity(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return _code_identity(dirty=False)
+
+    monkeypatch.setattr(driver, "git_identity", identity)
+    monkeypatch.setattr(run_provenance, "git_identity", identity)
 DEFAULT_ID = "subject_v1_lr_observation_local"
 FLAG = OBSERVATION_FLAG_EYE_PAIR_UNION_SINGLE_COMPONENT
 SMALL_BLOCK = 4 * 24 * 24
@@ -659,3 +683,200 @@ def test_bundle_member_works_inactive_and_after_activation(tmp_path: Path) -> No
     for path in left:
         np.testing.assert_array_equal(left[path], right[path], err_msg=path)
     assert active["source_bindings"] == bindings
+
+
+# --- Producing-code and environment binding ---------------------------------
+
+
+def test_apply_seals_and_validate_reports_the_producing_code_binding(
+    recording: Path, tmp_path: Path
+) -> None:
+    options = _options(recording, tmp_path)
+    plan = driver.plan_refined_member_quality(**options).as_report()
+    assert plan["producer"] == {
+        "producing_commit": CLEAN_COMMIT,
+        "producing_commit_dirty": False,
+        "code_identity_source": "git",
+        "allow_dirty_producer": False,
+    }
+    applied = driver.apply_refined_member_quality(**options)
+    for result in (applied, driver.validate_refined_member_quality(
+        **_validate_options(options)
+    )):
+        producer = result["producer"]
+        assert producer["producing_commit"] == CLEAN_COMMIT
+        assert producer["producing_commit_dirty"] is False
+        assert producer["allow_dirty_producer"] is False
+        assert producer["environment_identity"]
+        assert producer["python_executable"]
+    store = Path(applied["destination"]["store"])
+    run = zarr.open_group(
+        str(store / "subject_mask_quality_runs" / options["output_run"]),
+        mode="r",
+        use_consolidated=False,
+    )
+    provenance = run.attrs["run_provenance"]
+    assert provenance["schema"] == "palette.run_provenance.v1"
+    assert provenance["input_run_ids"] == {"refined_subject_masks_runs": "refined_001"}
+    assert provenance["params"]["quality_recipe"]["profile_id"] == CONN_ID
+    assert "environment" in provenance["system"]
+    # The sealed manifest grammar is unchanged: no new manifest field.
+    manifest = run.attrs["run_manifest"]
+    assert manifest["schema_version"] == 2
+    assert "run_provenance" not in manifest["payload"]
+
+
+def _rewrite_run_attrs(store: Path, run_name: str, edit) -> None:  # noqa: ANN001
+    path = store / "subject_mask_quality_runs" / run_name / "zarr.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    edit(document["attributes"])
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+@pytest.mark.parametrize("reconsolidate", [False, True])
+@pytest.mark.parametrize("change", ["remove", "edit"])
+def test_removed_or_edited_binding_is_refused(
+    recording: Path, tmp_path: Path, change: str, reconsolidate: bool
+) -> None:
+    options = _options(recording, tmp_path)
+    applied = driver.apply_refined_member_quality(**options)
+    store = Path(applied["destination"]["store"])
+
+    def edit(attributes: dict[str, Any]) -> None:
+        if change == "remove":
+            del attributes["run_provenance"]
+        else:
+            attributes["run_provenance"]["git_sha"] = "f" * 40
+
+    _rewrite_run_attrs(store, options["output_run"], edit)
+    if reconsolidate:
+        # A consistent rewrite (direct and consolidated metadata agree) is
+        # still caught: the sealed manifest's declarations digest binds the
+        # attribute.
+        from fisheye.shared.zarr_helpers import (
+            consolidate_metadata_capture_expected_warnings,
+        )
+
+        consolidate_metadata_capture_expected_warnings(store)
+    message = (
+        "subject-mask quality metadata digest mismatch"
+        if reconsolidate
+        else "Direct and consolidated metadata differ"
+    )
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match=message):
+        driver.validate_refined_member_quality(**_validate_options(options))
+
+
+def test_run_without_the_binding_is_refused_by_validate(
+    recording: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run sealed without run_provenance (as every non-driver publisher
+    # does) passes the quality validator but not the driver's validate.
+    monkeypatch.setattr(
+        driver, "build_quality_run_provenance", lambda plan, **_kwargs: None
+    )
+    options = _options(recording, tmp_path)
+    with pytest.raises(
+        driver.RefinedMemberQualityRefusal,
+        match="records no valid producing-code provenance",
+    ):
+        driver.apply_refined_member_quality(**options)
+    with pytest.raises(
+        driver.RefinedMemberQualityRefusal,
+        match="records no valid producing-code provenance",
+    ):
+        driver.validate_refined_member_quality(**_validate_options(options))
+
+
+def test_dirty_tree_is_refused_unless_explicitly_allowed(
+    recording: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.shared import run_provenance
+
+    def dirty(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return _code_identity(dirty=True)
+
+    monkeypatch.setattr(driver, "git_identity", dirty)
+    monkeypatch.setattr(run_provenance, "git_identity", dirty)
+    options = _options(recording, tmp_path)
+    message = (
+        "^publish_refined_member_quality refuses to publish a quality run from a "
+        f"dirty tree at commit '{CLEAN_COMMIT}'. Re-run the producer from a clean "
+        "commit, or pass --allow-dirty-producer"
+    )
+    for call in (driver.plan_refined_member_quality, driver.apply_refined_member_quality):
+        with pytest.raises(driver.RefinedMemberQualityRefusal, match=message):
+            call(**options)
+    assert not Path(options["output_root"]).joinpath(
+        f"{options['output_run']}.zarr"
+    ).exists()
+    assert driver.main(_argv("apply", recording, tmp_path)) == 2
+    applied = driver.apply_refined_member_quality(
+        **options, allow_dirty_producer=True
+    )
+    assert applied["producer"]["producing_commit_dirty"] is True
+    assert applied["producer"]["allow_dirty_producer"] is True
+    validated = driver.validate_refined_member_quality(**_validate_options(options))
+    assert validated["producer"]["producing_commit_dirty"] is True
+
+
+def test_unknown_producing_commit_is_refused(
+    recording: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        driver, "git_identity", lambda *_a, **_k: {"git_sha": None, "git_dirty": None}
+    )
+    with pytest.raises(
+        driver.RefinedMemberQualityRefusal,
+        match="producing commit and its dirty state must be known",
+    ):
+        driver.plan_refined_member_quality(**_options(recording, tmp_path))
+
+
+def test_default_publisher_call_writes_no_provenance_attribute(tmp_path: Path) -> None:
+    refined = rb._publish_refined(tmp_path)  # noqa: SLF001
+    quality = conn._publish_connectivity_quality(tmp_path, refined)  # noqa: SLF001
+    run = zarr.open_group(
+        str(quality.output_path / "subject_mask_quality_runs" / quality.run_id),
+        mode="r",
+        use_consolidated=False,
+    )
+    assert "run_provenance" not in run.attrs
+
+
+def test_output_root_in_the_live_session_layout_and_reserved_names_are_refused(
+    tmp_path: Path,
+) -> None:
+    session = tmp_path / "recordings" / "2026_01_01_00_00_00_cam1"
+    publication = rb._publish_refined(session / "zarr")  # noqa: SLF001
+    recording = publication.output_path
+    assert recording.parent.name == "zarr"
+    for root in (session, session / "zarr", session / "quality"):
+        with pytest.raises(
+            driver.RefinedMemberQualityRefusal,
+            match="inside the recording's session directory",
+        ):
+            driver.plan_refined_member_quality(
+                **_options(recording, tmp_path, output_root=root)
+            )
+    for name in ("quality_analysis", "quality_training"):
+        with pytest.raises(
+            driver.RefinedMemberQualityRefusal, match="purpose suffix"
+        ):
+            driver.plan_refined_member_quality(
+                **_options(recording, tmp_path, output_run=name)
+            )
+    # A root outside the session (the conventional shadow root is one) plans.
+    driver.plan_refined_member_quality(**_options(recording, tmp_path))
+
+
+def test_apply_help_documents_that_a_failed_apply_needs_a_new_run_name() -> None:
+    parser = driver.build_parser()
+    commands = next(
+        action for action in parser._actions  # noqa: SLF001
+        if action.dest == "command"
+    )
+    assert "cannot be retried under the same --output-run" in (
+        commands.choices["apply"].description
+    )
+    assert "cannot\n    be retried under the same ``--output-run``" in driver.__doc__

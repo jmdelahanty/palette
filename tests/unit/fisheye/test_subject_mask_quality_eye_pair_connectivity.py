@@ -79,6 +79,7 @@ from fisheye.shared.zarr.subject_mask_schema import SubjectMaskComponentRegistry
 from tests.unit.fisheye import test_subject_mask_quality_raw_binding as rb
 
 CONN_ID = SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID
+CONN_RECIPE = SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_RECIPE
 RAW_ID = rb.RAW_ID
 DEFAULT_ID = "subject_v1_lr_observation_local"
 FLAG = OBSERVATION_FLAG_EYE_PAIR_UNION_SINGLE_COMPONENT
@@ -615,7 +616,9 @@ def test_partition_records_the_recipe_under_the_existing_grammar(
         SubjectV1LrEyePairConnectivityQualityPolicy().as_manifest()
     )
     validate_subject_mask_quality_partition(
-        tmp_path / "partition", source_worker_receipt=fixture["refined_receipt"]
+        tmp_path / "partition",
+        source_worker_receipt=fixture["refined_receipt"],
+        quality_recipe=CONN_RECIPE,
     )
     arrays = load_subject_mask_quality_partition_arrays(tmp_path / "partition")
     flags = np.asarray(arrays["observation_quality_flags"])
@@ -631,7 +634,9 @@ def test_partition_records_the_recipe_under_the_existing_grammar(
         )
     with pytest.raises(ValueError, match="does not bind a raw worker"):
         validate_subject_mask_quality_partition(
-            tmp_path / "partition", raw_worker_receipt=fixture["raw_receipt"]
+            tmp_path / "partition",
+            raw_worker_receipt=fixture["raw_receipt"],
+            quality_recipe=CONN_RECIPE,
         )
 
 
@@ -650,7 +655,11 @@ def test_assembly_joins_recipe_partitions_and_refuses_mixed_recipes(
     )
     assert assembly["schema_version"] == 2
     assert assembly["payload"]["quality_profile"]["profile_id"] == CONN_ID
-    validate_subject_mask_quality_partition_assembly(assembly, n_rois=4)
+    validate_subject_mask_quality_partition_assembly(
+        assembly,
+        n_rois=4,
+        quality_recipe=CONN_RECIPE,
+    )
 
     mixed = [
         receipts[0],
@@ -667,7 +676,11 @@ def test_assembly_joins_recipe_partitions_and_refuses_mixed_recipes(
         tampered["payload"]["quality_profile"]["profile_version"] = version
         tampered["payload_digest"] = canonical_json_sha256(tampered["payload"])
         with pytest.raises(ValueError, match="assembly is incomplete"):
-            validate_subject_mask_quality_partition_assembly(tampered, n_rois=4)
+            validate_subject_mask_quality_partition_assembly(
+                tampered,
+                n_rois=4,
+                quality_recipe=CONN_RECIPE,
+            )
     with pytest.raises(ValueError, match="Raw producer evidence"):
         build_subject_mask_quality_partition_assembly(
             receipts,
@@ -974,23 +987,14 @@ def test_recording_publisher_opt_in_recipe_publishes_bundle_v4_and_refuses_mixup
     fixture = _recording_publisher_fixture(tmp_path)
     common = fixture["common"]
 
-    # Default partitions are refused by a publication naming this recipe (its
-    # policy check), and this recipe's partitions by the default publication
-    # (whose adoption path is unchanged: they fail on the extra metric axis).
-    for label, roots, recipe, message in (
-        (
-            "b",
-            fixture["default"],
-            CONN_ID,
-            "were not made with this publication's recipe policy",
-        ),
-        (
-            "a",
-            fixture["connectivity"],
-            None,
-            "Precomputed quality partition array differs at observation_metric",
-        ),
+    # Every adopted partition must declare the publication's recipe: default
+    # partitions are refused by a publication naming this recipe, and this
+    # recipe's partitions by the default publication (the pre-recipe check).
+    for label, roots, recipe in (
+        ("b", fixture["default"], CONN_ID),
+        ("a", fixture["connectivity"], None),
     ):
+        message = "^Quality partition component or quality contract differs"
         with pytest.raises(ValueError, match=message):
             publish_recording_subject_mask_bundle(
                 raw_run=f"raw_refused_{label}",

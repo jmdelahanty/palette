@@ -74,6 +74,7 @@ from fisheye.shared.zarr.subject_mask_schema import SubjectMaskComponentRegistry
 from tests.unit.fisheye import test_subject_mask_quality_raw_binding as t
 
 RAW_ID = t.RAW_ID
+RAW_RECIPE = SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE
 DEFAULT_ID = "subject_v1_lr_observation_local"
 H, W = t.H, t.W
 
@@ -262,7 +263,7 @@ def test_raw_source_naming_another_channel_is_refused_everywhere(
     _reseal_receipt(tmp_path / "partition", channel_in_binding)
     with pytest.raises(ValueError, match="raw-worker binding differs"):
         validate_subject_mask_quality_partition(
-            tmp_path / "partition", verify_values=False
+            tmp_path / "partition", verify_values=False, quality_recipe=RAW_RECIPE
         )
     forged_receipt = copy.deepcopy(receipt)
     channel_in_binding(forged_receipt["payload"])
@@ -288,7 +289,9 @@ def test_raw_source_naming_another_channel_is_refused_everywhere(
 
     with pytest.raises(ValueError, match="raw-worker binding differs"):
         validate_subject_mask_quality_partition_assembly(
-            _reseal_assembly(assembly, channel_in_assembly), n_rois=4
+            _reseal_assembly(assembly, channel_in_assembly),
+            n_rois=4,
+            quality_recipe=RAW_RECIPE,
         )
 
 
@@ -652,7 +655,11 @@ def test_assembly_validator_refuses_raw_coverage_and_incomplete_contract(
     tmp_path: Path,
 ) -> None:
     assembly = _raw_bound_assembly(tmp_path, t._worker_fixture())  # noqa: SLF001
-    validate_subject_mask_quality_partition_assembly(assembly, n_rois=4)
+    validate_subject_mask_quality_partition_assembly(
+        assembly,
+        n_rois=4,
+        quality_recipe=RAW_RECIPE,
+    )
 
     def unverified(payload: dict[str, Any]) -> None:
         payload["workers"][0]["source_raw_verification"] = {
@@ -664,7 +671,7 @@ def test_assembly_validator_refuses_raw_coverage_and_incomplete_contract(
         ValueError, match="^Quality partition assembly raw coverage differs"
     ):
         validate_subject_mask_quality_partition_assembly(
-            _reseal_assembly(assembly, unverified), n_rois=4
+            _reseal_assembly(assembly, unverified), n_rois=4, quality_recipe=RAW_RECIPE
         )
 
     def incomplete(payload: dict[str, Any]) -> None:
@@ -674,7 +681,7 @@ def test_assembly_validator_refuses_raw_coverage_and_incomplete_contract(
         ValueError, match="^Quality partition assembly raw contract is incomplete"
     ):
         validate_subject_mask_quality_partition_assembly(
-            _reseal_assembly(assembly, incomplete), n_rois=4
+            _reseal_assembly(assembly, incomplete), n_rois=4, quality_recipe=RAW_RECIPE
         )
 
 
@@ -714,7 +721,10 @@ def test_partition_refuses_a_raw_worker_binding_of_another_grammar(
     with pytest.raises(
         ValueError, match="^Quality partition raw-worker binding differs"
     ):
-        validate_subject_mask_quality_partition(tmp_path / "partition")
+        validate_subject_mask_quality_partition(
+            tmp_path / "partition",
+            quality_recipe=RAW_RECIPE,
+        )
 
 
 def test_inline_publication_refuses_a_live_raw_narrow_array_mismatch(
