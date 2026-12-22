@@ -748,12 +748,18 @@ def test_mask_run_without_digest_seals_unverified_and_v7_records_it(tmp_path: Pa
     assert identity["pixel_source"]["decode_backend"] == DECODE_BACKEND_INJECTED_FRAME_READER
     assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
     assert _import(source, output)["pixels_verified"] is False
-    result = _apply_v7(source, tmp_path)
+    # v7 refuses an unverified-pixel run by default ...
+    with pytest.raises(ValueError, match="pixels_unverified_candidate.*--allow-unverified-eye-geometry-pixels"):
+        _plan_v7(source, tmp_path)
+    # ... and admits it only with the explicit, recorded opt-in.
+    result = _apply_v7(source, tmp_path, allow_unverified_eye_geometry_pixels=True)
     assert result["status"] == "complete"
     v7_run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
     ellipse_source = dict(v7_run.attrs)["eye_angle_source_contracts"]["ellipse_source"]
     assert ellipse_source["pixels_verified"] is False
     assert ellipse_source["candidate_status"] == "pixels_unverified_candidate"
+    assert ellipse_source["admission"]["allow_unverified_eye_geometry_pixels"] is True
+    assert ellipse_source["admission"]["pixels_verified_required"] is False
     assert v7_run.attrs["stage_selector_eligible"] is False
 
 

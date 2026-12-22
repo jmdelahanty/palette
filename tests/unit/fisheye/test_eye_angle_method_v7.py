@@ -732,15 +732,144 @@ def test_mixed_v7_cohorts_are_refused_by_default(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_pixels_unverified_run_is_admitted_and_recorded(tmp_path, monkeypatch) -> None:
+UNVERIFIED_FLAG = "--allow-unverified-eye-geometry-pixels"
+_DIRECT_ARGV = (
+    "--subject-shape-run", "shape_1", "--keypoint-run", "kp_raw_1",
+    "--fps", "100", "--chunk-size", "3", "--smoothing-window", "3", "--quiet",
+    "--eye-angle-method-version", V7, "--eye-geometry-run", GEOMETRY_RUN,
+)
+
+
+def test_verified_run_is_admitted_by_default_and_records_the_default(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    plan = _plan(source, tmp_path)
+    contract = plan.source_contracts["ellipse_source"]
+    assert contract["pixels_verified"] is True
+    assert contract["admission"]["pixels_verified_required"] is True
+    assert contract["admission"]["allow_unverified_eye_geometry_pixels"] is False
+    assert "allow_unverified_eye_geometry_pixels" not in plan.to_json()
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    assert mod.apply_eye_angle_materialization_plan(
+        receipt, copy_backend="python", check_capacity=False
+    )["status"] == "complete"
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    pixels = attrs["eye_angle_algorithm_contract"]["ellipse_input"]["eye_geometry_pixels"]
+    assert pixels["pixels_verified"] is True
+    assert pixels["pixels_verified_required"] is True
+    assert pixels["allow_unverified_eye_geometry_pixels"] is False
+    assert pixels["candidate_status"] == "pixels_verified_candidate"
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+
+
+def test_unverified_pixels_run_is_refused_by_default(tmp_path, monkeypatch) -> None:
     source = tmp_path / "source.zarr"
     build_v7_source(monkeypatch, source, record_pixel_digest=False)
-    plan = _plan(source, tmp_path)
+    message = r"'pixels_unverified_candidate' eye-geometry run.*--allow-unverified-eye-geometry-pixels"
+    # Materializer plan.
+    with pytest.raises(ValueError, match=message):
+        _plan(source, tmp_path)
+    # Direct writer.
+    with pytest.raises(ValueError, match=message):
+        eye_writer.run(
+            eye_writer.build_parser().parse_args(
+                [str(source), "--run-name", "eye_direct", *_DIRECT_ARGV]
+            )
+        )
+    assert "eye_direct" not in (_open(source).get("analysis/eye_angle_runs") or {})
+    # The opt-in is v7-only.
+    for version in (V5, V6):
+        with pytest.raises(ValueError, match="applies only to"):
+            mod.build_eye_angle_materialization_plan(
+                source,
+                scratch_root=tmp_path / f"scratch_{version}",
+                run_name="eye_other",
+                eye_angle_method_version=version,
+                allow_unverified_eye_geometry_pixels=True,
+                **tmv6._MATERIALIZE_ARGS,
+            )
+
+
+def test_unverified_pixels_opt_in_admits_and_records_it(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source, record_pixel_digest=False)
+    plan = _plan(source, tmp_path, allow_unverified_eye_geometry_pixels=True)
     contract = plan.source_contracts["ellipse_source"]
     assert contract["pixels_verified"] is False
     assert contract["candidate_status"] == "pixels_unverified_candidate"
     assert contract["source_authority"]["pixels_verified"] is False
     assert contract["admission"]["pixels_verified_required"] is False
+    assert contract["admission"]["allow_unverified_eye_geometry_pixels"] is True
+    payload = plan.to_receipt_payload()
+    assert payload["allow_unverified_eye_geometry_pixels"] is True
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+
+    # Plan reuse cannot drop or add the opt-in.
+    with pytest.raises(ValueError, match="pixel admission|admitted with"):
+        mod.EyeAngleMaterializationPlan.from_json(
+            {k: v for k, v in payload.items() if k != "allow_unverified_eye_geometry_pixels"}
+        )
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    with pytest.raises(ValueError, match="allow_unverified_eye_geometry_pixels differs"):
+        mod.materialize_eye_angles(
+            source,
+            scratch_root=tmp_path / "scratch_eye_v7",
+            run_name="eye_v7",
+            apply=True,
+            admission_receipt=receipt,
+            copy_backend="python",
+            check_capacity=False,
+            eye_angle_method_version=V7,
+            eye_geometry_run=GEOMETRY_RUN,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+    # Staged apply under the sealed opt-in records it in the run.
+    assert mod.apply_eye_angle_materialization_plan(
+        receipt, copy_backend="python", check_capacity=False
+    )["status"] == "complete"
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    sealed = attrs["eye_angle_source_contracts"]["ellipse_source"]
+    assert sealed["admission"]["allow_unverified_eye_geometry_pixels"] is True
+    pixels = attrs["eye_angle_algorithm_contract"]["ellipse_input"]["eye_geometry_pixels"]
+    assert pixels == {
+        "pixels_verified": False,
+        "candidate_status": "pixels_unverified_candidate",
+        "pixels_verified_required": False,
+        "allow_unverified_eye_geometry_pixels": True,
+        "rule": (
+            "an eye-geometry run whose crop pixels were not verified against the "
+            "digest mask inference recorded is refused unless "
+            "--allow-unverified-eye-geometry-pixels is given"
+        ),
+    }
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    # Staged resolution of a sealed receipt without the opt-in refuses.
+    staged_plan = _plan(
+        source, tmp_path, run_name="eye_staged", allow_unverified_eye_geometry_pixels=True
+    )
+    mod.stage_eye_angle_sources(staged_plan, copy_backend="python", check_capacity=False)
+    staged = dict(
+        subject_shape_run="shape_1",
+        keypoint_run="kp_raw_1",
+        staged_input_integrity_receipt=staged_plan.staged_input_integrity_receipt,
+        source_physical_profile=mod.SOURCE_PHYSICAL_PROFILE_RECEIPT_BOUND_STAGED_SUBSET,
+        verify_staged_payload=False,
+        method_version=V7,
+        eye_geometry_run=GEOMETRY_RUN,
+    )
+    with pytest.raises(ValueError, match="pixels_unverified_candidate"):
+        mod._resolve_source_plan(staged_plan.staged_zarr, **staged)
+    mod._resolve_source_plan(
+        staged_plan.staged_zarr, allow_unverified_eye_geometry_pixels=True, **staged
+    )
+    # The direct writer with the opt-in admits and records it too.
+    eye_writer.run(
+        eye_writer.build_parser().parse_args(
+            [str(source), "--run-name", "eye_direct", *_DIRECT_ARGV, UNVERIFIED_FLAG]
+        )
+    )
+    direct = dict(_open(source)["analysis/eye_angle_runs/eye_direct"].attrs)
+    assert direct["eye_angle_source_contracts"]["ellipse_source"]["admission"] == sealed["admission"]
 
 
 def test_incomplete_eye_geometry_run_is_refused(tmp_path, monkeypatch) -> None:
@@ -1602,3 +1731,84 @@ def test_v7_run_persists_the_moment_equivalent_schema_and_readers_accept_it(
             eye_angle_run="eye_v7",
             authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
         )
+
+
+# ---------------------------------------------------------------------------
+# (h) The refined-evidence digest comparison with the REAL published evidence.
+#
+# The tests above stub ``_published_refined_eye_assignment``.  Here a recording
+# bundle is published through the real bundle and core publishers (refined run
+# with a core run_manifest, source run manifest and on-disk source-validation
+# sidecar carrying the producer evidence), the real
+# ``build_refined_eye_assignment_evidence`` reads it, and the real v7 admission
+# compares its run_manifest_payload_digest with the eye-geometry authority's.
+# ---------------------------------------------------------------------------
+
+
+def _real_published_evidence(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.unit.fisheye import test_refined_eye_assignment_published_evidence as tpe
+
+    published = tpe._publish(
+        tmp_path / "published",
+        monkeypatch,
+        eye_left=(tpe.COMPONENT_METHOD, tpe.COMPONENT_PARAMETERS),
+    )
+    published_root = zarr.open_group(str(published), mode="r", use_consolidated=False)
+    # Not the stub: the real reader of the published chain.
+    assert egs._published_refined_eye_assignment.__module__ == egs.__name__
+    evidence = egs.build_refined_eye_assignment_evidence(published_root, tpe.RUN)
+    manifest = dict(published_root[tpe.RUN_PATH].attrs["run_manifest"])
+    # The real chain was read: version-2 evidence binding the manifest digest.
+    assert evidence["evidence_source"] == egs.REFINED_EYE_ASSIGNMENT_EVIDENCE_PUBLISHED_RECEIPT_SOURCE
+    assert evidence["run_manifest_payload_digest"] == manifest["payload_digest"]
+    return SimpleNamespace, tpe, evidence, manifest
+
+
+def _admit_against_real_evidence(tmp_path, monkeypatch, *, geometry_digest):
+    SimpleNamespace, tpe, evidence, manifest = _real_published_evidence(tmp_path, monkeypatch)
+    source = tmp_path / "v7" / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    live = egs.resolve_eye_geometry_run_ellipse_source(_open(source), eye_geometry_run=GEOMETRY_RUN)
+    authority = json.loads(json.dumps(live.source_authority))
+    authority["refined_source"]["run_path"] = tpe.RUN_PATH
+    authority["refined_source"]["run_manifest_payload_digest"] = (
+        manifest["payload_digest"] if geometry_digest is None else geometry_digest
+    )
+    subject_shape = SimpleNamespace(
+        source_refined_subject_run=tpe.RUN,
+        group=SimpleNamespace(attrs={}),
+        group_path="analysis/subject_shape_runs/shape_published",
+        source_authority={
+            "canonical_publication": {
+                "row_identity_sha256": authority["row_identity"]["record_sha256"]
+            }
+        },
+    )
+    return eye_writer._admit_v7_ellipse_source(
+        eye_geometry=subject_shape,
+        body_frame_supplier={"source_eye_assignment": evidence},
+        ellipse_source=dataclasses.replace(live, source_authority=authority),
+        row_count=ROWS,
+    ), manifest
+
+
+def test_v7_admission_matches_real_published_refined_evidence(tmp_path, monkeypatch) -> None:
+    contract, manifest = _admit_against_real_evidence(tmp_path, monkeypatch, geometry_digest=None)
+    admission = contract["admission"]
+    assert admission["refined_run_manifest_payload_digest"] == manifest["payload_digest"]
+    assert admission["refined_digest_compared_with"] == [
+        "subject_shape.refined_eye_assignment_evidence.run_manifest_payload_digest"
+    ]
+
+
+def test_v7_admission_refuses_a_digest_differing_from_real_published_evidence(
+    tmp_path, monkeypatch
+) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"do not derive from the same refined mask run: refined run-manifest "
+        r"payload digest 0{64} \(eye geometry\) vs [0-9a-f]{64} \(subject-shape refined evidence\)",
+    ):
+        _admit_against_real_evidence(tmp_path, monkeypatch, geometry_digest="0" * 64)
