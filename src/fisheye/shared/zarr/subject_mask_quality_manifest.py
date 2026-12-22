@@ -40,8 +40,10 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     require_raw_source_row_identity,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SubjectMaskQualityRecipe,
     default_subject_mask_quality_recipe,
     require_persisted_quality_recipe,
+    resolve_subject_mask_quality_recipe,
     subject_mask_quality_recipe_for_policy,
     subject_mask_quality_recipe_raw_channel,
 )
@@ -1267,6 +1269,29 @@ def subject_mask_quality_assembly_raw_binding_errors(
     return errors
 
 
+def _run_quality_recipe(policy: Any, profile: Any) -> SubjectMaskQualityRecipe:
+    """The recipe a run declares: its policy's, else its profile's, else default.
+
+    A run whose policy and profile identify no registered recipe is already
+    refused by other checks; the default recipe then keeps the strict
+    pre-recipe assembly check.
+    """
+
+    if policy is not None:
+        try:
+            return subject_mask_quality_recipe_for_policy(policy)
+        except ValueError:
+            pass
+    if profile is not None:
+        try:
+            return resolve_subject_mask_quality_recipe(
+                profile.profile_id, profile.profile_version
+            )
+        except ValueError:
+            pass
+    return default_subject_mask_quality_recipe()
+
+
 def _is_non_default_recipe_policy(policy: Any) -> bool:
     """Whether a parsed policy belongs to a registered non-default recipe."""
 
@@ -1505,8 +1530,13 @@ def validate_subject_mask_quality_run_manifest(
                 and dimensions is not None
             ):
                 try:
+                    # The adopted partitions must have been computed under
+                    # this run's recipe (for the default recipe exactly the
+                    # check that predates recipes).
                     validate_subject_mask_quality_partition_assembly(
-                        assembly, n_rois=dimensions.n_rois
+                        assembly,
+                        n_rois=dimensions.n_rois,
+                        quality_recipe=_run_quality_recipe(policy, profile),
                     )
                 except (TypeError, ValueError) as exc:
                     errors.append(

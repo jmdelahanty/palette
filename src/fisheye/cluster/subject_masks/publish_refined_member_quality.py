@@ -21,10 +21,24 @@ Verbs:
 ``apply``
     Runs ``plan``, then the existing publisher in inline mode with the
     recipe's default policy, then reads the sealed run back for summary counts.
+    The store is created exclusively, so a failed or interrupted apply cannot
+    be retried under the same ``--output-run``: the partial store stays (it
+    never validates) and ``plan``/``apply`` refuse the existing destination.
+    Retry with a new ``--output-run``, or remove the failed store by hand
+    after inspecting it.
 ``validate``
     Opens the sealed run read-only, validates it with the existing quality
     publication validator against the refined member's manifest in the
-    recording, and reports the same summary counts.
+    recording, checks its producing-code binding, and reports the same
+    summary counts.
+
+Every run records its producing code and environment as the run group's
+``run_provenance`` attribute (``palette.run_provenance.v1``: commit, dirty
+flag, code-identity source, the environment summary and identity, inputs and
+parameters).  It is written in the same write that declares the run, so the
+sealed manifest's ``metadata_declarations_digest`` binds it; ``validate``
+refuses a run without it.  ``plan`` and ``apply`` refuse a dirty tree unless
+``--allow-dirty-producer`` is given (tests and development only; recorded).
 
 The refined member is named explicitly and is never resolved through a
 selector or authority: it may be any validated published refined member,
@@ -50,6 +64,13 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import zarr
 
+from fisheye.shared import system_metadata
+from fisheye.shared.run_provenance import (
+    RUN_PROVENANCE_ATTR,
+    build_writer_run_provenance,
+    git_identity,
+    validate_run_provenance,
+)
 from fisheye.shared.subject_mask_worker_pool import (
     cap_subject_mask_driver_opencv_threads,
 )
@@ -139,6 +160,9 @@ _SELECTOR_ATTRIBUTES = (
     "authoritative_run",
 )
 _SUMMARY_BLOCK_ROWS = 1 << 20
+# Store-name suffixes recording discovery treats as recording stores
+# (``*_analysis.zarr``, ``*_training.zarr``).
+RESERVED_STORE_SUFFIXES = ("_analysis", "_training")
 
 
 class RefinedMemberQualityRefusal(ValueError):
@@ -168,6 +192,10 @@ class RefinedMemberQualityPlan:
     scratch_bytes_estimate: int
     member_bounded_validation_rows: Mapping[str, list[list[int]]]
     active_authority_refined_run: str | None
+    producing_commit: str
+    producing_commit_dirty: bool
+    code_identity_source: str | None
+    allow_dirty_producer: bool
 
     @property
     def refined_run_path(self) -> str:
@@ -253,6 +281,12 @@ class RefinedMemberQualityPlan:
                 "root": str(self.scratch_root),
                 "bytes_estimate": int(self.scratch_bytes_estimate),
             },
+            "producer": {
+                "producing_commit": self.producing_commit,
+                "producing_commit_dirty": self.producing_commit_dirty,
+                "code_identity_source": self.code_identity_source,
+                "allow_dirty_producer": self.allow_dirty_producer,
+            },
         }
 
 
@@ -322,6 +356,21 @@ def _require_output(
     destination = root / f"{output_run}.zarr"
     if _within(root, recording) or _within(recording, root / f"{output_run}.zarr"):
         raise _refuse("The output root must not be inside the recording.")
+    # The shared shadow-destination guard only requires the store to be below
+    # the root it is given (here the output root itself) and not to exist, so
+    # it places no limit on where that root is.  Keep the store out of the
+    # live recording layout <recordings>/<session>/zarr/<session>_analysis.zarr
+    # and away from the purpose suffixes recording discovery globs for.
+    if recording.parent.name == "zarr" and _within(root, recording.parent.parent):
+        raise _refuse(
+            "The output root must not be inside the recording's session directory "
+            f"{recording.parent.parent}."
+        )
+    if output_run.endswith(RESERVED_STORE_SUFFIXES):
+        raise _refuse(
+            f"Output run {output_run!r} ends with a recording-store purpose suffix "
+            f"{list(RESERVED_STORE_SUFFIXES)!r}; choose another name."
+        )
     inside_store = [
         str(item) for item in (root, *root.parents) if item.suffix == ".zarr"
     ]
@@ -521,6 +570,150 @@ def _active_authority_refined_run(recording: Path) -> str | None:
     return str(run_id) if run_id else None
 
 
+def _producing_code_identity() -> tuple[str, bool, str | None]:
+    """The commit and dirty state of the code running this driver."""
+
+    identity = git_identity()
+    sha = identity.get("git_sha")
+    dirty = identity.get("git_dirty")
+    if not isinstance(sha, str) or len(sha) != 40 or type(dirty) is not bool:
+        raise _refuse(
+            "The producing commit and its dirty state must be known to publish a "
+            "quality run."
+        )
+    source = identity.get("code_identity_source")
+    return sha, dirty, (str(source) if source is not None else None)
+
+
+def require_clean_quality_producer(
+    producing_commit: str,
+    producing_commit_dirty: bool,
+    *,
+    allow_dirty_producer: bool = False,
+) -> None:
+    """Refuse to publish from a dirty tree, unless explicitly overridden.
+
+    The run records its producing commit and dirty flag either way; a run made
+    from uncommitted code is refused by default, and ``allow_dirty_producer``
+    (tests and development only) admits it, recorded in the run provenance.
+    """
+
+    if type(allow_dirty_producer) is not bool:
+        raise _refuse("allow_dirty_producer must be an exact bool.")
+    if producing_commit_dirty and not allow_dirty_producer:
+        raise _refuse(
+            f"{CREATED_BY} refuses to publish a quality run from a dirty tree at "
+            f"commit {producing_commit!r}. Re-run the producer from a clean commit, "
+            "or pass --allow-dirty-producer (tests and development only; recorded "
+            "in the run provenance)."
+        )
+
+
+def _environment_record() -> dict[str, Any]:
+    """The repository's environment record, captured and never blocking.
+
+    The same ``environment`` summary ``run_provenance.system_context`` records,
+    plus the environment identity; the GPU probe is skipped (CPU-only driver).
+    """
+
+    record: dict[str, Any] = {}
+    try:
+        record["environment_identity"] = system_metadata.get_environment_identity()
+    except Exception as exc:  # noqa: BLE001 - captured, never blocks
+        record["environment_identity_unavailable_reason"] = str(exc)
+    try:
+        record["environment"] = system_metadata.get_environment_summary()
+    except Exception as exc:  # noqa: BLE001 - captured, never blocks
+        record["environment_unavailable_reason"] = str(exc)
+    return record
+
+
+def build_quality_run_provenance(
+    plan: "RefinedMemberQualityPlan", *, command: str | None = None
+) -> dict[str, Any]:
+    """The ``run_provenance`` record sealed into the driver's quality run."""
+
+    profile = plan.recipe.profile(plan.policy)
+    provenance = build_writer_run_provenance(
+        command=command or (" ".join(sys.argv) if sys.argv else CREATED_BY),
+        params={
+            "driver": CREATED_BY,
+            "quality_recipe": {
+                "profile_id": plan.recipe.profile_id,
+                "profile_version": plan.recipe.profile_version,
+                "policy_digest": profile.policy_digest,
+                "profile_digest": profile.profile_digest,
+            },
+            "output_run": plan.output_run,
+            "compute_workers": plan.compute_workers,
+            "source_compute_block_bytes": plan.source_compute_block_bytes,
+            "allow_dirty_producer": plan.allow_dirty_producer,
+        },
+        input_run_ids={REFINED_FAMILY: plan.refined_run},
+        input_artifacts=[
+            {
+                "role": "refined_subject_mask_member",
+                "path": str(plan.recording / plan.refined_run_path),
+                "manifest_digest": canonical_json_sha256(plan.source_manifest),
+                "manifest_payload_digest": plan.source_manifest.get("payload_digest"),
+            }
+        ],
+    )
+    if (
+        provenance.get("git_sha") != plan.producing_commit
+        or provenance.get("git_dirty") is not plan.producing_commit_dirty
+    ):
+        raise _refuse(
+            "The producing code changed between plan and apply "
+            f"({plan.producing_commit!r} dirty={plan.producing_commit_dirty} -> "
+            f"{provenance.get('git_sha')!r} dirty={provenance.get('git_dirty')})."
+        )
+    provenance["system"] = _environment_record()
+    return provenance
+
+
+def quality_run_producer(run: Any) -> dict[str, Any]:
+    """Read and check the producing-code binding of a driver-made quality run."""
+
+    provenance = run.attrs.get(RUN_PROVENANCE_ATTR)
+    check = validate_run_provenance(
+        provenance if isinstance(provenance, Mapping) else None
+    )
+    sha = provenance.get("git_sha") if isinstance(provenance, Mapping) else None
+    dirty = provenance.get("git_dirty") if isinstance(provenance, Mapping) else None
+    if (
+        not check.valid
+        or not isinstance(sha, str)
+        or len(sha) != 40
+        or type(dirty) is not bool
+    ):
+        raise _refuse(
+            "Quality run records no valid producing-code provenance "
+            f"({RUN_PROVENANCE_ATTR}: commit and dirty flag); it was not published "
+            "by this driver with the producing-code binding."
+        )
+    system = provenance.get("system") if isinstance(provenance, Mapping) else None
+    system = system if isinstance(system, Mapping) else {}
+    environment = system.get("environment")
+    environment = environment if isinstance(environment, Mapping) else {}
+    params = provenance.get("params")
+    params = params if isinstance(params, Mapping) else {}
+    return {
+        "producing_commit": sha,
+        "producing_commit_dirty": dirty,
+        "code_identity_source": provenance.get("code_identity_source"),
+        "allow_dirty_producer": params.get("allow_dirty_producer"),
+        "fisheye_version": provenance.get("fisheye_version"),
+        "environment_identity": system.get("environment_identity"),
+        "python_executable": environment.get("python_executable"),
+        "python_version": environment.get("python_version"),
+        "binding": (
+            f"group attribute {RUN_PROVENANCE_ATTR!r}, bound by the sealed "
+            "manifest's metadata_declarations_digest"
+        ),
+    }
+
+
 def _quality_dimensions(
     dimensions: SubjectMaskDimensions, recipe: SubjectMaskQualityRecipe, policy: Any
 ) -> SubjectMaskQualityDimensions:
@@ -547,6 +740,7 @@ def plan_refined_member_quality(
     scratch_root: Path,
     compute_workers: int = 1,
     source_compute_block_bytes: int = DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+    allow_dirty_producer: bool = False,
 ) -> RefinedMemberQualityPlan:
     """Resolve and validate everything ``apply`` needs; create nothing."""
 
@@ -579,6 +773,11 @@ def plan_refined_member_quality(
         destination=destination,
         required_bytes=scratch_bytes,
     )
+    # Last, so every input refusal is reported first.
+    producing_commit, producing_dirty, code_source = _producing_code_identity()
+    require_clean_quality_producer(
+        producing_commit, producing_dirty, allow_dirty_producer=allow_dirty_producer
+    )
     return RefinedMemberQualityPlan(
         recording=recording,
         refined_run=refined_name,
@@ -598,6 +797,10 @@ def plan_refined_member_quality(
         scratch_bytes_estimate=int(scratch_bytes),
         member_bounded_validation_rows=_bounded_validation_rows(manifest),
         active_authority_refined_run=_active_authority_refined_run(recording),
+        producing_commit=producing_commit,
+        producing_commit_dirty=producing_dirty,
+        code_identity_source=code_source,
+        allow_dirty_producer=allow_dirty_producer,
     )
 
 
@@ -765,6 +968,7 @@ def apply_refined_member_quality(**kwargs: Any) -> dict[str, Any]:
         source_compute_block_bytes=plan.source_compute_block_bytes,
         compute_workers=plan.compute_workers,
         created_by=CREATED_BY,
+        run_provenance=build_quality_run_provenance(plan),
     )
     published = time.perf_counter()
     errors, run, manifest = _sealed_quality_run_errors(
@@ -776,6 +980,7 @@ def apply_refined_member_quality(**kwargs: Any) -> dict[str, Any]:
         )
     if manifest != dict(publication.manifest):
         raise RuntimeError("Sealed quality run manifest differs from the publication.")
+    producer = quality_run_producer(run)
     summary = summarize_quality_run(run, manifest, plan.components.labels)
     finished = time.perf_counter()
     return _report(
@@ -792,6 +997,7 @@ def apply_refined_member_quality(**kwargs: Any) -> dict[str, Any]:
             "selector_eligible": False,
         },
         **_bindings_report(manifest),
+        producer=producer,
         durations_seconds={
             "plan": planned - started,
             "publish": published - planned,
@@ -846,6 +1052,7 @@ def validate_refined_member_quality(
                 f"version {profile['profile_version']}, not {recipe.profile_id!r} "
                 f"version {recipe.profile_version}."
             )
+    producer = quality_run_producer(run)
     summary = summarize_quality_run(run, manifest, components.labels)
     return _report(
         "validate",
@@ -861,6 +1068,7 @@ def validate_refined_member_quality(
             "selector_eligible": False,
         },
         **_bindings_report(manifest),
+        producer=producer,
         durations_seconds={"total": time.perf_counter() - started},
         summary=summary,
     )
@@ -898,8 +1106,17 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sub.add_argument("--json", action="store_true", help="One-line JSON output.")
 
+    apply_help = (
+        "Publish the run. The store is created exclusively: a failed or "
+        "interrupted apply cannot be retried under the same --output-run; use a "
+        "new --output-run (or remove the failed store by hand after inspection)."
+    )
     for name in ("plan", "apply"):
-        sub = commands.add_parser(name)
+        sub = commands.add_parser(
+            name,
+            help=apply_help if name == "apply" else "Read-only plan; creates nothing.",
+            description=apply_help if name == "apply" else None,
+        )
         common(sub, recipe_required=True)
         sub.add_argument(
             "--scratch-root",
@@ -912,6 +1129,15 @@ def build_parser() -> argparse.ArgumentParser:
             "--source-compute-block-bytes",
             type=int,
             default=DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+        )
+        sub.add_argument(
+            "--allow-dirty-producer",
+            action="store_true",
+            help=(
+                "Publish from a dirty tree (tests and development only). Refused by "
+                "default; the producing commit and dirty flag are always recorded "
+                "in the run provenance."
+            ),
         )
     common(commands.add_parser("validate"), recipe_required=False)
     return parser
@@ -937,6 +1163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scratch_root=args.scratch_root,
                 compute_workers=args.compute_workers,
                 source_compute_block_bytes=args.source_compute_block_bytes,
+                allow_dirty_producer=args.allow_dirty_producer,
             )
             if args.command == "plan":
                 result = _report(
@@ -975,8 +1202,11 @@ __all__ = [
     "RefinedMemberQualityRefusal",
     "apply_refined_member_quality",
     "build_parser",
+    "build_quality_run_provenance",
     "main",
     "plan_refined_member_quality",
+    "quality_run_producer",
+    "require_clean_quality_producer",
     "require_explicit_run_name",
     "resolve_driver_recipe",
     "summarize_quality_run",

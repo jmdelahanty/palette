@@ -130,13 +130,18 @@ def _persisted_recipe_for_profile_manifest(
     *,
     error: str,
     bound_extra_inputs: tuple[str, ...] = (),
+    expected_recipe: SubjectMaskQualityRecipe | None = None,
 ) -> SubjectMaskQualityRecipe:
-    """Resolve the recipe a persisted quality payload declares, or refuse."""
+    """Resolve the recipe a persisted quality payload declares, or refuse.
+
+    When ``expected_recipe`` is given, a payload declaring any other recipe is
+    refused with the same ``error``.
+    """
 
     if not isinstance(profile_manifest, Mapping):
         raise ValueError(error)
     try:
-        return require_persisted_quality_recipe(
+        recipe = require_persisted_quality_recipe(
             resolve_subject_mask_quality_recipe(
                 profile_manifest.get("profile_id"),
                 profile_manifest.get("profile_version"),
@@ -145,6 +150,9 @@ def _persisted_recipe_for_profile_manifest(
         )
     except ValueError as exc:
         raise ValueError(error) from exc
+    if expected_recipe is not None and recipe is not expected_recipe:
+        raise ValueError(error)
+    return recipe
 
 
 def _raw_inference_contract(
@@ -558,8 +566,12 @@ def compute_subject_mask_quality_partition(
             np.asarray(raw_run["instance_key"][:], dtype=np.uint64), keys
         ):
             raise ValueError("Raw and refined worker instance keys differ.")
-        # Crop boxes fix the pixel grid each ROI was cut from; compared
-        # wherever both workers carry them.
+        # Opportunistic only: compared when the caller's run view carries
+        # source_crop_xywh for both workers.  The clip-package path passes a
+        # refined view without it, so there this comparison never runs; the
+        # binding crop-box checks are the raw-source row identity at
+        # publication (subject_mask_quality_raw_source) and the bundle's
+        # cross-member binding.
         if (
             "source_crop_xywh" in raw_run
             and "source_crop_xywh" in run
@@ -779,6 +791,7 @@ def compute_subject_mask_quality_partition(
             source_worker_receipt=source_worker_receipt,
             verify_values=True,
             raw_worker_receipt=raw_worker_receipt,
+            quality_recipe=recipe,
         )
         os.replace(temporary, destination)
         return receipt
@@ -793,7 +806,20 @@ def validate_subject_mask_quality_partition(
     source_worker_receipt: Mapping[str, Any] | None = None,
     verify_values: bool = True,
     raw_worker_receipt: Mapping[str, Any] | None = None,
+    quality_recipe: SubjectMaskQualityRecipe | None = None,
 ) -> dict[str, Any]:
+    """Validate one sealed quality partition.
+
+    The partition must declare ``quality_recipe`` (the default recipe when
+    omitted, exactly as before recipes existed); a partition computed under
+    any other recipe is refused.
+    """
+
+    expected_recipe = (
+        default_subject_mask_quality_recipe()
+        if quality_recipe is None
+        else quality_recipe
+    )
     root = partition_root.expanduser().resolve()
     receipt = json.loads((root / "receipt.json").read_text(encoding="utf-8"))
     if not isinstance(receipt, dict) or set(receipt) != {
@@ -902,6 +928,7 @@ def validate_subject_mask_quality_partition(
         payload.get("quality_profile"),
         error="Quality partition component or quality contract differs.",
         bound_extra_inputs=((RAW_EYES_UNION_FOREGROUND_INPUT,) if raw_bound else ()),
+        expected_recipe=expected_recipe,
     )
     policy = recipe.default_policy()
     profile = recipe.profile(policy)
@@ -1312,8 +1339,23 @@ def build_subject_mask_quality_partition_assembly(
 
 
 def validate_subject_mask_quality_partition_assembly(
-    assembly: Mapping[str, Any], *, n_rois: int
+    assembly: Mapping[str, Any],
+    *,
+    n_rois: int,
+    quality_recipe: SubjectMaskQualityRecipe | None = None,
 ) -> None:
+    """Validate one ordered partition assembly.
+
+    The assembly must declare ``quality_recipe`` (the default recipe when
+    omitted, exactly as before recipes existed); an assembly of partitions
+    computed under any other recipe is refused.
+    """
+
+    expected_recipe = (
+        default_subject_mask_quality_recipe()
+        if quality_recipe is None
+        else quality_recipe
+    )
     canonical = _strict_copy(assembly, name="quality partition assembly")
     payload = canonical.get("payload") if isinstance(canonical, Mapping) else None
     expected_payload_fields = {
@@ -1373,6 +1415,7 @@ def validate_subject_mask_quality_partition_assembly(
         payload.get("quality_profile"),
         error="Quality partition assembly is incomplete.",
         bound_extra_inputs=((RAW_EYES_UNION_FOREGROUND_INPUT,) if raw_bound else ()),
+        expected_recipe=expected_recipe,
     )
     raw_contract = payload.get("raw_source_contract")
     if raw_bound and (

@@ -19,7 +19,10 @@ import zarr
 
 from fisheye.shared.zarr.array_factory import create_array_from_plan
 from fisheye.shared.zarr.benchmark_runtime import utc_now
-from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.manifest_digest import (
+    canonical_json_bytes,
+    canonical_json_sha256,
+)
 from fisheye.shared.zarr.storage_intent import StoragePlan
 from fisheye.shared.zarr.storage_profiles import PUBLISHED_HTTP_V1, StorageProfile
 from fisheye.shared.zarr.subject_mask_quality_manifest import (
@@ -48,6 +51,7 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     require_raw_source_row_identity,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SubjectMaskQualityRecipe,
     default_subject_mask_quality_recipe,
     require_persisted_quality_recipe,
     subject_mask_quality_recipe_for_policy,
@@ -78,6 +82,10 @@ from fisheye.shared.zarr.subject_mask_schema import (
 )
 from fisheye.shared.zarr.subject_mask_validation_receipt import (
     SUBJECT_MASK_ARRAY_DIGEST_ALGORITHM,
+)
+from fisheye.shared.run_provenance import (
+    RUN_PROVENANCE_ATTR,
+    validate_run_provenance,
 )
 from fisheye.shared.zarr_run_completion import (
     COMPLETION_EPOCH_STRICT,
@@ -187,6 +195,7 @@ def _validate_receipt_bound_composable_quality_source(
     expectation: SubjectMaskQualityComposableSourceExpectation,
     source_manifest: Mapping[str, Any],
     worker_assembly: Mapping[str, Any],
+    quality_recipe: SubjectMaskQualityRecipe,
 ) -> SubjectMaskQualityComposableSourceReference:
     """Join QC worker evidence to the exact published refined logical identity."""
 
@@ -195,6 +204,7 @@ def _validate_receipt_bound_composable_quality_source(
         n_rois=int(
             expectation.source_array_logical_identities["masks_roi"]["shape"][0]
         ),
+        quality_recipe=quality_recipe,
     )
     payload = source_manifest.get("payload")
     logical = payload.get("logical_content") if isinstance(payload, Mapping) else None
@@ -708,6 +718,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     created_by: str = "subject_mask_quality_shadow",
     raw_source_arrays: Mapping[str, Any] | None = None,
     raw_source_manifest: Mapping[str, Any] | None = None,
+    run_provenance: Mapping[str, Any] | None = None,
 ) -> SubjectMaskQualityShadowPublication:
     """Compute, write, consolidate, and gate one immutable QC snapshot.
 
@@ -715,6 +726,13 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     foreground) requires ``raw_source_arrays`` and ``raw_source_manifest``
     (the published raw member of the same recording); the run is then the
     raw-bound manifest v4.  Any other policy refuses raw inputs.
+
+    ``run_provenance`` (a valid ``palette.run_provenance.v1`` record: producing
+    commit, dirty flag, environment) is written as the run group's
+    ``run_provenance`` attribute in the same write that declares the run, so
+    the sealed manifest's metadata-declarations digest binds it; editing or
+    removing it afterwards fails validation.  Omitted (every existing caller),
+    no attribute is written and the run's bytes are unchanged.
     """
 
     output_path = require_safe_subject_mask_quality_shadow_destination(
@@ -722,6 +740,16 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     )
     if not str(created_by).strip():
         raise ValueError("created_by cannot be empty.")
+    provenance_attrs: dict[str, Any] = {}
+    if run_provenance is not None:
+        provenance_check = validate_run_provenance(run_provenance)
+        if not provenance_check.valid:
+            raise ValueError(
+                "run_provenance is invalid: " + "; ".join(provenance_check.errors)
+            )
+        provenance_attrs[RUN_PROVENANCE_ATTR] = json.loads(
+            canonical_json_bytes(provenance_check.normalized).decode("utf-8")
+        )
     if type(compute_workers) is not int or compute_workers <= 0:
         raise ValueError("compute_workers must be a positive integer.")
     if (raw_source_arrays is None) != (raw_source_manifest is None):
@@ -792,8 +820,11 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         )
         raw_available = require_raw_narrow_arrays_match(raw_source, raw_source_arrays)
     if worker_assembly is not None:
+        # The adopted partitions must have been computed under this
+        # publication's recipe (for the default recipe exactly the check that
+        # predates recipes: the default profile and policy).
         validate_subject_mask_quality_partition_assembly(
-            worker_assembly, n_rois=dimensions.n_rois
+            worker_assembly, n_rois=dimensions.n_rois, quality_recipe=recipe
         )
         raw_assembly_errors = subject_mask_quality_assembly_raw_binding_errors(
             worker_assembly,
@@ -847,6 +878,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
             expectation=composable_expectation,
             source_manifest=source_manifest,
             worker_assembly=worker_assembly,
+            quality_recipe=recipe,
         )
         if receipt_bound_composable
         and composable_expectation is not None
@@ -1289,6 +1321,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                 "source_refined_subject_mask_snapshot": resolved_source.as_manifest(),
                 "policy": policy.as_manifest(),
                 "write_receipt": receipt,
+                **provenance_attrs,
             }
         )
 
