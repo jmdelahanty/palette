@@ -206,7 +206,22 @@ Status, 2026-12-22:
     skeleton that pass the filters, and names the datasets and skeletons;
   - a row with no recorded skeleton (written before 087 and not refreshed yet)
     is still offered, and the skeleton check against the Zarr decides.
-- The other readers of `keypoint_quality_current` have not moved yet.
+- `census_keypoint_training_sources` reads the by-skeleton view when the
+  registry has it: a dataset with a current approved run of the target skeleton
+  contributes only that run; other datasets contribute their rows as before and
+  are reported as excluded. A registry older than 087 is read through
+  `keypoint_quality_current`.
+- `aggregate_keypoint_training_data_card` reads the by-skeleton view and, when
+  the manifest row states a `skeleton_id`, ranks only the runs of that skeleton.
+- Readers left on `keypoint_quality_current` on purpose:
+  - `review_keypoints_batch`: opens the registry without migrating it, so it
+    cannot rely on the new view, and `--pose-schema` already scans every run;
+  - `repair_keypoint_training_refined_run_ties`: it skips a run whose
+    `source_keypoints_run` does not match the row, which is every mask-tail run;
+  - `batch_migrate_training_crop_pixel_contract`: it only asks whether the
+    dataset has an approved run, and records the row it found;
+  - the registry integrity check, `registry_query` and `registry_tui`: they
+    list or check rows and do not choose one run per dataset.
 
 ## Acceptance Criteria
 
