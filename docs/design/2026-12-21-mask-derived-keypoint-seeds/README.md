@@ -51,6 +51,7 @@ The TailCycleNet seed on the trial store uses the same `head_tail11_fins_v2` lay
 One command, for example `python -m fisheye.training.seed_keypoints_from_subject_masks`, with everything scientific given by the sealed task: the store, the mask run, the crop run, the recipe id and the output run name.
 
 - **Input:** `subject_mask_runs/<run>` (schema `subject_v1_lr`: `subject_body`, `eye_left`, `eye_right`, `swim_bladder`) and the crop run it names. The command refuses a mask run that is not complete, whose rows do not match the crop run's rows one for one, or that lacks a channel the recipe needs.
+- **Which components a row has is read from the seed's `seed_valid`,** never from whether a channel has pixels. An invalid component is an all-zero channel in the seed, and a zero channel must not be read as "this part is absent". When SAM 3 does not return exactly two eyes, or the side cannot be decided, both eye channels are invalid for that row. A row with an invalid `subject_body`, `swim_bladder` or eye is skipped before any geometry runs, and its reason names the invalid component.
 - **Orientation and head points (question 1, answered).** `derive_tail_seed` needs three head points to orient the fish, and a store seeded only with masks has none. The user, 2026-12-21: "derive it from a 'heading' from the centroids of the masks that are fit? The vector going from the swim bladder towards the eyes orients it?" That is the full pipeline's own rule, and the code for it is already what `derive_tail_seed` calls: `derive_canonical_subject_shape_body_frame` takes the centroids of `swim_bladder`, `eye_left` and `eye_right`, puts the origin midway between the eyes, points the forward axis from the swim-bladder centroid to that midpoint, and takes the left axis from it. So the three head points are the centroids of the three mask components.
   - This is a new recipe id, because the existing ids say the head points were "recovered" from an earlier keypoint set. The three points get origin `mask_derived`.
   - A row where any of the three components is empty has no head points and no tail, with a reason.
@@ -63,7 +64,7 @@ One command, for example `python -m fisheye.training.seed_keypoints_from_subject
 
 ### What the candidate records
 
-- the mask run it read, that run's completion time and content digest, and the mask model the run names (registered run id, weights digest), copied and not re-resolved;
+- the mask run it read, that run's completion time and the content digest its validator (`validate_subject_mask_seed_run`) returns, and the mask model the run names, copied from the run's attributes and not re-resolved: registered run id, weights SHA-256, base checkpoint SHA-256, environment identity digest and the model's status at sealing;
 - the crop run and its binding digest;
 - the recipe id and every parameter (spline degree and smoothing, sample counts, tolerances), and per row the tail method used, the failure reason, the tail arc length and the spline parameters of each station;
 - the producing commit.
@@ -82,6 +83,8 @@ Proposed: a step in the SAM 3 chain, after the mask seed.
 | `seed` | Palette writes `subject_mask_runs/<run>` | the mask-seed validator passes |
 | `editable_run` | `prepare_refined_subject_run` | the editable mask run is valid |
 | `keypoint_candidate` (this design) | the command above, reading the `seed` run | a new validator: the candidate is complete, names that mask run and its digest, and its rows match the crop run |
+
+`keypoint_candidate` needs only `seed`. It is a sibling of `editable_run`, not a step after it, so a keypoint failure cannot keep masks from reaching an annotator and a mask-run failure cannot keep keypoints back (`sam3-finetune`, 2026-12-21). The command and its validator are this design's; the chain definition is `sam3-finetune`'s.
 
 The step reads the model's masks as written, before any person has corrected them. That is what "run the sam3 fine tuned model first and then derive keypoints from that" asks for, and it gives a reviewer keypoints at once. The cost is that a wrong mask gives a wrong tail. The alternative is to derive only from masks a person has accepted; that waits for mask review on every row.
 
@@ -111,5 +114,6 @@ Steps 1 and 3 can be built and tested before SAM 3 seeding exists, using the rev
 
 ## Decision log
 
+- 2026-12-21: `sam3-finetune` checked the inputs against its seed design: all are provided. Added from its reply: read validity from `seed_valid`; the step is a sibling of `editable_run`; the attributes to copy. Its eye-side rule uses the same geometry as the body-frame check (heading from the swim-bladder centroid to the eye midpoint), so the two should disagree only where its rule fell back to the body centroid because no swim bladder was returned, and those rows are skipped first because `swim_bladder` is invalid. Its dry run will count rows with all four components valid, rows per invalid component, and rows where the fallback was used.
 - 2026-12-21: question 1 answered by the user in the `palette-training-data` session (words quoted under "The command"). Read against `main`: `derive_canonical_subject_shape_body_frame` already computes exactly that frame from the three component centroids.
 - 2026-12-21: drafted on the user's request in the `palette-training-data` session. `full-pipeline-runner` agreed the split: it reports how the full pipeline derives tails from masks; this design covers the training-store step. `sam3-finetune` owns SAM 3 mask seeding and its chain definition.
