@@ -9585,3 +9585,33 @@ class RegistryMigrationMixin:
         if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
             for _, statement in VIEW_SQL:
                 self.conn.execute(statement)
+
+    def _migration_087_keypoint_quality_skeleton(self) -> None:
+        """Skeleton identity on keypoint quality rows, and a by-skeleton view.
+
+        Adds nullable ``skeleton_id`` and ``keypoint_count`` to
+        ``keypoint_quality`` and the view
+        ``keypoint_quality_current_by_skeleton``: one current run per
+        (dataset, keypoint method, skeleton)
+        (:mod:`fisheye.registry.keypoint_quality_skeleton` owns the SQL).
+        Existing rows stay NULL until their dataset's quality rows are next
+        refreshed. ``keypoint_quality_current`` is not touched, so code older
+        than this migration reads the same rows as before. The new view reads
+        ``keypoint_performance_latest``; a later migration that redefines it
+        must recreate this view after it. Additive: two nullable columns and
+        one new view.
+        """
+
+        from .keypoint_quality_skeleton import (
+            BY_SKELETON_VIEW,
+            BY_SKELETON_VIEW_SQL,
+            KEYPOINT_QUALITY_SKELETON_COLUMNS,
+            VIEW_DEPENDENCIES,
+        )
+
+        if not self._table_exists("keypoint_quality"):
+            return
+        self._ensure_columns("keypoint_quality", KEYPOINT_QUALITY_SKELETON_COLUMNS)
+        self.conn.execute(f"DROP VIEW IF EXISTS {BY_SKELETON_VIEW};")
+        if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
+            self.conn.execute(BY_SKELETON_VIEW_SQL)

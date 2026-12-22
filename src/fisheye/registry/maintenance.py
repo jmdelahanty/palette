@@ -28,6 +28,7 @@ from .extractors.masks import (
     _extract_subject_mask_performance_rows,
 )
 from .extractors.quality import _extract_detect_quality_rows, _extract_keypoint_quality_rows
+from .keypoint_quality_skeleton import set_keypoint_quality_skeletons
 from .recording_identity_authority import recording_directory_for_source_target
 from .refined_step_selection import (
     describe_refined_keypoint_snapshot_selection as _describe_refined_keypoint_snapshot_selection,
@@ -2549,6 +2550,8 @@ def _quality_row_signature(row: Dict[str, object]) -> tuple[object, ...]:
         row.get("raw_keypoints_success_rate"),
         row.get("raw_keypoints_successful"),
         row.get("zarr_mtime_ns"),
+        row.get("skeleton_id"),
+        row.get("keypoint_count"),
     )
 
 
@@ -2873,6 +2876,8 @@ def _backfill_keypoint_quality(
                     quality_updated_utc=extracted.get("quality_updated_utc"),
                     zarr_mtime_ns=extracted.get("zarr_mtime_ns"),
                 )
+            set_keypoint_quality_skeletons(registry.conn, dataset_id, extracted_rows)
+            registry.conn.commit()
 
     return summary
 
