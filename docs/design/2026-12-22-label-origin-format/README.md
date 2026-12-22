@@ -1,36 +1,56 @@
 # Label origin in merged training sets
 
-- **Status:** draft. Nothing here is built. The user asked for the design on 2026-12-21 ("Yes please"); the open questions at the end are his.
+- **Status:** draft, second revision. Nothing here is built. The user asked for the design on 2026-12-21 ("Yes please"); the open questions at the end are his.
 - **Owner:** training-data-export session (for the user); last reviewed 2026-12-22.
 - **Requested by:** the user, after tailcycle-net and the decision-model work both asked which labels in a training set a person made, which a model made, and which nobody looked at.
+- **Reviewed by:** tailcycle-net and palette-training-data, both on 2026-12-22. Their findings are in the decision log.
 - **Builds on:**
   - [2026-12-09 one keypoint labelling workflow](../2026-12-09-one-keypoint-labelling-workflow/README.md), sections 10 and 11.
   - `fisheye.shared.keypoint_origin` (PR #573, #602): the per-run keypoint origin codes.
   - `fisheye.shared.refined_detect_curation`: `REFINED_SOURCE_KIND_CODE_MAP` and `manual_edit_flags` for boxes.
+  - `docs/subject_mask_training_artifact_contract.md`: `label_origin_codes` in merged mask sets.
+- **Related drafts:** #617 (keypoint seeds derived from masks) and the SAM 3 seed design. Both raise the same question as open question 1 here.
 - **Supersedes:** nothing.
 - **Does not block:** the first TailCycleNet retrain. It reads per-recording training Zarrs through its own converter, where the per-run origin arrays already exist.
 
 ## Decision asked for
 
-Merged training sets gain one optional block, the same shape for keypoints, boxes and mask components, that says for every label where its value came from and whether a person changed it. It is written only under a new version of each merged-set contract. Existing sets are not rewritten, and a set without the block means "origin unknown", never "made by a person".
+Every merged training set says, for every label, where its value came from and whether a person changed it, under three rules:
+
+1. the codes come from a declared codebook and are never invented at export;
+2. "not recorded" is its own value, never "made by a person" and never "made by a model";
+3. a set is exported again to gain or correct origin; existing sets are not rewritten.
+
+The three label kinds do not start from the same place, so the work differs:
+
+| Label kind | Merged sets today | What this design changes |
+|---|---|---|
+| Keypoints | No origin at all | Add two arrays, under a new contract version. |
+| Boxes | Origin and edit flag present, but invented when the source has none | Stop inventing. No new arrays. |
+| Mask components | An origin field with its own codebook, always written as `auto` | Make the existing field truthful. No second field. |
 
 ## What exists today (main 8f08f6ba3)
 
-### Per-run stores already record origin
+### Per-run stores
 
 | Label kind | Where | Arrays | Codes |
 |---|---|---|---|
-| Keypoints (19-point and TailCycleNet candidate runs) | `refined_keypoints_runs/<run>` | `keypoint_origin` (rows × points), `keypoint_manual_edit` (rows × points) | `fisheye.shared.keypoint_origin`: missing 0, recovered_head 1, mask_derived 2, manual 3, existing_keypoint 4, model_prediction 5, manual_not_visible 6. Each run declares the codes it uses in `keypoint_origin_codes`. |
+| Keypoints (19-point and TailCycleNet candidate runs) | `refined_keypoints_runs/<run>` | `keypoint_origin`, `keypoint_manual_edit` (rows × points) | `fisheye.shared.keypoint_origin`: missing 0, recovered_head 1, mask_derived 2, manual 3, existing_keypoint 4, model_prediction 5, manual_not_visible 6. Each run declares the codes it uses in `keypoint_origin_codes`. |
 | Boxes | `refined_detect_runs/<run>/instances` | `source_kind_codes`, `manual_edit_flags` (one per box) | `REFINED_SOURCE_KIND_CODE_MAP`: none 0, raw_detect 1, interpolated 2, manual 3. |
-| Mask components | `refined_subject_masks_runs/<run>` | per-component review status in `component_review_statuses` | I have not checked what the mask stores record per row and component about edits. See open question 3. |
+| Mask components | `refined_subject_masks_runs/<run>` | `edit_applied` (rows × components, bool) | No per-label origin code. Review is per component per run, in `component_review_statuses`. |
 
-The 5-point and 10-point keypoint runs have neither keypoint array. Their origin is not recorded anywhere.
+Cautions:
 
-### Merged sets drop it
+- The 5-point and 10-point keypoint runs have neither keypoint array. Their origin is not recorded anywhere.
+- `edit_applied` is classed as `draft_edit_state_not_scientific_measurement` by the mask coordinate publication (`refined_subject_mask_coordinate_publication.py:3635`). Nobody has checked that the web editor's Apply sets it on every row it changes.
+- No store keeps a mask's pixels from before an edit.
 
-- The merged pose exporter (`fisheye.utils.export_keypoint_training_zarr`) writes no `keypoint_origin` and no `keypoint_manual_edit`. A text search of the module finds neither name. It records, per source Zarr, where rows came from (`source_kind`, source paths, binding JSON). It holds no per-point visibility: for materialized sources it admits only rows where every point has visibility 2 (`row_gate_policy: all_keypoints_visibility_2`), so a row with a hidden point is left out today.
-- The merged detect exporter reads `source_kind_codes` and `manual_edit_flags` to validate its inputs (`export_detect_training_zarr.py:780-822`). I have not checked whether it copies them into the merged set.
-- `fisheye.utils.list_reviewed_keypoint_training_rows` (PR #616) is not a merged set, but it already lists per-point `origin_code`, `origin` and `manual_edit` for approved rows. This design uses the same three names.
+### Merged sets
+
+- **Pose** (`fisheye.utils.export_keypoint_training_zarr`): writes no `keypoint_origin` and no `keypoint_manual_edit`. It records, per source Zarr, where rows came from (`source_kind`, source paths, binding JSON). It holds no per-point visibility: for materialized sources it admits only rows where every point has visibility 2 (`row_gate_policy: all_keypoints_visibility_2`), so a row with a hidden point is left out today.
+- **Detect** (`fisheye.utils.export_detect_training_zarr`): the merged refined detect run already holds `source_kind_codes` and `manual_edit_flags` (written at lines 2444-2453). When a source lacks them the exporter fills them in: kind is `manual` if the source's `detection_source_type` is manual, otherwise `raw_detect`, and the edit flag is "kind is manual" (lines 1220-1230). That is an invented origin. Interpolated rows are refused.
+- **Subject masks** (`fisheye.utils.export_subject_mask_training_zarr`): `source_index/label_origin_codes`, rows × components, with the codebook unknown 0, auto 1, manual_review 2, manual_training 3, interpolated 4, synthetic 5. It is required and validated. The exporter writes `auto` for every valid row and component whatever was edited or reviewed (line 973), so the field carries no information today.
+- `fisheye.utils.list_reviewed_keypoint_training_rows` (PR #616) is not a merged set, but it already lists per-point `origin_code`, `origin` and `manual_edit` for approved rows.
 
 ### Origin is not review
 
@@ -43,7 +63,7 @@ Settled on 2026-12-19 and kept here:
 
 ### What consumers asked for
 
-- **TailCycleNet** weights label sources differently in training, and maps `manual_not_visible` to its status `missing` and a never-placed point to no row at all.
+- **TailCycleNet** weights label sources differently in training. It maps `manual_not_visible` to its status `missing`, and a never-placed point to no row at all.
 - **Decision-model**, per row, per point for keypoints, per component for masks:
   1. the producing model run and its digest;
   2. the value before a person touched it, or a pointer to it;
@@ -53,7 +73,7 @@ Settled on 2026-12-19 and kept here:
 
 ### What cannot be answered from stored data today
 
-These were found in earlier sessions and not re-checked for this document:
+Found in earlier sessions and not re-checked for this document:
 
 - In-place keypoint edits keep no before-values, only that an edit happened.
 - Box saves are last-write-wins.
@@ -63,79 +83,105 @@ These were found in earlier sessions and not re-checked for this document:
 
 ## Design
 
-### 1. One block, three label kinds
+### 1. Keypoints: two new arrays in merged pose sets
 
-Each merged set may hold a group `label_origin` with:
+Under a new version of the storage declaration `palette.merged_keypoint_training` (readers already branch on its version, `export_keypoint_training_zarr.py:4138`):
 
-| Item | Shape | Meaning |
+| Array | Shape | Meaning |
 |---|---|---|
-| `origin_code` | one value per label: rows × points for keypoints, one per box, rows × components for masks; `int8` | Where the stored value came from, as a code from the declared codebook. `-1` means the source run recorded no origin. |
-| `edited_by_person` | same shape; `bool` | A person changed this label after it was first produced. False where `origin_code` is `-1`. |
-| attribute `origin_codebook` | name → code | Exactly the codes that appear, taken from the label kind's shared codebook. |
-| attribute `schema` | | `palette.training.label_origin`, version 1, and the label kind. |
+| `keypoint_origin` | rows × points, `int8` | The per-run code, unchanged. `-1` where the source run has no origin arrays. |
+| `keypoint_manual_edit` | rows × points, `bool` | A person changed the point. Not meaningful where `keypoint_origin` is `-1`. |
 
-Rules:
+- The names are the per-run names. They are deliberately not called `label_origin`, which the mask contract already uses.
+- The set's `keypoint_origin_codes` attribute is the union of its sources' codebooks. The exporter refuses a value its run did not declare, as the listing tool does.
+- All or nothing per set: every row has the arrays, or the set is on the old version.
+- Under the old version the exporter's output stays byte-identical. That preservation test is written first.
+- Row admission does not change. `manual_not_visible` and `missing` cannot appear in a set built from materialized sources until that row gate changes (open question 4).
 
-- **The codes are the per-run codes, unchanged.** Keypoints use `fisheye.shared.keypoint_origin`; boxes use `REFINED_SOURCE_KIND_CODE_MAP`. A merged set never renumbers. Its codebook is the union of its sources' codebooks, and the exporter refuses a source value that its run did not declare (the listing tool already does this).
-- **`-1` is not a shared code.** It exists only in merged sets, for rows from a run that has no origin arrays. The shared `missing` (0) keeps its meaning: the point was never placed.
-- **All or nothing per set.** A set either carries the block for every row or does not carry it. A reader that finds no block treats every label's origin as unknown.
-- **Row admission does not change.** The block describes the rows a set already admits. For materialized sources the merged pose set admits only rows whose points are all visible, so `manual_not_visible` and `missing` cannot appear there until that row gate changes (open question 4). The codes are still carried in the codebook rules above, so nothing needs renumbering when it does.
+### 2. Boxes: stop inventing origin
 
-### 2. Facts about a run are stored once per source run, not per label
+Merged detect sets keep their two arrays and their names. The change is to the fill-in for sources that lack them. It is an enforcement correction, separate from the additive keypoint work, and it needs the user's answer (open question 5) because the box code table has no "not recorded" value today: `none` (0) already means a frame with no box (`refined_detect_curation.py:2108`).
 
-The merged pose set already has a source index (one entry per source Zarr). It gains, per source run:
+### 3. Mask components: make the existing field truthful
+
+`source_index/label_origin_codes` stays the one origin field for masks; no second group is added. Its codes cannot be "the per-run codes, unchanged", because mask runs have no per-label code. The value is derived at export, and the derivation rule is the design work:
+
+- from `edit_applied` and the run's seed provenance, once it is confirmed that `edit_applied` is set on every edited row;
+- settled together with the SAM 3 seed design, which adds a per-row, per-component `seed_valid` for the same gap, and with #617;
+- until then the exporter should write `unknown` (0) instead of `auto`, because `auto` is a claim it cannot support. That is also an enforcement correction and is part of open question 3.
+
+### 4. How a reader tells "unknown" apart
+
+| Value | Where | Meaning |
+|---|---|---|
+| `-1` in `keypoint_origin` | merged pose sets only | The source run recorded no origin for this point. |
+| `0` (`missing`) in `keypoint_origin` | per-run stores and merged pose sets | Origin is known: nobody placed the point. |
+| `0` (`unknown`) in `label_origin_codes` | merged mask sets | Origin of this component is not known. |
+| no arrays at all | a merged pose set on the old contract version | Nothing is known about any point. |
+
+A reader must not read `keypoint_manual_edit` where `keypoint_origin` is `-1`.
+
+### 5. Facts about a run are stored once per source run
+
+Each merged set's source index gains one entry per (source Zarr, run), because one per-recording store can hold several refined runs of one kind (for example body masks in one run, eyes and swim bladder in another).
 
 | Field | From |
 |---|---|
-| refined run name, skeleton, keypoint count | the run |
-| review state, method, intended use, reviewer, review time | the run's `keypoint_review_status` |
-| pointer to the values before a person edited | `source_seed_run`, `source_keypoints_run` or `source_model_prediction`, whichever the run declares; absent otherwise |
-| the imported prediction run and its manifest digests | the run's `source_model_prediction`, for runs whose codebook includes `model_prediction`. The model is named by that prediction run, not copied here. |
+| refined run name; skeleton and keypoint count for keypoints | the run |
+| review state, method, intended use, reviewer, review time | the run's review status; per component for masks |
+| pointer to the values before a person edited | whichever the run declares of `source_seed_run`, `source_keypoints_run`, `source_model_prediction`; absent otherwise. Draft #617 proposes a fourth kind, `source_mask_derivation`; possible, not settled. |
+| the imported prediction run and its manifest digests | the run's `source_model_prediction`. The model is named by that prediction run, not copied here. |
 
-This answers decision-model items 1, 2 (as a pointer), 3 and 5. The pointer is honest about its limit: where edits were made in place and the seed run was later changed or removed, the before-value is gone, and the field says so by being absent.
+- Merged mask export first combines split runs into one (`assemble_refined_subject_masks`). The entry must point through the assembled run to the runs people reviewed, or the reviewer and time are lost.
+- The pointer is honest about its limit: where edits were made in place and the seed was later changed or removed, the before-value is gone, and the field is absent.
 
-### 3. "Inspected" is left out of version 1
+This answers decision-model items 1, 2 (as a pointer), 3 and 5.
 
-No store records that a person looked at a row without changing it. Version 1 does not carry the flag, and no exporter may derive one (for example from "the run is approved"). If the editor starts recording row views, version 2 adds `inspected_by_person` with the same shape.
+### 6. "Inspected" is left out
 
-### 4. New contract versions, old sets untouched
+No store records that a person looked at a row without changing it. No exporter may derive such a flag, for example from "the run is approved". One risk to state plainly: merged mask export takes every row of an approved run and has no per-row review, so on a store where only some rows were checked, consumers will be tempted to read "edited" as "inspected". It does not mean that.
 
-- Each merged-set contract that adopts the block gets a new version. For pose that is the storage declaration `palette.merged_keypoint_training`, which readers already branch on (`export_keypoint_training_zarr.py:4138`).
-- Under the old version the exporter's output must stay byte-identical. That is the preservation test, written first.
-- No backfill of existing sets. A set that needs origin is exported again.
+### 7. Who does what
 
-### 5. Who does what
-
-- This session: the shared module (schema constants, codebook union, validation) and the merged pose exporter.
-- palette-training-data: adopts the block in its builders and reviews the format before it is fixed.
-- palette-labeling: keeps writing the per-run arrays the editor already writes; nothing new until "inspected" is decided.
-- tailcycle-net: its converter reads per-run arrays today and can read the block when it consumes a merged set.
+- This session: the keypoint arrays in the merged pose exporter, and the source-index entries.
+- palette-training-data: its builders write per-recording stores, not merged sets. Its part is that every run they create has its origin arrays and declared codebook from creation, so new stores never produce `-1`.
+- palette-labeling: keeps writing the per-run arrays the editor already writes.
+- Mask origin rule: decided with the SAM 3 seed design and #617, not here alone.
+- tailcycle-net: its converter reads per-run arrays, and is unaffected until it chooses to read a merged set.
 
 ## Change classification
 
-Schema change to merged training sets, additive and versioned. Must stay identical: every array and attribute of a set exported under the current contract version; the per-run origin arrays and codebooks; row selection.
+- Keypoints: additive, versioned schema change. Must stay identical: every array and attribute of a set exported under the current contract version; the per-run arrays and codebooks; row selection.
+- Boxes and masks: enforcement corrections to values that are written today (an invented kind; `auto` for everything). Each is its own change with its own tests, and neither is started without the user's answer.
 
 ## Sequence, one PR each
 
-1. `fisheye.shared.label_origin`: schema id and version, codebook union, validators, tests.
-2. Merged pose exporter writes the block under a new contract version; old version byte-identical; refusals tested (undeclared code, missing arrays on a run that declares a codebook).
-3. Merged detect exporter, after checking what it copies today.
-4. Mask components, after open question 3.
-5. Readers and the data card report origin counts.
+1. Merged pose exporter: the two arrays under a new contract version; old version byte-identical; refusals tested.
+2. Source-index entries per (source Zarr, run) for pose.
+3. Boxes, after open question 5.
+4. Masks, after open question 3 and the two related designs.
+5. Readers and the data cards report origin counts.
 
 ## Open questions
 
-1. **Untouched model predictions on an approved row.** By the 2026-12-19 rule they count as reviewed, like untouched mask-derived points, and would be exported as labels with origin `model_prediction`. Is that what you want for TailCycleNet candidates, or should an approved row export only the points a person placed or changed?
-   - tailcycle-net's reading (2026-12-22, against `annotation_format.md` at 6f39088): TailCycleNet declares who made the labels once per session (`labels = "annotated" | "tracked"`), not per point, and says a session that is both should be split. If untouched predictions export as labels, its converter must do one of:
+1. **Untouched machine-made labels on an approved row.** By the 2026-12-19 rule they count as reviewed and would be exported as labels with their machine origin. Is that what you want, or should an approved row export only what a person placed or changed? Draft #617 asks the same about untouched mask-derived points; one answer should cover both.
+   - tailcycle-net's reading (against `annotation_format.md` at 6f39088): TailCycleNet declares who made the labels once per session (`labels = "annotated" | "tracked"`), not per point, and says a session that is both should be split. If untouched predictions export as labels, its converter must do one of:
      - (a) drop untouched `model_prediction` points and keep `manual` and `manual_not_visible`, leaving mask-derived and the other historical origins as they are;
      - (b) call the whole session "annotated", which lets machine points in under a human label;
      - (c) split each row's points into a "tracked" session and an "annotated" session over the same pixels, which duplicates the groups.
-   - For TailCycleNet candidates, its own predictions fed back as "annotated" targets teach it nothing new. tailcycle-net is putting the choice to the user. `origin_code` serves any of the three.
-2. **"Inspected".** Should the editor start recording that a person viewed a row, so a later version can carry the flag? It is new work in the labeling servers.
-3. **Mask components.** Which origins matter for a mask component (model output, a person's edit, copied from another frame)? There is no shared codebook for masks yet.
-4. **Rows with a hidden point.** Merged pose sets leave them out today. TailCycleNet wants "a person marked it hidden" as a label. Should a new pose contract version admit such rows with per-point visibility, or do those labels only ever travel through the per-recording converter? tailcycle-net confirmed its converter takes the per-recording route, so this question matters only for other consumers of merged pose sets.
+   - For TailCycleNet candidates, its own predictions fed back as "annotated" targets teach it nothing new. tailcycle-net is putting the choice to the user.
+2. **"Inspected".** Should the editor start recording that a person viewed a row? It is new work in the labeling servers.
+3. **Mask components.** Until a derivation rule is agreed, should merged mask sets say `unknown` instead of `auto` for every component? And is "a person edited this component on this row" enough to call it `manual_review`, given the cautions about `edit_applied` above?
+4. **Rows with a hidden point.** Merged pose sets leave them out today. Should a new pose contract version admit such rows with per-point visibility? tailcycle-net's converter takes the per-recording route, so this matters only for other consumers of merged pose sets.
+5. **Boxes with no recorded origin.** Today the merged detect exporter labels them `raw_detect` or `manual` from the source's type. Should it refuse such a source, or record "not recorded" with a new code?
 
 ## Decision log
 
+- 2026-12-22: second revision after palette-training-data's review, each point checked in the code:
+  - merged detect sets already carry `source_kind_codes` and `manual_edit_flags`, and invent them for sources that lack them;
+  - merged mask sets already have `source_index/label_origin_codes` with its own codebook, always `auto`;
+  - mask runs record `edit_applied` per row and component and no origin code.
+  - So the first revision's single new `label_origin` block for all three kinds is withdrawn: it would have duplicated the detect arrays and given mask sets two fields of one name. The design is now one set of rules with a different change per label kind.
+  - Also from that review: source-index entries per (source Zarr, run); the assembled-mask-run pointer; the "unknown" table; palette-training-data's role reworded.
 - 2026-12-22: tailcycle-net read the draft against its annotation format: nothing contradicts it (code 6 maps to its `missing`, code 0 to no row, `-1` to unknown). Its per-session label source is recorded under open question 1.
-- 2026-12-22: opened as a draft. Chosen without asking, because they follow from earlier decisions: codes are never renumbered; `-1` marks "origin not recorded" in merged sets only; all or nothing per set; no backfill; "inspected" is not derived.
+- 2026-12-22: opened as a draft. Chosen without asking, because they follow from earlier decisions: codes are never renumbered; `-1` marks "origin not recorded" in merged pose sets only; all or nothing per set; no backfill; "inspected" is not derived.
