@@ -1,16 +1,20 @@
 """Preservation goldens for an ungated eye_angle_analysis.v7 run.
 
-Captured at 2de97455e (draft PR #611 merged with the mask-quality branch
-#604, unmodified source) before the opt-in eye-mask quality gate touched any
-v7 code path, so that adding the gate provably leaves every ungated v7
-surface byte-identical:
+Captured from #611's head bbe40d046 WITHOUT the opt-in eye-mask quality gate
+(a scratch ``git archive`` export of that commit, with this file added), so
+the gate branch's ungated v7 path is checked against an independent
+reference:
 
 * the direct ``run()`` output arrays (numeric golden, machine independent)
   and every identity-bearing run attribute, with both execution backends;
 * the staged-input receipt (schema version 3) and its source-contract digest;
 * the materializer plan payload and the staged-input receipt sealed in it.
 
-The fixture is the v7 fixture of ``test_eye_angle_method_v7``.
+Recaptured from the first capture (2de97455e) after #611's v7-only identity
+changes 3c0ee2fb6 (moment-equivalent ellipse descriptor) and fe5f0a395
+(moment-equivalent v7 array-schema text); every array is byte-identical
+between the two captures.  The fixture is the v7 fixture of
+``test_eye_angle_method_v7``.
 """
 
 from __future__ import annotations
@@ -43,21 +47,21 @@ _V7_CONTRACT_ATTRS = (
 )
 
 # Raw-bytes digest over the stored golden arrays plus the live contract attrs;
-# captured at 2de97455e.
-V7_RUN_GOLDEN = "9ec3e02a47ed9856017ffdb9df0ae9889df53e14f4a07c8138b8001c9b0ee857"
-V7_RUN_NUMERIC_GOLDEN = "eye_angle_v7_run_2de97455e"
+# captured at bbe40d046.
+V7_RUN_GOLDEN = "3669485349bcde4c301e66066e235824c2f4037a52e3ca437d1ea2801f8fe542"
+V7_RUN_NUMERIC_GOLDEN = "eye_angle_v7_run_bbe40d046"
 
 # (record_sha256, source_contract_sha256) of the v3 receipt (11 rows, 3-row
-# chunks), captured at 2de97455e.
+# chunks), captured at bbe40d046.
 V3_RECEIPT_GOLDEN = (
-    "2ea71177669553cfe2107dd850e3684ba33ba888396fa2baa8b4ae0231529858",
-    "2f0075d0268b311a92734dc693aba2f71ed358b8ed8bb62df096426aa4f4d505",
+    "6eab1f612828474f1f5138f003e381dc96b7aa646ef54858d7fa325407d72572",
+    "e4bdcde2b5f04d5907e2df7ba2ebac2cfde040761dab5b5fa40ae67d733017c8",
 )
 
 # The v7 materializer plan (``tv7._plan``), normalized like the v6 plan
-# golden, and its staged-input receipt digest; captured at 2de97455e.
-V7_PLAN_PAYLOAD_GOLDEN = "50d9bb2de20b8472997da3df78a3bb53e42a936fae7938f3a3c8276ea19796ce"
-V7_PLAN_RECEIPT_GOLDEN = "2ea71177669553cfe2107dd850e3684ba33ba888396fa2baa8b4ae0231529858"
+# golden, and its staged-input receipt digest; captured at bbe40d046.
+V7_PLAN_PAYLOAD_GOLDEN = "84b02c0c669ecc814062816fe925df0cea3c598e183fe763d8358264160b1f5d"
+V7_PLAN_RECEIPT_GOLDEN = "6eab1f612828474f1f5138f003e381dc96b7aa646ef54858d7fa325407d72572"
 
 
 @pytest.fixture(autouse=True)

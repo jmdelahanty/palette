@@ -675,6 +675,21 @@ def test_gated_v7_direct_run(tmp_path, monkeypatch, backend) -> None:
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
     assert attrs["method_version"] == V7
     assert set(attrs["eye_angle_source_contracts"]) >= {"ellipse_source", "mask_quality"}
+    # A gated v7 run carries the current (moment-equivalent) v7 array-schema
+    # text and eye-geometry descriptor, exactly as the ungated v7 run does.
+    schema = {entry["path"]: entry for entry in attrs["eye_angle_array_schema"]["arrays"]}
+    plain_schema = {
+        entry["path"]: entry for entry in dict(plain.attrs)["eye_angle_array_schema"]["arrays"]
+    }
+    for path in ("support/ellipse_major", "support/ellipse_minor", "support/ellipse_ratio"):
+        assert "moment-equivalent" in schema[path]["fill_semantics"], path
+        assert not schema[path]["fill_semantics"].startswith("finite positive fitted"), path
+        assert schema[path] == plain_schema[path], path
+    assert attrs["eye_angle_array_schema"] == dict(plain.attrs)["eye_angle_array_schema"]
+    assert (
+        attrs["eye_angle_source_contracts"]["ellipse_source"]
+        == dict(plain.attrs)["eye_angle_source_contracts"]["ellipse_source"]
+    )
     compared = attrs["eye_angle_source_contracts"]["mask_quality"]["refined_binding"][
         "compared_with"
     ]
