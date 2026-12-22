@@ -149,3 +149,78 @@ def test_historical_comparison_reports_split_leakage_and_mixed_frame_domains(
     assert result["split"]["source_overlap_count"] == 2
     assert result["split"]["source_overlap_fraction"] == 1.0
     assert result["split"]["leakage_safe"] is False
+
+
+def _census_registry(path: Path, *, by_skeleton: bool) -> None:
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE datasets (dataset_id TEXT, recording_id TEXT, zarr_path TEXT);
+        CREATE TABLE quality (
+            dataset_id TEXT, refined_run TEXT, source_keypoint_run TEXT,
+            keypoint_method TEXT, review_state TEXT, review_intended_use TEXT,
+            review_method TEXT, review_reviewer TEXT, review_policy_id TEXT,
+            review_policy_version INTEGER, review_timestamp_utc TEXT,
+            usable_keypoints INTEGER, total_keypoints INTEGER, skeleton_id TEXT,
+            current_before_087 INTEGER
+        );
+        """)
+    # (dataset, run, method, state, skeleton, visible in the pre-087 view)
+    quality = [
+        ("both", "both_five", "yolo_pose", "approved", "skel_five", 0),
+        ("both", "both_ten", "yolo_pose", "approved", "skel_ten", 1),
+        ("only_ten", "ten_only", "yolo_pose", "approved", "skel_ten", 1),
+        ("unfilled", "unfilled_run", "yolo_pose", "approved", None, 1),
+        ("pending", "pending_five", "yolo_pose", "needs_review", "skel_five", 1),
+    ]
+    for dataset_id, run, method, state, skeleton, current in quality:
+        connection.execute(
+            "INSERT INTO quality VALUES (?, ?, 'kp_001', ?, ?, 'training', NULL, NULL, NULL, NULL, NULL, 3, 4, ?, ?);",
+            (dataset_id, run, method, state, skeleton, current),
+        )
+    for dataset_id in ("both", "only_ten", "unfilled", "pending"):
+        connection.execute(
+            "INSERT INTO datasets VALUES (?, ?, ?);",
+            (dataset_id, f"rec_{dataset_id}", f"/data/{dataset_id}.zarr"),
+        )
+    columns = (
+        "dataset_id, refined_run, source_keypoint_run, keypoint_method, review_state, "
+        "review_intended_use, review_method, review_reviewer, review_policy_id, "
+        "review_policy_version, review_timestamp_utc, usable_keypoints, total_keypoints"
+    )
+    if by_skeleton:
+        connection.execute(
+            f"CREATE VIEW keypoint_quality_current_by_skeleton AS SELECT {columns}, skeleton_id FROM quality;"
+        )
+    connection.execute(
+        f"CREATE VIEW keypoint_quality_current AS SELECT {columns} FROM quality WHERE current_before_087 = 1;"
+    )
+    connection.commit()
+    connection.close()
+
+
+def test_reviewed_rows_keep_the_target_skeleton_when_a_dataset_has_two(tmp_path: Path) -> None:
+    registry_path = tmp_path / "registry.sqlite"
+    _census_registry(registry_path, by_skeleton=True)
+    connection = census._readonly_connection(registry_path)  # noqa: SLF001
+    try:
+        rows = census._query_reviewed_rows(connection, skeleton_id="skel_five")  # noqa: SLF001
+    finally:
+        connection.close()
+    # "both" gives its five-point run only; a dataset with no five-point run
+    # still gives its row, to be reported as excluded; unapproved rows never.
+    assert [row["refined_run"] for row in rows] == ["both_five", "ten_only", "unfilled_run"]
+    assert all("skeleton_id" not in row for row in rows)
+    assert rows[0]["usable_keypoints"] == 3 and rows[0]["zarr_path"] == "/data/both.zarr"
+
+
+def test_reviewed_rows_read_a_registry_older_than_migration_087(tmp_path: Path) -> None:
+    registry_path = tmp_path / "registry.sqlite"
+    _census_registry(registry_path, by_skeleton=False)
+    connection = census._readonly_connection(registry_path)  # noqa: SLF001
+    try:
+        rows = census._query_reviewed_rows(connection, skeleton_id="skel_five")  # noqa: SLF001
+    finally:
+        connection.close()
+    assert [row["refined_run"] for row in rows] == ["both_ten", "ten_only", "unfilled_run"]

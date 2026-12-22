@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import numpy as np
 
 from fisheye.registry.db import RegistryPaths
+from fisheye.registry.keypoint_quality_skeleton import BY_SKELETON_VIEW
 from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.training_leakage_groups import resolve_training_leakage_group
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
@@ -136,8 +137,29 @@ def _performance_contract(
     return dict(row) if row is not None else {}
 
 
-def _query_reviewed_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
-    return list(connection.execute("""
+def _query_reviewed_rows(
+    connection: sqlite3.Connection, *, skeleton_id: str
+) -> list[dict[str, Any]]:
+    """Approved-for-training current runs, one skeleton per dataset.
+
+    A registry at migration 087 or later is read through the by-skeleton view
+    (one current run per dataset, method and skeleton). A dataset with a
+    current run of ``skeleton_id`` contributes only its rows of that skeleton;
+    any other dataset contributes its rows unchanged, so a run of another
+    skeleton is still reported as excluded. An older registry has no such
+    view and is read as before.
+    """
+
+    by_skeleton = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?;",
+            (BY_SKELETON_VIEW,),
+        ).fetchone()
+        is not None
+    )
+    rows = [
+        dict(row)
+        for row in connection.execute(f"""
             SELECT
                 q.dataset_id,
                 d.recording_id,
@@ -153,13 +175,26 @@ def _query_reviewed_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
                 q.review_policy_version,
                 q.review_timestamp_utc,
                 q.usable_keypoints,
-                q.total_keypoints
-            FROM keypoint_quality_current q
+                q.total_keypoints,
+                {"q.skeleton_id" if by_skeleton else "NULL"} AS skeleton_id
+            FROM {BY_SKELETON_VIEW if by_skeleton else "keypoint_quality_current"} q
             JOIN datasets d ON d.dataset_id = q.dataset_id
             WHERE q.review_state = 'approved'
               AND q.review_intended_use = 'training'
-            ORDER BY d.recording_id, q.dataset_id
-            """))
+            ORDER BY d.recording_id, q.dataset_id, q.keypoint_method, q.refined_run
+            """)
+    ]
+    has_target = {
+        str(row["dataset_id"]) for row in rows if row["skeleton_id"] == skeleton_id
+    }
+    selected = [
+        row
+        for row in rows
+        if str(row["dataset_id"]) not in has_target or row["skeleton_id"] == skeleton_id
+    ]
+    for row in selected:
+        del row["skeleton_id"]
+    return selected
 
 
 def _reviewed_artifact_row(path: Path) -> dict[str, Any]:
@@ -721,7 +756,7 @@ def build_census(
         internals: dict[str, dict[str, np.ndarray]] = {}
         excluded: list[dict[str, Any]] = []
         rows: list[Mapping[str, Any]] = []
-        for row in _query_reviewed_rows(connection):
+        for row in _query_reviewed_rows(connection, skeleton_id=skeleton_id):
             value = dict(row)
             value["source_origin"] = "registry_approved"
             rows.append(value)
