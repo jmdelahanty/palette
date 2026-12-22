@@ -225,6 +225,21 @@ class EyeAngleMaterializationPlan:
     # eye-geometry run produced from a dirty tree.  Serialized only when True,
     # so default plans keep their bytes.
     allow_dirty_eye_geometry_producer: bool = False
+    # Opt-in eye-mask quality gate (v6/v7 only): the exact
+    # subject_mask_quality_runs/<run> whose eye verdicts gate the angles.
+    # Serialized only when set, so ungated plans keep their bytes.
+    mask_quality_run: str | None = None
+    # Gated runs whose quality run lives in a separate store (for example a
+    # standalone quality publication below a shadow root): the store's
+    # resolved absolute path and the exact files staged from it (relative to
+    # that store, never the recording).  Serialized only when set.
+    mask_quality_store: Path | None = None
+    mask_quality_physical_files: tuple[PhysicalFile, ...] = ()
+    mask_quality_metadata_sha256: str | None = None
+
+    @property
+    def mask_quality_files_manifest_path(self) -> Path:
+        return self.scratch_root / "mask-quality-store-files.txt"
 
     @property
     def files_manifest_path(self) -> Path:
@@ -321,6 +336,10 @@ class EyeAngleMaterializationPlan:
             payload["eye_geometry_run"] = self.eye_geometry_run
         if self.allow_dirty_eye_geometry_producer:
             payload["allow_dirty_eye_geometry_producer"] = True
+        if self.mask_quality_run is not None:
+            payload["mask_quality_run"] = self.mask_quality_run
+        if self.mask_quality_store is not None:
+            payload["mask_quality_store"] = _mask_quality_store_payload(self)
         return json_attr_safe(payload)
 
     def to_receipt_payload(self) -> dict[str, Any]:
@@ -446,6 +465,34 @@ class EyeAngleMaterializationPlan:
                 )
             allow_dirty_eye_geometry_producer = True
             expected_fields = expected_fields | {"allow_dirty_eye_geometry_producer"}
+        mask_quality_run = None
+        if "mask_quality_run" in payload:
+            # Serialized only when the gate was requested, and only for v6/v7.
+            raw_quality_run = payload["mask_quality_run"]
+            if (
+                eye_angle_method_version
+                not in eye_writer.EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+                or type(raw_quality_run) is not str
+                or eye_writer.exact_subject_mask_quality_run_name(raw_quality_run)
+                != raw_quality_run
+            ):
+                raise ValueError(
+                    "Eye-angle plan mask_quality_run is not one exact v6/v7 quality run."
+                )
+            mask_quality_run = raw_quality_run
+            expected_fields = expected_fields | {"mask_quality_run"}
+        mask_quality_store = None
+        mask_quality_files: tuple[PhysicalFile, ...] = ()
+        mask_quality_metadata = None
+        if "mask_quality_store" in payload:
+            if mask_quality_run is None:
+                raise ValueError("Eye-angle plan names a quality store without its run.")
+            (
+                mask_quality_store,
+                mask_quality_files,
+                mask_quality_metadata,
+            ) = _parse_mask_quality_store_payload(payload["mask_quality_store"])
+            expected_fields = expected_fields | {"mask_quality_store"}
         if set(payload) != expected_fields:
             raise ValueError("Eye-angle materialization plan fields are not exact.")
         if (
@@ -687,6 +734,33 @@ class EyeAngleMaterializationPlan:
                 "Eye-angle plan method version differs from its sealed receipt or "
                 "source contract."
             )
+        sealed_quality = source_contracts.get("mask_quality")
+        if ("mask_quality" in source_contracts) != (mask_quality_run is not None) or (
+            mask_quality_run is not None
+            and (
+                not isinstance(sealed_quality, Mapping)
+                or not isinstance(sealed_quality.get("quality_run"), Mapping)
+                or sealed_quality["quality_run"].get("run_name") != mask_quality_run
+                or eye_writer._staged_mask_quality_record_from_input_receipt(staged_receipt)
+                != sealed_quality["quality_run"]
+            )
+        ) or (
+            mask_quality_run is None
+            and eye_writer._staged_mask_quality_record_from_input_receipt(staged_receipt)
+            is not None
+        ) or (
+            mask_quality_run is not None
+            and sealed_quality["quality_run"].get("quality_store")
+            != (
+                str(mask_quality_store)
+                if mask_quality_store is not None
+                else eye_writer.QUALITY_STORE_RECORDING_ARCHIVE
+            )
+        ):
+            raise ValueError(
+                "Eye-angle plan mask_quality_run differs from its sealed receipt or "
+                "source contract."
+            )
         if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
             # A dirty producer is admitted only with the recorded override.
             try:
@@ -783,6 +857,10 @@ class EyeAngleMaterializationPlan:
             eye_angle_method_version=eye_angle_method_version,
             eye_geometry_run=eye_geometry_run,
             allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
+            mask_quality_run=mask_quality_run,
+            mask_quality_store=mask_quality_store,
+            mask_quality_physical_files=mask_quality_files,
+            mask_quality_metadata_sha256=mask_quality_metadata,
         )
         if plan.to_receipt_payload() != payload:
             raise ValueError(
@@ -1236,6 +1314,133 @@ def _ellipse_source_selected_arrays(source_contracts: Mapping[str, Any]) -> list
     return paths
 
 
+def _mask_quality_store_payload(plan: "EyeAngleMaterializationPlan") -> dict[str, Any]:
+    files = plan.mask_quality_physical_files
+    return {
+        "store": str(plan.mask_quality_store),
+        "access_policy": "separate_store_read_only",
+        "physical_files": [item.to_json() for item in files],
+        "physical_file_count": len(files),
+        "source_bytes": sum(item.size_bytes for item in files),
+        "inventory_sha256": _inventory_digest(files, include_mtime=False),
+        "revision_inventory_sha256": _inventory_digest(files, include_mtime=True),
+        "metadata_sha256": plan.mask_quality_metadata_sha256,
+    }
+
+
+def _parse_mask_quality_store_payload(
+    value: Any,
+) -> tuple[Path, tuple[PhysicalFile, ...], str]:
+    fields = {
+        "store",
+        "access_policy",
+        "physical_files",
+        "physical_file_count",
+        "source_bytes",
+        "inventory_sha256",
+        "revision_inventory_sha256",
+        "metadata_sha256",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ValueError("Eye-angle plan quality-store record fields are not exact.")
+    store = value["store"]
+    if (
+        type(store) is not str
+        or not store.startswith("/")
+        or str(Path(store)) != store
+        or value["access_policy"] != "separate_store_read_only"
+    ):
+        raise ValueError("Eye-angle plan quality store must be one resolved absolute path.")
+    raw_files = value["physical_files"]
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("Eye-angle plan quality-store file manifest is absent.")
+    files: list[PhysicalFile] = []
+    previous = None
+    for raw in raw_files:
+        if not isinstance(raw, Mapping) or set(raw) != {"relative_path", "size_bytes", "mtime_ns"}:
+            raise ValueError("Eye-angle plan quality-store file record is not exact.")
+        relative = raw["relative_path"]
+        if (
+            type(relative) is not str
+            or not relative.startswith("subject_mask_quality_runs/")
+            or "\\" in relative
+            or any(part in {"", ".", ".."} for part in relative.split("/"))
+            or type(raw["size_bytes"]) is not int
+            or raw["size_bytes"] < 0
+            or type(raw["mtime_ns"]) is not int
+            or raw["mtime_ns"] < 0
+            or (previous is not None and relative <= previous)
+        ):
+            raise ValueError("Eye-angle plan quality-store file manifest is unsafe or unsorted.")
+        previous = relative
+        files.append(PhysicalFile(relative, raw["size_bytes"], raw["mtime_ns"]))
+    metadata = value["metadata_sha256"]
+    if (
+        value["physical_file_count"] != len(files)
+        or value["source_bytes"] != sum(item.size_bytes for item in files)
+        or value["inventory_sha256"] != _inventory_digest(files, include_mtime=False)
+        or value["revision_inventory_sha256"] != _inventory_digest(files, include_mtime=True)
+        or type(metadata) is not str
+        or len(metadata) != 64
+    ):
+        raise ValueError("Eye-angle plan quality-store inventory digests differ.")
+    return Path(store), tuple(files), metadata
+
+
+def _mask_quality_store_files(
+    store: Path, source_contracts: Mapping[str, Any]
+) -> tuple[PhysicalFile, ...]:
+    """The files staged from a separate quality store: the quality run's group
+    metadata (family and run, never the store root) and the verdict array."""
+
+    record = source_contracts["mask_quality"]["quality_run"]
+    array_path = f"{record['run_path']}/{eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY}"
+    selected: set[Path] = set()
+    for group_path in _ancestor_groups(array_path)[1:]:
+        _add_group_metadata(store, group_path, selected)
+    path = store / array_path
+    if not path.is_dir():
+        raise FileNotFoundError(f"Required quality verdict array is missing: {path}")
+    for candidate in path.rglob("*"):
+        if candidate.is_file():
+            selected.add(candidate)
+    return _physical_files(store, selected)
+
+
+def _quality_store_identity(source_contracts: Mapping[str, Any]) -> str | None:
+    mask_quality = source_contracts.get("mask_quality")
+    if not isinstance(mask_quality, Mapping):
+        return None
+    record = mask_quality.get("quality_run")
+    return record.get("quality_store") if isinstance(record, Mapping) else None
+
+
+def _mask_quality_selected_arrays(source_contracts: Mapping[str, Any]) -> list[str]:
+    """Gated runs with the quality run inside the recording: the verdict array.
+
+    A run in a separate store is staged from that store's own file inventory
+    (``mask_quality_physical_files``), never from recording-relative paths.
+    """
+
+    mask_quality = source_contracts.get("mask_quality")
+    if mask_quality is None:
+        return []
+    if _quality_store_identity(source_contracts) != eye_writer.QUALITY_STORE_RECORDING_ARCHIVE:
+        return []
+    record = (
+        mask_quality.get("quality_run") if isinstance(mask_quality, Mapping) else None
+    )
+    run_path = record.get("run_path") if isinstance(record, Mapping) else None
+    if (
+        not isinstance(run_path, str)
+        or not run_path.startswith("subject_mask_quality_runs/")
+        or "\\" in run_path
+        or any(part in {"", ".", ".."} for part in run_path.split("/"))
+    ):
+        raise ValueError("Eye-angle mask-quality source path is unsafe.")
+    return [f"{run_path}/{eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY}"]
+
+
 def _resolve_source_plan(
     source_zarr: Path,
     *,
@@ -1248,6 +1453,8 @@ def _resolve_source_plan(
     _opened_root: Any = None,
     method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
+    mask_quality_run: str | None = None,
+    mask_quality_store: str | Path | None = None,
 ) -> tuple[
     Any,
     dict[str, Any],
@@ -1304,11 +1511,21 @@ def _resolve_source_plan(
         if staged_input_integrity_receipt is not None and receipt_bound_staged_subset
         else None
     )
+    staged_mask_quality_record = (
+        eye_writer._staged_mask_quality_record_from_input_receipt(
+            staged_input_integrity_receipt
+        )
+        if staged_input_integrity_receipt is not None and receipt_bound_staged_subset
+        else None
+    )
     context = eye_writer._resolve_eye_angle_inputs(
         root,
         subject_shape_run=subject_shape_run,
         refined_subject_run=None,
         keypoint_run=keypoint_run,
+        mask_quality_run=mask_quality_run,
+        _staged_mask_quality_record=staged_mask_quality_record,
+        mask_quality_store=(None if receipt_bound_staged_subset else mask_quality_store),
         _staged_subject_shape_authority=staged_subject_shape_authority,
         _staged_keypoint_authority=staged_keypoint_authority,
         eye_geometry_run=eye_geometry_run,
@@ -1358,6 +1575,7 @@ def _resolve_source_plan(
     )
     selected_arrays.extend(_body_frame_selected_arrays(source_contracts))
     selected_arrays.extend(_ellipse_source_selected_arrays(source_contracts))
+    selected_arrays.extend(_mask_quality_selected_arrays(source_contracts))
     selected_arrays = sorted(set(selected_arrays))
 
     selected_files: set[Path] = set()
@@ -1435,6 +1653,8 @@ def build_eye_angle_materialization_plan(
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
     allow_dirty_eye_geometry_producer: bool = False,
+    mask_quality_run: str | None = None,
+    mask_quality_store: str | Path | None = None,
 ) -> EyeAngleMaterializationPlan:
     """Resolve exact inputs without creating scratch or mutating the archive.
 
@@ -1443,6 +1663,9 @@ def build_eye_angle_materialization_plan(
     for v6, v3 for v7) and the source contracts; apply can only replay it.
     v7 requires ``eye_geometry_run`` (sealed in the plan and, through its
     authority, in the receipt and source contracts); other methods refuse it.
+    ``mask_quality_run`` (v6/v7 only) requests the opt-in eye-mask quality
+    gate; it is serialized, and sealed in the receipt (v4/v5) and source
+    contracts, only when given.
     """
 
     eye_angle_method_version = eye_writer._require_eye_angle_method_version(
@@ -1468,6 +1691,26 @@ def build_eye_angle_materialization_plan(
         raise ValueError(
             "--allow-dirty-eye-geometry-producer applies only to "
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}."
+        )
+    if mask_quality_run is not None:
+        if (
+            eye_angle_method_version
+            not in eye_writer.EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+        ):
+            raise ValueError(
+                "--mask-quality-run (the eye-mask quality gate) applies only to "
+                f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V6} and "
+                f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}; "
+                f"{eye_angle_method_version} is refused."
+            )
+        mask_quality_run = eye_writer.exact_subject_mask_quality_run_name(
+            mask_quality_run
+        )
+    elif mask_quality_store is not None:
+        raise ValueError("--mask-quality-store needs --mask-quality-run.")
+    if mask_quality_store is not None:
+        mask_quality_store = eye_writer.resolve_subject_mask_quality_store_path(
+            mask_quality_store
         )
 
     planner_identity = git_identity()
@@ -1570,7 +1813,30 @@ def build_eye_angle_materialization_plan(
         _opened_root=source_root,
         method_version=eye_angle_method_version,
         eye_geometry_run=eye_geometry_run,
+        mask_quality_run=mask_quality_run,
+        mask_quality_store=mask_quality_store,
     )
+    mask_quality_files: tuple[PhysicalFile, ...] = ()
+    mask_quality_metadata = None
+    if mask_quality_store is not None:
+        for inner, outer in ((mask_quality_store, scratch), (scratch, mask_quality_store)):
+            if inner == outer or outer in inner.parents:
+                raise ValueError(
+                    "Scratch root and the quality store must be disjoint after "
+                    "resolving symlinks."
+                )
+        mask_quality_files = _mask_quality_store_files(mask_quality_store, contracts)
+        overlap = {item.relative_path for item in mask_quality_files} & {
+            item.relative_path for item in files
+        }
+        if overlap:
+            raise ValueError(
+                "Files staged from the quality store would overwrite recording files: "
+                f"{sorted(overlap)!r}."
+            )
+        mask_quality_metadata = _metadata_content_digest(
+            mask_quality_store, mask_quality_files
+        )
     if eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7:
         eye_writer.require_clean_eye_geometry_producer(
             contracts.get("ellipse_source"),
@@ -1722,6 +1988,12 @@ def build_eye_angle_materialization_plan(
             else None
         ),
         allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
+        mask_quality_run=(
+            context.mask_quality.run_name if context.mask_quality is not None else None
+        ),
+        mask_quality_store=mask_quality_store,
+        mask_quality_physical_files=mask_quality_files,
+        mask_quality_metadata_sha256=mask_quality_metadata,
     )
 
 
@@ -1756,8 +2028,30 @@ def _validate_reused_plan_request(
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
     allow_dirty_eye_geometry_producer: bool = False,
+    mask_quality_run: str | None = None,
+    mask_quality_store: str | Path | None = None,
 ) -> None:
     """Require an apply request to equal every receipt-bound plan setting."""
+
+    requested_store = (
+        None
+        if mask_quality_store is None
+        else Path(mask_quality_store).expanduser().resolve()
+    )
+    if requested_store != plan.mask_quality_store:
+        raise ValueError(
+            "Eye-angle admission receipt mask_quality_store differs from request."
+        )
+
+    requested_quality_run = (
+        None
+        if mask_quality_run is None
+        else eye_writer.exact_subject_mask_quality_run_name(mask_quality_run)
+    )
+    if requested_quality_run != plan.mask_quality_run:
+        raise ValueError(
+            "Eye-angle admission receipt mask_quality_run differs from request."
+        )
 
     if eye_angle_method_version != plan.eye_angle_method_version:
         raise ValueError(
@@ -1926,6 +2220,7 @@ def _sealed_selected_arrays(
             selected.append(require_relative_array_path(path))
     selected.extend(_body_frame_selected_arrays(contracts))
     selected.extend(_ellipse_source_selected_arrays(contracts))
+    selected.extend(_mask_quality_selected_arrays(contracts))
     return tuple(sorted(set(selected)))
 
 
@@ -1946,6 +2241,64 @@ def _current_selected_physical_files(
             _add_group_metadata(plan.source_zarr, group_path, selected_files)
         _add_group_metadata(plan.source_zarr, source_path, selected_files)
     return _physical_files(plan.source_zarr, selected_files)
+
+
+def _live_mask_quality_metadata_errors(
+    plan: EyeAngleMaterializationPlan,
+    receipt: Mapping[str, Any],
+    source_root: zarr.Group,
+) -> list[str]:
+    """Gated plans: the live quality run is still the sealed one (metadata only)."""
+
+    record = eye_writer._staged_mask_quality_record_from_input_receipt(receipt)
+    if record is None or record.get("run_name") != plan.mask_quality_run:
+        return ["the receipt seals another or no eye-mask quality run"]
+    errors: list[str] = []
+    quality_root = source_root
+    if plan.mask_quality_store is not None:
+        if record.get("quality_store") != str(plan.mask_quality_store):
+            return ["the receipt seals another quality store"]
+        if not plan.mask_quality_store.is_dir():
+            return ["sealed eye-mask quality store is missing"]
+        quality_root = zarr.open_group(
+            str(plan.mask_quality_store), mode="r", use_consolidated=False
+        )
+        inventory = _validate_file_inventory(
+            plan.mask_quality_store, plan.mask_quality_physical_files
+        )
+        if not inventory["valid"]:
+            errors.append("sealed quality-store file inventory is stale")
+        try:
+            current = _mask_quality_store_files(plan.mask_quality_store, plan.source_contracts)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"quality-store file manifest is unsafe or incomplete: {exc}")
+        else:
+            if current != plan.mask_quality_physical_files:
+                errors.append("quality-store file manifest changed")
+            elif (
+                _metadata_content_digest(plan.mask_quality_store, current)
+                != plan.mask_quality_metadata_sha256
+            ):
+                errors.append("quality-store metadata changed")
+    group = quality_root.get(str(record["run_path"]))
+    if not isinstance(group, zarr.Group):
+        return [*errors, "sealed eye-mask quality run is missing"]
+    manifest = group.attrs.get("run_manifest")
+    if group.attrs.get("palette_run_completion_status") != "complete":
+        errors.append("sealed eye-mask quality run is no longer complete")
+    if not isinstance(manifest, Mapping) or (
+        manifest.get("payload_digest") != record["manifest_payload_digest"]
+        or canonical_json_sha256(dict(manifest)) != record["manifest_sha256"]
+    ):
+        errors.append("eye-mask quality run manifest changed")
+    verdicts = group.get(eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY)
+    declared = record["arrays"][eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+    if verdicts is None or (
+        [int(value) for value in verdicts.shape] != declared["shape"]
+        or np.dtype(verdicts.dtype) != np.dtype(bool)
+    ):
+        errors.append("eye-mask quality verdict array metadata changed")
+    return errors
 
 
 def _validate_receipt_bound_live_source_metadata(
@@ -2051,6 +2404,10 @@ def _validate_receipt_bound_live_source_metadata(
                 )
             except ValueError as exc:
                 errors.append(f"eye-geometry run authority is stale or invalid: {exc}")
+        if plan.mask_quality_run is not None:
+            errors.extend(
+                _live_mask_quality_metadata_errors(plan, receipt, source_root)
+            )
         allowed_arrays = subject_authority["allowed_arrays"]
         for relative_path, entry in allowed_arrays.items():
             node = subject_group.get(relative_path)
@@ -2232,6 +2589,13 @@ def _write_files_manifest(plan: EyeAngleMaterializationPlan) -> None:
         "".join(f"{item.relative_path}\n" for item in plan.physical_files),
         encoding="utf-8",
     )
+    if plan.mask_quality_store is not None:
+        plan.mask_quality_files_manifest_path.write_text(
+            "".join(
+                f"{item.relative_path}\n" for item in plan.mask_quality_physical_files
+            ),
+            encoding="utf-8",
+        )
 
 
 def _copy_selected_files_python(plan: EyeAngleMaterializationPlan) -> None:
@@ -2240,6 +2604,12 @@ def _copy_selected_files_python(plan: EyeAngleMaterializationPlan) -> None:
         target = plan.staged_zarr / item.relative_path
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
+    if plan.mask_quality_store is not None:
+        for item in plan.mask_quality_physical_files:
+            source = plan.mask_quality_store / item.relative_path
+            target = plan.staged_zarr / item.relative_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
 
 
 def _copy_selected_files_rsync(plan: EyeAngleMaterializationPlan) -> None:
@@ -2253,6 +2623,17 @@ def _copy_selected_files_rsync(plan: EyeAngleMaterializationPlan) -> None:
         ],
         check=True,
     )
+    if plan.mask_quality_store is not None:
+        subprocess.run(
+            [
+                "rsync",
+                "--archive",
+                f"--files-from={plan.mask_quality_files_manifest_path}",
+                f"{plan.mask_quality_store}/",
+                f"{plan.staged_zarr}/",
+            ],
+            check=True,
+        )
 
 
 def _validate_file_inventory(
@@ -2352,6 +2733,8 @@ def _audit_eye_angle_source_revision(
                 verify_staged_payload=True,
                 method_version=plan.eye_angle_method_version,
                 eye_geometry_run=plan.eye_geometry_run,
+                mask_quality_run=plan.mask_quality_run,
+                mask_quality_store=plan.mask_quality_store,
             )
             if context.eye_geometry.run_name != plan.subject_shape_run:
                 errors.append("resolved subject-shape run changed")
@@ -2439,6 +2822,7 @@ def stage_eye_angle_sources(
     _write_files_manifest(plan)
     required_bytes = (
         plan.source_bytes
+        + sum(item.size_bytes for item in plan.mask_quality_physical_files)
         + 2 * plan.estimated_output_bytes
         + DEFAULT_CAPACITY_MARGIN_BYTES
     )
@@ -2466,6 +2850,19 @@ def stage_eye_angle_sources(
     )
     if staged_metadata_sha256 != plan.source_metadata_sha256:
         raise RuntimeError("Staged source metadata content differs from the plan.")
+    if plan.mask_quality_store is not None:
+        quality_inventory = _validate_file_inventory(
+            plan.staged_zarr, plan.mask_quality_physical_files
+        )
+        if not quality_inventory["valid"]:
+            raise RuntimeError(
+                f"Staged quality-store inventory validation failed: {quality_inventory}"
+            )
+        if (
+            _metadata_content_digest(plan.staged_zarr, plan.mask_quality_physical_files)
+            != plan.mask_quality_metadata_sha256
+        ):
+            raise RuntimeError("Staged quality-store metadata differs from the plan.")
     (
         staged_context,
         staged_contracts,
@@ -2482,6 +2879,7 @@ def stage_eye_angle_sources(
         verify_staged_payload=False,
         method_version=plan.eye_angle_method_version,
         eye_geometry_run=plan.eye_geometry_run,
+        mask_quality_run=plan.mask_quality_run,
     )
     if (
         staged_context.eye_geometry.run_name != plan.subject_shape_run
@@ -3081,9 +3479,14 @@ def publish_eye_angle_run(
     # so every v7 run publishes on this candidate path: complete,
     # selector-ineligible, parent pointers untouched, no registry activation.
     candidate_source_publication = (
-        plan.subject_shape_candidate_admission is not None
-        and plan.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5
-    ) or plan.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+        (
+            plan.subject_shape_candidate_admission is not None
+            and plan.eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V5
+        )
+        or plan.eye_angle_method_version == eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+        # A mask-quality-gated run is a named candidate, never selector eligible.
+        or plan.mask_quality_run is not None
+    )
     ineligible_publication = storage_candidate or candidate_source_publication
     median_filtered = is_median_filtered_method_version(plan.eye_angle_method_version)
     expected_array_count = _eye_angle_array_count(median_filtered=median_filtered)
@@ -3560,6 +3963,8 @@ def materialize_eye_angles(
     eye_angle_method_version: str = eye_writer.EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: str | None = None,
     allow_dirty_eye_geometry_producer: bool = False,
+    mask_quality_run: str | None = None,
+    mask_quality_store: str | Path | None = None,
 ) -> dict[str, Any]:
     """Plan or execute the complete staged eye-angle materialization."""
 
@@ -3636,6 +4041,8 @@ def materialize_eye_angles(
                 eye_angle_method_version=eye_angle_method_version,
                 eye_geometry_run=eye_geometry_run,
                 allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
+                mask_quality_run=mask_quality_run,
+                mask_quality_store=mask_quality_store,
             )
             receipt_source_check = _validate_reused_plan_source(receipt_plan)
             plan = receipt_plan
@@ -3664,6 +4071,8 @@ def materialize_eye_angles(
                 eye_angle_method_version=eye_angle_method_version,
                 eye_geometry_run=eye_geometry_run,
                 allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
+                mask_quality_run=mask_quality_run,
+                mask_quality_store=mask_quality_store,
             )
     telemetry.context["plan_resolution"] = {
         "mode": receipt_reuse_mode,
@@ -3805,6 +4214,8 @@ def materialize_eye_angles(
             )
         if plan.eye_geometry_run is not None:
             writer_argv.extend(("--eye-geometry-run", plan.eye_geometry_run))
+        if plan.mask_quality_run is not None:
+            writer_argv.extend(("--mask-quality-run", plan.mask_quality_run))
         with telemetry.phase("scientific_compute"):
             compute_started = time.perf_counter()
             eye_writer.main(
@@ -4210,6 +4621,8 @@ def apply_eye_angle_materialization_plan(
         eye_angle_method_version=plan.eye_angle_method_version,
         eye_geometry_run=plan.eye_geometry_run,
         allow_dirty_eye_geometry_producer=plan.allow_dirty_eye_geometry_producer,
+        mask_quality_run=plan.mask_quality_run,
+        mask_quality_store=plan.mask_quality_store,
     )
     if receipt_path is not None:
         result["admission_receipt_path"] = str(receipt_path)
@@ -4269,6 +4682,28 @@ def _build_parser() -> argparse.ArgumentParser:
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only: admit an eye-geometry run "
             "produced from a dirty tree (tests and development only). Refused by "
             "default; when set it is recorded in the plan and must be repeated at apply."
+        ),
+    )
+    parser.add_argument(
+        "--mask-quality-run",
+        default=None,
+        help=(
+            "Opt-in eye-mask quality gate (v6/v7 only): the exact "
+            "subject_mask_quality_runs/<run> whose per-eye verdicts make an unusable "
+            "eye's angles NaN. Recorded in the plan and must be repeated at apply; "
+            "a gated run publishes as a selector-ineligible named candidate: "
+            "latest is not moved and no registry activation is emitted."
+        ),
+    )
+    parser.add_argument(
+        "--mask-quality-store",
+        default=None,
+        help=(
+            "With --mask-quality-run only: the separate Zarr store holding that run "
+            "(for example a standalone quality publication below a shadow root). "
+            "Opened read-only and never written; its resolved path and the exact "
+            "files staged from it are recorded in the plan and must be repeated at "
+            "apply."
         ),
     )
     parser.add_argument(
@@ -4368,6 +4803,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eye_angle_method_version=args.eye_angle_method_version,
         eye_geometry_run=args.eye_geometry_run,
         allow_dirty_eye_geometry_producer=bool(args.allow_dirty_eye_geometry_producer),
+        mask_quality_run=args.mask_quality_run,
+        mask_quality_store=args.mask_quality_store,
     )
     if args.report is not None:
         _write_json_atomic(args.report.expanduser().resolve(), result)

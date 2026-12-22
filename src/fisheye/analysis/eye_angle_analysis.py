@@ -132,6 +132,9 @@ from fisheye.analysis.eye_angle_kernel import (
     EYE_ANGLE_BODY_FRAME_SOURCE_SUPPLIED,
     REASON_BODY_FRAME_KEYPOINT_FALLBACK,
     REASON_CODE_MAP_V6,
+    REASON_CODE_MAP_V6_MASK_QUALITY_GATED,
+    REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE,
+    REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE,
     _merge_supplied_body_frame,
     _process_chunk_v6,
     _process_chunk_with_body_frame,
@@ -143,6 +146,15 @@ from fisheye.pose.schema import (
     resolve_required_keypoint_indices_from_attrs,
 )
 from fisheye.shared.metadata import get_fps
+from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+    SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY,
+    SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS,
+    QUALITY_STORE_RECORDING_ARCHIVE,
+    exact_subject_mask_quality_run_name,
+    resolve_subject_mask_quality_store_path,
+    resolve_subject_mask_quality_eye_verdicts,
+    validate_subject_mask_quality_eye_verdict_record,
+)
 from fisheye.shared.system_metadata import get_git_info
 from fisheye.shared.zarr_io import open_zarr_root
 from fisheye.shared.eye_angle_schema import (
@@ -305,15 +317,69 @@ EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6 = 2
 # receipt additionally seals that run's detached authority.  The version is
 # therefore bound to the method, never inferred from the inventory.
 EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7 = 3
+# Opt-in eye-mask quality gate (v6/v7 only): one more worker input, the
+# admitted quality run's eye verdicts.  Versions 4 (v6) and 5 (v7) are used
+# only by gated runs; ungated v6/v7 keep versions 2/3 byte-identical.  Like
+# 2/3, the version is bound to the method, never inferred from the inventory.
+_EYE_ANGLE_MASK_QUALITY_LOGICAL_INPUT = "eye_mask_quality_usable"
+_EYE_ANGLE_WORKER_LOGICAL_INPUTS_MASK_QUALITY_GATED = (
+    _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6 + (_EYE_ANGLE_MASK_QUALITY_LOGICAL_INPUT,)
+)
+EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6_MASK_QUALITY_GATED = 4
+EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7_MASK_QUALITY_GATED = 5
 _EYE_ANGLE_LOGICAL_INPUTS_BY_RECEIPT_VERSION = {
     1: _EYE_ANGLE_WORKER_LOGICAL_INPUTS,
     2: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6,
     3: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6,
+    4: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_MASK_QUALITY_GATED,
+    5: _EYE_ANGLE_WORKER_LOGICAL_INPUTS_MASK_QUALITY_GATED,
 }
 _EYE_ANGLE_RECEIPT_VERSION_METHOD = {
     EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6: EYE_ANGLE_METHOD_VERSION_V6,
     EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7: EYE_ANGLE_METHOD_VERSION_V7,
+    EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6_MASK_QUALITY_GATED: (
+        EYE_ANGLE_METHOD_VERSION_V6
+    ),
+    EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7_MASK_QUALITY_GATED: (
+        EYE_ANGLE_METHOD_VERSION_V7
+    ),
 }
+_EYE_ANGLE_MASK_QUALITY_GATED_RECEIPT_VERSIONS = frozenset(
+    {
+        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6_MASK_QUALITY_GATED,
+        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7_MASK_QUALITY_GATED,
+    }
+)
+# Quality recipes whose per-eye verdicts may gate eye angles, by
+# (profile_id, profile_version, policy_digest): the reviewed recipe AND its
+# reviewed thresholds (the registered default policy).  A run of the same
+# recipe with other thresholds is refused.  Admitting another recipe is one
+# entry here; nothing else depends on which recipe it is.  The default recipe
+# subject_v1_lr_observation_local is deliberately absent.
+EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES = frozenset(
+    {
+        (
+            "subject_v1_lr_raw_agreement_observation_local",
+            1,
+            "55fac4469ee194b4e5a74ae93e6c795637f9306e81fac4887eb07465be4d6384",
+        ),
+    }
+)
+# Sealed refined-member digests the gate compares the quality run's binding
+# with (never a value re-derived from the live recording).
+EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE = (
+    "subject_shape.subject_shape_source_binding.authorities"
+)
+EYE_ANGLE_MASK_QUALITY_SEALED_BY_EYE_GEOMETRY = (
+    "eye_angle_source_contracts.ellipse_source.source_authority.refined_source"
+)
+EYE_ANGLE_MASK_QUALITY_ROW_IDENTITY_RULE = (
+    "quality instance_key and source_acquisition_frame_index equal the eye-angle "
+    "rows' arrays row for row, and source_mask_row_ids equal arange(row_count)"
+)
+EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_ID = "palette.eye_angle_mask_quality_source"
+EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_VERSION = 1
+EYE_ANGLE_MASK_QUALITY_GATE_ID = "per_eye_proposed_component_usable_gate_v1"
 EYE_ANGLE_WORKER_INPUT_ATTESTATION_SCHEMA_ID = (
     "palette.eye_angle_worker_input_attestation"
 )
@@ -1001,6 +1067,11 @@ class EyeAngleInputContext:
     # admitted source-contract block describing it.
     ellipse_source: Any = None
     ellipse_source_contract: Optional[Mapping[str, Any]] = None
+    # Opt-in eye-mask quality gate (v6/v7 only): the admitted quality run's
+    # eye-verdict reader and the source-contract block describing it.  Both
+    # are None on every ungated run.
+    mask_quality: Any = None
+    mask_quality_contract: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -1016,6 +1087,7 @@ class _EyeAngleChunkInputSnapshot:
     body_frame_forward_axis_xy: Optional[np.ndarray] = None
     body_frame_left_axis_xy: Optional[np.ndarray] = None
     body_frame_axis_valid: Optional[np.ndarray] = None
+    eye_mask_quality_usable: Optional[np.ndarray] = None
 
 
 _SOURCE_CONTRACT_ATTRS = (
@@ -1109,10 +1181,24 @@ def _eye_angle_output_schema_for(method_version: str) -> Dict[str, object]:
     return schema
 
 
-def eye_angle_reason_code_map(method_version: str) -> Dict[int, str]:
-    """Reason-code map persisted by runs of ``method_version``."""
+def eye_angle_reason_code_map(
+    method_version: str, *, mask_quality_gated: bool = False
+) -> Dict[int, str]:
+    """Reason-code map persisted by runs of ``method_version``.
 
-    if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
+    ``mask_quality_gated`` selects the explicitly named gated map (the v6 map
+    plus the two eye-mask-quality bits); it applies only to v6/v7.
+    """
+
+    method_version = _require_eye_angle_method_version(method_version)
+    if mask_quality_gated:
+        if method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+            raise ValueError(
+                f"The eye-mask quality gate applies only to {EYE_ANGLE_METHOD_VERSION_V6} "
+                f"and {EYE_ANGLE_METHOD_VERSION_V7}; got {method_version}."
+            )
+        return dict(REASON_CODE_MAP_V6_MASK_QUALITY_GATED)
+    if method_version == EYE_ANGLE_METHOD_VERSION_V5:
         return dict(REASON_CODE_MAP)
     return dict(REASON_CODE_MAP_V6)
 
@@ -1293,6 +1379,16 @@ def _eye_angle_source_contracts(context: EyeAngleInputContext) -> Dict[str, obje
         contracts["ellipse_source"] = _canonical_json_copy(
             dict(context.ellipse_source_contract)
         )
+    # Gated runs only; ungated v5/v6/v7 source contracts keep their exact key sets.
+    if context.mask_quality_contract is not None:
+        if context.method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+            raise ValueError(
+                f"The eye-mask quality gate applies only to {EYE_ANGLE_METHOD_VERSION_V6} "
+                f"and {EYE_ANGLE_METHOD_VERSION_V7}."
+            )
+        contracts["mask_quality"] = _canonical_json_copy(
+            dict(context.mask_quality_contract)
+        )
     return contracts
 
 
@@ -1322,11 +1418,14 @@ def _build_eye_angle_algorithm_contract(
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
     median_window_ms: float = EYE_ANGLE_MEDIAN_WINDOW_MS,
     median_window_ms_source: str = EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
+    mask_quality: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, object]:
     """Describe the exact scientific transformations used for eye-angle outputs.
 
     The median parameters apply only to eye_angle_analysis.v6; the v5 contract
-    is byte-identical to before.
+    is byte-identical to before.  ``mask_quality`` (the gated run's
+    ``eye_angle_source_contracts.mask_quality`` block) adds the
+    ``mask_quality_gate`` block; ungated contracts are unchanged.
     """
 
     contract = _build_eye_angle_algorithm_contract_v5_body(
@@ -1340,6 +1439,11 @@ def _build_eye_angle_algorithm_contract(
         frame_smoothing_window=frame_smoothing_window,
     )
     if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V5:
+        if mask_quality is not None:
+            raise ValueError(
+                f"The eye-mask quality gate applies only to {EYE_ANGLE_METHOD_VERSION_V6} "
+                f"and {EYE_ANGLE_METHOD_VERSION_V7}."
+            )
         return contract
     keypoint_frame = dict(contract["body_frame"])
     fallback = {
@@ -1413,7 +1517,300 @@ def _build_eye_angle_algorithm_contract(
     )
     if method_version == EYE_ANGLE_METHOD_VERSION_V7:
         contract["ellipse_input"] = _v7_ellipse_input_contract(contract["ellipse_input"])
+    if mask_quality is not None:
+        contract["mask_quality_gate"] = _mask_quality_gate_contract(mask_quality)
     return contract
+
+
+# Mask-derived base channels the gate makes NaN.  Per eye: every angle of that
+# eye.  Two-eye: every quantity computed from both eyes of the row.
+_MASK_QUALITY_GATED_EYE_CHANNELS = {
+    "eye_left": (
+        "left_deg",
+        "left_signed_deg",
+        "left_major_signed_deg",
+        "left_eye_angle_deg",
+        "left_minor_signed_deg",
+        "left_gaze_deg",
+        "left_gaze_signed_deg",
+        "left_nasal_gaze_deg",
+        "left_gaze_xy",
+    ),
+    "eye_right": (
+        "right_deg",
+        "right_signed_deg",
+        "right_major_signed_deg",
+        "right_eye_angle_deg",
+        "right_minor_signed_deg",
+        "right_gaze_deg",
+        "right_gaze_signed_deg",
+        "right_nasal_gaze_deg",
+        "right_gaze_xy",
+    ),
+}
+_MASK_QUALITY_GATED_TWO_EYE_CHANNELS = (
+    "vergence_deg",
+    "vergence_signed_deg",
+    "vergence_major_signed_deg",
+    "vergence_minor_signed_deg",
+    "vergence_eye_angle_deg",
+    "vergence_gaze_deg",
+    "vergence_gaze_signed_deg",
+    "version_deg",
+    "version_major_deg",
+    "version_minor_deg",
+    "version_gaze_deg",
+    "mean_eye_vergence_gaze_deg",
+)
+_MASK_QUALITY_UNGATED_KEYPOINT_CHANNELS = (
+    "left_centroid_deg",
+    "right_centroid_deg",
+    "vergence_centroid_deg",
+)
+_MASK_QUALITY_SOURCE_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "quality_run",
+        "verdict_array",
+        "verdict_components",
+        "observation_verdict_used",
+        "admitted_recipe",
+        "refined_binding",
+        "row_identity_check",
+    }
+)
+
+
+def _sealed_refined_comparisons(method_version: str) -> tuple[str, ...]:
+    return (
+        (EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE, EYE_ANGLE_MASK_QUALITY_SEALED_BY_EYE_GEOMETRY)
+        if method_version == EYE_ANGLE_METHOD_VERSION_V7
+        else (EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE,)
+    )
+
+
+def validate_eye_angle_mask_quality_source_contract(
+    value: Any,
+    *,
+    method_version: str,
+    row_count: Any,
+    refined_run_name: Any,
+    source_contracts: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Validate one ``eye_angle_source_contracts.mask_quality`` block strictly.
+
+    Checked against code constants (the admitted recipe and policy digest,
+    the sealed comparisons the method requires) and against the run's own
+    facts (its row count, its refined run, its resolved row arrays, its v7
+    eye-geometry authority), never only against itself.
+    """
+
+    def fail(message: str) -> None:
+        raise ValueError(f"eye_angle_source_contracts.mask_quality {message}")
+
+    if method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+        fail(
+            f"may be present only for {EYE_ANGLE_METHOD_VERSION_V6} and "
+            f"{EYE_ANGLE_METHOD_VERSION_V7}."
+        )
+    if type(value) is not dict or set(value) != _MASK_QUALITY_SOURCE_FIELDS:
+        fail("fields are not exact.")
+    if (
+        value.get("schema_id") != EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_ID
+        or value.get("schema_version") != EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_VERSION
+        or value.get("verdict_array") != SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY
+        or value.get("verdict_components")
+        != list(SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS)
+        or value.get("observation_verdict_used") is not False
+    ):
+        fail("identity is unsupported.")
+    record = validate_subject_mask_quality_eye_verdict_record(value.get("quality_run"))
+    recipe = [record["profile_id"], record["profile_version"], record["policy_digest"]]
+    if value.get("admitted_recipe") != recipe or tuple(recipe) not in (
+        EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES
+    ):
+        fail(
+            f"records recipe {recipe!r}, which is not on the eye-mask quality gate's "
+            "admitted (profile_id, profile_version, policy_digest) list."
+        )
+    if type(row_count) is not int or record["row_count"] != row_count:
+        fail(f"row count {record['row_count']} differs from the run's {row_count!r}.")
+    refined_path = f"{EYE_GEOMETRY_STAGE_REFINED_SUBJECT}/{refined_run_name}"
+    refined = record["refined_source"]
+    if type(refined_run_name) is not str or refined["run_path"] != refined_path:
+        fail(
+            f"binds refined run {refined['run_path']!r}, not the run's "
+            f"source_refined_subject_masks_run {refined_run_name!r}."
+        )
+    binding = value.get("refined_binding")
+    if type(binding) is not dict or set(binding) != {
+        "refined_run_path",
+        "refined_manifest_payload_digest",
+        "subject_shape_run_path",
+        "compared_with",
+    }:
+        fail("refined_binding fields are not exact.")
+    eye_geometry = source_contracts.get("eye_geometry")
+    if (
+        binding["refined_run_path"] != refined_path
+        or binding["refined_manifest_payload_digest"] != refined["manifest_payload_digest"]
+        or not isinstance(eye_geometry, Mapping)
+        or binding["subject_shape_run_path"] != eye_geometry.get("path")
+    ):
+        fail("refined_binding differs from the quality record or the subject-shape run.")
+    compared = binding["compared_with"]
+    expected_sealed = _sealed_refined_comparisons(method_version)
+    if (
+        type(compared) is not list
+        or [item.get("sealed_by") if isinstance(item, Mapping) else None for item in compared]
+        != list(expected_sealed)
+        or any(
+            set(item) != {"sealed_by", "refined_run_path", "refined_manifest_payload_digest"}
+            or item["refined_run_path"] != refined_path
+            or item["refined_manifest_payload_digest"] != refined["manifest_payload_digest"]
+            for item in compared
+        )
+    ):
+        fail(
+            f"refined_binding.compared_with must be exactly the sealed comparisons "
+            f"{list(expected_sealed)!r}, each equal to the quality run's refined binding."
+        )
+    if method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        ellipse = source_contracts.get("ellipse_source")
+        authority = ellipse.get("source_authority") if isinstance(ellipse, Mapping) else None
+        sealed = authority.get("refined_source") if isinstance(authority, Mapping) else None
+        if not isinstance(sealed, Mapping) or (
+            str(sealed.get("run_path")).lstrip("/"),
+            sealed.get("run_manifest_payload_digest"),
+        ) != (refined_path, refined["manifest_payload_digest"]):
+            fail(
+                "refined binding differs from the refined member sealed by the v7 "
+                "eye-geometry authority."
+            )
+    identity = value.get("row_identity_check")
+    resolved = source_contracts.get("resolved_arrays")
+    if (
+        type(identity) is not dict
+        or set(identity) != {"row_count", "rule", "compared_with_arrays"}
+        or identity["row_count"] != row_count
+        or identity["rule"] != EYE_ANGLE_MASK_QUALITY_ROW_IDENTITY_RULE
+        or not isinstance(resolved, Mapping)
+        or identity["compared_with_arrays"]
+        != [resolved.get("instance_key"), resolved.get("source_acquisition_frame_index")]
+    ):
+        fail("row_identity_check is not exact or does not name the run's rows.")
+    return value
+
+
+def _mask_quality_gate_contract(mask_quality: Mapping[str, Any]) -> Dict[str, object]:
+    """The ``mask_quality_gate`` algorithm block, rebuilt from the source block."""
+
+    source = _canonical_json_copy(dict(mask_quality))
+    record = validate_subject_mask_quality_eye_verdict_record(source["quality_run"])
+    left_bit = int(REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE)
+    right_bit = int(REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE)
+    return {
+        "gate_id": EYE_ANGLE_MASK_QUALITY_GATE_ID,
+        "source": "eye_angle_source_contracts.mask_quality",
+        "quality_run": record["run_path"],
+        "recipe": {
+            "profile_id": record["profile_id"],
+            "profile_version": record["profile_version"],
+            "policy_digest": record["policy_digest"],
+        },
+        "rule": (
+            "for each row and each eye, the eye is invalid on that row when the "
+            "admitted quality run's proposed_component_usable is false for that "
+            "eye's component; quality rows equal eye-angle rows one to one"
+        ),
+        "verdict_array": SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY,
+        "verdict_components": list(SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS),
+        "observation_verdict_used": False,
+        "observation_verdict_statement": (
+            "proposed_observation_usable is not read: it also folds body and "
+            "swim-bladder findings that do not invalidate an eye angle"
+        ),
+        "reason_bits": {"eye_left": left_bit, "eye_right": right_bit},
+        "reason_labels": {
+            "eye_left": REASON_CODE_MAP_V6_MASK_QUALITY_GATED[left_bit],
+            "eye_right": REASON_CODE_MAP_V6_MASK_QUALITY_GATED[right_bit],
+        },
+        "reason_code_map": (
+            "the v6 reason-code map plus the two eye-mask-quality bits "
+            "(reason_code_map_v6_mask_quality_gated)"
+        ),
+        "row_effect": {
+            "gated_eye": (
+                "that eye's validity channel (valid_left/valid_right) is false, every "
+                "angle of that eye is NaN and its major_axis_marginal is false"
+            ),
+            "two_eye_quantities": "NaN when either eye of the row is gated",
+            "valid_frame": "false when either eye of the row is gated",
+            "reason_codes": (
+                "the gated eye's mask-quality bit is set; its ellipse-invalid bit is "
+                "set only when the ellipse itself is invalid"
+            ),
+            "support_ellipse_columns": (
+                "support/ellipse_major, ellipse_minor and ellipse_ratio hold the last "
+                "valid eye of the row (eye_right, else eye_left), so a gated eye's "
+                "ellipse never appears there"
+            ),
+        },
+        "gated_eye_channels": {
+            eye: list(channels)
+            for eye, channels in _MASK_QUALITY_GATED_EYE_CHANNELS.items()
+        },
+        "gated_two_eye_channels": list(_MASK_QUALITY_GATED_TWO_EYE_CHANNELS),
+        "gated_variants": (
+            "every stored variant of a gated channel (the _smoothed, _delta, "
+            "_delta_smoothed, _speed_deg_s, _accel_deg_s2 and _median variants) at "
+            "detection rows and at video frames"
+        ),
+        "ungated_channels": {
+            "keypoint_centroid_channels": list(_MASK_QUALITY_UNGATED_KEYPOINT_CHANNELS),
+            "keypoint_centroid_statement": (
+                "head-centroid angles are computed from keypoints, not masks, and are "
+                "not gated"
+            ),
+            "body_frame_statement": (
+                "the body frame and heading_deg are not gated by this rule"
+            ),
+        },
+        "filtered_channels": {
+            "missing_before_filtering": (
+                "gated samples are NaN in the base channels before any temporal "
+                "operator runs, so they never contribute as neighbours"
+            ),
+            "boxcar_smoothed": (
+                "the NaN-aware boxcar fills a NaN sample from finite neighbours; after "
+                "smoothing, each gated channel's _smoothed values are set back to NaN "
+                "on gated detection rows (and on video frames whose reason code carries "
+                "the gate bit), before the _delta_smoothed channels are computed"
+            ),
+            "median_filtered": (
+                "median_filter_signal runs with keep_invalid_nan=True: a non-finite "
+                "input sample stays NaN and is not counted as finite, so gated samples "
+                "are NaN in the _median variants with no re-mask"
+            ),
+            "delta": "NaN unless both adjacent samples are finite (unchanged operator)",
+            "derivative": (
+                "speed and acceleration use the eye or frame validity, so gated samples "
+                "are NaN and are never the previous valid sample (unchanged operator)"
+            ),
+            "frame_rows": (
+                "a video frame with exactly one detection row takes that row's values "
+                "and reason bits; frames with zero or several rows stay NaN"
+            ),
+        },
+        "gated_row_counts": dict(record["eye_unusable_row_counts"]),
+        "selector_eligibility": (
+            "a gated run is never selector eligible: it is published complete as a "
+            "named candidate, stage_selector_eligible stays false, latest and "
+            "latest_complete are not moved and no registry activation is emitted; "
+            "read it by its exact run name"
+        ),
+    }
 
 
 def _v7_ellipse_input_contract(v6_ellipse_input: Mapping[str, Any]) -> Dict[str, object]:
@@ -1653,6 +2050,11 @@ def _eye_angle_algorithm_contract(
         method_version=context.method_version,
         median_window_ms=median_window_ms,
         median_window_ms_source=median_window_ms_source,
+        **(
+            {"mask_quality": context.mask_quality_contract}
+            if context.mask_quality_contract is not None
+            else {}
+        ),
     )
 
 
@@ -1682,6 +2084,20 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
         raise ValueError(
             "eye_angle_source_contracts.ellipse_source must be present exactly for "
             f"{EYE_ANGLE_METHOD_VERSION_V7}."
+        )
+    mask_quality = source_contracts.get("mask_quality")
+    if "mask_quality" in source_contracts:
+        if method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+            raise ValueError(
+                "eye_angle_source_contracts.mask_quality may be present only for "
+                f"{EYE_ANGLE_METHOD_VERSION_V6} and {EYE_ANGLE_METHOD_VERSION_V7}."
+            )
+        validate_eye_angle_mask_quality_source_contract(
+            mask_quality,
+            method_version=method_version,
+            row_count=attrs.get("num_detections"),
+            refined_run_name=attrs.get("source_refined_subject_masks_run"),
+            source_contracts=source_contracts,
         )
     eye_geometry = source_contracts.get("eye_geometry")
     if type(eye_geometry) is not dict:
@@ -1751,6 +2167,7 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
         ),
         method_version=method_version,
         **_median_contract_arguments_from_attrs(attrs, method_version),
+        **({"mask_quality": mask_quality} if "mask_quality" in source_contracts else {}),
     )
 
 
@@ -1808,6 +2225,10 @@ def validate_eye_angle_persisted_contract_manifests(
             errors.append(
                 "eye_angle_algorithm_contract must exactly equal the reconstructed executable contract"
             )
+    if observed_method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS and (
+        "source_mask_quality_run" in attrs
+    ):
+        errors.append("an ungated run must not carry source_mask_quality_run")
     exact_scalars = {
         "method": EYE_ANGLE_METHOD,
         "row_axis": EYE_ANGLE_ROW_AXIS,
@@ -1851,12 +2272,41 @@ def validate_eye_angle_persisted_contract_manifests(
                 "angle_median_window_frames/angle_median_min_finite must equal the "
                 "values derived from the recorded window_ms and fps"
             )
-        expected_map = json.loads(json.dumps(REASON_CODE_MAP_V6))
+        source_contracts_attr = attrs.get("eye_angle_source_contracts")
+        gated_source = isinstance(source_contracts_attr, Mapping) and (
+            "mask_quality" in source_contracts_attr
+        )
+        if gated_source:
+            record = source_contracts_attr["mask_quality"].get("quality_run")
+            expected_flat = record.get("run_name") if isinstance(record, Mapping) else None
+            if attrs.get("source_mask_quality_run") != expected_flat or expected_flat is None:
+                errors.append(
+                    "source_mask_quality_run must equal the sealed quality run name on a "
+                    "gated run"
+                )
+        elif "source_mask_quality_run" in attrs:
+            errors.append("an ungated run must not carry source_mask_quality_run")
+        # The gated map goes with the gate contract and only with it.
+        mask_quality_gated = isinstance(algorithm, Mapping) and (
+            "mask_quality_gate" in algorithm
+        )
+        expected_map = json.loads(
+            json.dumps(
+                REASON_CODE_MAP_V6_MASK_QUALITY_GATED
+                if mask_quality_gated
+                else REASON_CODE_MAP_V6
+            )
+        )
         observed_map = attrs.get("reason_code_map")
         if not isinstance(observed_map, Mapping) or {
             str(key): value for key, value in observed_map.items()
         } != expected_map:
-            errors.append("reason_code_map must exactly equal the v6 reason-code map")
+            errors.append(
+                "reason_code_map must exactly equal the mask-quality-gated v6 "
+                "reason-code map (the run carries the mask_quality_gate contract)"
+                if mask_quality_gated
+                else "reason_code_map must exactly equal the v6 reason-code map"
+            )
     return tuple(errors)
 
 
@@ -2806,6 +3256,29 @@ def build_parser() -> argparse.ArgumentParser:
             f"{EYE_ANGLE_METHOD_VERSION_V7} only: admit an eye-geometry run produced "
             "from a dirty tree (tests and development only). Refused by default; the "
             "producing commit and dirty flag are always recorded in ellipse_source."
+        ),
+    )
+    parser.add_argument(
+        "--mask-quality-run",
+        default=None,
+        help=(
+            f"Opt-in eye-mask quality gate ({EYE_ANGLE_METHOD_VERSION_V6} and "
+            f"{EYE_ANGLE_METHOD_VERSION_V7} only): the exact "
+            "subject_mask_quality_runs/<run> (never a selector) whose per-eye "
+            "proposed_component_usable verdicts make an unusable eye's angles NaN. "
+            "It must bind the refined mask run and rows of this run's sources and "
+            "use an admitted recipe. A gated run is never selector eligible: it is "
+            "written as a named candidate and latest is not moved. Absent: no gate "
+            "and no gate record."
+        ),
+    )
+    parser.add_argument(
+        "--mask-quality-store",
+        default=None,
+        help=(
+            "With --mask-quality-run only: the separate Zarr store (for example a "
+            "standalone selector-ineligible quality publication) holding that run, "
+            "opened read-only. Absent: the run is read from the recording archive."
         ),
     )
     parser.add_argument(
@@ -4040,14 +4513,14 @@ def _subject_shape_bundle_refined_binding(group: Any) -> Optional[dict[str, Any]
         != _canonical_json_sha256(record)
     ):
         raise ValueError(
-            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses the subject-shape run: its "
+            "Eye angles refuse the subject-shape run: its "
             f"{SUBJECT_SHAPE_SOURCE_BINDING_ATTR} record does not reproduce its digest."
         )
     authorities = record.get("authorities")
     if not isinstance(authorities, Mapping):
         raise ValueError(
-            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses the subject-shape run: its source "
-            "binding names no refined-run authority."
+            "Eye angles refuse the subject-shape run: its source binding names no "
+            "refined-run authority."
         )
     return {
         "refined_run_path": authorities.get("refined_run_path"),
@@ -4259,6 +4732,200 @@ def _admit_v7_ellipse_source(
     )
 
 
+def _admit_eye_angle_mask_quality(
+    root: zarr.Group,
+    *,
+    method_version: str,
+    eye_geometry: Any,
+    body_frame_supplier: Mapping[str, Any],
+    row_count: int,
+    instance_key_node: Any,
+    instance_key_path: str,
+    frame_indices_node: Any,
+    frame_indices_path: str,
+    mask_quality_run: str,
+    staged_record: Optional[Mapping[str, Any]],
+    quality_store: Any = None,
+    validated_record: Optional[Mapping[str, Any]] = None,
+    ellipse_source_contract: Optional[Mapping[str, Any]] = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Admit one named quality run's eye verdicts for the gate, or refuse.
+
+    Live (no ``staged_record``): the run is admitted with the existing
+    publication validator (``build_subject_mask_quality_eye_verdict_record``),
+    its recipe must be in ``EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES``,
+    the refined member it binds must be the refined run this eye-angle run's
+    subject-shape side sealed (same path and the same core run-manifest
+    payload digest, compared with the refined eye-assignment evidence and,
+    for a bundle-sourced subject shape, with its sealed source binding), and
+    its rows must be the eye-angle rows (count, instance_key,
+    source_acquisition_frame_index, source_mask_row_ids == arange).
+    Staged (``staged_record`` from a sealed receipt): the record is re-opened
+    without archive validation; the staged verdict payload is bound by the
+    receipt's chunk digests and the receipt seals this same record.
+    ``validated_record`` (a direct-writer dask worker): the driver admitted
+    the run live and hands over its record plus each chunk's verdict digest;
+    the worker re-opens the run from the same store without re-validating it
+    and refuses a chunk whose verdicts differ from the driver's digest.
+    """
+
+    if method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+        raise ValueError(
+            f"The eye-mask quality gate applies only to {EYE_ANGLE_METHOD_VERSION_V6} "
+            f"and {EYE_ANGLE_METHOD_VERSION_V7}; {method_version} is refused."
+        )
+    name = exact_subject_mask_quality_run_name(mask_quality_run)
+    if staged_record is not None and quality_store is not None:
+        raise ValueError(
+            "A staged (receipt-bound) eye-mask quality gate reads its quality run "
+            "from the staged archive; a separate quality store is not supported there."
+        )
+    if staged_record is not None and validated_record is not None:
+        raise ValueError("A staged and a driver-validated quality record are exclusive.")
+    sealed = staged_record if staged_record is not None else validated_record
+    verdicts = resolve_subject_mask_quality_eye_verdicts(
+        root,
+        name,
+        sealed_record=sealed,
+        validate_live=sealed is None,
+        quality_store=quality_store,
+    )
+    record = verdicts.record
+    run_path = record["run_path"]
+    recipe = (record["profile_id"], record["profile_version"], record["policy_digest"])
+    if recipe not in EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES:
+        same_recipe = sorted(
+            entry
+            for entry in EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES
+            if entry[:2] == recipe[:2]
+        )
+        if same_recipe:
+            raise ValueError(
+                f"The eye-mask quality gate refuses {run_path}: recipe {recipe[0]!r} "
+                f"version {recipe[1]} was run with policy digest {recipe[2]}, but the "
+                f"gate admits only policy digest {same_recipe[0][2]} (the reviewed "
+                "default thresholds)."
+            )
+        admitted = sorted(entry[:2] for entry in EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES)
+        raise ValueError(
+            f"The eye-mask quality gate does not admit {run_path}: its recipe "
+            f"{recipe[0]!r} version {recipe[1]} is not in the admitted list "
+            f"{admitted!r}"
+            + (
+                " (the default recipe cannot tell a fused eye pair from two eyes)."
+                if recipe[0] == "subject_v1_lr_observation_local"
+                else "."
+            )
+        )
+    if int(record["row_count"]) != int(row_count):
+        raise ValueError(
+            f"The eye-mask quality gate refuses {run_path}: it has "
+            f"{record['row_count']} rows but the eye-angle rows number {row_count}."
+        )
+
+    # The refined member: compared only with digests SEALED when this run's
+    # sources were made, never with a value re-derived from the live
+    # recording (the refined eye-assignment evidence reads the live manifest).
+    subject_refined_name = getattr(eye_geometry, "source_refined_subject_run", None)
+    subject_refined_path = (
+        f"{EYE_GEOMETRY_STAGE_REFINED_SUBJECT}/{subject_refined_name}"
+        if subject_refined_name
+        else None
+    )
+    quality_refined_path = str(record["refined_source"]["run_path"])
+    quality_refined_digest = record["refined_source"]["manifest_payload_digest"]
+    bundle_binding = _subject_shape_bundle_refined_binding(eye_geometry.group)
+    if bundle_binding is None:
+        raise ValueError(
+            f"The eye-mask quality gate refuses {run_path}: the subject-shape run "
+            f"{eye_geometry.group_path} seals no refined member (it carries no "
+            f"{SUBJECT_SHAPE_SOURCE_BINDING_ATTR}), so the quality run's refined "
+            "binding cannot be compared with a digest sealed when the eye-angle "
+            "sources were made. The gate needs a bundle-sourced subject-shape run."
+        )
+    sealed_comparisons = [
+        (
+            EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE,
+            str(bundle_binding["refined_run_path"]).lstrip("/"),
+            bundle_binding["refined_manifest_payload_digest"],
+        )
+    ]
+    if method_version == EYE_ANGLE_METHOD_VERSION_V7:
+        authority = (
+            ellipse_source_contract.get("source_authority")
+            if isinstance(ellipse_source_contract, Mapping)
+            else None
+        )
+        geometry_refined = (
+            authority.get("refined_source") if isinstance(authority, Mapping) else None
+        )
+        if not isinstance(geometry_refined, Mapping):
+            raise ValueError(
+                f"The eye-mask quality gate refuses {run_path}: the v7 eye-geometry "
+                "authority seals no refined member."
+            )
+        sealed_comparisons.append(
+            (
+                EYE_ANGLE_MASK_QUALITY_SEALED_BY_EYE_GEOMETRY,
+                str(geometry_refined.get("run_path")).lstrip("/"),
+                geometry_refined.get("run_manifest_payload_digest"),
+            )
+        )
+    mismatches = [
+        f"{label}: refined run {path!r} digest {digest} vs the quality run's "
+        f"{quality_refined_path!r} digest {quality_refined_digest}"
+        for label, path, digest in sealed_comparisons
+        if path != quality_refined_path or digest != quality_refined_digest
+    ]
+    if quality_refined_path != subject_refined_path:
+        mismatches.append(
+            f"refined run {quality_refined_path!r} (quality run) vs "
+            f"{subject_refined_path!r} (subject shape)"
+        )
+    if mismatches:
+        raise ValueError(
+            f"The eye-mask quality gate refuses {run_path}: it and this run's sealed "
+            "sources do not bind the same refined mask run: "
+            + "; ".join(mismatches)
+            + "."
+        )
+    if staged_record is None and validated_record is None:
+        verdicts.require_row_identity(
+            instance_key=instance_key_node,
+            source_acquisition_frame_index=frame_indices_node,
+        )
+    contract = _canonical_json_copy(
+        {
+            "schema_id": EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_ID,
+            "schema_version": EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_VERSION,
+            "quality_run": dict(record),
+            "verdict_array": SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY,
+            "verdict_components": list(SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS),
+            "observation_verdict_used": False,
+            "admitted_recipe": list(recipe),
+            "refined_binding": {
+                "refined_run_path": quality_refined_path,
+                "refined_manifest_payload_digest": quality_refined_digest,
+                "subject_shape_run_path": eye_geometry.group_path,
+                "compared_with": [
+                    {
+                        "sealed_by": label,
+                        "refined_run_path": path,
+                        "refined_manifest_payload_digest": digest,
+                    }
+                    for label, path, digest in sealed_comparisons
+                ],
+            },
+            "row_identity_check": {
+                "row_count": int(row_count),
+                "rule": EYE_ANGLE_MASK_QUALITY_ROW_IDENTITY_RULE,
+                "compared_with_arrays": [str(instance_key_path), str(frame_indices_path)],
+            },
+        }
+    )
+    return verdicts, contract
+
+
 def require_clean_eye_geometry_producer(
     ellipse_source_contract: Any,
     *,
@@ -4310,8 +4977,30 @@ def _resolve_eye_angle_inputs(
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: Optional[str] = None,
     _staged_eye_geometry_run_authority: Optional[Mapping[str, Any]] = None,
+    mask_quality_run: Optional[str] = None,
+    _staged_mask_quality_record: Optional[Mapping[str, Any]] = None,
+    mask_quality_store: Optional[Any] = None,
+    _validated_mask_quality_record: Optional[Mapping[str, Any]] = None,
 ) -> EyeAngleInputContext:
     method_version = _require_eye_angle_method_version(method_version)
+    if mask_quality_run is None:
+        if _staged_mask_quality_record is not None or mask_quality_store is not None:
+            raise ValueError(
+                "A staged eye-mask quality record needs its named quality run."
+            )
+    elif method_version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+        raise ValueError(
+            f"The eye-mask quality gate (--mask-quality-run) applies only to "
+            f"{EYE_ANGLE_METHOD_VERSION_V6} and {EYE_ANGLE_METHOD_VERSION_V7}; "
+            f"{method_version} is refused."
+        )
+    elif (_staged_mask_quality_record is None) != (
+        _staged_subject_shape_authority is None
+    ):
+        raise ValueError(
+            "Staged eye-angle resolution of a gated run needs both the staged "
+            "subject-shape authority and the sealed eye-mask quality record."
+        )
     if method_version == EYE_ANGLE_METHOD_VERSION_V7:
         if eye_geometry_run is None:
             raise ValueError(
@@ -4478,6 +5167,26 @@ def _resolve_eye_angle_inputs(
             ellipse_source=ellipse_source,
             row_count=row_count,
         )
+    mask_quality = None
+    mask_quality_contract = None
+    if mask_quality_run is not None:
+        assert body_frame_supplier is not None and instance_key_source is not None
+        mask_quality, mask_quality_contract = _admit_eye_angle_mask_quality(
+            root,
+            method_version=method_version,
+            eye_geometry=eye_geometry,
+            body_frame_supplier=body_frame_supplier,
+            row_count=row_count,
+            instance_key_node=instance_key_source["instance_key"],
+            instance_key_path=str(instance_key_path),
+            frame_indices_node=kp_group[frame_indices_key],
+            frame_indices_path=frame_indices_path,
+            mask_quality_run=mask_quality_run,
+            staged_record=_staged_mask_quality_record,
+            quality_store=mask_quality_store,
+            validated_record=_validated_mask_quality_record,
+            ellipse_source_contract=ellipse_source_contract,
+        )
     return EyeAngleInputContext(
         eye_geometry=eye_geometry,
         kp_group=kp_group,
@@ -4508,6 +5217,8 @@ def _resolve_eye_angle_inputs(
         body_frame_supplier=body_frame_supplier,
         ellipse_source=ellipse_source,
         ellipse_source_contract=ellipse_source_contract,
+        mask_quality=mask_quality,
+        mask_quality_contract=mask_quality_contract,
     )
 
 
@@ -4562,6 +5273,8 @@ def _staged_input_source_identity(context: EyeAngleInputContext) -> dict[str, An
 
 
 def _context_worker_logical_inputs(context: EyeAngleInputContext) -> tuple[str, ...]:
+    if context.mask_quality is not None:
+        return _EYE_ANGLE_WORKER_LOGICAL_INPUTS_MASK_QUALITY_GATED
     return (
         _EYE_ANGLE_WORKER_LOGICAL_INPUTS
         if context.method_version == EYE_ANGLE_METHOD_VERSION_V5
@@ -4573,8 +5286,21 @@ def _context_receipt_schema_version(context: EyeAngleInputContext) -> int:
     if context.method_version == EYE_ANGLE_METHOD_VERSION_V5:
         return EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION
     if context.method_version == EYE_ANGLE_METHOD_VERSION_V7:
-        return EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7
-    return EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
+        return (
+            EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7_MASK_QUALITY_GATED
+            if context.mask_quality is not None
+            else EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7
+        )
+    return (
+        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6_MASK_QUALITY_GATED
+        if context.mask_quality is not None
+        else EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V6
+    )
+
+
+def _mask_quality_assembly(context: EyeAngleInputContext) -> str:
+    left, right = context.mask_quality.eye_columns
+    return f"select_axis_1_columns_{left}_{right}_eye_left_then_eye_right_astype_bool"
 
 
 def _ellipse_geometry(context: EyeAngleInputContext) -> Any:
@@ -4740,6 +5466,19 @@ def _logical_input_source_specs(
             direct_paths[name] = path
             normalized_dtypes[name] = np.dtype(dtype).str
             normalized_assemblies[name] = assembly
+    if context.mask_quality is not None:
+        verdict_node = context.mask_quality.verdict_array
+        specs[_EYE_ANGLE_MASK_QUALITY_LOGICAL_INPUT] = {
+            "source_array_refs": [
+                f"{context.mask_quality.run_path}/{SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY}"
+            ],
+            "source_dtypes": [np.dtype(verdict_node.dtype).str],
+            "source_shapes": [[int(value) for value in verdict_node.shape]],
+            "assembly": _mask_quality_assembly(context),
+            "snapshot_dtype": np.dtype(bool).str,
+            "snapshot_shape": [int(verdict_node.shape[0]), 2],
+            "canonicalization": EYE_ANGLE_INPUT_PAYLOAD_CANONICALIZATION,
+        }
     for name, node in direct_nodes.items():
         snapshot_dtype = normalized_dtypes.get(name, np.dtype(node.dtype).str)
         specs[name] = {
@@ -4807,6 +5546,15 @@ def _load_eye_angle_chunk_input_snapshot(
             if context.method_version != EYE_ANGLE_METHOD_VERSION_V5
             else {}
         ),
+        **(
+            {
+                "eye_mask_quality_usable": _owned_c_array(
+                    context.mask_quality.eye_usable(start_row, stop_row), dtype=bool
+                )
+            }
+            if context.mask_quality is not None
+            else {}
+        ),
     )
 
 
@@ -4821,9 +5569,14 @@ def _snapshot_logical_inputs(snapshot: _EyeAngleChunkInputSnapshot) -> tuple[str
         getattr(snapshot, name) is not None
         for name in _EYE_ANGLE_V6_BODY_FRAME_LOGICAL_INPUTS
     ]
+    gated = snapshot.eye_mask_quality_usable is not None
     if all(present):
-        return _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6
-    if any(present):
+        return (
+            _EYE_ANGLE_WORKER_LOGICAL_INPUTS_MASK_QUALITY_GATED
+            if gated
+            else _EYE_ANGLE_WORKER_LOGICAL_INPUTS_V6
+        )
+    if any(present) or gated:
         raise ValueError("Eye-angle snapshot has a partial body-frame input set.")
     return _EYE_ANGLE_WORKER_LOGICAL_INPUTS
 
@@ -5153,6 +5906,36 @@ def _scan_stacked_receipt_input(
         position = stop_row
 
 
+def _scan_mask_quality_receipt_input(
+    node: Any,
+    *,
+    array_ref: str,
+    columns: tuple[int, int],
+    accumulator: _LogicalInputReceiptAccumulator,
+    full_hash: Any,
+    telemetry: Optional[dict[str, Any]] = None,
+) -> None:
+    """Stream the quality verdict array once: its sealed full digest and the
+    eye columns that become the worker input."""
+
+    cursor = _AccessAlignedRowCursor(
+        node,
+        array_ref=array_ref,
+        dtype=bool,
+        telemetry=telemetry,
+    )
+    position = 0
+    while position < cursor.row_count:
+        stop_row, values = cursor.span_from(position)
+        part = values[: stop_row - position]
+        full_hash.update(np.ascontiguousarray(part).view(np.uint8))
+        accumulator.update(
+            start_row=position,
+            values=np.ascontiguousarray(part[:, list(columns)]),
+        )
+        position = stop_row
+
+
 def _receipt_chunk_records(
     accumulators: Mapping[str, _LogicalInputReceiptAccumulator],
     *,
@@ -5345,7 +6128,7 @@ def _build_staged_eye_angle_input_integrity_receipt(
     # body frame and is sealed below as before).
     ellipse_geometry = _ellipse_geometry(context)
     ellipse_authority = getattr(ellipse_geometry, "source_authority", None)
-    v7_receipt = receipt_schema_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7
+    v7_receipt = context.method_version == EYE_ANGLE_METHOD_VERSION_V7
     ellipse_authority_label = "eye-geometry run" if v7_receipt else "canonical subject-shape"
     if not isinstance(ellipse_authority, Mapping) or not _is_sha256(
         ellipse_authority.get("record_sha256")
@@ -5447,6 +6230,25 @@ def _build_staged_eye_angle_input_integrity_receipt(
             context
         ).items():
             direct_sources[name] = (node, array_ref, dtype)
+    mask_quality_hash = None
+    if context.mask_quality is not None:
+        mask_quality_hash = hashlib.sha256()
+        scan_tasks.append(
+            (
+                _scan_mask_quality_receipt_input,
+                (context.mask_quality.verdict_array,),
+                {
+                    "array_ref": (
+                        f"{context.mask_quality.run_path}/"
+                        f"{SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY}"
+                    ),
+                    "columns": context.mask_quality.eye_columns,
+                    "accumulator": accumulators[_EYE_ANGLE_MASK_QUALITY_LOGICAL_INPUT],
+                    "full_hash": mask_quality_hash,
+                    "telemetry": source_array_telemetry,
+                },
+            )
+        )
     for name in (
         *keypoint_input_names,
         *(
@@ -5537,6 +6339,18 @@ def _build_staged_eye_angle_input_integrity_receipt(
                     f"Eye-angle receipt snapshot for {name!r} differs from its "
                     "body-frame subject-shape authority."
                 )
+    mask_quality_record = (
+        context.mask_quality.record if context.mask_quality is not None else None
+    )
+    if mask_quality_record is not None:
+        assert mask_quality_hash is not None
+        if mask_quality_hash.hexdigest() != mask_quality_record["arrays"][
+            SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY
+        ]["sha256"]:
+            raise ValueError(
+                "Eye-angle receipt snapshot of the quality verdicts differs from the "
+                "admitted quality run record."
+            )
 
     body = {
         "schema_id": EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_ID,
@@ -5568,6 +6382,14 @@ def _build_staged_eye_angle_input_integrity_receipt(
                 "eye_geometry_run_authority": _canonical_json_copy(ellipse_authority),
             }
             if v7_receipt
+            else {}
+        ),
+        **(
+            {
+                "mask_quality_source_sha256": str(mask_quality_record["record_sha256"]),
+                "mask_quality_source": _canonical_json_copy(dict(mask_quality_record)),
+            }
+            if mask_quality_record is not None
             else {}
         ),
         "keypoint_axis": _keypoint_axis_receipt(context),
@@ -5755,6 +6577,29 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
             raise ValueError(
                 "Staged eye-angle v3 receipt must name eye_angle_analysis.v7."
             )
+    if type(receipt_version) is int and (
+        receipt_version in _EYE_ANGLE_MASK_QUALITY_GATED_RECEIPT_VERSIONS
+    ):
+        gated_method = _EYE_ANGLE_RECEIPT_VERSION_METHOD[receipt_version]
+        expected_fields = expected_fields | {
+            "eye_angle_method_version",
+            "mask_quality_source_sha256",
+            "mask_quality_source",
+            *(
+                ("eye_geometry_run_authority_sha256", "eye_geometry_run_authority")
+                if gated_method == EYE_ANGLE_METHOD_VERSION_V7
+                else ()
+            ),
+        }
+        if canonical.get("eye_angle_method_version") != gated_method:
+            raise ValueError(
+                f"Staged eye-angle v{receipt_version} receipt must name {gated_method}."
+            )
+        record = validate_subject_mask_quality_eye_verdict_record(
+            canonical.get("mask_quality_source")
+        )
+        if canonical.get("mask_quality_source_sha256") != record["record_sha256"]:
+            raise ValueError("Nested eye-mask quality record is missing or stale.")
     if set(canonical) != expected_fields:
         raise ValueError("Staged eye-angle input integrity receipt fields are not exact.")
     if (
@@ -5817,7 +6662,10 @@ def _canonical_staged_input_integrity_receipt(value: Any) -> dict[str, Any]:
     ):
         raise ValueError("Nested canonical keypoint authority is missing or stale.")
     canonical["canonical_keypoint_authority"] = keypoint_authority
-    if receipt_version == EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7:
+    if receipt_version in (
+        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7,
+        EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7_MASK_QUALITY_GATED,
+    ):
         geometry_run_authority = canonical.get("eye_geometry_run_authority")
         issues = validate_eye_geometry_run_authority(geometry_run_authority)
         if issues or canonical.get("eye_geometry_run_authority_sha256") != (
@@ -5963,9 +6811,20 @@ def _staged_eye_geometry_run_authority_from_input_receipt(
     """The sealed eye-geometry run authority of a v3 (v7) receipt, else None."""
 
     canonical = _canonical_staged_input_integrity_receipt(receipt)
-    if canonical["schema_version"] != EYE_ANGLE_STAGED_INPUT_INTEGRITY_SCHEMA_VERSION_V7:
+    if "eye_geometry_run_authority" not in canonical:
         return None
     return _canonical_json_copy(canonical["eye_geometry_run_authority"])
+
+
+def _staged_mask_quality_record_from_input_receipt(
+    receipt: Mapping[str, Any],
+) -> Optional[dict[str, Any]]:
+    """The sealed eye-mask quality record of a gated (v4/v5) receipt, else None."""
+
+    canonical = _canonical_staged_input_integrity_receipt(receipt)
+    if "mask_quality_source" not in canonical:
+        return None
+    return _canonical_json_copy(canonical["mask_quality_source"])
 
 
 def _staged_keypoint_authority_from_input_receipt(
@@ -6172,6 +7031,14 @@ def _validate_staged_eye_angle_input_integrity_receipt(
                 "Staged eye-angle integrity receipt is not bound to this exact "
                 "eye-geometry run authority."
             )
+    if context.mask_quality is not None and (
+        _canonical_json_copy(dict(context.mask_quality.record))
+        != canonical.get("mask_quality_source")
+    ):
+        raise ValueError(
+            "Staged eye-angle integrity receipt is not bound to this exact "
+            "eye-mask quality record."
+        )
     if canonical["source_identity"] != _staged_input_source_identity(context):
         raise ValueError("Staged eye-angle receipt names different source runs or paths.")
     if canonical["source_contract_sha256"] != _canonical_json_sha256(
@@ -6213,6 +7080,15 @@ def _validate_staged_eye_angle_input_integrity_receipt(
         _verify_receipt_geometry_payloads(context, geometry_parts)
         if body_frame_parts:
             _verify_receipt_body_frame_payloads(context, body_frame_parts)
+        if context.mask_quality is not None and (
+            context.mask_quality.verdict_array_sha256()
+            != context.mask_quality.record["arrays"][
+                SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY
+            ]["sha256"]
+        ):
+            raise ValueError(
+                "Staged eye-mask quality verdicts differ from their sealed record."
+            )
     return canonical
 
 
@@ -6396,6 +7272,7 @@ def _process_and_write_eye_angle_chunk_groups(
     fps: Optional[float],
     execution_backend: str,
     _staged_input_integrity_chunk: Optional[Mapping[str, Any]] = None,
+    _mask_quality_chunk_sha256: Optional[str] = None,
 ) -> dict[str, object]:
     chunk_start = time.perf_counter()
     row_slice = slice(int(start_row), int(stop_row))
@@ -6431,6 +7308,15 @@ def _process_and_write_eye_angle_chunk_groups(
         if integrity_chunk is not None
         else None
     )
+    if _mask_quality_chunk_sha256 is not None and (
+        snapshot.eye_mask_quality_usable is None
+        or array_values_sha256(snapshot.eye_mask_quality_usable)
+        != _mask_quality_chunk_sha256
+    ):
+        raise ValueError(
+            "Eye-angle worker quality verdicts differ from the verdicts the driver "
+            "admitted for this chunk."
+        )
     timing["read_seconds"] = float(time.perf_counter() - phase_start)
 
     phase_start = time.perf_counter()
@@ -6452,6 +7338,7 @@ def _process_and_write_eye_angle_chunk_groups(
             body_frame_forward_axis_xy=snapshot.body_frame_forward_axis_xy,
             body_frame_left_axis_xy=snapshot.body_frame_left_axis_xy,
             body_frame_axis_valid=snapshot.body_frame_axis_valid,
+            eye_mask_usable=snapshot.eye_mask_quality_usable,
         )
     timing["compute_seconds"] = float(time.perf_counter() - phase_start)
 
@@ -6500,7 +7387,22 @@ def _process_and_write_eye_angle_chunk(
     _staged_input_integrity_receipt: Optional[Mapping[str, Any]] = None,
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: Optional[str] = None,
+    mask_quality_run: Optional[str] = None,
+    mask_quality_store: Optional[str] = None,
+    _mask_quality_record: Optional[Mapping[str, Any]] = None,
+    _mask_quality_chunk_sha256: Optional[str] = None,
 ) -> dict[str, object]:
+    if (_mask_quality_record is None) != (_mask_quality_chunk_sha256 is None) or (
+        _mask_quality_record is not None and _staged_input_integrity_receipt is not None
+    ):
+        raise ValueError(
+            "A driver-validated quality record needs its chunk digest and no receipt."
+        )
+    staged_mask_quality_record = (
+        _staged_mask_quality_record_from_input_receipt(_staged_input_integrity_receipt)
+        if _staged_input_integrity_receipt is not None
+        else None
+    )
     staged_eye_geometry_run_authority = (
         _staged_eye_geometry_run_authority_from_input_receipt(
             _staged_input_integrity_receipt
@@ -6535,6 +7437,10 @@ def _process_and_write_eye_angle_chunk(
         method_version=method_version,
         eye_geometry_run=eye_geometry_run,
         _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
+        mask_quality_run=mask_quality_run,
+        _staged_mask_quality_record=staged_mask_quality_record,
+        mask_quality_store=mask_quality_store,
+        _validated_mask_quality_record=_mask_quality_record,
     )
     staged_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -6563,7 +7469,28 @@ def _process_and_write_eye_angle_chunk(
         fps=fps,
         execution_backend=DASK_WORKER_EXECUTION_BACKEND,
         _staged_input_integrity_chunk=integrity_chunk,
+        _mask_quality_chunk_sha256=_mask_quality_chunk_sha256,
     )
+
+
+def _driver_mask_quality_chunk_digests(
+    context: EyeAngleInputContext, chunks: Sequence[tuple[int, int]]
+) -> list[str]:
+    """Direct-writer dask runs: the driver's per-chunk digests of the admitted
+    eye verdicts, read once; the full verdict array must still equal the
+    admitted record (workers then need not re-validate the quality run)."""
+
+    verdicts = context.mask_quality
+    if verdicts.verdict_array_sha256() != verdicts.record["arrays"][
+        SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY
+    ]["sha256"]:
+        raise ValueError("Quality verdicts changed after their admission.")
+    return [
+        array_values_sha256(
+            _owned_c_array(verdicts.eye_usable(start_row, stop_row), dtype=bool)
+        )
+        for start_row, stop_row in chunks
+    ]
 
 
 def _compute_dask_tasks(
@@ -6601,6 +7528,34 @@ def _compute_dask_tasks(
     return [dict(result) for result in results]
 
 
+def _remask_mask_quality_gated(
+    reason_codes: np.ndarray,
+    *,
+    base: Mapping[str, Sequence[np.ndarray]],
+    filtered: Mapping[str, Sequence[np.ndarray]],
+) -> None:
+    """Gated runs only: NaN every filtered variant of a gated channel in place.
+
+    ``reason_codes`` (detection rows or video frames) carries the gate bits.
+    The base channels must already be NaN where gated (the kernel did that);
+    anything else is an internal error, not something to repair here.
+    """
+
+    codes = np.asarray(reason_codes, dtype=np.uint16)
+    left = (codes & REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE) != 0
+    right = (codes & REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE) != 0
+    masks = {"left": left, "right": right, "two_eye": left | right}
+    for group, rows in masks.items():
+        for values in base[group]:
+            if np.any(np.isfinite(np.asarray(values)[rows])):
+                raise RuntimeError(
+                    "A mask-quality-gated sample is finite in a base channel; refusing "
+                    "to write the gated run."
+                )
+        for values in filtered[group]:
+            values[rows] = np.nan
+
+
 def _is_selector_eligible_eye_angle_output(
     *,
     diagnostic_output: bool,
@@ -6608,8 +7563,13 @@ def _is_selector_eligible_eye_angle_output(
     output_layout: str,
     storage_candidate: bool = False,
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
+    mask_quality_gated: bool = False,
 ) -> bool:
     """Allow canonical activation only for the maintained compact-v7 layout.
+
+    A run made with the opt-in eye-mask quality gate is a named candidate and
+    is never selector eligible (it must not silently replace the ungated run
+    that ``latest`` consumers read).
 
     Both accepted method versions (eye_angle_analysis.v5, the default, and
     eye_angle_analysis.v6, accepted after its one-recording canary) follow the
@@ -6619,6 +7579,8 @@ def _is_selector_eligible_eye_angle_output(
     """
 
     if _require_eye_angle_method_version(method_version) == EYE_ANGLE_METHOD_VERSION_V7:
+        return False
+    if mask_quality_gated:
         return False
     return (
         not diagnostic_output
@@ -6663,6 +7625,18 @@ def run(
         else None
     )
     eye_geometry_run = getattr(args, "eye_geometry_run", None)
+    mask_quality_run = getattr(args, "mask_quality_run", None)
+    mask_quality_store = getattr(args, "mask_quality_store", None)
+    staged_mask_quality_record = (
+        _staged_mask_quality_record_from_input_receipt(_staged_input_integrity_receipt)
+        if _staged_input_integrity_receipt is not None
+        else None
+    )
+    if (staged_mask_quality_record is not None) and mask_quality_run is None:
+        raise ValueError(
+            "The staged eye-angle receipt seals an eye-mask quality gate; name its "
+            "quality run with --mask-quality-run."
+        )
     context = _resolve_eye_angle_inputs(
         root,
         subject_shape_run=args.subject_shape_run,
@@ -6679,7 +7653,11 @@ def run(
         method_version=method_version,
         eye_geometry_run=eye_geometry_run,
         _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
+        mask_quality_run=mask_quality_run,
+        _staged_mask_quality_record=staged_mask_quality_record,
+        mask_quality_store=mask_quality_store,
     )
+    mask_quality_gated = context.mask_quality_contract is not None
     staged_input_integrity_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
             context,
@@ -6956,6 +7934,13 @@ def run(
             if staged_input_integrity_receipt is not None
             else None
         )
+        # Receipt-backed workers bind verdicts through the receipt; direct
+        # gated workers get the driver's admitted record and chunk digests.
+        worker_mask_quality_digests = (
+            _driver_mask_quality_chunk_digests(context, chunks)
+            if mask_quality_gated and staged_input_integrity_receipt is None
+            else None
+        )
         tasks = [
             delayed(_process_and_write_eye_angle_chunk)(
                 worker_zarr_path,
@@ -6987,11 +7972,38 @@ def run(
                     if method_version == EYE_ANGLE_METHOD_VERSION_V7
                     else {}
                 ),
+                **(
+                    {
+                        "mask_quality_run": context.mask_quality.run_name,
+                        "mask_quality_store": mask_quality_store,
+                    }
+                    if mask_quality_gated
+                    else {}
+                ),
+                **(
+                    {
+                        "_mask_quality_record": _canonical_json_copy(
+                            dict(context.mask_quality.record)
+                        ),
+                        "_mask_quality_chunk_sha256": worker_mask_quality_digests[
+                            chunk_index
+                        ],
+                    }
+                    if worker_mask_quality_digests is not None
+                    else {}
+                ),
             )
             for chunk_index, (start_row, stop_row) in enumerate(chunks)
         ]
         results = _compute_dask_tasks(tasks, scheduler_key=scheduler_key, num_workers=args.num_workers)
     else:
+        # Same per-chunk binding as the dask path: a verdict change made (and
+        # perhaps reverted) between admission and a chunk's read is refused.
+        serial_mask_quality_digests = (
+            _driver_mask_quality_chunk_digests(context, chunks)
+            if mask_quality_gated and staged_input_integrity_receipt is None
+            else None
+        )
         results = [
             _process_and_write_eye_angle_chunk_groups(
                 context,
@@ -7005,6 +8017,11 @@ def run(
                     staged_input_integrity_receipt["chunks"][chunk_index]
                     if staged_input_integrity_receipt is not None
                     else None
+                ),
+                **(
+                    {"_mask_quality_chunk_sha256": serial_mask_quality_digests[chunk_index]}
+                    if serial_mask_quality_digests is not None
+                    else {}
                 ),
             )
             for chunk_index, (start_row, stop_row) in enumerate(chunks)
@@ -7249,6 +8266,37 @@ def run(
         right_centroid_smoothed = np.array(right_centroid, copy=True)
         vergence_centroid_smoothed = np.array(vergence_centroid, copy=True)
 
+    if mask_quality_gated:
+        # The boxcar fills a NaN sample from finite neighbours; a gated sample
+        # (already NaN, so never a neighbour) must stay NaN in every smoothed
+        # variant of a gated channel.  Ungated runs never reach this block.
+        _remask_mask_quality_gated(
+            reason_codes,
+            base={
+                "left": (left_angles, left_signed, left_major_signed, left_eye_angle,
+                         left_minor_signed, left_gaze, left_gaze_signed, left_nasal_gaze),
+                "right": (right_angles, right_signed, right_major_signed, right_eye_angle,
+                          right_minor_signed, right_gaze, right_gaze_signed, right_nasal_gaze),
+                "two_eye": (vergence, vergence_signed, vergence_major_signed,
+                            vergence_minor_signed, vergence_eye_angle, vergence_gaze,
+                            vergence_gaze_signed, version, version_major, version_minor,
+                            version_gaze, mean_eye_vergence_gaze),
+            },
+            filtered={
+                "left": (left_smoothed, left_signed_smoothed, left_eye_angle_smoothed,
+                         left_minor_signed_smoothed, left_gaze_smoothed,
+                         left_gaze_signed_smoothed, left_nasal_gaze_smoothed),
+                "right": (right_smoothed, right_signed_smoothed, right_eye_angle_smoothed,
+                          right_minor_signed_smoothed, right_gaze_smoothed,
+                          right_gaze_signed_smoothed, right_nasal_gaze_smoothed),
+                "two_eye": (vergence_smoothed, vergence_signed_smoothed, version_smoothed,
+                            vergence_eye_angle_smoothed, vergence_minor_signed_smoothed,
+                            version_minor_smoothed, vergence_gaze_smoothed,
+                            vergence_gaze_signed_smoothed, mean_eye_vergence_gaze_smoothed,
+                            version_gaze_smoothed),
+            },
+        )
+
     left_delta = _compute_delta(left_angles)
     right_delta = _compute_delta(right_angles)
     vergence_delta = _compute_delta(vergence)
@@ -7422,6 +8470,40 @@ def run(
         frame_left_centroid_smoothed = np.array(frame_left_centroid, copy=True)
         frame_right_centroid_smoothed = np.array(frame_right_centroid, copy=True)
         frame_vergence_centroid_smoothed = np.array(frame_vergence_centroid, copy=True)
+
+    if mask_quality_gated:
+        _remask_mask_quality_gated(
+            frame_reason,
+            base={
+                "left": (frame_left, frame_left_eye_angle, frame_left_gaze,
+                         frame_left_gaze_signed, frame_left_nasal_gaze),
+                "right": (frame_right, frame_right_eye_angle, frame_right_gaze,
+                          frame_right_gaze_signed, frame_right_nasal_gaze),
+                "two_eye": (frame_vergence, frame_vergence_signed,
+                            frame_vergence_major_signed, frame_vergence_eye_angle,
+                            frame_vergence_signed_minor, frame_version, frame_version_major,
+                            frame_version_minor, frame_vergence_gaze,
+                            frame_vergence_gaze_signed, frame_mean_eye_vergence_gaze,
+                            frame_version_gaze),
+            },
+            filtered={
+                "left": (frame_left_smoothed, frame_left_eye_angle_smoothed,
+                         frame_left_gaze_smoothed, frame_left_gaze_signed_smoothed,
+                         frame_left_nasal_gaze_smoothed),
+                "right": (frame_right_smoothed, frame_right_eye_angle_smoothed,
+                          frame_right_gaze_smoothed, frame_right_gaze_signed_smoothed,
+                          frame_right_nasal_gaze_smoothed),
+                "two_eye": (frame_vergence_smoothed, frame_vergence_signed_smoothed,
+                            frame_vergence_major_signed_smoothed,
+                            frame_vergence_eye_angle_smoothed, frame_version_smoothed,
+                            frame_version_major_smoothed,
+                            frame_vergence_minor_signed_smoothed,
+                            frame_version_minor_smoothed, frame_vergence_gaze_smoothed,
+                            frame_vergence_gaze_signed_smoothed,
+                            frame_mean_eye_vergence_gaze_smoothed,
+                            frame_version_gaze_smoothed),
+            },
+        )
 
     frame_left_delta = _compute_delta(frame_left)
     frame_right_delta = _compute_delta(frame_right)
@@ -8104,6 +9186,13 @@ def run(
             if staged_eye_geometry_run_authority is not None
             else None
         ),
+        mask_quality_run=mask_quality_run,
+        _staged_mask_quality_record=(
+            _canonical_json_copy(staged_mask_quality_record)
+            if staged_mask_quality_record is not None
+            else None
+        ),
+        mask_quality_store=mask_quality_store,
     )
     if staged_input_integrity_receipt is not None:
         verified_staged_receipt = (
@@ -8182,9 +9271,19 @@ def run(
             "method_version": context.method_version,
             "row_axis": EYE_ANGLE_ROW_AXIS,
             "report_version": "2.0",
-            "reason_code_map": eye_angle_reason_code_map(context.method_version),
+            "reason_code_map": eye_angle_reason_code_map(
+                context.method_version, mask_quality_gated=mask_quality_gated
+            ),
             # The source of the ellipses (the eye-geometry run on v7).
             **_flat_eye_geometry_source_attrs(context),
+            # Gated runs only: names the admitted quality run, so the run's
+            # lineage hash (built from flat source_* attrs) differs from an
+            # ungated run of the same inputs.
+            **(
+                {"source_mask_quality_run": context.mask_quality.run_name}
+                if mask_quality_gated
+                else {}
+            ),
             "source_subject_shape_run": eye_geometry.source_subject_shape_run,
             "source_refined_eye_run": eye_geometry.source_refined_eye_run,
             "source_refined_subject_masks_run": eye_geometry.source_refined_subject_run,
@@ -8347,6 +9446,14 @@ def run(
             **(
                 {"ellipse_eye_geometry_run": context.ellipse_source.run_name}
                 if context.method_version == EYE_ANGLE_METHOD_VERSION_V7
+                else {}
+            ),
+            **(
+                {
+                    "mask_quality_run": context.mask_quality.run_name,
+                    "mask_quality_store": context.mask_quality.record["quality_store"],
+                }
+                if mask_quality_gated
                 else {}
             ),
             "chunk_size": chunk_size,
@@ -8599,11 +9706,17 @@ def run(
             "frame_vergence_centroid_delta_deg_smoothed": True,
         },
         "valid_reason_counts": _count_reason_bits(
-            reason_codes, eye_angle_reason_code_map(context.method_version)
+            reason_codes,
+            eye_angle_reason_code_map(
+                context.method_version, mask_quality_gated=mask_quality_gated
+            ),
         ),
         "frame_reason_counts": (
             _count_reason_bits(
-                frame_reason, eye_angle_reason_code_map(context.method_version)
+                frame_reason,
+                eye_angle_reason_code_map(
+                    context.method_version, mask_quality_gated=mask_quality_gated
+                ),
             )
             if num_frames
             else {}
@@ -8661,6 +9774,11 @@ def run(
                     if context.method_version == EYE_ANGLE_METHOD_VERSION_V7
                     else {}
                 ),
+                **(
+                    {"mask_quality_run": context.mask_quality.run_name}
+                    if mask_quality_gated
+                    else {}
+                ),
                 "keypoints_path": context.kp_group_path,
                 "detection_success_path": context.detection_success_path,
                 "instance_key_path": context.instance_key_path,
@@ -8674,6 +9792,7 @@ def run(
         output_layout=output_layout,
         storage_candidate=storage_candidate,
         method_version=context.method_version,
+        mask_quality_gated=mask_quality_gated,
     ):
         # Publish selectors while the completed candidate still fails closed,
         # then make eligibility the final canonical activation write. Strict

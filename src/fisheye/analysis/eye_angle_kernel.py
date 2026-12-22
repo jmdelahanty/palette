@@ -6,7 +6,7 @@ so it loads without dask, rich or h5py.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 
@@ -42,6 +42,16 @@ REASON_CODE_MAP = {
 REASON_CODE_MAP_V6 = {
     **REASON_CODE_MAP,
     int(REASON_BODY_FRAME_KEYPOINT_FALLBACK): "body_frame_keypoint_fallback",
+}
+# Opt-in eye-mask quality gate (v6/v7 only): the admitted quality run proposed
+# that eye's refined mask unusable for the row, so its mask-derived angles are
+# NaN.  Ungated runs never set these bits and keep REASON_CODE_MAP_V6.
+REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE = np.uint16(1 << 7)
+REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE = np.uint16(1 << 8)
+REASON_CODE_MAP_V6_MASK_QUALITY_GATED = {
+    **REASON_CODE_MAP_V6,
+    int(REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE): "left_eye_mask_quality_unusable",
+    int(REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE): "right_eye_mask_quality_unusable",
 }
 
 ELLIPSE_CIRCULARITY_THRESHOLD = 0.95  # reject nearly circular fits that lack a stable major axis
@@ -263,6 +273,7 @@ def _process_chunk_v6(
     body_frame_forward_axis_xy: np.ndarray,
     body_frame_left_axis_xy: np.ndarray,
     body_frame_axis_valid: np.ndarray,
+    eye_mask_usable: Optional[np.ndarray] = None,
 ) -> tuple[EyeAngleResults, np.ndarray]:
     """eye_angle_analysis.v6 chunk: subject-shape axes, keypoint fallback.
 
@@ -272,6 +283,10 @@ def _process_chunk_v6(
     read).  Rows whose supplied frame is unusable carry
     ``REASON_BODY_FRAME_KEYPOINT_FALLBACK`` and are valid when the keypoint
     frame is.
+
+    ``eye_mask_usable`` (rows x 2 bool, eye_left then eye_right) applies the
+    opt-in eye-mask quality gate; ``None`` (every ungated run) leaves the
+    arithmetic exactly as before.
     """
 
     keypoints = np.asarray(keypoints_roi)
@@ -292,6 +307,7 @@ def _process_chunk_v6(
         supplied_forward_axis_xy=body_frame_forward_axis_xy,
         supplied_left_axis_xy=body_frame_left_axis_xy,
         supplied_valid=body_frame_axis_valid,
+        eye_mask_usable=eye_mask_usable,
     )
     unusable = ~_supplied_body_frame_usable(
         origin_xy=origin,
@@ -389,6 +405,7 @@ def _process_chunk_with_supplied_body_frame(
     supplied_forward_axis_xy: np.ndarray,
     supplied_left_axis_xy: np.ndarray,
     supplied_valid: np.ndarray,
+    eye_mask_usable: Optional[np.ndarray] = None,
 ) -> tuple[EyeAngleResults, np.ndarray]:
     """Eye angles against supplied body axes, falling back to keypoint axes.
 
@@ -422,8 +439,19 @@ def _process_chunk_with_supplied_body_frame(
         detection_success,
         keypoint_indices=keypoint_indices,
         body_frame=body_frame,
+        eye_mask_usable=eye_mask_usable,
     )
     return result, source
+
+
+def _require_eye_mask_usable(value: np.ndarray, rows: int) -> np.ndarray:
+    usable = np.asarray(value)
+    if usable.dtype != np.dtype(bool) or usable.shape != (rows, 2):
+        raise ValueError(
+            f"eye_mask_usable must be a ({rows}, 2) bool array (eye_left, eye_right); "
+            f"got {usable.dtype} {usable.shape}."
+        )
+    return usable
 
 
 def _process_chunk_with_body_frame(
@@ -434,9 +462,23 @@ def _process_chunk_with_body_frame(
     *,
     keypoint_indices: Dict[str, int],
     body_frame: BodyFrameResult,
+    eye_mask_usable: Optional[np.ndarray] = None,
 ) -> EyeAngleResults:
-    """Eye angles and QA flags against an already computed body frame."""
+    """Eye angles and QA flags against an already computed body frame.
+
+    With ``eye_mask_usable`` (the opt-in eye-mask quality gate), an eye whose
+    mask is proposed unusable on a row is not valid there: every angle of that
+    eye is NaN, every two-eye quantity of the row is NaN, ``valid_frame`` is
+    False and the eye's ``*_EYE_MASK_QUALITY_UNUSABLE`` bit is set.  Its
+    ellipse-invalid bit is set only when the ellipse itself is invalid.  The
+    head-centroid (keypoint) angles do not read masks and are not gated.
+    """
     chunk_len = ellipse_params.shape[0]
+    gate = (
+        None
+        if eye_mask_usable is None
+        else _require_eye_mask_usable(eye_mask_usable, int(chunk_len))
+    )
 
     left_angles = np.full(chunk_len, np.nan, dtype=np.float32)
     right_angles = np.full(chunk_len, np.nan, dtype=np.float32)
@@ -575,6 +617,14 @@ def _process_chunk_with_body_frame(
 
         combined_mask = finite_mask & body_frame_valid
         reason_codes[~finite_mask] |= fail_bit
+        if gate is not None:
+            mask_unusable = ~gate[:, eye_idx]
+            reason_codes[mask_unusable] |= (
+                REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE
+                if eye_idx == 0
+                else REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE
+            )
+            combined_mask &= ~mask_unusable
 
         if np.any(combined_mask):
             idxs = np.where(combined_mask)[0]

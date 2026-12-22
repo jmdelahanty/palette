@@ -1,0 +1,771 @@
+"""Per-row eye verdicts of one explicitly named subject-mask quality run.
+
+A consumer that gates eye measurements on mask quality reads only the
+``proposed_component_usable`` columns of ``eye_left`` and ``eye_right``.  This
+module resolves one named ``subject_mask_quality_runs/<run>`` (never a
+selector), admits it with the existing publication validator
+(``validate_subject_mask_quality_publication``: manifest envelope, decoded
+array digests, refined and raw source manifests, direct/consolidated metadata
+and physical plan) and seals what was admitted in a self-digested record.  It
+reads verdict and row-identity arrays in bounded row blocks and never opens a
+mask array.
+
+The record is consumer evidence, not quality authority: it applies no recipe
+policy (the consumer decides which recipes it admits) and grants no selector
+or review status.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+import numpy as np
+import zarr
+
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.subject_mask_core_publication import (
+    SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+)
+from fisheye.shared.zarr.subject_mask_quality_manifest import (
+    SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
+    SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION,
+    SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
+    component_registry_from_manifest,
+    quality_profile_from_manifest,
+    quality_source_from_manifest,
+    validate_subject_mask_quality_publication,
+)
+from fisheye.shared.zarr.subject_mask_quality_publication import (
+    subject_mask_quality_metadata_declaration_maps,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_source import (
+    quality_raw_source_from_manifest,
+)
+from fisheye.shared.zarr.subject_mask_quality_schema import (
+    SUBJECT_MASK_QUALITY_SCHEMA_V1,
+    SubjectMaskQualitySourceReference,
+)
+from fisheye.shared.zarr_run_completion import (
+    RUN_COMPLETION_STATUS_ATTR,
+    RUN_STATUS_COMPLETE,
+)
+
+SUBJECT_MASK_QUALITY_RUNS_FAMILY = "subject_mask_quality_runs"
+SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID = (
+    "palette.subject_mask_quality_eye_verdict_record"
+)
+SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_VERSION = 1
+SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY = "proposed_component_usable"
+SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS = ("eye_left", "eye_right")
+SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS = (
+    "instance_key",
+    "source_acquisition_frame_index",
+    "source_mask_row_ids",
+)
+SUBJECT_MASK_QUALITY_EYE_VERDICT_VALIDATION = (
+    "validate_subject_mask_quality_publication: manifest envelope, decoded array "
+    "digests, refined and raw source manifests, direct and consolidated metadata, "
+    "physical storage plan"
+)
+SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS = 65_536
+_RECORDED_ARRAYS = (
+    SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY,
+    *SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS,
+)
+_SELECTOR_NAMES = frozenset(
+    {"latest", "latest_complete", "latest_pending", "authoritative_run"}
+)
+_RECORD_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "run_name",
+        "run_path",
+        "run_completion_status",
+        "manifest_schema_version",
+        "manifest_payload_digest",
+        "manifest_sha256",
+        "profile_id",
+        "profile_version",
+        "profile_digest",
+        "policy_digest",
+        "refined_source",
+        "raw_source",
+        "row_count",
+        "component_labels",
+        "eye_component_columns",
+        "arrays",
+        "eye_unusable_row_counts",
+        "validation",
+        "quality_store",
+        "refined_source_arrays_verified",
+        "refined_dense_digest_statement",
+        "record_sha256",
+    }
+)
+# Refined row-identity arrays a whole-array quality source binds by digest;
+# re-hashed from the recording's refined member by the admission.  masks_roi
+# (the dense pixels) is deliberately not re-hashed.
+_REFINED_NARROW_SOURCE_ARRAYS = (
+    "instance_key",
+    "source_crop_row_ids",
+    "source_acquisition_frame_index",
+    "frame_row_offsets",
+    "available_channels",
+)
+SUBJECT_MASK_QUALITY_REFINED_DENSE_DIGEST_STATEMENT = (
+    "the refined masks_roi digest is carried from the quality manifest "
+    "(dense_array_values_sha256) and is not re-hashed by this admission; the "
+    "refined member is bound by its full run_manifest digest"
+)
+QUALITY_STORE_RECORDING_ARCHIVE = "recording_archive"
+
+
+def exact_subject_mask_quality_run_name(value: Any) -> str:
+    """One explicit quality run name; selectors and empty names are refused.
+
+    ``subject_mask_quality_runs/<run>`` is accepted and reduced to ``<run>``.
+    """
+
+    if type(value) is not str:
+        raise ValueError("A subject-mask quality run must be named explicitly.")
+    text = value.strip().strip("/")
+    prefix = f"{SUBJECT_MASK_QUALITY_RUNS_FAMILY}/"
+    if text.startswith(prefix):
+        text = text[len(prefix):]
+    if not text or "/" in text or "\\" in text or text in {".", ".."}:
+        raise ValueError(
+            f"Subject-mask quality run {value!r} is not one exact "
+            f"{SUBJECT_MASK_QUALITY_RUNS_FAMILY}/<run> name."
+        )
+    if text in _SELECTOR_NAMES:
+        raise ValueError(
+            f"Subject-mask quality run {value!r} is a selector; name one run "
+            "explicitly (there is no latest selector for quality gates)."
+        )
+    return text
+
+
+def _local_archive_path(root: Any) -> Path:
+    store_root = getattr(getattr(root, "store", None), "root", None)
+    group_path = str(getattr(root, "path", "") or "")
+    if store_root is None or group_path:
+        raise ValueError(
+            "Subject-mask quality verdicts require the archive root of a local "
+            "Zarr store (direct and consolidated metadata are read from disk)."
+        )
+    return Path(store_root)
+
+
+def _sha256_blocks(array: Any, *, block_rows: int) -> str:
+    """``sha256_c_contiguous_bytes_v1`` over bounded row blocks."""
+
+    digest = hashlib.sha256()
+    rows = int(array.shape[0])
+    for start in range(0, rows, block_rows):
+        block = np.ascontiguousarray(np.asarray(array[start : min(rows, start + block_rows)]))
+        digest.update(block.view(np.uint8))
+    return digest.hexdigest()
+
+
+def _require_sha256(value: Any, *, name: str) -> str:
+    if (
+        type(value) is not str
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError(f"{name} must be one lowercase hexadecimal SHA-256.")
+    return value
+
+
+def resolve_subject_mask_quality_store_path(quality_store: Any) -> Path:
+    """The resolved absolute path of one existing separate quality store."""
+
+    if not isinstance(quality_store, (str, Path)) or not str(quality_store).strip():
+        raise ValueError("A subject-mask quality store must be one path.")
+    path = Path(quality_store).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"Subject-mask quality store {path} is absent.")
+    return path
+
+
+def _open_quality_store(root: Any, quality_store: Any) -> tuple[Any, Path, Any]:
+    """(quality root, its local path, the recorded store identity)."""
+
+    if quality_store is None:
+        return root, _local_archive_path(root), QUALITY_STORE_RECORDING_ARCHIVE
+    path = resolve_subject_mask_quality_store_path(quality_store)
+    archive = _local_archive_path(root).expanduser().resolve()
+    if path == archive or archive in path.parents or path in archive.parents:
+        raise ValueError(
+            f"Subject-mask quality store {path} is, or overlaps, the recording "
+            f"archive {archive}; name no quality store for a run inside the recording."
+        )
+    quality_root = zarr.open_group(str(path), mode="r", use_consolidated=False)
+    return quality_root, path, str(path)
+
+
+def build_subject_mask_quality_eye_verdict_record(
+    root: Any,
+    run_name: Any,
+    *,
+    quality_store: Any = None,
+    block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS,
+) -> dict[str, Any]:
+    """Admit one named quality run with the publication validator and seal it.
+
+    ``root`` is the recording archive (where the refined and raw members
+    live).  The quality run is read from that archive, or, when
+    ``quality_store`` names one, from that separate store (a standalone
+    selector-ineligible quality publication), opened read-only.  Refuses an
+    absent, incomplete or invalid run, a run whose refined (or raw) member
+    manifest in the recording does not reproduce the digest the run binds, a
+    whole-array source whose refined row-identity array digests differ from
+    the recording's refined member, and a run without both eye components.
+    """
+
+    name = exact_subject_mask_quality_run_name(run_name)
+    run_path = f"{SUBJECT_MASK_QUALITY_RUNS_FAMILY}/{name}"
+    quality_root, archive, store_identity = _open_quality_store(root, quality_store)
+    group = quality_root.get(run_path)
+    if not isinstance(group, zarr.Group):
+        raise ValueError(f"Subject-mask quality run {run_path} is absent.")
+    if group.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+        raise ValueError(
+            f"Subject-mask quality run {run_path} is not complete "
+            f"({RUN_COMPLETION_STATUS_ATTR}="
+            f"{group.attrs.get(RUN_COMPLETION_STATUS_ATTR)!r})."
+        )
+    manifest = group.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
+    if not isinstance(manifest, Mapping):
+        raise ValueError(f"Subject-mask quality run {run_path} has no sealed run_manifest.")
+    manifest = dict(manifest)
+    payload = manifest.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Subject-mask quality run {run_path} manifest has no payload.")
+    if payload.get("run_id") != name:
+        raise ValueError(
+            f"Subject-mask quality run {run_path} manifest names run "
+            f"{payload.get('run_id')!r}."
+        )
+    logical_schema = payload.get("logical_schema")
+    if not isinstance(logical_schema, Mapping):
+        raise ValueError(f"Subject-mask quality run {run_path} has no logical schema.")
+    source = quality_source_from_manifest(payload["source_refined_subject_mask_snapshot"])
+    refined_path = f"refined_subject_masks_runs/{source.run_name}"
+    refined = root.get(refined_path)
+    refined_manifest = (
+        refined.attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
+        if isinstance(refined, zarr.Group)
+        else None
+    )
+    if not isinstance(refined_manifest, Mapping):
+        raise ValueError(
+            f"Subject-mask quality run {run_path} binds {refined_path}, which has no "
+            "core run_manifest in this archive."
+        )
+    refined_manifest = dict(refined_manifest)
+    verified_refined_arrays: list[str] = []
+    if isinstance(source, SubjectMaskQualitySourceReference):
+        for array_name in _REFINED_NARROW_SOURCE_ARRAYS:
+            node = refined.get(array_name)
+            if node is None or _sha256_blocks(
+                node, block_rows=int(block_rows)
+            ) != source.source_array_values_sha256[array_name]:
+                raise ValueError(
+                    f"Subject-mask quality run {run_path} binds a {refined_path}/"
+                    f"{array_name} digest that the recording's refined member does "
+                    "not reproduce."
+                )
+            verified_refined_arrays.append(array_name)
+    refined_payload_digest = _require_sha256(
+        refined_manifest.get("payload_digest"),
+        name=f"{refined_path} run_manifest payload_digest",
+    )
+    if canonical_json_sha256(refined_manifest.get("payload")) != refined_payload_digest:
+        raise ValueError(
+            f"{refined_path} run_manifest payload does not reproduce its payload_digest."
+        )
+    raw_bound = (
+        manifest.get("schema_version")
+        == SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    )
+    raw_record: Optional[dict[str, Any]] = None
+    raw_manifest: Optional[dict[str, Any]] = None
+    if raw_bound:
+        raw = quality_raw_source_from_manifest(payload["source_raw_subject_mask_snapshot"])
+        raw_path = f"subject_mask_runs/{raw.run_name}"
+        raw_group = root.get(raw_path)
+        live_raw = (
+            raw_group.attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
+            if isinstance(raw_group, zarr.Group)
+            else None
+        )
+        if not isinstance(live_raw, Mapping):
+            raise ValueError(
+                f"Raw-bound subject-mask quality run {run_path} binds {raw_path}, which "
+                "has no core run_manifest in this archive."
+            )
+        raw_manifest = dict(live_raw)
+        raw_record = {
+            "run_name": raw.run_name,
+            "run_path": raw_path,
+            "manifest_sha256": raw.manifest_digest,
+            "manifest_payload_digest": raw.manifest_payload_digest,
+        }
+
+    plans = payload.get("storage_plan", {}).get("arrays") if isinstance(
+        payload.get("storage_plan"), Mapping
+    ) else None
+    if not isinstance(plans, list):
+        raise ValueError(f"Subject-mask quality run {run_path} has no storage plan.")
+
+    class _Entry:
+        def __init__(self, path: str) -> None:
+            self.rule = type("_Rule", (), {"path": path})()
+
+    class _Plans:
+        entries = tuple(_Entry(str(item["path"])) for item in plans)
+
+    direct, consolidated = subject_mask_quality_metadata_declaration_maps(
+        archive, run_id=name, plans=_Plans()
+    )
+    arrays = {path: group[path] for path in SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths}
+    errors = validate_subject_mask_quality_publication(
+        manifest,
+        direct_metadata_declarations=direct,
+        consolidated_metadata_declarations=consolidated,
+        arrays=arrays,
+        source_manifest=refined_manifest,
+        raw_source_manifest=raw_manifest,
+    )
+    if errors:
+        raise ValueError(
+            f"Subject-mask quality run {run_path} fails publication validation: "
+            + "; ".join(errors)
+        )
+
+    profile = quality_profile_from_manifest(logical_schema["profile"])
+    registry = component_registry_from_manifest(logical_schema["components"])
+    labels = [str(label) for label in registry.labels]
+    missing = [
+        component
+        for component in SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS
+        if component not in labels
+    ]
+    if missing:
+        raise ValueError(
+            f"Subject-mask quality run {run_path} has no {missing!r} component(s)."
+        )
+    columns = {
+        component: labels.index(component)
+        for component in SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS
+    }
+    row_count = int(logical_schema["dimensions"]["n_rois"])
+    declarations = payload["logical_content"]["document"]["arrays"]
+    recorded_arrays = {}
+    for path in _RECORDED_ARRAYS:
+        declaration = declarations[path]
+        if declaration.get("digest_algorithm") != SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM:
+            raise ValueError(f"Subject-mask quality {path} digest algorithm is unsupported.")
+        recorded_arrays[path] = {
+            "shape": [int(value) for value in declaration["shape"]],
+            "dtype": str(declaration["dtype"]),
+            "digest_algorithm": SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
+            "sha256": _require_sha256(declaration["sha256"], name=f"{path} sha256"),
+        }
+    verdicts = group[SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+    if tuple(int(value) for value in verdicts.shape) != (row_count, len(labels)) or (
+        np.dtype(verdicts.dtype) != np.dtype(bool)
+    ):
+        raise ValueError(
+            f"Subject-mask quality {SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY} is not one "
+            f"({row_count}, {len(labels)}) bool array."
+        )
+    counts = {"eye_left": 0, "eye_right": 0, "either_eye": 0, "both_eyes": 0}
+    for start in range(0, row_count, int(block_rows)):
+        block = np.asarray(verdicts[start : min(row_count, start + int(block_rows))])
+        unusable = ~block[:, [columns["eye_left"], columns["eye_right"]]]
+        counts["eye_left"] += int(unusable[:, 0].sum())
+        counts["eye_right"] += int(unusable[:, 1].sum())
+        counts["either_eye"] += int(unusable.any(axis=1).sum())
+        counts["both_eyes"] += int(unusable.all(axis=1).sum())
+    body = {
+        "schema_id": SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID,
+        "schema_version": SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_VERSION,
+        "run_name": name,
+        "run_path": run_path,
+        "run_completion_status": RUN_STATUS_COMPLETE,
+        "manifest_schema_version": int(manifest["schema_version"]),
+        "manifest_payload_digest": _require_sha256(
+            manifest.get("payload_digest"), name="quality manifest payload_digest"
+        ),
+        "manifest_sha256": canonical_json_sha256(manifest),
+        "profile_id": str(profile.profile_id),
+        "profile_version": int(profile.profile_version),
+        "profile_digest": str(profile.profile_digest),
+        "policy_digest": str(profile.policy_digest),
+        "refined_source": {
+            "run_name": source.run_name,
+            "run_path": refined_path,
+            "manifest_sha256": source.manifest_digest,
+            "manifest_payload_digest": refined_payload_digest,
+        },
+        "raw_source": raw_record,
+        "row_count": row_count,
+        "component_labels": labels,
+        "eye_component_columns": columns,
+        "arrays": recorded_arrays,
+        "eye_unusable_row_counts": counts,
+        "validation": SUBJECT_MASK_QUALITY_EYE_VERDICT_VALIDATION,
+        "quality_store": store_identity,
+        "refined_source_arrays_verified": verified_refined_arrays,
+        "refined_dense_digest_statement": (
+            SUBJECT_MASK_QUALITY_REFINED_DENSE_DIGEST_STATEMENT
+        ),
+    }
+    return {**body, "record_sha256": canonical_json_sha256(body)}
+
+
+def validate_subject_mask_quality_eye_verdict_record(value: Any) -> dict[str, Any]:
+    """Grammar and self-digest of one sealed record (no archive reads)."""
+
+    if not isinstance(value, Mapping) or set(value) != _RECORD_FIELDS:
+        raise ValueError("Subject-mask quality eye-verdict record fields are not exact.")
+    record = dict(value)
+    body = {key: item for key, item in record.items() if key != "record_sha256"}
+    if (
+        record.get("schema_id") != SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID
+        or record.get("schema_version")
+        != SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_VERSION
+        or record.get("run_completion_status") != RUN_STATUS_COMPLETE
+        or record.get("validation") != SUBJECT_MASK_QUALITY_EYE_VERDICT_VALIDATION
+        or record.get("refined_dense_digest_statement")
+        != SUBJECT_MASK_QUALITY_REFINED_DENSE_DIGEST_STATEMENT
+        or type(record.get("quality_store")) is not str
+        or not isinstance(record.get("refined_source_arrays_verified"), list)
+        or record.get("record_sha256") != canonical_json_sha256(body)
+    ):
+        raise ValueError(
+            "Subject-mask quality eye-verdict record is unsupported, stale or tampered."
+        )
+    name = exact_subject_mask_quality_run_name(record.get("run_name"))
+    if record.get("run_path") != f"{SUBJECT_MASK_QUALITY_RUNS_FAMILY}/{name}":
+        raise ValueError("Subject-mask quality eye-verdict record run path is not exact.")
+    labels = record.get("component_labels")
+    columns = record.get("eye_component_columns")
+    row_count = record.get("row_count")
+    if (
+        type(row_count) is not int
+        or row_count < 0
+        or not isinstance(labels, list)
+        or not isinstance(columns, Mapping)
+        or set(columns) != set(SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS)
+        or any(
+            type(columns[component]) is not int
+            or not 0 <= columns[component] < len(labels)
+            or labels[columns[component]] != component
+            for component in SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS
+        )
+    ):
+        raise ValueError("Subject-mask quality eye-verdict record columns are invalid.")
+    arrays = record.get("arrays")
+    if not isinstance(arrays, Mapping) or set(arrays) != set(_RECORDED_ARRAYS):
+        raise ValueError("Subject-mask quality eye-verdict record arrays are not exact.")
+    verdict = arrays[SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+    if verdict.get("shape") != [row_count, len(labels)] or verdict.get("dtype") != "bool":
+        raise ValueError("Subject-mask quality eye-verdict record verdict shape is invalid.")
+    _require_strict_record_fields(record)
+    return record
+
+
+def _is_sha256_text(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _require_strict_record_fields(record: Mapping[str, Any]) -> None:
+    """Exact nested grammar and internal consistency of a sealed record."""
+
+    def fail(message: str) -> None:
+        raise ValueError(f"Subject-mask quality eye-verdict record {message}")
+
+    row_count = record["row_count"]
+    labels = record["component_labels"]
+    if any(type(label) is not str or not label for label in labels) or len(set(labels)) != len(labels):
+        fail("component labels are not unique strings.")
+    if (
+        type(record["profile_id"]) is not str
+        or not record["profile_id"]
+        or type(record["profile_version"]) is not int
+        or record["profile_version"] < 1
+        or not all(
+            _is_sha256_text(record[name])
+            for name in (
+                "profile_digest",
+                "policy_digest",
+                "manifest_payload_digest",
+                "manifest_sha256",
+            )
+        )
+    ):
+        fail("recipe or manifest identity is invalid.")
+    version = record["manifest_schema_version"]
+    if type(version) is not int or version not in (2, 3, 4):
+        fail("manifest schema version is unsupported.")
+    for path, entry in record["arrays"].items():
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != {"shape", "dtype", "digest_algorithm", "sha256"}
+            or entry["digest_algorithm"] != SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM
+            or not _is_sha256_text(entry["sha256"])
+            or not isinstance(entry["shape"], list)
+            or not entry["shape"]
+            or entry["shape"][0] != row_count
+            or type(entry["dtype"]) is not str
+        ):
+            fail(f"array declaration for {path!r} is invalid.")
+    for path in SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS:
+        if record["arrays"][path]["shape"] != [row_count]:
+            fail(f"{path} is not one row-aligned vector.")
+    refined = record["refined_source"]
+    if (
+        not isinstance(refined, Mapping)
+        or set(refined) != {"run_name", "run_path", "manifest_sha256", "manifest_payload_digest"}
+        or type(refined["run_name"]) is not str
+        or not refined["run_name"]
+        or "/" in refined["run_name"]
+        or refined["run_path"] != f"refined_subject_masks_runs/{refined['run_name']}"
+        or not _is_sha256_text(refined["manifest_sha256"])
+        or not _is_sha256_text(refined["manifest_payload_digest"])
+    ):
+        fail("refined source is not exact.")
+    raw = record["raw_source"]
+    raw_bound = version == SUBJECT_MASK_QUALITY_RAW_BOUND_RUN_MANIFEST_SCHEMA_VERSION
+    if (raw is not None) != raw_bound:
+        fail("raw source must be present exactly for a raw-bound (version 4) manifest.")
+    if raw is not None and (
+        not isinstance(raw, Mapping)
+        or set(raw) != {"run_name", "run_path", "manifest_sha256", "manifest_payload_digest"}
+        or type(raw["run_name"]) is not str
+        or not raw["run_name"]
+        or "/" in raw["run_name"]
+        or raw["run_path"] != f"subject_mask_runs/{raw['run_name']}"
+        or not _is_sha256_text(raw["manifest_sha256"])
+        or not _is_sha256_text(raw["manifest_payload_digest"])
+    ):
+        fail("raw source is not exact.")
+    store = record["quality_store"]
+    if store != QUALITY_STORE_RECORDING_ARCHIVE and not (
+        type(store) is str and Path(store).is_absolute() and str(Path(store)) == store
+    ):
+        fail("quality store is neither the recording archive nor one absolute path.")
+    verified = record["refined_source_arrays_verified"]
+    if (
+        not isinstance(verified, list)
+        or any(name not in _REFINED_NARROW_SOURCE_ARRAYS for name in verified)
+        or verified != [name for name in _REFINED_NARROW_SOURCE_ARRAYS if name in verified]
+    ):
+        fail("verified refined array list names unknown or repeated arrays.")
+    counts = record["eye_unusable_row_counts"]
+    if not isinstance(counts, Mapping) or set(counts) != {
+        "eye_left",
+        "eye_right",
+        "either_eye",
+        "both_eyes",
+    } or any(type(value) is not int or not 0 <= value <= row_count for value in counts.values()):
+        fail("eye-unusable row counts are not non-negative integers within the row count.")
+    left, right = counts["eye_left"], counts["eye_right"]
+    either, both = counts["either_eye"], counts["both_eyes"]
+    if (
+        either != left + right - both
+        or both > min(left, right)
+        or either < max(left, right)
+    ):
+        fail("eye-unusable row counts are inconsistent.")
+
+
+@dataclass(frozen=True)
+class SubjectMaskQualityEyeVerdicts:
+    """An admitted quality run's eye verdict reader.
+
+    ``record`` is the sealed admission record; ``group`` is the run group the
+    verdicts are read from (the live archive, or a staged copy whose payload
+    is bound by the caller's own receipt).
+    """
+
+    group: Any
+    record: Mapping[str, Any]
+
+    @property
+    def run_name(self) -> str:
+        return str(self.record["run_name"])
+
+    @property
+    def run_path(self) -> str:
+        return str(self.record["run_path"])
+
+    @property
+    def row_count(self) -> int:
+        return int(self.record["row_count"])
+
+    @property
+    def eye_columns(self) -> tuple[int, int]:
+        columns = self.record["eye_component_columns"]
+        return int(columns["eye_left"]), int(columns["eye_right"])
+
+    @property
+    def verdict_array(self) -> Any:
+        return self.group[SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+
+    def eye_usable(self, start_row: int, stop_row: int) -> np.ndarray:
+        """Rows ``[start_row, stop_row)`` as an owned (rows, 2) bool array."""
+
+        if not 0 <= int(start_row) <= int(stop_row) <= self.row_count:
+            raise ValueError("Subject-mask quality verdict rows are out of bounds.")
+        block = np.asarray(self.verdict_array[int(start_row) : int(stop_row)], dtype=bool)
+        return np.ascontiguousarray(block[:, list(self.eye_columns)])
+
+    def verdict_array_sha256(
+        self, *, block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS
+    ) -> str:
+        return _sha256_blocks(self.verdict_array, block_rows=int(block_rows))
+
+    def require_row_identity(
+        self,
+        *,
+        instance_key: Any,
+        source_acquisition_frame_index: Any,
+        block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS,
+    ) -> None:
+        """Refuse unless the quality rows are exactly the caller's rows, in order."""
+
+        rows = self.row_count
+        if (
+            int(instance_key.shape[0]) != rows
+            or int(source_acquisition_frame_index.shape[0]) != rows
+        ):
+            raise ValueError(
+                f"Subject-mask quality run {self.run_path} has {rows} rows; the "
+                f"consumer has {int(instance_key.shape[0])}."
+            )
+        quality_keys = self.group["instance_key"]
+        quality_frames = self.group["source_acquisition_frame_index"]
+        quality_rows = self.group["source_mask_row_ids"]
+        for start in range(0, rows, int(block_rows)):
+            stop = min(rows, start + int(block_rows))
+            if not np.array_equal(
+                np.asarray(quality_rows[start:stop], dtype=np.int64),
+                np.arange(start, stop, dtype=np.int64),
+            ):
+                raise ValueError(
+                    f"Subject-mask quality run {self.run_path} source_mask_row_ids "
+                    "do not cover the refined rows once and in order."
+                )
+            if not np.array_equal(
+                np.asarray(quality_keys[start:stop], dtype=np.uint64),
+                np.asarray(instance_key[start:stop], dtype=np.uint64),
+            ):
+                raise ValueError(
+                    f"Subject-mask quality run {self.run_path} instance_key differs "
+                    f"from the consumer's rows in rows [{start}, {stop})."
+                )
+            if not np.array_equal(
+                np.asarray(quality_frames[start:stop], dtype=np.int64),
+                np.asarray(source_acquisition_frame_index[start:stop], dtype=np.int64),
+            ):
+                raise ValueError(
+                    f"Subject-mask quality run {self.run_path} "
+                    "source_acquisition_frame_index differs from the consumer's rows "
+                    f"in rows [{start}, {stop})."
+                )
+
+
+def resolve_subject_mask_quality_eye_verdicts(
+    root: Any,
+    run_name: Any,
+    *,
+    sealed_record: Optional[Mapping[str, Any]] = None,
+    validate_live: bool = True,
+    quality_store: Any = None,
+) -> SubjectMaskQualityEyeVerdicts:
+    """Admit (live) or re-open (sealed) one named quality run's eye verdicts.
+
+    ``validate_live=True`` builds the record from the archive with the full
+    publication validator; a supplied ``sealed_record`` must then equal it
+    exactly (stale or substituted evidence is refused).  ``validate_live=False``
+    requires ``sealed_record`` and only checks its grammar, its run name and the
+    verdict array's shape and dtype: the caller must bind the payload it reads
+    to that record by its own receipt or chunk digests.  Without
+    ``quality_store`` it then reads the run from ``root``'s own archive (a
+    staged copy may hold a run admitted from a separate store); with one, the
+    store must be the one the record names.
+    """
+
+    name = exact_subject_mask_quality_run_name(run_name)
+    quality_root, _path, store_identity = _open_quality_store(root, quality_store)
+    if validate_live:
+        record = build_subject_mask_quality_eye_verdict_record(
+            root, name, quality_store=quality_store
+        )
+        if sealed_record is not None and dict(sealed_record) != record:
+            raise ValueError(
+                f"Subject-mask quality run {SUBJECT_MASK_QUALITY_RUNS_FAMILY}/{name} "
+                "differs from its sealed eye-verdict record."
+            )
+    else:
+        if sealed_record is None:
+            raise ValueError("A sealed eye-verdict record is required without live validation.")
+        record = validate_subject_mask_quality_eye_verdict_record(sealed_record)
+        if record["run_name"] != name or (
+            quality_store is not None and record["quality_store"] != store_identity
+        ):
+            raise ValueError(
+                "Sealed eye-verdict record names another quality run or store."
+            )
+        if quality_store is None:
+            # Direct (unconsolidated) open: a staged copy's consolidated root
+            # metadata need not list a run staged from a separate store.
+            path = _local_archive_path(root) / str(record["run_path"])
+            if not path.is_dir():
+                raise ValueError(f"Subject-mask quality run {record['run_path']} is absent.")
+            quality_root = zarr.open_group(
+                str(_local_archive_path(root)), mode="r", use_consolidated=False
+            )
+    group = quality_root.get(str(record["run_path"]))
+    if not isinstance(group, zarr.Group):
+        raise ValueError(f"Subject-mask quality run {record['run_path']} is absent.")
+    verdicts = SubjectMaskQualityEyeVerdicts(group=group, record=record)
+    array = verdicts.verdict_array
+    if tuple(int(value) for value in array.shape) != tuple(
+        record["arrays"][SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]["shape"]
+    ) or np.dtype(array.dtype) != np.dtype(bool):
+        raise ValueError(
+            f"Subject-mask quality {record['run_path']}/"
+            f"{SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY} shape or dtype differs from "
+            "its sealed record."
+        )
+    return verdicts
+
+
+__all__ = [
+    "QUALITY_STORE_RECORDING_ARCHIVE",
+    "SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY",
+    "SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS",
+    "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID",
+    "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_VERSION",
+    "SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS",
+    "SUBJECT_MASK_QUALITY_RUNS_FAMILY",
+    "SubjectMaskQualityEyeVerdicts",
+    "build_subject_mask_quality_eye_verdict_record",
+    "exact_subject_mask_quality_run_name",
+    "resolve_subject_mask_quality_store_path",
+    "resolve_subject_mask_quality_eye_verdicts",
+    "validate_subject_mask_quality_eye_verdict_record",
+]

@@ -1,0 +1,1558 @@
+"""Opt-in eye-mask quality gate for eye_angle_analysis.v6 and .v7.
+
+Fixture: the shared v6/v7 eye-angle sources (``tmv6.build_v6_source``,
+``tv7``'s eye-geometry writer) whose stub refined run is replaced by the
+manifest and row-identity arrays of a real published refined core member;
+a real raw member; and a real quality run computed by the existing quality
+publisher (raw-agreement recipe unless stated) over that refined member, in a
+standalone selector-ineligible quality store or copied into the recording.
+
+Rows: CUT (one raw blob cut in two: both eyes proposed unusable) and SHAVED
+(the left eye kept too little of its raw blob: left only); every other row is
+clean.  Rows 2 and 7 have an unusable subject-shape body frame (keypoint
+fallback) and stay valid.
+"""
+
+from __future__ import annotations
+
+import copy
+import shutil
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.analysis import eye_angle_analysis as eye_writer
+from fisheye.analysis.eye_angle_io import (
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    EyeAngleIOError,
+    _require_eye_angle_payload_contract,
+    load_eye_angle_run_tables,
+)
+from fisheye.analysis.eye_angle_kernel import _smooth_signal
+from fisheye.analysis_workflows.materializers import eye_angles as mod
+from fisheye.analytics_exports.eye_trace_samples import bind_eye_trace_source
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.benchmark_runtime import sha256_array
+from fisheye.shared.zarr.subject_mask_core_publication import (
+    SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    publish_selector_ineligible_subject_mask_core_snapshot,
+)
+from fisheye.shared.zarr.subject_mask_quality_producer import (
+    SUBJECT_V1_LR_COMPONENTS,
+    SubjectV1LrObservationQualityPolicy,
+)
+from fisheye.shared.zarr.subject_mask_quality_publication import (
+    publish_selector_ineligible_subject_mask_quality_snapshot,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
+    SubjectV1LrRawAgreementQualityPolicy,
+)
+from fisheye.shared.zarr.subject_mask_quality_raw_source import (
+    SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS,
+)
+from fisheye.shared.zarr.subject_mask_quality_schema import (
+    SubjectMaskQualitySourceReference,
+)
+from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+    build_subject_mask_quality_eye_verdict_record,
+    exact_subject_mask_quality_run_name,
+    resolve_subject_mask_quality_eye_verdicts,
+    validate_subject_mask_quality_eye_verdict_record,
+)
+from fisheye.shared.zarr.subject_mask_schema import (
+    SubjectMaskComponentRegistry,
+    derive_subject_mask_frame_row_offsets,
+    derive_subject_mask_metrics,
+)
+from tests.unit.fisheye import test_eye_angle_materializer as tm
+from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
+from tests.unit.fisheye import test_eye_angle_method_v7 as tv7
+from tests.unit.fisheye import test_subject_mask_quality_raw_binding as rb
+
+V5 = eye_writer.EYE_ANGLE_METHOD_VERSION_V5
+V6 = eye_writer.EYE_ANGLE_METHOD_VERSION_V6
+V7 = eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+ROWS = 11
+# Writer chunks are 3 rows: [0-2] [3-5] [6-8] [9-10].  SHAVED starts a chunk,
+# SHAVED_RIGHT ends one and CUT sits in the middle of one.  (v7's synthetic
+# eye-geometry ellipses fail on rows 1, 2 and 4, so gated rows avoid them.)
+CUT = 7
+SHAVED = 3
+SHAVED_RIGHT = 5
+LEFT_BIT = int(eye_writer.REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE)
+RIGHT_BIT = int(eye_writer.REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE)
+REFINED_RUN = "refined_masks_1"
+RAW_RUN = "raw_001"
+QUALITY_RUN = "quality_raw_001"
+H, W = rb.H, rb.W
+KEYS = np.arange(1, ROWS + 1, dtype=np.uint64)
+FRAMES = np.arange(ROWS, dtype=np.int64)
+# v6 fixture: rows 9 and 10 are two detections of frame 9.
+FRAMES_MULTI = np.asarray([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9], dtype=np.int64)
+_NARROW = (
+    "instance_key",
+    "source_crop_row_ids",
+    "source_acquisition_frame_index",
+    "frame_row_offsets",
+    "available_channels",
+)
+_SOURCE_PATHS = ("masks_roi", *_NARROW)
+
+LEFT_CHANNELS = (
+    "left_deg",
+    "left_signed_deg",
+    "left_eye_angle_deg",
+    "left_minor_signed_deg",
+    "left_gaze_deg",
+    "left_gaze_signed_deg",
+    "left_nasal_gaze_deg",
+)
+RIGHT_CHANNELS = tuple(name.replace("left", "right") for name in LEFT_CHANNELS)
+TWO_EYE_CHANNELS = (
+    "vergence_deg",
+    "vergence_signed_deg",
+    "vergence_eye_angle_deg",
+    "vergence_minor_signed_deg",
+    "vergence_gaze_deg",
+    "version_deg",
+    "version_gaze_deg",
+    "mean_eye_vergence_gaze_deg",
+)
+CENTROID_CHANNELS = ("left_centroid_deg", "right_centroid_deg", "vergence_centroid_deg")
+
+
+@pytest.fixture(autouse=True)
+def _no_registry(monkeypatch):
+    monkeypatch.setattr(eye_writer, "emit_eye_angle_stage_completion", lambda *a, **k: False)
+    monkeypatch.setattr(mod, "emit_eye_angle_stage_completion", lambda *a, **k: False)
+
+
+# ---------------------------------------------------------------------------
+# Real refined, raw and quality members for ROWS rows.
+# ---------------------------------------------------------------------------
+
+
+def _surfaces() -> tuple[np.ndarray, np.ndarray]:
+    shaved = rb._plane(rb.BLOB_A)
+    shaved[4, 4:10] = 0
+    shaved_right = rb._plane(rb.BLOB_B)
+    shaved_right[4, 14:20] = 0
+    masks = np.zeros((ROWS, 4, H, W), dtype=np.uint8)
+    probabilities = np.zeros((ROWS, 3, H, W), dtype=np.uint8)
+    for row in range(ROWS):
+        left, right = rb._plane(rb.BLOB_A), rb._plane(rb.BLOB_B)
+        if row == CUT:
+            left, right = rb._plane(rb.A_LEFT_HALF), rb._plane(rb.A_RIGHT_HALF)
+        elif row == SHAVED:
+            left = shaved
+        elif row == SHAVED_RIGHT:
+            right = shaved_right
+        masks[row, rb.BODY, 1:23, 1:23] = 1
+        masks[row, rb.LEFT] = left
+        masks[row, rb.RIGHT] = right
+        masks[row, rb.BLADDER, 18:20, 10:12] = 1
+        probabilities[row, 0] = masks[row, rb.BODY] * np.uint8(230)
+        probabilities[row, 1] = rb._plane(rb.BLOB_A, rb.BLOB_B) * np.uint8(200)
+        probabilities[row, 2] = masks[row, rb.BLADDER] * np.uint8(240)
+    return masks, probabilities
+
+
+def _common(n_channels: int, keys: np.ndarray = KEYS, frames: np.ndarray = FRAMES) -> dict[str, np.ndarray]:
+    return {
+        "source_crop_row_ids": np.arange(ROWS, dtype=np.int64),
+        "instance_key": keys,
+        "source_acquisition_frame_index": frames,
+        "frame_row_offsets": derive_subject_mask_frame_row_offsets(frames, n_frames=ROWS),
+        "source_crop_xywh": np.tile(np.asarray([[0, 0, W, H]], np.float32), (ROWS, 1)),
+        "available_channels": np.ones((n_channels,), dtype=bool),
+    }
+
+
+def _crop(keys: np.ndarray = KEYS, frames: np.ndarray = FRAMES) -> dict[str, np.ndarray]:
+    common = _common(4, keys, frames)
+    return {
+        "instance_key": keys,
+        "source_acquisition_frame_index": frames,
+        "source_crop_xywh": common["source_crop_xywh"],
+    }
+
+
+def publish_raw(root: Path, *, frames: np.ndarray = FRAMES):
+    _, probabilities = _surfaces()
+    metrics = derive_subject_mask_metrics((probabilities >= 128).astype(np.uint8))
+    arrays = {
+        **_common(3, KEYS, frames),
+        **{f"metrics/{name}": value for name, value in metrics.items()},
+        "mask_probs_roi": probabilities,
+        "metrics/prob_max": np.max(probabilities, axis=(2, 3)).astype(np.float32) / 255.0,
+    }
+    return publish_selector_ineligible_subject_mask_core_snapshot(
+        arrays,
+        source_crop_arrays=_crop(KEYS, frames),
+        source_manifest={"schema_id": "pytest.raw_source", "run_id": RAW_RUN},
+        n_frames=ROWS,
+        components=SubjectMaskComponentRegistry(rb.RAW_LABELS),
+        destination=root / f"{RAW_RUN}.zarr",
+        run_id=RAW_RUN,
+        kind="raw_probability_uint8",
+        source_run_path=f"subject_mask_shard_runs/{RAW_RUN}",
+        created_by="pytest",
+    )
+
+
+def publish_refined(
+    root: Path,
+    *,
+    keys: np.ndarray = KEYS,
+    run_id: str = REFINED_RUN,
+    frames: np.ndarray = FRAMES,
+    variant: str = "pytest.refined_source",
+):
+    masks, _ = _surfaces()
+    metrics = derive_subject_mask_metrics(masks)
+    arrays = {
+        **_common(4, keys, frames),
+        **{f"metrics/{name}": value for name, value in metrics.items()},
+        "masks_roi": masks,
+    }
+    return publish_selector_ineligible_subject_mask_core_snapshot(
+        arrays,
+        source_crop_arrays=_crop(keys, frames),
+        source_manifest={"schema_id": variant, "run_id": run_id},
+        n_frames=ROWS,
+        components=SubjectMaskComponentRegistry(SUBJECT_V1_LR_COMPONENTS),
+        destination=root / f"{run_id}.zarr",
+        run_id=run_id,
+        kind="refined_dense_core",
+        source_run_path=f"refined_subject_mask_shard_runs/{run_id}",
+        created_by="pytest",
+    )
+
+
+def _refined_run(publication) -> zarr.Group:
+    return rb._open_run(publication, "refined_subject_masks_runs")
+
+
+def publish_quality(
+    root: Path,
+    refined,
+    raw,
+    *,
+    run_id: str = QUALITY_RUN,
+    default: bool = False,
+    policy: Any = None,
+):
+    refined_run = _refined_run(refined)
+    source = SubjectMaskQualitySourceReference(
+        run_name=refined.run_id,
+        manifest_digest=canonical_json_sha256(refined.manifest),
+        dense_array_values_sha256=sha256_array(np.asarray(refined_run["masks_roi"][...])),
+        component_registry_digest=canonical_json_sha256(
+            SubjectMaskComponentRegistry(SUBJECT_V1_LR_COMPONENTS).as_manifest()
+        ),
+        source_array_values_sha256={
+            path: sha256_array(np.asarray(refined_run[path][...])) for path in _SOURCE_PATHS
+        },
+    )
+    shadow = root / "quality"
+    raw_run = rb._open_run(raw, "subject_mask_runs")
+    return publish_selector_ineligible_subject_mask_quality_snapshot(
+        {path: refined_run[path] for path in _SOURCE_PATHS},
+        n_frames=ROWS,
+        components=SubjectMaskComponentRegistry(SUBJECT_V1_LR_COMPONENTS),
+        source=source,
+        source_manifest=refined.manifest,
+        destination=shadow / f"{run_id}.zarr",
+        run_id=run_id,
+        shadow_root=shadow,
+        policy=(
+            policy
+            if policy is not None
+            else SubjectV1LrObservationQualityPolicy()
+            if default
+            else SubjectV1LrRawAgreementQualityPolicy()
+        ),
+        source_compute_block_bytes=4 * H * W,
+        created_by="pytest",
+        **(
+            {}
+            if default
+            else {
+                "raw_source_arrays": {
+                    path: raw_run[path] for path in SUBJECT_MASK_QUALITY_RAW_SOURCE_ARRAY_PATHS
+                },
+                "raw_source_manifest": raw.manifest,
+            }
+        ),
+    )
+
+
+def install_members(source: Path, refined, raw) -> None:
+    """Put the real refined manifest and row arrays (and raw manifest) in the recording."""
+
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    group = root.require_group(f"refined_subject_masks_runs/{REFINED_RUN}")
+    real = _refined_run(refined)
+    for name in _NARROW:
+        if name in group:
+            del group[name]
+        group.create_array(name, data=np.asarray(real[name][...]))
+    group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(refined.manifest)
+    raw_group = root.require_group(f"subject_mask_runs/{RAW_RUN}")
+    raw_group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(raw.manifest)
+    zarr.consolidate_metadata(str(source))
+
+
+def copy_quality_into(source: Path, quality) -> None:
+    """Import the standalone quality run into the recording (as a bundle import would)."""
+
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    root.require_group("subject_mask_quality_runs")
+    shutil.copytree(
+        quality.output_path / "subject_mask_quality_runs" / quality.run_id,
+        source / "subject_mask_quality_runs" / quality.run_id,
+    )
+    zarr.consolidate_metadata(str(source))
+
+
+class Members:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        default: bool = False,
+        frames: np.ndarray = FRAMES,
+        policy: Any = None,
+    ) -> None:
+        upstream = tmp_path / "upstream"
+        self.raw = publish_raw(upstream, frames=frames)
+        self.refined = publish_refined(upstream, frames=frames)
+        self.quality = publish_quality(
+            upstream, self.refined, self.raw, default=default, policy=policy
+        )
+
+    @property
+    def store(self) -> str:
+        return str(self.quality.output_path)
+
+
+def seal_bundle_binding(source: Path, refined_manifest: dict) -> None:
+    """Make shape_1 a bundle-sourced subject shape sealing ``refined_manifest``."""
+
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    shape = root["analysis/subject_shape_runs/shape_1"]
+    record = {
+        "authorities": {
+            "refined_run_path": f"/refined_subject_masks_runs/{REFINED_RUN}",
+            "refined_manifest_payload_digest": refined_manifest["payload_digest"],
+        }
+    }
+    shape.attrs[eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_ATTR] = record
+    shape.attrs[eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR] = (
+        eye_writer._canonical_json_sha256(record)
+    )
+    zarr.consolidate_metadata(str(source))
+
+
+# Distinct ellipses per eye (left 6x2, right 5x3.5), so a column holding one
+# eye's ellipse can be told from the other's.
+LEFT_MAJOR, RIGHT_MAJOR = 6.0, 5.0
+
+
+def _build_v6_base(monkeypatch, source: Path, frames: np.ndarray) -> None:
+    """``tmv6.build_v6_source`` with per-eye ellipses and chosen frame indices."""
+
+    tm._build_source(source, rows=ROWS)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    shape = root["analysis/subject_shape_runs/shape_1"]
+    for component, values in (
+        ("eye_left", [1.0, 1.0, LEFT_MAJOR, 2.0, 80.0]),
+        ("eye_right", [1.0, -1.0, RIGHT_MAJOR, 3.5, 100.0]),
+    ):
+        shape[f"components/{component}/ellipse_params"][:] = np.tile(
+            np.asarray(values, np.float32), (ROWS, 1)
+        )
+    if not np.array_equal(frames, FRAMES):
+        for path in (
+            "keypoints_runs/kp_raw_1/source_acquisition_frame_index",
+            "refined_keypoints_runs/kp_refined_1/frame_indices",
+        ):
+            root[path][:] = frames
+        original = tm._fixture_temporal_authority
+
+        def temporal(values, **kwargs):
+            del values
+            return original(np.asarray(frames, np.int64), **kwargs)
+
+        monkeypatch.setattr(tm, "_fixture_temporal_authority", temporal)
+    tmv6.add_body_frame_and_refined_run(root, rows=ROWS)
+    tmv6.accept_v6_publication(monkeypatch, source)
+    zarr.consolidate_metadata(str(source))
+
+
+def build_gated_v6_source(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    default: bool = False,
+    policy: Any = None,
+    bundle_sourced: bool = True,
+):
+    source = tmp_path / "source.zarr"
+    _build_v6_base(monkeypatch, source, FRAMES_MULTI)
+    tv7.install_published_evidence_seam(monkeypatch)
+    members = Members(tmp_path, default=default, frames=FRAMES_MULTI, policy=policy)
+    install_members(source, members.refined, members.raw)
+    if bundle_sourced:
+        seal_bundle_binding(source, members.refined.manifest)
+    return source, members
+
+
+def build_gated_v7_source(tmp_path: Path, monkeypatch):
+    source = tmp_path / "source.zarr"
+    _build_v6_base(monkeypatch, source, FRAMES)
+    tv7.install_published_evidence_seam(monkeypatch)
+    members = Members(tmp_path)
+    original = tv7._publish_refined_run
+
+    def publish_then_install(root, refined_run, **kwargs):
+        original(root, refined_run, **kwargs)
+        group = root[f"refined_subject_masks_runs/{refined_run}"]
+        real = _refined_run(members.refined)
+        for name in _NARROW:
+            if name in group:
+                del group[name]
+            group.create_array(name, data=np.asarray(real[name][...]))
+        group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(
+            members.refined.manifest
+        )
+
+    monkeypatch.setattr(tv7, "_publish_refined_run", publish_then_install)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    tv7.write_eye_geometry_run(root, rows=ROWS)
+    raw_group = root.require_group(f"subject_mask_runs/{RAW_RUN}")
+    raw_group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(members.raw.manifest)
+    zarr.consolidate_metadata(str(source))
+    seal_bundle_binding(source, members.refined.manifest)
+    return source, members
+
+
+def run_writer(
+    source: Path,
+    run_name: str,
+    method: str,
+    *extra: str,
+    backend: str = "serial_driver",
+) -> zarr.Group:
+    argv = [
+        str(source),
+        "--subject-shape-run",
+        "shape_1",
+        "--keypoint-run",
+        "kp_raw_1",
+        "--run-name",
+        run_name,
+        "--fps",
+        "100",
+        "--chunk-size",
+        "3",
+        "--smoothing-window",
+        "3",
+        "--quiet",
+        "--eye-angle-method-version",
+        method,
+        "--execution-backend",
+        backend,
+        "--scheduler",
+        "single-threaded",
+        *(("--eye-geometry-run", tv7.GEOMETRY_RUN) if method == V7 else ()),
+        *extra,
+    ]
+    eye_writer.run(eye_writer.build_parser().parse_args(argv))
+    return zarr.open_group(str(source), mode="r", use_consolidated=False)[
+        f"analysis/eye_angle_runs/{run_name}"
+    ]
+
+
+def gate_args(members: Members, *, run: str = QUALITY_RUN) -> tuple[str, ...]:
+    return ("--mask-quality-run", run, "--mask-quality-store", members.store)
+
+
+def _resolve(source: Path, method: str, **kwargs):
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    return eye_writer._resolve_eye_angle_inputs(
+        root,
+        subject_shape_run="shape_1",
+        refined_subject_run=None,
+        keypoint_run="kp_raw_1",
+        method_version=method,
+        **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
+        **kwargs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gated output
+# ---------------------------------------------------------------------------
+
+
+def _decoded(run) -> dict[str, np.ndarray]:
+    from fisheye.shared.detect_reason_codec import decode_reason_bytes
+
+    out = tmv6._decoded_outputs(run)
+    names = list(decode_reason_bytes(run["median_channel_index/name"][:]))
+    for table, prefix in (("roi_angles_median", "roi_angles"), ("frame_angles_median", "frame_angles")):
+        values = np.asarray(run[table][:])
+        for column, name in enumerate(names):
+            out[f"{prefix}/{name}"] = values[:, column]
+    return out
+
+
+def _assert_gated_against_ungated(gated, plain, *, distinct_eye_ellipses: bool = True) -> None:
+    g = _decoded(gated)
+    p = _decoded(plain)
+    reasons = g["roi_qa/reason_codes"].astype(np.uint16)
+    plain_reasons = p["roi_qa/reason_codes"].astype(np.uint16)
+    gated_rows = [CUT, SHAVED, SHAVED_RIGHT]
+    # The ungated run sees every gated row as a valid two-eye row.
+    assert p["roi_qa/valid_frame"][gated_rows].all()
+    assert not (plain_reasons & (LEFT_BIT | RIGHT_BIT)).any()
+
+    # Fused pair (mid-chunk): both eyes gated.
+    assert reasons[CUT] & LEFT_BIT and reasons[CUT] & RIGHT_BIT
+    for name in ("valid_left", "valid_right", "valid_frame"):
+        assert not g[f"roi_qa/{name}"][CUT]
+    for name in (*LEFT_CHANNELS, *RIGHT_CHANNELS, *TWO_EYE_CHANNELS):
+        assert np.isnan(g[f"roi_angles/{name}"][CUT]), name
+    # One eye unusable (chunk start: left; chunk end: right): the other eye's
+    # own angles kept, two-eye quantities NaN.
+    for row, gated_eye, kept_eye, bit, other_bit in (
+        (SHAVED, LEFT_CHANNELS, RIGHT_CHANNELS, LEFT_BIT, RIGHT_BIT),
+        (SHAVED_RIGHT, RIGHT_CHANNELS, LEFT_CHANNELS, RIGHT_BIT, LEFT_BIT),
+    ):
+        assert reasons[row] & bit and not reasons[row] & other_bit
+        assert not g["roi_qa/valid_frame"][row]
+        for name in gated_eye + TWO_EYE_CHANNELS:
+            assert np.isnan(g[f"roi_angles/{name}"][row]), name
+        for name in kept_eye:
+            np.testing.assert_array_equal(
+                g[f"roi_angles/{name}"][row], p[f"roi_angles/{name}"][row], err_msg=name
+            )
+    assert not g["roi_qa/valid_left"][SHAVED] and g["roi_qa/valid_right"][SHAVED]
+    assert g["roi_qa/valid_left"][SHAVED_RIGHT] and not g["roi_qa/valid_right"][SHAVED_RIGHT]
+    # Reason codes differ only by the gate bits.
+    np.testing.assert_array_equal(reasons & ~np.uint16(LEFT_BIT | RIGHT_BIT), plain_reasons)
+
+    # support/ellipse_* hold the last valid eye of the row (right, else left).
+    support = {
+        name: (
+            np.asarray(gated[f"support/{name}"][:]),
+            np.asarray(plain[f"support/{name}"][:]),
+        )
+        for name in ("ellipse_major", "ellipse_minor", "ellipse_ratio")
+    }
+    for name, (gv, pv) in support.items():
+        assert np.isnan(gv[CUT]), name
+        assert gv[SHAVED] == pv[SHAVED], name  # right still valid: unchanged
+    if distinct_eye_ellipses:
+        assert support["ellipse_major"][1][SHAVED_RIGHT] == RIGHT_MAJOR
+        assert support["ellipse_major"][0][SHAVED_RIGHT] == LEFT_MAJOR
+
+    keep = np.asarray([row not in gated_rows for row in range(ROWS)])
+    for key, values in p.items():
+        if not key.startswith(("roi_angles/", "roi_qa/", "roi_vectors/")):
+            continue
+        name = key.split("/", 1)[1]
+        if key == "roi_qa/reason_codes":
+            continue
+        if any(token in name for token in ("_smoothed", "_delta", "_speed", "_accel", "_median")):
+            continue
+        # Base channels of unaffected rows are identical.
+        np.testing.assert_array_equal(g[key][keep], values[keep], err_msg=key)
+    for name in ("ellipse_major", "ellipse_minor", "ellipse_ratio"):
+        gv, pv = support[name]
+        np.testing.assert_array_equal(gv[keep], pv[keep], err_msg=name)
+    for name in CENTROID_CHANNELS:
+        for variant in ("", "_smoothed", "_median"):
+            key = f"roi_angles/{name}{variant}"
+            if key in p:
+                np.testing.assert_array_equal(g[key], p[key], err_msg=key)
+
+    # The variants checked below are really stored (no vacuous skips).
+    for key in (
+        "roi_angles/left_deg_smoothed",
+        "roi_angles/left_deg_median",
+        "roi_angles/vergence_deg_smoothed",
+        "roi_angles/vergence_deg_median",
+        "frame_angles/left_deg_smoothed",
+        "frame_angles/left_deg_median",
+    ):
+        assert key in g, key
+    # Smoothed and median variants: NaN on gated rows; gated rows are not neighbours.
+    window = int(gated.attrs["angle_smoothing_window_detections"])
+    for name, rows in (
+        *((name, [CUT, SHAVED]) for name in LEFT_CHANNELS),
+        *((name, [CUT, SHAVED_RIGHT]) for name in RIGHT_CHANNELS),
+        *((name, gated_rows) for name in TWO_EYE_CHANNELS),
+    ):
+        for variant in ("_smoothed", "_median"):
+            key = f"roi_angles/{name}{variant}"
+            if key not in g:
+                continue
+            assert np.isnan(g[key][rows]).all(), key
+        smoothed_key = f"roi_angles/{name}_smoothed"
+        if smoothed_key in g:
+            expected = _smooth_signal(g[f"roi_angles/{name}"].astype(np.float32), window)
+            expected[rows] = np.nan
+            np.testing.assert_allclose(g[smoothed_key], expected, equal_nan=True, err_msg=name)
+    # Frame rows carry the same gate (gated rows are single-detection frames).
+    frame_reasons = g["frame_qa/reason_codes"].astype(np.uint16)
+    assert frame_reasons[CUT] & LEFT_BIT and frame_reasons[CUT] & RIGHT_BIT
+    assert frame_reasons[SHAVED_RIGHT] & RIGHT_BIT
+    for name, rows in (("left_deg", [CUT, SHAVED]), ("right_deg", [CUT, SHAVED_RIGHT]), ("vergence_deg", gated_rows)):
+        for variant in ("", "_smoothed", "_median"):
+            key = f"frame_angles/{name}{variant}"
+            if key in g:
+                assert np.isnan(g[key][rows]).all(), key
+
+
+@pytest.mark.parametrize("backend", ["serial_driver", "dask_worker_chunks"])
+def test_gated_v6_direct_run(tmp_path, monkeypatch, backend) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    plain = run_writer(source, "eye_plain", V6)
+    gated = run_writer(source, "eye_gated", V6, *gate_args(members), backend=backend)
+    _assert_gated_against_ungated(gated, plain)
+    attrs = dict(gated.attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    assert attrs["method_version"] == V6
+    assert attrs["stage_selector_eligible"] is False
+    assert attrs["source_mask_quality_run"] == QUALITY_RUN
+    assert "source_mask_quality_run" not in plain.attrs
+    assert {int(k): v for k, v in attrs["reason_code_map"].items()} == (
+        eye_writer.REASON_CODE_MAP_V6_MASK_QUALITY_GATED
+    )
+    source_block = attrs["eye_angle_source_contracts"]["mask_quality"]
+    record = source_block["quality_run"]
+    assert record["run_name"] == QUALITY_RUN
+    assert record["profile_id"] == "subject_v1_lr_raw_agreement_observation_local"
+    assert record["quality_store"] == str(Path(members.store).resolve())
+    assert record["refined_source"]["manifest_payload_digest"] == (
+        members.refined.manifest["payload_digest"]
+    )
+    assert record["refined_source_arrays_verified"] == list(_NARROW)
+    gate = attrs["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    assert gate["gated_row_counts"] == {
+        "eye_left": 2,
+        "eye_right": 2,
+        "either_eye": 3,
+        "both_eyes": 1,
+    }
+    # Rows 9 and 10 are two detections of frame 9: frame NaN, multi bit.
+    frame_reasons = np.asarray(_decoded(gated)["frame_qa/reason_codes"]).astype(np.uint16)
+    assert frame_reasons[9] & int(eye_writer.REASON_MULTI_DETECTION)
+    assert np.isnan(_decoded(gated)["frame_angles/left_deg"][9])
+    assert gate["observation_verdict_used"] is False
+    # The ungated twin keeps every grammar of the ungated v6 run.
+    assert "mask_quality" not in plain.attrs["eye_angle_source_contracts"]
+    assert {int(k): v for k, v in plain.attrs["reason_code_map"].items()} == (
+        eye_writer.REASON_CODE_MAP_V6
+    )
+
+
+@pytest.mark.parametrize("backend", ["serial_driver", "dask_worker_chunks"])
+def test_gated_v7_direct_run(tmp_path, monkeypatch, backend) -> None:
+    source, members = build_gated_v7_source(tmp_path, monkeypatch)
+    plain = run_writer(source, "eye_plain", V7)
+    gated = run_writer(source, "eye_gated", V7, *gate_args(members), backend=backend)
+    # v7 ellipses come from the eye-geometry run (same axis lengths per eye).
+    _assert_gated_against_ungated(gated, plain, distinct_eye_ellipses=False)
+    attrs = dict(gated.attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    assert attrs["method_version"] == V7
+    assert set(attrs["eye_angle_source_contracts"]) >= {"ellipse_source", "mask_quality"}
+    compared = attrs["eye_angle_source_contracts"]["mask_quality"]["refined_binding"][
+        "compared_with"
+    ]
+    assert [item["sealed_by"] for item in compared] == [
+        eye_writer.EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE,
+        eye_writer.EYE_ANGLE_MASK_QUALITY_SEALED_BY_EYE_GEOMETRY,
+    ]
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_gated_materializer_with_in_archive_quality_run(tmp_path, monkeypatch, method) -> None:
+    builder = build_gated_v6_source if method == V6 else build_gated_v7_source
+    source, members = builder(tmp_path, monkeypatch)
+    geometry = {"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}
+    copy_quality_into(source, members.quality)
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch_plan",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=QUALITY_RUN,
+        **geometry,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    receipt = plan.staged_input_integrity_receipt
+    assert receipt["schema_version"] == (4 if method == V6 else 5)
+    assert plan.source_contracts["mask_quality"]["quality_run"]["quality_store"] == (
+        "recording_archive"
+    )
+    assert "mask_quality_store" not in plan.to_receipt_payload()
+    assert receipt["mask_quality_source"]["run_name"] == QUALITY_RUN
+    assert "eye_mask_quality_usable" in receipt["logical_inputs"]
+    payload = plan.to_receipt_payload()
+    assert payload["mask_quality_run"] == QUALITY_RUN
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+    with pytest.raises(ValueError, match="mask_quality_run"):
+        mod.EyeAngleMaterializationPlan.from_json(
+            {k: v for k, v in payload.items() if k != "mask_quality_run"}
+        )
+    result = tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=QUALITY_RUN,
+        **geometry,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert result["status"] == "complete"
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    materialized = root["analysis/eye_angle_runs/eye_gated_m"]
+    assert materialized.attrs["stage_selector_eligible"] is False
+    assert root["analysis/eye_angle_runs"].attrs.get("latest") != "eye_gated_m"
+    direct = run_writer(source, "eye_gated_d", method, "--mask-quality-run", QUALITY_RUN)
+    m_out = tmv6._decoded_outputs(materialized)
+    for name, values in tmv6._decoded_outputs(direct).items():
+        np.testing.assert_array_equal(m_out[name], values, err_msg=name)
+    assert (
+        materialized.attrs["eye_angle_source_contracts"]["mask_quality"]
+        == direct.attrs["eye_angle_source_contracts"]["mask_quality"]
+    )
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(
+        dict(materialized.attrs)
+    ) == ()
+
+
+# ---------------------------------------------------------------------------
+# Refusals
+# ---------------------------------------------------------------------------
+
+
+def _default_policy_digest(profile_id: str) -> str:
+    from fisheye.shared.zarr.subject_mask_quality_recipes import (
+        resolve_subject_mask_quality_recipe,
+    )
+
+    recipe = resolve_subject_mask_quality_recipe(profile_id, 1)
+    return recipe.profile(recipe.default_policy()).policy_digest
+
+
+def test_allow_list_pins_each_recipe_to_its_registered_default_policy() -> None:
+    assert eye_writer.EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES
+    for profile_id, version, policy_digest in eye_writer.EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES:
+        assert version == 1
+        assert policy_digest == _default_policy_digest(profile_id)
+    assert (
+        _default_policy_digest("subject_v1_lr_raw_agreement_observation_local")
+        == "55fac4469ee194b4e5a74ae93e6c795637f9306e81fac4887eb07465be4d6384"
+    )
+
+
+def test_admitted_recipe_with_other_thresholds_is_refused(tmp_path, monkeypatch) -> None:
+    lenient = SubjectV1LrRawAgreementQualityPolicy(
+        shaved_eye_unusable_kept_fraction=0.01,
+        shaved_eye_recorded_kept_fraction=0.02,
+    )
+    source, members = build_gated_v6_source(tmp_path, monkeypatch, policy=lenient)
+    expected = _default_policy_digest("subject_v1_lr_raw_agreement_observation_local")
+    observed = members.quality.manifest["payload"]["logical_schema"]["profile"]["policy_digest"]
+    assert observed != expected
+    with pytest.raises(ValueError) as excinfo:
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    message = str(excinfo.value)
+    assert f"was run with policy digest {observed}" in message
+    assert f"admits only policy digest {expected}" in message
+
+
+def test_default_recipe_and_unlisted_recipes_are_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch, default=True)
+    with pytest.raises(ValueError, match="default recipe cannot tell a fused eye pair"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    # A non-raw-bound (manifest v2) run of an admitted recipe is admissible and
+    # its run validates: admitting a recipe is one allow-list entry.
+    monkeypatch.setattr(
+        eye_writer,
+        "EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES",
+        frozenset(
+            {("subject_v1_lr_observation_local", 1, _default_policy_digest("subject_v1_lr_observation_local"))}
+        ),
+    )
+    context = _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    record = context.mask_quality_contract["quality_run"]
+    assert record["manifest_schema_version"] in (2, 3)
+    assert record["raw_source"] is None
+    gated = run_writer(source, "eye_gated_v2", V6, *gate_args(members))
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(dict(gated.attrs)) == ()
+    # An admitted list without the run's recipe refuses it.
+    monkeypatch.setattr(
+        eye_writer,
+        "EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES",
+        frozenset({("some_other_recipe", 1, "0" * 64)}),
+    )
+    with pytest.raises(ValueError, match="not in the admitted list"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    # The persisted run is refused once its recipe is off the code allow-list.
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(dict(gated.attrs))
+
+
+def test_selector_and_empty_names_and_v5_are_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    for name in ("latest", "latest_complete", "authoritative_run", "", "  ", "a/b"):
+        with pytest.raises(ValueError, match="selector|not one exact"):
+            exact_subject_mask_quality_run_name(name)
+        with pytest.raises(ValueError, match="selector|not one exact"):
+            _resolve(source, V6, mask_quality_run=name, mask_quality_store=members.store)
+    with pytest.raises(ValueError, match="applies only to"):
+        _resolve(source, V5, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    with pytest.raises(ValueError, match="applies only to"):
+        run_writer(source, "eye_v5_gated", V5, *gate_args(members))
+    with pytest.raises(ValueError, match="applies only to"):
+        mod.build_eye_angle_materialization_plan(
+            source,
+            scratch_root=tmp_path / "s",
+            run_name="x",
+            mask_quality_run=QUALITY_RUN,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+    with pytest.raises(ValueError, match="needs its named quality run"):
+        _resolve(source, V6, mask_quality_store=members.store)
+
+
+def test_quality_run_bound_to_another_refined_member_is_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    other = publish_refined(
+        tmp_path / "other", run_id=REFINED_RUN, frames=FRAMES_MULTI, variant="pytest.other"
+    )
+    assert other.manifest["payload_digest"] != members.refined.manifest["payload_digest"]
+    other_quality = publish_quality(tmp_path / "other", other, members.raw)
+    # Recording unchanged: the other member's quality run binds a refined
+    # manifest the recording does not hold.
+    with pytest.raises(ValueError, match="source manifest digest mismatch"):
+        _resolve(
+            source, V6, mask_quality_run=QUALITY_RUN,
+            mask_quality_store=str(other_quality.output_path),
+        )
+
+
+def test_refined_member_swapped_in_place_is_refused(tmp_path, monkeypatch) -> None:
+    """The recording's refined run is replaced in place by another member after
+    the subject shape was made; a quality run of the new member is refused
+    because the subject shape sealed the original member's digest."""
+
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    other = publish_refined(
+        tmp_path / "other", run_id=REFINED_RUN, frames=FRAMES_MULTI, variant="pytest.other"
+    )
+    other_quality = publish_quality(tmp_path / "other", other, members.raw)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    root[f"refined_subject_masks_runs/{REFINED_RUN}"].attrs[
+        SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE
+    ] = copy.deepcopy(other.manifest)
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError) as excinfo:
+        _resolve(
+            source, V6, mask_quality_run=QUALITY_RUN,
+            mask_quality_store=str(other_quality.output_path),
+        )
+    message = str(excinfo.value)
+    assert "do not bind the same refined mask run" in message
+    assert eye_writer.EYE_ANGLE_MASK_QUALITY_SEALED_BY_SUBJECT_SHAPE in message
+    assert members.refined.manifest["payload_digest"] in message
+
+
+def test_non_bundle_subject_shape_is_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch, bundle_sourced=False)
+    with pytest.raises(ValueError, match="seals no refined member.*needs a bundle-sourced"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    with pytest.raises(ValueError, match="seals no refined member"):
+        run_writer(source, "eye_gated", V6, *gate_args(members))
+    # The ungated run is unaffected.
+    run_writer(source, "eye_plain", V6)
+
+
+def test_refined_path_mismatch_is_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    other = publish_refined(tmp_path / "renamed", run_id="refined_masks_2", frames=FRAMES_MULTI)
+    renamed_quality = publish_quality(tmp_path / "renamed", other, members.raw)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    group = root.require_group("refined_subject_masks_runs/refined_masks_2")
+    real = _refined_run(other)
+    for name in _NARROW:
+        group.create_array(name, data=np.asarray(real[name][...]))
+    group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(other.manifest)
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match="do not bind the same refined mask run"):
+        _resolve(
+            source, V6, mask_quality_run=QUALITY_RUN,
+            mask_quality_store=str(renamed_quality.output_path),
+        )
+
+
+def test_row_identity_mismatch_is_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    verdicts = resolve_subject_mask_quality_eye_verdicts(
+        root, QUALITY_RUN, quality_store=members.store
+    )
+    verdicts.require_row_identity(
+        instance_key=KEYS, source_acquisition_frame_index=FRAMES_MULTI
+    )
+    with pytest.raises(ValueError, match="instance_key differs"):
+        verdicts.require_row_identity(
+            instance_key=KEYS[::-1].copy(), source_acquisition_frame_index=FRAMES_MULTI
+        )
+    with pytest.raises(ValueError, match="source_acquisition_frame_index differs"):
+        verdicts.require_row_identity(
+            instance_key=KEYS, source_acquisition_frame_index=FRAMES_MULTI + 1
+        )
+    with pytest.raises(ValueError, match="rows"):
+        verdicts.require_row_identity(
+            instance_key=KEYS[:-1], source_acquisition_frame_index=FRAMES_MULTI[:-1]
+        )
+    # Through the writer: keypoint rows that are not the quality rows are refused
+    # (here already by the canonical keypoint/subject-shape row alignment).
+    context = _resolve(source, V6)
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    keys = writable[f"{context.kp_group_path}/instance_key"]
+    keys[:] = np.asarray(keys[:])[::-1].copy()
+    with pytest.raises(ValueError, match="instance_key"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+
+
+def test_refined_narrow_array_digest_mismatch_is_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    group = root[f"refined_subject_masks_runs/{REFINED_RUN}"]
+    offsets = np.asarray(group["source_crop_row_ids"][:])
+    group["source_crop_row_ids"][:] = offsets[::-1].copy()
+    with pytest.raises(ValueError, match="source_crop_row_ids digest"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+
+
+def test_incomplete_and_tampered_quality_runs_are_refused(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    store = Path(members.store)
+    run = zarr.open_group(str(store / "subject_mask_quality_runs" / QUALITY_RUN), mode="a")
+    # Tampered verdicts after sealing: the decoded-content audit refuses.
+    usable = np.asarray(run["proposed_component_usable"][:])
+    tampered = usable.copy()
+    tampered[0, :] = ~tampered[0, :]
+    run["proposed_component_usable"][:] = tampered
+    with pytest.raises(ValueError, match="content differs from decoded arrays"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    run["proposed_component_usable"][:] = usable
+    _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    run.attrs["palette_run_completion_status"] = "running"
+    with pytest.raises(ValueError, match="not complete"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    with pytest.raises(ValueError, match="absent"):
+        _resolve(source, V6, mask_quality_run="quality_missing", mask_quality_store=members.store)
+
+
+def test_gate_grammar_must_match_its_reason_map(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    plain = dict(run_writer(source, "eye_plain", V6).attrs)
+    gated = dict(run_writer(source, "eye_gated", V6, *gate_args(members)).attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(plain) == ()
+    # Gated map without the gate contract.
+    errors = eye_writer.validate_eye_angle_persisted_contract_manifests(
+        dict(plain, reason_code_map=gated["reason_code_map"])
+    )
+    assert any("v6 reason-code map" in error for error in errors)
+    # Gate contract with the plain map.
+    errors = eye_writer.validate_eye_angle_persisted_contract_manifests(
+        dict(gated, reason_code_map=plain["reason_code_map"])
+    )
+    assert any("mask-quality-gated" in error for error in errors)
+    # Gate block without its source block (and the reverse).
+    no_source = copy.deepcopy(gated)
+    del no_source["eye_angle_source_contracts"]["mask_quality"]
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(no_source)
+    no_gate = copy.deepcopy(gated)
+    del no_gate["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(no_gate)
+    # A gate on a v5-labelled run is refused.
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(
+        dict(gated, method_version=V5)
+    )
+    # Tampered gate counts are refused (rebuilt from the sealed record).
+    tampered = copy.deepcopy(gated)
+    tampered["eye_angle_algorithm_contract"]["mask_quality_gate"]["gated_row_counts"][
+        "eye_left"
+    ] = 0
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(tampered)
+
+
+def test_verdict_record_round_trip_and_tamper(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    record = build_subject_mask_quality_eye_verdict_record(
+        root, QUALITY_RUN, quality_store=members.store
+    )
+    assert validate_subject_mask_quality_eye_verdict_record(record) == record
+    reopened = resolve_subject_mask_quality_eye_verdicts(
+        root, QUALITY_RUN, sealed_record=record, validate_live=False,
+        quality_store=members.store,
+    )
+    usable = reopened.eye_usable(0, ROWS)
+    assert usable.shape == (ROWS, 2)
+    assert not usable[CUT].any() and list(usable[SHAVED]) == [False, True]
+    assert list(usable[SHAVED_RIGHT]) == [True, False]
+    assert usable.sum() == 2 * ROWS - 4
+    tampered = dict(record, row_count=ROWS + 1)
+    with pytest.raises(ValueError, match="tampered|stale"):
+        validate_subject_mask_quality_eye_verdict_record(tampered)
+
+
+# ---------------------------------------------------------------------------
+# Downstream readers
+# ---------------------------------------------------------------------------
+
+
+def _activate(source: Path, run_name: str) -> None:
+    """Test-only: mark a gated run selector eligible to exercise eligible readers."""
+
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    parent = root["analysis/eye_angle_runs"]
+    parent.attrs.update({"latest": run_name, "latest_complete": run_name})
+    parent[run_name].attrs["stage_selector_eligible"] = True
+    zarr.consolidate_metadata(str(source))
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_readers_accept_a_gated_run(tmp_path, monkeypatch, method) -> None:
+    builder = build_gated_v6_source if method == V6 else build_gated_v7_source
+    source, members = builder(tmp_path, monkeypatch)
+    gated = run_writer(source, "eye_gated", method, *gate_args(members))
+    zarr.consolidate_metadata(str(source))
+    reasons = np.asarray(tmv6._decoded_outputs(gated)["roi_qa/reason_codes"]).astype(np.uint16)
+    # Payload validation used by every eye_angle_io reader.
+    _require_eye_angle_payload_contract(gated, legacy_compatibility=False)
+
+    # Eye-trace export (selector-ineligible canary binding): reason bits pass through.
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    binding = bind_eye_trace_source(
+        root,
+        zarr_path=source,
+        eye_angle_run="eye_gated",
+        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    )
+    assert binding["source_method_version"] == method
+
+    # Runtime verification of the persisted run (canary profile).
+    from fisheye.analysis_workflows.execution_profiles import (
+        SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    from fisheye.analysis_workflows.runtime_verification import (
+        verify_persisted_stage_output,
+    )
+
+    verified = verify_persisted_stage_output(
+        source,
+        "eye_angles",
+        requested_run="eye_gated",
+        dependency_runs={"subject_shape": "shape_1"},
+        execution_profile_id=SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    assert verified.available is True, verified.reason
+
+    # Eligible readers refuse the candidate as such, then read it once activated.
+    with pytest.raises(EyeAngleIOError):
+        load_eye_angle_run_tables(root, run_name="eye_gated")
+    _activate(source, "eye_gated")
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    tables = load_eye_angle_run_tables(root, run_name="eye_gated")
+    roi_reasons = np.asarray(tables.qa_roi["reason_codes"]).astype(np.uint16)
+    np.testing.assert_array_equal(roi_reasons, reasons)
+    from fisheye.analysis.eye_angle_io import load_eye_gaze_frame_series
+
+    series, _meta = load_eye_gaze_frame_series(
+        root,
+        eye_angle_run="eye_gated",
+        eye_angle_family="gaze",
+        frames=np.arange(int(tables.attrs["num_frames"]), dtype=np.int64),
+        allowed_families=("gaze",),
+    )
+    # Gated frames are NaN in the gaze series bout summaries read.
+    assert np.isnan(series["left_gaze_deg"][[CUT, SHAVED]]).all()
+    assert np.isnan(series["vergence_gaze_deg"][[CUT, SHAVED]]).all()
+    assert np.isfinite(series["right_gaze_deg"][SHAVED])
+    assert {int(k): v for k, v in tables.attrs["reason_code_map"].items()} == (
+        eye_writer.REASON_CODE_MAP_V6_MASK_QUALITY_GATED
+    )
+
+
+# ---------------------------------------------------------------------------
+# Materializer with the quality run in a separate store
+# ---------------------------------------------------------------------------
+
+
+def _file_digests(root: Path) -> dict[str, str]:
+    import hashlib
+
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _materialize(source: Path, tmp_path: Path, method: str, members: Members, **extra):
+    return tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch_m",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=QUALITY_RUN,
+        mask_quality_store=members.store,
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
+        **tmv6._MATERIALIZE_ARGS,
+        **extra,
+    )
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_gated_materializer_with_separate_quality_store(tmp_path, monkeypatch, method) -> None:
+    builder = build_gated_v6_source if method == V6 else build_gated_v7_source
+    source, members = builder(tmp_path, monkeypatch)
+    zarr.consolidate_metadata(str(source))
+    store = Path(members.store)
+    store_before = _file_digests(store)
+    recording_before = _file_digests(source)
+
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch_plan",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=QUALITY_RUN,
+        mask_quality_store=members.store,
+        **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    receipt = plan.staged_input_integrity_receipt
+    assert receipt["schema_version"] == (4 if method == V6 else 5)
+    payload = plan.to_receipt_payload()
+    store_record = payload["mask_quality_store"]
+    assert store_record["store"] == str(store.resolve())
+    assert all(
+        item["relative_path"].startswith(f"subject_mask_quality_runs/")
+        for item in store_record["physical_files"]
+    )
+    assert not any(
+        path.startswith("subject_mask_quality_runs/") for path in plan.selected_arrays
+    )
+    sealed = plan.source_contracts["mask_quality"]["quality_run"]
+    assert sealed["quality_store"] == str(store.resolve())
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+    for broken in (
+        {k: v for k, v in payload.items() if k != "mask_quality_store"},
+        {**payload, "mask_quality_store": {**store_record, "store": "/elsewhere/q.zarr"}},
+    ):
+        with pytest.raises(ValueError):
+            mod.EyeAngleMaterializationPlan.from_json(broken)
+
+    result = _materialize(source, tmp_path, method, members)
+    assert result["status"] == "complete"
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    parent = root["analysis/eye_angle_runs"]
+    materialized = parent["eye_gated_m"]
+    # Never selector eligible: pointers untouched.
+    assert materialized.attrs["stage_selector_eligible"] is False
+    assert parent.attrs.get("latest") is None and parent.attrs.get("latest_complete") is None
+    gate = materialized.attrs["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    assert "never selector eligible" in gate["selector_eligibility"]
+    assert (
+        materialized.attrs["eye_angle_source_contracts"]["mask_quality"]["quality_run"][
+            "quality_store"
+        ]
+        == str(store.resolve())
+    )
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(
+        dict(materialized.attrs)
+    ) == ()
+
+    # The quality store was opened read-only: byte-identical.
+    assert _file_digests(store) == store_before
+    # The recording: every pre-existing file is byte-identical except the
+    # consolidated root and eye-angle family metadata the publication rewrites;
+    # new files are only the new run.
+    recording_after = _file_digests(source)
+    rewritten = {"zarr.json", "analysis/zarr.json", "analysis/eye_angle_runs/zarr.json"}
+    for path, digest in recording_before.items():
+        if path not in rewritten:
+            assert recording_after.get(path) == digest, path
+    for path in set(recording_after) - set(recording_before):
+        assert path.startswith("analysis/eye_angle_runs/") and (
+            path.startswith("analysis/eye_angle_runs/eye_gated_m/")
+            or path in rewritten
+        ), path
+
+    # Same values as the direct writer reading the separate store.
+    direct = run_writer(source, "eye_gated_d", method, *gate_args(members))
+    assert direct.attrs["stage_selector_eligible"] is False
+    m_out = _decoded(materialized)
+    for name, values in _decoded(direct).items():
+        np.testing.assert_array_equal(m_out[name], values, err_msg=name)
+    assert (
+        materialized.attrs["eye_angle_source_contracts"]["mask_quality"]
+        == direct.attrs["eye_angle_source_contracts"]["mask_quality"]
+    )
+
+
+def test_plan_reuse_refuses_another_store_or_run(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    zarr.consolidate_metadata(str(source))
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch",
+        run_name="eye_gated_m",
+        eye_angle_method_version=V6,
+        mask_quality_run=QUALITY_RUN,
+        mask_quality_store=members.store,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    other_store = tmp_path / "other_store.zarr"
+    shutil.copytree(members.store, other_store)
+    for request, message in (
+        ({"mask_quality_run": QUALITY_RUN, "mask_quality_store": str(other_store)}, "mask_quality_store differs"),
+        ({"mask_quality_run": QUALITY_RUN}, "mask_quality_store differs"),
+        ({"mask_quality_run": "quality_other", "mask_quality_store": members.store}, "mask_quality_run differs"),
+        ({}, "mask_quality_(run|store) differs"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            mod.materialize_eye_angles(
+                source,
+                scratch_root=tmp_path / "scratch",
+                run_name="eye_gated_m",
+                apply=True,
+                admission_receipt=receipt,
+                copy_backend="python",
+                check_capacity=False,
+                eye_angle_method_version=V6,
+                **tmv6._MATERIALIZE_ARGS,
+                **request,
+            )
+
+
+def test_store_missing_run_missing_and_store_inside_recording(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    zarr.consolidate_metadata(str(source))
+    inside = source / "nested_quality.zarr"
+    cases = (
+        ({"mask_quality_run": QUALITY_RUN, "mask_quality_store": str(tmp_path / "nope.zarr")}, "is absent"),
+        ({"mask_quality_run": "quality_missing", "mask_quality_store": members.store}, "is absent"),
+        ({"mask_quality_run": QUALITY_RUN, "mask_quality_store": str(source)}, "overlaps"),
+        ({"mask_quality_run": QUALITY_RUN, "mask_quality_store": str(inside)}, "overlaps"),
+    )
+    shutil.copytree(members.store, inside)
+    for kwargs, message in cases:
+        with pytest.raises(ValueError, match=message):
+            mod.build_eye_angle_materialization_plan(
+                source,
+                scratch_root=tmp_path / "scratch",
+                run_name="eye_x",
+                eye_angle_method_version=V6,
+                **tmv6._MATERIALIZE_ARGS,
+                **kwargs,
+            )
+        argv = ["--mask-quality-run", kwargs["mask_quality_run"], "--mask-quality-store", kwargs["mask_quality_store"]]
+        with pytest.raises(ValueError, match=message):
+            run_writer(source, "eye_x", V6, *argv)
+    shutil.rmtree(inside)
+    with pytest.raises(ValueError, match="needs --mask-quality-run"):
+        mod.build_eye_angle_materialization_plan(
+            source,
+            scratch_root=tmp_path / "scratch",
+            run_name="eye_x",
+            eye_angle_method_version=V6,
+            mask_quality_store=members.store,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+
+
+def test_direct_gated_run_never_moves_selectors(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    plain = run_writer(source, "eye_plain", V6)
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    parent = root["analysis/eye_angle_runs"]
+    # The ungated v6 direct run is selector eligible and selected.
+    assert plain.attrs["stage_selector_eligible"] is True
+    assert parent.attrs.get("latest") == "eye_plain"
+    gated = run_writer(source, "eye_gated", V6, *gate_args(members))
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    parent = root["analysis/eye_angle_runs"]
+    assert gated.attrs["stage_selector_eligible"] is False
+    assert parent.attrs.get("latest") == "eye_plain"
+    assert parent.attrs.get("latest_complete") == "eye_plain"
+    help_text = eye_writer.build_parser().format_help()
+    assert "never selector eligible" in " ".join(help_text.split())
+
+
+def test_bundle_sourced_subject_shape_with_another_refined_binding_is_refused(
+    tmp_path, monkeypatch
+) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    shape = root["analysis/subject_shape_runs/shape_1"]
+    record = {
+        "authorities": {
+            "refined_run_path": f"/refined_subject_masks_runs/{REFINED_RUN}",
+            "refined_manifest_payload_digest": "0" * 64,
+        }
+    }
+    shape.attrs[eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_ATTR] = record
+    shape.attrs[eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR] = (
+        eye_writer._canonical_json_sha256(record)
+    )
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match="subject_shape_source_binding.authorities: refined run"):
+        _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    # A matching bundle binding is admitted and recorded as compared.
+    record["authorities"]["refined_manifest_payload_digest"] = members.refined.manifest[
+        "payload_digest"
+    ]
+    shape.attrs[eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_ATTR] = record
+    shape.attrs[eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR] = (
+        eye_writer._canonical_json_sha256(record)
+    )
+    zarr.consolidate_metadata(str(source))
+    context = _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
+    assert [
+        item["sealed_by"]
+        for item in context.mask_quality_contract["refined_binding"]["compared_with"]
+    ] == ["subject_shape.subject_shape_source_binding.authorities"]
+
+
+def test_dask_workers_refuse_verdicts_that_differ_from_the_driver(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    original = eye_writer._driver_mask_quality_chunk_digests
+
+    def wrong(context, chunks):
+        digests = original(context, chunks)
+        return ["0" * 64, *digests[1:]]
+
+    monkeypatch.setattr(eye_writer, "_driver_mask_quality_chunk_digests", wrong)
+    with pytest.raises(ValueError, match="differ from the verdicts the driver admitted"):
+        run_writer(source, "eye_gated", V6, *gate_args(members), backend="dask_worker_chunks")
+    # Workers do not re-run the publication audit.
+    calls: list[str] = []
+    monkeypatch.setattr(eye_writer, "_driver_mask_quality_chunk_digests", original)
+    from fisheye.shared.zarr import subject_mask_quality_verdicts as verdicts_mod
+
+    real_build = verdicts_mod.build_subject_mask_quality_eye_verdict_record
+
+    def counting(*args, **kwargs):
+        calls.append("build")
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(verdicts_mod, "build_subject_mask_quality_eye_verdict_record", counting)
+    run_writer(source, "eye_gated2", V6, *gate_args(members), backend="dask_worker_chunks")
+    # Driver admission + the driver's final re-verification only.
+    assert len(calls) == 2
+
+
+def _reseal(record: dict) -> dict:
+    body = {key: value for key, value in record.items() if key != "record_sha256"}
+    record["record_sha256"] = canonical_json_sha256(body)
+    return record
+
+
+def _rebuilt(attrs: dict) -> dict:
+    """Re-seal the algorithm contract from the (tampered) source contracts, so
+    only the strict grammar and the run's facts can refuse it."""
+
+    try:
+        attrs["eye_angle_algorithm_contract"] = (
+            eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs)
+        )
+    except ValueError:
+        pass
+    return attrs
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_persisted_gate_grammar_is_checked_against_code_and_run_facts(
+    tmp_path, monkeypatch, method
+) -> None:
+    import json
+
+    builder = build_gated_v6_source if method == V6 else build_gated_v7_source
+    source, members = builder(tmp_path, monkeypatch)
+    plain = json.loads(json.dumps(dict(run_writer(source, "eye_plain", method).attrs)))
+    gated = json.loads(
+        json.dumps(dict(run_writer(source, "eye_gated", method, *gate_args(members)).attrs))
+    )
+    validate = eye_writer.validate_eye_angle_persisted_contract_manifests
+    assert validate(gated) == () and validate(plain) == ()
+
+    def case(mutate) -> dict:
+        attrs = copy.deepcopy(gated)
+        mutate(attrs, attrs["eye_angle_source_contracts"]["mask_quality"])
+        return _rebuilt(attrs)
+
+    def record_edit(edit):
+        def mutate(attrs, block):
+            edit(block["quality_run"])
+            _reseal(block["quality_run"])
+        return mutate
+
+    def default_recipe(attrs, block):
+        block["quality_run"]["profile_id"] = "subject_v1_lr_observation_local"
+        block["quality_run"]["policy_digest"] = _default_policy_digest(
+            "subject_v1_lr_observation_local"
+        )
+        _reseal(block["quality_run"])
+        block["admitted_recipe"] = [
+            "subject_v1_lr_observation_local",
+            1,
+            block["quality_run"]["policy_digest"],
+        ]
+
+    def lenient_policy(attrs, block):
+        block["quality_run"]["policy_digest"] = "1" * 64
+        _reseal(block["quality_run"])
+        block["admitted_recipe"][2] = "1" * 64
+
+    def refined_elsewhere(attrs, block):
+        block["quality_run"]["refined_source"]["run_name"] = "other"
+        block["quality_run"]["refined_source"]["run_path"] = "refined_subject_masks_runs/other"
+        _reseal(block["quality_run"])
+        block["refined_binding"]["refined_run_path"] = "refined_subject_masks_runs/other"
+        for item in block["refined_binding"]["compared_with"]:
+            item["refined_run_path"] = "refined_subject_masks_runs/other"
+
+    def row_count_999(attrs, block):
+        record = block["quality_run"]
+        record["row_count"] = 999
+        for entry in record["arrays"].values():
+            entry["shape"][0] = 999
+        _reseal(record)
+        block["row_identity_check"]["row_count"] = 999
+
+    def ellipse_digest(attrs, block):
+        authority = attrs["eye_angle_source_contracts"]["ellipse_source"]["source_authority"]
+        authority["refined_source"]["run_manifest_payload_digest"] = "2" * 64
+
+    cases = {
+        "default_recipe_self_admitted": default_recipe,
+        "admitted_recipe_with_other_policy": lenient_policy,
+        "binding_extra_field": lambda a, b: b["refined_binding"].update(extra="x"),
+        "compared_with_empty": lambda a, b: b["refined_binding"].update(compared_with=[]),
+        "compared_with_live_label": lambda a, b: b["refined_binding"]["compared_with"][0].update(
+            sealed_by="subject_shape.refined_eye_assignment_evidence"
+        ),
+        "compared_with_other_digest": lambda a, b: b["refined_binding"]["compared_with"][0].update(
+            refined_manifest_payload_digest="3" * 64
+        ),
+        "subject_shape_path": lambda a, b: b["refined_binding"].update(
+            subject_shape_run_path="analysis/subject_shape_runs/other"
+        ),
+        "row_identity_fields": lambda a, b: b.update(
+            row_identity_check={"row_count": b["row_identity_check"]["row_count"]}
+        ),
+        "row_identity_arrays": lambda a, b: b["row_identity_check"].update(
+            compared_with_arrays=["x", "y"]
+        ),
+        "refined_path_not_run_source": refined_elsewhere,
+        "row_count_999": row_count_999,
+        "counts_negative": record_edit(
+            lambda r: r["eye_unusable_row_counts"].update(eye_left=-5)
+        ),
+        "counts_over_rows": record_edit(
+            lambda r: r["eye_unusable_row_counts"].update(eye_right=10**6)
+        ),
+        "counts_inconsistent": record_edit(
+            lambda r: r["eye_unusable_row_counts"].update(either_eye=1)
+        ),
+        "counts_fields": record_edit(
+            lambda r: r.update(eye_unusable_row_counts={"eye_left": 0, "eye_right": 0})
+        ),
+        "raw_source_absent_on_v4": record_edit(lambda r: r.update(raw_source=None)),
+        "raw_source_on_v2": record_edit(lambda r: r.update(manifest_schema_version=2)),
+        "store_not_a_path": record_edit(lambda r: r.update(quality_store="not a path")),
+        "store_relative": record_edit(lambda r: r.update(quality_store="relative/q.zarr")),
+        "verified_arrays_unknown": record_edit(
+            lambda r: r.update(refined_source_arrays_verified=[1, 2])
+        ),
+        "verified_arrays_repeated": record_edit(
+            lambda r: r.update(refined_source_arrays_verified=["instance_key", "instance_key"])
+        ),
+        "refined_source_extra": record_edit(lambda r: r["refined_source"].update(extra=1)),
+    }
+    if method == V7:
+        cases["eye_geometry_sealed_digest"] = ellipse_digest
+    for name, mutate in cases.items():
+        assert validate(case(mutate)), name
+    # The gate block's counts cannot drift from the sealed record.
+    drifted = copy.deepcopy(gated)
+    drifted["eye_angle_algorithm_contract"]["mask_quality_gate"]["gated_row_counts"]["eye_left"] = 0
+    assert validate(drifted)
+    # The flat attribute names the sealed run exactly on gated runs only.
+    assert validate({k: v for k, v in gated.items() if k != "source_mask_quality_run"})
+    assert validate(dict(gated, source_mask_quality_run="some_other"))
+    assert validate(dict(plain, source_mask_quality_run="x"))
+
+    # Readers refuse a tampered persisted run too.
+    from fisheye.analysis_workflows.execution_profiles import (
+        SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    from fisheye.analysis_workflows.runtime_verification import (
+        verify_persisted_stage_output,
+    )
+
+    tampered = case(default_recipe)
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    writable["analysis/eye_angle_runs/eye_gated"].attrs.update(tampered)
+    zarr.consolidate_metadata(str(source))
+    run = zarr.open_group(str(source), mode="r", use_consolidated=False)[
+        "analysis/eye_angle_runs/eye_gated"
+    ]
+    with pytest.raises(EyeAngleIOError):
+        _require_eye_angle_payload_contract(run, legacy_compatibility=False)
+    verified = verify_persisted_stage_output(
+        source,
+        "eye_angles",
+        requested_run="eye_gated",
+        dependency_runs={"subject_shape": "shape_1"},
+        execution_profile_id=SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    assert verified.available is False
+
+
+def test_serial_driver_refuses_verdicts_that_differ_from_its_admission(
+    tmp_path, monkeypatch
+) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    original = eye_writer._driver_mask_quality_chunk_digests
+
+    def wrong(context, chunks):
+        digests = original(context, chunks)
+        return [*digests[:2], "0" * 64, *digests[3:]]
+
+    monkeypatch.setattr(eye_writer, "_driver_mask_quality_chunk_digests", wrong)
+    with pytest.raises(ValueError, match="differ from the verdicts the driver admitted"):
+        run_writer(source, "eye_gated", V6, *gate_args(members))
