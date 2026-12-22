@@ -434,6 +434,15 @@ def test_any_worker_count_writes_identical_arrays_identity_and_status(
     reference = None
     for index, workers in enumerate((1, 2, 3, 6)):
         log.write_text("")
+        if workers == 1:
+            monkeypatch.delenv(frames_mod.RENDEZVOUS_DIR_ENV, raising=False)
+        else:
+            # A scope's reader waits until a second worker process has opened
+            # one, so "more than one process read" below does not depend on
+            # how quickly the runner starts its workers.
+            rendezvous = tmp_path / f"rendezvous_{index}"
+            rendezvous.mkdir()
+            monkeypatch.setenv(frames_mod.RENDEZVOUS_DIR_ENV, str(rendezvous))
         summary, output_root = _produce(recording, tmp_path, f"out_{index}.zarr", workers=workers)
         assert validate_eye_geometry_run(output_root, RUN_NAME, source_root=source_root) == ()
         assert summary["candidate_status"] == "pixels_verified_candidate"
