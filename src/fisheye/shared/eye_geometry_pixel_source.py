@@ -152,6 +152,11 @@ class EyeGeometryPixelDigestMismatchError(EyeGeometryPixelVerificationError):
 # ---------------------------------------------------------------------------
 
 
+PIXEL_PADDING_IN_FRAME_DERIVATION = (
+    "geometry_roi_top_left_and_roi_shape_against_camera_frame_shape_not_pixel_values"
+)
+
+
 def roi_in_frame_mask(
     roi_top_left_xy: np.ndarray,
     roi_shape: tuple[int, int],
@@ -674,6 +679,42 @@ class EyeGeometryPixelReader:
 
     # -- one digest scope read by another reader (per-scope workers) ---------
 
+    def rows_with_out_of_frame_padding(self) -> int:
+        """Rows whose crop box crosses the camera frame edge (geometry only).
+
+        These are the rows that have ``in_frame`` False pixels, i.e. the only
+        rows on which :attr:`padding_nonzero_rows` can be counted.
+        """
+
+        origins = self._crop.origins[self._pixel_rows]
+        roi_h, roi_w = self.roi_shape
+        frame_h, frame_w = self._crop.frame_shape
+        return int(
+            np.count_nonzero(
+                (origins[:, 0] < 0)
+                | (origins[:, 1] < 0)
+                | (origins[:, 0] + roi_w > frame_w)
+                | (origins[:, 1] + roi_h > frame_h)
+            )
+        )
+
+    def padding_record(self) -> dict[str, Any]:
+        """Report of the zero-padding assumption behind ``in_frame`` (JSON-ready).
+
+        ``in_frame`` is derived from geometry (the crop box against the camera
+        frame), never from pixel values.  ``padding_nonzero_rows`` counts the
+        served rows with at least one non-zero pixel where that geometry says
+        out of frame (summed over adopted per-scope outcomes).  Report only:
+        nothing is refused on it.
+        """
+
+        return {
+            "in_frame_derivation": PIXEL_PADDING_IN_FRAME_DERIVATION,
+            "rows_with_out_of_frame_padding": self.rows_with_out_of_frame_padding(),
+            "padding_nonzero_rows": int(self.padding_nonzero_rows),
+            "rows_counted": int(sum(state.cursor for state in self._states)),
+        }
+
     def source_identity(self) -> dict[str, Any]:
         """What a second reader of this run must resolve identically (JSON-ready)."""
 
@@ -1081,6 +1122,9 @@ class EyeGeometryPixelReaderProvider:
     def adopt_scope_outcome(self, outcome: Mapping[str, Any]) -> None:
         self.reader.adopt_scope_outcome(outcome)
 
+    def padding_record(self) -> dict[str, Any]:
+        return self.reader.padding_record()
+
     def close(self) -> None:
         self.reader.close()
 
@@ -1172,6 +1216,7 @@ def eye_geometry_pixel_reader_provider_factory(
 
 
 __all__ = [
+    "PIXEL_PADDING_IN_FRAME_DERIVATION",
     "CACHE_PAYLOAD_SHA256_ABSENT_COVERED",
     "CACHE_PAYLOAD_SHA256_ABSENT_NO_ROWS",
     "CACHE_PAYLOAD_SHA256_ABSENT_UNPROVEN",

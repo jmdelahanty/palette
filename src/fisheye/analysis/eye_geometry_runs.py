@@ -768,6 +768,13 @@ def _gpu_shared_mode_preflight(
             "the same GPU, which needs the GPU in the Default (shared) compute mode, but "
             f"{modes} (observed with {observation.get('method')}). In a non-shared mode only one "
             "process may use the GPU and the other workers fail with CUDA_ERROR_DEVICE_UNAVAILABLE. "
+            + (
+                "CUDA_VISIBLE_DEVICES is not set, so every GPU on this host was checked "
+                "(conservative); if the GPU this apply uses is in Default mode, set "
+                "CUDA_VISIBLE_DEVICES to that GPU so only it is checked. "
+                if "cuda_visible_devices" in observation and observation["cuda_visible_devices"] is None
+                else ""
+            )
             + _GPU_SHARED_MODE_REMEDIES
         )
         decision, reason = "refuse", "The GPU is not in the Default (shared) compute mode."
@@ -958,6 +965,13 @@ def _require_standalone_output(source: ResolvedEyeGeometrySource, output_root: A
             "into the recording archive; publish a validated standalone run into the "
             "recording with `import`."
         )
+
+
+def _provider_padding_record(provider: Any) -> dict[str, Any] | None:
+    """The verified reader's padding report (None for a provider without one)."""
+
+    record = getattr(provider, "padding_record", None)
+    return dict(record()) if callable(record) else None
 
 
 def _provider_cache_authentication(provider: Any) -> list[dict[str, Any]] | None:
@@ -1219,6 +1233,10 @@ def write_eye_geometry_run(
             # authenticated (payload SHA-256, or the digest scope when the
             # cache manifest records none); see eye_geometry_pixel_source.
             "pixel_cache_payload_authentication": _provider_cache_authentication(provider),
+            # Execution / pixel-source provenance, report only: rows whose
+            # out-of-frame (geometric) padding decoded non-zero.  Not part of
+            # the scientific identity or the recipe; nothing is refused on it.
+            "pixel_padding": _provider_padding_record(provider),
         }
         run_provenance = build_writer_run_provenance(
             command=command or (" ".join(sys.argv) if sys.argv else "eye_geometry_runs"),
@@ -1542,6 +1560,11 @@ def _plan(
                 }
                 for scope in description["scopes"]
             ]
+            # Geometry only (plan reads no pixels): the rows on which apply and
+            # verify-pixels count non-zero decoded padding.
+            plan["pixel_source"]["rows_with_out_of_frame_padding"] = (
+                reader.rows_with_out_of_frame_padding()
+            )
             plan["pixel_source"]["largest_digest_scope_rows"] = max(
                 int(scope["row_stop"]) - int(scope["row_start"]) for scope in description["scopes"]
             )
@@ -1781,6 +1804,7 @@ def verify_eye_geometry_pixels(
                     "error": error,
                 }
             )
+        padding = reader.padding_record()
     finally:
         provider.close()
     failed = [scope for scope in scopes if scope["error"] is not None or scope["matches"] is False]
@@ -1808,6 +1832,8 @@ def verify_eye_geometry_pixels(
         "scopes": scopes,
         "failed_scope_count": len(failed),
         "unverifiable_scope_count": len(unverifiable),
+        # Report only: rows whose out-of-frame (geometric) padding decoded non-zero.
+        "pixel_padding": padding,
         "total_seconds": time.perf_counter() - started,
     }
     if report is not None:

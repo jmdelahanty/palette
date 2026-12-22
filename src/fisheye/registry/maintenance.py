@@ -2782,7 +2782,6 @@ def _backfill_keypoint_quality(
         """
     ).fetchall()
     scope_roots = _normalize_scope_paths(scope_paths)
-    zarr = _import_zarr()
     summary: Dict[str, int] = {
         "datasets_scanned": 0,
         "datasets_skipped_existing": 0,
@@ -2815,10 +2814,8 @@ def _backfill_keypoint_quality(
             continue
 
         try:
-            try:
-                root = zarr.open_group(str(zarr_path), mode="r", consolidated=False)
-            except TypeError:
-                root = zarr.open_group(str(zarr_path), mode="r")
+            # Training zarrs are edited in place; consolidated metadata can be stale.
+            root = _open_zarr_group_non_consolidated(zarr_path)
             extracted_rows = _extract_keypoint_quality_rows(root, zarr_path=zarr_path)
         except Exception:
             summary["datasets_errors"] += 1
@@ -7922,7 +7919,6 @@ def _check_registry_integrity(registry: Registry) -> List[IntegrityIssue]:
             ORDER BY kqc.dataset_id;
             """
         ).fetchall()
-        zarr = _import_zarr()
         extracted_cache: dict[str, dict[str, dict[str, object]]] = {}
         for row in quality_rows:
             dataset_id = str(row["dataset_id"])
@@ -7952,10 +7948,7 @@ def _check_registry_integrity(registry: Registry) -> List[IntegrityIssue]:
             cache_key = str(zarr_path)
             if cache_key not in extracted_cache:
                 try:
-                    try:
-                        root = zarr.open_group(str(zarr_path), mode="r", consolidated=False)
-                    except TypeError:
-                        root = zarr.open_group(str(zarr_path), mode="r")
+                    root = _open_zarr_group_non_consolidated(zarr_path)
                     extracted = _extract_keypoint_quality_rows(root, zarr_path=zarr_path)
                     extracted_cache[cache_key] = {str(item["refined_run"]): item for item in extracted}
                 except Exception:

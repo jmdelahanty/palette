@@ -14,6 +14,13 @@ run from ``--run-tag``. The store is always
 ``<recording>/zarr/<recording name>_training.zarr``: one store per recording,
 beside the recording.
 
+Frames chosen some other way are given with ``--frame-list`` (repeatable), for
+one stream at a time. The lists are ``palette.sampled_training_frame_list``
+documents of that camera's video. The store's frames are every frame named by
+any of them, and the sealed frame list records each list's path and SHA-256.
+The selector does not run. A list carries no recording identity, so the only
+check that it belongs to this video is that its frames exist in it.
+
 It writes only inside ``--campaign-dir``. An existing frame list or task is
 kept if it is byte for byte what this command would write, and refused
 otherwise: a changed decision needs a new campaign folder or run tag. A
@@ -37,6 +44,11 @@ from fisheye.shared.acquisition_crop_stream_ledger import (
     ACQUISITION_CROP_LEDGER_RUNS_GROUP,
     validate_current_acquisition_crop_stream_ledger,
 )
+from fisheye.shared.sampled_training_frame_list import (
+    read_sampled_training_frame_list_document,
+    sampled_training_frame_list_document,
+    validate_sampled_training_frame_list,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.training.motion_weighted_frame_selection import (
     MotionWeightedSelectionParameters,
@@ -50,6 +62,8 @@ CHAIN_ID = "training_store"
 DEFAULT_REFINE_CONFIG = "configs/fisheye/training_review_seed_refine.yaml"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 CROP_STREAM_PATH = "analysis/acquisition_video_streams/streams/crop"
+SUPPLIED_FRAME_LISTS_METHOD_ID = "palette.supplied_frame_lists"
+SUPPLIED_FRAME_LISTS_METHOD_VERSION = 1
 _RUN_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]{0,47}")
 
 
@@ -122,6 +136,60 @@ def _write_once(path: Path, text: str, *, what: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def build_supplied_frame_list(
+    frame_lists: Sequence[Path], *, source_frame_count: int
+) -> dict[str, Any]:
+    """One frame list holding every frame named by any of ``frame_lists``.
+
+    Each list must be a valid list for a video of ``source_frame_count``
+    frames. The result is a version 2 document whose ``selection`` block names
+    every list by path and SHA-256, in the order given, and keeps a list's own
+    ``selection`` block when it has one.
+    """
+
+    if not frame_lists:
+        raise ValueError("No frame list was given.")
+    frames: set[int] = set()
+    sources: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for given in frame_lists:
+        path = Path(given).expanduser().resolve()
+        if path in seen:
+            raise ValueError(f"Frame list given twice: {path}")
+        seen.add(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Frame list not found: {path}")
+        document = read_sampled_training_frame_list_document(path)
+        try:
+            validate_sampled_training_frame_list(
+                document.source_frame_indices,
+                source_frame_count=source_frame_count,
+                skip_tail_frames=0,
+            )
+        except ValueError as exc:
+            raise ValueError(f"Frame list {path} does not fit this video: {exc}") from exc
+        source: dict[str, Any] = {
+            "path": str(path),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "schema_version": document.schema_version,
+            "frame_count": len(document.source_frame_indices),
+        }
+        if document.selection is not None:
+            source["selection"] = document.selection
+        sources.append(source)
+        frames.update(document.source_frame_indices)
+    return sampled_training_frame_list_document(
+        sorted(frames),
+        selection={
+            "method_id": SUPPLIED_FRAME_LISTS_METHOD_ID,
+            "method_version": SUPPLIED_FRAME_LISTS_METHOD_VERSION,
+            "source_frame_count": int(source_frame_count),
+            "sources": sources,
+            "counts": {"selected": len(frames)},
+        },
+    )
+
+
 def seal_stream(
     analysis_zarr: Path,
     *,
@@ -131,7 +199,13 @@ def seal_stream(
     run_tag: str,
     refine_config: str = DEFAULT_REFINE_CONFIG,
     parameters: MotionWeightedSelectionParameters | None = None,
+    frame_lists: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
+    if frame_lists is not None and parameters is not None:
+        raise ValueError(
+            "Give supplied frame lists or selector parameters, not both: "
+            "the selector does not run when the frames are supplied."
+        )
     facts = stream_facts(Path(analysis_zarr).expanduser().resolve())
     name = facts["recording_name"]
     store = facts["recording_dir"] / "zarr" / f"{name}_training.zarr"
@@ -143,11 +217,16 @@ def seal_stream(
             f"made: {store}. This chain builds a recording's store from nothing; "
             "it does not add a base to an existing one."
         )
-    document = build_motion_weighted_frame_list(
-        facts["crop_metadata_path"],
-        source_frame_count=facts["source_frame_count"],
-        parameters=parameters,
-    )
+    if frame_lists is not None:
+        document = build_supplied_frame_list(
+            frame_lists, source_frame_count=facts["source_frame_count"]
+        )
+    else:
+        document = build_motion_weighted_frame_list(
+            facts["crop_metadata_path"],
+            source_frame_count=facts["source_frame_count"],
+            parameters=parameters,
+        )
     frame_list_sha256 = _write_once(
         frame_list, json.dumps(document, sort_keys=True, allow_nan=False) + "\n", what="Frame list"
     )
@@ -177,16 +256,20 @@ def seal_stream(
         "crop_summary_path": str(facts["crop_summary_path"]),
     })
     _write_once(task_path, json.dumps(task, indent=2, sort_keys=True) + "\n", what="Task")
-    counts = document["selection"]["counts"]
-    return {
+    result = {
         "recording": name,
         "task": str(task_path),
         "task_sha256": task["task_sha256"],
         "training_zarr": str(store),
         "frames": len(document["source_frame_indices"]),
-        "moving_frames": counts["moving_selected"],
-        "still_frames": counts["still_selected"],
     }
+    if frame_lists is not None:
+        result["supplied_frame_lists"] = len(frame_lists)
+    else:
+        counts = document["selection"]["counts"]
+        result["moving_frames"] = counts["moving_selected"]
+        result["still_frames"] = counts["still_selected"]
+    return result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -203,6 +286,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--refine-config", default=DEFAULT_REFINE_CONFIG,
                         help=f"Review-seed config, relative to the deployment (default: {DEFAULT_REFINE_CONFIG}).")
     parser.add_argument("--run-tag", required=True, help="Suffix for every run name of this campaign.")
+    parser.add_argument("--frame-list", type=Path, action="append",
+                        help="A palette.sampled_training_frame_list document of this camera's video; "
+                             "repeat to take every frame named by any of them. Replaces the frame "
+                             "selector, and needs exactly one --analysis-zarr.")
     for field in fields(MotionWeightedSelectionParameters):
         default = getattr(defaults, field.name)
         parser.add_argument(f"--{field.name.replace('_', '-')}", type=type(default), default=default,
@@ -210,6 +297,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if not _RUN_TAG.fullmatch(args.run_tag):
         parser.error(f"--run-tag must match {_RUN_TAG.pattern}")
+    if args.frame_list:
+        if len(args.analysis_zarr) != 1:
+            parser.error("--frame-list names frames of one camera's video; give exactly one --analysis-zarr")
+        changed = [f"--{field.name.replace('_', '-')}" for field in fields(MotionWeightedSelectionParameters)
+                   if getattr(args, field.name) != getattr(defaults, field.name)]
+        if changed:
+            parser.error(f"--frame-list replaces the frame selector; do not also give {', '.join(changed)}")
     # The jobs run from a deployment at this same commit, so a config missing
     # here is missing there.
     for option, value in (("--import-config", args.import_config), ("--refine-config", args.refine_config)):
@@ -219,13 +313,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     spec_path = args.detector_model_spec.expanduser().resolve()
     # Refuses a spec whose model artifact is missing or changed.
     read_model_spec_document(spec_path)
-    parameters = MotionWeightedSelectionParameters(
-        **{field.name: getattr(args, field.name) for field in fields(MotionWeightedSelectionParameters)}
-    )
+    if args.frame_list:
+        chosen: dict[str, Any] = {"frame_lists": list(args.frame_list)}
+    else:
+        chosen = {"parameters": MotionWeightedSelectionParameters(
+            **{field.name: getattr(args, field.name) for field in fields(MotionWeightedSelectionParameters)}
+        )}
     sealed = [
         seal_stream(path, campaign_dir=campaign_dir, detector_model_spec=spec_path,
                     import_config=args.import_config, refine_config=args.refine_config,
-                    run_tag=args.run_tag, parameters=parameters)
+                    run_tag=args.run_tag, **chosen)
         for path in args.analysis_zarr
     ]
     json.dump({"chain_id": CHAIN_ID, "campaign_dir": str(campaign_dir), "sealed": sealed},

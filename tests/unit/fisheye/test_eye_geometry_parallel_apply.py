@@ -142,8 +142,14 @@ def build_clipped_recording(
     supplemental_rows: tuple[int, ...] = (390, 1100),
     seed: int = 4,
     video_writer: Any = None,
+    padding_value: int = 0,
 ) -> Recording:
-    """Write the clipped recording.  ``video_writer(path, frames) -> path`` writes one clip video."""
+    """Write the clipped recording.  ``video_writer(path, frames) -> path`` writes one clip video.
+
+    ``padding_value`` fills the out-of-frame (geometric) padding of edge rows,
+    as a lossy decode of recorder-written zeros would; the recorded digests
+    are of these pixels, so verification is unaffected.
+    """
 
     roi_h, roi_w = roi
     frame_h, frame_w = frame
@@ -172,6 +178,7 @@ def build_clipped_recording(
         image[_disk(roi, cy + jitter, lx, roi_h * 0.18, roi_w * 0.1 + 0.02 * (row % 5))] -= 90
         image[_disk(roi, cy, rx - jitter, roi_h * 0.15, roi_w * 0.12)] -= 80
         pixels[row] = np.clip(np.rint(image), 1, 255).astype(np.uint8) * in_frame[row]
+        pixels[row][~in_frame[row]] = np.uint8(padding_value)
         masks[row, 0, 2:-2, 2:-2] = 1
         masks[row, 1] = _disk(roi, cy + jitter, lx, roi_h * 0.22, roi_w * 0.14)
         masks[row, 2] = _disk(roi, cy, rx - jitter, roi_h * 0.2, roi_w * 0.15)
@@ -961,3 +968,96 @@ def test_real_pynvvc_reader_reproduces_every_clip_digest(tmp_path: Path, monkeyp
         summary, _root = _produce(recording, tmp_path, f"gpu_{workers}.zarr", workers=workers, factory=None)
         assert summary["decode_backend"] == DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
         assert summary["candidate_status"] == "pixels_verified_candidate"
+
+
+# ---------------------------------------------------------------------------
+# Non-zero decoded padding: counted, reported and stored, never refused
+# ---------------------------------------------------------------------------
+
+
+def _padding_expectation(recording: Recording, padding_value: int) -> dict[str, Any]:
+    source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+    crop = source_root[f"crop_runs/{CROP}"]
+    origins = np.asarray(crop["roi_coordinates_full"][:])
+    roi_h, roi_w = (int(v) for v in crop.attrs["roi_size"])
+    frame_h, frame_w = crop.attrs["provider_record"]["frame_shape"]
+    in_frame = roi_in_frame_mask(origins, (roi_h, roi_w), (frame_h, frame_w))
+    edge_rows = int(np.count_nonzero(~in_frame.all(axis=(1, 2))))
+    assert edge_rows > 0
+    return {
+        "in_frame_derivation": (
+            "geometry_roi_top_left_and_roi_shape_against_camera_frame_shape_not_pixel_values"
+        ),
+        "rows_with_out_of_frame_padding": edge_rows,
+        "padding_nonzero_rows": edge_rows if padding_value else 0,
+        "rows_counted": int(origins.shape[0]),
+    }
+
+
+@pytest.mark.parametrize("padding_value", [0, 9])
+def test_padding_count_reaches_the_report_and_the_stored_run_in_every_read_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, padding_value: int
+) -> None:
+    clipped = build_clipped_recording(tmp_path / "clipped", padding_value=padding_value)
+    single = build_clipped_recording(
+        tmp_path / "single", clip_rows=(600,), supplemental_rows=(17,), padding_value=padding_value
+    )
+    for recording, workers, mode in (
+        (clipped, 1, "serial"),
+        (clipped, 3, "digest_scope_workers"),
+        (single, 2, "driver_reads_workers_measure"),
+    ):
+        expected = _padding_expectation(recording, padding_value)
+        summary, output_root = _produce(recording, tmp_path, f"pad_{workers}_{mode}.zarr", workers=workers)
+        assert summary["pixel_read_mode"] == mode
+        assert summary["candidate_status"] == "pixels_verified_candidate"
+        assert summary["pixel_padding"] == expected, mode
+        attrs = dict(output_root[eye_geometry_run_path(RUN_NAME)].attrs)
+        assert attrs["run_provenance"]["params"]["pixel_padding"] == expected, mode
+        # Provenance only: the scientific identity and recipe carry no padding.
+        assert "pixel_padding" not in json.dumps(attrs["eye_geometry_scientific_identity"])
+        assert "padding_nonzero" not in json.dumps(attrs["eye_geometry_scientific_identity"])
+        source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+        assert validate_eye_geometry_run(output_root, RUN_NAME, source_root=source_root) == ()
+
+    # Plan (no pixels read): the geometric count only.
+    assert _plan(clipped, tmp_path, monkeypatch, workers=1)["pixel_source"][
+        "rows_with_out_of_frame_padding"
+    ] == _padding_expectation(clipped, padding_value)["rows_with_out_of_frame_padding"]
+    # verify-pixels serves every row and reports the same count.
+    _patch_resolution(clipped, monkeypatch)
+    verified = producer.verify_eye_geometry_pixels(
+        clipped.path,
+        subject_mask_bundle_id="bundle",
+        pixel_reader_options={"acquisition_crop_reader_factory": SyntheticLumaFrameReader},
+    )
+    assert verified["status"] == "verified"
+    assert verified["pixel_padding"] == _padding_expectation(clipped, padding_value)
+
+
+def test_nonzero_padding_changes_no_array_value(tmp_path: Path) -> None:
+    """Recipe C reads ``in_frame`` from geometry and excludes every pixel whose
+    blur support reaches padding, so padding values cannot reach any result."""
+
+    arrays = []
+    for padding_value in (0, 200):
+        recording = build_clipped_recording(tmp_path / str(padding_value), padding_value=padding_value)
+        _summary, output_root = _produce(recording, tmp_path, f"values_{padding_value}.zarr", workers=1)
+        arrays.append(_arrays(output_root))
+    assert sorted(arrays[0]) == sorted(arrays[1])
+    for name, values in arrays[0].items():
+        assert arrays[1][name].tobytes() == values.tobytes(), name
+
+
+@pytest.mark.parametrize(("visible", "hinted"), [(None, True), ("0", False)])
+def test_refusal_says_cuda_visible_devices_narrows_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible: str | None, hinted: bool
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    probe = _Probe({**EXCLUSIVE, "cuda_visible_devices": visible})
+    gate = _plan(recording, tmp_path, monkeypatch, workers=3, gpu_compute_mode_probe=probe)["parallelism"][
+        "gpu_shared_mode"
+    ]
+    assert gate["decision"] == "refuse"
+    assert ("set CUDA_VISIBLE_DEVICES to that GPU so only it is checked" in gate["message"]) is hinted
+    _assert_remedies(gate["message"])

@@ -19,11 +19,13 @@ import zarr
 
 from fisheye.flow import chain, probes
 from fisheye.refinement import refine_detect
+from fisheye.shared.sampled_training_frame_list import read_sampled_training_frame_list_document
 from fisheye.shared.zarr.sampled_training_detection_publication import (
     build_sampled_training_detection_candidate,
     publish_detection_artifact_run,
     publish_sampled_training_detection_candidate,
 )
+from fisheye.shared.zarr import training_dataset_composition as composition
 from fisheye.shared.zarr_helpers import archive_publication_lock_held_by_current_thread
 from fisheye.training import training_base_publication as publication_mod
 from fisheye.training import training_crop_materialization_publication as crop_publication
@@ -260,6 +262,74 @@ def test_every_step_after_the_base_passes_its_check_on_real_tool_output(
     assert sorted(path.name for path in tmp_path.glob("*_training.zarr")) == [store.name]
     assert not no_registry.exists()
     capsys.readouterr()
+
+
+class _BoxesInTheOtherOrder(detection_fixtures._Boxes):
+    """The fake detector's two boxes on one frame, listed the other way round."""
+
+    def __init__(self, index: int) -> None:
+        super().__init__(index)
+        if len(self) == 2:
+            self.xyxy = detection_fixtures._Tensor(self.xyxy.values[::-1].copy())
+            self.conf = detection_fixtures._Tensor(self.conf.values[::-1].copy())
+
+
+def _raw_rows_are_in_key_order(store: Path) -> bool:
+    table = zarr.open_group(str(store), mode="r", use_consolidated=False)[
+        f"detect_runs/{DETECT_RUN}/instances"]
+    frames = np.asarray(table["frame_indices"][:])
+    keys = np.asarray(table["instance_key"][:])
+    assert np.unique(frames).size < frames.size  # one frame holds two boxes
+    return bool(np.array_equal(np.lexsort((keys, frames)), np.arange(frames.size)))
+
+
+@pytest.mark.parametrize("other_order", [False, True])
+def test_two_detector_boxes_on_one_frame_pass_the_crop_gate_in_either_row_order(
+    tmp_path: Path, monkeypatch, no_registry: Path, capsys, other_order: bool
+) -> None:
+    # The detector publisher keeps the detector's order inside a frame and mints
+    # keys from content, so the two rows are in key order only by chance.
+    if other_order:
+        monkeypatch.setattr(detection_fixtures, "_Boxes", _BoxesInTheOtherOrder)
+    store, spec_path = _store_with_detector_run(tmp_path, monkeypatch)
+    assert _raw_rows_are_in_key_order(store) is (not other_order)
+    values = _values(store, spec_path)
+    _seed_review(store)
+    _review_and_accept(store, monkeypatch)
+
+    gate = probes.detection_review_approved(values)
+    _add_crops(store, tmp_path)
+    assert len(probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})) == 64
+    capsys.readouterr()
+
+
+def _table(frames: list[int], keys: list[int]) -> zarr.Group:
+    run = zarr.open_group(zarr.storage.MemoryStore(), mode="w", zarr_format=3)
+    count = len(frames)
+    run["frame_indices"] = np.asarray(frames, dtype=np.int32)
+    run["instance_key"] = np.asarray(keys, dtype=np.uint64)
+    run["bbox_norm_coords"] = np.tile(np.asarray([[0.5, 0.5, 0.1, 0.1]], dtype=np.float32), (count, 1))
+    return run
+
+
+def test_only_the_raw_detector_table_may_have_its_keys_out_of_order_within_a_frame() -> None:
+    read = composition._read_detection_table
+    two_on_frame_one = _table([0, 1, 1, 2], [5, 9, 3, 7])
+
+    # The reviewed table keeps the full rule.
+    with pytest.raises(composition.TrainingDatasetCompositionError,
+                       match="refined-detect rows must be sorted by frame_indices then instance_key"):
+        read(two_on_frame_one, family="refined-detect", frame_count=3)
+    # The raw table is read in the order the detector publisher wrote it.
+    frames, _boxes, keys, _dtype, _digest = read(
+        two_on_frame_one, family="detect", frame_count=3, require_key_order=False)
+    assert (frames.tolist(), keys.tolist()) == ([0, 1, 1, 2], [5, 9, 3, 7])
+    # It must still be in frame order, with no key twice.
+    with pytest.raises(composition.TrainingDatasetCompositionError,
+                       match="detect rows must be sorted by frame_indices"):
+        read(_table([0, 2, 1], [5, 9, 3]), family="detect", frame_count=3, require_key_order=False)
+    with pytest.raises(composition.TrainingDatasetCompositionError, match="must be unique"):
+        read(_table([0, 1, 1], [5, 9, 9]), family="detect", frame_count=3, require_key_order=False)
 
 
 def _retry_detect(store: Path, spec: prediction.ModelInputSpec, tmp_path: Path) -> dict:
@@ -602,6 +672,120 @@ def test_a_recording_that_already_has_a_training_store_is_refused_at_sealing(
     first = seal.seal_stream(analysis, **arguments)
     store.mkdir()
     assert seal.seal_stream(analysis, **arguments) == first
+
+
+def _frame_list(path: Path, frames: list[int], *, selection: dict | None = None) -> Path:
+    document: dict = {"schema_id": "palette.sampled_training_frame_list",
+                      "schema_version": 2 if selection else 1, "source_frame_indices": frames}
+    if selection:
+        document["selection"] = selection
+    path.write_text(json.dumps(document))
+    return path
+
+
+def test_supplied_frame_lists_become_the_stores_frames_and_are_named_by_digest(
+    tmp_path: Path, ledger_is_current
+) -> None:
+    analysis = _recording(tmp_path)
+    campaign = tmp_path / "campaign"
+    picked = _frame_list(tmp_path / "picked.json", [5, 40, 399])
+    ranked = _frame_list(tmp_path / "ranked.json", [0, 40, 120],
+                         selection={"method_id": "example.ranked", "method_version": 3})
+
+    result = seal.seal_stream(
+        analysis, campaign_dir=campaign, detector_model_spec=_model_spec(tmp_path),
+        import_config="configs/fisheye/import_batman_training_canary.yaml",
+        run_tag="nov_v1", frame_lists=[picked, ranked],
+    )
+
+    assert result["frames"] == 5 and result["supplied_frame_lists"] == 2
+    assert "moving_frames" not in result
+    values = json.loads((campaign / "tasks" / f"{RECORDING}.json").read_text())["values"]
+    definition = chain.parse_definition(json.loads(DEFINITION_PATH.read_text()))
+    assert set(values) == set(definition.task_keys)
+    sealed = Path(values["frame_list"])
+    assert hashlib.sha256(sealed.read_bytes()).hexdigest() == values["frame_list_sha256"]
+    # The sealed list is one the publisher and the base check read as written.
+    document = read_sampled_training_frame_list_document(sealed)
+    assert document.source_frame_indices == (0, 5, 40, 120, 399)
+    assert document.selection == {
+        "method_id": "palette.supplied_frame_lists",
+        "method_version": 1,
+        "source_frame_count": 400,
+        "counts": {"selected": 5},
+        "sources": [
+            {"path": str(picked), "sha256": hashlib.sha256(picked.read_bytes()).hexdigest(),
+             "schema_version": 1, "frame_count": 3},
+            {"path": str(ranked), "sha256": hashlib.sha256(ranked.read_bytes()).hexdigest(),
+             "schema_version": 2, "frame_count": 3,
+             "selection": {"method_id": "example.ranked", "method_version": 3}},
+        ],
+    }
+
+    arguments = dict(
+        campaign_dir=campaign, detector_model_spec=_model_spec(tmp_path),
+        import_config="configs/fisheye/import_batman_training_canary.yaml", run_tag="nov_v1",
+    )
+    # Sealing again is a no-op; a list whose content changed is a changed decision.
+    assert seal.seal_stream(analysis, frame_lists=[picked, ranked], **arguments) == result
+    _frame_list(picked, [5, 41, 399])
+    with pytest.raises(FileExistsError, match="already exists with different content"):
+        seal.seal_stream(analysis, frame_lists=[picked, ranked], **arguments)
+
+
+@pytest.mark.parametrize(
+    ("frames", "message"),
+    [
+        ([5, 400], "does not fit this video.*asks for frame 400"),
+        ([7, 7], "does not fit this video.*strictly increasing"),
+        ([], "does not fit this video.*empty"),
+    ],
+)
+def test_a_supplied_list_that_does_not_fit_the_video_is_refused_before_anything_is_sealed(
+    tmp_path: Path, ledger_is_current, frames: list[int], message: str
+) -> None:
+    analysis = _recording(tmp_path)
+    arguments = dict(
+        campaign_dir=tmp_path / "campaign", detector_model_spec=_model_spec(tmp_path),
+        import_config="configs/fisheye/import_batman_training_canary.yaml", run_tag="nov_v1",
+    )
+    bad = _frame_list(tmp_path / "bad.json", frames)
+    with pytest.raises(ValueError, match=message):
+        seal.seal_stream(analysis, frame_lists=[bad], **arguments)
+    with pytest.raises(FileNotFoundError, match="Frame list not found"):
+        seal.seal_stream(analysis, frame_lists=[tmp_path / "absent.json"], **arguments)
+    good = _frame_list(tmp_path / "good.json", [1, 2])
+    with pytest.raises(ValueError, match="given twice"):
+        seal.seal_stream(analysis, frame_lists=[good, good], **arguments)
+    with pytest.raises(ValueError, match="not both"):
+        seal.seal_stream(analysis, frame_lists=[good], parameters=SELECTOR, **arguments)
+    with pytest.raises(ValueError, match="No frame list was given"):
+        seal.seal_stream(analysis, frame_lists=[], **arguments)
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_the_command_takes_frame_lists_for_one_stream_and_never_with_the_selector(
+    tmp_path: Path, ledger_is_current, capsys, monkeypatch
+) -> None:
+    monkeypatch.setattr(seal, "read_model_spec_document", lambda _path: None)
+    analysis = _recording(tmp_path)
+    picked = _frame_list(tmp_path / "picked.json", [5, 40, 399])
+    common = ["--campaign-dir", str(tmp_path / "campaign"),
+              "--detector-model-spec", str(_model_spec(tmp_path)),
+              "--import-config", "configs/fisheye/import_batman_training_canary.yaml",
+              "--run-tag", "nov_v1", "--frame-list", str(picked)]
+
+    with pytest.raises(SystemExit):
+        seal.main([*common, "--analysis-zarr", str(analysis), "--analysis-zarr", str(analysis)])
+    assert "give exactly one --analysis-zarr" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        seal.main([*common, "--analysis-zarr", str(analysis), "--moving-count", "3"])
+    assert "do not also give --moving-count" in capsys.readouterr().err
+    assert not (tmp_path / "campaign").exists()
+
+    assert seal.main([*common, "--analysis-zarr", str(analysis)]) == 0
+    sealed = json.loads(capsys.readouterr().out)["sealed"]
+    assert [(entry["frames"], entry["supplied_frame_lists"]) for entry in sealed] == [(3, 1)]
 
 
 def test_the_command_refuses_a_config_that_is_not_in_the_deployment(
