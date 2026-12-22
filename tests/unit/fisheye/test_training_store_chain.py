@@ -25,6 +25,7 @@ from fisheye.shared.zarr.sampled_training_detection_publication import (
     publish_detection_artifact_run,
     publish_sampled_training_detection_candidate,
 )
+from fisheye.shared.zarr import training_dataset_composition as composition
 from fisheye.shared.zarr_helpers import archive_publication_lock_held_by_current_thread
 from fisheye.training import training_base_publication as publication_mod
 from fisheye.training import training_crop_materialization_publication as crop_publication
@@ -261,6 +262,74 @@ def test_every_step_after_the_base_passes_its_check_on_real_tool_output(
     assert sorted(path.name for path in tmp_path.glob("*_training.zarr")) == [store.name]
     assert not no_registry.exists()
     capsys.readouterr()
+
+
+class _BoxesInTheOtherOrder(detection_fixtures._Boxes):
+    """The fake detector's two boxes on one frame, listed the other way round."""
+
+    def __init__(self, index: int) -> None:
+        super().__init__(index)
+        if len(self) == 2:
+            self.xyxy = detection_fixtures._Tensor(self.xyxy.values[::-1].copy())
+            self.conf = detection_fixtures._Tensor(self.conf.values[::-1].copy())
+
+
+def _raw_rows_are_in_key_order(store: Path) -> bool:
+    table = zarr.open_group(str(store), mode="r", use_consolidated=False)[
+        f"detect_runs/{DETECT_RUN}/instances"]
+    frames = np.asarray(table["frame_indices"][:])
+    keys = np.asarray(table["instance_key"][:])
+    assert np.unique(frames).size < frames.size  # one frame holds two boxes
+    return bool(np.array_equal(np.lexsort((keys, frames)), np.arange(frames.size)))
+
+
+@pytest.mark.parametrize("other_order", [False, True])
+def test_two_detector_boxes_on_one_frame_pass_the_crop_gate_in_either_row_order(
+    tmp_path: Path, monkeypatch, no_registry: Path, capsys, other_order: bool
+) -> None:
+    # The detector publisher keeps the detector's order inside a frame and mints
+    # keys from content, so the two rows are in key order only by chance.
+    if other_order:
+        monkeypatch.setattr(detection_fixtures, "_Boxes", _BoxesInTheOtherOrder)
+    store, spec_path = _store_with_detector_run(tmp_path, monkeypatch)
+    assert _raw_rows_are_in_key_order(store) is (not other_order)
+    values = _values(store, spec_path)
+    _seed_review(store)
+    _review_and_accept(store, monkeypatch)
+
+    gate = probes.detection_review_approved(values)
+    _add_crops(store, tmp_path)
+    assert len(probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})) == 64
+    capsys.readouterr()
+
+
+def _table(frames: list[int], keys: list[int]) -> zarr.Group:
+    run = zarr.open_group(zarr.storage.MemoryStore(), mode="w", zarr_format=3)
+    count = len(frames)
+    run["frame_indices"] = np.asarray(frames, dtype=np.int32)
+    run["instance_key"] = np.asarray(keys, dtype=np.uint64)
+    run["bbox_norm_coords"] = np.tile(np.asarray([[0.5, 0.5, 0.1, 0.1]], dtype=np.float32), (count, 1))
+    return run
+
+
+def test_only_the_raw_detector_table_may_have_its_keys_out_of_order_within_a_frame() -> None:
+    read = composition._read_detection_table
+    two_on_frame_one = _table([0, 1, 1, 2], [5, 9, 3, 7])
+
+    # The reviewed table keeps the full rule.
+    with pytest.raises(composition.TrainingDatasetCompositionError,
+                       match="refined-detect rows must be sorted by frame_indices then instance_key"):
+        read(two_on_frame_one, family="refined-detect", frame_count=3)
+    # The raw table is read in the order the detector publisher wrote it.
+    frames, _boxes, keys, _dtype, _digest = read(
+        two_on_frame_one, family="detect", frame_count=3, require_key_order=False)
+    assert (frames.tolist(), keys.tolist()) == ([0, 1, 1, 2], [5, 9, 3, 7])
+    # It must still be in frame order, with no key twice.
+    with pytest.raises(composition.TrainingDatasetCompositionError,
+                       match="detect rows must be sorted by frame_indices"):
+        read(_table([0, 2, 1], [5, 9, 3]), family="detect", frame_count=3, require_key_order=False)
+    with pytest.raises(composition.TrainingDatasetCompositionError, match="must be unique"):
+        read(_table([0, 1, 1], [5, 9, 9]), family="detect", frame_count=3, require_key_order=False)
 
 
 def _retry_detect(store: Path, spec: prediction.ModelInputSpec, tmp_path: Path) -> dict:

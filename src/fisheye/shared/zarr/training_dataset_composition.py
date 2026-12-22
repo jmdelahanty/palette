@@ -153,7 +153,18 @@ def _read_detection_table(
     family: str,
     frame_count: int,
     allow_float64_boxes: bool = False,
+    require_key_order: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str]:
+    """Read and check one detection table.
+
+    ``require_key_order`` is the row order a reviewed table must have: by
+    frame, then by ``instance_key``. The raw detector table is read without
+    it. The detector publisher writes that table in frame order with the
+    detector's own order inside a frame, its keys are minted from content, so
+    two boxes on one frame are in key order only by chance, and a published
+    run is never rewritten. The raw table must still be in frame order.
+    """
+
     table = _instances(run, family=family)
     frame_indices = np.asarray(table["frame_indices"][:])
     boxes = np.asarray(table["bbox_norm_coords"][:])
@@ -199,10 +210,17 @@ def _read_detection_table(
         raise TrainingDatasetCompositionError(
             f"{family} frame_indices are outside the sampled training frame axis."
         )
-    order = np.lexsort((keys, frame_indices)) if count else np.empty(0, dtype=np.int64)
-    if count and not np.array_equal(order, np.arange(count, dtype=np.int64)):
+    if require_key_order:
+        order = (
+            np.lexsort((keys, frame_indices)) if count else np.empty(0, dtype=np.int64)
+        )
+        if count and not np.array_equal(order, np.arange(count, dtype=np.int64)):
+            raise TrainingDatasetCompositionError(
+                f"{family} rows must be sorted by frame_indices then instance_key."
+            )
+    elif count and np.any(np.diff(frame_indices.astype(np.int64)) < 0):
         raise TrainingDatasetCompositionError(
-            f"{family} rows must be sorted by frame_indices then instance_key."
+            f"{family} rows must be sorted by frame_indices."
         )
     return (
         np.asarray(frame_indices, dtype=np.int64),
@@ -313,8 +331,12 @@ def validate_training_detection_review_base(
     authority_scope = str(review_status.get("authority_scope") or "").strip()
     review_status_digest = canonical_json_sha256(dict(review_status))
     detect_frames, _detect_boxes, _detect_keys, _detect_dtype, _detect_digest = (
+        # Read for its row count only; see ``require_key_order``.
         _read_detection_table(
-            detect_parent[detect_id], family="detect", frame_count=frame_count
+            detect_parent[detect_id],
+            family="detect",
+            frame_count=frame_count,
+            require_key_order=False,
         )
     )
     (

@@ -93,8 +93,11 @@ def _extract_keypoint_quality_rows(root: zarr.Group, *, zarr_path: Path) -> List
     rows: List[Dict[str, Any]] = []
     for refined_run in refined_parent.group_keys():
         refined_group = refined_parent[refined_run]
+        # A mask-tail run names the keypoint run it started from as its seed.
         source_keypoint_run = _decode_attr(
-            refined_group.attrs.get("source_keypoints_run") or refined_group.attrs.get("source_keypoint_run")
+            refined_group.attrs.get("source_keypoints_run")
+            or refined_group.attrs.get("source_keypoint_run")
+            or refined_group.attrs.get("source_seed_run")
         )
         if not source_keypoint_run:
             continue
@@ -194,6 +197,8 @@ def _extract_keypoint_quality_rows(root: zarr.Group, *, zarr_path: Path) -> List
                     or refined_group.attrs.get("refinement_timestamp")
                     or refined_group.attrs.get("created_utc")
                     or refined_group.attrs.get("timestamp_utc")
+                    # Mask-tail runs carry only the run-completion marker's times.
+                    or refined_group.attrs.get("palette_run_started_at_utc")
                 ),
                 "source_keypoint_run": source_keypoint_run,
                 "keypoint_method": keypoint_method,
