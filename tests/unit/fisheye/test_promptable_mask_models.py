@@ -18,6 +18,8 @@ from fisheye.registry import maintenance
 from fisheye.registry import promptable_mask_models as models
 from fisheye.registry import training_run_inputs as inputs
 from fisheye.registry.db import Registry
+from fisheye.registry.recording_identity_authority import canonical_dataset_path_hash
+from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
 from fisheye.registry.model_resolution import (
     TargetProfile,
     load_candidates,
@@ -97,7 +99,10 @@ def test_registration_writes_runs_inputs_and_model_with_the_required_provenance(
     ]
     assert rows[0][4] == inputs.FILE_DIGEST_SCHEMA_ID and rows[0][5] == fx.sha(world["base"])
     assert rows[0][6] == 1
-    assert rows[1][3] == str(world["store_a"]) and rows[1][4] == "palette.tree_sha256.path_size_content.v1"
+    # A training store's row carries the digest recorded at export, never one taken now.
+    assert rows[1][3] == str(world["store_a"])
+    assert rows[1][4] == TRAINING_SELECTION_DIGEST_SCHEMA_ID
+    assert rows[1][5] == fx.selection_digest("ds_a")["tree_sha256"]
 
 
 def test_a_registered_model_is_absent_from_the_unet_view_and_every_generic_resolver(world) -> None:
@@ -120,9 +125,7 @@ def test_a_registered_model_is_absent_from_the_unet_view_and_every_generic_resol
 
 
 def test_status_success_is_refused_when_an_input_is_not_a_registered_per_recording_store(world) -> None:
-    export = world["tmp"] / "coco_export"
-    (export / "annotations").mkdir(parents=True)
-    (export / "annotations" / "train.json").write_text("{}")
+    export = _coco(world)
     document = fx.manifest_copy(world, status="success")
     document["inputs"].append({"role": inputs.ROLE_TRAINING_DATA_EXPORT, "input_key": "coco_scratch",
                                "presence": "present", "current_path": str(export),
@@ -161,14 +164,111 @@ def test_an_input_that_is_gone_is_recorded_absent_with_the_digest_it_had(world) 
     assert json.loads(row[4])["recorded_digest"] == old
 
 
-def test_a_present_input_whose_bytes_changed_since_training_is_refused(world) -> None:
+def _coco(world: dict) -> Path:
+    export = world["tmp"] / "coco_export"
+    (export / "annotations").mkdir(parents=True, exist_ok=True)
+    (export / "annotations" / "train.json").write_text("{}")
+    return export
+
+
+def test_a_training_data_export_whose_bytes_changed_since_export_is_refused(world) -> None:
     document = fx.manifest_copy(world)
-    document["inputs"][1]["recorded_digest"] = {
-        "digest_schema_id": "palette.tree_sha256.path_size_content.v1", "tree_sha256": "8" * 64,
-        "file_count": 2, "byte_count": 41}
+    document["inputs"].append({
+        "role": inputs.ROLE_TRAINING_DATA_EXPORT, "input_key": "coco", "presence": "present",
+        "current_path": str(_coco(world)),
+        "recorded_digest": {"digest_schema_id": "palette.tree_sha256.path_size_content.v1",
+                            "tree_sha256": "8" * 64, "file_count": 1, "byte_count": 2}})
     with pytest.raises(models.PromptableMaskModelError, match="record it absent"):
         _register(world, document)
     assert fx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_a_training_store_is_never_hashed_at_registration(world, monkeypatch) -> None:
+    hashed = []
+    real = models._digest_of
+    monkeypatch.setattr(models, "_digest_of", lambda path: hashed.append(Path(path)) or real(path))
+    import fisheye.shared.zarr.benchmark_fixture as fixture
+
+    monkeypatch.setattr(fixture, "inventory_tree", lambda path: pytest.fail(f"tree-hashed {path}"))
+    document = fx.manifest_copy(world)
+    document["inputs"][2] = fx.store_input("ds_b", world["store_b"], recorded=False)
+    _register(world, document)
+    assert hashed == [world["base"]]
+
+
+def test_a_store_without_a_training_time_digest_says_so_and_is_never_promotable(world) -> None:
+    document = fx.manifest_copy(world, status="success")
+    document["inputs"][2] = fx.store_input("ds_b", world["store_b"], recorded=False)
+    with pytest.raises(models.PromptableMaskModelError, match="no training-time digest"):
+        _register(world, document)
+    document["status"] = "awaiting_promotion"
+    _register(world, document)
+    conn = sqlite3.connect(str(world["registry"]))
+    row = conn.execute(
+        f"SELECT presence, current_path, digest_schema_id, tree_sha256, file_count, byte_count, evidence_json "
+        f"FROM {inputs.TABLE} WHERE run_id = ? AND input_key = 'ds_b'", (fx.RUN_ID,)).fetchone()
+    try:
+        assert row[:3] == ("present", str(world["store_b"]), inputs.LOCATOR_ONLY_DIGEST_SCHEMA_ID)
+        assert row[3] == canonical_dataset_path_hash(world["store_b"]) and row[4:6] == (0, 0)
+        evidence = json.loads(row[6])
+        assert evidence["digest_basis"] == "registration_time_not_training_time"
+        assert evidence["training_time_digest"] == "not_recorded"
+        with pytest.raises(models.PromptableMaskModelError, match="'ds_b' has no training-time digest"):
+            models.promote_promptable_mask_model(conn, fx.RUN_ID)
+    finally:
+        conn.close()
+
+
+def test_promotion_re_checks_registration_and_says_what_it_did_not_re_verify(world) -> None:
+    _register(world)
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        conn.execute("UPDATE datasets SET status = 'missing' WHERE dataset_id = 'ds_a'")
+        conn.commit()
+        with pytest.raises(models.PromptableMaskModelError, match="'ds_a' is not a registered per-recording"):
+            models.promote_promptable_mask_model(conn, fx.RUN_ID)
+        conn.execute("UPDATE datasets SET status = 'active', zarr_path = '/elsewhere.zarr' WHERE dataset_id = 'ds_a'")
+        conn.commit()
+        with pytest.raises(models.PromptableMaskModelError, match="registered at /elsewhere.zarr"):
+            models.promote_promptable_mask_model(conn, fx.RUN_ID)
+        conn.execute("UPDATE datasets SET zarr_path = ? WHERE dataset_id = 'ds_a'", (str(world["store_a"]),))
+        conn.commit()
+        result = models.promote_promptable_mask_model(conn, fx.RUN_ID)
+    finally:
+        conn.close()
+    assert result["status"] == "success"
+    assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
+    assert result["re_verified"]
+
+
+def test_held_out_recordings_must_not_be_behind_any_training_dataset(world) -> None:
+    conn = sqlite3.connect(str(world["registry"]))
+    conn.execute("UPDATE datasets SET recording_id = 'rec_id_b' WHERE dataset_id = 'ds_b'")
+    conn.commit()
+    conn.close()
+    for held_out in (["recC", "recA"], ["rec_id_b"]):
+        with pytest.raises(models.PromptableMaskModelError, match="held_out_recordings names the recording"):
+            _register(world, fx.manifest_copy(world, held_out_recordings=held_out))
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_a_registered_models_training_set_keeps_its_dataset_ids(world) -> None:
+    registry = Registry(world["registry"])
+    try:
+        # Before any model names it, the set may change.
+        registry.upsert_training_set(set_id=fx.SET_ID, name="x", task_type=models.TASK_TYPE,
+                                     query_filter=None, dataset_ids=["ds_a", "ds_b", "ds_c"])
+        registry.upsert_training_set(set_id=fx.SET_ID, name="x", task_type=models.TASK_TYPE,
+                                     query_filter=None, dataset_ids=["ds_a", "ds_b"])
+        models.plan_and_register_promptable_mask_model(registry.conn, world["manifest"])
+        with pytest.raises(models.PromptableMaskModelError, match="do not change"):
+            registry.upsert_training_set(set_id=fx.SET_ID, name="x", task_type=models.TASK_TYPE,
+                                         query_filter=None, dataset_ids=["ds_a"])
+        # The same ids (renaming only) are accepted.
+        registry.upsert_training_set(set_id=fx.SET_ID, name="renamed", task_type=models.TASK_TYPE,
+                                     query_filter=None, dataset_ids=["ds_b", "ds_a"])
+    finally:
+        registry.close()
 
 
 @pytest.mark.parametrize(
@@ -186,7 +286,16 @@ def test_a_present_input_whose_bytes_changed_since_training_is_refused(world) ->
         (lambda d: d["training_lineage"][0].update(resumed_from_sha256="4" * 64), "must be null"),
         (lambda d: d["training_lineage"][1].update(resumed_from_sha256=None), "resumed_from_sha256"),
         (lambda d: d["inputs"].pop(0), "exactly one base_weights"),
-        (lambda d: d["inputs"].pop(2), "exactly training set"),
+        (lambda d: d["inputs"].pop(2), "training set 'subject_masks_promptable_set_001' names"),
+        (lambda d: d["inputs"][1].pop("recorded_digest"), "training-time 'recorded_digest'"),
+        (lambda d: d["inputs"][1].update(training_time_digest="not_recorded"), "training-time 'recorded_digest'"),
+        (lambda d: d["inputs"][1].pop("recorded_digest") and d["inputs"][1].pop("coverage")
+         and d["inputs"][1].update(training_time_digest="maybe"), "can only be 'not_recorded'"),
+        (lambda d: d["inputs"][1]["recorded_digest"].update(
+            digest_schema_id="palette.tree_sha256.path_size_content.v1"), "does not say what training read"),
+        (lambda d: d["inputs"][1].pop("coverage"), "needs 'coverage'"),
+        (lambda d: d["inputs"][1]["coverage"].update(dataset_id="ds_b"), "is not its input_key"),
+        (lambda d: d["inputs"][0].update(training_time_digest="not_recorded"), "belong to"),
         (lambda d: d["model"].update(sha256="0" * 64), "fine-tuned weights"),
         (lambda d: d["base_weights"].update(sha256="0" * 64), "base weights"),
         (lambda d: d["environment"].update(identity_sha256="0" * 64), "environment identity"),

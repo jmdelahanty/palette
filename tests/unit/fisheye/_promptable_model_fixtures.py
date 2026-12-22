@@ -16,6 +16,7 @@ from typing import Any, Callable
 from fisheye.registry import promptable_mask_models as models
 from fisheye.registry import training_run_inputs as inputs
 from fisheye.registry.recording_identity_authority import canonical_dataset_path_hash
+from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
 from tests.unit.fisheye.registry_test_fixtures import registry_from_empty_template
 
 SAM3_COMMIT = "f6e51f59500a87c576c2df2323ce56b9fd7a12de"
@@ -54,6 +55,25 @@ def insert_dataset(registry_path: Path, dataset_id: str, zarr_path: Path, *, kin
         conn.commit()
     finally:
         conn.close()
+
+
+def selection_digest(seed: str) -> dict[str, Any]:
+    """A training-time digest as an export would record it (values are not re-hashed)."""
+
+    return {"digest_schema_id": TRAINING_SELECTION_DIGEST_SCHEMA_ID,
+            "tree_sha256": hashlib.sha256(seed.encode()).hexdigest(), "file_count": 4, "byte_count": 4096}
+
+
+def store_input(dataset_id: str, path: Path, *, recorded: bool = True) -> dict[str, Any]:
+    item: dict[str, Any] = {"role": inputs.ROLE_TRAINING_STORE, "input_key": dataset_id,
+                            "presence": "present", "current_path": str(path)}
+    if recorded:
+        item["recorded_digest"] = selection_digest(dataset_id)
+        item["coverage"] = {"dataset_id": dataset_id,
+                            "runs": [{"refined_run": "refined_reviewed", "rows": [0, 1, 2]}]}
+    else:
+        item["training_time_digest"] = "not_recorded"
+    return item
 
 
 def make_world(tmp_path: Path, *, make_store: Callable[[Path, bytes], Path] = _store) -> dict[str, Any]:
@@ -115,10 +135,8 @@ def make_world(tmp_path: Path, *, make_store: Callable[[Path, bytes], Path] = _s
         "inputs": [
             {"role": inputs.ROLE_BASE_WEIGHTS, "input_key": "sam3_base", "presence": "present",
              "current_path": str(base)},
-            {"role": inputs.ROLE_TRAINING_STORE, "input_key": "ds_a", "presence": "present",
-             "current_path": str(store_a)},
-            {"role": inputs.ROLE_TRAINING_STORE, "input_key": "ds_b", "presence": "present",
-             "current_path": str(store_b)},
+            store_input("ds_a", store_a),
+            store_input("ds_b", store_b),
         ],
     }
     return {"tmp": tmp_path, "registry": registry_path, "manifest": manifest, "weights": weights,

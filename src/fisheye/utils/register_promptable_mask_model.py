@@ -32,7 +32,7 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
       "schema": "palette.promptable_mask_model_registration.v1",
       "run_id": "subject_masks_promptable_<run>",
       "set_id": "<registered training set, task type subject_masks_promptable>",
-      "status": "awaiting_promotion",            # or "success" (all inputs registered stores)
+      "status": "awaiting_promotion",  # "success" only if every trained input has a training-time digest
       "model": {"path": "/abs/finetuned_state.pt", "sha256": "<64 hex>"},
       "base_weights": {"path": "/abs/sam3.pt", "sha256": "<64 hex>"},
       "trainer_config": {"path": "/abs/resolved_config.yaml", "sha256": "<64 hex>"},
@@ -55,8 +55,17 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
       "inputs": [
         {"role": "base_weights", "input_key": "sam3_base", "presence": "present",
          "current_path": "/abs/sam3.pt"},
+        # A store with its training-time digest (palette.training_selection_sha256.v1),
+        # recorded at export with what it covers.
         {"role": "training_store", "input_key": "<dataset id>", "presence": "present",
-         "current_path": "/abs/<rec>_training.zarr"},
+         "current_path": "/abs/<rec>_training.zarr",
+         "recorded_digest": {"digest_schema_id": "palette.training_selection_sha256.v1",
+                             "tree_sha256": "<64 hex>", "file_count": 6, "byte_count": 123456},
+         "coverage": {"dataset_id": "<dataset id>",
+                      "runs": [{"refined_run": "<refined run>", "rows": [0, 1, 2]}]}},
+        # A store whose export recorded no such digest: said explicitly; never promotable.
+        {"role": "training_store", "input_key": "<dataset id>", "presence": "present",
+         "current_path": "/abs/<rec>_training.zarr", "training_time_digest": "not_recorded"},
         {"role": "training_store", "input_key": "<dataset id>", "presence": "absent",
          "recorded_path": "/old/path.zarr",
          "recorded_digest": {"digest_schema_id": "palette.tree_sha256.path_size_content.v1",
@@ -66,10 +75,17 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
       ]
     }
 
-One ``training_store`` input per dataset id of the training set, exactly one
-``base_weights`` input; ``training_data_export`` inputs (data that is not a
-registered per-recording store) keep the model at ``awaiting_promotion``. A
-present input may carry ``recorded_digest``; it must equal the digest now.
+The trained inputs are ``training_store`` inputs (one per dataset id) and/or
+``merged_training_zarr`` inputs (``input_key`` the merged dataset id, with the
+export-time ``palette.tree_sha256.path_size_content.v1`` as ``recorded_digest``
+or ``"training_time_digest": "not_recorded"``). The training set's dataset ids
+must be exactly those keys plus the merged exports' recorded sources. Exactly
+one ``base_weights`` input. A training store is never hashed here. A
+``training_data_export`` input (data that is not a registered per-recording
+store, such as a scratch COCO export) is digested now, says so in its
+evidence, and keeps the model at ``awaiting_promotion``; if it carries
+``recorded_digest`` that must equal the digest now. ``held_out_recordings``
+must not name the recording behind any training dataset.
 """
 
 from __future__ import annotations

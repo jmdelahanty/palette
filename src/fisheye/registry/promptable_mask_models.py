@@ -15,8 +15,16 @@ never written by the generic training paths:
   ``maintenance._backfill_model_tables`` skips it.
 - A registered model does not change. The only change is
   :func:`promote_promptable_mask_model`: status ``awaiting_promotion`` to
-  ``success``, refused unless every training input is a present, registered
-  per-recording store.
+  ``success``, refused unless every trained input is a present, registered
+  per-recording store with a training-time digest
+  (``palette.training_selection_sha256.v1``, recorded at export), either as a
+  ``training_store`` input or as a recorded source of a ``merged_training_zarr``
+  input whose export recorded one such digest per source.
+- A per-recording training store is never hashed at registration: it keeps
+  changing after an export. Its row carries the digest recorded at export, or,
+  when the manifest states ``"training_time_digest": "not_recorded"``, a
+  ``palette.locator_only_sha256.v1`` digest (the path's locator hash, no bytes)
+  with ``evidence_json.digest_basis = "registration_time_not_training_time"``.
 - :func:`get_promptable_mask_model` returns a model by run id in any status
   (the sealing command names a model explicitly);
   :func:`resolve_unattended_promptable_mask_model` returns it only when its
@@ -43,6 +51,9 @@ import re
 import sqlite3
 from typing import Any, Mapping, Optional, Sequence
 
+from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
+from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID
+
 from . import training_run_inputs as inputs
 
 TASK_TYPE = "subject_masks_promptable"
@@ -61,6 +72,14 @@ PER_RECORDING_STORE_KINDS = frozenset({
     ("source_recording", "training"),
     ("recovered_training_derivative", "recovered_training"),
 })
+MERGED_EXPORT_TOOL = "fisheye.utils.export_subject_mask_training_zarr"
+# What a merged export would need to record for a promotable merged input.
+MERGED_SOURCE_DIGESTS_KEY = "source_training_selection_digests"
+# training_run_inputs.evidence_json "digest_basis": what the row's digest is.
+DIGEST_BASIS_TRAINING_TIME = "training_time_recorded_at_export"
+DIGEST_BASIS_REGISTRATION_TIME = "registration_time_not_training_time"
+DIGEST_BASIS_CONTENT_VERIFIED = "content_verified_at_registration"
+DIGEST_BASIS_BEFORE_ABSENCE = "recorded_before_absence"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
@@ -165,6 +184,10 @@ class InputDecl:
     current_path: Optional[Path]
     recorded_digest: Optional[Mapping[str, Any]]
     evidence: Mapping[str, Any]
+    # "recorded" (recorded_digest is the training-time digest), "not_recorded"
+    # (stated explicitly), or None for roles that have no training-time digest.
+    training_time_digest: Optional[str] = None
+    coverage: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -208,15 +231,39 @@ def _recorded_digest(raw: Any, *, label: str) -> Mapping[str, Any]:
     return dict(raw)
 
 
+def _coverage(raw: Any, *, label: str, dataset_id: str) -> Mapping[str, Any]:
+    """What a training_store's training-time digest covers: dataset id, runs, rows."""
+
+    if not isinstance(raw, Mapping):
+        _fail(f"{label} needs 'coverage' (dataset_id, runs with refined_run and rows) with its digest")
+    _only(raw, frozenset({"dataset_id", "runs"}), frozenset({"dataset_id", "runs"}), label=f"{label} 'coverage'")
+    if raw["dataset_id"] != dataset_id:
+        _fail(f"{label} coverage dataset_id {raw['dataset_id']!r} is not its input_key {dataset_id!r}")
+    runs = raw["runs"]
+    if not isinstance(runs, list) or not runs:
+        _fail(f"{label} coverage 'runs' must be a non-empty list")
+    for run in runs:
+        if (not isinstance(run, Mapping) or set(run) != {"refined_run", "rows"}
+                or not isinstance(run["refined_run"], str) or not run["refined_run"]
+                or not isinstance(run["rows"], list) or not run["rows"]
+                or not all(isinstance(row, int) and not isinstance(row, bool) and row >= 0 for row in run["rows"])):
+            _fail(f"{label} coverage runs must be {{'refined_run': name, 'rows': [row, ...]}}")
+    return {"dataset_id": dataset_id, "runs": [dict(run) for run in runs]}
+
+
+_DIGEST_ROLES = (inputs.ROLE_TRAINING_STORE, inputs.ROLE_MERGED_TRAINING_ZARR)
+NOT_RECORDED = "not_recorded"
+
+
 def _input_decl(raw: Any, index: int) -> InputDecl:
     label = f"manifest input {index}"
     if not isinstance(raw, Mapping):
         _fail(f"{label} must be an object")
     allowed = frozenset({"role", "input_key", "presence", "recorded_path", "current_path",
-                         "recorded_digest", "evidence"})
+                         "recorded_digest", "evidence", "coverage", "training_time_digest"})
     _only(raw, allowed, frozenset({"role", "input_key", "presence"}), label=label)
     role = raw["role"]
-    if role not in (inputs.ROLE_BASE_WEIGHTS, inputs.ROLE_TRAINING_STORE, inputs.ROLE_TRAINING_DATA_EXPORT):
+    if role not in (inputs.ROLE_BASE_WEIGHTS, *_DIGEST_ROLES, inputs.ROLE_TRAINING_DATA_EXPORT):
         _fail(f"{label} role {role!r} is not one a promptable mask model records")
     input_key = _text(raw, "input_key", label=label)
     presence = raw["presence"]
@@ -229,8 +276,34 @@ def _input_decl(raw: Any, index: int) -> InputDecl:
     recorded_digest = (
         _recorded_digest(raw["recorded_digest"], label=label) if "recorded_digest" in raw else None
     )
+    if role not in _DIGEST_ROLES and ("training_time_digest" in raw or "coverage" in raw):
+        _fail(f"{label}: 'training_time_digest' and 'coverage' belong to {list(_DIGEST_ROLES)} inputs")
+    training_time = None
+    coverage = None
     if presence == inputs.PRESENT:
         current_path = _abs_path(raw, "current_path", label=label)
+        if role in _DIGEST_ROLES:
+            stated = raw.get("training_time_digest")
+            if (recorded_digest is None) == (stated is None):
+                _fail(f"{label}: give its training-time 'recorded_digest', or state "
+                      f"'training_time_digest': {NOT_RECORDED!r} when the export recorded none")
+            if stated is not None and stated != NOT_RECORDED:
+                _fail(f"{label} 'training_time_digest' can only be {NOT_RECORDED!r}")
+            if recorded_digest is not None:
+                training_time = "recorded"
+                expected = (TRAINING_SELECTION_DIGEST_SCHEMA_ID if role == inputs.ROLE_TRAINING_STORE
+                            else TREE_DIGEST_SCHEMA_ID)
+                if recorded_digest["digest_schema_id"] != expected:
+                    _fail(f"{label}: a {role} input's training-time digest must be {expected!r}; a digest "
+                          "of a whole per-recording store does not say what training read")
+                if role == inputs.ROLE_TRAINING_STORE:
+                    coverage = _coverage(raw.get("coverage"), label=label, dataset_id=input_key)
+                elif "coverage" in raw:
+                    _fail(f"{label}: a merged export's coverage is its own source index, not 'coverage'")
+            else:
+                training_time = NOT_RECORDED
+                if "coverage" in raw:
+                    _fail(f"{label}: 'coverage' describes a recorded digest")
     elif presence == inputs.ABSENT:
         if raw.get("current_path") is not None:
             _fail(f"{label} is absent and has no current_path")
@@ -238,12 +311,17 @@ def _input_decl(raw: Any, index: int) -> InputDecl:
             _fail(f"{label} is absent; give the digest it had as 'recorded_digest'")
         if not recorded_path:
             _fail(f"{label} is absent; give the path it had as 'recorded_path'")
+        if "training_time_digest" in raw:
+            _fail(f"{label} is absent; 'recorded_digest' is the digest it had")
+        if role == inputs.ROLE_TRAINING_STORE and "coverage" in raw:
+            coverage = _coverage(raw["coverage"], label=label, dataset_id=input_key)
         current_path = None
     else:
         _fail(f"{label} presence must be {inputs.PRESENT!r} or {inputs.ABSENT!r}")
     return InputDecl(role=role, input_key=input_key, presence=presence,
                      recorded_path=recorded_path, current_path=current_path,
-                     recorded_digest=recorded_digest, evidence=dict(evidence))
+                     recorded_digest=recorded_digest, evidence=dict(evidence),
+                     training_time_digest=training_time, coverage=coverage)
 
 
 def _lineage(raw: Any) -> tuple[Mapping[str, Any], ...]:
@@ -419,7 +497,9 @@ def _check_file(ref: FileRef, *, label: str) -> dict[str, Any]:
 
 
 def _digest_of(path: Path) -> dict[str, Any]:
-    from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID, inventory_tree
+    """Content digest of a file or folder now. Never used for a per-recording training store."""
+
+    from fisheye.shared.zarr.benchmark_fixture import inventory_tree
 
     if path.is_file():
         sha, size = sha256_file(path)
@@ -431,6 +511,69 @@ def _digest_of(path: Path) -> dict[str, Any]:
                 "file_count": inventory.file_count, "byte_count": inventory.apparent_bytes}
     _fail(f"present input does not exist: {path}")
     raise AssertionError  # unreachable
+
+
+def _locator_digest(path: Path) -> dict[str, Any]:
+    """The no-content digest of an input whose training-time digest was never recorded."""
+
+    from .recording_identity_authority import canonical_dataset_path_hash
+
+    if not path.exists():
+        _fail(f"present input does not exist: {path}")
+    return {"digest_schema_id": inputs.LOCATOR_ONLY_DIGEST_SCHEMA_ID,
+            "tree_sha256": canonical_dataset_path_hash(path), "file_count": 0, "byte_count": 0}
+
+
+def merged_export_lineage(path: Path) -> dict[str, Any]:
+    """What a merged subject-mask training export records about its sources. Reads attrs only.
+
+    ``export_subject_mask_training_zarr`` records each source's dataset id
+    (``source_index/source_dataset_id``), path, refined run and crop run, but
+    no digest of what it read from each source. A promotable merged input
+    needs ``training_export.source_training_selection_digests``: one
+    ``palette.training_selection_sha256.v1`` record per source, computed at
+    export time with
+    ``fisheye.shared.training_selection_digest.training_selection_digest``.
+    """
+
+    from fisheye.shared.zarr_helpers import open_zarr_group_direct
+
+    try:
+        root = open_zarr_group_direct(path, mode="r")
+    except Exception as exc:  # noqa: BLE001 - any unreadable export is refused the same way
+        _fail(f"merged training export cannot be read: {path}: {exc}")
+    export = root.attrs.get("training_export")
+    if not isinstance(export, Mapping) or export.get("tool") != MERGED_EXPORT_TOOL:
+        _fail(f"{path} is not a merged export written by {MERGED_EXPORT_TOOL}")
+    if "source_index" not in root or "source_dataset_id" not in root["source_index"]:
+        _fail(f"{path} has no source_index/source_dataset_id")
+    ids = [value.decode("utf-8") if isinstance(value, bytes) else str(value)
+           for value in root["source_index"]["source_dataset_id"][:].tolist()]
+    return {
+        "export_tool": export.get("tool"),
+        "export_created_at_utc": export.get("created_at_utc"),
+        "source_dataset_ids": ids,
+        "source_zarr_paths": list(export.get("source_zarr_paths") or []),
+        "source_subject_mask_runs": list(export.get("source_subject_mask_runs") or []),
+        "source_crop_runs": list(export.get("source_crop_runs") or []),
+        MERGED_SOURCE_DIGESTS_KEY: export.get(MERGED_SOURCE_DIGESTS_KEY),
+    }
+
+
+def _held_out_conflicts(conn: sqlite3.Connection, dataset_ids: Sequence[str], held_out: Sequence[str]) -> list[str]:
+    """Held-out recordings that are the recording behind a training dataset."""
+
+    conflicts: list[str] = []
+    for dataset_id in dataset_ids:
+        row = conn.execute("SELECT recording_id, zarr_path FROM datasets WHERE dataset_id = ?",
+                           (dataset_id,)).fetchone()
+        if row is None:
+            continue
+        names = {str(row[0])} if row[0] else set()
+        if row[1] and Path(row[1]).parent.name == "zarr":
+            names.add(Path(row[1]).parent.parent.name)
+        conflicts += [f"{name} (dataset {dataset_id})" for name in sorted(names & set(held_out))]
+    return conflicts
 
 
 def _set_dataset_ids(conn: sqlite3.Connection, set_id: str) -> tuple[str, ...]:
@@ -474,24 +617,69 @@ def _require_unregistered(conn: sqlite3.Connection, run_id: str) -> None:
             _fail(f"run {run_id!r} is already in {table}; a registered model does not change")
 
 
+def _evidence(item: inputs.TrainingRunInput) -> Mapping[str, Any]:
+    return item.evidence if isinstance(item.evidence, Mapping) else {}
+
+
 def _promotability(
     conn: sqlite3.Connection, rows: Sequence[inputs.TrainingRunInput]
 ) -> tuple[bool, list[str]]:
+    """Whether every trained input is a registered per-recording store with a training-time digest.
+
+    Checks registry facts and recorded digests only; it re-hashes nothing.
+    """
+
     reasons: list[str] = []
     for item in rows:
+        evidence = _evidence(item)
+        training_time = evidence.get("digest_basis") == DIGEST_BASIS_TRAINING_TIME
         if item.role == inputs.ROLE_BASE_WEIGHTS:
             continue
-        if item.role != inputs.ROLE_TRAINING_STORE:
+        if item.role == inputs.ROLE_TRAINING_DATA_EXPORT:
             reasons.append(f"{item.role}/{item.input_key} is not a registered per-recording store")
             continue
-        store = per_recording_store(conn, item.input_key)
-        if store is None:
-            reasons.append(f"dataset {item.input_key!r} is not a registered per-recording store")
-        elif item.presence != inputs.PRESENT:
-            reasons.append(f"dataset {item.input_key!r} is recorded absent")
-        elif Path(item.current_path or "").resolve() != Path(store["zarr_path"]).resolve():
-            reasons.append(f"dataset {item.input_key!r} is registered at {store['zarr_path']}, "
-                           f"not the input's {item.current_path}")
+        if item.presence != inputs.PRESENT:
+            reasons.append(f"{item.role}/{item.input_key} is recorded absent")
+            continue
+        if item.role == inputs.ROLE_TRAINING_STORE:
+            store = per_recording_store(conn, item.input_key)
+            if store is None:
+                reasons.append(f"dataset {item.input_key!r} is not a registered per-recording store")
+            elif Path(item.current_path or "").resolve() != Path(store["zarr_path"]).resolve():
+                reasons.append(f"dataset {item.input_key!r} is registered at {store['zarr_path']}, "
+                               f"not the input's {item.current_path}")
+            if item.digest_schema_id != TRAINING_SELECTION_DIGEST_SCHEMA_ID or not training_time:
+                reasons.append(f"dataset {item.input_key!r} has no training-time digest "
+                               f"({TRAINING_SELECTION_DIGEST_SCHEMA_ID} recorded at export)")
+            continue
+        # merged_training_zarr: the export is the trained input, its sources are lineage.
+        merged = conn.execute("SELECT artifact_kind, zarr_path FROM datasets WHERE dataset_id = ?",
+                              (item.input_key,)).fetchone()
+        if merged is None or merged[0] != "derived_training_merge":
+            reasons.append(f"merged export {item.input_key!r} is not a registered derived_training_merge dataset")
+        elif Path(merged[1]).resolve() != Path(item.current_path or "").resolve():
+            reasons.append(f"merged export {item.input_key!r} is registered at {merged[1]}, not {item.current_path}")
+        if item.digest_schema_id != TREE_DIGEST_SCHEMA_ID or not training_time:
+            reasons.append(f"merged export {item.input_key!r} has no digest recorded at export")
+        lineage = evidence.get("lineage") if isinstance(evidence.get("lineage"), Mapping) else {}
+        sources = list(lineage.get("source_dataset_ids") or [])
+        for source in sources:
+            if per_recording_store(conn, source) is None:
+                reasons.append(f"merged export {item.input_key!r} source {source!r} is not a registered "
+                               "per-recording store")
+        digests = lineage.get(MERGED_SOURCE_DIGESTS_KEY)
+        if not isinstance(digests, list):
+            reasons.append(f"merged export {item.input_key!r} records no per-source training-time digests "
+                           f"(training_export.{MERGED_SOURCE_DIGESTS_KEY}: one "
+                           f"{TRAINING_SELECTION_DIGEST_SCHEMA_ID} record per source)")
+        else:
+            by_source = {entry.get("dataset_id"): entry for entry in digests if isinstance(entry, Mapping)}
+            for source in sources:
+                entry = by_source.get(source) or {}
+                if (entry.get("digest_schema_id") != TRAINING_SELECTION_DIGEST_SCHEMA_ID
+                        or not _SHA256.fullmatch(str(entry.get("tree_sha256") or ""))):
+                    reasons.append(f"merged export {item.input_key!r} records no "
+                                   f"{TRAINING_SELECTION_DIGEST_SCHEMA_ID} digest for source {source!r}")
     return not reasons, reasons
 
 
@@ -525,8 +713,12 @@ def plan_registration(
     """Validate everything and build the rows to insert. Writes nothing.
 
     Re-hashes the weights, base weights, trainer config, metrics file and
-    environment identity file, and computes the digest of every present
-    input now.
+    environment identity file. A training store or merged export is never
+    hashed here: its row carries the digest recorded at export (training
+    time), or, when the manifest states none was recorded, a locator-only
+    digest with ``digest_basis = registration_time_not_training_time``. A
+    ``training_data_export`` (for example a scratch COCO export) is digested
+    now and says so.
     """
 
     manifest = parse_registration_manifest(document)
@@ -548,11 +740,6 @@ def plan_registration(
     checks["environment_identity"] = _check_file(identity, label="environment identity")
     checks["environment_identity"]["claims"] = _environment_identity_claims(identity.path, manifest)
 
-    # One input per training-set dataset id, exactly one base_weights row.
-    store_keys = {item.input_key for item in manifest.inputs if item.role == inputs.ROLE_TRAINING_STORE}
-    if store_keys != set(set_ids):
-        _fail(f"training_store inputs {sorted(store_keys)} must be exactly training set "
-              f"{manifest.set_id!r}'s dataset ids {list(set_ids)}")
     base_rows = [item for item in manifest.inputs if item.role == inputs.ROLE_BASE_WEIGHTS]
     if len(base_rows) != 1:
         _fail("manifest 'inputs' needs exactly one base_weights input")
@@ -561,20 +748,44 @@ def plan_registration(
         _fail("the base_weights input must be present at the manifest's base_weights path")
 
     rows: list[inputs.TrainingRunInput] = []
+    lineage_ids: set[str] = set()
     for item in manifest.inputs:
         evidence: dict[str, Any] = {"declared": dict(item.evidence)}
         if item.recorded_digest is not None:
             evidence["recorded_digest"] = dict(item.recorded_digest)
+        if item.coverage is not None:
+            evidence["coverage"] = dict(item.coverage)
         if item.presence == inputs.PRESENT:
-            digest = _digest_of(item.current_path)
-            if item.recorded_digest is not None and dict(item.recorded_digest) != digest:
-                _fail(f"input {item.role}/{item.input_key} at {item.current_path} now has digest "
-                      f"{digest}; the manifest recorded {dict(item.recorded_digest)}. Bytes that "
-                      "changed are not the input that was trained on: record it absent with the "
-                      "digest it had")
-            if item.role == inputs.ROLE_BASE_WEIGHTS and digest["tree_sha256"] != manifest.base_weights.sha256:
-                _fail("the base_weights input digest differs from the manifest's base_weights sha256")
-            evidence["digest_computed_utc"] = recorded_utc
+            if item.role in _DIGEST_ROLES:
+                # Never digest a training store now: it has changed since training.
+                if item.training_time_digest == "recorded":
+                    digest = dict(item.recorded_digest)
+                    evidence["digest_basis"] = DIGEST_BASIS_TRAINING_TIME
+                    evidence["re_hashed_at_registration"] = False
+                else:
+                    digest = _locator_digest(item.current_path)
+                    evidence["digest_basis"] = DIGEST_BASIS_REGISTRATION_TIME
+                    evidence["training_time_digest"] = NOT_RECORDED
+                if item.role == inputs.ROLE_MERGED_TRAINING_ZARR:
+                    lineage = merged_export_lineage(item.current_path)
+                    evidence["lineage"] = lineage
+                    lineage_ids.update(lineage["source_dataset_ids"])
+            else:
+                digest = _digest_of(item.current_path)
+                if item.role == inputs.ROLE_BASE_WEIGHTS:
+                    if digest["tree_sha256"] != manifest.base_weights.sha256:
+                        _fail("the base_weights input digest differs from the manifest's base_weights sha256")
+                    evidence["digest_basis"] = DIGEST_BASIS_CONTENT_VERIFIED
+                elif item.recorded_digest is not None:
+                    if dict(item.recorded_digest) != digest:
+                        _fail(f"input {item.role}/{item.input_key} at {item.current_path} now has digest "
+                              f"{digest}; the manifest recorded {dict(item.recorded_digest)}. Bytes that "
+                              "changed are not the input that was trained on: record it absent with the "
+                              "digest it had")
+                    evidence["digest_basis"] = DIGEST_BASIS_CONTENT_VERIFIED
+                else:
+                    evidence["digest_basis"] = DIGEST_BASIS_REGISTRATION_TIME
+                evidence["digest_computed_utc"] = recorded_utc
             row = inputs.TrainingRunInput(
                 run_id=manifest.run_id, role=item.role, input_key=item.input_key,
                 recorded_path=item.recorded_path or str(item.current_path),
@@ -584,6 +795,7 @@ def plan_registration(
                 recorded_by=recorded_by, recorded_utc=recorded_utc, evidence=evidence,
             )
         else:
+            evidence["digest_basis"] = DIGEST_BASIS_BEFORE_ABSENCE
             row = inputs.TrainingRunInput(
                 run_id=manifest.run_id, role=item.role, input_key=item.input_key,
                 recorded_path=item.recorded_path, current_path=None, presence=inputs.ABSENT,
@@ -596,9 +808,20 @@ def plan_registration(
             _fail(f"input {item.role}/{item.input_key}: {exc}")
         rows.append(row)
 
+    # The set's dataset ids are exactly the trained stores, the merged exports
+    # and the merged exports' recorded sources.
+    keyed = {item.input_key for item in manifest.inputs if item.role in _DIGEST_ROLES}
+    if keyed | lineage_ids != set(set_ids):
+        _fail(f"training_store and merged_training_zarr inputs (with the merged exports' sources) cover "
+              f"{sorted(keyed | lineage_ids)}; training set {manifest.set_id!r} names {list(set_ids)}")
+    conflicts = _held_out_conflicts(conn, set_ids, manifest.held_out_recordings)
+    if conflicts:
+        _fail("held_out_recordings names the recording behind a training dataset: " + "; ".join(conflicts))
+
     promotable, reasons = _promotability(conn, rows)
     if manifest.status == STATUS_SUCCESS and not promotable:
-        _fail("a model with any input that is not a present, registered per-recording store "
+        _fail("a model with any trained input that is not a present, registered per-recording store "
+              "with a training-time digest (directly or as a merged export's recorded source) "
               f"can only be {STATUS_AWAITING_PROMOTION!r}: " + "; ".join(reasons))
 
     from fisheye.segmentation.promptable_mask_prompt_recipes import prompt_recipe
@@ -707,9 +930,13 @@ def _check_written(conn: sqlite3.Connection, plan: RegistrationPlan) -> None:
     expected = {(item.role, item.input_key, item.presence) for item in plan.input_rows}
     if written != expected:
         _fail("registered inputs differ from the plan")
-    stores = {key for role, key, _ in written if role == inputs.ROLE_TRAINING_STORE}
-    if stores != set(plan.set_dataset_ids):
-        _fail("registered training_store inputs differ from the training set's dataset ids")
+    keyed = {key for role, key, _ in written if role in _DIGEST_ROLES}
+    lineage = {
+        source for item in plan.input_rows if item.role == inputs.ROLE_MERGED_TRAINING_ZARR
+        for source in (_evidence(item).get("lineage") or {}).get("source_dataset_ids") or []
+    }
+    if keyed | lineage != set(plan.set_dataset_ids):
+        _fail("registered trained inputs (with merged exports' sources) differ from the training set's dataset ids")
     if sum(1 for role, _, _ in written if role == inputs.ROLE_BASE_WEIGHTS) != 1:
         _fail("registration needs exactly one base_weights input")
     in_view = conn.execute(
@@ -762,8 +989,25 @@ def plan_and_register_promptable_mask_model(
     return register_promptable_mask_model(conn, plan_registration(conn, document, **plan_options))
 
 
+PROMOTION_RE_VERIFIED = (
+    "each training_store is a registered per-recording store at the recorded path",
+    "each merged export is a registered derived_training_merge dataset at the recorded path, "
+    "and each of its recorded sources is a registered per-recording store",
+    "each trained input carries a training-time digest recorded at export",
+)
+PROMOTION_NOT_RE_VERIFIED = (
+    "the bytes behind any training-time digest (stores change after export; nothing is re-hashed)",
+    "the fine-tuned weights, base weights and environment identity (re-hashed at sealing)",
+)
+
+
 def promote_promptable_mask_model(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
-    """Move a registered model from ``awaiting_promotion`` to ``success``; nothing else changes."""
+    """Move a registered model from ``awaiting_promotion`` to ``success``; nothing else changes.
+
+    Refused unless every trained input is a registered per-recording store
+    (directly, or as a merged export's recorded sources) with a training-time
+    digest. The result states what was and was not re-verified.
+    """
 
     if conn.in_transaction:
         _fail("promote_promptable_mask_model needs a connection with no open transaction")
@@ -777,11 +1021,12 @@ def promote_promptable_mask_model(conn: sqlite3.Connection, run_id: str) -> dict
                 run_id=row[0], role=row[1], input_key=row[2], recorded_path=row[3],
                 current_path=row[4], presence=row[5], digest_schema_id=row[6], tree_sha256=row[7],
                 file_count=row[8], byte_count=row[9], recorded_by=row[10], recorded_utc=row[11],
+                evidence=json.loads(row[12] or "{}"),
             )
             for row in conn.execute(
                 f"SELECT run_id, role, input_key, recorded_path, current_path, presence, "
-                f"digest_schema_id, tree_sha256, file_count, byte_count, recorded_by, recorded_utc "
-                f"FROM {inputs.TABLE} WHERE run_id = ?", (run_id,)
+                f"digest_schema_id, tree_sha256, file_count, byte_count, recorded_by, recorded_utc, "
+                f"evidence_json FROM {inputs.TABLE} WHERE run_id = ?", (run_id,)
             )
         ]
         promotable, reasons = _promotability(conn, rows)
@@ -798,7 +1043,8 @@ def promote_promptable_mask_model(conn: sqlite3.Connection, run_id: str) -> dict
     except BaseException:
         conn.rollback()
         raise
-    return {"promoted": run_id, "status": STATUS_SUCCESS}
+    return {"promoted": run_id, "status": STATUS_SUCCESS,
+            "re_verified": list(PROMOTION_RE_VERIFIED), "not_re_verified": list(PROMOTION_NOT_RE_VERIFIED)}
 
 
 # --------------------------------------------------------------------------
@@ -821,6 +1067,25 @@ def refuse_generic_write(conn: sqlite3.Connection, run_id: str, task_type: Optio
         if row is not None and row[0] == TASK_TYPE:
             _fail(f"{writer} refuses run {run_id!r}: it is a registered {TASK_TYPE!r} model in "
                   f"{table}, which does not change")
+
+
+def require_set_ids_unchanged(conn: sqlite3.Connection, set_id: str, dataset_ids: list[str]) -> list[str]:
+    """Return ``dataset_ids``, refusing a change to a set that a registered promptable model names.
+
+    Called by ``Registry.upsert_training_set``: a registered model's inputs
+    were checked against its set's dataset ids, so those ids do not change.
+    """
+
+    referenced = conn.execute(
+        "SELECT 1 FROM training_runs WHERE set_id = ? AND task_type = ? LIMIT 1", (set_id, TASK_TYPE)
+    ).fetchone()
+    if referenced is not None:
+        row = conn.execute("SELECT dataset_ids_json FROM training_sets WHERE set_id = ?", (set_id,)).fetchone()
+        current = sorted(json.loads(row[0] or "[]")) if row is not None else []
+        if current != sorted(dataset_ids):
+            _fail(f"training set {set_id!r} is named by a registered {TASK_TYPE!r} model; "
+                  "its dataset ids do not change")
+    return dataset_ids
 
 
 # --------------------------------------------------------------------------
@@ -927,6 +1192,8 @@ __all__ = [
     "plan_registration",
     "promote_promptable_mask_model",
     "refuse_generic_write",
+    "require_set_ids_unchanged",
+    "merged_export_lineage",
     "register_promptable_mask_model",
     "resolve_unattended_promptable_mask_model",
     "sha256_file",

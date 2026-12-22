@@ -6966,7 +6966,7 @@ class Registry(
         skeleton_id: Optional[str] = None,
         invocation: Optional[Dict[str, Any]] = None,
     ) -> None:
-        dataset_ids_norm = sorted({str(dataset_id) for dataset_id in dataset_ids if dataset_id})
+        dataset_ids_norm = promptable_mask_models.require_set_ids_unchanged(self.conn, str(set_id), sorted({str(dataset_id) for dataset_id in dataset_ids if dataset_id}))
         inferred_task_type = _infer_task_type(
             explicit=task_type,
             set_id=set_id,
