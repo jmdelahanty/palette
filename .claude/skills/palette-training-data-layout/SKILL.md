@@ -50,6 +50,7 @@ Find the owner before writing anything. These are the existing ones:
 | Per-recording training zarr | `fisheye.utils.create_clipped_training_zarr`, `fisheye.utils.bootstrap_training_review_surfaces` | `docs/clipped_training_zarr_implementation_checklist.md` |
 | Analysis labels into a recording's training zarr | `fisheye.utils.promote_analysis_detect_to_training` | `docs/analysis_to_training_promotion_contract.md` |
 | Choose sources for a set | `fisheye.utils.prepare_detect_training_from_registry`, `prepare_keypoint_training_from_registry`, `prepare_subject_mask_training_from_registry` | |
+| List one skeleton's reviewed keypoint rows, straight from the training zarrs | `fisheye.utils.list_reviewed_keypoint_training_rows` (one approved run per zarr, usable rows only; refuses two approved runs) | `docs/design/2026-12-09-one-keypoint-labelling-workflow/README.md` section 11 |
 | Merged export, with the split | `fisheye.utils.export_detect_training_zarr`, `export_keypoint_training_zarr`, `export_subject_mask_training_zarr` | `docs/detection_merged_export_contract.md`, `docs/keypoint_training_data_card_contract.md` |
 | What sets, models and outputs exist | skill `palette-training-data-export` | |
 
