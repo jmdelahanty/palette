@@ -847,6 +847,7 @@ def test_an_environment_that_is_not_the_sealed_one_refuses_before_any_submission
 
 @pytest.mark.parametrize("change, message", [
     ({"env_python": "/usr/bin/python3"}, "not below the folder that holds its identity file"),
+    ({"env_identity": "/elsewhere/IDENTITY.json"}, "not below the folder that holds"),
     ({"env_python": "env/bin/python"}, "not a plain absolute path"),
     ({"env_identity_sha256": "ABC"}, "not 64 lowercase hex"),
     ({"env_clone": "/a:/b"}, "not a plain absolute path"),
@@ -926,14 +927,18 @@ def test_node_run_launches_the_steps_own_interpreter_without_palettes_python_pat
     code, seen = _node_env(
         tmp_path, ["tools/infer.py", "--scratch", "{node_scratch}"], _resolved(env),
         PYTHONPATH="/palette/src", PYTHONHOME="/conda/palette", CONDA_PREFIX="/conda/palette",
+        LD_LIBRARY_PATH="/conda/palette/lib:/usr/lib", LD_PRELOAD="/conda/palette/lib/libgomp.so",
         HOME="/home/someone",
     )
     assert code == 0
     assert seen["command"][:2] == [env["env_python"], "tools/infer.py"]
     child = seen["env"]
     assert child["PYTHONPATH"] == env["env_clone"]
-    assert child["PYTHONNOUSERSITE"] == "1"
+    assert child["PYTHONNOUSERSITE"] == "1" and child["PYTHONSAFEPATH"] == "1"
     assert "PYTHONHOME" not in child and "CONDA_PREFIX" not in child
+    # scripts/py puts Palette's lib folder first for the job; the step's own
+    # compiled extensions must not load Palette's libraries.
+    assert "LD_LIBRARY_PATH" not in child and "LD_PRELOAD" not in child
     # HOME is a folder in job scratch, so caches go there and leave with the job.
     assert seen["home_existed"] and child["HOME"].startswith(str(tmp_path / "node"))
     assert child["XDG_CACHE_HOME"].startswith(child["HOME"])
@@ -949,8 +954,27 @@ def test_node_run_sets_no_python_path_when_the_environment_names_none(tmp_path):
         identity_file=Path(env["env_identity"]),
         identity_sha256=env["env_identity_sha256"], pythonpath=(),
     )
-    _code, seen = _node_env(tmp_path, ["tools/infer.py"], environment, PYTHONPATH="/palette/src")
-    assert "PYTHONPATH" not in seen["env"]
+    _code, seen = _node_env(tmp_path, ["tools/infer.py"], environment, PYTHONPATH="/palette/src",
+                            LD_LIBRARY_PATH="/conda/palette/lib")
+    assert "PYTHONPATH" not in seen["env"] and "LD_LIBRARY_PATH" not in seen["env"]
+
+
+def test_a_step_under_palettes_interpreter_keeps_the_jobs_environment(tmp_path):
+    # Only a step with its own environment has variables removed.
+    seen = {}
+
+    def run(command, env):
+        seen["env"] = dict(env)
+        return _completed()
+
+    (tmp_path / "node").mkdir()
+    flow.node_run(["-m", "toy.make"], run=run, environ={
+        "TMPDIR": str(tmp_path / "node"), "PATH": os.environ["PATH"],
+        "PYTHONPATH": "/palette/src", "LD_LIBRARY_PATH": "/conda/palette/lib",
+    })
+    assert seen["env"]["PYTHONPATH"] == "/palette/src"
+    assert seen["env"]["LD_LIBRARY_PATH"] == "/conda/palette/lib"
+    assert "PYTHONSAFEPATH" not in seen["env"]
 
 
 def test_node_run_checks_the_environment_again_and_runs_nothing_if_it_changed(tmp_path, capsys):
@@ -973,6 +997,16 @@ def test_the_node_run_command_line_carries_the_environment(tmp_path, monkeypatch
     ]) == 0
     assert seen["argv"] == ["tools/infer.py", "--flag"]
     assert seen["env"] == _resolved(env)
+    # A malformed environment on the command line is refused before anything runs.
+    assert flow.main([
+        "node-run", "--python", "env/bin/python", "--identity-file", env["env_identity"],
+        "--identity-sha256", env["env_identity_sha256"], "--", "tools/infer.py",
+    ]) == 65
+    assert flow.main([
+        "node-run", "--python", env["env_python"], "--identity-file", env["env_identity"],
+        "--identity-sha256", "not-a-digest", "--", "tools/infer.py",
+    ]) == 65
+    assert seen["argv"] == ["tools/infer.py", "--flag"]  # node_run was not called again
     # Without options the command line is what it always was.
     assert flow.main(["node-run", "--", "-m", "toy.make"]) == 0
     assert seen["argv"] == ["-m", "toy.make"] and seen["env"] is None

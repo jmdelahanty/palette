@@ -114,12 +114,15 @@ _STEP_KEYS = frozenset({
 })
 ENVIRONMENT_KIND_PINNED_ENV_DIR = "pinned_env_dir"
 _ENVIRONMENT_KEYS = frozenset({"kind", "python", "identity_file", "identity_sha256", "pythonpath"})
-_SHA256 = re.compile(r"[0-9a-f]{64}")
-# Never passed from the job to a step's own interpreter: they point Python at
-# Palette's environment or at the user's.
+# Never passed from the job to a step's own interpreter: they point Python, or
+# the loader of its compiled extensions, at Palette's environment or at the
+# user's. The job starts through scripts/py, which puts Palette's environment
+# first on PYTHONPATH and on LD_LIBRARY_PATH; a model's own torch and NumPy
+# must not load Palette's libstdc++, OpenMP or CUDA libraries.
 _FOREIGN_ENV_DROPPED = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE",
                         "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
-                        "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+                        "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                        "LD_LIBRARY_PATH", "LD_PRELOAD")
 _PROBE_KEYS = frozenset({"name", "task_keys"})
 _CONFIG_KEYS = frozenset({
     "schema", "chain_id", "campaign_id", "flow_root", "tasks_dir", "ops_deployment",
@@ -288,25 +291,41 @@ def resolve_environment(step: Step, values: Mapping[str, str]) -> ResolvedEnviro
     declared = step.environment
     if declared is None:
         return None
-    label = f"step {step.name!r} environment"
-    paths = {name: Path(values[key]) for name, key in
-             (("python", declared.python), ("identity_file", declared.identity_file))}
-    pythonpath = tuple(Path(values[key]) for key in declared.pythonpath)
-    for name, path in (*paths.items(), *(("pythonpath", path) for path in pythonpath)):
+    return require_environment_shape(
+        ResolvedEnvironment(
+            kind=declared.kind,
+            python=Path(values[declared.python]),
+            identity_file=Path(values[declared.identity_file]),
+            identity_sha256=values[declared.identity_sha256],
+            pythonpath=tuple(Path(values[key]) for key in declared.pythonpath),
+        ),
+        label=f"step {step.name!r} environment",
+    )
+
+
+def require_environment_shape(environment: ResolvedEnvironment, *, label: str) -> ResolvedEnvironment:
+    """Refuse an environment whose values are not well formed. Reads no file."""
+
+    if environment.kind != ENVIRONMENT_KIND_PINNED_ENV_DIR:
+        raise FlowConfigError(f"{label}: kind {environment.kind!r} is not implemented")
+    named = (("python", environment.python), ("identity_file", environment.identity_file),
+             *(("pythonpath", path) for path in environment.pythonpath))
+    for name, path in named:
         if not path.is_absolute() or ".." in path.parts or os.pathsep in str(path):
             raise FlowConfigError(f"{label}: '{name}' is not a plain absolute path: {path}")
-    digest = values[declared.identity_sha256]
-    if not _SHA256.fullmatch(digest):
+    if not isinstance(environment.identity_sha256, str) or not _SHA256.fullmatch(
+        environment.identity_sha256
+    ):
         raise FlowConfigError(f"{label}: 'identity_sha256' is not 64 lowercase hex characters")
-    # The identity file describes the folder it is in; an interpreter outside
-    # that folder is not the environment the file identifies.
-    if paths["identity_file"].parent not in paths["python"].parents:
+    # The identity file describes the folder it is in; an interpreter whose
+    # path is outside that folder is not the environment the file identifies.
+    # This compares paths as written and does not follow symbolic links.
+    if environment.identity_file.parent not in environment.python.parents:
         raise FlowConfigError(
-            f"{label}: the interpreter is not below the folder that holds its identity file"
+            f"{label}: the interpreter's path is not below the folder that holds "
+            "its identity file"
         )
-    return ResolvedEnvironment(kind=declared.kind, python=paths["python"],
-                               identity_file=paths["identity_file"],
-                               identity_sha256=digest, pythonpath=pythonpath)
+    return environment
 
 
 def check_environment(environment: ResolvedEnvironment) -> None:
@@ -961,6 +980,9 @@ def node_run(
             for name in _FOREIGN_ENV_DROPPED:
                 env.pop(name, None)
             env["PYTHONNOUSERSITE"] = "1"
+            # Neither the deployment (the working directory) nor the script's
+            # own folder goes on sys.path: only the sealed folders do.
+            env["PYTHONSAFEPATH"] = "1"
             # A model library writes caches (compiled kernels, config) under
             # HOME; give it one in job scratch, removed with the job.
             home = scratch / "home"
@@ -1048,13 +1070,18 @@ def main(argv: list[str] | None = None) -> int:
         options.add_argument("--identity-sha256", required=True)
         options.add_argument("--pythonpath", type=Path, action="append", default=[])
         named = options.parse_args(rest[:split])
-        return node_run(rest[split + 1:], environment=ResolvedEnvironment(
-            kind=ENVIRONMENT_KIND_PINNED_ENV_DIR,
-            python=named.python,
-            identity_file=named.identity_file,
-            identity_sha256=named.identity_sha256,
-            pythonpath=tuple(named.pythonpath),
-        ))
+        try:
+            environment = require_environment_shape(ResolvedEnvironment(
+                kind=ENVIRONMENT_KIND_PINNED_ENV_DIR,
+                python=named.python,
+                identity_file=named.identity_file,
+                identity_sha256=named.identity_sha256,
+                pythonpath=tuple(named.pythonpath),
+            ), label="node-run environment")
+        except FlowConfigError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        return node_run(rest[split + 1:], environment=environment)
     parser = argparse.ArgumentParser(prog="python -m fisheye.flow.chain")
     parser.add_argument("command", choices=("plan", "step", "status", "controller"))
     parser.add_argument("recording_id", nargs="?")
