@@ -8,6 +8,7 @@ digest each; ``export_subject_mask_training_zarr`` does not record them today.
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 from pathlib import Path
@@ -22,8 +23,10 @@ from fisheye.registry.db import Registry
 from fisheye.shared.training_selection_digest import (
     TRAINING_SELECTION_DIGEST_SCHEMA_ID,
     TrainingSelectionDigestError,
+    build_selection_receipt,
     training_selection_digest,
 )
+from fisheye.shared.zarr.benchmark_fixture import inventory_tree
 from tests.unit.fisheye import _promptable_model_fixtures as mfx
 from tests.unit.fisheye.test_export_subject_mask_seed_validity import (
     _approve_all,
@@ -126,7 +129,16 @@ def merged_world(tmp_path: Path, store: Path) -> dict:
     return world
 
 
-def _register(world: dict, document: dict) -> dict:
+def _tree_digest(path: Path) -> dict:
+    inventory = inventory_tree(path)
+    return {"digest_schema_id": "palette.tree_sha256.path_size_content.v1", "tree_sha256": inventory.tree_sha256,
+            "file_count": inventory.file_count, "byte_count": inventory.apparent_bytes}
+
+
+def _register(world: dict, document: dict, *, digest_now: bool = True) -> dict:
+    merged = [item for item in document["inputs"] if item["role"] == inputs.ROLE_MERGED_TRAINING_ZARR]
+    if digest_now and merged and "recorded_digest" in merged[0]:
+        merged[0]["recorded_digest"] = _tree_digest(world["merged"])  # as the export recorded it
     registry = Registry(world["registry"])
     try:
         return models.plan_and_register_promptable_mask_model(registry.conn, document)
@@ -188,7 +200,107 @@ def test_a_merged_input_needs_an_export_time_tree_digest_or_an_explicit_none(mer
     document = merged_world["document"]
     document["inputs"][1]["recorded_digest"]["digest_schema_id"] = TRAINING_SELECTION_DIGEST_SCHEMA_ID
     with pytest.raises(models.PromptableMaskModelError, match="must be 'palette.tree_sha256"):
-        _register(merged_world, document)
+        _register(merged_world, document, digest_now=False)
     document["inputs"][1].pop("recorded_digest")
     document["inputs"][1]["training_time_digest"] = "not_recorded"
     _register(merged_world, document)
+
+
+def test_a_merged_export_that_differs_from_its_recorded_digest_is_refused(merged_world) -> None:
+    document = merged_world["document"]
+    document["inputs"][1]["recorded_digest"] = _tree_digest(merged_world["merged"])
+    root = zarr.open_group(str(merged_world["merged"]), mode="r+", use_consolidated=False)
+    root.attrs["note"] = "changed after export"
+    with pytest.raises(models.PromptableMaskModelError, match="has digest"):
+        _register(merged_world, document, digest_now=False)
+    assert mfx.counts(merged_world["registry"]) == (0, 0, 0)
+
+
+def test_lineage_and_per_source_digests_come_from_the_export_never_the_manifest(merged_world) -> None:
+    document = merged_world["document"]
+    claimed = [{"dataset_id": "rec_seed", "digest_schema_id": TRAINING_SELECTION_DIGEST_SCHEMA_ID,
+                "tree_sha256": "1" * 64, "file_count": 1, "byte_count": 1}]
+    document["inputs"][1]["evidence"] = {
+        models.MERGED_SOURCE_DIGESTS_KEY: claimed, "lineage": {"source_dataset_ids": ["rec_seed"],
+                                                             models.MERGED_SOURCE_DIGESTS_KEY: claimed}}
+    with pytest.raises(models.PromptableMaskModelError, match="per-source training-time digests"):
+        _register(merged_world, dict(document, status="success"))
+    _register(merged_world, document)
+    conn = sqlite3.connect(str(merged_world["registry"]))
+    evidence = json.loads(conn.execute(
+        f"SELECT evidence_json FROM {inputs.TABLE} WHERE role = 'merged_training_zarr'").fetchone()[0])
+    conn.close()
+    assert evidence["lineage"][models.MERGED_SOURCE_DIGESTS_KEY] is None  # read from the export
+    assert evidence["declared"][models.MERGED_SOURCE_DIGESTS_KEY] == claimed  # kept only as declared
+    assert evidence["content_verified_at_registration"] is True
+
+
+def _real_store_world(tmp_path: Path, store: Path) -> dict:
+    world = mfx.make_world(tmp_path / "w")
+    mfx.insert_dataset(world["registry"], "rec_seed", store, kind="source_recording", use="training")
+    conn = sqlite3.connect(str(world["registry"]))
+    conn.execute("UPDATE training_sets SET dataset_ids_json = '[\"rec_seed\"]' WHERE set_id = ?", (mfx.SET_ID,))
+    conn.commit()
+    conn.close()
+    digest = _digest(store)
+    receipt_path = tmp_path / "export_receipt.json"
+    receipt = build_selection_receipt([{"dataset_id": "rec_seed", "store_path": str(store), **digest}],
+                                      export_tool="test", created_at_utc="2026-12-22T00:00:00Z")
+    receipt_path.write_text(json.dumps(receipt))
+    document = mfx.manifest_copy(world, status="success")
+    document["inputs"] = [document["inputs"][0], {
+        "role": inputs.ROLE_TRAINING_STORE, "input_key": "rec_seed", "presence": "present",
+        "current_path": str(store),
+        "recorded_digest": {key: digest[key] for key in ("digest_schema_id", "tree_sha256", "file_count", "byte_count")},
+        "coverage": {"dataset_id": "rec_seed", "runs": [{"refined_run": RUN, "rows": [0, 1, 2]}]},
+        "evidence": {"export_receipt": {"path": str(receipt_path), "sha256": mfx.sha(receipt_path)}}}]
+    world["document"] = document
+    return world
+
+
+def _store_evidence(world: dict) -> dict:
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        return json.loads(conn.execute(
+            f"SELECT evidence_json FROM {inputs.TABLE} WHERE input_key = 'rec_seed'").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_a_real_receipt_registers_and_the_store_is_unchanged_since_export(tmp_path, store) -> None:
+    world = _real_store_world(tmp_path, store)
+    assert _register(world, world["document"])["status"] == "success"
+    evidence = _store_evidence(world)
+    assert evidence["export_receipt_verified"] is True
+    assert evidence["selection_unchanged_since_export"] is True
+
+
+def test_a_store_edited_since_export_still_registers_with_its_export_digest(tmp_path, store) -> None:
+    world = _real_store_world(tmp_path, store)
+    masks = zarr.open_group(str(store), mode="r+", use_consolidated=False)[f"refined_subject_masks_runs/{RUN}/masks_roi"]
+    edited = np.asarray(masks[0]).copy()
+    edited[0] = 1 - edited[0]
+    masks[0] = edited
+    _register(world, world["document"])
+    evidence = _store_evidence(world)
+    assert evidence["selection_unchanged_since_export"] is False
+    assert evidence["selection_digest_now"] != world["document"]["inputs"][1]["recorded_digest"]["tree_sha256"]
+
+
+def test_the_receipt_schema_refuses_malformed_receipts(store) -> None:
+    from fisheye.shared.training_selection_digest import validate_selection_receipt
+
+    selection = {"dataset_id": "rec_seed", "store_path": str(store), **_digest(store)}
+    receipt = build_selection_receipt([selection], export_tool="t", created_at_utc="now")
+    assert validate_selection_receipt(receipt)["selections"][0]["dataset_id"] == "rec_seed"
+    for broken, message in (
+        ({**receipt, "schema": "x"}, "schema"),
+        ({**receipt, "extra": 1}, "unexpected"),
+        ({**receipt, "selections": []}, "no selections"),
+        ({**receipt, "selections": [selection, selection]}, "twice"),
+        ({**receipt, "selections": [{**selection, "digest_schema_id": "palette.tree_sha256.path_size_content.v1"}]},
+         "training-selection"),
+        ({**receipt, "selections": [{**selection, "dataset_id": "other"}]}, "another dataset"),
+    ):
+        with pytest.raises(TrainingSelectionDigestError, match=message):
+            validate_selection_receipt(broken)

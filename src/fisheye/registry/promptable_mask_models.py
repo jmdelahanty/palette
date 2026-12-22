@@ -20,8 +20,12 @@ never written by the generic training paths:
   (``palette.training_selection_sha256.v1``, recorded at export), either as a
   ``training_store`` input or as a recorded source of a ``merged_training_zarr``
   input whose export recorded one such digest per source.
-- A per-recording training store is never hashed at registration: it keeps
-  changing after an export. Its row carries the digest recorded at export, or,
+- A per-recording training store is never tree-hashed at registration: it
+  keeps changing after an export. Its row carries the digest recorded at
+  export, checked against the export receipt it was recorded in
+  (``palette.training_export_selection_receipt.v1``, re-hashed by path and
+  sha256), with ``selection_unchanged_since_export`` from recomputing the
+  selection on the store now; or,
   when the manifest states ``"training_time_digest": "not_recorded"``, a
   ``palette.locator_only_sha256.v1`` digest (the path's locator hash, no bytes)
   with ``evidence_json.digest_basis = "registration_time_not_training_time"``.
@@ -560,6 +564,78 @@ def merged_export_lineage(path: Path) -> dict[str, Any]:
     }
 
 
+def _verify_store_digest(item: InputDecl) -> dict[str, Any]:
+    """Check a training store's claimed digest against the export receipt it came from.
+
+    Refuses a missing or altered receipt, or one that does not hold this
+    dataset's digest and coverage. Then recomputes the selection on the store
+    as it is now and records whether it is unchanged; a change is recorded,
+    never refused (the receipt's digest stays the training-time claim).
+    """
+
+    from fisheye.shared.training_selection_digest import (
+        TrainingSelectionDigestError,
+        receipt_selection,
+        training_selection_digest,
+        validate_selection_receipt,
+    )
+
+    label = f"input {item.role}/{item.input_key}"
+    reference = item.evidence.get("export_receipt")
+    if (not isinstance(reference, Mapping) or set(reference) != {"path", "sha256"}
+            or not isinstance(reference["path"], str) or not Path(reference["path"]).is_absolute()
+            or not _SHA256.fullmatch(str(reference["sha256"]))):
+        _fail(f"{label}: a training-time digest needs evidence.export_receipt {{path, sha256}}, "
+              "the export receipt it was recorded in")
+    receipt_path = Path(reference["path"])
+    if not receipt_path.is_file():
+        _fail(f"{label}: export receipt is missing: {receipt_path}")
+    actual, _size = sha256_file(receipt_path)
+    if actual != reference["sha256"]:
+        _fail(f"{label}: export receipt {receipt_path} has sha256 {actual}, not {reference['sha256']}")
+    try:
+        receipt = validate_selection_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
+    except (ValueError, TrainingSelectionDigestError) as exc:
+        _fail(f"{label}: export receipt {receipt_path} is not valid: {exc}")
+    selection = receipt_selection(receipt, item.input_key)
+    if selection is None:
+        _fail(f"{label}: export receipt {receipt_path} holds no selection for dataset {item.input_key!r}")
+    claimed = {key: item.recorded_digest[key] for key in ("digest_schema_id", "tree_sha256", "file_count", "byte_count")}
+    if {key: selection[key] for key in claimed} != claimed:
+        _fail(f"{label}: the manifest's digest is not the one export receipt {receipt_path} recorded")
+    recorded_runs = [{"refined_run": run.get("refined_run"), "rows": sorted(run.get("rows") or [])}
+                     for run in selection["coverage"].get("runs") or []]
+    declared_runs = [{"refined_run": run["refined_run"], "rows": sorted(run["rows"])}
+                     for run in (item.coverage or {}).get("runs") or []]
+    if recorded_runs != declared_runs:
+        _fail(f"{label}: the manifest's coverage is not the one export receipt {receipt_path} recorded")
+    result: dict[str, Any] = {
+        "export_receipt": {"path": str(receipt_path), "sha256": actual, "schema": receipt["schema"],
+                           "export_tool": receipt["export_tool"],
+                           "created_at_utc": receipt["created_at_utc"]},
+        "export_receipt_verified": True,
+        "receipt_coverage": dict(selection["coverage"]),
+    }
+    try:
+        now = training_selection_digest(item.current_path, dataset_id=item.input_key, runs=declared_runs)
+        result["selection_unchanged_since_export"] = now["tree_sha256"] == claimed["tree_sha256"]
+        result["selection_digest_now"] = now["tree_sha256"]
+    except (TrainingSelectionDigestError, OSError, KeyError) as exc:
+        result["selection_unchanged_since_export"] = False
+        result["selection_recompute_error"] = str(exc)
+    return result
+
+
+def _verify_merged_digest(item: InputDecl) -> dict[str, Any]:
+    """A merged export does not change once written: re-hash it and require the recorded digest."""
+
+    digest = _digest_of(item.current_path)
+    if dict(item.recorded_digest) != digest:
+        _fail(f"merged export {item.input_key!r} at {item.current_path} has digest {digest}; the manifest "
+              f"recorded {dict(item.recorded_digest)}")
+    return {"content_verified_at_registration": True}
+
+
 def _held_out_conflicts(conn: sqlite3.Connection, dataset_ids: Sequence[str], held_out: Sequence[str]) -> list[str]:
     """Held-out recordings that are the recording behind a training dataset."""
 
@@ -648,9 +724,10 @@ def _promotability(
             elif Path(item.current_path or "").resolve() != Path(store["zarr_path"]).resolve():
                 reasons.append(f"dataset {item.input_key!r} is registered at {store['zarr_path']}, "
                                f"not the input's {item.current_path}")
-            if item.digest_schema_id != TRAINING_SELECTION_DIGEST_SCHEMA_ID or not training_time:
+            if (item.digest_schema_id != TRAINING_SELECTION_DIGEST_SCHEMA_ID or not training_time
+                    or evidence.get("export_receipt_verified") is not True):
                 reasons.append(f"dataset {item.input_key!r} has no training-time digest "
-                               f"({TRAINING_SELECTION_DIGEST_SCHEMA_ID} recorded at export)")
+                               f"({TRAINING_SELECTION_DIGEST_SCHEMA_ID} verified against its export receipt)")
             continue
         # merged_training_zarr: the export is the trained input, its sources are lineage.
         merged = conn.execute("SELECT artifact_kind, zarr_path FROM datasets WHERE dataset_id = ?",
@@ -659,8 +736,10 @@ def _promotability(
             reasons.append(f"merged export {item.input_key!r} is not a registered derived_training_merge dataset")
         elif Path(merged[1]).resolve() != Path(item.current_path or "").resolve():
             reasons.append(f"merged export {item.input_key!r} is registered at {merged[1]}, not {item.current_path}")
-        if item.digest_schema_id != TREE_DIGEST_SCHEMA_ID or not training_time:
-            reasons.append(f"merged export {item.input_key!r} has no digest recorded at export")
+        if (item.digest_schema_id != TREE_DIGEST_SCHEMA_ID or not training_time
+                or evidence.get("content_verified_at_registration") is not True):
+            reasons.append(f"merged export {item.input_key!r} has no digest recorded at export and "
+                           "verified at registration")
         lineage = evidence.get("lineage") if isinstance(evidence.get("lineage"), Mapping) else {}
         sources = list(lineage.get("source_dataset_ids") or [])
         for source in sources:
@@ -713,12 +792,14 @@ def plan_registration(
     """Validate everything and build the rows to insert. Writes nothing.
 
     Re-hashes the weights, base weights, trainer config, metrics file and
-    environment identity file. A training store or merged export is never
-    hashed here: its row carries the digest recorded at export (training
-    time), or, when the manifest states none was recorded, a locator-only
+    environment identity file. A training store is never tree-hashed: its row
+    carries the digest from its export receipt (re-hashed and checked; the
+    selection is recomputed on the store to record whether it changed since),
+    or, when the manifest states none was recorded, a locator-only
     digest with ``digest_basis = registration_time_not_training_time``. A
     ``training_data_export`` (for example a scratch COCO export) is digested
-    now and says so.
+    now and says so. A merged export, which does not change once written, is
+    re-hashed and must equal its recorded digest.
     """
 
     manifest = parse_registration_manifest(document)
@@ -757,11 +838,14 @@ def plan_registration(
             evidence["coverage"] = dict(item.coverage)
         if item.presence == inputs.PRESENT:
             if item.role in _DIGEST_ROLES:
-                # Never digest a training store now: it has changed since training.
+                # Never tree-hash a training store: it has changed since training.
                 if item.training_time_digest == "recorded":
                     digest = dict(item.recorded_digest)
                     evidence["digest_basis"] = DIGEST_BASIS_TRAINING_TIME
-                    evidence["re_hashed_at_registration"] = False
+                    if item.role == inputs.ROLE_TRAINING_STORE:
+                        evidence.update(_verify_store_digest(item))
+                    else:
+                        evidence.update(_verify_merged_digest(item))
                 else:
                     digest = _locator_digest(item.current_path)
                     evidence["digest_basis"] = DIGEST_BASIS_REGISTRATION_TIME
@@ -993,7 +1077,8 @@ PROMOTION_RE_VERIFIED = (
     "each training_store is a registered per-recording store at the recorded path",
     "each merged export is a registered derived_training_merge dataset at the recorded path, "
     "and each of its recorded sources is a registered per-recording store",
-    "each trained input carries a training-time digest recorded at export",
+    "each trained input's training-time digest was verified at registration (a store's against "
+    "its export receipt, a merged export by re-hashing it)",
 )
 PROMOTION_NOT_RE_VERIFIED = (
     "the bytes behind any training-time digest (stores change after export; nothing is re-hashed)",

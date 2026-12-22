@@ -21,7 +21,12 @@ survive a change of dtype; it does survive rechunking, because it hashes
 array values, not chunk files.
 
 :func:`training_selection_digest` reads only. An export step can call it at
-export time and record the result; nothing calls it yet.
+export time and record the results in a receipt
+(``palette.training_export_selection_receipt.v1``, :func:`build_selection_receipt`):
+``{"schema", "export_tool", "created_at_utc", "selections": [{"dataset_id",
+"store_path", "digest_schema_id", "tree_sha256", "file_count", "byte_count",
+"coverage"}]}``, ``coverage`` being the digest's own header. Nothing writes
+receipts yet.
 """
 
 from __future__ import annotations
@@ -145,7 +150,71 @@ def training_selection_digest(
     }
 
 
+# ---------------------------------------------------------------------------
+# the export receipt
+
+SELECTION_RECEIPT_SCHEMA = "palette.training_export_selection_receipt.v1"
+_SELECTION_KEYS = ("dataset_id", "store_path", "digest_schema_id", "tree_sha256", "file_count",
+                   "byte_count", "coverage")
+
+
+def build_selection_receipt(
+    selections: Sequence[Mapping[str, Any]], *, export_tool: str, created_at_utc: str
+) -> dict[str, Any]:
+    """The receipt an export writes beside its output: one selection digest per source store.
+
+    Each selection is ``{"dataset_id", "store_path", **training_selection_digest(...)}``.
+    """
+
+    receipt = {
+        "schema": SELECTION_RECEIPT_SCHEMA,
+        "export_tool": str(export_tool),
+        "created_at_utc": str(created_at_utc),
+        "selections": [{key: selection[key] for key in _SELECTION_KEYS} for selection in selections],
+    }
+    validate_selection_receipt(receipt)
+    return receipt
+
+
+def validate_selection_receipt(receipt: Any) -> dict[str, Any]:
+    """Refuse a receipt that is not a well-formed ``palette.training_export_selection_receipt.v1``."""
+
+    if not isinstance(receipt, Mapping) or receipt.get("schema") != SELECTION_RECEIPT_SCHEMA:
+        raise TrainingSelectionDigestError(f"receipt schema must be {SELECTION_RECEIPT_SCHEMA!r}")
+    if set(receipt) != {"schema", "export_tool", "created_at_utc", "selections"}:
+        raise TrainingSelectionDigestError("receipt has unexpected or missing keys")
+    selections = receipt["selections"]
+    if not isinstance(selections, list) or not selections:
+        raise TrainingSelectionDigestError("receipt names no selections")
+    seen: set[str] = set()
+    for selection in selections:
+        if not isinstance(selection, Mapping) or set(selection) != set(_SELECTION_KEYS):
+            raise TrainingSelectionDigestError(f"a receipt selection must have exactly {list(_SELECTION_KEYS)}")
+        if selection["digest_schema_id"] != TRAINING_SELECTION_DIGEST_SCHEMA_ID:
+            raise TrainingSelectionDigestError("a receipt selection must be a training-selection digest")
+        coverage = selection["coverage"]
+        if not isinstance(coverage, Mapping) or coverage.get("dataset_id") != selection["dataset_id"]:
+            raise TrainingSelectionDigestError("a receipt selection's coverage names another dataset")
+        if selection["dataset_id"] in seen:
+            raise TrainingSelectionDigestError(f"receipt names dataset {selection['dataset_id']!r} twice")
+        seen.add(selection["dataset_id"])
+    return dict(receipt)
+
+
+def receipt_selection(receipt: Mapping[str, Any], dataset_id: str) -> Mapping[str, Any] | None:
+    """The receipt's selection for ``dataset_id``, or None."""
+
+    for selection in receipt["selections"]:
+        if selection["dataset_id"] == dataset_id:
+            return selection
+    return None
+
+
 __all__ = [
+    "SELECTION_RECEIPT_SCHEMA",
+    "build_selection_receipt",
+    "receipt_selection",
+    "validate_selection_receipt",
     "OPTIONAL_RUN_ARRAYS",
     "REQUIRED_RUN_ARRAYS",
     "TRAINING_SELECTION_DIGEST_SCHEMA_ID",

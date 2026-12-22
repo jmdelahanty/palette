@@ -11,6 +11,13 @@ identical bytes and does not survive rechunking or recompression.
 An input that can no longer be found is recorded as ``absent``, with what was
 searched, rather than left out: a run whose training data is gone says so.
 
+``tree_sha256`` is the digest named by ``digest_schema_id``; not every schema
+is a content digest. ``palette.locator_only_sha256.v1`` holds only the hash of
+the resolved path (``file_count`` and ``byte_count`` 0) for a present input
+whose training-time digest was never recorded. Queries for identical bytes,
+including through ``idx_training_run_inputs_tree_sha256``, must filter on
+``digest_schema_id``.
+
 Rows are written once. A changed input is a different input, never an update
 of this row, so :func:`insert` refuses an existing ``(run_id, role,
 input_key)``.
@@ -78,6 +85,13 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     )
 );
 """
+# The index serves "which runs read these exact bytes?" lookups. Since the
+# locator-only schema, tree_sha256 holds two kinds of value: content digests
+# (tree, file, training-selection) and locator-only path hashes, which say
+# nothing about bytes. Any same-bytes query must also filter on
+# digest_schema_id (exclude palette.locator_only_sha256.v1, and compare only
+# digests of one schema). The SQL text is unchanged so existing registries and
+# new ones keep the same definition.
 CREATE_INDEX_SQL = (
     f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_tree_sha256 ON {TABLE}(tree_sha256);"
 )

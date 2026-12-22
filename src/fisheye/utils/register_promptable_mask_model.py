@@ -55,14 +55,17 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
       "inputs": [
         {"role": "base_weights", "input_key": "sam3_base", "presence": "present",
          "current_path": "/abs/sam3.pt"},
-        # A store with its training-time digest (palette.training_selection_sha256.v1),
-        # recorded at export with what it covers.
+        # A store with its training-time digest (palette.training_selection_sha256.v1)
+        # and what it covers, from the export receipt.
         {"role": "training_store", "input_key": "<dataset id>", "presence": "present",
          "current_path": "/abs/<rec>_training.zarr",
          "recorded_digest": {"digest_schema_id": "palette.training_selection_sha256.v1",
                              "tree_sha256": "<64 hex>", "file_count": 6, "byte_count": 123456},
          "coverage": {"dataset_id": "<dataset id>",
-                      "runs": [{"refined_run": "<refined run>", "rows": [0, 1, 2]}]}},
+                      "runs": [{"refined_run": "<refined run>", "rows": [0, 1, 2]}]},
+         # The palette.training_export_selection_receipt.v1 file the export wrote;
+         # re-hashed, and it must hold this digest and coverage.
+         "evidence": {"export_receipt": {"path": "/abs/export_receipt.json", "sha256": "<64 hex>"}}},
         # A store whose export recorded no such digest: said explicitly; never promotable.
         {"role": "training_store", "input_key": "<dataset id>", "presence": "present",
          "current_path": "/abs/<rec>_training.zarr", "training_time_digest": "not_recorded"},
@@ -77,8 +80,9 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
 
 The trained inputs are ``training_store`` inputs (one per dataset id) and/or
 ``merged_training_zarr`` inputs (``input_key`` the merged dataset id, with the
-export-time ``palette.tree_sha256.path_size_content.v1`` as ``recorded_digest``
-or ``"training_time_digest": "not_recorded"``). The training set's dataset ids
+export-time ``palette.tree_sha256.path_size_content.v1`` as ``recorded_digest``,
+which is re-hashed and must match, or ``"training_time_digest": "not_recorded"``;
+its sources and their digests are read from the export itself). The training set's dataset ids
 must be exactly those keys plus the merged exports' recorded sources. Exactly
 one ``base_weights`` input. A training store is never hashed here. A
 ``training_data_export`` input (data that is not a registered per-recording

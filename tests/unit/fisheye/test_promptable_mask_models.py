@@ -241,6 +241,71 @@ def test_promotion_re_checks_registration_and_says_what_it_did_not_re_verify(wor
     assert result["re_verified"]
 
 
+def _input_row(world: dict, key: str) -> dict:
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        row = conn.execute(f"SELECT tree_sha256, evidence_json FROM {inputs.TABLE} WHERE run_id = ? "
+                           "AND input_key = ?", (fx.RUN_ID, key)).fetchone()
+    finally:
+        conn.close()
+    return {"tree_sha256": row[0], "evidence": json.loads(row[1])}
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda d, w: d["inputs"][1]["evidence"].pop("export_receipt"), "needs evidence.export_receipt"),
+        (lambda d, w: d["inputs"][1]["evidence"]["export_receipt"].update(sha256="0" * 64), "has sha256"),
+        (lambda d, w: d["inputs"][1]["evidence"]["export_receipt"].update(path="/nope/receipt.json"), "missing"),
+        (lambda d, w: d["inputs"][1]["recorded_digest"].update(tree_sha256="9" * 64), "not the one export receipt"),
+        (lambda d, w: d["inputs"][1]["coverage"]["runs"][0].update(rows=[0, 1]), "coverage is not the one"),
+        (lambda d, w: d["inputs"][1]["evidence"].update(export_receipt=fx.write_receipt(
+            w["tmp"] / "other.json", {"ds_b": w["store_b"]})), "holds no selection for dataset 'ds_a'"),
+    ],
+)
+def test_a_training_time_digest_must_come_from_its_export_receipt(world, change, message) -> None:
+    document = fx.manifest_copy(world)
+    change(document, world)
+    with pytest.raises(models.PromptableMaskModelError, match=message):
+        _register(world, document)
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_an_altered_receipt_file_is_refused(world) -> None:
+    Path(world["receipt"]["path"]).write_text("{}")
+    with pytest.raises(models.PromptableMaskModelError, match="has sha256"):
+        _register(world)
+
+
+def test_the_selection_is_recomputed_and_a_change_since_export_is_recorded_not_refused(world, monkeypatch) -> None:
+    calls = []
+
+    def recompute(store, *, dataset_id, runs):
+        calls.append((Path(store), dataset_id, runs))
+        same = fx.selection_digest(dataset_id)["tree_sha256"]
+        return {"tree_sha256": same if dataset_id == "ds_a" else "f" * 64}
+
+    import fisheye.shared.training_selection_digest as digests
+
+    monkeypatch.setattr(digests, "training_selection_digest", recompute)
+    _register(world)
+    assert [(path, key) for path, key, _ in calls] == [(world["store_a"], "ds_a"), (world["store_b"], "ds_b")]
+    a, b = _input_row(world, "ds_a"), _input_row(world, "ds_b")
+    assert a["evidence"]["selection_unchanged_since_export"] is True
+    assert b["evidence"]["selection_unchanged_since_export"] is False
+    # The receipt's digest stays the training-time claim either way.
+    assert b["tree_sha256"] == fx.selection_digest("ds_b")["tree_sha256"]
+    assert a["evidence"]["export_receipt_verified"] is True
+    assert a["evidence"]["export_receipt"]["sha256"] == world["receipt"]["sha256"]
+
+
+def test_a_store_whose_selection_cannot_be_recomputed_still_registers_and_says_so(world) -> None:
+    _register(world)  # the fixture stores have no refined runs
+    evidence = _input_row(world, "ds_a")["evidence"]
+    assert evidence["selection_unchanged_since_export"] is False
+    assert "refined_subject_masks_runs" in evidence["selection_recompute_error"]
+
+
 def test_held_out_recordings_must_not_be_behind_any_training_dataset(world) -> None:
     conn = sqlite3.connect(str(world["registry"]))
     conn.execute("UPDATE datasets SET recording_id = 'rec_id_b' WHERE dataset_id = 'ds_b'")

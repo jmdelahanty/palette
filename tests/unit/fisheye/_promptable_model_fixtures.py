@@ -16,7 +16,10 @@ from typing import Any, Callable
 from fisheye.registry import promptable_mask_models as models
 from fisheye.registry import training_run_inputs as inputs
 from fisheye.registry.recording_identity_authority import canonical_dataset_path_hash
-from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
+from fisheye.shared.training_selection_digest import (
+    TRAINING_SELECTION_DIGEST_SCHEMA_ID,
+    build_selection_receipt,
+)
 from tests.unit.fisheye.registry_test_fixtures import registry_from_empty_template
 
 SAM3_COMMIT = "f6e51f59500a87c576c2df2323ce56b9fd7a12de"
@@ -64,13 +67,29 @@ def selection_digest(seed: str) -> dict[str, Any]:
             "tree_sha256": hashlib.sha256(seed.encode()).hexdigest(), "file_count": 4, "byte_count": 4096}
 
 
-def store_input(dataset_id: str, path: Path, *, recorded: bool = True) -> dict[str, Any]:
+def write_receipt(path: Path, stores: dict[str, Path], *, rows=(0, 1, 2)) -> dict[str, str]:
+    """An export receipt holding a selection digest per store; returns its {path, sha256}."""
+
+    selections = [
+        {"dataset_id": dataset_id, "store_path": str(store), **selection_digest(dataset_id),
+         "coverage": {"schema": TRAINING_SELECTION_DIGEST_SCHEMA_ID, "dataset_id": dataset_id,
+                      "runs": [{"refined_run": "refined_reviewed", "rows": list(rows)}]}}
+        for dataset_id, store in stores.items()
+    ]
+    receipt = build_selection_receipt(selections, export_tool="test_export", created_at_utc="2026-12-22T00:00:00Z")
+    _write(path, json.dumps(receipt, sort_keys=True).encode())
+    return {"path": str(path), "sha256": sha(path)}
+
+
+def store_input(dataset_id: str, path: Path, *, receipt: dict[str, str] | None = None,
+                recorded: bool = True) -> dict[str, Any]:
     item: dict[str, Any] = {"role": inputs.ROLE_TRAINING_STORE, "input_key": dataset_id,
                             "presence": "present", "current_path": str(path)}
     if recorded:
         item["recorded_digest"] = selection_digest(dataset_id)
         item["coverage"] = {"dataset_id": dataset_id,
                             "runs": [{"refined_run": "refined_reviewed", "rows": [0, 1, 2]}]}
+        item["evidence"] = {"export_receipt": dict(receipt)}
     else:
         item["training_time_digest"] = "not_recorded"
     return item
@@ -97,6 +116,7 @@ def make_world(tmp_path: Path, *, make_store: Callable[[Path, bytes], Path] = _s
     insert_dataset(registry_path, "ds_b", store_b, kind="recovered_training_derivative",
                    use="recovered_training")
 
+    receipt = write_receipt(tmp_path / "exports" / "selection_receipt.json", {"ds_a": store_a, "ds_b": store_b})
     files = tmp_path / "models"
     weights = _write(files / "finetuned_state.pt", b"fine-tuned state")
     base = _write(files / "sam3.pt", b"base checkpoint")
@@ -135,11 +155,11 @@ def make_world(tmp_path: Path, *, make_store: Callable[[Path, bytes], Path] = _s
         "inputs": [
             {"role": inputs.ROLE_BASE_WEIGHTS, "input_key": "sam3_base", "presence": "present",
              "current_path": str(base)},
-            store_input("ds_a", store_a),
-            store_input("ds_b", store_b),
+            store_input("ds_a", store_a, receipt=receipt),
+            store_input("ds_b", store_b, receipt=receipt),
         ],
     }
-    return {"tmp": tmp_path, "registry": registry_path, "manifest": manifest, "weights": weights,
+    return {"receipt": receipt, "tmp": tmp_path, "registry": registry_path, "manifest": manifest, "weights": weights,
             "base": base, "identity": identity, "store_a": store_a, "store_b": store_b, "env": env}
 
 
