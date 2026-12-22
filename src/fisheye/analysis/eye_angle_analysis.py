@@ -179,6 +179,7 @@ from fisheye.shared.eye_angle_schema import (
     eye_qa_channel_metadata,
     eye_vector_channel_metadata,
     is_median_filtered_method_version,
+    is_moment_equivalent_ellipse_method_version,
     _formula_for_angle_channel as _schema_formula_for_angle_channel,
     semantic_angle_channel_order as _schema_semantic_angle_channel_order,
     validate_eye_angle_compact_arrays,
@@ -2501,13 +2502,15 @@ def _write_compact_dense_layout(
     median_filtered: bool = False,
     median_window_frames: int = 0,
     median_min_finite: int = 0,
+    moment_equivalent_ellipses: bool = False,
 ) -> None:
     """Pack completed hierarchical eye-angle outputs into compact dense arrays.
 
     ``median_filtered`` (eye_angle_analysis.v6) also stores the median-filtered
     variant of the unsmoothed channels as ``roi_angles_median`` /
     ``frame_angles_median`` (array schema version 2); the packed angle block
-    is unchanged.
+    is unchanged.  ``moment_equivalent_ellipses`` (eye_angle_analysis.v7)
+    selects the array-schema text for moment-equivalent ellipse support arrays.
     """
 
     if int(dense_chunk_rows) <= 0:
@@ -2729,6 +2732,7 @@ def _write_compact_dense_layout(
             n_frames=int(num_frames),
             angle_block_width=int(dense_chunk_columns),
             median_filtered=bool(median_filtered),
+            moment_equivalent_ellipses=bool(moment_equivalent_ellipses),
         )
         byte_planner_adopted = storage_plan is not None
         manifest = eye_angle_array_schema_manifest(
@@ -6895,6 +6899,9 @@ def run(
                 n_frames=int(num_frames),
                 angle_block_width=int(args.dense_chunk_columns),
                 median_filtered=is_median_filtered_method_version(method_version),
+                moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                    method_version
+                ),
             )
         )
 
@@ -8078,6 +8085,9 @@ def run(
             ),
             median_min_finite=(
                 int(median_contract["min_finite"]) if median_contract else 0
+            ),
+            moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                method_version
             ),
         )
         phase_seconds["compact_dense_packing"] = float(

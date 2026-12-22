@@ -41,6 +41,7 @@ from ...analysis.eye_angle_schema import (
     validate_eye_angle_value_aliases,
     build_eye_angle_array_declarations,
     is_median_filtered_method_version,
+    is_moment_equivalent_ellipse_method_version,
 )
 from ...analysis.eye_angle_storage import (
     EYE_ANGLE_LEGACY_EXPLICIT_STORAGE,
@@ -2895,6 +2896,9 @@ def _validate_eye_angle_run(
                 median_filtered=is_median_filtered_method_version(
                     attrs.get("method_version")
                 ),
+                moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                    attrs.get("method_version")
+                ),
             ),
         )
         errors.extend(
@@ -3104,6 +3108,9 @@ def publish_eye_angle_run(
             n_frames=int(plan.frame_count),
             angle_block_width=int(plan.angle_chunk_columns),
             median_filtered=median_filtered,
+            moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+                plan.eye_angle_method_version
+            ),
         )
 
     def validate(path: Path) -> dict[str, Any]:
@@ -4015,6 +4022,11 @@ def materialize_eye_angles(
                         angle_block_width=plan.angle_chunk_columns,
                         median_filtered=is_median_filtered_method_version(
                             plan.eye_angle_method_version
+                        ),
+                        moment_equivalent_ellipses=(
+                            is_moment_equivalent_ellipse_method_version(
+                                plan.eye_angle_method_version
+                            )
                         ),
                     ),
                     label="Node-local",
