@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import numpy as np
@@ -30,6 +31,7 @@ import zarr
 import fisheye.analysis.eye_geometry_runs as producer
 import fisheye.shared.crop_image_source as crop_mod
 import fisheye.shared.eye_geometry_run_contract as contract
+from fisheye.shared.gpu_compute_mode import probe_gpu_compute_mode
 from fisheye.shared.eye_geometry_pixel_provider import EyeGeometryPixelSourceContext
 from fisheye.shared.eye_geometry_pixel_source import (
     EyeGeometryPixelDigestMismatchError,
@@ -88,6 +90,12 @@ def _environment(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("A PyNvVC decoder was constructed in a non-GPU test.")
 
     monkeypatch.setattr(crop_mod, "PynvvcLumaRgbReader", refuse)
+    # Hermetic default GPU compute-mode probe (never runs nvidia-smi here).
+    monkeypatch.setattr(
+        producer,
+        "probe_gpu_compute_mode",
+        lambda: {"status": "unknown", "method": "test_default", "unknown_reason": "hermetic test default"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +358,7 @@ def _produce(
     *,
     workers: int,
     factory: Any = SyntheticLumaFrameReader,
+    gpu_compute_mode_probe: Any = None,
     **reader_options: Any,
 ) -> tuple[dict[str, Any], Any]:
     resolved = _resolved(recording)
@@ -375,6 +384,7 @@ def _produce(
             workers=workers,
             compute_rows=COMPUTE_ROWS,
             command="pytest eye geometry parallel apply",
+            gpu_compute_mode_probe=gpu_compute_mode_probe,
         )
     finally:
         provider.close()
@@ -570,7 +580,7 @@ def test_a_failing_worker_aborts_and_leaves_the_run_unsealed(
 # ---------------------------------------------------------------------------
 
 
-def _plan(recording: Recording, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int) -> dict[str, Any]:
+def _patch_resolution(recording: Recording, monkeypatch: pytest.MonkeyPatch) -> None:
     resolved = _resolved(recording)
     monkeypatch.setattr(
         producer,
@@ -579,6 +589,16 @@ def _plan(recording: Recording, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             **{**resolved.__dict__, "source_root": source_root}
         ),
     )
+
+
+def _plan(
+    recording: Recording,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: int,
+    gpu_compute_mode_probe: Any = None,
+) -> dict[str, Any]:
+    _patch_resolution(recording, monkeypatch)
     return producer.plan_eye_geometry_run(
         recording.path,
         run_name=RUN_NAME,
@@ -586,6 +606,7 @@ def _plan(recording: Recording, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         subject_mask_bundle_id="bundle",
         output_zarr_path=tmp_path / "never.zarr",
         workers=workers,
+        gpu_compute_mode_probe=gpu_compute_mode_probe,
     )
 
 
@@ -613,6 +634,289 @@ def test_plan_reports_scopes_and_parallelism_with_the_default_reader_and_no_deco
     assert plan["parallelism"]["effective_pixel_read_processes"] == 1
     assert "never split" in plan["parallelism"]["note"]
     assert _plan(single, tmp_path, monkeypatch, workers=1)["parallelism"]["pixel_read_mode"] == "serial"
+
+
+# ---------------------------------------------------------------------------
+# Shared-mode GPU pre-flight for per-scope decoders
+# ---------------------------------------------------------------------------
+
+
+def _device(mode: str, status: str) -> dict[str, Any]:
+    return {"index": "0", "uuid": "GPU-test-0", "compute_mode": mode, "status": status}
+
+
+EXCLUSIVE = {
+    "status": "not_shared",
+    "method": "injected",
+    "unknown_reason": None,
+    "devices": [_device("Exclusive_Process", "not_shared")],
+    "not_shared_devices": [_device("Exclusive_Process", "not_shared")],
+}
+SHARED = {
+    "status": "shared",
+    "method": "injected",
+    "unknown_reason": None,
+    "devices": [_device("Default", "shared")],
+    "not_shared_devices": [],
+}
+
+
+class _Probe:
+    """Injected compute-mode probe: returns ``result`` or raises it; counts calls."""
+
+    def __init__(self, result: Any) -> None:
+        self.result = result
+        self.calls = 0
+
+    def __call__(self) -> dict[str, Any]:
+        self.calls += 1
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return dict(self.result)
+
+
+@pytest.fixture
+def injected_reader_is_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Treat the synthetic injected reader as a GPU decoder (as PyNvVC is) for the pre-flight."""
+
+    monkeypatch.setattr(
+        producer,
+        "GPU_DECODER_BACKENDS",
+        frozenset({DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA, DECODE_BACKEND_INJECTED_FRAME_READER}),
+    )
+
+
+def _assert_remedies(message: str) -> None:
+    assert 'mode=shared:j_exclusive=yes' in message, message
+    assert "--workers 1" in message, message
+    assert "shared (Default) compute mode" in message, message
+
+
+def test_apply_refuses_scope_workers_on_an_exclusive_gpu_before_creating_any_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The production route: default reader (PyNvVC, never constructed), five clips, three workers."""
+
+    recording = build_clipped_recording(tmp_path)
+    _patch_resolution(recording, monkeypatch)
+    probe = _Probe(EXCLUSIVE)
+    output = tmp_path / "refused.zarr"
+    with pytest.raises(producer.EyeGeometryProducerError) as info:
+        producer.apply_eye_geometry_run(
+            recording.path,
+            run_name=RUN_NAME,
+            recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+            subject_mask_bundle_id="bundle",
+            output_zarr_path=output,
+            workers=3,
+            gpu_compute_mode_probe=probe,
+        )
+    message = str(info.value)
+    assert message.startswith("Refusing parallel apply before writing anything")
+    assert "GPU 0 (GPU-test-0) is in Exclusive_Process mode" in message
+    assert "CUDA_ERROR_DEVICE_UNAVAILABLE" in message
+    _assert_remedies(message)
+    assert not output.exists()  # no store, so no unsealed run left behind
+    assert probe.calls == 1  # plan and pre-flight share one observation
+
+
+def test_plan_reports_the_gpu_shared_mode_decision_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    probe = _Probe(EXCLUSIVE)
+    gate = _plan(recording, tmp_path, monkeypatch, workers=3, gpu_compute_mode_probe=probe)["parallelism"][
+        "gpu_shared_mode"
+    ]
+    assert gate["required"] is True and gate["decision"] == "refuse"
+    assert gate["decode_backend"] == DECODE_BACKEND_PYNVVC_SEQUENTIAL_LUMA
+    assert gate["observation"]["devices"][0]["compute_mode"] == "Exclusive_Process"
+    _assert_remedies(gate["message"])
+    assert not (tmp_path / "never.zarr").exists()
+
+    one_worker = _Probe(EXCLUSIVE)
+    gate = _plan(recording, tmp_path, monkeypatch, workers=1, gpu_compute_mode_probe=one_worker)["parallelism"][
+        "gpu_shared_mode"
+    ]
+    assert (gate["required"], gate["decision"], gate["observation"]) == (False, "not_required", None)
+    assert one_worker.calls == 0
+
+    single = build_clipped_recording(tmp_path / "single", clip_rows=(40,), supplemental_rows=(5,))
+    gate = _plan(single, tmp_path, monkeypatch, workers=8, gpu_compute_mode_probe=one_worker)["parallelism"][
+        "gpu_shared_mode"
+    ]
+    assert gate["decision"] == "not_required" and one_worker.calls == 0
+
+
+def test_scope_workers_refuse_in_the_writer_too_and_create_no_run_group(
+    tmp_path: Path, injected_reader_is_gpu: None
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    with pytest.raises(producer.EyeGeometryProducerError, match="Exclusive_Process") as info:
+        _produce(recording, tmp_path, "refused.zarr", workers=3, gpu_compute_mode_probe=_Probe(EXCLUSIVE))
+    _assert_remedies(str(info.value))
+    output_root = zarr.open_group(str(tmp_path / "refused.zarr"), mode="r", use_consolidated=False)
+    assert output_root.get(eye_geometry_run_path(RUN_NAME)) is None
+
+
+def test_one_worker_or_one_scope_is_never_refused_on_an_exclusive_gpu(
+    tmp_path: Path, injected_reader_is_gpu: None
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    probe = _Probe(EXCLUSIVE)
+    summary, _root = _produce(recording, tmp_path, "serial.zarr", workers=1, gpu_compute_mode_probe=probe)
+    assert summary["pixel_read_mode"] == "serial"
+    assert summary["parallelism"]["gpu_shared_mode"]["decision"] == "not_required"
+
+    single = build_clipped_recording(tmp_path / "single", clip_rows=(300,), supplemental_rows=(5,))
+    summary, _root = _produce(single, tmp_path, "one_scope.zarr", workers=2, gpu_compute_mode_probe=probe)
+    assert summary["pixel_read_mode"] == "driver_reads_workers_measure"
+    assert summary["parallelism"]["gpu_shared_mode"]["decision"] == "not_required"
+    assert probe.calls == 0
+
+
+def test_flat_roi_cache_scope_workers_open_no_gpu_decoder_and_are_not_refused(tmp_path: Path) -> None:
+    recording = build_clipped_recording(tmp_path)
+    source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+    cache = _write_flat_cache(
+        tmp_path,
+        "gate_cache",
+        pixels=recording.pixels,
+        archive=recording.path.resolve(),
+        crop_group=source_root[f"crop_runs/{CROP}"],
+        contract=orange_mono_pynvvc_luma_hybrid_pixel_contract(),
+    )
+    probe = _Probe(EXCLUSIVE)
+    summary, _root = _produce(
+        recording, tmp_path, "cache.zarr", workers=3, gpu_compute_mode_probe=probe, flat_roi_cache_manifests=[cache]
+    )
+    assert summary["pixel_read_mode"] == "digest_scope_workers"
+    gate = summary["parallelism"]["gpu_shared_mode"]
+    assert gate["decision"] == "not_required" and gate["decode_backend"] == DECODE_BACKEND_FLAT_ROI_CACHE
+    assert probe.calls == 0
+
+
+def test_unknown_or_shared_mode_proceeds_records_the_observation_and_changes_no_identity(
+    tmp_path: Path, injected_reader_is_gpu: None
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+    _serial, serial_root = _produce(recording, tmp_path, "serial.zarr", workers=1)
+    unavailable = _Probe(FileNotFoundError("nvidia-smi"))
+    summary, unknown_root = _produce(recording, tmp_path, "unknown.zarr", workers=3, gpu_compute_mode_probe=unavailable)
+    assert summary["pixel_read_mode"] == "digest_scope_workers" and unavailable.calls == 1
+    gate = summary["parallelism"]["gpu_shared_mode"]
+    assert (gate["required"], gate["decision"]) == (True, "proceed")
+    assert gate["observation"]["status"] == "unknown"
+    assert "FileNotFoundError" in gate["observation"]["unknown_reason"]
+    assert validate_eye_geometry_run(unknown_root, RUN_NAME, source_root=source_root) == ()
+
+    summary, shared_root = _produce(recording, tmp_path, "shared.zarr", workers=3, gpu_compute_mode_probe=_Probe(SHARED))
+    gate = summary["parallelism"]["gpu_shared_mode"]
+    assert gate["decision"] == "proceed" and gate["observation"]["devices"][0]["compute_mode"] == "Default"
+
+    # Report only: same arrays, identity and candidate status as serial; nothing stored.
+    for root in (unknown_root, shared_root):
+        assert _scientific(root) == _scientific(serial_root)
+        for name, values in _arrays(serial_root).items():
+            assert _arrays(root)[name].tobytes() == values.tobytes(), name
+        stored = json.dumps(dict(root[eye_geometry_run_path(RUN_NAME)].attrs), default=str)
+        assert "gpu_shared_mode" not in stored and "compute_mode" not in stored
+
+
+def test_a_cuda_device_unavailable_worker_failure_names_the_cause_and_remedies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    monkeypatch.setenv(frames_mod.DRIVER_PID_ENV, str(os.getpid()))
+    monkeypatch.setenv(frames_mod.CRASH_VIDEO_ENV, recording.videos[2].name)
+    monkeypatch.setenv(frames_mod.CRASH_FRAME_ENV, "0")
+    monkeypatch.setenv(frames_mod.CRASH_MODE_ENV, "cuda_unavailable")
+    source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+    with pytest.raises(producer.EyeGeometryProducerError) as info:
+        _produce(recording, tmp_path, "cuda.zarr", workers=3, factory=CrashingLumaFrameReader)
+    message = str(info.value)
+    assert "could not use the GPU while reading digest scope 2" in message
+    assert "CUDA_ERROR_DEVICE_UNAVAILABLE" in message
+    assert "not in the Default (shared) compute mode" in message
+    _assert_remedies(message)
+    assert isinstance(info.value.__cause__, RuntimeError)  # the worker's error, chained
+    output_root = zarr.open_group(str(tmp_path / "cuda.zarr"), mode="r", use_consolidated=False)
+    _assert_unsealed_failed(output_root, source_root)
+
+
+def test_a_dead_gpu_worker_names_the_shared_mode_cause_and_remedies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, injected_reader_is_gpu: None
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    monkeypatch.setenv(frames_mod.DRIVER_PID_ENV, str(os.getpid()))
+    monkeypatch.setenv(frames_mod.CRASH_VIDEO_ENV, recording.videos[2].name)
+    monkeypatch.setenv(frames_mod.CRASH_FRAME_ENV, "0")
+    monkeypatch.setenv(frames_mod.CRASH_MODE_ENV, "exit")
+    with pytest.raises(producer.EyeGeometryProducerError, match="worker process died") as info:
+        _produce(recording, tmp_path, "dead.zarr", workers=3, factory=CrashingLumaFrameReader)
+    assert "Likely cause: the GPU is not in the Default (shared) compute mode" in str(info.value)
+    _assert_remedies(str(info.value))
+    assert info.value.__cause__ is not None
+
+
+# ---------------------------------------------------------------------------
+# The compute-mode probe (nvidia-smi through an injected runner)
+# ---------------------------------------------------------------------------
+
+
+class _Done:
+    def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def _runner(result: Any, seen: list[list[str]] | None = None) -> Any:
+    def run(command: list[str], **kwargs: Any) -> Any:
+        assert kwargs["timeout"] > 0
+        if seen is not None:
+            seen.append(list(command))
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        (FileNotFoundError("nvidia-smi"), "not found"),
+        (subprocess.TimeoutExpired("nvidia-smi", 10), "did not answer"),
+        (_Done(18, "Failed to initialize NVML: Driver/library version mismatch\n"), "version mismatch"),
+        (_Done(0, ""), "listed no GPU"),
+        (_Done(0, "0, GPU-a, [N/A]\n"), "reported no compute mode"),
+    ],
+)
+def test_probe_is_unknown_when_nvidia_smi_cannot_tell(result: Any, reason: str) -> None:
+    record = probe_gpu_compute_mode(environ={}, run=_runner(result))
+    assert record["status"] == "unknown"
+    assert reason in record["unknown_reason"]
+    assert record["method"] == "nvidia-smi"
+
+
+def test_probe_names_non_shared_devices_and_respects_cuda_visible_devices() -> None:
+    seen: list[list[str]] = []
+    output = _Done(0, "0, GPU-a, Default\n1, GPU-b, Exclusive_Process\n")
+    record = probe_gpu_compute_mode(environ={}, run=_runner(output, seen))
+    assert record["status"] == "not_shared"
+    assert [d["uuid"] for d in record["not_shared_devices"]] == ["GPU-b"]
+    assert record["device_scope"].startswith("all_host_gpus")
+    assert "-i" not in seen[-1]
+
+    record = probe_gpu_compute_mode(
+        environ={"CUDA_VISIBLE_DEVICES": "GPU-a"}, run=_runner(_Done(0, "0, GPU-a, Default\n"), seen)
+    )
+    assert record["status"] == "shared" and record["device_scope"] == "cuda_visible_devices"
+    assert seen[-1][-2:] == ["-i", "GPU-a"]
+
+    calls: list[list[str]] = []
+    record = probe_gpu_compute_mode(environ={"CUDA_VISIBLE_DEVICES": "-1"}, run=_runner(_Done(0), calls))
+    assert record["status"] == "unknown" and "no GPU visible" in record["unknown_reason"] and calls == []
 
 
 # ---------------------------------------------------------------------------

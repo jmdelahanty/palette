@@ -78,7 +78,9 @@ class CrashingLumaFrameReader(SyntheticLumaFrameReader):
 
     At frame ``$CRASH_FRAME`` of the video named ``$CRASH_VIDEO``, in any
     process other than ``$DRIVER_PID``: ``$CRASH_MODE`` ``exit`` kills the
-    process (``os._exit``), ``raise`` raises ``RuntimeError``.
+    process (``os._exit``), ``raise`` raises ``RuntimeError``, and
+    ``cuda_unavailable`` raises ``RuntimeError`` with the text a decoder gives
+    on a GPU in a non-shared compute mode (``CUDA_ERROR_DEVICE_UNAVAILABLE``).
     """
 
     def read_frame(self, frame_idx: int) -> np.ndarray:
@@ -89,6 +91,11 @@ class CrashingLumaFrameReader(SyntheticLumaFrameReader):
         ):
             if os.environ.get(CRASH_MODE_ENV) == "exit":
                 os._exit(17)
+            if os.environ.get(CRASH_MODE_ENV) == "cuda_unavailable":
+                raise RuntimeError(
+                    "Decoder creation failed: CUDA_ERROR_DEVICE_UNAVAILABLE "
+                    "(CUDA-capable device(s) is/are busy or unavailable)"
+                )
             raise RuntimeError(f"injected worker read failure at frame {frame_idx}")
         return super().read_frame(frame_idx)
 
