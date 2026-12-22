@@ -10,7 +10,8 @@
   - `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generic_recording_chain.md` (the chain this runs on);
   - draft PR #599 (`import_keypoint_predictions_to_training_store`), which writes the same kind of keypoint candidate from a model's predictions;
   - `docs/design/2026-12-09-one-keypoint-labelling-workflow/README.md` (per-point origin; the editor's rules).
-- **Not in this design:** SAM 3 mask seeding itself, and the description of the full pipeline's mask-to-tail stage. `full-pipeline-runner` is writing the latter; its report is an input to questions 1 and 4 below.
+- **Not in this design:** SAM 3 mask seeding itself.
+- **Evidence:** the pipeline's mask-to-tail stage read line by line, by a read-only agent of `full-pipeline-runner`: `~/phd-projects/palette/evidence/pal-pn8d/mask_to_tail_derivation_report_2026-12-22.md` (problem-tree node `pal-pn8d`). Its own "Not verified" list applies to what is quoted from it here.
 
 ## Problem
 
@@ -36,6 +37,27 @@ It runs in two places today: `fisheye.training.recover_merged_subject_masks` (th
 
 The TailCycleNet seed on the trial store uses the same `head_tail11_fins_v2` layout, so a mask-derived candidate and a TailCycleNet candidate on the same rows are directly comparable.
 
+### How the recipe compares with what the user described
+
+The user: "the bottom of the contour of the fish's swim bladder acts as the top of the tail segment and then the rest of the tail is evenly sampled points along the spline." `derive_tail_seed` is the closest existing match, closer than the pipeline's own stored tail. From the pipeline report:
+
+| What was described | What the recipe does |
+|---|---|
+| The bottom of the swim-bladder contour | The contour point furthest back along the straight line from the eye midpoint to the swim-bladder centroid. "Bottom" is along that straight axis, not along the local body curve. |
+| That point is the top of the tail | The top of the tail is that point's nearest point on the body midline, so it lies on the midline and not on the contour. The search covers the whole midline, with no guard for a tight C-bend, where the nearest point could fall on the tail. This is read from the code and not measured. |
+| Evenly sampled along the spline | Eleven points at 0%, 10%, ... 100% of integrated arc length. (The pipeline's stored 32 samples are evenly spaced in spline parameter, not arc length, although the attribute calls it arc length.) |
+| The rest of the tail | Ends at the posterior end of the mask's skeleton, which usually stops a little short of the mask's caudal edge. Nothing is extrapolated. |
+
+Other things the recipe does that bear on a model-made mask:
+
+- A row needs a successful join from the skeleton to the snout as well, so a failure at the snout discards an otherwise good tail. The head-anchored method exists for those rows (question 4).
+- No mask is cleaned. The body and the swim bladder must each be one connected piece, and the masks must be finished binary masks on the crop's own pixel grid.
+- **A mask that misses the thin end of the tail gives a shorter tail without saying so.** Every station is still inside the body, so no check fails.
+- Where the tail starts on the spline is computed from two slightly different lengths (the joined path and its 64-point resampling). The report infers a small shift of the tail base towards the tail; its size is not measured.
+- The full pipeline uses the legacy centreline only. On the 2026-08-06 run it reads, 96.0% of rows have a valid tail (2,819,812 of 2,936,291).
+
+**TailCycleNet was trained largely on these tails.** Problem-tree node `upm-h77q` records that 60.1% of the points in its 393 training rows were mask-derived and that nearly every tail point was a mask spline. No measured comparison of mask-derived tails with TailCycleNet output exists in the project notes; the user's observation that the mask tails behave better is from the labeling side.
+
 ## What must not change
 
 - The existing recipes and their ids. A store built by the recovery workflow reads and refreshes exactly as before.
@@ -56,7 +78,9 @@ One command, for example `python -m fisheye.training.seed_keypoints_from_subject
   - This is a new recipe id, because the existing ids say the head points were "recovered" from an earlier keypoint set. The three points get origin `mask_derived`.
   - A row where any of the three components is empty has no head points and no tail, with a reason.
   - The same function refuses a row whose left eye is not on the left of the forward axis (`left_right_unresolved`). SAM 3 finds two eyes and the mask-seed design assigns their sides from mask geometry, so this is an independent check on that assignment: a row where the two disagree gets no tail and says why. The forward axis itself does not depend on which eye is which.
-- **Tail and snout.** Unchanged geometry: the existing functions are called, not copied. Which tail method each row uses is question 4.
+- **Tail and snout.** Unchanged geometry: the existing functions are called, not copied. Which tail method each row uses is question 4. The first version changes none of the behaviours listed under "How the recipe compares", so its tails are the tails the recovered stores and TailCycleNet's training rows have. Any change to them (tail top on the contour, a trunk-only projection, the tail-start length, the tip) is a new recipe version with its own decision (question 8).
+- **Origins are set by this recipe.** `derive_tail_seed` marks the three head points it is given as `recovered_head`. Mask centroids are not recovered keypoints, so the new recipe writes `mask_derived` for them itself.
+- **Pixel positions (question 9).** A mask centroid is the mean of pixel indices, where an integer is a pixel's centre. Labels saved by the web editor are stored half a pixel over (index + 0.5; problem-tree node `pal-ht5u`). A mask-derived seed must be written in the convention the editor and the training export expect, or every seeded point is half a pixel off. Which convention the candidate's `keypoints_roi` uses is to be read from the code and tested before anything is written.
 - **Output:** a keypoint candidate of the kind PR #599 writes: `keypoints_runs/<name>` (the untouched seed) and `refined_keypoints_runs/<name>` (the editable copy), both selector-ineligible, `usable_keypoints` false on every row, per-point origin recorded, crop-anchored to the crop run.
 - **Rows that fail are kept and say why.** They have missing points, and the reviewer places them or marks them not visible.
 - **Confidence.** A mask-derived point has no model confidence. The confidence arrays are present and hold NaN, so no reader has to branch on whether an array exists, and the candidate declares what its numbers are (`point_confidence: {kind: "none"}`). It does not write 1.0. This deliberately differs from the recovered-store code, which writes 1.0 for every finite mask-derived point (`mask_tail_apply_refresh.py`, `recovered_mask_review_payload.py`); those recipes are left as they are. When a person saves a row, the editor sets the editable copy's confidence itself (1.0 for placed points), so on the editable copy a confidence after a save means "a person saved this row" for either source.
@@ -104,7 +128,7 @@ On the recovered stores, applying a mask edit publishes a successor with the tai
 
 ## Work this implies, in order
 
-1. The head-point recipe variant and its tests on reviewed rows, compared with the labelled head points (how far a mask centroid sits from where a person put the point).
+1. The head-point recipe variant and its tests on reviewed rows: how far a mask centroid sits from where a person put the point, the pixel convention (question 9), and how much shorter the tail is on masks that miss the tail's end (compare the derived tip with the reviewed tip).
 2. The shared candidate writer, agreed with `palette-tailcycle` (question 5).
 3. The command, its validator probe, and the contract documents.
 4. The chain step, in the chain definition `sam3-finetune` writes.
@@ -117,12 +141,18 @@ Steps 1 and 3 can be built and tested before SAM 3 seeding exists, using the rev
 1. **Answered 2026-12-21:** orientation comes from the mask centroids, swim bladder towards the eyes. Left open only for the pipeline report to confirm: that the centroid the pipeline stores per component is the plain mask centroid and not a fitted ellipse centre, so this recipe and the pipeline use the same point.
 2. **Derive from the model's masks before review** (proposed, a step in the SAM 3 chain), or only from masks a person has accepted?
 3. **After a mask is corrected,** should the keypoint candidate be derived again? Proposed: not in this design.
-4. **Tail method per row.** The recovered stores use the legacy method first and the head-anchored method only where legacy fails at the snout join. Proposed: the same policy here, recorded per row.
+4. **Tail method per row.** The recovered stores use the legacy method first and the head-anchored method only where legacy fails at the snout join. The full pipeline uses the legacy method only. Proposed: legacy first with the head-anchored fallback, as the recovered stores do, recorded per row.
 5. **One candidate writer for both sources,** with the source declared, settled before PR #599 merges? This is a format decision.
 6. **The four fin points are always missing** in a mask-derived seed. The editor will not save a row with a missing point unless it is placed or marked not visible, so every row needs four placements or marks. Is that acceptable, or should the review task for these seeds leave the fins out of scope?
 7. **A store can hold both a TailCycleNet candidate and a mask-derived candidate.** A review task names its run. Two tasks on different runs are not treated as overlapping, so both can be open on the same rows and the same frames can be labelled twice, once in each run. Nothing reconciles two saved candidates into one selected run. So the choice is: one candidate per store for labeling (which one?), or both on purpose for a subset of rows, as a comparison.
 
+8. **Geometry unchanged in the first version** (proposed), with the differences from your description listed above left as they are: the tail top on the midline and not on the contour, no guard against a C-bend, the tip at the skeleton end. Or should one of them change before the first seeds? Each change is a new recipe version and makes the new tails differ from the ones TailCycleNet was trained on.
+9. **Pixel convention.** No decision is needed if the code settles it; it comes back to you only if the editor and the masks disagree and one has to move.
+10. **Short tails from masks that miss the tail's end.** Nothing detects this today. Proposed: measure it in the canary on reviewed rows before deciding whether a check is needed.
+
 ## Decision log
+
+- 2026-12-22: the pipeline report landed (path under "Evidence"). Confirmed: the pipeline's component centroid is the plain mean of the mask's pixel indices; the body-frame rule is as read; `derive_tail_seed` calls the same function; pipeline runs use the legacy centreline only. Added from it: the comparison with the user's description, the origin code the new recipe must set itself, the pixel convention, the silent short tail, and that TailCycleNet was trained largely on mask-derived tails. `full-pipeline-runner` spot-checked the body-frame rule, the spacing difference and the centreline call; the rest is its agent's reading.
 
 - 2026-12-21: `palette-tailcycle` agreed to one candidate writer with the source declared, on the terms now under "One writer for keypoint candidates", and supplied the confidence rule and the reading of question 7. Nothing in #599 changes until the user answers question 5. It has not read the approval or promote path; `palette-labeling` owns that.
 - 2026-12-21: `sam3-finetune` checked the inputs against its seed design: all are provided. Added from its reply: read validity from `seed_valid`; the step is a sibling of `editable_run`; the attributes to copy. Its eye-side rule uses the same geometry as the body-frame check (heading from the swim-bladder centroid to the eye midpoint), so the two should disagree only where its rule fell back to the body centroid because no swim bladder was returned, and those rows are skipped first because `swim_bladder` is invalid. Its dry run will count rows with all four components valid, rows per invalid component, and rows where the fallback was used.
