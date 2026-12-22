@@ -563,6 +563,103 @@ def _consolidate_and_validate_bout_visibility(
             )
 
 
+_CANDIDATE_EYE_ANGLE_IDENTITY_FIELDS = (
+    ("source_eye_angle_publication_owner_uuid", "atomic_publication_owner_uuid"),
+    ("source_eye_angle_method_version", "method_version"),
+)
+
+
+def _recorded_candidate_eye_angle_source(
+    attrs: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Return what a bout run recorded about a candidate eye-angle source.
+
+    ``None`` means the run does not say it read a selector-ineligible
+    eye-angle run.  The run's own record is the evidence, not the command
+    line that produced it.
+    """
+
+    refs = attrs.get("source_refs")
+    refs = refs if isinstance(refs, Mapping) else {}
+    parameters = attrs.get("parameters")
+    eye_gaze = parameters.get("eye_gaze") if isinstance(parameters, Mapping) else None
+    eye_gaze = eye_gaze if isinstance(eye_gaze, Mapping) else {}
+    candidate = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
+    if not (
+        refs.get("source_eye_angle_authority_profile") == candidate
+        or refs.get("source_eye_angle_selector_eligible") is False
+        or eye_gaze.get("eye_angle_authority_profile") == candidate
+    ):
+        return None
+    return {
+        name: refs.get(name)
+        for name in (
+            "source_eye_angle_run",
+            "source_eye_angle_path",
+            "source_eye_angle_publication_owner_uuid",
+            "source_eye_angle_method_version",
+            "source_eye_angle_publication_physical_content_sha256",
+        )
+    }
+
+
+def _require_promotable_eye_angle_source(
+    root: zarr.Group,
+    bout_attrs: Mapping[str, Any],
+    *,
+    run_name: str,
+) -> None:
+    """Refuse to promote a bout run whose eye-angle source is still a candidate.
+
+    A bout run computed from a candidate eye-angle run may be promoted only
+    once that same publication of the eye-angle run has itself become
+    selectable: complete, selector-eligible, and still carrying the owner,
+    method version and publication content digest the bout run recorded.
+    """
+
+    recorded = _recorded_candidate_eye_angle_source(bout_attrs)
+    if recorded is None:
+        return
+    refusal = (
+        f"Refusing to promote bout-kinematics run {run_name!r}: it was computed "
+        "from a selector-ineligible eye-angle run"
+    )
+    eye_path = recorded.get("source_eye_angle_path")
+    eye_run = root.get(eye_path) if isinstance(eye_path, str) and eye_path else None
+    if not isinstance(eye_run, zarr.Group):
+        raise RuntimeError(f"{refusal}, and that run is no longer present.")
+    eye_attrs = dict(eye_run.attrs)
+    if (
+        eye_attrs.get("palette_run_completion_status") != "complete"
+        or eye_attrs.get("stage_selector_eligible") is not True
+    ):
+        raise RuntimeError(
+            f"{refusal} ({recorded.get('source_eye_angle_run')!r}), which is "
+            "still not complete and selector-eligible."
+        )
+    staging = eye_attrs.get("cluster_output_staging")
+    physical_copy = staging.get("physical_copy") if isinstance(staging, Mapping) else None
+    observed = {
+        recorded_name: eye_attrs.get(attr_name)
+        for recorded_name, attr_name in _CANDIDATE_EYE_ANGLE_IDENTITY_FIELDS
+    }
+    observed["source_eye_angle_publication_physical_content_sha256"] = (
+        physical_copy.get("content_sha256")
+        if isinstance(physical_copy, Mapping)
+        else None
+    )
+    changed = sorted(
+        name
+        for name, value in observed.items()
+        if not isinstance(value, str) or value != recorded.get(name)
+    )
+    if changed:
+        raise RuntimeError(
+            f"{refusal}, and the eye-angle run now selected under that name is "
+            "not the publication it read (" + ", ".join(changed) + " differ)."
+        )
+
+
 def _named_candidate_publication_callbacks(
     *,
     source_zarr: Path,
@@ -711,7 +808,20 @@ def publish_computed_bout_kinematics_run(
     materialization_payload: Mapping[str, Any],
     copy_backend: str,
 ) -> dict[str, Any]:
-    """Publish one freshly computed local run and promote it after validation."""
+    """Publish one freshly computed local run and promote it after validation.
+
+    The computed run's own record decides whether it may be promoted: a run
+    that says it read a selector-ineligible eye-angle run is refused here,
+    whatever arguments produced it.
+    """
+
+    local_attrs = dict(open_zarr_root(plan.local_run_path, mode="r").attrs)
+    if _recorded_candidate_eye_angle_source(local_attrs) is not None:
+        raise ValueError(
+            f"Computed bout-kinematics run {plan.run_name!r} was made from a "
+            "selector-ineligible eye-angle run and cannot be promoted; compute "
+            "it with --selector-ineligible to publish a named candidate."
+        )
 
     def validate(path: Path) -> dict[str, Any]:
         return _validate_bout_run(
@@ -1029,6 +1139,11 @@ def promote_bout_kinematics_candidate(
                 raise RuntimeError(
                     "Candidate no longer matches its persisted source logical fingerprint."
                 )
+        _require_promotable_eye_angle_source(
+            open_zarr_root(source, mode="r"),
+            dict(group.attrs),
+            run_name=name,
+        )
         return logical, validation
 
     root = open_zarr_root(source, mode="r")

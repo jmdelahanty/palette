@@ -426,7 +426,23 @@ def test_writer_cli_exposes_the_eye_profile(monkeypatch: pytest.MonkeyPatch) -> 
 # Materializer
 
 
-def _fake_bout_writer_main(argv: list[str]) -> int:
+_EYE_IDENTITY = {
+    "source_eye_angle_publication_owner_uuid": "owner-uuid-1",
+    "source_eye_angle_method_version": "eye_angle_analysis.v7",
+    "source_eye_angle_publication_physical_content_sha256": "a" * 64,
+}
+_CANDIDATE_EYE_SOURCE_REFS = {
+    "source_eye_angle_run": "eye_v7",
+    "source_eye_angle_path": "analysis/eye_angle_runs/eye_v7",
+    "source_eye_angle_authority_profile": CANDIDATE,
+    "source_eye_angle_selector_eligible": False,
+    **_EYE_IDENTITY,
+}
+
+
+def _fake_bout_writer_main(
+    argv: list[str], *, extra_source_refs: dict[str, object] | None = None
+) -> int:
     output_zarr = Path(argv[argv.index("--output-zarr-path") + 1])
     run_name = argv[argv.index("--run-name") + 1]
     root = zarr.open_group(str(output_zarr), mode="w", zarr_format=3)
@@ -445,7 +461,10 @@ def _fake_bout_writer_main(argv: list[str]) -> int:
             "analysis_levels": ["movement", "heading_smoothed"],
             "default_heading_level": "heading_smoothed",
             "parameters": {"fixture": True},
-            "source_refs": {"source_swim_bout_run": "bouts_fixture"},
+            "source_refs": {
+                "source_swim_bout_run": "bouts_fixture",
+                **(extra_source_refs or {}),
+            },
             "physical_storage_layout": {"shard_policy": SHARD_POLICY_MULTI_CHUNK_CAPPED},
         }
     )
@@ -599,7 +618,9 @@ def test_compute_materializer_publishes_a_named_candidate_without_promotion(
 
     def fake_writer_main(argv: list[str]) -> int:
         seen["argv"] = list(argv)
-        return _fake_bout_writer_main(argv)
+        return _fake_bout_writer_main(
+            argv, extra_source_refs=_CANDIDATE_EYE_SOURCE_REFS
+        )
 
     monkeypatch.setattr(materializer_mod.bout_writer, "main", fake_writer_main)
     scratch = tmp_path / "compute-scratch"
@@ -697,3 +718,223 @@ def test_materializer_cli_plans_a_candidate_compute(
     out = capsys.readouterr().out
     assert '"mutates_archive": false' in out
     assert '"publication_policy": "atomic_publish_named_candidate_without_pointer_update"' in out
+
+
+# ---------------------------------------------------------------------------
+# A candidate eye-angle run must not end up behind a selected bout run
+
+
+def _add_eye_run(source: Path, *, selector_eligible: bool, **overrides: object) -> None:
+    root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    parent = root["analysis"].require_group("eye_angle_runs")
+    run = parent.require_group("eye_v7")
+    run.attrs.update(
+        {
+            "palette_run_completion_status": "complete",
+            "stage_selector_eligible": selector_eligible,
+            "atomic_publication_owner_uuid": _EYE_IDENTITY[
+                "source_eye_angle_publication_owner_uuid"
+            ],
+            "method_version": _EYE_IDENTITY["source_eye_angle_method_version"],
+            "cluster_output_staging": {
+                "physical_copy": {
+                    "content_sha256": _EYE_IDENTITY[
+                        "source_eye_angle_publication_physical_content_sha256"
+                    ]
+                }
+            },
+            **overrides,
+        }
+    )
+    zarr.consolidate_metadata(str(source))
+
+
+def _publish_candidate_bout_run(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        materializer_mod.bout_writer,
+        "main",
+        lambda argv: _fake_bout_writer_main(
+            argv, extra_source_refs=_CANDIDATE_EYE_SOURCE_REFS
+        ),
+    )
+    result = materialize_bout_kinematics_compute(
+        source,
+        scratch_root=tmp_path / "compute-scratch",
+        run_name="bout_candidate",
+        output_shard_rows=8_192,
+        writer_arguments=(
+            "--eye-angle-run",
+            "eye_v7",
+            "--eye-angle-authority-profile",
+            CANDIDATE,
+        ),
+        copy_backend="python",
+        apply=True,
+        selector_ineligible=True,
+    )
+    assert result["promoted"] is False
+
+
+def _bout_parent_state(source: Path) -> tuple[dict[str, object], list[str]]:
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    parent = root["analysis/bout_kinematics_runs"]
+    return dict(parent.attrs), sorted(parent.group_keys())
+
+
+@pytest.mark.parametrize(
+    "writer_arguments",
+    [
+        # argparse accepts any unique prefix of a writer option, so the
+        # plan-time guard cannot see this one.  The computed run's own record
+        # must stop the promotion.
+        ("--eye-angle-run", "eye_v7", "--eye-angle-authority-prof", CANDIDATE),
+        ("--eye-angle-run", "eye_v7", "--eye-angle-a", CANDIDATE),
+        (),
+    ],
+)
+def test_promoting_compute_refuses_a_run_that_records_a_candidate_eye_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    writer_arguments: tuple[str, ...],
+) -> None:
+    source = materializer_fixture._make_archive(tmp_path)
+    before = _bout_parent_state(source)
+    monkeypatch.setattr(
+        materializer_mod.bout_writer,
+        "main",
+        lambda argv: _fake_bout_writer_main(
+            argv, extra_source_refs=_CANDIDATE_EYE_SOURCE_REFS
+        ),
+    )
+
+    with pytest.raises(ValueError, match="cannot be promoted"):
+        materialize_bout_kinematics_compute(
+            source,
+            scratch_root=tmp_path / "compute-scratch",
+            run_name="bout_fresh",
+            output_shard_rows=8_192,
+            writer_arguments=writer_arguments,
+            copy_backend="python",
+            apply=True,
+        )
+
+    assert _bout_parent_state(source) == before
+
+
+def test_writer_parser_accepts_an_abbreviated_eye_profile_option() -> None:
+    """Pin the reason the plan-time argument guard is not sufficient."""
+
+    captured: dict[str, object] = {}
+
+    def fake_compute(*_args: object, **kwargs: object) -> str:
+        captured.update(kwargs)
+        return "run"
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            bout_writer_module, "compute_and_save_bout_kinematics", fake_compute
+        )
+        bout_writer_module.main(
+            ["archive.zarr", "--eye-angle-run", "eye_v7", "--eye-angle-a", CANDIDATE]
+        )
+    assert captured["eye_angle_authority_profile"] == CANDIDATE
+    assert (
+        materializer_mod._forwarded_eye_angle_authority_profile(
+            ("--eye-angle-a", CANDIDATE)
+        )
+        is None
+    )
+
+
+def test_promotion_refuses_a_bout_run_whose_eye_source_is_still_a_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = materializer_fixture._make_archive(tmp_path)
+    _publish_candidate_bout_run(source, tmp_path, monkeypatch)
+    before = _bout_parent_state(source)
+
+    with pytest.raises(RuntimeError, match="no longer present"):
+        materializer_mod.promote_bout_kinematics_candidate(
+            source, run_name="bout_candidate"
+        )
+
+    _add_eye_run(source, selector_eligible=False)
+    for apply in (False, True):
+        with pytest.raises(RuntimeError, match="still not complete and selector-eligible"):
+            materializer_mod.promote_bout_kinematics_candidate(
+                source, run_name="bout_candidate", apply=apply
+            )
+
+    assert _bout_parent_state(source) == before
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    candidate = root["analysis/bout_kinematics_runs/bout_candidate"]
+    assert candidate.attrs["stage_selector_eligible"] is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"atomic_publication_owner_uuid": "owner-uuid-2"},
+        {"method_version": "eye_angle_analysis.v6"},
+        {"cluster_output_staging": {"physical_copy": {"content_sha256": "b" * 64}}},
+        {"cluster_output_staging": {}},
+    ],
+)
+def test_promotion_refuses_when_the_selected_eye_run_is_a_different_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object]
+) -> None:
+    source = materializer_fixture._make_archive(tmp_path)
+    _publish_candidate_bout_run(source, tmp_path, monkeypatch)
+    _add_eye_run(source, selector_eligible=True, **overrides)
+
+    with pytest.raises(RuntimeError, match="not the publication it read"):
+        materializer_mod.promote_bout_kinematics_candidate(
+            source, run_name="bout_candidate", apply=True
+        )
+
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    parent = root["analysis/bout_kinematics_runs"]
+    assert parent.attrs["latest"] == "bout_source"
+    assert parent["bout_candidate"].attrs["stage_selector_eligible"] is False
+
+
+def test_promotion_is_allowed_once_the_same_eye_publication_is_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = materializer_fixture._make_archive(tmp_path)
+    _publish_candidate_bout_run(source, tmp_path, monkeypatch)
+    _add_eye_run(source, selector_eligible=True)
+
+    result = materializer_mod.promote_bout_kinematics_candidate(
+        source, run_name="bout_candidate", apply=True
+    )
+
+    assert result["status"] == "complete"
+    root = zarr.open_group(str(source), mode="r", use_consolidated=True)
+    parent = root["analysis/bout_kinematics_runs"]
+    assert parent.attrs["latest"] == "bout_candidate"
+    assert parent["bout_candidate"].attrs["stage_selector_eligible"] is True
+
+
+def test_promotion_of_a_bout_run_from_a_selected_eye_run_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = materializer_fixture._make_archive(tmp_path)
+    monkeypatch.setattr(materializer_mod.bout_writer, "main", _fake_bout_writer_main)
+    materialize_bout_kinematics_compute(
+        source,
+        scratch_root=tmp_path / "compute-scratch",
+        run_name="bout_candidate",
+        output_shard_rows=8_192,
+        copy_backend="python",
+        apply=True,
+        selector_ineligible=True,
+    )
+
+    result = materializer_mod.promote_bout_kinematics_candidate(
+        source, run_name="bout_candidate", apply=True
+    )
+
+    assert result["status"] == "complete"
