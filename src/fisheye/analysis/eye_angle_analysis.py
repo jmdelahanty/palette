@@ -363,6 +363,11 @@ EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES = frozenset(
             1,
             "55fac4469ee194b4e5a74ae93e6c795637f9306e81fac4887eb07465be4d6384",
         ),
+        (
+            "subject_v1_lr_eye_pair_connectivity_observation_local",
+            1,
+            "00f38496bb11f31ec84eb2df45781c260ef0a698459332abf12f279c5bffc345",
+        ),
     }
 )
 # Sealed refined-member digests the gate compares the quality run's binding

@@ -210,8 +210,10 @@ def publish_refined(
     run_id: str = REFINED_RUN,
     frames: np.ndarray = FRAMES,
     variant: str = "pytest.refined_source",
+    masks: np.ndarray | None = None,
 ):
-    masks, _ = _surfaces()
+    if masks is None:
+        masks, _ = _surfaces()
     metrics = derive_subject_mask_metrics(masks)
     arrays = {
         **_common(4, keys, frames),
@@ -787,21 +789,8 @@ def test_default_recipe_and_unlisted_recipes_are_refused(tmp_path, monkeypatch) 
     source, members = build_gated_v6_source(tmp_path, monkeypatch, default=True)
     with pytest.raises(ValueError, match="default recipe cannot tell a fused eye pair"):
         _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
-    # A non-raw-bound (manifest v2) run of an admitted recipe is admissible and
-    # its run validates: admitting a recipe is one allow-list entry.
-    monkeypatch.setattr(
-        eye_writer,
-        "EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES",
-        frozenset(
-            {("subject_v1_lr_observation_local", 1, _default_policy_digest("subject_v1_lr_observation_local"))}
-        ),
-    )
-    context = _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
-    record = context.mask_quality_contract["quality_run"]
-    assert record["manifest_schema_version"] in (2, 3)
-    assert record["raw_source"] is None
-    gated = run_writer(source, "eye_gated_v2", V6, *gate_args(members))
-    assert eye_writer.validate_eye_angle_persisted_contract_manifests(dict(gated.attrs)) == ()
+    # (A real non-raw-bound admitted run is covered end to end by
+    # test_end_to_end_connectivity_quality_from_the_real_driver.)
     # An admitted list without the run's recipe refuses it.
     monkeypatch.setattr(
         eye_writer,
@@ -810,8 +799,6 @@ def test_default_recipe_and_unlisted_recipes_are_refused(tmp_path, monkeypatch) 
     )
     with pytest.raises(ValueError, match="not in the admitted list"):
         _resolve(source, V6, mask_quality_run=QUALITY_RUN, mask_quality_store=members.store)
-    # The persisted run is refused once its recipe is off the code allow-list.
-    assert eye_writer.validate_eye_angle_persisted_contract_manifests(dict(gated.attrs))
 
 
 def test_selector_and_empty_names_and_v5_are_refused(tmp_path, monkeypatch) -> None:
@@ -1556,3 +1543,225 @@ def test_serial_driver_refuses_verdicts_that_differ_from_its_admission(
     monkeypatch.setattr(eye_writer, "_driver_mask_quality_chunk_digests", wrong)
     with pytest.raises(ValueError, match="differ from the verdicts the driver admitted"):
         run_writer(source, "eye_gated", V6, *gate_args(members))
+
+
+# ---------------------------------------------------------------------------
+# End to end: an existing recording, the real quality driver, the real gate.
+# Nothing on the admission path is patched (allow-list, recipe registry and
+# validators are the shipped ones).
+# ---------------------------------------------------------------------------
+
+CONNECTIVITY_ID = "subject_v1_lr_eye_pair_connectivity_observation_local"
+CONNECTIVITY_POLICY_DIGEST = (
+    "00f38496bb11f31ec84eb2df45781c260ef0a698459332abf12f279c5bffc345"
+)
+CONNECTIVITY_FLAG = 8192
+E2E_FUSED = 7  # one blob cut by a line into eye_left and eye_right (mid-chunk)
+E2E_EMPTY_LEFT = 3  # eye_left stored empty (chunk start)
+E2E_QUALITY_RUN = "quality_conn_e2e_001"
+
+
+def _e2e_masks() -> np.ndarray:
+    masks = np.zeros((ROWS, 4, H, W), dtype=np.uint8)
+    for row in range(ROWS):
+        left, right = rb._plane(rb.BLOB_A), rb._plane(rb.BLOB_B)
+        if row == E2E_FUSED:
+            left, right = rb._plane(rb.A_LEFT_HALF), rb._plane(rb.A_RIGHT_HALF)
+        elif row == E2E_EMPTY_LEFT:
+            left = np.zeros((H, W), dtype=np.uint8)
+        masks[row, rb.BODY, 1:23, 1:23] = 1
+        masks[row, rb.LEFT] = left
+        masks[row, rb.RIGHT] = right
+        masks[row, rb.BLADDER, 18:20, 10:12] = 1
+    return masks
+
+
+def build_e2e_source(tmp_path: Path, monkeypatch, method: str):
+    """An existing recording (its refined member is a real published core run,
+    in no bundle) plus a quality run made by the real driver CLI in a separate
+    store below a shadow root."""
+
+    from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+
+    source = tmp_path / "source.zarr"
+    _build_v6_base(monkeypatch, source, FRAMES)
+    refined = publish_refined(tmp_path / "upstream", masks=_e2e_masks())
+    member = source / "refined_subject_masks_runs" / REFINED_RUN
+    shutil.rmtree(member)
+    shutil.copytree(
+        refined.output_path / "refined_subject_masks_runs" / REFINED_RUN, member
+    )
+    zarr.consolidate_metadata(str(source))
+    # The v6 refined eye-assignment evidence normally comes from the
+    # production source-validation sidecar, which a bare core member lacks.
+    # This seam sits on that evidence, not on the quality gate's admission.
+    tv7.install_published_evidence_seam(monkeypatch)
+    scratch = tmp_path / "scratch_quality"
+    scratch.mkdir()
+    status = driver.main(
+        [
+            "apply",
+            "--analysis-zarr",
+            str(source),
+            "--refined-run",
+            REFINED_RUN,
+            "--quality-recipe",
+            CONNECTIVITY_ID,
+            "--output-run",
+            E2E_QUALITY_RUN,
+            "--output-root",
+            str(tmp_path / "shadow"),
+            "--scratch-root",
+            str(scratch),
+            "--json",
+        ]
+    )
+    assert status == 0
+    store = tmp_path / "shadow" / f"{E2E_QUALITY_RUN}.zarr"
+    if method == V7:
+        original = tv7._publish_refined_run
+        real = zarr.open_group(str(member), mode="r", use_consolidated=False)
+        real_arrays = {name: np.asarray(real[name][...]) for name in _NARROW}
+        real_manifest = copy.deepcopy(dict(real.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE]))
+
+        def publish_then_restore(root, refined_run, **kwargs):
+            original(root, refined_run, **kwargs)
+            group = root[f"refined_subject_masks_runs/{refined_run}"]
+            for name, values in real_arrays.items():
+                if name in group:
+                    del group[name]
+                group.create_array(name, data=values)
+            group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = real_manifest
+
+        monkeypatch.setattr(tv7, "_publish_refined_run", publish_then_restore)
+        root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+        tv7.write_eye_geometry_run(root, rows=ROWS)
+    seal_bundle_binding(source, refined.manifest)
+    return source, store
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_end_to_end_connectivity_quality_from_the_real_driver(
+    tmp_path, monkeypatch, method
+) -> None:
+    source, store = build_e2e_source(tmp_path, monkeypatch, method)
+    quality = zarr.open_group(
+        str(store / "subject_mask_quality_runs" / E2E_QUALITY_RUN),
+        mode="r",
+        use_consolidated=False,
+    )
+    flags = np.asarray(quality["observation_quality_flags"][:]).astype(np.uint16)
+    usable = np.asarray(quality["proposed_component_usable"][:], dtype=bool)
+    assert flags[E2E_FUSED] & CONNECTIVITY_FLAG
+    assert not usable[E2E_FUSED, 1] and not usable[E2E_FUSED, 2]
+    # The one-eye-empty row is not flagged by the connectivity rule ...
+    assert not flags[E2E_EMPTY_LEFT] & CONNECTIVITY_FLAG
+    # ... but the existing (base) flags of the same recipe propose the empty
+    # eye unusable (missing component), so the per-eye gate does act there.
+    assert not usable[E2E_EMPTY_LEFT, 1] and usable[E2E_EMPTY_LEFT, 2]
+    others = [row for row in range(ROWS) if row not in (E2E_FUSED, E2E_EMPTY_LEFT)]
+    assert usable[others][:, [1, 2]].all()
+
+    store_before = _file_digests(store)
+    zarr.consolidate_metadata(str(source))
+    recording_before = _file_digests(source)
+    gate = ("--mask-quality-run", E2E_QUALITY_RUN, "--mask-quality-store", str(store))
+    plain = run_writer(source, "eye_plain", method)
+    gated = run_writer(source, "eye_gated", method, *gate)
+    g, p = _decoded(gated), _decoded(plain)
+    reasons = g["roi_qa/reason_codes"].astype(np.uint16)
+
+    # Fused row: every mask-derived family of both eyes NaN, both bits set.
+    assert reasons[E2E_FUSED] & LEFT_BIT and reasons[E2E_FUSED] & RIGHT_BIT
+    assert p["roi_qa/valid_frame"][E2E_FUSED] and not g["roi_qa/valid_frame"][E2E_FUSED]
+    for base in (*LEFT_CHANNELS, *RIGHT_CHANNELS, *TWO_EYE_CHANNELS):
+        for variant in ("", "_smoothed", "_median"):
+            for table in ("roi_angles", "frame_angles"):
+                key = f"{table}/{base}{variant}"
+                if key in g:
+                    assert np.isnan(g[key][E2E_FUSED]), key
+    for name in CENTROID_CHANNELS:
+        np.testing.assert_array_equal(g[f"roi_angles/{name}"], p[f"roi_angles/{name}"])
+    # One-eye-empty row: only the base-flagged left eye is gated.
+    assert reasons[E2E_EMPTY_LEFT] & LEFT_BIT and not reasons[E2E_EMPTY_LEFT] & RIGHT_BIT
+    for name in RIGHT_CHANNELS:
+        np.testing.assert_array_equal(
+            g[f"roi_angles/{name}"][E2E_EMPTY_LEFT], p[f"roi_angles/{name}"][E2E_EMPTY_LEFT]
+        )
+    for name in LEFT_CHANNELS + TWO_EYE_CHANNELS:
+        assert np.isnan(g[f"roi_angles/{name}"][E2E_EMPTY_LEFT]), name
+    # Every other row: base channels identical to the ungated run.
+    keep = np.asarray([row in others for row in range(ROWS)])
+    for key, values in p.items():
+        name = key.split("/", 1)[1]
+        if not key.startswith(("roi_angles/", "roi_qa/", "roi_vectors/")) or any(
+            token in name for token in ("_smoothed", "_delta", "_speed", "_accel", "_median")
+        ):
+            continue
+        np.testing.assert_array_equal(g[key][keep], values[keep], err_msg=key)
+
+    attrs = dict(gated.attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    block = attrs["eye_angle_source_contracts"]["mask_quality"]
+    assert block["admitted_recipe"] == [CONNECTIVITY_ID, 1, CONNECTIVITY_POLICY_DIGEST]
+    record = block["quality_run"]
+    assert (record["profile_id"], record["profile_version"], record["policy_digest"]) == (
+        CONNECTIVITY_ID,
+        1,
+        CONNECTIVITY_POLICY_DIGEST,
+    )
+    assert record["raw_source"] is None and record["manifest_schema_version"] == 2
+    assert record["quality_store"] == str(store.resolve())
+    gate_block = attrs["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    assert gate_block["recipe"] == {
+        "profile_id": CONNECTIVITY_ID,
+        "profile_version": 1,
+        "policy_digest": CONNECTIVITY_POLICY_DIGEST,
+    }
+    assert gate_block["gated_row_counts"] == {
+        "eye_left": 2,
+        "eye_right": 1,
+        "either_eye": 2,
+        "both_eyes": 1,
+    }
+    assert attrs["stage_selector_eligible"] is False
+
+    # The materializer, plan then apply, with the same separate store.
+    result = tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch_m",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=E2E_QUALITY_RUN,
+        mask_quality_store=str(store),
+        copy_backend="python",
+        apply=True,
+        check_capacity=False,
+        **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert result["status"] == "complete"
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    materialized = root["analysis/eye_angle_runs/eye_gated_m"]
+    assert materialized.attrs["stage_selector_eligible"] is False
+    m_out = _decoded(materialized)
+    for name, values in g.items():
+        np.testing.assert_array_equal(m_out[name], values, err_msg=name)
+    assert (
+        materialized.attrs["eye_angle_source_contracts"]["mask_quality"] == block
+    )
+
+    # The quality store is untouched; the recording only gained the new runs.
+    assert _file_digests(store) == store_before
+    recording_after = _file_digests(source)
+    rewritten = {"zarr.json", "analysis/zarr.json", "analysis/eye_angle_runs/zarr.json"}
+    for path, digest in recording_before.items():
+        if path not in rewritten:
+            assert recording_after.get(path) == digest, path
+    for path in set(recording_after) - set(recording_before):
+        assert path.startswith("analysis/eye_angle_runs/"), path
+
+    # The persisted run is refused once its recipe is off the code allow-list
+    # (patched only after the run, never on its admission path).
+    monkeypatch.setattr(eye_writer, "EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES", frozenset())
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs)
