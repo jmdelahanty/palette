@@ -94,9 +94,7 @@ from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
-from . import identity as registry_identity, run_inventory, training_set_counts
-from . import promptable_mask_models
-from .promptable_mask_models import TASK_TYPE as PROMPTABLE_MASK_TASK_TYPE
+from . import identity as registry_identity, promptable_mask_models, run_inventory, training_set_counts
 from .stimulus_protocol_storage import (
     RECORDING_STIMULUS_RUN_INSERT_SQL,
     RECORDING_STIMULUS_RUN_SEMANTIC_COLUMNS,
@@ -330,11 +328,8 @@ def _normalize_task_type(value: Any) -> Optional[str]:
         "subject_masks": "subject_masks",
         "subjectmasks": "subject_masks",
         "segmentation": "subject_masks",
-        # Promptable mask models (fisheye.registry.promptable_mask_models) are
-        # their own task type and never an alias of the U-Net subject_masks.
-        PROMPTABLE_MASK_TASK_TYPE: PROMPTABLE_MASK_TASK_TYPE,
     }
-    return alias.get(norm)
+    return alias.get(norm) or (norm if norm == promptable_mask_models.TASK_TYPE else None)
 
 
 def _infer_task_type_from_text(value: Any) -> Optional[str]:
@@ -350,12 +345,8 @@ def _infer_task_type_from_text(value: Any) -> Optional[str]:
         return "pose"
     if norm.startswith("eye_mask_") or "eye_mask" in norm or "eyemask" in norm:
         return "eye_masks"
-    # Before the subject_mask substring below: a promptable model's name or
-    # path must never be read as a U-Net subject_masks model.
-    if PROMPTABLE_MASK_TASK_TYPE in norm:
-        return PROMPTABLE_MASK_TASK_TYPE
     if norm.startswith("subject_mask_") or "subject_mask" in norm or "subjectmask" in norm:
-        return "subject_masks"
+        return promptable_mask_models.TASK_TYPE if promptable_mask_models.TASK_TYPE in norm else "subject_masks"
     return None
 
 
@@ -1955,8 +1946,7 @@ class Registry(
                 tm.input_shape_source,
                 tm.input_shape_status
             FROM training_models tm
-            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id
-            WHERE COALESCE(tm.task_type, tr.task_type, '') <> 'subject_masks_promptable';
+            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id WHERE COALESCE(tm.task_type, tr.task_type, '') <> 'subject_masks_promptable';
             """).fetchall()
         for row in rows:
             final_payload = _json_loads(row["final_metrics_json"])
@@ -2269,8 +2259,7 @@ class Registry(
                 tm.task_type AS model_task_type,
                 tr.task_type AS run_task_type
             FROM training_models tm
-            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id
-            WHERE COALESCE(tm.task_type, tr.task_type, '') <> 'subject_masks_promptable';
+            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id WHERE COALESCE(tm.task_type, tr.task_type, '') <> 'subject_masks_promptable';
             """).fetchall()
         for row in rows:
             final_metrics = _json_loads(row["final_metrics_json"]) or {}
@@ -6882,9 +6871,7 @@ class Registry(
             model_path=model_path,
             invocation=invocation,
         )
-        self._refuse_generic_promptable_mask_write(
-            run_id=run_id, task_type=inferred_task_type, writer="record_training_run"
-        )
+        promptable_mask_models.refuse_generic_write(self.conn, run_id, inferred_task_type, "record_training_run")
         payload = {
             "run_id": run_id,
             "set_id": set_id,
@@ -6932,8 +6919,7 @@ class Registry(
                 status=excluded.status,
                 final_metrics_json=excluded.final_metrics_json,
                 invocation_json=excluded.invocation_json,
-                created_utc=excluded.created_utc
-            WHERE training_runs.task_type IS NOT 'subject_masks_promptable';
+                created_utc=excluded.created_utc WHERE training_runs.task_type IS NOT 'subject_masks_promptable';
             """,
             payload,
         )
@@ -7586,9 +7572,7 @@ class Registry(
                 model_path=model_path,
             )
         )
-        self._refuse_generic_promptable_mask_write(
-            run_id=run_id, task_type=resolved_task_type, writer="record_training_model"
-        )
+        promptable_mask_models.refuse_generic_write(self.conn, run_id, resolved_task_type, "record_training_model")
         metadata_payload = _training_model_discovery_metadata(
             task_type=resolved_task_type,
             final_metrics=final_metrics,
@@ -7696,55 +7680,11 @@ class Registry(
                 input_shape_status=excluded.input_shape_status,
                 final_metrics_json=excluded.final_metrics_json,
                 metadata_json=excluded.metadata_json,
-                created_utc=excluded.created_utc
-            WHERE training_models.task_type IS NOT 'subject_masks_promptable';
+                created_utc=excluded.created_utc WHERE training_models.task_type IS NOT 'subject_masks_promptable';
             """,
             payload,
         )
         self.conn.commit()
-
-    def _refuse_generic_promptable_mask_write(
-        self, *, run_id: str, task_type: Optional[str], writer: str
-    ) -> None:
-        """The generic training writers never write or overwrite a promptable mask model.
-
-        ``fisheye.registry.promptable_mask_models.register_promptable_mask_model``
-        is the only path that inserts that task type, and a registered model is
-        changed only by its promotion.
-        """
-
-        if task_type == PROMPTABLE_MASK_TASK_TYPE:
-            raise promptable_mask_models.PromptableMaskModelError(
-                f"{writer} does not write {PROMPTABLE_MASK_TASK_TYPE!r} models; use "
-                "fisheye.registry.promptable_mask_models.register_promptable_mask_model"
-            )
-        for table in ("training_runs", "training_models"):
-            row = self.conn.execute(
-                f"SELECT task_type FROM {table} WHERE run_id = ?;", (str(run_id),)
-            ).fetchone()
-            if row is not None and row["task_type"] == PROMPTABLE_MASK_TASK_TYPE:
-                raise promptable_mask_models.PromptableMaskModelError(
-                    f"{writer} refuses run {run_id!r}: it is a registered "
-                    f"{PROMPTABLE_MASK_TASK_TYPE!r} model in {table}, which does not change"
-                )
-
-    def register_promptable_mask_model(
-        self,
-        document: Mapping[str, Any],
-        *,
-        manifest_path: Optional[Path] = None,
-        manifest_sha256: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Plan and write one promptable mask model registration atomically.
-
-        See ``fisheye.registry.promptable_mask_models``; any refusal leaves
-        the registry unchanged.
-        """
-
-        plan = promptable_mask_models.plan_registration(
-            self.conn, document, manifest_path=manifest_path, manifest_sha256=manifest_sha256
-        )
-        return promptable_mask_models.register_promptable_mask_model(self.conn, plan)
 
     # Backward-compatible alias while callers migrate to the new name.
     def record_detection_model(

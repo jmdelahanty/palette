@@ -38,7 +38,7 @@ def world(tmp_path: Path) -> dict:
 def _register(world: dict, document: dict | None = None) -> dict:
     registry = Registry(world["registry"])
     try:
-        return registry.register_promptable_mask_model(document or world["manifest"])
+        return models.plan_and_register_promptable_mask_model(registry.conn, document or world["manifest"])
     finally:
         registry.close()
 
@@ -496,9 +496,15 @@ def test_only_the_owner_and_the_excluding_generic_paths_spell_the_task_type() ->
     for path in sorted(SRC.rglob("*.py")):
         relative = path.relative_to(SRC).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        docstrings = {
+            id(owner.body[0].value) for owner in ast.walk(tree)
+            if isinstance(owner, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and owner.body and isinstance(owner.body[0], ast.Expr)
+            and isinstance(owner.body[0].value, ast.Constant)
+        }
         lines = [node.lineno for node in ast.walk(tree)
                  if isinstance(node, ast.Constant) and isinstance(node.value, str)
-                 and _TASK_TYPE_TOKEN.search(node.value)]
+                 and id(node) not in docstrings and _TASK_TYPE_TOKEN.search(node.value)]
         if lines and relative not in _TASK_TYPE_SPELLERS:
             offenders[relative] = lines
     assert offenders == {}

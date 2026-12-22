@@ -10,8 +10,9 @@ never written by the generic training paths:
   task type. In one transaction it writes ``training_runs``, then one
   ``training_run_inputs`` row per input, then ``training_models``, checks what
   it wrote, and commits only if every check holds; any failure leaves nothing.
-  ``Registry.record_training_run``, ``Registry.record_training_model`` and
-  ``maintenance._backfill_model_tables`` refuse or skip the task type.
+  ``Registry.record_training_run`` and ``Registry.record_training_model``
+  refuse it (:func:`refuse_generic_write`) and
+  ``maintenance._backfill_model_tables`` skips it.
 - A registered model does not change. The only change is
   :func:`promote_promptable_mask_model`: status ``awaiting_promotion`` to
   ``success``, refused unless every training input is a present, registered
@@ -753,6 +754,14 @@ def register_promptable_mask_model(conn: sqlite3.Connection, plan: RegistrationP
             "training_run_inputs": len(plan.input_rows)}
 
 
+def plan_and_register_promptable_mask_model(
+    conn: sqlite3.Connection, document: Mapping[str, Any], **plan_options: Any
+) -> dict[str, Any]:
+    """:func:`plan_registration` then :func:`register_promptable_mask_model` on one connection."""
+
+    return register_promptable_mask_model(conn, plan_registration(conn, document, **plan_options))
+
+
 def promote_promptable_mask_model(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
     """Move a registered model from ``awaiting_promotion`` to ``success``; nothing else changes."""
 
@@ -790,6 +799,28 @@ def promote_promptable_mask_model(conn: sqlite3.Connection, run_id: str) -> dict
         conn.rollback()
         raise
     return {"promoted": run_id, "status": STATUS_SUCCESS}
+
+
+# --------------------------------------------------------------------------
+# the generic writers' refusal
+
+
+def refuse_generic_write(conn: sqlite3.Connection, run_id: str, task_type: Optional[str], writer: str) -> None:
+    """Refuse a generic training writer (``record_training_run``/``_model``) for this task type.
+
+    They never write it, and never overwrite a run id already registered as
+    one: :func:`register_promptable_mask_model` is the only path that inserts
+    the task type, and a registered model changes only by its promotion.
+    """
+
+    if task_type == TASK_TYPE:
+        _fail(f"{writer} does not write {TASK_TYPE!r} models; use "
+              "fisheye.registry.promptable_mask_models.register_promptable_mask_model")
+    for table in ("training_runs", "training_models"):
+        row = conn.execute(f"SELECT task_type FROM {table} WHERE run_id = ?", (str(run_id),)).fetchone()
+        if row is not None and row[0] == TASK_TYPE:
+            _fail(f"{writer} refuses run {run_id!r}: it is a registered {TASK_TYPE!r} model in "
+                  f"{table}, which does not change")
 
 
 # --------------------------------------------------------------------------
@@ -892,8 +923,10 @@ __all__ = [
     "get_promptable_mask_model",
     "parse_registration_manifest",
     "per_recording_store",
+    "plan_and_register_promptable_mask_model",
     "plan_registration",
     "promote_promptable_mask_model",
+    "refuse_generic_write",
     "register_promptable_mask_model",
     "resolve_unattended_promptable_mask_model",
     "sha256_file",

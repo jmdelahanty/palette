@@ -40,7 +40,7 @@ def world(tmp_path: Path) -> dict:
         {"roi_height": sfx.SIZE, "roi_width": sfx.SIZE, "pixel_contract": mfx.CONTRACT}]
     registry = Registry(world["registry"])
     try:
-        registry.register_promptable_mask_model(world["manifest"])
+        models.plan_and_register_promptable_mask_model(registry.conn, world["manifest"])
     finally:
         registry.close()
     world["campaign"] = tmp_path / "campaign"
