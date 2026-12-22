@@ -684,8 +684,20 @@ def test_gated_v7_direct_run(tmp_path, monkeypatch, backend) -> None:
     ]
 
 
+_COPY_BACKENDS = [
+    "python",
+    pytest.param(
+        "rsync",
+        marks=pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync is not on PATH"),
+    ),
+]
+
+
+@pytest.mark.parametrize("copy_backend", _COPY_BACKENDS)
 @pytest.mark.parametrize("method", [V6, V7])
-def test_gated_materializer_with_in_archive_quality_run(tmp_path, monkeypatch, method) -> None:
+def test_gated_materializer_with_in_archive_quality_run(
+    tmp_path, monkeypatch, method, copy_backend
+) -> None:
     builder = build_gated_v6_source if method == V6 else build_gated_v7_source
     source, members = builder(tmp_path, monkeypatch)
     geometry = {"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}
@@ -721,7 +733,7 @@ def test_gated_materializer_with_in_archive_quality_run(tmp_path, monkeypatch, m
         eye_angle_method_version=method,
         mask_quality_run=QUALITY_RUN,
         **geometry,
-        copy_backend="python",
+        copy_backend=copy_backend,
         apply=True,
         check_capacity=False,
         **tmv6._MATERIALIZE_ARGS,
@@ -1103,7 +1115,14 @@ def _file_digests(root: Path) -> dict[str, str]:
     }
 
 
-def _materialize(source: Path, tmp_path: Path, method: str, members: Members, **extra):
+def _materialize(
+    source: Path,
+    tmp_path: Path,
+    method: str,
+    members: Members,
+    copy_backend: str = "python",
+    **extra,
+):
     return tm._apply_receipt_bound_eye_angles(
         source,
         scratch_root=tmp_path / "scratch_m",
@@ -1111,7 +1130,7 @@ def _materialize(source: Path, tmp_path: Path, method: str, members: Members, **
         eye_angle_method_version=method,
         mask_quality_run=QUALITY_RUN,
         mask_quality_store=members.store,
-        copy_backend="python",
+        copy_backend=copy_backend,
         apply=True,
         check_capacity=False,
         **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
@@ -1120,8 +1139,11 @@ def _materialize(source: Path, tmp_path: Path, method: str, members: Members, **
     )
 
 
+@pytest.mark.parametrize("copy_backend", _COPY_BACKENDS)
 @pytest.mark.parametrize("method", [V6, V7])
-def test_gated_materializer_with_separate_quality_store(tmp_path, monkeypatch, method) -> None:
+def test_gated_materializer_with_separate_quality_store(
+    tmp_path, monkeypatch, method, copy_backend
+) -> None:
     builder = build_gated_v6_source if method == V6 else build_gated_v7_source
     source, members = builder(tmp_path, monkeypatch)
     zarr.consolidate_metadata(str(source))
@@ -1161,8 +1183,11 @@ def test_gated_materializer_with_separate_quality_store(tmp_path, monkeypatch, m
         with pytest.raises(ValueError):
             mod.EyeAngleMaterializationPlan.from_json(broken)
 
-    result = _materialize(source, tmp_path, method, members)
+    result = _materialize(source, tmp_path, method, members, copy_backend=copy_backend)
     assert result["status"] == "complete"
+    assert result["staging"]["copy_backend"] == copy_backend
+    assert result["staging"]["inventory"]["valid"] is True
+    assert result["staging"]["inventory"]["mtime_mismatches"] == []
     root = zarr.open_group(str(source), mode="r", use_consolidated=False)
     parent = root["analysis/eye_angle_runs"]
     materialized = parent["eye_gated_m"]
@@ -1765,3 +1790,90 @@ def test_end_to_end_connectivity_quality_from_the_real_driver(
     # (patched only after the run, never on its admission path).
     monkeypatch.setattr(eye_writer, "EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES", frozenset())
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs)
+
+
+@pytest.mark.parametrize("copy_backend", _COPY_BACKENDS)
+@pytest.mark.parametrize("in_recording", [False, True])
+def test_staging_copies_the_quality_run_exactly(
+    tmp_path, monkeypatch, copy_backend, in_recording
+) -> None:
+    """Staging alone (the ungated rsync test's pattern): every staged file,
+    from the recording and from the quality store, has the planned size and
+    mtime, the staged metadata digests equal the plan's, and the staged
+    verdicts equal the sealed receipt."""
+
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    store_kwargs = {} if in_recording else {"mask_quality_store": members.store}
+    if in_recording:
+        copy_quality_into(source, members.quality)
+    zarr.consolidate_metadata(str(source))
+    store_before = _file_digests(Path(members.store))
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch",
+        run_name="eye_gated_m",
+        eye_angle_method_version=V6,
+        mask_quality_run=QUALITY_RUN,
+        **store_kwargs,
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    staging = mod.stage_eye_angle_sources(plan, copy_backend=copy_backend, check_capacity=False)
+    assert staging["status"] == "complete"
+    assert staging["copy_backend"] == copy_backend
+    assert staging["inventory"]["valid"] is True
+    assert staging["inventory"]["mtime_mismatches"] == []
+    assert staging["source_revision_audit"]["status"] == "current"
+    if in_recording:
+        assert plan.mask_quality_physical_files == ()
+        staged_quality = [
+            item for item in plan.physical_files
+            if item.relative_path.startswith("subject_mask_quality_runs/")
+        ]
+        assert staged_quality
+    else:
+        assert plan.mask_quality_physical_files
+        quality_inventory = mod._validate_file_inventory(
+            plan.staged_zarr, plan.mask_quality_physical_files
+        )
+        assert quality_inventory["valid"] is True
+        assert quality_inventory["mtime_mismatches"] == []
+        assert mod._metadata_content_digest(
+            plan.staged_zarr, plan.mask_quality_physical_files
+        ) == plan.mask_quality_metadata_sha256
+        # Only the planned files were copied from the store: no store root,
+        # no other quality arrays.
+        staged_family = {
+            path.relative_to(plan.staged_zarr).as_posix()
+            for path in (plan.staged_zarr / "subject_mask_quality_runs").rglob("*")
+            if path.is_file()
+        }
+        assert staged_family == {
+            item.relative_path for item in plan.mask_quality_physical_files
+        }
+    # The staged verdicts are the receipt-bound worker input.
+    staged = eye_writer._resolve_eye_angle_inputs(
+        zarr.open_group(str(plan.staged_zarr), mode="r", use_consolidated=False),
+        subject_shape_run="shape_1",
+        refined_subject_run=None,
+        keypoint_run="kp_raw_1",
+        method_version=V6,
+        mask_quality_run=QUALITY_RUN,
+        _staged_subject_shape_authority=(
+            eye_writer._staged_subject_shape_authority_from_input_receipt(
+                plan.staged_input_integrity_receipt
+            )
+        ),
+        _staged_keypoint_authority=eye_writer._staged_keypoint_authority_from_input_receipt(
+            plan.staged_input_integrity_receipt
+        ),
+        _staged_mask_quality_record=(
+            eye_writer._staged_mask_quality_record_from_input_receipt(
+                plan.staged_input_integrity_receipt
+            )
+        ),
+        _verify_staged_payload=False,
+    )
+    eye_writer._validate_staged_eye_angle_input_integrity_receipt(
+        staged, plan.staged_input_integrity_receipt, verify_payload=True
+    )
+    assert _file_digests(Path(members.store)) == store_before
