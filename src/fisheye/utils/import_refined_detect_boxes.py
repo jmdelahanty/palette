@@ -207,8 +207,13 @@ def read_box_table(path: str | Path) -> dict[str, Any]:
     }
 
 
-def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
-    """Check the table against a published base. Writes nothing."""
+def require_candidate_training_base(root: Any, *, boxes_are: str = "imported") -> dict[str, Any]:
+    """The facts a box candidate needs from a published, unaccepted base, or refuse.
+
+    Shared by the tools that add a candidate ``refined_detect_runs`` entry to a
+    base. Returns the recording identity, the stored frame count, the camera
+    frame size (height, width) and the source frame of every stored frame.
+    """
 
     publication = root.attrs.get("sampled_training_base_publication")
     if (
@@ -223,7 +228,7 @@ def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
     if root.attrs.get("stage_selector_eligible") is not False:
         raise ValueError(
             "The archive is not a selector-ineligible training candidate; boxes "
-            "are imported only before review is accepted."
+            f"are {boxes_are} only before review is accepted."
         )
     raw = root.get("raw_video")
     if raw is None or any(
@@ -233,12 +238,6 @@ def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
             "The archive is missing raw_video/images_full, images_ds or "
             "original_frame_indices."
         )
-    recording_identity = resolve_recording_identity(root.attrs)
-    if table["recording_id"] != recording_identity:
-        raise ValueError(
-            f"The box table is for recording {table['recording_id']!r} but the "
-            f"archive is {recording_identity!r}."
-        )
     frame_count = int(raw["images_full"].shape[0])
     frame_hw = [int(value) for value in raw["images_full"].shape[1:3]]
     declared = raw.attrs.get("original_resolution")
@@ -247,18 +246,39 @@ def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
             "raw_video/images_full and raw_video original_resolution disagree on "
             "the camera frame size."
         )
-    if table["source_frame_shape_hw"] != frame_hw:
-        raise ValueError(
-            f"The box table is normalised to a {table['source_frame_shape_hw'][0]}x"
-            f"{table['source_frame_shape_hw'][1]} frame (height x width) but the "
-            f"archive's camera frame is {frame_hw[0]}x{frame_hw[1]}."
-        )
     source_frames = np.asarray(raw["original_frame_indices"][:], dtype=np.int64)
     if source_frames.shape[0] != frame_count or np.any(np.diff(source_frames) <= 0):
         raise ValueError(
             "raw_video/original_frame_indices is not one increasing source frame "
             "per stored frame."
         )
+    return {
+        "recording_id": resolve_recording_identity(root.attrs),
+        "frames": frame_count,
+        "source_frame_shape_hw": frame_hw,
+        "source_frames": source_frames,
+    }
+
+
+def plan_import(root: Any, table: dict[str, Any]) -> dict[str, Any]:
+    """Check the table against a published base. Writes nothing."""
+
+    base = require_candidate_training_base(root)
+    recording_identity = base["recording_id"]
+    if table["recording_id"] != recording_identity:
+        raise ValueError(
+            f"The box table is for recording {table['recording_id']!r} but the "
+            f"archive is {recording_identity!r}."
+        )
+    frame_count = base["frames"]
+    frame_hw = base["source_frame_shape_hw"]
+    if table["source_frame_shape_hw"] != frame_hw:
+        raise ValueError(
+            f"The box table is normalised to a {table['source_frame_shape_hw'][0]}x"
+            f"{table['source_frame_shape_hw'][1]} frame (height x width) but the "
+            f"archive's camera frame is {frame_hw[0]}x{frame_hw[1]}."
+        )
+    source_frames = base["source_frames"]
     wanted = table["source_frame_indices"]
     rows = np.searchsorted(source_frames, wanted)
     found = (rows < frame_count) & (

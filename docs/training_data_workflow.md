@@ -644,6 +644,50 @@ reviewer to cite; it is not a review. Training export still needs the run
 reviewed in the labeling web app and accepted with
 `accept_detect_review --selector-ineligible-candidate`.
 
+### Boxes centred on a reviewed keypoint
+
+The rig centres its crop on the detector's box, and a detector learns where to
+put the box from its training boxes. To train a detector that centres the fish
+on one anatomical point, seed boxes centred on that point from labels the
+store already holds:
+
+```bash
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$TRAINING_ZARR" --keypoints-run <approved refined keypoint run> \
+  --anchor swim_bladder --run-name refined_swim_bladder_boxes_YYYYMMDD
+```
+
+It is a dry run unless `--apply` is given. Everything comes from the store:
+
+- **The anchor** is the named point of an approved refined keypoint run
+  (`keypoint_review_status` approved for training). Only labels a person
+  approved are used; a model's predictions are not.
+- **Where the point is in the camera frame** comes from the crop run those
+  keypoints were labelled on (`roi_coordinates_full` plus the point's position
+  in the crop). The crop must be stored at camera scale.
+- **Which boxes exist** comes from the accepted box review that crop run was
+  cut from. Each accepted box gets one new box, in the same row order.
+- **The size** of every new box is the median width and height of the accepted
+  boxes. A box that would cross the frame edge is cut at the edge, and the
+  report counts those.
+
+The command refuses unless every accepted box has a reviewed keypoint row with
+the anchor placed, so no frame loses its box: a frame without a box would be
+read as a frame without a fish.
+
+The result is a new `refined_detect_runs/<run>` written by the curation
+writer, with reason `keypoint_anchor_box_unreviewed` and a
+`source_keypoint_anchor` record (the keypoint run and its review status, the
+crop run, the accepted box review, the size and edge rules). As for an
+imported box table, **the boxes are unreviewed candidates**: the run is
+selector-ineligible, has no review status, and changes nothing about the
+accepted review or the crops cut from it. Training export still needs the new
+run reviewed in the labeling web app and accepted with
+`accept_detect_review --selector-ineligible-candidate`.
+
+The archive must be a published sampled training base that is still a
+selector-ineligible candidate, as for `import_refined_detect_boxes`.
+
 ### Detection boxes vs acquisition crop-video review
 
 Do not treat acquisition crop-video review readiness as detection-box review
