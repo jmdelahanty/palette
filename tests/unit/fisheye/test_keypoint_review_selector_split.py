@@ -160,8 +160,9 @@ def _crop_only_session(reviewed_archive):  # noqa: F811
 
 @pytest.mark.parametrize("state", ["approved", "needs_review", "rejected", "pending"])
 def test_crop_only_run_is_reviewable_for_training(
-    reviewed_archive, no_authority, state  # noqa: F811
+    reviewed_archive, no_authority, state, tmp_path, monkeypatch  # noqa: F811
 ):
+    monkeypatch.setenv("PALETTE_REGISTRY_PATH", str(tmp_path / "no_registry.sqlite"))
     session, root = _crop_only_session(reviewed_archive)
     result = mod.apply_review_status(session, state=state, reviewer="r")
     status = result["review_status"]
@@ -171,9 +172,10 @@ def test_crop_only_run_is_reviewable_for_training(
         "attempted": False,
         "reason": "unanchored_run_review_only",
     }
+    # No registry knows this zarr, so there is no quality row to refresh.
     assert result["registry_sync"] == {
         "synced": False,
-        "reason": "unanchored_run_not_synced",
+        "reason": "status_context_unavailable",
     }
     reopened = zarr.open_group(str(session.zarr_path), mode="r", use_consolidated=False)
     stored = reopened[f"refined_keypoints_runs/{session.refined_run}"].attrs
@@ -181,6 +183,71 @@ def test_crop_only_run_is_reviewable_for_training(
     parent_attrs = reopened["refined_keypoints_runs"].attrs
     assert "authoritative_run" not in parent_attrs
     assert KEYPOINT_REVIEW_STATUS_LATEST_ATTR not in parent_attrs
+
+
+def test_crop_only_review_refreshes_its_registry_quality_row_only(
+    reviewed_archive, no_authority, tmp_path, monkeypatch  # noqa: F811
+):
+    """The registry learns the run's review; the recording's step does not move."""
+
+    from fisheye.registry.db import Registry
+    from fisheye.registry.keypoint_quality_skeleton import (
+        query_keypoint_quality_by_skeleton,
+    )
+
+    registry_path = tmp_path / "registry.sqlite"
+    monkeypatch.setenv("PALETTE_REGISTRY_PATH", str(registry_path))
+    session, _root = _crop_only_session(reviewed_archive)
+    zarr_path = Path(str(session.zarr_path))
+    registry = Registry(registry_path)
+    try:
+        registry.register_from_root(
+            zarr.open_group(str(zarr_path), mode="r", use_consolidated=False), zarr_path
+        )
+        dataset_id = registry.conn.execute("SELECT dataset_id FROM datasets;").fetchone()[0]
+        before = {
+            row["refined_run"]: row
+            for row in query_keypoint_quality_by_skeleton(registry.conn)
+        }
+        # The mask-tail run names its source as a seed run and is still listed.
+        assert before[session.refined_run]["review_state"] is None
+        assert before[session.refined_run]["source_keypoint_run"] == str(
+            session.refined.attrs["source_seed_run"]
+        )
+        assert before[session.refined_run]["skeleton_id"] == str(
+            session.refined.attrs["skeleton_id"]
+        )
+        steps_before = registry.conn.execute(
+            "SELECT step_name, run_name, status FROM recording_step_status ORDER BY 1, 2;"
+        ).fetchall()
+        steps_before = [tuple(row) for row in steps_before]
+    finally:
+        registry.close()
+
+    result = mod.apply_review_status(session, state="approved", reviewer="r")
+    assert result["registry_sync"] == {
+        "synced": True,
+        "scope": "keypoint_quality_only",
+        "dataset_id": dataset_id,
+        "keypoint_quality_rows": len(before),
+    }
+
+    registry = Registry(registry_path)
+    try:
+        approved = query_keypoint_quality_by_skeleton(
+            registry.conn,
+            skeleton_id=str(session.refined.attrs["skeleton_id"]),
+            review_state="approved",
+            review_intended_use="training",
+        )
+        assert [row["refined_run"] for row in approved] == [session.refined_run]
+        assert approved[0]["review_reviewer"] == "r"
+        steps_after = registry.conn.execute(
+            "SELECT step_name, run_name, status FROM recording_step_status ORDER BY 1, 2;"
+        ).fetchall()
+        assert [tuple(row) for row in steps_after] == steps_before
+    finally:
+        registry.close()
 
 
 def test_crop_only_run_refuses_full_recording_use(reviewed_archive, no_authority):  # noqa: F811

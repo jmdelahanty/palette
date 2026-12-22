@@ -213,9 +213,14 @@ Status, 2026-12-22:
   `keypoint_quality_current`.
 - `aggregate_keypoint_training_data_card` reads the by-skeleton view and, when
   the manifest row states a `skeleton_id`, ranks only the runs of that skeleton.
+- Mask-tail runs (source named as `source_seed_run`) are listed in
+  `keypoint_quality`, with no keypoint method. `keypoint_quality_current`
+  therefore shows one of them per dataset under the no-method partition.
 - Readers left on `keypoint_quality_current` on purpose:
   - `review_keypoints_batch`: opens the registry without migrating it, so it
-    cannot rely on the new view, and `--pose-schema` already scans every run;
+    cannot rely on the new view, and `--pose-schema` already scans every run.
+    Run with neither `--pose-schema` nor `--refined-run`, it takes the most
+    recently reviewed current run per dataset, which can be a mask-tail run;
   - `repair_keypoint_training_refined_run_ties`: it skips a run whose
     `source_keypoints_run` does not match the row, which is every mask-tail run;
   - `batch_migrate_training_crop_pixel_contract`: it only asks whether the
