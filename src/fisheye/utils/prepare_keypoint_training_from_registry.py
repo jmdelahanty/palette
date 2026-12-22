@@ -19,7 +19,12 @@ import zarr
 
 from fisheye.pose.schema import resolve_ordered_skeleton_edges_from_attrs
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.registry.keypoint_quality_skeleton import (
+    keep_one_skeleton_per_dataset,
+    query_keypoint_quality_by_skeleton,
+)
 from fisheye.shared.keypoint_review_state import KEYPOINT_REVIEW_STATES
+from fisheye.shared.pose_schema import resolve_skeleton_identity_from_attrs
 from fisheye.shared.training_leakage_groups import resolve_training_leakage_group
 from fisheye.shared.type_conversions import normalize_attr as _shared_decode_attr
 from fisheye.training.config import PoseConfig
@@ -938,7 +943,16 @@ def _resolve_refined_keypoint_quality(
     source_keypoint_run: str,
     *,
     zarr_path: Optional[Path] = None,
+    skeleton_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Newest refined run of ``source_keypoint_run``.
+
+    With ``skeleton_id`` (the skeleton a registry quality row records), only
+    refined runs of that skeleton are considered: one source run can be
+    refined into several skeletons, and the newest run of another skeleton
+    does not make this skeleton's row stale.
+    """
+
     refined_parent = _resolve_refined_parent(root)
     if refined_parent is None:
         return {}
@@ -952,6 +966,12 @@ def _resolve_refined_keypoint_quality(
             or run_group.attrs.get("source_keypoint_run")
         )
         if source_run != source_keypoint_run:
+            continue
+        if (
+            skeleton_id is not None
+            and resolve_skeleton_identity_from_attrs(dict(run_group.attrs)).skeleton_id
+            != skeleton_id
+        ):
             continue
         ts = _parse_ts(
             run_group.attrs.get("created_utc") or run_group.attrs.get("timestamp_utc")
@@ -1081,6 +1101,21 @@ def _resolve_reviewed_keypoint_run(
         "keypoint_review_status": review_status,
         "keypoint_review_status_divergence": str(review_sources.get("divergence")),
     }
+
+
+def _ambiguous_skeleton_message(
+    ambiguous: Mapping[str, Sequence[Optional[str]]],
+) -> str:
+    lines = [
+        f"{len(ambiguous)} dataset(s) have current keypoint runs of more than one "
+        "skeleton that pass the quality filters. Pass --skeleton-id to choose one:"
+    ]
+    for dataset_id, skeletons in sorted(ambiguous.items())[:20]:
+        names = ", ".join(sorted(skeleton or "missing" for skeleton in skeletons))
+        lines.append(f"  - {dataset_id}: {names}")
+    if len(ambiguous) > 20:
+        lines.append(f"  ... {len(ambiguous) - 20} more dataset(s) omitted.")
+    return "\n".join(lines)
 
 
 def _build_query_filter_payload(
@@ -1257,7 +1292,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         type=str,
         help=(
             "Require the effective annotation source to resolve to this skeleton_id "
-            "(for example pose_skel_traditional_v2)."
+            "(for example pose_skel_traditional_v2). With a review or usable-rate "
+            "filter, the registry quality row is also taken from this skeleton's "
+            "current run; it is required when a dataset has runs of more than one "
+            "skeleton that pass the filters."
         ),
     )
     parser.add_argument(
@@ -1436,21 +1474,45 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         ):
             strict_method = selector_method_hint
 
-        selected_quality_rows = registry.query_keypoint_quality_current(
-            dataset_ids=dataset_ids_all,
-            keypoint_method=strict_method,
-            review_state=args.require_review_state,
-            review_intended_use=args.require_review_intended_use,
-            min_usable_keypoints_rate=args.min_usable_keypoints_rate,
+        # One current run per (dataset, method, skeleton). A dataset can hold
+        # runs of several skeletons under one method; the skeleton is chosen
+        # by --skeleton-id, never by which run is newest.
+        selected_quality_rows, ambiguous_skeletons = keep_one_skeleton_per_dataset(
+            query_keypoint_quality_by_skeleton(
+                registry.conn,
+                current_only=True,
+                dataset_ids=dataset_ids_all,
+                keypoint_method=strict_method,
+                review_state=args.require_review_state,
+                review_intended_use=args.require_review_intended_use,
+                min_usable_keypoints_rate=args.min_usable_keypoints_rate,
+            ),
+            skeleton_id=args.skeleton_id,
         )
+        if ambiguous_skeletons:
+            registry.close()
+            raise SystemExit(_ambiguous_skeleton_message(ambiguous_skeletons))
         selected_quality_rows_by_dataset = {
             str(row["dataset_id"]): dict(row)
             for row in selected_quality_rows
             if row["dataset_id"]
         }
 
-        all_quality_rows = registry.query_keypoint_quality_current(
-            dataset_ids=dataset_ids_all
+        # The rows below only explain why a dataset was left out.
+        unfiltered_quality_rows = query_keypoint_quality_by_skeleton(
+            registry.conn, current_only=True, dataset_ids=dataset_ids_all
+        )
+        recorded_skeletons_by_dataset: Dict[str, List[str]] = {}
+        for quality_row in unfiltered_quality_rows:
+            recorded_skeletons_by_dataset.setdefault(
+                str(quality_row["dataset_id"]), []
+            ).append(_decode_attr(quality_row["skeleton_id"]) or "missing")
+        all_quality_rows = (
+            keep_one_skeleton_per_dataset(
+                unfiltered_quality_rows, skeleton_id=args.skeleton_id
+            )[0]
+            if args.skeleton_id is not None
+            else unfiltered_quality_rows
         )
         all_quality_by_dataset: Dict[str, List[Mapping[str, Any]]] = {}
         for quality_row in all_quality_rows:
@@ -1458,10 +1520,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             all_quality_by_dataset.setdefault(dataset_id, []).append(dict(quality_row))
         method_quality_by_dataset: Dict[str, List[Mapping[str, Any]]] = {}
         if strict_method is not None:
-            method_rows = registry.query_keypoint_quality_current(
-                dataset_ids=dataset_ids_all,
-                keypoint_method=strict_method,
-            )
+            method_rows = [
+                row
+                for row in all_quality_rows
+                if _decode_attr(row["keypoint_method"]) == strict_method
+            ]
             for quality_row in method_rows:
                 dataset_id = str(quality_row["dataset_id"])
                 method_quality_by_dataset.setdefault(dataset_id, []).append(
@@ -1477,11 +1540,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             zarr_path = str(row["zarr_path"])
             candidate_rows = all_quality_by_dataset.get(dataset_id, [])
             if not candidate_rows:
+                recorded = sorted(set(recorded_skeletons_by_dataset.get(dataset_id, [])))
                 quality_exclusions.append(
                     {
                         "dataset_id": dataset_id,
                         "zarr_path": zarr_path,
-                        "reason": "missing_quality_row",
+                        "reason": (
+                            f"skeleton_id_mismatch:{','.join(recorded)}!={args.skeleton_id}"
+                            if recorded
+                            else "missing_quality_row"
+                        ),
                     }
                 )
                 continue
@@ -1836,6 +1904,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             root,
             keypoint_run_resolved,
             zarr_path=zarr_path,
+            skeleton_id=(
+                _decode_attr(quality_row.get("skeleton_id"))
+                if quality_row is not None
+                else None
+            ),
         )
 
         if kp_group is not None:

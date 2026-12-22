@@ -14,6 +14,7 @@ import zarr
 from fisheye.registry.db import Registry
 from fisheye.registry.keypoint_quality_skeleton import (
     BY_SKELETON_VIEW,
+    keep_one_skeleton_per_dataset,
     query_keypoint_quality_by_skeleton,
 )
 from fisheye.registry.maintenance import _backfill_keypoint_quality
@@ -195,5 +196,55 @@ def test_backfill_without_refresh_fills_skeletons_for_a_new_dataset(tmp_path: Pa
         rows = {row["refined_run"]: (row["skeleton_id"], row["keypoint_count"])
                 for row in query_keypoint_quality_by_skeleton(registry.conn)}
         assert rows["refined_five"] == (FIVE, 5) and rows["refined_ten"] == (TEN, 10)
+    finally:
+        registry.close()
+
+
+def test_keep_one_skeleton_per_dataset_never_guesses() -> None:
+    def row(dataset_id: str, skeleton_id: str | None, run: str) -> dict:
+        return {"dataset_id": dataset_id, "skeleton_id": skeleton_id, "refined_run": run}
+
+    rows = [
+        row("both", FIVE, "both_five"),
+        row("both", TEN, "both_ten"),
+        row("only_five", FIVE, "five_a"),
+        row("only_five", FIVE, "five_b"),
+        row("unfilled", None, "unfilled_run"),
+        row("mixed", None, "mixed_plain"),
+        row("mixed", TEN, "mixed_ten"),
+    ]
+
+    def runs(kept: list[dict]) -> list[str]:
+        return [item["refined_run"] for item in kept]
+
+    kept, ambiguous = keep_one_skeleton_per_dataset(rows, skeleton_id=None)
+    assert runs(kept) == ["five_a", "five_b", "unfilled_run"]
+    assert ambiguous == {"both": [FIVE, TEN], "mixed": [None, TEN]}
+
+    kept, ambiguous = keep_one_skeleton_per_dataset(rows, skeleton_id=TEN)
+    # A dataset with no row of the skeleton keeps only rows that record none.
+    assert runs(kept) == ["both_ten", "unfilled_run", "mixed_ten"]
+    assert ambiguous == {}
+
+    kept, _ = keep_one_skeleton_per_dataset(rows, skeleton_id=FIVE)
+    assert runs(kept) == ["both_five", "five_a", "five_b", "unfilled_run", "mixed_plain"]
+
+
+def test_current_rows_filter_on_usable_rate_and_order_by_method(tmp_path: Path) -> None:
+    registry, _path = _registered(tmp_path)
+    try:
+        registry.conn.execute(
+            "UPDATE keypoint_quality SET usable_keypoints_rate = 0.5 WHERE refined_run = 'refined_ten';"
+        )
+        registry.conn.execute(
+            "UPDATE keypoint_quality SET usable_keypoints_rate = NULL WHERE refined_run = 'refined_plain';"
+        )
+        registry.conn.commit()
+        current = query_keypoint_quality_by_skeleton(
+            registry.conn, current_only=True, min_usable_keypoints_rate=0.7
+        )
+        assert [row["refined_run"] for row in current] == ["refined_five"]
+        ordered = query_keypoint_quality_by_skeleton(registry.conn, current_only=True)
+        assert [row["skeleton_id"] for row in ordered] == [None, FIVE, TEN]
     finally:
         registry.close()
