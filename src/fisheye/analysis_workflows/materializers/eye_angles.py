@@ -4252,14 +4252,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "selector-eligible like v5, except that a run from a subject-shape "
             "candidate stays selector-ineligible and never moves latest. "
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} is v6 with ellipses from "
-            "--eye-geometry-run; its runs are always selector-ineligible."
+            "--eye-geometry-run (moment-equivalent ellipses from weighted second "
+            "moments, not fitted); its runs are always selector-ineligible."
         ),
     )
     parser.add_argument(
         "--eye-geometry-run",
         help=(
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only (required there): the "
-            "exact analysis/eye_geometry_runs/<run> supplying the ellipses."
+            "exact analysis/eye_geometry_runs/<run> supplying the moment-equivalent "
+            "ellipses (weighted second moments, not fitted)."
         ),
     )
     parser.add_argument(

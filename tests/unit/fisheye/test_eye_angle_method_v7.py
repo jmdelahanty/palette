@@ -39,7 +39,9 @@ from fisheye.shared import eye_geometry_source as egs
 from fisheye.shared.eye_geometry_run_contract import (
     DECODE_BACKEND_CALLER_ARRAYS,
     EYE_GEOMETRY_COMPONENT_ORDER,
+    EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
+    EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT,
     UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
     build_coordinates_binding,
     build_eye_geometry_execution_record,
@@ -68,6 +70,7 @@ from fisheye.shared.zarr.subject_mask_core_publication import (
 from tests.unit.fisheye import test_eye_angle_materializer as tm
 from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 from tests.unit.fisheye.eye_geometry_run_fixture import (
+    PRE_RELEASE_ELLIPSE_DESCRIPTOR,
     _synthetic_eye_rows,
     restamp_record,
     write_fixture_mask_rows,
@@ -421,8 +424,15 @@ def test_v7_plan_seals_eye_geometry_authority_contract_and_receipt_v3(
     assert contract["candidate_status"] == "pixels_verified_candidate"
     assert contract["selector_eligible"] is False
     assert contract["ellipse_descriptor"] == live_authority["ellipse_descriptor"]
+    assert contract["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
     assert contract["source_authority"] == live_authority
     assert "4 * sqrt(eigenvalue)" in contract["ellipse_axis_definition"]
+    assert contract["ellipse_axis_definition"].startswith("moment-equivalent ellipse, not fitted")
+    assert contract["subject_shape_shared_layout_fields"] == sorted(
+        EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT
+    )
+    for component in contract["components"]:
+        assert component["ellipse_source_contract"]["ellipse_descriptor"] == EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
     assert contract["circularity_gate"]["threshold"] == 0.95
     admission = contract["admission"]
     assert admission["refined_run_path"] == f"refined_subject_masks_runs/{REFINED_RUN}"
@@ -471,6 +481,10 @@ def test_v7_algorithm_contract_restates_the_ellipse_estimator(tmp_path, monkeypa
     ellipse = v7["ellipse_input"]
     assert "cv2.fitEllipse" not in ellipse["parameter_normalization"]
     assert "4 * sqrt(eigenvalue)" in ellipse["parameter_normalization"]
+    assert ellipse["ellipse_kind"] == "moment_equivalent_not_fitted"
+    assert "not fitted" in ellipse["estimator"]
+    assert "not the eye's extent" in ellipse["axis_length_definition"]
+    assert "ellipse_kind" not in v6["ellipse_input"]
     assert ellipse["circularity_threshold"] == v6["ellipse_input"]["circularity_threshold"] == 0.95
     assert "not retuned" in ellipse["circularity_gate_statement"]
     assert ellipse["component_sources"] == context.ellipse_source_contract["components"]
@@ -907,6 +921,58 @@ def test_subject_shape_authorities_cannot_stand_in_for_the_eye_geometry_run(
             eye_writer._canonical_staged_input_integrity_receipt(forged)
 
 
+def test_v7_admission_requires_the_exact_eye_geometry_descriptor(tmp_path, monkeypatch) -> None:
+    """Admission compares the sealed descriptor with the eye-geometry one exactly
+    and refuses a pre-release one by name (staged and direct)."""
+
+    import dataclasses
+
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    live = egs.resolve_eye_geometry_run_ellipse_source(_open(source), eye_geometry_run=GEOMETRY_RUN)
+
+    def admit(descriptor):
+        authority = {**live.source_authority, "ellipse_descriptor": descriptor}
+        return eye_writer._admit_v7_ellipse_source(
+            eye_geometry=None,
+            body_frame_supplier={},
+            ellipse_source=dataclasses.replace(live, source_authority=authority),
+            row_count=ROWS,
+        )
+
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor.*must be re-made"):
+        admit(dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR))
+    with pytest.raises(ValueError, match="not the eye-geometry moment-equivalent descriptor"):
+        admit({**EYE_GEOMETRY_ELLIPSE_DESCRIPTOR, "ellipse_kind": "fitted_to_outline"})
+    with pytest.raises(ValueError, match="not the eye-geometry moment-equivalent descriptor"):
+        admit({**EYE_GEOMETRY_ELLIPSE_DESCRIPTOR, "profile_id": "roi_local_px.top_left_y_down.v1"})
+
+    # A staged authority sealed from a pre-release run (descriptor and
+    # component attrs) is refused by name before any array is compared.
+    plan = _plan(source, tmp_path)
+    mod.stage_eye_angle_sources(plan, copy_backend="python", check_capacity=False)
+    authority = plan.staged_input_integrity_receipt["eye_geometry_run_authority"]
+    old_components = {
+        name: {**attrs, "ellipse_descriptor": dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR)}
+        for name, attrs in authority["component_attrs"].items()
+    }
+    old = _resign(
+        {
+            **authority,
+            "ellipse_descriptor": dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR),
+            "component_attrs": old_components,
+        }
+    )
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor"):
+        egs.resolve_eye_geometry_run_ellipse_source(
+            _open(plan.staged_zarr),
+            eye_geometry_run=GEOMETRY_RUN,
+            _staged_eye_geometry_run_authority=old,
+        )
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor"):
+        egs.validate_live_eye_geometry_run_authority(_open(source), old)
+
+
 def test_tampered_eye_geometry_authority_is_refused(tmp_path, monkeypatch) -> None:
     source = tmp_path / "source.zarr"
     build_v7_source(monkeypatch, source)
@@ -1242,6 +1308,35 @@ def test_v6_flat_source_attrs_still_name_the_subject_shape_run(tmp_path, monkeyp
         assert {name: refs[name] for name in expected} == expected
         with pytest.raises(ValueError, match="Only eye_angle_analysis.v7"):
             eye_writer.v7_ellipse_eye_geometry_run_from_attrs(attrs)
+
+
+def test_v7_eye_angle_run_sealed_from_a_pre_release_eye_geometry_run_is_refused(
+    tmp_path, monkeypatch
+) -> None:
+    """Readers of a v7 run's flat attrs (runtime verifier, cohort export,
+    overlays) refuse one whose sealed ellipse source carries the pre-release
+    eye-geometry descriptor."""
+
+    source = _materialize_v7(tmp_path, monkeypatch)
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    assert eye_writer.v7_ellipse_eye_geometry_run_from_attrs(attrs) == GEOMETRY_RUN
+    contracts = attrs["eye_angle_source_contracts"]
+    old = {
+        **attrs,
+        "eye_angle_source_contracts": {
+            **contracts,
+            "ellipse_source": {
+                **contracts["ellipse_source"],
+                "ellipse_descriptor": dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR),
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="pre-release eye-geometry descriptor.*re-make"):
+        eye_writer.v7_ellipse_eye_geometry_run_from_attrs(old)
+    _rewrite_run_attrs(source, "eye_v7", {"eye_angle_source_contracts": old["eye_angle_source_contracts"]})
+    refused = _verify_v7(source)
+    assert refused.available is False
+    assert "pre-release eye-geometry descriptor" in (refused.reason or "")
 
 
 def _rewrite_run_attrs(source: Path, run_name: str, updates: dict[str, Any]) -> None:

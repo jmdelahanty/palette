@@ -97,6 +97,10 @@ from tests.unit.fisheye import test_eye_angle_materializer as tm
 from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 from tests.unit.fisheye import test_eye_angle_method_v7 as tv7
 from tests.unit.fisheye.eye_geometry_synthetic_frames import SyntheticLumaFrameReader, write_synthetic_video
+from tests.unit.fisheye.eye_geometry_run_fixture import (
+    PRE_RELEASE_ELLIPSE_DESCRIPTOR,
+    pre_release_descriptor_writer,
+)
 from tests.unit.fisheye.test_eye_geometry_pixel_source import (
     CROP,
     _reseal_flat_cache,
@@ -965,3 +969,65 @@ def test_verify_pixels_serves_every_row_and_writes_only_its_report(tmp_path: Pat
     assert result["scopes"][0]["matches"] is False
     assert "EyeGeometryPixelDigestMismatchError" in result["scopes"][0]["error"]
     assert producer.main(["verify-pixels", str(source), "--subject-mask-bundle-id", "b", "--json"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Runs written with the pre-release ellipse descriptor
+# ---------------------------------------------------------------------------
+
+PRE_RELEASE = "pre-release eye-geometry descriptor"
+
+
+def test_pre_release_descriptor_run_is_refused_at_validate_import_and_v7(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A run written by the pre-release code (descriptor saying "full axis
+    lengths" with no moment/not-fitted statement) is refused everywhere with a
+    message naming the cause; there is no compatibility reading."""
+
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    with pre_release_descriptor_writer(monkeypatch):
+        _produce(source, out_root, source_root)
+    run = out_root[eye_geometry_run_path(RUN_NAME)]
+    identity = dict(run.attrs)["eye_geometry_scientific_identity"]
+    assert identity["coordinates"]["ellipse_descriptor"] == PRE_RELEASE_ELLIPSE_DESCRIPTOR
+
+    # validate (function and command line, standalone mode).
+    issues = producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME)
+    assert [issue.code for issue in issues] == [contract.EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE]
+    assert PRE_RELEASE in issues[0].message and "must be re-made" in issues[0].message
+    capsys.readouterr()
+    assert producer.main(["validate", str(source), "--run-name", RUN_NAME, "--output-zarr", str(output), "--json"]) == 1
+    assert PRE_RELEASE in capsys.readouterr().out
+
+    # import (dry description and apply): refused, the recording untouched.
+    before = _archive_state(source)
+    for call in (
+        lambda: producer.plan_eye_geometry_run_import(source, standalone_zarr_path=output, run_name=RUN_NAME),
+        lambda: _import(source, output),
+    ):
+        with pytest.raises(producer.EyeGeometryImportError, match=PRE_RELEASE):
+            call()
+    assert _archive_state(source) == before
+
+    # A pre-release run already imported (by the pre-release code) and a v7
+    # plan sealed then: v7 plan and apply both refuse it.
+    with pre_release_descriptor_writer(monkeypatch):
+        assert _import(source, output)["status"] == "imported"
+        sealed_plan = _plan_v7(source, tmp_path, run_name="eye_v7_old")
+        sealed_receipt = mod.build_eye_angle_materialization_admission_receipt(sealed_plan)
+    capsys.readouterr()
+    assert producer.main(["validate", str(source), "--run-name", RUN_NAME, "--json"]) == 1
+    assert PRE_RELEASE in capsys.readouterr().out
+    with pytest.raises(ValueError, match=PRE_RELEASE):
+        _plan_v7(source, tmp_path, run_name="eye_v7_new")
+    with pytest.raises(ValueError, match=PRE_RELEASE):
+        mod.apply_eye_angle_materialization_plan(
+            sealed_receipt, copy_backend="python", check_capacity=False
+        )
+    parent = zarr.open_group(str(source), mode="r", use_consolidated=False).get("analysis/eye_angle_runs")
+    assert parent is None or "eye_v7_old" not in parent and "eye_v7_new" not in parent

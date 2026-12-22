@@ -13,6 +13,7 @@ synthetic.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
@@ -85,6 +86,41 @@ def restamp_record(node: Any, attr: str, record: Mapping[str, Any]) -> None:
 
 def reseal_manifest(fixture: EyeGeometryRunFixture) -> str:
     return stamp_eye_geometry_run_manifest(fixture.run)
+
+
+# The descriptor the pre-release writer (commit 88d4e6df and earlier) stored,
+# written out literally so these tests do not depend on the contract's copy.
+PRE_RELEASE_ELLIPSE_DESCRIPTOR = {
+    "geometry_type": "ellipse_cxcy_wh_angle",
+    "components": ["center_x", "center_y", "width", "height", "angle"],
+    "units": ["px", "px", "px", "px", "deg"],
+    "pixel_convention": "continuous",
+    "profile_id": "source_camera_image_px.top_left_y_down.v1",
+    "width_height_semantics": "full_axis_lengths_major_then_minor",
+    "angle_semantics": "major_axis_degrees_0_to_180_y_down",
+}
+
+
+@contextmanager
+def pre_release_descriptor_writer(monkeypatch: Any):
+    """Inside the block the contract's writer behaves as the pre-release one.
+
+    It stores ``PRE_RELEASE_ELLIPSE_DESCRIPTOR`` wherever the descriptor is
+    written (scientific identity coordinates, component attrs, authority) and,
+    like the pre-release code, has no pre-release refusal; eye angles v7
+    admits such a run as the pre-release v7 did.  Leaving the block
+    restores the current contract, which must refuse what was written.
+    """
+
+    from fisheye.analysis import eye_angle_analysis
+    from fisheye.shared import eye_geometry_run_contract as contract
+
+    with monkeypatch.context() as patch:
+        # The contract and eye angles v7 (which imports the names) alike.
+        for module in (contract, eye_angle_analysis):
+            patch.setattr(module, "EYE_GEOMETRY_ELLIPSE_DESCRIPTOR", dict(PRE_RELEASE_ELLIPSE_DESCRIPTOR))
+            patch.setattr(module, "EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR", {"never": "matches"})
+        yield
 
 
 def _synthetic_eye_rows(row_count: int, component: str) -> dict[str, np.ndarray]:
