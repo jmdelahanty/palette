@@ -24,6 +24,10 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_V1_LR_QUALITY_PROFILE_ID,
     SubjectV1LrObservationQualityPolicy,
 )
+from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
+    SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID,
+    SubjectV1LrEyePairConnectivityQualityPolicy,
+)
 from fisheye.shared.zarr.subject_mask_quality_raw_agreement import (
     RAW_EYES_UNION_FOREGROUND_INPUT,
     SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID,
@@ -36,6 +40,7 @@ from fisheye.shared.zarr.subject_mask_quality_raw_source import (
     require_raw_source_row_identity,
 )
 from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    default_subject_mask_quality_recipe,
     require_persisted_quality_recipe,
     subject_mask_quality_recipe_for_policy,
     subject_mask_quality_recipe_raw_channel,
@@ -292,7 +297,11 @@ def quality_source_from_manifest(
 
 def quality_policy_from_manifest(
     value: Mapping[str, Any],
-) -> SubjectV1LrObservationQualityPolicy | SubjectV1LrRawAgreementQualityPolicy:
+) -> (
+    SubjectV1LrObservationQualityPolicy
+    | SubjectV1LrRawAgreementQualityPolicy
+    | SubjectV1LrEyePairConnectivityQualityPolicy
+):
     """Parse one persisted quality policy, dispatching on its exact family."""
 
     if (
@@ -300,6 +309,12 @@ def quality_policy_from_manifest(
         and value.get("policy_id") == SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_PROFILE_ID
     ):
         return raw_agreement_quality_policy_from_manifest(value)
+    if (
+        isinstance(value, Mapping)
+        and value.get("policy_id")
+        == SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID
+    ):
+        return eye_pair_connectivity_quality_policy_from_manifest(value)
     return _subject_v1_lr_quality_policy_from_manifest(value)
 
 
@@ -401,6 +416,43 @@ def raw_agreement_quality_policy_from_manifest(
     if dict(value) != policy.as_manifest():
         raise ValueError(
             "Subject-mask raw-agreement quality policy differs from its builder."
+        )
+    return policy
+
+
+def eye_pair_connectivity_quality_policy_from_manifest(
+    value: Mapping[str, Any],
+) -> SubjectV1LrEyePairConnectivityQualityPolicy:
+    """Rebuild a persisted eye-pair connectivity policy and require exact bytes."""
+
+    expected = set(SubjectV1LrEyePairConnectivityQualityPolicy().as_manifest())
+    if not isinstance(value, Mapping) or set(value) != expected:
+        raise ValueError(
+            "Subject-mask eye-pair connectivity quality policy has an unexpected "
+            "field set."
+        )
+    if (
+        value.get("schema_id") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_ID
+        or value.get("schema_version") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION
+        or value.get("policy_id")
+        != SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID
+    ):
+        raise ValueError(
+            "Subject-mask eye-pair connectivity quality policy identity mismatch."
+        )
+    base_value = value.get("base_policy")
+    if not isinstance(base_value, Mapping):
+        raise ValueError(
+            "Subject-mask eye-pair connectivity base policy must be an object."
+        )
+    policy = SubjectV1LrEyePairConnectivityQualityPolicy(
+        base_policy=_subject_v1_lr_quality_policy_from_manifest(base_value),
+        policy_version=value.get("schema_version"),
+    )
+    if dict(value) != policy.as_manifest():
+        raise ValueError(
+            "Subject-mask eye-pair connectivity quality policy differs from its "
+            "builder."
         )
     return policy
 
@@ -1215,6 +1267,18 @@ def subject_mask_quality_assembly_raw_binding_errors(
     return errors
 
 
+def _is_non_default_recipe_policy(policy: Any) -> bool:
+    """Whether a parsed policy belongs to a registered non-default recipe."""
+
+    if policy is None:
+        return False
+    try:
+        recipe = subject_mask_quality_recipe_for_policy(policy)
+    except ValueError:
+        return False
+    return recipe is not default_subject_mask_quality_recipe()
+
+
 def subject_mask_quality_assembly_policy_errors(
     assembly: Mapping[str, Any],
     *,
@@ -1222,8 +1286,8 @@ def subject_mask_quality_assembly_policy_errors(
 ) -> list[str]:
     """Require an adopted assembly's quality policy to be the run's policy.
 
-    Applied to raw-bound (raw-agreement recipe) runs only; the existing
-    recipe's adoption path is unchanged.
+    Applied to runs of every non-default recipe (raw-bound or not); the
+    default recipe's adoption path is unchanged.
     """
 
     payload = assembly.get("payload") if isinstance(assembly, Mapping) else None
@@ -1453,7 +1517,7 @@ def validate_subject_mask_quality_run_manifest(
                         assembly, raw_bound=raw_bound, raw_source=raw_source
                     )
                 )
-                if raw_bound:
+                if raw_bound or _is_non_default_recipe_policy(policy):
                     errors.extend(
                         subject_mask_quality_assembly_policy_errors(
                             assembly, policy=policy
@@ -1750,6 +1814,7 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION",
     "build_subject_mask_quality_run_manifest",
     "component_registry_from_manifest",
+    "eye_pair_connectivity_quality_policy_from_manifest",
     "quality_policy_from_manifest",
     "quality_profile_from_manifest",
     "raw_agreement_quality_policy_from_manifest",

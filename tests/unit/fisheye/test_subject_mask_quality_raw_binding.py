@@ -323,6 +323,7 @@ def test_default_versions_and_recipe_names_are_unchanged() -> None:
     assert SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION == 5
     assert subject_mask_quality_recipe_names() == (
         "subject_v1_lr_observation_local",
+        "subject_v1_lr_eye_pair_connectivity_observation_local",
         RAW_ID,
     )
 
@@ -1573,11 +1574,14 @@ def test_clipped_planner_renders_the_recipe_only_when_selected(
         assert _recipe_args(command) == [RAW_ID]
 
     # Naming the default recipe explicitly renders nothing: same plan bytes.
+    # The downstream golden is pinned without the default package cleanup job
+    # (see planner_fingerprints in test_eye_assignment_method_planners).
     explicit_default = _clipped_plan_with_recipe(
         tmp_path / "default",
         monkeypatch,
         "subject_v1_lr_observation_local",
         workflow_scope=scope,
+        **({} if scope == "full" else {"cleanup_nrs_after_success": False}),
     )
     assert "subject_mask_quality_recipe" not in explicit_default.to_json()
     assert _normalized(explicit_default.to_json(), tmp_path / "default") == (
