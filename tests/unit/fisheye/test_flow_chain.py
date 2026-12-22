@@ -699,6 +699,284 @@ def test_node_run_needs_a_command():
     assert flow.main(["node-run", "--"]) == 65
 
 
+
+# --- a step with its own Python environment -------------------------------------------
+
+
+def _env_definition() -> dict:
+    """The toy chain with "make" run under another interpreter."""
+
+    document = copy.deepcopy(DEFINITION)
+    document["task_keys"] += ["env_python", "env_identity", "env_identity_sha256", "env_clone"]
+    document["steps"][0]["argv"] = ["tools/infer.py", "--out", "{task.made_path}",
+                                    "--scratch", "{node_scratch}"]
+    document["steps"][0]["environment"] = {
+        "kind": "pinned_env_dir",
+        "python": "env_python",
+        "identity_file": "env_identity",
+        "identity_sha256": "env_identity_sha256",
+        "pythonpath": ["env_clone"],
+    }
+    return document
+
+
+def _env_on_disk(tmp_path: Path) -> dict:
+    """A pinned environment folder: identity file, interpreter, one source clone."""
+
+    root = tmp_path / "envs" / "model-abc"
+    (root / "env" / "bin").mkdir(parents=True)
+    (root / "clone").mkdir()
+    python = root / "env" / "bin" / "python"
+    python.write_text("#!/bin/sh\n")
+    python.chmod(0o755)
+    identity = root / "IDENTITY.json"
+    identity.write_text('{"commit": "f6e51f5"}\n')
+    return {
+        "env_python": str(python),
+        "env_identity": str(identity),
+        "env_identity_sha256": _digest(identity.read_text()),
+        "env_clone": str(root / "clone"),
+    }
+
+
+def _env_config(tmp_path: Path):
+    return _config(tmp_path, definition=_env_definition())
+
+
+def _write_env_task(tmp_path: Path, stem: str, env: dict) -> dict:
+    """A sealed task whose values include the environment's paths and digest."""
+
+    task = flow.seal_task("toy", stem, {**_values(tmp_path, stem), **env})
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(exist_ok=True)
+    (tasks / f"{stem}.json").write_text(json.dumps(task))
+    (tmp_path / "stores" / stem).mkdir(parents=True, exist_ok=True)
+    return task
+
+
+def test_an_environment_block_names_sealed_task_keys_only():
+    step = flow.parse_definition(_env_definition()).step("make")
+    assert step.environment.python == "env_python"
+    assert step.environment.pythonpath == ("env_clone",)
+    # A chain without the block is read exactly as before.
+    plain = flow.parse_definition(DEFINITION)
+    assert plain.step("make").environment is None
+    assert plain.sha256 == flow._canonical_sha256(DEFINITION)
+
+
+def _env_changed(path, value):
+    document = _env_definition()
+    target = document["steps"][0]["environment"]
+    for key in path[:-1]:
+        target = target[key]
+    if value is None:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    return document
+
+
+@pytest.mark.parametrize("document, message", [
+    (_env_changed(["kind"], "apptainer_image"), "no other kind is implemented"),
+    (_env_changed(["kind"], None), "'kind' must be"),
+    (_env_changed(["python"], "/usr/bin/python3"), "'python' must name a declared task key"),
+    (_env_changed(["identity_sha256"], None), "'identity_sha256' must name a declared task key"),
+    (_env_changed(["pythonpath"], ["{HOME}"]), "'pythonpath' must name a declared task key"),
+    (_env_changed(["pythonpath"], "env_clone"), "must be a list of task keys"),
+    (_env_changed(["shell"], "bash"), "unknown keys"),
+])
+def test_environment_block_refusals(document, message):
+    with pytest.raises(FlowConfigError, match=re.escape(message)):
+        flow.parse_definition(document)
+
+
+def test_a_step_with_its_own_environment_passes_it_to_node_run_and_records_it(tmp_path):
+    config = _env_config(tmp_path)
+    env = _env_on_disk(tmp_path)
+    task = _write_env_task(tmp_path, REC, env)
+    values = task["values"]
+    code, submitted = _step(config, tmp_path, "make", publish=_publisher(values["made_path"], "made"))
+
+    assert code == 0 and len(submitted) == 1
+    attempt = config.step_dir(REC, "make") / "attempt-1"
+    recorded = json.loads((attempt / "submission.json").read_text())
+    assert recorded["argv"] == [
+        "-m", "fisheye.flow.chain", "node-run",
+        "--python", env["env_python"],
+        "--identity-file", env["env_identity"],
+        "--identity-sha256", env["env_identity_sha256"],
+        "--pythonpath", env["env_clone"],
+        "--",
+        "tools/infer.py", "--out", values["made_path"], "--scratch", "{node_scratch}",
+    ]
+    sentinel = json.loads(config.sentinel_path(REC, "make").read_text())
+    assert sentinel["environment"] == {
+        "kind": "pinned_env_dir",
+        "python": env["env_python"],
+        "identity_file": env["env_identity"],
+        "identity_sha256": env["env_identity_sha256"],
+        "pythonpath": [env["env_clone"]],
+    }
+
+
+def test_a_step_without_an_environment_records_none(tmp_path, config):
+    task = _write_task(tmp_path, REC)
+    _step(config, tmp_path, "make", publish=_publisher(task["values"]["made_path"], "made"))
+    assert "environment" not in json.loads(config.sentinel_path(REC, "make").read_text())
+
+
+@pytest.mark.parametrize("damage, message", [
+    (lambda env: Path(env["env_identity"]).write_text('{"commit": "other"}\n'), "the task sealed"),
+    (lambda env: Path(env["env_identity"]).unlink(), "identity file cannot be read"),
+    (lambda env: Path(env["env_python"]).chmod(0o644), "not an executable file"),
+    (lambda env: Path(env["env_clone"]).rmdir(), "not a folder"),
+])
+def test_an_environment_that_is_not_the_sealed_one_refuses_before_any_submission(
+    tmp_path, capsys, damage, message
+):
+    config = _env_config(tmp_path)
+    env = _env_on_disk(tmp_path)
+    task = _write_env_task(tmp_path, REC, env)
+    damage(env)
+    code, submitted = _step(config, tmp_path, "make",
+                            publish=_publisher(task["values"]["made_path"], "made"))
+    assert code == 65 and submitted == []
+    assert message in capsys.readouterr().err
+    assert not config.sentinel_path(REC, "make").exists()
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"env_python": "/usr/bin/python3"}, "not below the folder that holds its identity file"),
+    ({"env_python": "env/bin/python"}, "not a plain absolute path"),
+    ({"env_identity_sha256": "ABC"}, "not 64 lowercase hex"),
+    ({"env_clone": "/a:/b"}, "not a plain absolute path"),
+])
+def test_a_sealed_environment_that_cannot_be_trusted_is_refused(tmp_path, capsys, change, message):
+    config = _env_config(tmp_path)
+    task = _write_env_task(tmp_path, REC, {**_env_on_disk(tmp_path), **change})
+    code, submitted = _step(config, tmp_path, "make",
+                            publish=_publisher(task["values"]["made_path"], "made"))
+    assert code == 65 and submitted == []
+    assert message in capsys.readouterr().err
+
+
+def test_a_valid_destination_is_done_without_checking_the_environment(tmp_path):
+    # The environment is needed to run the step, not to see that it already ran.
+    config = _env_config(tmp_path)
+    env = _env_on_disk(tmp_path)
+    task = _write_env_task(tmp_path, REC, env)
+    Path(task["values"]["made_path"]).parent.mkdir(parents=True, exist_ok=True)
+    Path(task["values"]["made_path"]).write_text("made")
+    Path(env["env_identity"]).unlink()
+    code, submitted = _step(config, tmp_path, "make")
+    assert code == 0 and submitted == []
+
+
+def test_a_running_attempt_is_attached_to_even_if_the_environment_changed_since(tmp_path):
+    # The node checked the environment when it launched; a restarted
+    # controller must still collect that job's result.
+    config = _env_config(tmp_path)
+    env = _env_on_disk(tmp_path)
+    task = _write_env_task(tmp_path, REC, env)
+    git, _ = _git()
+    clock = Clock()
+    bsub, finish, submitted = _cluster(
+        config, REC, "make", clock=clock, publish=_publisher(task["values"]["made_path"], "made"))
+
+    class ControllerKilled(Exception):
+        pass
+
+    def killed(_seconds):
+        raise ControllerKilled
+
+    cache = _cache(config, clock)
+    with pytest.raises(ControllerKilled):
+        flow.run_step(config, REC, "make", runner=git, cache=cache, bsub_runner=bsub,
+                      clock=clock, sleep=killed)
+    Path(env["env_identity"]).write_text('{"commit": "changed while the job ran"}\n')
+    code = flow.run_step(config, REC, "make", runner=git, cache=cache, bsub_runner=bsub,
+                         clock=clock, sleep=finish)
+    assert code == 0 and len(submitted) == 1
+
+
+def _resolved(env: dict) -> flow.ResolvedEnvironment:
+    return flow.ResolvedEnvironment(
+        kind="pinned_env_dir", python=Path(env["env_python"]),
+        identity_file=Path(env["env_identity"]),
+        identity_sha256=env["env_identity_sha256"], pythonpath=(Path(env["env_clone"]),),
+    )
+
+
+def _node_env(tmp_path, argv, environment, **host_env):
+    seen = {}
+
+    def run(command, env):
+        seen["command"], seen["env"] = list(command), dict(env)
+        seen["home_existed"] = Path(env["HOME"]).is_dir() if "HOME" in env else None
+        return _completed()
+
+    environ = {"TMPDIR": str(tmp_path / "node"), "LSB_JOBID": "777", "PATH": os.environ["PATH"],
+               **host_env}
+    (tmp_path / "node").mkdir(exist_ok=True)
+    return flow.node_run(argv, environment=environment, environ=environ, run=run), seen
+
+
+def test_node_run_launches_the_steps_own_interpreter_without_palettes_python_path(tmp_path):
+    env = _env_on_disk(tmp_path)
+    code, seen = _node_env(
+        tmp_path, ["tools/infer.py", "--scratch", "{node_scratch}"], _resolved(env),
+        PYTHONPATH="/palette/src", PYTHONHOME="/conda/palette", CONDA_PREFIX="/conda/palette",
+        HOME="/home/someone",
+    )
+    assert code == 0
+    assert seen["command"][:2] == [env["env_python"], "tools/infer.py"]
+    child = seen["env"]
+    assert child["PYTHONPATH"] == env["env_clone"]
+    assert child["PYTHONNOUSERSITE"] == "1"
+    assert "PYTHONHOME" not in child and "CONDA_PREFIX" not in child
+    # HOME is a folder in job scratch, so caches go there and leave with the job.
+    assert seen["home_existed"] and child["HOME"].startswith(str(tmp_path / "node"))
+    assert child["XDG_CACHE_HOME"].startswith(child["HOME"])
+    # The registry stays out of reach, as for every step.
+    assert child[REGISTRY_WRITES_DISABLED_ENV] == "1"
+    assert list((tmp_path / "node").iterdir()) == []
+
+
+def test_node_run_sets_no_python_path_when_the_environment_names_none(tmp_path):
+    env = _env_on_disk(tmp_path)
+    environment = flow.ResolvedEnvironment(
+        kind="pinned_env_dir", python=Path(env["env_python"]),
+        identity_file=Path(env["env_identity"]),
+        identity_sha256=env["env_identity_sha256"], pythonpath=(),
+    )
+    _code, seen = _node_env(tmp_path, ["tools/infer.py"], environment, PYTHONPATH="/palette/src")
+    assert "PYTHONPATH" not in seen["env"]
+
+
+def test_node_run_checks_the_environment_again_and_runs_nothing_if_it_changed(tmp_path, capsys):
+    env = _env_on_disk(tmp_path)
+    Path(env["env_identity"]).write_text('{"commit": "changed after submission"}\n')
+    code, seen = _node_env(tmp_path, ["tools/infer.py"], _resolved(env))
+    assert code == 65 and seen == {}
+    assert "the task sealed" in capsys.readouterr().err
+
+
+def test_the_node_run_command_line_carries_the_environment(tmp_path, monkeypatch):
+    env = _env_on_disk(tmp_path)
+    seen = {}
+    monkeypatch.setattr(flow, "node_run",
+                        lambda argv, environment=None: seen.update(argv=argv, env=environment) or 0)
+    assert flow.main([
+        "node-run", "--python", env["env_python"], "--identity-file", env["env_identity"],
+        "--identity-sha256", env["env_identity_sha256"], "--pythonpath", env["env_clone"],
+        "--", "tools/infer.py", "--flag",
+    ]) == 0
+    assert seen["argv"] == ["tools/infer.py", "--flag"]
+    assert seen["env"] == _resolved(env)
+    # Without options the command line is what it always was.
+    assert flow.main(["node-run", "--", "-m", "toy.make"]) == 0
+    assert seen["argv"] == ["-m", "toy.make"] and seen["env"] is None
+
 # --- status -----------------------------------------------------------------------
 
 

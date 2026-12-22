@@ -57,10 +57,40 @@ A step in a chain definition has exactly these fields:
 | `validator` | The registered name of a Palette validator, and the task keys it is given. Required. |
 | `gate` | Optional. The registered name of a predicate that must hold before the step is planned (see "Human gate"). |
 | `registry_writer` | Optional, `local` steps only. The step takes the ws1 registry writer lock. |
+| `environment` | Optional (added 2026-12-21). The step's command runs under another Python environment, named by sealed task keys (see "A step with its own environment"). |
 
 What the format deliberately cannot express: conditions, loops, expressions, environment variables, shell strings, or a path that is not a task key. A step that needs logic gets that logic in its own Palette command, not in the config.
 
 `validator` and `gate` names resolve through one small registry in the module (`fisheye.flow.probes`, as §5.1 already planned). Adding a name is a code change with a test. A config cannot name arbitrary Python.
+
+### A step with its own environment
+
+Added 2026-12-21 for the SAM 3 mask-seed chain. Some models need packages that Palette's environment cannot hold (SAM 3: Python 3.12, NumPy 1.26; Palette: Python 3.11, NumPy 2.2). Such a step declares the environment its command runs under:
+
+```json
+"environment": {
+  "kind": "pinned_env_dir",
+  "python": "<task key: absolute path of the interpreter>",
+  "identity_file": "<task key: absolute path of the environment's identity file>",
+  "identity_sha256": "<task key: SHA-256 of that file's bytes>",
+  "pythonpath": ["<task key>", "..."]
+}
+```
+
+Every value is the name of a declared task key, so the environment is fixed at sealing like every other path. The block cannot hold a literal path, a shell string or an environment variable.
+
+What changes for such a step, and what does not:
+
+- The job is still `node-run` at the pinned Palette commit: job scratch, signal handling and the registry guard are the same. Only the child process differs. It is `<python> <argv...>` and not Palette's interpreter.
+- The child's `PYTHONPATH` is exactly the sealed `pythonpath` folders (none if the list is empty). Palette's source tree is not on it, and the variables that point Python at Palette's or the user's environment are removed. `HOME` and `XDG_CACHE_HOME` are folders in job scratch, removed with the job, because model libraries write caches there and compute nodes have no home.
+- The working directory is the pinned Palette deployment, so `argv` can name a script in the repository by relative path. That script must import no Palette code: it runs under the other interpreter.
+- A step like this never writes a Palette store. It writes a plain intermediate to its `destination`; a later ordinary step, under Palette's environment, validates that intermediate and writes the store. One step is one command, so a model that needs both is two steps.
+- ws1 checks the environment before it submits: the identity file's SHA-256 must be the sealed one, the interpreter must be an executable file below the folder that holds the identity file, and each `pythonpath` entry must be a folder. A difference is a refusal (exit 65), and no job is spent. The node makes the same check again before it launches the command. A controller that restarts while the job is running attaches to it without checking again, so the job's result is still collected.
+- The step's sentinel records the environment: kind, interpreter path, identity file path and digest, and the `pythonpath` folders. Sentinels of steps without the block are unchanged.
+
+What the pin proves, and what it does not. The digest is of the identity file, which names what the environment was built from. It shows which environment the task named and that its identity file has not changed. It is not a hash of the environment's contents, so it does not show that no file inside the folder was changed. An Apptainer image pinned by the SHA-256 of the image file is the stronger form, and `fisheye.flow.lsf` already has it for Palette's own image (`ContainerSpec`). It is a second `kind` for this block, refused today and to be added when a chain has an image to run. The block has the same shape for both, so a chain definition changes one block when that happens.
+
+This does not change the chain definition schema id. A definition without the block parses to the same steps and the same digest as before. A deployment older than this change refuses a definition that has the block (unknown key), which is the wanted outcome.
 
 ### What the module does
 
@@ -161,6 +191,7 @@ Things the first chain has to settle, which are about the chain and not the runn
 
 ## Decision log
 
+- 2026-12-21: `environment` added to a step (section "A step with its own environment"). The user, in the `palette-training-data` session, on letting a chain step run in its own container image for the SAM 3 mask-seed chain: "Can we start it". No image of the SAM 3 environment exists, so the first kind is a pinned environment folder with a sealed identity-file digest, which `sam3-finetune` has and has run on the cluster. The image kind is described and refused until an image exists. `sam3-finetune` asked for one step with two commands or two steps; the answer is two steps (`infer` under the other environment, `seed` under Palette's), because a step is one command with one destination and one validator. Open for the user: whether the environment-folder pin is acceptable for seeds, or whether seeding waits for an image.
 - 2026-12-20: question 4 answered by the user in the `palette-training-data` session: the base is the store beside the recording; nothing is kept in the campaign folder but sealed tasks, frame lists and the model spec. `workflows/chains/training_store.json` is written to that. Questions 1, 2, 3 and 5: the user's "I agree with these" was relayed by `tailcycle-net` from the `universal-pose-model` session; that relay also covered question 4 as first proposed, which the direct answer above replaces.
 - 2026-12-20: reviewed by `intake-workflow`. Added: the order of checks in `step` and the rule that every command refuses an existing destination; both deployments at one commit; the registry step's locks and its refusal to migrate; the gate rechecked in `step` and its evidence digest bound to the gated step; `node-run` so that `fisheye.flow.lsf` stays unchanged; the loader refusing unknown keys and campaign overrides.
 - 2026-12-20: drafted after the user asked for the training-store chain to go through Snakemake and to avoid another small planner. `intake-workflow` recommended a generic chain over a fourth step module and supplied the list under "What must not change". `palette-lite-supervisor` and `full-pipeline-runner` reported no runner work in flight.
