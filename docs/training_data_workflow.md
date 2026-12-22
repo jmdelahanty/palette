@@ -121,6 +121,38 @@ task or frame list is never rewritten; a changed decision needs a new campaign
 folder or run tag. A recording that already has a training store is refused at
 sealing: the chain builds a store from nothing and does not add a base to one.
 
+When the frames were chosen some other way (for example rows where a model
+failed), give them to the sealing command instead of letting the selector
+choose:
+
+```bash
+scripts/py -m fisheye.utils.seal_training_store_tasks \
+  --campaign-dir "$CAMPAIGN" \
+  --analysis-zarr /path/to/<recording>/zarr/<recording>_analysis.zarr \
+  --frame-list /path/to/first.frames.json \
+  --frame-list /path/to/second.frames.json \
+  --detector-model-spec "$CAMPAIGN/detector.model_spec.json" \
+  --import-config configs/fisheye/import_batman_training_canary.yaml \
+  --run-tag <tag>
+```
+
+- Each list is a `palette.sampled_training_frame_list` document (version 1 or
+  2, see "Chosen frames instead of a fixed step" below) holding frame numbers
+  of that camera's video.
+- The store's frames are every frame named by any of the lists. A recording
+  has one store, so several lists for one recording are given together.
+- The sealed frame list is a version 2 document with
+  `selection.method_id = "palette.supplied_frame_lists"`. Its `sources` name
+  each list by path and SHA-256, in the order given, with the list's own
+  `selection` block when it has one. The publisher copies the block into the
+  base's publication record, so the store says which lists its frames came
+  from.
+- `--frame-list` takes exactly one `--analysis-zarr` and replaces the
+  selector; selector options are refused beside it.
+- A list is refused at sealing when a frame is outside the video, repeated or
+  out of order. A list carries no recording identity, so nothing else can tell
+  that it was made for this camera: check that yourself.
+
 Every step that writes the store's own metadata holds the store's writer lock
 (`archive_metadata_publication_lock`, the lock the labeling server's Apply
 takes), and each run is imported whole by the atomic run publisher. A retried

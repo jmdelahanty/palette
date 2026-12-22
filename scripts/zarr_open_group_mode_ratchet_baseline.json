@@ -1,5 +1,5 @@
 {
-  "bare_call_count": 211,
+  "bare_call_count": 209,
   "entries": {
     "src/fisheye/analysis/analyze_goodcopbadcop_approach_avoidance.py::roles::735bd058ae5cee80f754": 1,
     "src/fisheye/analysis/analyze_goodcopbadcop_bout_kinematics_distance.py::load::d1aedb517384921480ea": 1,
@@ -78,9 +78,7 @@
     "src/fisheye/registry/maintenance.py::_backfill_detect_performance::42c9c744b7077c730974": 1,
     "src/fisheye/registry/maintenance.py::_backfill_keypoint_performance::42c9c744b7077c730974": 1,
     "src/fisheye/registry/maintenance.py::_backfill_keypoint_profiles::42c9c744b7077c730974": 1,
-    "src/fisheye/registry/maintenance.py::_backfill_keypoint_quality::42c9c744b7077c730974": 1,
     "src/fisheye/registry/maintenance.py::_backfill_recording_step_status::42c9c744b7077c730974": 1,
-    "src/fisheye/registry/maintenance.py::_check_registry_integrity::42c9c744b7077c730974": 1,
     "src/fisheye/registry/maintenance.py::_open_zarr_group_non_consolidated::f4eef84a2ce3b565c436": 1,
     "src/fisheye/registry/maintenance.py::_run_reconcile_dataset::42c9c744b7077c730974": 1,
     "src/fisheye/registry/maintenance.py::reconcile_recording_step_status_for_dataset::42c9c744b7077c730974": 1,

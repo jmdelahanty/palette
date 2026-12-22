@@ -873,6 +873,38 @@ def _sync_registry_after_review_status(
         registry.close()
 
 
+def _refresh_keypoint_quality_rows_after_review_status(
+    *, zarr_path: str, registry_path: Optional[Path] = None
+) -> Dict[str, object]:
+    """Refresh the dataset's per-run ``keypoint_quality`` rows and nothing else.
+
+    Used for a run that must not become the recording's ``refined_keypoints``
+    step: no stage completion and no performance rows are written.
+    """
+
+    context = _resolve_registry_dataset_context(Path(zarr_path), registry_path=registry_path)
+    if context is None:
+        return {"synced": False, "reason": "status_context_unavailable"}
+    registry = Registry(Path(str(context["registry_path"])))
+    try:
+        dataset_id = str(context["dataset_id"])
+        quality_rows = int(
+            registry.refresh_keypoint_quality_for_dataset(
+                dataset_id, zarr_path=Path(zarr_path).expanduser().resolve()
+            )
+        )
+        return {
+            "synced": True,
+            "scope": "keypoint_quality_only",
+            "dataset_id": dataset_id,
+            "keypoint_quality_rows": quality_rows,
+        }
+    except Exception as exc:
+        return {"synced": False, "reason": "sync_failed", "error": str(exc)}
+    finally:
+        registry.close()
+
+
 def _apply_review_status(
     refined_parent: zarr.Group,
     refined_run: str,
@@ -922,8 +954,11 @@ def _apply_review_status(
         refined_parent.attrs, refined_run, root=selector_root, zarr_path=zarr_path
     )
     if not sync_registry:
-        # An unanchored run is never a recording's refined_keypoints step.
-        return payload, {"synced": False, "reason": "unanchored_run_not_synced"}
+        # An unanchored run is never a recording's refined_keypoints step, so
+        # only its per-run quality row is refreshed.
+        return payload, _refresh_keypoint_quality_rows_after_review_status(
+            zarr_path=zarr_path, registry_path=registry_path
+        )
     sync_result = _sync_registry_after_review_status(
         root=root,
         zarr_path=zarr_path,
