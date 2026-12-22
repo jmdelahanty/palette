@@ -51,7 +51,10 @@ The TailCycleNet seed on the trial store uses the same `head_tail11_fins_v2` lay
 One command, for example `python -m fisheye.training.seed_keypoints_from_subject_masks`, with everything scientific given by the sealed task: the store, the mask run, the crop run, the recipe id and the output run name.
 
 - **Input:** `subject_mask_runs/<run>` (schema `subject_v1_lr`: `subject_body`, `eye_left`, `eye_right`, `swim_bladder`) and the crop run it names. The command refuses a mask run that is not complete, whose rows do not match the crop run's rows one for one, or that lacks a channel the recipe needs.
-- **Head points (question 1).** `derive_tail_seed` needs three head points to orient the fish, and a store seeded only with masks has none. Proposed: each is the centroid of its mask component (`swim_bladder`, `eye_left`, `eye_right`). This is a new recipe id, because the existing ids say the head points were "recovered" from an earlier keypoint set. These three points get origin `mask_derived`, and a row where any of the three components is empty has no head points and no tail, with a reason.
+- **Orientation and head points (question 1, answered).** `derive_tail_seed` needs three head points to orient the fish, and a store seeded only with masks has none. The user, 2026-12-21: "derive it from a 'heading' from the centroids of the masks that are fit? The vector going from the swim bladder towards the eyes orients it?" That is the full pipeline's own rule, and the code for it is already what `derive_tail_seed` calls: `derive_canonical_subject_shape_body_frame` takes the centroids of `swim_bladder`, `eye_left` and `eye_right`, puts the origin midway between the eyes, points the forward axis from the swim-bladder centroid to that midpoint, and takes the left axis from it. So the three head points are the centroids of the three mask components.
+  - This is a new recipe id, because the existing ids say the head points were "recovered" from an earlier keypoint set. The three points get origin `mask_derived`.
+  - A row where any of the three components is empty has no head points and no tail, with a reason.
+  - The same function refuses a row whose left eye is not on the left of the forward axis (`left_right_unresolved`). SAM 3 finds two eyes and the mask-seed design assigns their sides from mask geometry, so this is an independent check on that assignment: a row where the two disagree gets no tail and says why. The forward axis itself does not depend on which eye is which.
 - **Tail and snout.** Unchanged geometry: the existing functions are called, not copied. Which tail method each row uses is question 4.
 - **Output:** a keypoint candidate of the kind PR #599 writes: `keypoints_runs/<name>` (the untouched seed) and `refined_keypoints_runs/<name>` (the editable copy), both selector-ineligible, `usable_keypoints` false on every row, per-point origin recorded, crop-anchored to the crop run.
 - **Rows that fail are kept and say why.** They have missing points, and the reviewer places them or marks them not visible.
@@ -98,7 +101,7 @@ Steps 1 and 3 can be built and tested before SAM 3 seeding exists, using the rev
 
 ## Questions for the user
 
-1. **Head points from mask centroids.** Is the centroid of each mask (swim bladder, each eye) the right head point, or should it be something else (for example the pipeline's fitted ellipse centre)? The pipeline report will say what the full pipeline does.
+1. **Answered 2026-12-21:** orientation comes from the mask centroids, swim bladder towards the eyes. Left open only for the pipeline report to confirm: that the centroid the pipeline stores per component is the plain mask centroid and not a fitted ellipse centre, so this recipe and the pipeline use the same point.
 2. **Derive from the model's masks before review** (proposed, a step in the SAM 3 chain), or only from masks a person has accepted?
 3. **After a mask is corrected,** should the keypoint candidate be derived again? Proposed: not in this design.
 4. **Tail method per row.** The recovered stores use the legacy method first and the head-anchored method only where legacy fails at the snout join. Proposed: the same policy here, recorded per row.
@@ -108,4 +111,5 @@ Steps 1 and 3 can be built and tested before SAM 3 seeding exists, using the rev
 
 ## Decision log
 
+- 2026-12-21: question 1 answered by the user in the `palette-training-data` session (words quoted under "The command"). Read against `main`: `derive_canonical_subject_shape_body_frame` already computes exactly that frame from the three component centroids.
 - 2026-12-21: drafted on the user's request in the `palette-training-data` session. `full-pipeline-runner` agreed the split: it reports how the full pipeline derives tails from masks; this design covers the training-store step. `sam3-finetune` owns SAM 3 mask seeding and its chain definition.
