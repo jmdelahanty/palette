@@ -436,6 +436,11 @@ def load_candidates(
         "WHERE tr.set_id IS NOT NULL",
         "  AND TRIM(tr.set_id) <> ''",
         "  AND COALESCE(tm.model_path, tr.model_path) IS NOT NULL",
+        # Promptable mask models have their own lookup
+        # (fisheye.registry.promptable_mask_models); no generic task, not even
+        # 'any', ever selects one.
+        "  AND COALESCE(tr.task_type, '') <> 'subject_masks_promptable'",
+        "  AND COALESCE(tm.task_type, '') <> 'subject_masks_promptable'",
     ]
     params: list[Any] = []
     if not include_non_success:

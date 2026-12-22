@@ -28,10 +28,21 @@ from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID
 
 TABLE = "training_run_inputs"
 ROLE_MERGED_TRAINING_ZARR = "merged_training_zarr"
-ROLES = frozenset({ROLE_MERGED_TRAINING_ZARR})
+# Promptable mask models (fisheye.registry.promptable_mask_models): the
+# checkpoint fine-tuning started from, one row per training-set dataset id,
+# and any training data that is not a registered per-recording store.
+ROLE_BASE_WEIGHTS = "base_weights"
+ROLE_TRAINING_STORE = "training_store"
+ROLE_TRAINING_DATA_EXPORT = "training_data_export"
+ROLES = frozenset({
+    ROLE_MERGED_TRAINING_ZARR, ROLE_BASE_WEIGHTS, ROLE_TRAINING_STORE, ROLE_TRAINING_DATA_EXPORT,
+})
 PRESENT = "present"
 ABSENT = "absent"
-DIGEST_SCHEMA_IDS = frozenset({TREE_DIGEST_SCHEMA_ID})
+# One file: tree_sha256 holds the SHA-256 of the file's bytes, file_count is 1
+# and byte_count its size.
+FILE_DIGEST_SCHEMA_ID = "palette.file_sha256.v1"
+DIGEST_SCHEMA_IDS = frozenset({TREE_DIGEST_SCHEMA_ID, FILE_DIGEST_SCHEMA_ID})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 CREATE_TABLE_SQL = f"""
@@ -97,6 +108,8 @@ class TrainingRunInput:
                 raise TrainingRunInputError("tree_sha256 must be 64 lowercase hex characters")
             if self.file_count is None or self.byte_count is None:
                 raise TrainingRunInputError("a present input needs file_count and byte_count")
+            if self.digest_schema_id == FILE_DIGEST_SCHEMA_ID and self.file_count != 1:
+                raise TrainingRunInputError(f"a {FILE_DIGEST_SCHEMA_ID} input is one file")
         elif self.presence == ABSENT:
             if self.current_path is not None or self.tree_sha256 is not None:
                 raise TrainingRunInputError("an absent input has no current_path or digest")
@@ -160,9 +173,13 @@ __all__ = [
     "CREATE_INDEX_SQL",
     "CREATE_TABLE_SQL",
     "DIGEST_SCHEMA_IDS",
+    "FILE_DIGEST_SCHEMA_ID",
     "PRESENT",
     "ROLES",
+    "ROLE_BASE_WEIGHTS",
     "ROLE_MERGED_TRAINING_ZARR",
+    "ROLE_TRAINING_DATA_EXPORT",
+    "ROLE_TRAINING_STORE",
     "TABLE",
     "TrainingRunInput",
     "TrainingRunInputError",

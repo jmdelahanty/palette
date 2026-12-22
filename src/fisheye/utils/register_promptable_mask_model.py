@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Register one promptable mask model (a fine-tuned SAM 3) from a JSON manifest.
+
+``python -m fisheye.utils.register_promptable_mask_model --registry PATH --manifest FILE --dry-run``
+
+Design: docs/design/2026-12-20-sam3-mask-seeds/README.md ("Model identity").
+The manifest (schema ``palette.promptable_mask_model_registration.v1``) names
+the fine-tuned weights, the base checkpoint, the resolved trainer config, the
+``sam3`` commit and local patch, the environment identity, the prompt recipe,
+the eye-assignment method, the held-out recordings, the crop sizes and pixel
+contracts trained on, the training lineage segment by segment, and one input
+per dataset id of the model's (already registered) training set plus the
+base weights. ``fisheye.registry.promptable_mask_models`` checks all of it,
+re-hashes every named file and computes each present input's digest now.
+
+``--registry`` is required and nothing defaults to the live registry. The
+registry is never opened through ``Registry()``, so it is never migrated.
+
+- ``--dry-run`` opens it read-only (SQLite ``mode=ro``) and prints the rows
+  that would be inserted. Nothing is written.
+- Otherwise ``--backup`` and ``--receipt-dir`` are required. The rows are
+  written in one transaction on a shadow copy through
+  ``publish_registry_shadow`` (backup, local candidate, publish only if the
+  registry did not change meanwhile), and a receipt is left in
+  ``--receipt-dir``. Refused inside an LSF job.
+
+Exit codes: 0 done, 65 refused, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from typing import Any, Mapping, Optional, Sequence
+
+from fisheye.registry import promptable_mask_models as models
+
+TOOL = "fisheye.utils.register_promptable_mask_model"
+RECEIPT_SCHEMA = "palette.promptable_mask_model_registration_receipt.v1"
+EXIT_DONE = 0
+EXIT_USAGE = 2
+EXIT_REFUSED = 65
+
+
+def _read_manifest(path: Path) -> tuple[dict[str, Any], str]:
+    data = path.read_bytes()
+    document = json.loads(data.decode("utf-8"))
+    if not isinstance(document, dict):
+        raise models.PromptableMaskModelError(f"manifest {path} is not a JSON object")
+    return document, hashlib.sha256(data).hexdigest()
+
+
+def _read_only(registry: Path) -> sqlite3.Connection:
+    if not registry.is_file():
+        raise models.PromptableMaskModelError(f"registry does not exist: {registry}")
+    return sqlite3.connect(f"file:{registry}?mode=ro", uri=True)
+
+
+def plan_from_manifest(registry: Path, manifest: Path, *, recorded_utc: Optional[str] = None) -> models.RegistrationPlan:
+    """Plan against the registry opened read-only. Writes nothing."""
+
+    document, manifest_sha256 = _read_manifest(manifest)
+    conn = _read_only(registry)
+    try:
+        return models.plan_registration(
+            conn, document, manifest_path=manifest, manifest_sha256=manifest_sha256,
+            recorded_by=TOOL, recorded_utc=recorded_utc,
+        )
+    finally:
+        conn.close()
+
+
+def apply_plan(candidate: Path, plan: models.RegistrationPlan) -> Mapping[str, Any]:
+    conn = sqlite3.connect(str(candidate))
+    try:
+        return models.register_promptable_mask_model(conn, plan)
+    finally:
+        conn.close()
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
+    if path.exists():
+        raise FileExistsError(f"receipt already exists: {path}")
+    path.write_text(text, encoding="utf-8")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--registry", type=Path, required=True,
+                        help="Registry SQLite file. Required; there is no default.")
+    parser.add_argument("--manifest", type=Path, required=True,
+                        help="palette.promptable_mask_model_registration.v1 document.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Open the registry read-only and print what would be inserted.")
+    parser.add_argument("--backup", type=Path, help="Registry backup path (required to write).")
+    parser.add_argument("--receipt-dir", type=Path, help="Receipt directory (required to write).")
+    args = parser.parse_args(argv)
+    if not str(args.registry).strip():
+        parser.error("--registry must name a registry file")
+    registry = args.registry.expanduser().resolve()
+    manifest = args.manifest.expanduser().resolve()
+    if not args.dry_run and (args.backup is None or args.receipt_dir is None):
+        parser.error("writing needs --backup and --receipt-dir (or use --dry-run)")
+
+    recorded_utc = datetime.now(timezone.utc).isoformat()
+    try:
+        plan = plan_from_manifest(registry, manifest, recorded_utc=recorded_utc)
+    except (models.PromptableMaskModelError, OSError, ValueError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    report = {"tool": TOOL, "registry": str(registry), "manifest": str(manifest),
+              "dry_run": bool(args.dry_run), "would_insert": plan.summary()}
+    print(json.dumps(report, indent=2, sort_keys=True, default=str))
+    if args.dry_run:
+        return EXIT_DONE
+
+    from fisheye.registry.write_policy import running_inside_lsf_job
+
+    if running_inside_lsf_job():
+        print("refused: the registry is not written from inside an LSF job", file=sys.stderr)
+        return EXIT_REFUSED
+
+    from fisheye.registry.shadow_publish import publish_registry_shadow
+    from fisheye.shared.system_metadata import get_git_info
+
+    stamp = recorded_utc.replace(":", "").replace("-", "").split(".")[0]
+    receipt_dir = args.receipt_dir.expanduser().resolve()
+    try:
+        publication = publish_registry_shadow(
+            canonical_registry=registry,
+            backup_path=args.backup,
+            mutate=lambda candidate: apply_plan(candidate, plan),
+        )
+    except models.PromptableMaskModelError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    receipt = {
+        "schema_id": RECEIPT_SCHEMA,
+        "tool": TOOL,
+        "applied_utc": recorded_utc,
+        "registry": str(registry),
+        "manifest_path": str(manifest),
+        "manifest_sha256": plan.manifest_sha256,
+        "code": get_git_info(),
+        "registered": plan.summary(),
+        "publication": publication.to_json(),
+    }
+    digest = _write_json(receipt_dir / f"register_{plan.manifest.run_id}_{stamp}.json", receipt)
+    print(json.dumps({"registered": plan.manifest.run_id, "status": plan.manifest.status,
+                      "receipt_sha256": digest}, sort_keys=True), file=sys.stderr)
+    return EXIT_DONE
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
