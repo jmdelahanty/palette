@@ -305,6 +305,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--part-outside-body-max-fraction", type=float, default=None,
                         help="default: the model's prompt recipe's")
     args = parser.parse_args(argv)
+    from fisheye.registry.write_policy import running_inside_lsf_job
+
+    if running_inside_lsf_job():
+        print("refused: tasks are sealed on the workstation, never inside an LSF job", file=sys.stderr)
+        return 65
     try:
         result = seal(
             registry=args.registry.expanduser().resolve(),

@@ -208,7 +208,8 @@ def test_the_registry_is_opened_read_only_and_never_migrated(world, monkeypatch)
     assert sorted(_task(world)["values"]) == sorted(DEFINITION.task_keys)
 
 
-def test_the_command_line(world, capsys) -> None:
+def test_the_command_line(world, capsys, monkeypatch) -> None:
+    monkeypatch.delenv("LSB_JOBID", raising=False)
     argv = ["--registry", str(world["registry"]), "--campaign-dir", str(world["campaign"]),
             "--intermediate-dir", str(world["jobs"]), "--training-zarr", str(world["store_a"]),
             "--crop-run", sfx.CROP_RUN, "--model-run-id", mfx.RUN_ID,
@@ -220,3 +221,5 @@ def test_the_command_line(world, capsys) -> None:
     assert sealer.main([*argv[:-2], "--editable-run", "refined_other"]) == 65
     with pytest.raises(SystemExit):
         sealer.main(argv[2:])  # no --registry
+    monkeypatch.setenv("LSB_JOBID", "9")
+    assert sealer.main([*argv[:-2], "--editable-run", "refined_seed_001"]) == 65
