@@ -29,8 +29,13 @@ from ..shared.zarr_run_completion import (
 
 SEED_LABEL_SCHEMA_ID = "subject_v1_lr"
 SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
-SEED_METHOD = "promptable_subject_mask_seed_v1"
+# v2 (2026-12-22): eye and swim bladder instances lying mostly outside the
+# accepted body are dropped before counting, and no part is seeded on a row
+# without a valid body. v1 runs were only ever written to scratch copies.
+SEED_METHOD = "promptable_subject_mask_seed_v2"
 SEED_RUN_SEMANTICS = "promptable_subject_mask_seed"
+# Applied against the accepted body only, before the count rules.
+PART_OUTSIDE_BODY_RULE = "drop_eye_and_swim_bladder_instances_with_outside_body_fraction_above_max"
 SEED_MODEL_BINDING_ATTR = "seed_model_binding"
 SEED_PAYLOAD_DIGEST_ATTR = "seed_payload_sha256"
 SEED_INTERMEDIATE_ATTR = "seed_intermediate"
@@ -46,6 +51,9 @@ SEED_REASON_LABELS: dict[int, str] = {
     4: "eyes_coincident",
     5: "heading_undefined",
     6: "eyes_on_heading_axis",
+    # An eye or swim bladder instance was detected, but no body was accepted
+    # on the row, so containment in the body could not be checked.
+    7: "body_unavailable",
 }
 SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
 # Arrays covered by the sealed payload digest, in this order.
@@ -103,8 +111,15 @@ def validate_subject_mask_seed_run(
     model_run_id: str,
     weights_sha256: str,
     model_status_at_seal: str,
+    score_threshold: float,
+    part_outside_body_max_fraction: float,
 ) -> str:
-    """Return the evidence digest of a valid seed run, or raise why not."""
+    """Return the evidence digest of a valid seed run, or raise why not.
+
+    ``score_threshold`` and ``part_outside_body_max_fraction`` are the sealed
+    task's: the run must record exactly those, and every valid eye and swim
+    bladder seed must lie in a valid body within that fraction.
+    """
 
     from ..shared.zarr_helpers import open_zarr_group_direct
 
@@ -149,6 +164,20 @@ def validate_subject_mask_seed_run(
     ):
         if str(binding.get(key)) != expected:
             _fail(f"{label} model binding {key} is {binding.get(key)!r}; the task sealed {expected!r}")
+    for key, expected_number in (
+        ("score_threshold", score_threshold),
+        ("part_outside_body_max_fraction", part_outside_body_max_fraction),
+    ):
+        try:
+            recorded_number = float(binding.get(key))
+        except (TypeError, ValueError):
+            recorded_number = None
+        if recorded_number is None or recorded_number != float(expected_number):
+            _fail(f"{label} recipe {key} is {binding.get(key)!r}; the task sealed {expected_number!r}")
+    if binding.get("seed_method") != SEED_METHOD or binding.get("part_outside_body_rule") != PART_OUTSIDE_BODY_RULE:
+        _fail(f"{label} records seed method {binding.get('seed_method')!r} and part rule "
+              f"{binding.get('part_outside_body_rule')!r}, not this validator's")
+    max_outside = float(part_outside_body_max_fraction)
     if binding.get("model_status_at_seal") not in MODEL_STATUSES_AT_SEAL:
         _fail(f"{label} model_status_at_seal {binding.get('model_status_at_seal')!r} is not allowed")
     for key in ("base_weights_sha256", "environment_identity_sha256", "weights_sha256"):
@@ -190,6 +219,8 @@ def validate_subject_mask_seed_run(
         _fail(f"{label}/{SEED_REASON_ARRAY} holds unknown codes")
     if not np.array_equal(valid, reasons == 0):
         _fail(f"{label}/{SEED_VALID_ARRAY} disagrees with {SEED_REASON_ARRAY}")
+    if np.any(valid[:, 1:].any(axis=1) & ~valid[:, 0]):
+        _fail(f"{label} seeds an eye or swim bladder on a row without a valid body")
     present = np.zeros((rows, components), dtype=bool)
     for start in range(0, rows, _DIGEST_ROW_BLOCK):
         block = np.asarray(masks[start:start + _DIGEST_ROW_BLOCK])
@@ -199,6 +230,12 @@ def validate_subject_mask_seed_run(
         prob_block = np.asarray(probs[start:start + _DIGEST_ROW_BLOCK], dtype=np.float32)
         if not np.all(np.isfinite(prob_block)) or prob_block.min(initial=0.0) < 0 or prob_block.max(initial=0.0) > 1:
             _fail(f"{label}/mask_probs_roi must be finite in [0, 1]")
+        flat = block.reshape(block.shape[0], components, -1).astype(bool)
+        outside = (flat[:, 1:] & ~flat[:, :1]).sum(axis=2)
+        area = flat[:, 1:].sum(axis=2)
+        if np.any(outside > max_outside * area):
+            _fail(f"{label} has an eye or swim bladder seed with more than "
+                  f"{max_outside} of its pixels outside the body")
         empty_rows = ~valid[start:start + block.shape[0]]
         if np.any(prob_block.reshape(block.shape[0], components, -1).any(axis=2) & empty_rows):
             _fail(f"{label} has probabilities for a component whose seed is not valid")
@@ -250,6 +287,7 @@ def validate_subject_mask_seed_run(
 
 __all__ = [
     "MODEL_STATUSES_AT_SEAL",
+    "PART_OUTSIDE_BODY_RULE",
     "SEED_LABEL_SCHEMA_ID",
     "SEED_MASK_LABELS",
     "SEED_METHOD",

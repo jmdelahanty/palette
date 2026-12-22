@@ -81,7 +81,7 @@ def test_the_script_writes_an_intermediate_palette_reads(store, intermediate):
     assert np.array_equal(read.source_row_signature, crop["source_row_signature"][:])
     fish = read.detections["fish"]
     # Row 0's 0.3 fish is below the threshold; row 3 keeps both of its fish.
-    assert fish.rows.tolist() == [0, 2, 3, 3, 4]
+    assert fish.rows.tolist() == [0, 1, 2, 3, 3, 4]
     assert np.all(fish.scores > fx.THRESHOLD)
     eyes = read.detections["eye"]
     assert eyes.rows.tolist() == [0, 0, 1, 1, 2, 3, 3, 3, 4, 4]

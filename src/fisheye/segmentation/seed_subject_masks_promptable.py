@@ -13,10 +13,14 @@ command, under Palette's environment:
    ``source_row_signature`` row equal the sealed crop run's; refuses unless
    the model, prompt recipe and score threshold it records are the sealed
    ones;
-2. applies the count rules per row: exactly one fish, exactly two eyes, at
-   most one swim bladder (a missing bladder is an empty, not-valid seed, like
-   every empty seed). A component whose count is wrong is left empty and
-   says why;
+2. applies the rules per row: exactly one fish; then, against that body
+   only, drops every eye and swim bladder instance with more than the sealed
+   ``part_outside_body_max_fraction`` of its pixels outside the body, and
+   counts what is left: exactly two eyes, at most one swim bladder (a missing
+   bladder is an empty, not-valid seed, like every empty seed). A row without
+   a valid body seeds no eye and no swim bladder (``body_unavailable`` when
+   one was detected). A component whose rule fails is left empty and says
+   why;
 3. names the two eyes with ``subject_eye_instances_mask_heading_assignment_v1``
    (``fisheye.refinement.subject_eye_assignment``); when a keypoint run is
    named, stores per row whether its eye keypoints agree, never acting on it;
@@ -51,6 +55,8 @@ from ..refinement.subject_eye_assignment import (
     EYE_INSTANCE_REFERENCE_SUBJECT_BODY,
     EYE_INSTANCE_REFERENCE_SWIM_BLADDER,
     EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD,
+    KEYPOINT_CHECK_NOT_APPLICABLE,
+    KEYPOINT_CHECK_NOT_REQUESTED,
     KEYPOINT_CHECK_OUTCOMES,
     assign_eye_instances_by_mask_heading,
     eye_instance_assignment_parameters,
@@ -85,6 +91,7 @@ from .promptable_mask_seed_intermediate import (
 )
 from .subject_mask_seed_validation import (
     MODEL_STATUSES_AT_SEAL,
+    PART_OUTSIDE_BODY_RULE,
     SEED_INTERMEDIATE_ATTR,
     SEED_LABEL_SCHEMA_ID,
     SEED_MASK_LABELS,
@@ -143,14 +150,50 @@ def _count_reason(count: int, *, exact: int) -> int:
     return SEED_REASON_CODES["too_many_detections"]
 
 
+def part_outside_body(part_mask: np.ndarray, body_mask: np.ndarray, *, max_fraction: float) -> bool:
+    """True when more than ``max_fraction`` of the part's pixels lie outside the body.
+
+    Written as ``outside > max_fraction * area`` in the same form as
+    ``validate_subject_mask_seed_run`` checks it, so the two agree exactly. An
+    empty part is never outside.
+    """
+
+    part = np.asarray(part_mask, dtype=bool)
+    area = int(np.count_nonzero(part))
+    outside = int(np.count_nonzero(part & ~np.asarray(body_mask, dtype=bool)))
+    return outside > float(max_fraction) * area
+
+
+def _inside_body(
+    detections: Any, indices: np.ndarray, body_mask: np.ndarray, *, width: int, max_fraction: float
+) -> tuple[np.ndarray, int]:
+    """The instances not mostly outside the body, in their order, and how many were dropped."""
+
+    kept = [
+        int(index) for index in indices
+        if not part_outside_body(detections.mask(int(index), width), body_mask, max_fraction=max_fraction)
+    ]
+    return np.asarray(kept, dtype=np.int64), int(indices.size - len(kept))
+
+
 def _decide_rows(
     intermediate: SeedIntermediate,
     start: int,
     stop: int,
     *,
     eye_keypoints: tuple[np.ndarray, np.ndarray] | None,
+    part_outside_body_max_fraction: float,
 ) -> dict[str, np.ndarray]:
-    """Masks, probabilities, validity and eye outcomes for rows [start, stop)."""
+    """Masks, probabilities, validity and eye outcomes for rows [start, stop).
+
+    Order per row: the body by its count rule; then, only when the body is
+    valid, every eye and swim bladder instance with more than
+    ``part_outside_body_max_fraction`` of its pixels outside the body is
+    dropped, and the count rules apply to what is left. Without a valid body
+    containment cannot be checked, so no eye or swim bladder is seeded on that
+    row: a part that was detected gets ``body_unavailable``, a part that was
+    not gets ``no_detection``.
+    """
 
     height, width = intermediate.roi_shape
     count = stop - start
@@ -159,9 +202,10 @@ def _decide_rows(
     reasons = np.zeros((count, 4), dtype=np.uint8)
     scores = np.full((count, 4), np.nan, dtype=np.float32)
     detection_count = np.zeros((count, 3), dtype=np.int16)
+    outside_dropped = np.zeros((count, 2), dtype=np.int16)
     reference = np.zeros((count,), dtype=np.uint8)
     fallback = np.zeros((count,), dtype=bool)
-    keypoint_check = np.zeros((count,), dtype=np.uint8)
+    keypoint_check = np.full((count,), KEYPOINT_CHECK_CODES[KEYPOINT_CHECK_NOT_REQUESTED], dtype=np.uint8)
     fish = intermediate.detections["fish"]
     eyes = intermediate.detections["eye"]
     bladders = intermediate.detections["swim_bladder"]
@@ -170,16 +214,33 @@ def _decide_rows(
         fish_ix = fish.for_row(row)
         eye_ix = eyes.for_row(row)
         bladder_ix = bladders.for_row(row)
+        # Raw counts from the model, before the containment rule.
         detection_count[offset] = (fish_ix.size, eye_ix.size, bladder_ix.size)
+        left_kp = right_kp = None
+        if eye_keypoints is not None:
+            left_kp, right_kp = eye_keypoints[0][row], eye_keypoints[1][row]
+            keypoint_check[offset] = KEYPOINT_CHECK_CODES[KEYPOINT_CHECK_NOT_APPLICABLE]
 
-        body_mask = None
         reasons[offset, BODY] = _count_reason(int(fish_ix.size), exact=1)
-        if reasons[offset, BODY] == 0:
-            index = int(fish_ix[0])
-            body_mask = fish.mask(index, width)
-            masks[offset, BODY] = body_mask
-            probs[offset, BODY] = fish.probabilities[index]
-            scores[offset, BODY] = fish.scores[index]
+        if reasons[offset, BODY] != 0:
+            # No accepted body: nothing to check the parts against.
+            for channel, indices in ((EYE_LEFT, eye_ix), (EYE_RIGHT, eye_ix), (BLADDER, bladder_ix)):
+                reasons[offset, channel] = SEED_REASON_CODES[
+                    "body_unavailable" if indices.size else "no_detection"
+                ]
+            continue
+        index = int(fish_ix[0])
+        body_mask = fish.mask(index, width)
+        masks[offset, BODY] = body_mask
+        probs[offset, BODY] = fish.probabilities[index]
+        scores[offset, BODY] = fish.scores[index]
+
+        eye_ix, outside_dropped[offset, 0] = _inside_body(
+            eyes, eye_ix, body_mask, width=width, max_fraction=part_outside_body_max_fraction
+        )
+        bladder_ix, outside_dropped[offset, 1] = _inside_body(
+            bladders, bladder_ix, body_mask, width=width, max_fraction=part_outside_body_max_fraction
+        )
 
         bladder_mask = None
         # At most one bladder; none is an empty seed, so it is not valid.
@@ -191,9 +252,6 @@ def _decide_rows(
             probs[offset, BLADDER] = bladders.probabilities[index]
             scores[offset, BLADDER] = bladders.scores[index]
 
-        left_kp = right_kp = None
-        if eye_keypoints is not None:
-            left_kp, right_kp = eye_keypoints[0][row], eye_keypoints[1][row]
         assignment = assign_eye_instances_by_mask_heading(
             [eyes.mask(int(index), width) for index in eye_ix],
             swim_bladder_mask=bladder_mask,
@@ -214,8 +272,8 @@ def _decide_rows(
             reasons[offset, EYE_LEFT] = reasons[offset, EYE_RIGHT] = SEED_REASON_CODES[assignment.reason]
     return {
         "masks": masks, "probs": probs, "reasons": reasons, "scores": scores,
-        "detection_count": detection_count, "reference": reference,
-        "fallback": fallback, "keypoint_check": keypoint_check,
+        "detection_count": detection_count, "outside_dropped": outside_dropped,
+        "reference": reference, "fallback": fallback, "keypoint_check": keypoint_check,
     }
 
 
@@ -295,6 +353,7 @@ def seed_subject_masks_promptable(
     model_status_at_seal: str,
     prompt_recipe_id: str,
     score_threshold: float,
+    part_outside_body_max_fraction: float,
     intermediate_sha256: str | None = None,
     keypoint_group: str | None = None,
     keypoint_run: str | None = None,
@@ -315,6 +374,9 @@ def seed_subject_masks_promptable(
         raise SeedRefused("model run id is empty")
     if prompt_recipe_id not in PROMPT_RECIPES:
         raise SeedRefused(f"unknown prompt recipe {prompt_recipe_id!r}")
+    part_outside_body_max_fraction = float(part_outside_body_max_fraction)
+    if not 0.0 <= part_outside_body_max_fraction < 1.0:
+        raise SeedRefused("part outside-body max fraction must be in [0, 1)")
     if (keypoint_group is None) != (keypoint_run is None):
         raise SeedRefused("--keypoint-group and --keypoint-run go together")
     if not (store / "zarr.json").is_file():
@@ -390,6 +452,9 @@ def seed_subject_masks_promptable(
                 "prompts": [list(item) for item in PROMPT_RECIPES[prompt_recipe_id]],
                 "score_threshold": float(score_threshold),
                 "score_rule": str(header["score_rule"]),
+                "seed_method": SEED_METHOD,
+                "part_outside_body_max_fraction": part_outside_body_max_fraction,
+                "part_outside_body_rule": PART_OUTSIDE_BODY_RULE,
                 "weights_path": model_record.get("finetuned_state_path"),
                 "base_weights_path": model_record.get("base_weights_path"),
             },
@@ -443,6 +508,7 @@ def _write_run(
     reasons = np.zeros((rows, 4), dtype=np.uint8)
     scores = np.full((rows, 4), np.nan, dtype=np.float32)
     detection_count = np.zeros((rows, 3), dtype=np.int16)
+    outside_dropped = np.zeros((rows, 2), dtype=np.int16)
     reference = np.zeros((rows,), dtype=np.uint8)
     fallback = np.zeros((rows,), dtype=bool)
     keypoint_check = np.zeros((rows,), dtype=np.uint8)
@@ -457,12 +523,16 @@ def _write_run(
     block_rows = int(storage_chunks[0])
     for start in range(0, rows, block_rows):
         stop = min(rows, start + block_rows)
-        decided = _decide_rows(intermediate, start, stop, eye_keypoints=eye_keypoints)
+        decided = _decide_rows(
+            intermediate, start, stop, eye_keypoints=eye_keypoints,
+            part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
+        )
         masks_arr[start:stop] = decided["masks"]
         probs_arr[start:stop] = decided["probs"]
         reasons[start:stop] = decided["reasons"]
         scores[start:stop] = decided["scores"]
         detection_count[start:stop] = decided["detection_count"]
+        outside_dropped[start:stop] = decided["outside_dropped"]
         reference[start:stop] = decided["reference"]
         fallback[start:stop] = decided["fallback"]
         keypoint_check[start:stop] = decided["keypoint_check"]
@@ -490,6 +560,7 @@ def _write_run(
         ("bbox_valid", present),
         ("model_score", scores),
         ("detection_count", detection_count),
+        ("part_outside_body_dropped", outside_dropped),
         ("eye_assignment_reference", reference),
         ("eye_assignment_body_fallback", fallback),
         ("eye_keypoint_check", keypoint_check),
@@ -551,6 +622,11 @@ def _write_run(
             "reason_labels": {str(code): label for code, label in SEED_REASON_LABELS.items()},
             "count_rules": {"subject_body": "exactly_one_fish", "eye_left": "exactly_two_eyes",
                             "eye_right": "exactly_two_eyes", "swim_bladder": "at_most_one_and_present"},
+            "part_outside_body_rule": PART_OUTSIDE_BODY_RULE,
+            "part_outside_body_max_fraction": float(binding["part_outside_body_max_fraction"]),
+            "part_outside_body_dropped": "metrics/part_outside_body_dropped",
+            "part_outside_body_dropped_prompts": ["eye", "swim_bladder"],
+            "without_valid_body": "no_eye_or_swim_bladder_seeded",
             "empty_seed": "seed_valid_false_never_a_trained_absent",
         },
         "eye_assignment": {
@@ -561,6 +637,11 @@ def _write_run(
             **eye_counts,
         },
         "detection_count_prompts": list(PROMPT_ORDER),
+        "part_outside_body_dropped_counts": {
+            "eye": int(outside_dropped[:, 0].sum()),
+            "swim_bladder": int(outside_dropped[:, 1].sum()),
+            "rows_with_any_dropped": int(np.any(outside_dropped > 0, axis=1).sum()),
+        },
         "seed_reason_counts": reason_counts,
         "stage_selector_eligible": False,
         "created_at_utc": created_at,
@@ -659,6 +740,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-status-at-seal", required=True, choices=MODEL_STATUSES_AT_SEAL)
     parser.add_argument("--prompt-recipe-id", required=True)
     parser.add_argument("--score-threshold", type=float, required=True)
+    parser.add_argument("--part-outside-body-max-fraction", type=float, required=True,
+                        help="drop an eye or swim bladder instance with more than this fraction "
+                             "of its pixels outside the accepted body (research used 0.2)")
     parser.add_argument("--keypoint-group")
     parser.add_argument("--keypoint-run")
     return parser
@@ -681,6 +765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_status_at_seal=args.model_status_at_seal,
             prompt_recipe_id=args.prompt_recipe_id,
             score_threshold=args.score_threshold,
+            part_outside_body_max_fraction=args.part_outside_body_max_fraction,
             keypoint_group=args.keypoint_group,
             keypoint_run=args.keypoint_run,
             command=" ".join(["python -m fisheye.segmentation.seed_subject_masks_promptable", *arguments]),

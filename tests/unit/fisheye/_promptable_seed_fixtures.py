@@ -22,6 +22,7 @@ SIZE = 64
 CROP_RUN = "crop_001"
 RECIPE = "sam3_text_prompts_v1"
 THRESHOLD = 0.5
+OUTSIDE_MAX = 0.2
 BASE_SHA = "b" * 64
 WEIGHTS_SHA = "a" * 64
 ENV_SHA = "e" * 64
@@ -104,8 +105,9 @@ def default_plan():
         # all four seeded; eyes given lower-first, so they must be swapped.
         0: {"fish": [(body, 0.9), (body, 0.3)], "eye": [(lower, 0.8), (upper, 0.7)],
             "swim bladder": [(bladder, 0.95), (empty, 0.9)]},
-        # no fish; eyes from the bladder.
-        1: {"eye": [(upper, 0.8), (lower, 0.8)], "swim bladder": [(bladder, 0.9)]},
+        # all four seeded; eyes given upper-first, so no swap.
+        1: {"fish": [(body, 0.9)], "eye": [(upper, 0.8), (lower, 0.8)],
+            "swim bladder": [(bladder, 0.9)]},
         # one eye, no bladder.
         2: {"fish": [(body, 0.9)], "eye": [(upper, 0.8)]},
         # too many of everything.
@@ -136,6 +138,7 @@ def seed_kwargs(store: Path, intermediate: Path, **overrides) -> dict:
         model_run_id=MODEL_RUN_ID, weights_sha256=WEIGHTS_SHA, base_weights_sha256=BASE_SHA,
         environment_identity_sha256=ENV_SHA, model_status_at_seal="awaiting_promotion",
         prompt_recipe_id=RECIPE, score_threshold=THRESHOLD,
+        part_outside_body_max_fraction=OUTSIDE_MAX,
     )
     kwargs.update(overrides)
     return kwargs

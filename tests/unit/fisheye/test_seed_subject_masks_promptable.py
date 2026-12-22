@@ -18,8 +18,8 @@ from fisheye.segmentation.subject_mask_seed_validation import (
 from fisheye.shared.zarr_run_completion import RUN_COMPLETION_STATUS_ATTR
 from tests.unit.fisheye import _promptable_seed_fixtures as fx
 
-NO, MANY, ONE_EYE, HEADING = (SEED_REASON_CODES[k] for k in (
-    "no_detection", "too_many_detections", "one_eye_only", "heading_undefined"))
+NO, MANY, ONE_EYE, HEADING, BODY_UNAVAILABLE = (SEED_REASON_CODES[k] for k in (
+    "no_detection", "too_many_detections", "one_eye_only", "heading_undefined", "body_unavailable"))
 
 
 @pytest.fixture()
@@ -46,7 +46,8 @@ def _run(store, mode="r", name="seed_001"):
 
 def _validate(store, **overrides):
     kwargs = dict(run="seed_001", crop_run=fx.CROP_RUN, model_run_id=fx.MODEL_RUN_ID,
-                  weights_sha256=fx.WEIGHTS_SHA, model_status_at_seal="awaiting_promotion")
+                  weights_sha256=fx.WEIGHTS_SHA, model_status_at_seal="awaiting_promotion",
+                  score_threshold=fx.THRESHOLD, part_outside_body_max_fraction=fx.OUTSIDE_MAX)
     kwargs.update(overrides)
     return validate_subject_mask_seed_run(store, **kwargs)
 
@@ -62,9 +63,10 @@ def test_count_rules_and_eye_sides_per_row(seeded):
     # columns: subject_body, eye_left, eye_right, swim_bladder
     assert reasons.tolist() == [
         [0, 0, 0, 0],
-        [NO, 0, 0, 0],
+        [0, 0, 0, 0],
         [0, ONE_EYE, ONE_EYE, NO],
-        [MANY, MANY, MANY, MANY],
+        # two fish: no accepted body, so no part is seeded.
+        [MANY, BODY_UNAVAILABLE, BODY_UNAVAILABLE, BODY_UNAVAILABLE],
         [0, 0, 0, NO],
     ]
     assert np.array_equal(valid, reasons == 0)
@@ -79,10 +81,11 @@ def test_count_rules_and_eye_sides_per_row(seeded):
     metrics = run["metrics"]
     assert metrics["eye_assignment_body_fallback"][:].tolist() == [False, False, False, False, True]
     assert metrics["eye_assignment_reference"][:].tolist() == [1, 1, 0, 0, 2]
-    assert metrics["detection_count"][:].tolist() == [[1, 2, 1], [0, 2, 1], [1, 1, 0], [2, 3, 2], [1, 2, 0]]
+    assert metrics["detection_count"][:].tolist() == [[1, 2, 1], [1, 2, 1], [1, 1, 0], [2, 3, 2], [1, 2, 0]]
+    assert metrics["part_outside_body_dropped"][:].tolist() == [[0, 0]] * 5
     scores = np.asarray(metrics["model_score"][:])
     assert np.isnan(scores[~valid]).all() and np.isfinite(scores[valid]).all()
-    assert summary["seed_valid_counts"] == {"subject_body": 3, "eye_left": 3, "eye_right": 3, "swim_bladder": 2}
+    assert summary["seed_valid_counts"] == {"subject_body": 4, "eye_left": 3, "eye_right": 3, "swim_bladder": 2}
 
 
 def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
@@ -102,6 +105,8 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
     assert binding["environment_identity_sha256"] == fx.ENV_SHA
     assert binding["model_status_at_seal"] == "awaiting_promotion"
     assert binding["prompt_recipe_id"] == fx.RECIPE and binding["score_threshold"] == 0.5
+    assert binding["part_outside_body_max_fraction"] == 0.2
+    assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v2"
     assert attrs["eye_assignment"]["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v1"
     assert run["available_channels"][:].tolist() == [True] * 4
     crop = zarr.open_group(str(store), mode="r", use_consolidated=False)["crop_runs"][fx.CROP_RUN]
@@ -151,7 +156,8 @@ def test_the_command_line_exit_codes(store, intermediate, capsys):
             "--intermediate", str(intermediate), "--model-run-id", fx.MODEL_RUN_ID,
             "--weights-sha256", fx.WEIGHTS_SHA, "--base-weights-sha256", fx.BASE_SHA,
             "--environment-identity-sha256", fx.ENV_SHA, "--model-status-at-seal", "success",
-            "--prompt-recipe-id", fx.RECIPE, "--score-threshold", "0.5"]
+            "--prompt-recipe-id", fx.RECIPE, "--score-threshold", "0.5",
+            "--part-outside-body-max-fraction", "0.2"]
     assert seed_mod.main(argv) == 0
     assert json.loads(capsys.readouterr().out)["run"] == "seed_cli"
     assert seed_mod.main(argv) == seed_mod.EXIT_REFUSED
@@ -201,7 +207,8 @@ def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded):
     assert _validate(store) == digest
     values = {"training_zarr": str(store), "seed_run": "seed_001", "crop_run": fx.CROP_RUN,
               "model_run_id": fx.MODEL_RUN_ID, "model_weights_sha256": fx.WEIGHTS_SHA,
-              "model_status_at_seal": "awaiting_promotion"}
+              "model_status_at_seal": "awaiting_promotion", "score_threshold": "0.5",
+              "part_outside_body_max_fraction": "0.2"}
     assert probes.VALIDATORS["subject_mask_seed_run"](values) == digest
     with pytest.raises(probes.ProbeNotSatisfied, match="model binding"):
         probes.subject_mask_seed_run({**values, "model_run_id": "other"})
@@ -248,6 +255,149 @@ def test_a_wrong_model_binding_is_refused(seeded, override):
     store, _ = seeded
     with pytest.raises(SubjectMaskSeedValidationError, match="model binding"):
         _validate(store, **override)
+
+
+@pytest.mark.parametrize("override", [
+    {"score_threshold": 0.4},
+    {"part_outside_body_max_fraction": 0.3},
+])
+def test_a_recipe_parameter_other_than_the_sealed_one_is_refused(seeded, override):
+    store, _ = seeded
+    with pytest.raises(SubjectMaskSeedValidationError, match="recipe"):
+        _validate(store, **override)
+
+
+def test_an_eye_seed_outside_the_body_is_refused(seeded):
+    store, _ = seeded
+    run = _run(store, "r+")
+    masks = np.asarray(run["masks_roi"][:])
+    masks[0, 1, 0:3, 0:4] = 1  # 12 pixels far outside the body beside a 29-pixel eye
+    run["masks_roi"][:] = masks
+    with pytest.raises(SubjectMaskSeedValidationError, match="outside the body"):
+        _validate(store)
+
+
+def test_an_eye_seed_on_a_row_without_a_body_is_refused(seeded):
+    store, _ = seeded
+    run = _run(store, "r+")
+    reasons = np.asarray(run["seed_reason_code"][:])
+    valid = np.asarray(run["seed_valid"][:])
+    reasons[0, 0], valid[0, 0] = NO, False
+    run["seed_reason_code"][:] = reasons
+    run["seed_valid"][:] = valid
+    with pytest.raises(SubjectMaskSeedValidationError, match="without a valid body"):
+        _validate(store)
+
+
+# --- the part-inside-body rule ------------------------------------------------------
+
+WALL_XY = (60, 6)  # on the dish wall beside the head, outside the body disk
+
+
+def _seed_plan(tmp_path, plan, rows, **overrides):
+    store = fx.make_store(tmp_path / "rule.zarr", rows=rows)
+    path = tmp_path / "rule.npz"
+    fx.write_intermediate(store, path, plan=plan)
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, path, **overrides))
+    run = _run(store)
+    return (run, np.asarray(run["seed_reason_code"][:]), np.asarray(run["masks_roi"][:]),
+            np.asarray(run["metrics"]["part_outside_body_dropped"][:]))
+
+
+def _shapes():
+    return (fx.disk(fx.BODY_XY, 18), fx.disk(fx.BLADDER_XY, 4), fx.disk(fx.EYE_UPPER_XY, 3),
+            fx.disk(fx.EYE_LOWER_XY, 3), fx.disk(WALL_XY, 3))
+
+
+def test_a_wall_blob_is_dropped_before_counting_the_eyes(tmp_path):
+    body, bladder, upper, lower, wall = _shapes()
+    assert not (wall & body).any()
+    plan = {
+        # wall blob + two real eyes: two eyes, the blob dropped (it scores highest).
+        0: {"fish": [(body, 0.9)], "eye": [(wall, 0.95), (lower, 0.8), (upper, 0.7)],
+            "swim bladder": [(bladder, 0.9)]},
+        # wall blob + one real eye: one eye only.
+        1: {"fish": [(body, 0.9)], "eye": [(wall, 0.95), (upper, 0.8)],
+            "swim bladder": [(bladder, 0.9)]},
+        # a wall blob as the only "bladder": no bladder; the eyes fall back to the body.
+        2: {"fish": [(body, 0.9)], "eye": [(upper, 0.8), (lower, 0.7)],
+            "swim bladder": [(wall, 0.9)]},
+        # a wall blob beside a real bladder: one bladder.
+        3: {"fish": [(body, 0.9)], "eye": [(upper, 0.8), (lower, 0.7)],
+            "swim bladder": [(bladder, 0.8), (wall, 0.9)]},
+        # with a valid body, too many parts inside it are still too many.
+        4: {"fish": [(body, 0.9)], "eye": [(upper, 0.9), (lower, 0.8), (upper, 0.7)],
+            "swim bladder": [(bladder, 0.9), (bladder, 0.8)]},
+    }
+    run, reasons, masks, dropped = _seed_plan(tmp_path, plan, rows=5)
+    assert reasons.tolist() == [[0, 0, 0, 0], [0, ONE_EYE, ONE_EYE, 0], [0, 0, 0, NO], [0, 0, 0, 0],
+                                [0, MANY, MANY, MANY]]
+    assert dropped.tolist() == [[1, 0], [1, 0], [0, 1], [0, 1], [0, 0]]
+    for row in (0, 2, 3):
+        assert np.array_equal(masks[row, 1].astype(bool), upper), row
+        assert np.array_equal(masks[row, 2].astype(bool), lower), row
+    assert np.array_equal(masks[3, 3].astype(bool), bladder)
+    assert run["metrics"]["eye_assignment_body_fallback"][:].tolist() == [False, False, True, False, False]
+    # The raw model counts stay as the model returned them.
+    assert run["metrics"]["detection_count"][:].tolist() == [
+        [1, 3, 1], [1, 2, 1], [1, 2, 1], [1, 2, 2], [1, 3, 2]]
+    assert run.attrs["part_outside_body_dropped_counts"] == {
+        "eye": 2, "swim_bladder": 2, "rows_with_any_dropped": 4}
+    assert run.attrs["seed_validity_contract"]["part_outside_body_max_fraction"] == 0.2
+    assert len(_validate(tmp_path / "rule.zarr")) == 64
+
+
+def test_the_outside_fraction_is_compared_strictly_with_the_sealed_maximum(tmp_path):
+    body = fx.disk(fx.BODY_XY, 18)
+    bladder, lower = fx.disk(fx.BLADDER_XY, 4), fx.disk(fx.EYE_LOWER_XY, 3)
+    # Ten pixels: two outside the body (20%), then three outside (30%).
+    inside = np.argwhere(body & ~fx.disk(fx.EYE_LOWER_XY, 5) & ~fx.disk(fx.BLADDER_XY, 6))
+    outside = np.argwhere(~body)
+    at_limit = np.zeros_like(body)
+    for y, x in [*inside[:8], *outside[:2]]:
+        at_limit[y, x] = True
+    over_limit = np.zeros_like(body)
+    for y, x in [*inside[:7], *outside[:3]]:
+        over_limit[y, x] = True
+    plan = {
+        0: {"fish": [(body, 0.9)], "eye": [(at_limit, 0.9), (lower, 0.8)], "swim bladder": [(bladder, 0.9)]},
+        1: {"fish": [(body, 0.9)], "eye": [(over_limit, 0.9), (lower, 0.8)], "swim bladder": [(bladder, 0.9)]},
+    }
+    _run_group, reasons, _masks, dropped = _seed_plan(tmp_path, plan, rows=2)
+    assert dropped[:, 0].tolist() == [0, 1]
+    assert reasons[1, 1] == ONE_EYE
+    # A stricter sealed maximum drops the 20% instance too.
+    _run_group, _reasons, _masks, dropped = _seed_plan(
+        tmp_path / "strict", plan, rows=2, part_outside_body_max_fraction=0.1)
+    assert dropped[:, 0].tolist() == [1, 1]
+
+
+def test_without_a_valid_body_no_part_is_seeded(tmp_path):
+    body, bladder, upper, lower, _wall = _shapes()
+    plan = {
+        # no fish: the eyes and bladder were detected, but cannot be checked.
+        0: {"eye": [(upper, 0.8), (lower, 0.8)], "swim bladder": [(bladder, 0.9)]},
+        # two fish: the same.
+        1: {"fish": [(body, 0.9), (body, 0.8)], "eye": [(upper, 0.8), (lower, 0.8)]},
+        # no fish and no parts.
+        2: {},
+    }
+    run, reasons, masks, dropped = _seed_plan(tmp_path, plan, rows=3)
+    assert reasons.tolist() == [
+        [NO, BODY_UNAVAILABLE, BODY_UNAVAILABLE, BODY_UNAVAILABLE],
+        [MANY, BODY_UNAVAILABLE, BODY_UNAVAILABLE, NO],
+        [NO, NO, NO, NO],
+    ]
+    assert not masks.any() and not dropped.any()
+    assert run["metrics"]["eye_assignment_reference"][:].tolist() == [0, 0, 0]
+    assert run.attrs["seed_validity_contract"]["without_valid_body"] == "no_eye_or_swim_bladder_seeded"
+
+
+@pytest.mark.parametrize("fraction", [1.0, -0.1, 1.5])
+def test_an_outside_fraction_outside_zero_to_one_is_refused(store, intermediate, fraction):
+    with pytest.raises(seed_mod.SeedRefused, match="outside-body max fraction"):
+        seed_mod.seed_subject_masks_promptable(
+            store, **fx.seed_kwargs(store, intermediate, part_outside_body_max_fraction=fraction))
 
 
 def test_a_row_identity_mismatch_is_refused(seeded):

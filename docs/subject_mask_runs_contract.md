@@ -413,7 +413,7 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
 `workflows/chains/scripts/sam3_mask_seed_infer.py`, and validated by
 `fisheye.segmentation.subject_mask_seed_validation.validate_subject_mask_seed_run`.
 
-- `method = "promptable_subject_mask_seed_v1"`,
+- `method = "promptable_subject_mask_seed_v2"`,
   `run_semantics = "promptable_subject_mask_seed"`,
   `label_schema_id = "subject_v1_lr"`, `available_channels` all true,
   `stage_selector_eligible = false` (a seed is a candidate, never mask
@@ -422,16 +422,28 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   (float16, that instance's probability) of shape `(N, 4, H, W)`, row-aligned
   with the crop run (`source_crop_row_ids` is the identity).
 - `seed_valid` `(N, 4)` bool and `seed_reason_code` `(N, 4)` uint8: a component
-  is written only when its count is right (one fish, two eyes, one swim
-  bladder). Otherwise its mask and probabilities are zero, `seed_valid` is
-  false and the reason is stored (`seed_validity_contract.reason_labels`). An
-  empty seed is not a valid "absent".
+  is written only when its rule holds. The body needs exactly one fish. Then,
+  against that body only, every eye and swim bladder instance with more than
+  `part_outside_body_max_fraction` of its pixels outside the body is dropped
+  (per row, `metrics/part_outside_body_dropped` `(N, 2)` counts the dropped
+  eye and swim bladder instances), and what is left must be exactly two eyes
+  and one swim bladder. A row without a valid body seeds no eye and no swim
+  bladder (`body_unavailable` when one was detected, `no_detection` when not).
+  A component whose rule fails has zero mask and probabilities, `seed_valid`
+  false and its reason stored (`seed_validity_contract.reason_labels`). An
+  empty seed is not a valid "absent". `metrics/detection_count` keeps the
+  model's raw counts, before the containment rule.
+- v2 replaced v1 on 2026-12-22 by adding the containment rule and the
+  no-body rule; v1 runs were written only to scratch copies.
 - Eyes are named by `subject_eye_instances_mask_heading_assignment_v1`
   (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
   `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`).
 - `seed_model_binding`: registered model run id, weights sha256, base weights
-  sha256, environment identity sha256, `model_status_at_seal`, prompt recipe
-  and score threshold. `seed_intermediate` records the intermediate's sha256.
+  sha256, environment identity sha256, `model_status_at_seal`, prompt recipe,
+  score threshold, `seed_method` and `part_outside_body_max_fraction`. The
+  validator refuses a run whose score threshold or outside-body fraction is
+  not the sealed task's, a valid eye or swim bladder seed on a row without a
+  valid body, and a valid one with more than that fraction outside the body. `seed_intermediate` records the intermediate's sha256.
   `seed_payload_sha256` covers `masks_roi`, `mask_probs_roi`, `seed_valid` and
   `seed_reason_code` as written.
 - Not yet carried by the editable run made from a seed: `seed_valid`. Until the
