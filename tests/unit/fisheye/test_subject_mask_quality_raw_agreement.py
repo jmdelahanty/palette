@@ -85,10 +85,10 @@ FROZEN_DIR = (
 # First values of the provisional recipe.  Not yet persisted anywhere; a
 # change before stage 3 must update these deliberately.
 GOLDEN_RAW_AGREEMENT_POLICY_DIGEST = (
-    "3412e1cbca89d71844bd46e345385cc6f4af8574d7ae75cac0a04508c1de2caf"
+    "55fac4469ee194b4e5a74ae93e6c795637f9306e81fac4887eb07465be4d6384"
 )
 GOLDEN_RAW_AGREEMENT_PROFILE_DIGEST = (
-    "c0d3599901cbf5a0037544f1b565d34b00f182b85f368d98008ab6df0c7d9ef5"
+    "e41bae6d06ed4f9c3fe81daae0ab4051f39d6c61bbac6b5096fc6ccd869410fc"
 )
 
 # 6x6 raw eye blobs (36 px each) inside a body that covers rows 2..21.
@@ -242,7 +242,7 @@ def test_halves_of_one_blob_with_an_unlabelled_blob_are_unusable() -> None:
         assert _comp(payload, 0, eye, 2) == pytest.approx(0.5)
         assert _comp(payload, 0, eye, 3) == pytest.approx(0.5)
         # Both eyes share one primary blob: the shaved rule is not evaluated;
-        # this row is unusable through the cut-eye rule alone.
+        # this row is unusable through the cut-eye and fused-pair rules.
         assert not int(payload.component_quality_flags[0, eye]) & (
             COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_RECORDED_FRACTION
             | COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
@@ -279,7 +279,7 @@ def test_two_blobs_with_one_label_each_are_clean() -> None:
     _assert_schema_valid(payload, 1)
 
 
-def test_one_fused_blob_split_along_a_midline_is_recorded_only() -> None:
+def test_one_fused_blob_split_along_a_midline_is_unusable() -> None:
     masks, raw = _block(
         [
             _row(
@@ -292,14 +292,89 @@ def test_one_fused_blob_split_along_a_midline_is_recorded_only() -> None:
     payload = _compute(masks, raw)
     flags = int(payload.observation_quality_flags[0])
 
+    # The fused pair fails on its own reason; the cut-eye reason (another
+    # sizeable raw blob left unlabelled) does not apply.
     assert flags & OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
     assert flags & OBSERVATION_FLAG_EYE_PAIR_SEPARATION_BELOW_MINIMUM
     assert not flags & (
         OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB
         | OBSERVATION_FLAG_SIZEABLE_RAW_EYE_BLOB_UNLABELLED
+        | OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
     )
+    assert not bool(payload.proposed_observation_usable[0])
+    assert payload.proposed_component_usable[0].tolist() == [True, False, False, True]
+    assert _obs(payload, 0, 1) == 1.0  # blobs carrying both labels
+    profile = raw_agreement_quality_profile_for_policy(
+        SubjectV1LrRawAgreementQualityPolicy()
+    )
+    assert profile.observation_flag_map[OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB] == (
+        "eye_pair_shares_raw_blob"
+    )
+    # The existing profile alone calls this row clean.
+    base = compute_subject_mask_quality_block(
+        masks, available_channels=np.ones((4,), dtype=bool), components=_components()
+    )
+    assert bool(base.proposed_observation_usable[0])
+    assert base.proposed_component_usable[0].all()
+    _assert_base_prefix_identical(masks, payload)
+    _assert_schema_valid(payload, 1)
+
+
+def test_touching_eyes_on_separate_raw_blobs_are_not_a_fused_pair() -> None:
+    # Diagonal neighbours are 8-connected, so the raw blobs stay apart only
+    # with a full background gap; a one-pixel gap keeps two blobs.
+    left_blob = (slice(4, 10), slice(4, 9))
+    right_blob = (slice(4, 10), slice(10, 15))
+    masks, raw = _block(
+        [
+            _row(
+                left=_plane(left_blob),
+                right=_plane(right_blob),
+                raw=_plane(left_blob, right_blob),
+            )
+        ]
+    )
+    payload = _compute(masks, raw)
+    flags = int(payload.observation_quality_flags[0])
+
+    assert not flags & (
+        OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
+        | OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB
+    )
+    assert _obs(payload, 0, 0) == 2.0
+    assert _obs(payload, 0, 1) == 0.0
     assert bool(payload.proposed_observation_usable[0])
     assert payload.proposed_component_usable[0].all()
+    _assert_schema_valid(payload, 1)
+
+
+def test_fused_pair_reason_needs_both_eyes_to_label_the_blob() -> None:
+    """The shaved-eye skip and the fused-pair rule share one predicate.
+
+    The right eye's largest raw share is BLOB_A, but most of its pixels lie
+    outside the raw foreground, so it labels no blob.  The pair is not a
+    fused pair; each eye's kept fraction of BLOB_A is then evaluated, so
+    the row cannot escape both rules.
+    """
+
+    right = _plane(A_RIGHT_HALF)  # 18 px inside BLOB_A
+    right[12:16, 4:10] = True  # 24 px outside the raw foreground
+    masks, raw = _block(
+        [_row(left=_plane(A_LEFT_HALF), right=right, raw=_plane(BLOB_A))]
+    )
+    payload = _compute(masks, raw)
+    flags = int(payload.observation_quality_flags[0])
+
+    assert _comp(payload, 0, RIGHT, 1) == pytest.approx(18.0 / 42.0)
+    assert _obs(payload, 0, 1) == 0.0
+    assert not flags & OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
+    assert flags & OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+    for eye in (LEFT, RIGHT):
+        assert int(payload.component_quality_flags[0, eye]) & (
+            COMPONENT_FLAG_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
+        )
+    assert not bool(payload.proposed_observation_usable[0])
+    assert payload.proposed_component_usable[0].tolist() == [True, False, False, True]
     _assert_schema_valid(payload, 1)
 
 
@@ -359,8 +434,14 @@ def test_blob_below_the_size_floor_is_ignored() -> None:
         assert not flags & (
             OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB
         )
-        assert bool(payload.proposed_observation_usable[row])
         assert _obs(payload, row, 2) == 0.0
+    # Rows 0 and 1 are fused pairs (halves of one raw blob): unusable for that
+    # reason alone; the ignored small blob does not add the cut-eye reason.
+    for row in (0, 1):
+        assert int(payload.observation_quality_flags[row]) & (
+            OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
+        )
+    assert payload.proposed_observation_usable.tolist() == [False, False, True]
     assert [_obs(payload, row, 0) for row in range(3)] == [1.0, 1.0, 2.0]
     assert DEFAULT_RAW_EYE_SIZEABLE_BLOB_MINIMUM_AREA_PX == 13
     assert DEFAULT_RAW_EYE_SIZEABLE_BLOB_MINIMUM_FRACTION_OF_LARGEST == 0.30
@@ -373,6 +454,11 @@ def test_blob_below_the_size_floor_is_ignored() -> None:
         raw_eye_sizeable_blob_minimum_fraction_of_largest=0.0,
     )
     assert not bool(lowered.proposed_observation_usable[0])
+    assert int(lowered.observation_quality_flags[0]) & (
+        OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB
+    )
+    # Two labelled blobs plus an exposed third blob stay recorded only.
+    assert bool(lowered.proposed_observation_usable[2])
     _assert_schema_valid(payload, 3)
 
 
@@ -590,7 +676,7 @@ def test_kept_fraction_ignores_stored_pixels_outside_the_raw_blob() -> None:
     assert not bool(payload.proposed_observation_usable[0])
 
 
-def test_fused_blob_split_in_half_is_not_a_shaved_eye() -> None:
+def test_fused_blob_split_in_half_is_unusable_but_not_a_shaved_eye() -> None:
     masks, raw = _block(
         [
             _row(
@@ -618,8 +704,8 @@ def test_fused_blob_split_in_half_is_not_a_shaved_eye() -> None:
             assert not int(payload.component_quality_flags[row, eye]) & (
                 SHAVED_RECORDED | SHAVED_UNUSABLE
             )
-            assert bool(payload.proposed_component_usable[row, eye])
-        assert bool(payload.proposed_observation_usable[row])
+            assert not bool(payload.proposed_component_usable[row, eye])
+        assert not bool(payload.proposed_observation_usable[row])
     assert _obs(payload, 0, 4) == pytest.approx(1.0)  # pair-level coverage
 
 
@@ -728,10 +814,22 @@ def test_new_profile_extends_the_existing_profile_without_changing_it() -> None:
     assert policy.payload()["base_policy"] == (
         SubjectV1LrObservationQualityPolicy().as_manifest()
     )
-    assert policy.payload()["observation_proposal_unusable_flags"][-2:] == [
+    assert policy.payload()["observation_proposal_unusable_flags"][-3:] == [
         "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob",
+        "eye_pair_shares_raw_blob",
         "eye_kept_primary_raw_blob_below_unusable_fraction",
     ]
+    assert policy.payload()["component_proposal_unusable_observation_flags"] == {
+        eye: [
+            "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob",
+            "eye_pair_shares_raw_blob",
+        ]
+        for eye in ("eye_left", "eye_right")
+    }
+    assert "eye_pair_shares_raw_blob" not in policy.payload()["recorded_only_flags"]
+    assert "proposes_both_eyes_and_the_observation_unusable" in (
+        policy.payload()["eye_pair_shares_raw_blob_rule"]
+    )
     assert profile.component_flag_map[128] == (
         "kept_primary_raw_blob_below_recorded_fraction"
     )

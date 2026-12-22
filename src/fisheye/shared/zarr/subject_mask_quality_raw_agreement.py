@@ -3,9 +3,14 @@
 The existing ``subject_v1_lr_observation_local`` profile inspects each stored
 refined mask on its own.  It cannot see the defect where the network predicted
 two eye blobs but the stored ``eye_left``/``eye_right`` pair is one blob cut in
-two, with the other blob left unlabelled.  This recipe keeps every existing
-metric and flag (it calls the existing kernel unchanged) and appends
-same-row comparisons against the raw ``eyes_union`` foreground.
+two, with the other blob left unlabelled, nor the fused pair where the
+network drew both eyes as one blob and the finalizer's midline split stored
+its two halves as ``eye_left`` and ``eye_right``.  This recipe keeps every
+existing metric and flag (it calls the existing kernel unchanged) and appends
+same-row comparisons against the raw ``eyes_union`` foreground.  Both stored
+eyes labelling one raw blob (``eye_pair_shares_raw_blob``) proposes both eyes
+and the observation unusable, whether or not another raw blob is left
+unlabelled.
 
 The raw foreground is an explicit extra input: the decoded raw probability
 binarised at the sealed threshold (``probability >= threshold``) with no
@@ -266,8 +271,12 @@ class SubjectV1LrRawAgreementQualityPolicy:
                 self.shaved_eye_unusable_kept_fraction
             ),
             "shaved_eye_shared_primary_blob_rule": (
-                "not_evaluated_for_either_eye_when_both_stored_eyes_have_the_"
-                "same_primary_raw_blob"
+                "not_evaluated_for_either_eye_when_both_stored_eyes_label_the_"
+                "same_primary_raw_blob_which_is_unusable_by_eye_pair_shares_raw_blob"
+            ),
+            "eye_pair_shares_raw_blob_rule": (
+                "both_stored_eyes_label_the_same_raw_blob_under_label_rule_"
+                "proposes_both_eyes_and_the_observation_unusable"
             ),
             "uncalibrated_thresholds": [
                 "raw_eye_sizeable_blob_minimum_area_px",
@@ -284,12 +293,16 @@ class SubjectV1LrRawAgreementQualityPolicy:
                 "kept_primary_raw_blob_below_unusable_fraction",
             ],
             "component_proposal_unusable_observation_flags": {
-                "eye_left": ["eye_pair_on_one_raw_blob_with_unlabelled_raw_blob"],
-                "eye_right": ["eye_pair_on_one_raw_blob_with_unlabelled_raw_blob"],
+                eye: [
+                    "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob",
+                    "eye_pair_shares_raw_blob",
+                ]
+                for eye in _EYE_COMPONENTS
             },
             "observation_proposal_unusable_flags": [
                 *_EXISTING_OBSERVATION_UNUSABLE_FLAGS,
                 "eye_pair_on_one_raw_blob_with_unlabelled_raw_blob",
+                "eye_pair_shares_raw_blob",
                 "eye_kept_primary_raw_blob_below_unusable_fraction",
             ],
             "recorded_only_flags": [
@@ -299,7 +312,6 @@ class SubjectV1LrRawAgreementQualityPolicy:
                 "stored_outside_raw_source",
                 "raw_source_component_unavailable",
                 "kept_primary_raw_blob_below_recorded_fraction",
-                "eye_pair_shares_raw_blob",
                 "sizeable_raw_eye_blob_unlabelled",
                 "eye_pair_separation_below_minimum",
                 "eye_pair_area_imbalance",
@@ -623,11 +635,9 @@ def compute_subject_mask_raw_agreement_quality_block(
         )
 
         primary_label: dict[int, int | None] = {}
-        primary_blob: dict[int, int | None] = {}
         kept_fraction: dict[int, float] = {}
         for eye in eye_indexes:
             primary_label[eye] = None
-            primary_blob[eye] = None
             if not bool(available[eye]):
                 continue
             _set_metric(
@@ -670,23 +680,27 @@ def compute_subject_mask_raw_agreement_quality_block(
             _set_metric(
                 component_values[row, eye], component_valid[row, eye], c_kept, kept
             )
-            primary_blob[eye] = primary
             kept_fraction[eye] = kept
             if shares[primary] / float(area) >= policy.label_primary_blob_minimum_share:
                 primary_label[eye] = primary
 
+        # Fused pair: both stored eyes label the SAME raw blob, i.e. the
+        # network drew one blob and the stored eyes are pieces of it.  The
+        # pair is proposed unusable below (eye_pair_shares_raw_blob).
+        left_label = primary_label[left_index]
+        right_label = primary_label[right_index]
+        shared_label = left_label is not None and left_label == right_label
+
         # Shaved eye: the stored eye keeps only part of its primary raw blob.
-        # When both stored eyes have the SAME primary raw blob (the fused-pair
-        # case) each legitimately holds about half of it, so neither eye's
-        # per-eye ratio is evaluated; the pair-level coverage stays recorded
-        # in eye_pair_stored_area_over_raw_eye_area.  Thresholds are strict
+        # On a fused pair each stored eye holds only part of the one blob by
+        # construction, so neither eye's per-eye ratio is evaluated; the pair
+        # is already unusable by the fused-pair rule and the pair-level
+        # coverage stays recorded in eye_pair_stored_area_over_raw_eye_area.
+        # The skip uses the same labelled predicate as the fused-pair rule,
+        # so every row it skips is unusable.  Thresholds are strict
         # (< threshold) and compared in float64, so a ratio exactly equal to
         # a threshold is not flagged.
-        shared_primary = (
-            primary_blob[left_index] is not None
-            and primary_blob[left_index] == primary_blob[right_index]
-        )
-        if not shared_primary:
+        if not shared_label:
             for eye, kept in kept_fraction.items():
                 if kept < policy.shaved_eye_recorded_kept_fraction:
                     component_flags[row, eye] |= np.uint16(
@@ -703,9 +717,7 @@ def compute_subject_mask_raw_agreement_quality_block(
 
         if not eyes_available:
             continue
-        left_label = primary_label[left_index]
-        right_label = primary_label[right_index]
-        both_count = int(left_label is not None and left_label == right_label)
+        both_count = int(shared_label)
         labelled = np.zeros((blob_count,), dtype=bool)
         for value in (left_label, right_label):
             if value is not None:
@@ -741,6 +753,8 @@ def compute_subject_mask_raw_agreement_quality_block(
             observation_flags[row] |= np.uint16(
                 OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
             )
+            for eye in eye_indexes:
+                component_usable[row, eye] = False
         if unlabelled_count:
             observation_flags[row] |= np.uint16(
                 OBSERVATION_FLAG_SIZEABLE_RAW_EYE_BLOB_UNLABELLED
@@ -755,6 +769,7 @@ def compute_subject_mask_raw_agreement_quality_block(
     unusable_observation_mask = np.uint16(
         _EXISTING_OBSERVATION_UNUSABLE_MASK
         | OBSERVATION_FLAG_EYE_PAIR_ON_ONE_RAW_BLOB_WITH_UNLABELLED_RAW_BLOB
+        | OBSERVATION_FLAG_EYE_PAIR_SHARES_RAW_BLOB
         | OBSERVATION_FLAG_EYE_KEPT_PRIMARY_RAW_BLOB_BELOW_UNUSABLE_FRACTION
     )
     return SubjectMaskQualityPayload(
