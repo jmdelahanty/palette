@@ -24,6 +24,7 @@ import re
 import sqlite3
 from typing import Any, Mapping, Optional
 
+from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
 from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID
 
 TABLE = "training_run_inputs"
@@ -42,7 +43,15 @@ ABSENT = "absent"
 # One file: tree_sha256 holds the SHA-256 of the file's bytes, file_count is 1
 # and byte_count its size.
 FILE_DIGEST_SCHEMA_ID = "palette.file_sha256.v1"
-DIGEST_SCHEMA_IDS = frozenset({TREE_DIGEST_SCHEMA_ID, FILE_DIGEST_SCHEMA_ID})
+# No content identity: tree_sha256 is the registry's canonical locator hash of
+# current_path (sha256 of the resolved path), file_count and byte_count are 0.
+# It records that the input exists at that path and nothing about its bytes;
+# used for an input whose training-time digest was never recorded.
+LOCATOR_ONLY_DIGEST_SCHEMA_ID = "palette.locator_only_sha256.v1"
+DIGEST_SCHEMA_IDS = frozenset({
+    TREE_DIGEST_SCHEMA_ID, FILE_DIGEST_SCHEMA_ID, LOCATOR_ONLY_DIGEST_SCHEMA_ID,
+    TRAINING_SELECTION_DIGEST_SCHEMA_ID,
+})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 CREATE_TABLE_SQL = f"""
@@ -110,6 +119,8 @@ class TrainingRunInput:
                 raise TrainingRunInputError("a present input needs file_count and byte_count")
             if self.digest_schema_id == FILE_DIGEST_SCHEMA_ID and self.file_count != 1:
                 raise TrainingRunInputError(f"a {FILE_DIGEST_SCHEMA_ID} input is one file")
+            if self.digest_schema_id == LOCATOR_ONLY_DIGEST_SCHEMA_ID and (self.file_count, self.byte_count) != (0, 0):
+                raise TrainingRunInputError(f"a {LOCATOR_ONLY_DIGEST_SCHEMA_ID} input hashes no bytes")
         elif self.presence == ABSENT:
             if self.current_path is not None or self.tree_sha256 is not None:
                 raise TrainingRunInputError("an absent input has no current_path or digest")
@@ -174,6 +185,7 @@ __all__ = [
     "CREATE_TABLE_SQL",
     "DIGEST_SCHEMA_IDS",
     "FILE_DIGEST_SCHEMA_ID",
+    "LOCATOR_ONLY_DIGEST_SCHEMA_ID",
     "PRESENT",
     "ROLES",
     "ROLE_BASE_WEIGHTS",
