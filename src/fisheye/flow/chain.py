@@ -78,10 +78,11 @@ from fisheye.flow.lsf import (
     BjobsCache,
     _revalidate,
     attachable,
-    build_ssh_bjobs_runner,
     latest_attempt_dir,
     read_exit,
     run_attempt,
+    scheduler_cache,
+    settle_unknown_submission,
     unfinished_reason,
     write_json_atomic,
 )
@@ -131,6 +132,8 @@ _CONFIG_KEYS = frozenset({
 # Shared by every step: where jobs are submitted and how the runner waits.
 _SHARED_LSF_KEYS = frozenset({
     "submit_host", "max_wait_s", "poll_s", "heartbeat_stale_s", "bjobs_min_interval_s",
+    # How jobs reach LSF: "bsub" (the default) or "csub" with its own settings.
+    "backend", "csub",
 })
 # What an operator tunes per step.
 _STEP_LSF_KEYS = frozenset({"queue", "ncores", "mem_gb", "walltime", "gpu", "max_wait_s"})
@@ -835,7 +838,17 @@ def run_step(
         evidence = None
         not_valid = str(why)
     if evidence is None:
+        settings = config.steps[step_name].lsf
+        cache = cache or scheduler_cache(config.lsf_state_dir, settings, clock=clock)
         latest = latest_attempt_dir(step_dir)
+        # A csub submission of unknown outcome is settled first: its job is
+        # adopted (and attached to below), or the attempt is recorded as never
+        # submitted. Until the listing can tell, nothing new is submitted.
+        try:
+            settle_unknown_submission(latest, settings=settings, cache=cache, clock=clock)
+        except (RuntimeError, OSError, ValueError) as exc:
+            say(str(exc))
+            return EXIT_FAILED
         if not attachable(latest):
             # Check 5: present but not valid is an operator incident, not a retry.
             if destination.exists():
@@ -855,12 +868,15 @@ def run_step(
                 except FlowConfigError as exc:
                     say(str(exc))
                     return EXIT_REFUSED
+            # csub's sandbox sees only its mounts: a destination outside a
+            # read-write one could never be published, so no job is spent.
+            if settings.backend == "csub" and settings.csub is not None:
+                problem = settings.csub.mount_problem(
+                    "the step's destination folder", destination.parent, "rw")
+                if problem:
+                    say(problem)
+                    return EXIT_REFUSED
         # Check 3 (attach to a live attempt) or check 4 (submit one).
-        settings = config.steps[step_name].lsf
-        cache = cache or BjobsCache(config.lsf_state_dir,
-                                    min_interval_s=settings.bjobs_min_interval_s,
-                                    query=build_ssh_bjobs_runner(settings.submit_host),
-                                    clock=clock)
         try:
             result = run_attempt(
                 step_dir,

@@ -1,0 +1,94 @@
+# Addendum: csub as an optional way to submit runner jobs
+
+- **Status:** implemented in `fisheye.flow.csub_backend`; not deployed, and no real job has run through it. `bsub` over ssh stays the default.
+- **Owner:** the user. Written by the runner's owner (`intake-workflow`); the request mapping is reviewed by `csub-palette-integration`.
+- **Last reviewed:** 2026-12-23, against `main` at `34ba0b6a5` and the csub client at `ecb1880e45fbee56d99dbdab83042d4eccef68dd`.
+- **Amends:** `docs/design/2026-10-07-workflow-runner/README.md` §5.1 (LSF contact). Section numbers refer to that document.
+- **Requested by:** the user, 2026-12-23: "Lets use csub's method for this then?" and "I want to move away from apptainer asap".
+
+## Summary
+
+- A runner config can set `lsf.backend` to `"csub"`. A step's job then goes to csub's broker instead of `bsub` over ssh. The broker submits it as the user and runs it in a sandbox that sees only the mounts the config lists, with no home directory.
+- Only three things differ by backend: how a job is submitted, where LSF's own output is read, and which status call fills the shared cache. Waiting, attaching, the loss record, attempt numbering and "Palette decides done" are the same code.
+- With `backend` absent the runner behaves as before. The `bsub` job script, its submission record and its cache file are unchanged, and tests pin them.
+- Intake and training refuse `backend: "csub"` (see "What stays on bsub").
+
+## What must not change
+
+1. **Palette decides done (§4).** Nothing here touches validators or sentinels.
+2. **NFS evidence first (§5.1).** The job script publishes `heartbeat`, `result.json` and `exit_code` exactly as the `bsub` job does. The scheduler is asked only about a job with no fresh evidence.
+3. **One submission per attempt, and never two jobs for one attempt.** See "A submission nobody knows the outcome of".
+4. **The `bsub` login-node budget.** `bjobs` stays at most once per 5 minutes. csub's status call has its own floor (below).
+
+## Config
+
+```json
+"lsf": {
+  "backend": "csub",
+  "csub": {
+    "checkout": "/home/<user>/gitrepos/csub",
+    "commit": "<40 hex>",
+    "session": "palette-<campaign>",
+    "broker_jobs_dir": "/groups/<lab>/home/<user>/.csub/jobs",
+    "mounts": [
+      {"path": "<flow_root>", "mode": "rw"},
+      {"path": "<the stores a step writes>", "mode": "rw"},
+      {"path": "<the deployment>", "mode": "ro"},
+      {"path": "<the main checkout's .git>", "mode": "ro"},
+      {"path": "<the environment>", "mode": "ro"}
+    ],
+    "python": "<the environment>/bin/python",
+    "env_identity": "<the environment>/IDENTITY.json",
+    "env_identity_sha256": "<64 hex>",
+    "status_min_interval_s": 30
+  }
+}
+```
+
+- `queue`, `ncores`, `mem_gb`, `walltime` and `gpu` keep their meaning and are converted: cores, memory in MB, walltime in minutes, and `gpu: "num=N"` to N GPUs. Any other `gpu` form is refused, and a GPU job needs a queue. The broker turns cores and memory into slots by its own rule; what it resolved is recorded.
+- `submit_host` is not needed: csub's client has its own.
+- The client is run from `checkout` with the runner's interpreter. Nothing is installed. A job is submitted only when the checkout is at `commit` with no changes under `src`.
+
+## Mounts
+
+- The list is fixed in the config and recorded in every submission record.
+- No mount may be inside another. The interpreter, the environment identity, the deployment and the deployment's git directory must be on read-only mounts; the attempt folder and a chain step's destination folder must be on read-write mounts. Together these rules mean no single mount can hold both the code and the place a job writes, so a whole storage root cannot be mounted.
+- The checks run on ws1 before anything is created. A chain step whose destination folder is outside a read-write mount is a refusal (exit 65), and no job is spent.
+- A command that writes a temporary folder and renames it to the destination needs both under one mount: a rename across two mounts fails. The runner checks only the destination's folder.
+
+## The job
+
+- The sandbox has no home directory, so the job script sets `PALETTE_PYTHON` to the configured interpreter and puts its folder first on `PATH`. `scripts/py` already honours `PALETTE_PYTHON`.
+- Every csub job asks for node scratch. `YOLO_CONFIG_DIR` and `MPLCONFIGDIR` go under `TMPDIR`. A job with no `TMPDIR` runs nothing and exits 70.
+- The node hashes the environment's identity file and compares it with the configured digest before it runs anything (exit 78 when it differs). ws1 makes the same check before it submits.
+- A step that needs the Palette image (`ContainerSpec`) is refused: csub's sandbox has no Apptainer.
+
+## Status
+
+- LSF's own output for job N is `<broker_jobs_dir>/N/lsf.out`, which ws1 can read. The submission record names it (`lsf_out`), and the footer check reads it there.
+- The shared cache is filled by one `csub status` call for the whole session. That call reaches a login node, so it is made only for a job with no fresh NFS evidence, at most once per `status_min_interval_s` (30 s or more) across every waiting step and process. It has its own cache file, `csub_<session>_cache.json`.
+- The runner never calls `csub wait`.
+- csub reports `UNKNOWN` for a job LSF has forgotten that recorded no exit code. The cache leaves such a job out, so the loss rule of §5.1 applies to it: two separate complete listings without the job.
+- A session listing names every job the session has ever had. Use one session per campaign so it stays short.
+
+## A submission nobody knows the outcome of
+
+A csub submission can fail after the broker has already submitted the job: the ssh call dies or times out. The same risk exists for `bsub` over ssh, where today the next run simply submits again.
+
+- When the client's answer does not say what happened (any exit other than "invalid request", "policy violation" or "broker misconfigured", or no job id), `submit` writes `submission_unknown.json` in the attempt folder.
+- No new attempt is submitted while that is unsettled. A later run settles it from a complete session listing fetched at least 60 s after the attempt:
+  - one job whose working directory is the attempt folder: it is adopted (`submission.json` is written with `adopted: true`) and waited on;
+  - no such job: `submission_absent.json` is written, and a new attempt may start;
+  - a job the broker has no record of, or two jobs in one attempt folder: nothing is submitted until an operator looks.
+- Settings for another backend or session cannot settle it, and refuse.
+
+## What stays on bsub
+
+- **Intake**, and the supersede path. Intake saves the identity of the directories it owns. Inside csub's sandbox a mount's source includes the mounted sub-path, so that identity differs from the `bsub` view, and a delivery begun on one route fails "directory ownership lost" on the other. The check is not loosened.
+- **Training**, until it has a path without the image.
+
+## Not done
+
+- No job has been submitted through this backend. The first slice is a synthetic step (success, non-zero exit, killed while pending, walltime, controller restart), then one `provider_behavior` task on a scratch copy, compared with its `bsub` result.
+- Not covered by any test yet: GPU decoding against software decoding in the csub environment.
+- `provider_behavior` does not check its output paths against the mounts; a wrong mount list shows up as a failed job.
