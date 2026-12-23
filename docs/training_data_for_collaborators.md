@@ -66,7 +66,7 @@ read the names from the data; never assume a column order.
 | `pose_skel_traditional_v2` | 5 | swim_bladder, eye_left, eye_right, snout_tip, tail_tip | 6 merged sets, 63 training zarrs, and model output in 157 recordings |
 | `traditional_v1` / head | 3 | swim_bladder, eye_left, eye_right | 6 merged sets (57,881 rows), plus 2 older sets that call it `pose_skel_traditional_v2` |
 | `pose_skel_traditional_v3` | 10 | traditional_v2 plus mid_tail and four pectoral-fin points | 32 per-recording training zarrs, no merged set yet. 5 runs are `approved` by a reviewer (about 1,000 rows); 22 are `needs_review` seeds with only the five old points copied in |
-| `pose_skel_head_tail11_fins_v2` | 19 | head, tail_base, 9 tail points, tail_tip, fins, snout_tip | 16 training zarrs, no merged set yet. Tail and snout points are computed from masks, then partly hand-corrected, in 52 versions that cover the same crops several times; 3 versions are `approved` (658 usable rows). Per-point `keypoint_origin` says which points a person placed. Read the rules below before using them |
+| `pose_skel_head_tail11_fins_v2` | 19 | head, tail_base, 9 tail points, tail_tip, fins, snout_tip | 17 training zarrs, no merged set yet (2026-12-23). In 16 of them the tail and snout points are computed from masks, then partly hand-corrected, in 52 versions that cover the same crops several times; 3 versions are `approved` (658 usable rows). One more store holds an approved run of model predictions corrected by a person (133 rows). Per-point `keypoint_origin` says which points a person placed. Read the rules below before using them |
 | unrecorded | 5 | not stored | model output in 89 recordings (GoodBatBadBat, sleepyfish v2); almost certainly traditional_v2, but the run never recorded it |
 
 `skeletons.csv` has the full list with row counts. The registry's own skeleton
@@ -121,8 +121,9 @@ uses in `lr.origin_codes`; a code means the same thing in every run.
 
 Most 19-point runs are *mask-derived versions*: their eleven tail landmarks
 and the snout tip were computed from the body mask (`lr.mask_derived` is true;
-`run_schema_id` in `runs.csv` ends `mask_tail_review.v1`). Two things about
-them cannot be seen from the run alone.
+in `runs.csv` they are the `refined_keypoints_runs` rows whose
+`mask_derivation_status` is filled). Two things about them cannot be seen from
+the run alone.
 
 **A mask corrected later.** When someone corrects a mask after the points
 were computed from it, the store keeps the old points, keeps

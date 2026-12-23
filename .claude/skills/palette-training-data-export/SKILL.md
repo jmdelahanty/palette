@@ -41,7 +41,21 @@ snapshot `palette_registry_20261208_191313.sqlite` (schema 83, integrity ok) in
   preview is recorded in `~/.palette/email_outbox/`.
 - Never export fish-free test recordings. The catalogue lists what exists; it
   is not a list of what may be shared.
-- Work on ws1 with `scripts/py`.
+- Work on ws1 with `scripts/py`, from a clean, separate worktree at a current
+  main commit (`~/gitrepos/palette-worktrees/<name>`). Never build a
+  catalogue or run an export from `~/gitrepos/palette`: that checkout is on an
+  old branch (last commit 2026-09-04; 1,832 commits behind main on
+  2026-12-23) with uncommitted work, and `scripts/py` there imports its old
+  code. It lacks the mask-derivation check, so a catalogue built there would
+  have no answer for outdated tail labels. Do not update, switch or clean it
+  either. `catalog.json` records `palette_commit`; check it after a build.
+- This skill builds a catalogue; it does not run merged-set exports
+  (palette-training-data owns those). If you are ever asked to run one: no
+  export may include a store with SAM 3-seeded masks unless the exporting
+  code contains #631's merge commit, and for keypoints the code must contain
+  #633 and #638 (merged 34ba0b6a, f30f5b7f). Older code trains an empty
+  seeded mask as "nothing there" and admits tail labels whose masks were
+  corrected later. Each export's manifest records the commit it ran at.
 
 ## Step 1: build the catalogue
 
