@@ -5,7 +5,18 @@ with any Janelia account: the folders are world-readable. Nothing needs to be
 copied, and nothing should ever be written there.
 
 Questions go to Jeremy Delahanty. This guide and its tools were written with
-Claude (an AI assistant) and checked against the real stores on 2026-12-08.
+Claude (an AI assistant) and checked against the real stores on 2026-12-08;
+the section on labels outside merged sets was rechecked on 2026-12-23.
+
+**If you have the copy published on 2026-12-08, its rule for 19-point labels
+is wrong.** It said to take any row whose `training_eligible` is true. Use
+the rule in [Reading labels that are not in a merged set
+yet](#reading-labels-that-are-not-in-a-merged-set-yet) instead: approved runs
+only, their `usable_keypoints` rows only, and for versions computed from masks
+two more checks. Measured on 2026-12-23, the old rule reached 5 rows whose
+mask had been corrected after their tail points were computed, among 6,218
+rows it allowed; it also allowed the same crops several times over, once per
+unreviewed version.
 
 - **Reader:** [`docs/examples/palette_zarr_reader.py`](examples/palette_zarr_reader.py),
   one file, needs only `numpy` and `zarr>=3`.
@@ -14,6 +25,8 @@ Claude (an AI assistant) and checked against the real stores on 2026-12-08.
   Published, world-readable, in dated folders (never edited after the fact):
   `/groups/johnson/johnsonlab/jeremy/shared/palette_catalog/<YYYY-MM-DD>/`
   (first: `2026-12-08/`, which also holds a copy of the reader and this guide).
+  A catalogue describes the stores on the day it was built (`catalog.json`,
+  `generated_at_utc`); the stores keep changing.
 - **Registry:** a SQLite database of recordings, fish and models. Read-only
   snapshots with validation receipts are in
   `/groups/johnson/johnsonlab/jeremy/shared/palette_catalog/registry_snapshots/` (see
@@ -53,7 +66,7 @@ read the names from the data; never assume a column order.
 | `pose_skel_traditional_v2` | 5 | swim_bladder, eye_left, eye_right, snout_tip, tail_tip | 6 merged sets, 63 training zarrs, and model output in 157 recordings |
 | `traditional_v1` / head | 3 | swim_bladder, eye_left, eye_right | 6 merged sets (57,881 rows), plus 2 older sets that call it `pose_skel_traditional_v2` |
 | `pose_skel_traditional_v3` | 10 | traditional_v2 plus mid_tail and four pectoral-fin points | 32 per-recording training zarrs, no merged set yet. 5 runs are `approved` by a reviewer (about 1,000 rows); 22 are `needs_review` seeds with only the five old points copied in |
-| `pose_skel_head_tail11_fins_v2` | 19 | head, tail_base, 9 tail points, tail_tip, fins, snout_tip | 16 training zarrs, no merged set yet. Seeded from masks, then partly hand-corrected: per-row `keypoint_origin` and `training_eligible` say which points a person placed and which rows are usable (about 4,800 rows carry hand-placed points) |
+| `pose_skel_head_tail11_fins_v2` | 19 | head, tail_base, 9 tail points, tail_tip, fins, snout_tip | 16 training zarrs, no merged set yet. Tail and snout points are computed from masks, then partly hand-corrected, in 52 versions that cover the same crops several times; 3 versions are `approved` (658 usable rows). Per-point `keypoint_origin` says which points a person placed. Read the rules below before using them |
 | unrecorded | 5 | not stored | model output in 89 recordings (GoodBatBadBat, sleepyfish v2); almost certainly traditional_v2, but the run never recorded it |
 
 `skeletons.csv` has the full list with row counts. The registry's own skeleton
@@ -72,9 +85,11 @@ from palette_zarr_reader import LabelRun
 
 lr = LabelRun(zarr_path, "refined_keypoints_runs/<run>")   # paths from runs.csv
 lr.skeleton_id, lr.keypoint_names, lr.review_state    # "approved", "needs_review" or None
+rows = lr.usable_rows              # the rows that are labels; empty unless approved
 img = lr.image(i)                  # uint8 crop
-xy = lr.keypoints_roi[i]          # (K, 2) in that crop's pixels; NaN = not labelled
-lr.extra.get("training_eligible")  # 19-point runs: rows fit for training
+xy = lr.keypoints_roi[i]          # (K, 2) in that crop's pixels; NaN = no point
+lr.extra["keypoint_origin"][i]     # (K,) where each point came from; names in lr.origin_codes
+lr.mask_derived, lr.point_convention   # see "Versions computed from masks"
 ```
 
 These per-recording runs mix finished labels with seeds and unfinished
@@ -84,7 +99,61 @@ state carry `training_eligible`, which equals `usable_keypoints` on every run;
 treat such a run as not yet reviewed. Other runs with no review state are model
 seeds or older runs. One training zarr can hold an approved run for each
 skeleton, so choose a run by its skeleton and review state, not by the parent
-group's `latest` or `authoritative_run` attribute.
+group's `latest` or `authoritative_run` attribute. `lr.usable_rows` applies the
+approved-and-usable rule for you.
+
+`keypoint_origin` records where each point came from. It does not say whether
+a person reviewed it: every point on a usable row of an approved run was
+accepted by the reviewer, whatever its origin. Each run lists the codes it
+uses in `lr.origin_codes`; a code means the same thing in every run.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0 | `missing` | no point: never labelled, or could not be computed |
+| 1 | `recovered_head` | head point carried over from an older training sample |
+| 2 | `mask_derived` | computed from a subject mask |
+| 3 | `manual` | placed, moved or cleared by a person |
+| 4 | `existing_keypoint` | copied by name from another keypoint run |
+| 5 | `model_prediction` | predicted by a pose model and not changed by a person |
+| 6 | `manual_not_visible` | a person marked the point not visible; the point is NaN and that is a label |
+
+### Versions computed from masks
+
+Most 19-point runs are *mask-derived versions*: their eleven tail landmarks
+and the snout tip were computed from the body mask (`lr.mask_derived` is true;
+`run_schema_id` in `runs.csv` ends `mask_tail_review.v1`). Two things about
+them cannot be seen from the run alone.
+
+**A mask corrected later.** When someone corrects a mask after the points
+were computed from it, the store keeps the old points, keeps
+`usable_keypoints` true and marks nothing. Only comparing mask pixels can
+tell, and Palette does that comparison when the catalogue is built. `runs.csv`
+carries the answer per version:
+
+| `mask_derivation_status` | Meaning |
+| --- | --- |
+| `current` | the masks the points were computed from are unchanged (or the changed rows were approved again against the corrected masks) |
+| `outdated` | at least one row's mask changed since; `mask_derivation_outdated_rows` counts them |
+| `unverifiable`, `error` | Palette could not check; `mask_derivation_reason` says why |
+| empty | not a mask-derived version |
+
+Use a mask-derived version only when it is `approved` **and** `current`.
+Palette's own training export refuses the whole version otherwise. The answer
+is true for the catalogue's date; before training on these labels, ask for a
+fresh catalogue. On 2026-12-23 there were 52 such versions in 16 stores: 20
+current, 32 outdated, and all 3 approved ones current.
+
+**Half a pixel.** Stored keypoints use pixel-edge coordinates: pixel (i, j) is
+centred at (i + 0.5, j + 0.5). Versions made before 2026-12-23 stored the
+points they computed from the body mask (tail landmarks and snout tip) with
+pixel (i, j) centred at (i, j), which is 0.5 px up and left. A point a person
+placed or moved is in the usual convention, and so are the head points.
+`stored_point_convention` in `runs.csv` and `lr.point_convention` say which
+kind a version is: `continuous_pixel_edge` (nothing to do) or `raster_index`.
+For a `raster_index` version, `lr.raster_index_points()` marks the affected
+points; add 0.5 to x and y of those points to bring them into the usual
+convention. The reader shifts nothing itself. On 2026-12-23 all 52 versions
+were `raster_index`.
 
 ## Reading a training set
 
@@ -253,6 +322,12 @@ Useful tables: `training_runs`, `training_models`, `onnx_models`,
   are different: they also hold seeds and unfinished labelling (see "Reading
   labels that are not in a merged set yet"). No registry record yet ties a model
   to a content hash of its training data.
+- **Mask labels in per-recording training zarrs.** This guide gives no rule
+  for reading `refined_subject_masks_runs` inside a `*_training.zarr` as
+  labels, and the catalogue does not mark which rows are labels. An approved
+  component does not make every row a label: a row nobody drew can hold an
+  empty mask that means "unknown", not "nothing there". Use the merged mask
+  set, or ask.
 - **Never write.** Open everything read-only (`mode="r"`). Do not run Palette's
   trainers, exporters, review tools or `Registry()`; they write to the shared
   stores and the registry.
