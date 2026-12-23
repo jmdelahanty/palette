@@ -72,6 +72,10 @@ from fisheye.registry.recording_identity_authority import canonical_dataset_path
 from fisheye.segmentation.promptable_mask_prompt_recipes import effective_inference_parameters
 from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
 from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
+from fisheye.shared.zarr.training_crop_materialization import (
+    EVIDENCE_VERDICT_NOT_THIS_PROVIDER,
+    acquisition_crop_pixel_contract_evidence,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.utils.seal_training_store_tasks import _write_once
 
@@ -138,10 +142,16 @@ def crop_run_facts(store: Path, crop_run: str) -> dict[str, Any]:
     name = (contract or {}).get("name") or crop.attrs.get("roi_pixel_contract_name")
     if contract is None and name:
         source = "declared_roi_pixel_contract_name"
+    evidence = acquisition_crop_pixel_contract_evidence(crop)
     if not name:
-        raise SealRefused(f"crop_runs/{crop_run} declares no pixel contract")
+        why = ""
+        if evidence["verdict"] != EVIDENCE_VERDICT_NOT_THIS_PROVIDER:
+            why = (f" (acquisition crop evidence: {evidence['verdict']}; "
+                   f"reasons {list(evidence['unnamed_reasons'])})")
+        raise SealRefused(f"crop_runs/{crop_run} declares no pixel contract{why}")
     return {"rows": shape[0], "roi_height": shape[1], "roi_width": shape[2],
-            "pixel_contract": str(name), "pixel_contract_source": source}
+            "pixel_contract": str(name), "pixel_contract_source": source,
+            "source_compression": str(evidence["source_compression"])}
 
 
 def refined_component_inventory(store: Path, *, exclude_run: str | None = None) -> list[dict[str, Any]]:
@@ -291,6 +301,7 @@ def seal_store(
             "training_zarr": str(store), "dataset_id": dataset_id, "crop_rows": facts["rows"],
             "pixel_contract": facts["pixel_contract"],
             "pixel_contract_source": facts["pixel_contract_source"],
+            "crop_source_compression": facts["source_compression"],
             "refined_component_inventory": inventory,
             "labeling_store_unapplied_saves": "not_checked_query_not_agreed_with_labeling_owner"}
 
