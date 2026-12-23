@@ -22,6 +22,10 @@ from fisheye.shared.subject_mask_seed_validity import (
     SeedValidityError,
     training_row_validity,
 )
+
+# A source that is itself a merged training export supervises only where its
+# own target_valid_channels is true.
+SOURCE_TARGET_VALID_RULE = "supervised_only_where_source_target_valid_channels"
 from fisheye.shared.training_zarr_helpers import (
     json_dict as _json_dict,
     json_list as _json_list,
@@ -312,6 +316,9 @@ class SubjectResolvedSource:
     # Per row and source channel, whether it may be supervised: only for a
     # mask seed or an editable run made from one; None means every row.
     row_valid: Optional[np.ndarray] = None
+    # What ``row_valid`` comes from (seed validity, the source's own
+    # target_valid_channels, or both); None when row_valid is None.
+    row_valid_rule: Optional[str] = None
 
 
 def _resolve_source_spec(
@@ -371,6 +378,22 @@ def _resolve_source_spec(
         )
     except SeedValidityError as exc:
         raise ValueError(str(exc)) from exc
+    row_valid_rule = SEED_VALIDITY_EXPORT_RULE if row_valid is not None else None
+    if "target_valid_channels" in subject_group:
+        # A merged training export used as a source (review finding N2): its rows
+        # are supervised only where it said so; its empty unsupervised rows must
+        # not become supervised absents in the re-export.
+        source_target_valid = np.asarray(subject_group["target_valid_channels"][:], dtype=np.bool_)
+        if source_target_valid.shape != (int(mask_store.n_rows), len(source_labels)):
+            raise ValueError(
+                f"{source_path.name}: {stage_group}/{subject_run}/target_valid_channels has shape "
+                f"{tuple(source_target_valid.shape)}, not {(int(mask_store.n_rows), len(source_labels))}."
+            )
+        if row_valid is None:
+            row_valid, row_valid_rule = source_target_valid, SOURCE_TARGET_VALID_RULE
+        else:
+            row_valid = np.asarray(row_valid, dtype=np.bool_) & source_target_valid
+            row_valid_rule = f"{SEED_VALIDITY_EXPORT_RULE}+{SOURCE_TARGET_VALID_RULE}"
     roi_images = crop_group["roi_images"]
     if int(roi_images.shape[0]) != int(mask_store.n_rows):
         raise ValueError(
@@ -425,6 +448,7 @@ def _resolve_source_spec(
         row_count=int(mask_store.n_rows),
         input_format=input_format,
         row_valid=row_valid,
+        row_valid_rule=row_valid_rule,
     )
 
 
@@ -1155,7 +1179,7 @@ def export_merged_subject_mask_training_zarr_from_sources(
             "source_index": int(index),
             "source_stage_group": str(source.stage_group),
             "source_run": str(source.subject_run),
-            "rule": SEED_VALIDITY_EXPORT_RULE,
+            "rule": str(source.row_valid_rule),
             "unsupervised_rows_by_channel": {
                 str(label): int(np.sum(~source.row_valid[:, channel]))
                 for channel, label in enumerate(source.source_mask_labels)

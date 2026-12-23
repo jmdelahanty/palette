@@ -260,3 +260,35 @@ def test_seed_validity_changed_after_the_editable_run_was_made_is_refused(tmp_pa
     root = zarr.open_group(str(store), mode="r", use_consolidated=False)
     with pytest.raises(SeedValidityError, match="differs from the seed"):
         check_editable_run_seed_validity(root, editable_run="refined_seed_001", seed_run="seed_001")
+
+
+def test_a_re_export_of_an_export_keeps_its_unsupervised_rows_unsupervised(tmp_path):
+    """Review finding N2: exporting an export honours the source's target_valid_channels."""
+
+    store = _seeded_store(tmp_path)
+    _editable(store)
+    _approve_all(store)
+    first = _export_valid(store, tmp_path / "out1.zarr")
+    assert int((~first).sum()) > 0  # empty, unedited seed rows
+    export_merged_subject_mask_training_zarr(
+        tmp_path / "out1.zarr", tmp_path / "out2.zarr", run_name="export_run", overwrite=True,
+        source_stage_group="subject_mask_runs", subject_run="export_run", crop_run="export_run",
+        subject_label_schema="subject_v1_lr",
+    )
+    validate_merged_subject_mask_training_zarr(tmp_path / "out2.zarr", expected_label_schema_id="subject_v1_lr")
+    out1 = zarr.open_group(str(tmp_path / "out1.zarr"), mode="r", use_consolidated=False)
+    out2 = zarr.open_group(str(tmp_path / "out2.zarr"), mode="r", use_consolidated=False)
+    # Rows are compared through each export's own source row ids.
+    def by_source_row(root, valid):
+        rows = np.asarray(root["source_index/source_roi_idx"][:])
+        return {int(row): tuple(valid[i]) for i, row in enumerate(rows)}
+
+    first_rows = by_source_row(out1, first)
+    second = np.asarray(out2["subject_mask_runs/export_run/target_valid_channels"][:])
+    second_by_first_row = by_source_row(out2, second)
+    first_by_out1_row = {i: tuple(first[i]) for i in range(first.shape[0])}
+    assert second_by_first_row == first_by_out1_row
+    assert int((~second).sum()) == int((~first).sum())
+    assert len(first_rows) == first.shape[0]
+    (record,) = out2.attrs["training_export"]["seed_validity"]
+    assert record["rule"] == "supervised_only_where_source_target_valid_channels"
