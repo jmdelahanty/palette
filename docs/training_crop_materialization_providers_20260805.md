@@ -55,32 +55,65 @@ Every output written by either provider has:
 - `stage_selector_eligible = false` until the enclosing training publication
   passes validation and is activated explicitly.
 
-### Pixel contract of acquisition crop-video runs (2026-12-23)
+### Pixel contract and compression of acquisition crop-video runs (2026-12-23)
+
+The maintainer's decision (2026-12-23): "I need to also make it so we can
+include compressed datastreams as valid training stores, I can't afford to not
+have them because lossless crops are extremely expensive to store. So long as
+the compression is part of the provenance, we need it to be able to be used for
+seeding, training models, etc."
+
+So the pixel contract name describes the pixel representation (PyNvVC luma,
+the Y plane, full-range mono8 from the acquisition crop video), and the
+compression is separate provenance that is always recorded and carried. This
+reverses the first version of this rule (#643), which named lossless runs only.
 
 A run of the `sampled_acquisition_crop_video_hybrid` provider (the
 `training_store` chain's `publish_crops` step) is named
-`orange_mono_pynvvc_luma_uint8_v1`, the acquisition crop-video contract, only
-when it is lossless and every row came from the crop video:
-`source_pixels = "lossless_acquisition_crop_or_explicit_full_frame_fallback"`,
-a PyNvVC luma `decode_backend`, range `0_255`, the frozen lossless GOP-1
-encoder with source pixels `orange.crop.mono8.v1`, all-row byte verification,
-the v1 code map, and `pixel_source_codes` all 0. New runs that meet this carry
-`roi_pixel_contract` and `roi_pixel_contract_name`; runs written before
-2026-12-23 resolve to the same name from the evidence they already hold
-(`authoritative_crop_roi_pixel_contract`), without being rewritten.
+`orange_mono_pynvvc_luma_uint8_v1` when every row came from the crop video and
+the crop video's compression is an admitted rule
+(`fisheye.shared.orange_crop_compression`): the frozen lossless GOP-1 encoder
+(`palette.orange_crop_lossless.v1`) or constant QP
+(`palette.orange_crop_cqp_gop1.v1`: HEVC, profile `external_crop_hevc_cqp_gop1`,
+tuning `hq`, QP 1 to 51, resolved GOP 1). The rest of the evidence is as
+before: a PyNvVC luma `decode_backend`, range `0_255`, source pixels
+`orange.crop.mono8.v1`, all-row byte verification, the v1 code map,
+`pixel_source_codes` all 0, and `source_pixels` naming the same compression
+(`lossless_...` or `cqp_acquisition_crop_or_explicit_full_frame_fallback`).
 
-A run with any full-frame fallback row, or from a constant-QP
-(`cqp_acquisition_crop_or_explicit_full_frame_fallback`) crop video, is
-unnamed. The hybrid contract `orange_mono_pynvvc_luma_hybrid_uint8_v1` does not
-apply to a run with fallback rows: it routes rows through
-`source_pixel_kind_codes` with a different kind map. Missing or contradicting
-evidence leaves a run unnamed; a declared contract the evidence does not
-establish is refused. `acquisition_crop_pixel_contract_evidence(run)` (in
+Every run of the writer records its compression in `source_crop_compression`,
+the attribute and shape the acquisition crop-video exports already use: the
+`classify_crop_summary` record (`rule`, `tuning`, `lossless`, and for constant
+QP `profile_name` and `qp`) plus the recorder summary's path and SHA-256. Runs
+that meet the rule also carry `roi_pixel_contract` and
+`roi_pixel_contract_name`. Runs written before 2026-12-23 resolve to the same
+name, and to the same compression, from the encoder contract they already
+hold, without being rewritten.
+
+Read the compression with `crop_run_source_compression(crop_group)` (in
+`fisheye.shared.orange_crop_compression`). It returns `kind` (`lossless`,
+`constant_qp`, or `unknown` when the run records nothing), the rule, codec,
+profile, tuning, QP and resolved GOP where recorded. New consumers should use
+`crop_run_pixel_source(crop_group, run_id=...)` (in
+`fisheye.shared.zarr.crop_consumer`), which returns the contract and the
+compression together and withholds the contract when the compression is not
+recorded or not admitted. `authoritative_crop_roi_pixel_contract` keeps its
+behaviour for existing callers.
+
+A run with any full-frame fallback row is unnamed. The hybrid contract
+`orange_mono_pynvvc_luma_hybrid_uint8_v1` does not apply to it: it routes rows
+through `source_pixel_kind_codes` with a different kind map. A compression
+outside both rules, or missing or contradicting evidence, leaves a run unnamed;
+a declared contract the evidence does not establish is refused.
+`acquisition_crop_pixel_contract_evidence(run)` (in
 `fisheye.shared.zarr.training_crop_materialization`) says why: every piece is
 listed as present, missing or conflicting, and the verdict is one of `named`,
-`lossy_source`, `evidence_missing`, `evidence_conflicting` or `fallback_row`,
-with `source_compression` (`lossless` or `constant_qp` with its QP) kept
-separately.
+`compression_not_admitted`, `evidence_missing`, `evidence_conflicting` or
+`fallback_row`, with `source_compression` and `constant_qp` kept separately.
+
+The frozen v1 per-row code map labels code 0 `acquisition_crop_video_lossless`
+for constant-QP runs as well. That label is not the compression: read
+`source_crop_compression`.
 
 The cache provider additionally records the cache manifest and payload
 digests. Cache bytes are copied into the destination Zarr; deleting the

@@ -93,12 +93,17 @@ one chain on the Snakemake runner, `training_store`
 person: a recording whose review is not accepted is listed as awaiting review
 and picked up by a later run.
 
-The crop run's pixels are named `orange_mono_pynvvc_luma_uint8_v1` only when
-the crop video is lossless and every reviewed row came from it (no full-frame
-fallback row). New runs then carry `roi_pixel_contract_name`; runs made before
-2026-12-23 resolve to the same name from their recorded evidence. A run with a
-fallback row, or from a constant-QP crop video, has no pixel contract name. See
-`docs/training_crop_materialization_providers_20260805.md`.
+Compressed crop video is a valid training source. The maintainer's decision
+(2026-12-23): "So long as the compression is part of the provenance, we need it
+to be able to be used for seeding, training models, etc." The crop run's pixels
+are named `orange_mono_pynvvc_luma_uint8_v1` when every reviewed row came from
+the crop video (no full-frame fallback row) and the crop video is lossless or
+constant QP under `palette.orange_crop_cqp_gop1.v1`. The name describes the
+pixels; the compression is recorded beside it in `source_crop_compression` and
+read with `crop_run_source_compression`. Runs made before 2026-12-23 resolve to
+the same name and compression from their recorded encoder contract. A run with a
+fallback row, or with a compression outside both rules, has no pixel contract
+name. See `docs/training_crop_materialization_providers_20260805.md`.
 
 Operator steps, all on the workstation:
 

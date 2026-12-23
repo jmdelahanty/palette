@@ -20,6 +20,8 @@ import zarr
 
 from fisheye.shared.orange_crop_compression import (
     CQP_GOP1_RULE_ID,
+    CROP_SOURCE_COMPRESSION_ATTR,
+    recorded_crop_compression,
     CropCompressionRefusal,
     cqp_gop1_compression,
 )
@@ -838,10 +840,22 @@ def write_sampled_acquisition_crop_hybrid(
                 f"Persisted crop row {row} differs from its declared pixel provider."
             )
 
+    # The compression is provenance every run carries, under the attr and in
+    # the shape the acquisition crop-video training exports already use
+    # (source_crop_compression: the classify_crop_summary record plus the
+    # summary path and SHA-256), re-checked from the encoder contract.
+    run.attrs[CROP_SOURCE_COMPRESSION_ATTR] = {
+        **recorded_crop_compression(
+            source.encoder_contract["encoder"],
+            source.encoder_contract.get("crop_compression"),
+        ),
+        "summary_path": str(source.summary_path),
+        "summary_sha256": source.summary_sha256,
+    }
     # Name the stored pixels only under the rule the resolver applies to every
     # run of this provider (crop_consumer.authoritative_crop_roi_pixel_contract):
-    # lossless crop video and no full-frame fallback row.  Otherwise neither
-    # attr is written and the run stays unnamed.
+    # an admitted compression (lossless or constant QP) and no full-frame
+    # fallback row.  Otherwise neither attr is written and the run is unnamed.
     pixel_contract = sampled_acquisition_crop_roi_pixel_contract(run)
     if pixel_contract is not None:
         run.attrs["roi_pixel_contract"] = pixel_contract

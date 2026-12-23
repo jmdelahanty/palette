@@ -18,6 +18,14 @@ from typing import Any, Mapping
 import numpy as np
 import zarr
 
+from fisheye.shared.orange_crop_compression import (
+    CQP_GOP1_PROFILE,
+    CQP_TUNING,
+    CROP_SOURCE_COMPRESSION_ATTR,
+    CropCompressionRefusal,
+    LOSSLESS_PROFILE,
+    recorded_crop_compression,
+)
 from fisheye.shared.roi_pixel_contract import (
     ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
     SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
@@ -616,12 +624,14 @@ def validate_sampled_acquisition_crop_hybrid_materialization(
 ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_ID = (
     "palette.acquisition_crop_pixel_contract_evidence"
 )
-ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_VERSION = 1
+# Version 2 (2026-12-23): admitted constant-QP sources are named; the
+# ``lossy_source`` verdict became ``compression_not_admitted``.
+ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_VERSION = 2
 # Verdicts, in the order a run's reasons are listed.  ``named`` is the only
 # verdict that names the run's pixels.
 EVIDENCE_VERDICT_NAMED = "named"
 EVIDENCE_VERDICT_NOT_THIS_PROVIDER = "not_this_provider"
-EVIDENCE_VERDICT_LOSSY_SOURCE = "lossy_source"
+EVIDENCE_VERDICT_COMPRESSION_NOT_ADMITTED = "compression_not_admitted"
 EVIDENCE_VERDICT_EVIDENCE_MISSING = "evidence_missing"
 EVIDENCE_VERDICT_EVIDENCE_CONFLICTING = "evidence_conflicting"
 EVIDENCE_VERDICT_FALLBACK_ROW = "fallback_row"
@@ -634,16 +644,19 @@ SOURCE_COMPRESSION_UNKNOWN = "unknown"
 
 _ABSENT = object()
 
-# Encoder fields that make the crop video the frozen lossless GOP-1 stream.
-_LOSSLESS_CROP_ENCODER_EVIDENCE = {
+# Encoder fields every admitted crop stream shares, lossless or constant QP.
+_CROP_ENCODER_EVIDENCE = {
     "codec": "hevc",
-    "tuning": "lossless",
-    "rate_control_strategy": "lossless",
-    "profile_name": "external_crop_hevc_lossless_gop1",
-    "qp": 0,
     "resolved_gop_length": 1,
     "source_format": "mono8",
     "resize_enabled": False,
+}
+# Encoder fields that differ by admitted compression rule.
+_LOSSLESS_ENCODER_RULE_EVIDENCE = {
+    "tuning": "lossless",
+    "rate_control_strategy": "lossless",
+    "profile_name": LOSSLESS_PROFILE,
+    "qp": 0,
 }
 _CROP_SOURCE_PIXEL_CONTRACT_EVIDENCE = {
     "id": "orange.crop.mono8.v1",
@@ -687,10 +700,13 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
     Every piece of evidence the pixel-contract rule relies on is listed as
     ``present`` (as required), ``missing`` or ``conflicting``, with the value
     read and the value required.  ``unnamed_reasons`` lists every reason the
-    run is unnamed, in a fixed order (``lossy_source``, ``evidence_missing``,
-    ``evidence_conflicting``, ``fallback_row``), and ``verdict`` is the first
-    of them, or ``named``.  ``source_compression`` keeps lossless and
-    constant-QP sources apart whatever the verdict.  The run is only read.
+    run is unnamed, in a fixed order (``compression_not_admitted``,
+    ``evidence_missing``, ``evidence_conflicting``, ``fallback_row``), and
+    ``verdict`` is the first of them, or ``named``.  The compression is
+    re-checked by its owner (``orange_crop_compression.recorded_crop_compression``):
+    the lossless encoder and ``palette.orange_crop_cqp_gop1.v1`` are both
+    admitted and both named; ``source_compression``, ``compression`` and
+    ``constant_qp`` keep them apart.  The run is only read.
     """
 
     attrs = run.attrs
@@ -741,7 +757,6 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
         "expected": True,
     }
     source_pixels = attrs.get("source_pixels", _ABSENT)
-    add("source_pixels", source_pixels, SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS)
     add("source_pixel_range", attrs.get("source_pixel_range", _ABSENT), "0_255")
     backend = attrs.get("decode_backend", _ABSENT)
     add(
@@ -771,19 +786,65 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
         1,
     )
     crop_compression = _get(encoder_contract, "crop_compression")
-    # Absent is what a lossless source requires; any value conflicts.
-    pieces["acquisition_encoder_contract.crop_compression"] = {
-        "status": (
-            EVIDENCE_STATUS_PRESENT
-            if crop_compression is _ABSENT
-            else EVIDENCE_STATUS_CONFLICTING
-        ),
-        "observed": _jsonable(crop_compression),
-        "expected": None,
-    }
     encoder = _get(encoder_contract, "encoder")
-    for key, expected in _LOSSLESS_CROP_ENCODER_EVIDENCE.items():
+    # The compression rule, re-checked by its owner against what the run
+    # records: the lossless encoder, or palette.orange_crop_cqp_gop1.v1.
+    compression: dict[str, Any] | None = None
+    compression_refusal: str | None = None
+    if encoder is _ABSENT:
+        pieces["compression"] = {"status": EVIDENCE_STATUS_MISSING, "observed": None,
+                                 "expected": "an admitted crop compression rule"}
+    else:
+        try:
+            compression = recorded_crop_compression(
+                encoder if isinstance(encoder, Mapping) else None,
+                None if crop_compression is _ABSENT else crop_compression,
+            )
+        except CropCompressionRefusal as exc:
+            compression_refusal = str(exc)
+        pieces["compression"] = {
+            "status": EVIDENCE_STATUS_PRESENT if compression else EVIDENCE_STATUS_CONFLICTING,
+            "observed": compression if compression else compression_refusal,
+            "expected": "an admitted crop compression rule",
+        }
+    constant_qp = compression is not None and compression["lossless"] is False
+    for key, expected in _CROP_ENCODER_EVIDENCE.items():
         add(f"acquisition_encoder_contract.encoder.{key}", _get(encoder, key), expected)
+    # Per-rule fields: the rule the run's own crop_compression names, else lossless.
+    rule_fields = (
+        {"tuning": CQP_TUNING, "rate_control_strategy": "cqp",
+         "profile_name": CQP_GOP1_PROFILE, "qp": _get(crop_compression, "qp")}
+        if crop_compression is not _ABSENT
+        else _LOSSLESS_ENCODER_RULE_EVIDENCE
+    )
+    for key, expected in rule_fields.items():
+        add(f"acquisition_encoder_contract.encoder.{key}", _get(encoder, key), expected)
+    # source_pixels names the same compression the encoder contract records.
+    add(
+        "source_pixels",
+        source_pixels,
+        SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS
+        if crop_compression is not _ABSENT
+        else SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS,
+    )
+    # A stamped compression record must be the one the encoder contract implies.
+    stamped = attrs.get(CROP_SOURCE_COMPRESSION_ATTR, _ABSENT)
+    if stamped is not _ABSENT:
+        stamped_core = (
+            {k: v for k, v in stamped.items() if k not in ("summary_path", "summary_sha256")}
+            if isinstance(stamped, Mapping)
+            else stamped
+        )
+        stamped_summary_ok = isinstance(stamped, Mapping) and (
+            stamped.get("summary_path") == attrs.get("acquisition_crop_summary_path")
+            and stamped.get("summary_sha256") == attrs.get("acquisition_crop_summary_sha256")
+        )
+        add(
+            CROP_SOURCE_COMPRESSION_ATTR,
+            stamped,
+            "the compression the encoder contract records, with the run's summary path and SHA-256",
+            ok=compression is not None and stamped_core == compression and stamped_summary_ok,
+        )
     pixel = _get(encoder_contract, "source_pixel_contract")
     for key, expected in _CROP_SOURCE_PIXEL_CONTRACT_EVIDENCE.items():
         add(
@@ -839,28 +900,17 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
                     )
                 )
 
-    lossy = (
-        source_pixels == SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS
-        or crop_compression is not _ABSENT
-    )
-    if lossy:
-        source_compression = SOURCE_COMPRESSION_CONSTANT_QP
-    elif (
-        source_pixels == SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS
-        and all(
-            pieces[f"acquisition_encoder_contract.encoder.{key}"]["status"]
-            == EVIDENCE_STATUS_PRESENT
-            for key in ("tuning", "rate_control_strategy", "qp")
-        )
-    ):
-        source_compression = SOURCE_COMPRESSION_LOSSLESS
-    else:
+    if compression is None:
         source_compression = SOURCE_COMPRESSION_UNKNOWN
+    elif constant_qp:
+        source_compression = SOURCE_COMPRESSION_CONSTANT_QP
+    else:
+        source_compression = SOURCE_COMPRESSION_LOSSLESS
 
     statuses = {name: piece["status"] for name, piece in pieces.items()}
     reasons: list[str] = []
-    if lossy:
-        reasons.append(EVIDENCE_VERDICT_LOSSY_SOURCE)
+    if pieces["compression"]["status"] == EVIDENCE_STATUS_CONFLICTING:
+        reasons.append(EVIDENCE_VERDICT_COMPRESSION_NOT_ADMITTED)
     if any(status == EVIDENCE_STATUS_MISSING for status in statuses.values()):
         reasons.append(EVIDENCE_VERDICT_EVIDENCE_MISSING)
     if any(status == EVIDENCE_STATUS_CONFLICTING for status in statuses.values()):
@@ -872,8 +922,8 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
         # describe this run either; it stays unnamed.
         reasons.append(EVIDENCE_VERDICT_FALLBACK_ROW)
     named = not reasons
-    if named and source_compression != SOURCE_COMPRESSION_LOSSLESS:  # pragma: no cover
-        raise AssertionError("A named acquisition crop run must be lossless.")
+    if named and compression is None:  # pragma: no cover
+        raise AssertionError("A named acquisition crop run must record an admitted compression.")
     report.update(
         {
             "verdict": EVIDENCE_VERDICT_NAMED if named else reasons[0],
@@ -884,7 +934,9 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
             ),
             "pieces": pieces,
             "source_compression": source_compression,
-            "constant_qp": _jsonable(_get(crop_compression, "qp")),
+            "compression": compression,
+            "compression_refusal": compression_refusal,
+            "constant_qp": compression["qp"] if constant_qp else None,
             "row_count": row_count,
             "fallback_row_count": fallback_rows,
             # Recorded by the writer from the recorder summary's
@@ -915,12 +967,17 @@ def sampled_acquisition_crop_roi_pixel_contract(run: Any) -> dict[str, Any] | No
     A run of this provider is named the canonical acquisition crop-video
     contract (``orange_mono_pynvvc_luma_uint8_v1``) only when
     :func:`acquisition_crop_pixel_contract_evidence` returns the ``named``
-    verdict: lossless source, every piece of evidence present, and no
-    full-frame fallback row.  Otherwise it is unnamed (``None``); the evidence
-    report says why.  A declared ``roi_pixel_contract`` or
-    ``roi_pixel_contract_name`` must equal what the evidence establishes, and a
-    declaration the evidence does not support is refused with the reason.  Runs
-    of any other provider return ``None``.
+    verdict: an admitted compression (lossless or
+    ``palette.orange_crop_cqp_gop1.v1``, maintainer decision 2026-12-23), every
+    piece of evidence present, and no full-frame fallback row.  The name
+    describes the pixel representation; the compression is separate provenance,
+    read with ``orange_crop_compression.crop_run_source_compression`` (new
+    consumers use ``crop_consumer.crop_run_pixel_source``, which returns both).
+    Otherwise the run is unnamed (``None``); the evidence report says why.  A
+    declared ``roi_pixel_contract`` or ``roi_pixel_contract_name`` must equal
+    what the evidence establishes, and a declaration the evidence does not
+    support is refused with the reason.  Runs of any other provider return
+    ``None``.
     """
 
     report = acquisition_crop_pixel_contract_evidence(run)
@@ -946,13 +1003,13 @@ def sampled_acquisition_crop_roi_pixel_contract(run: Any) -> dict[str, Any] | No
     if raw_contract is not None and normalize_pixel_contract(raw_contract) != expected:
         raise ValueError(
             "Acquisition-hybrid training crop run declares roi_pixel_contract "
-            "that differs from the lossless crop-video PyNvVC luma contract its "
+            "that differs from the crop-video PyNvVC luma contract its "
             "evidence establishes."
         )
     if raw_name is not None and raw_name != expected["name"]:
         raise ValueError(
             "Acquisition-hybrid training crop run declares roi_pixel_contract_name "
-            f"{raw_name!r}, which differs from the lossless crop-video PyNvVC luma "
+            f"{raw_name!r}, which differs from the crop-video PyNvVC luma "
             "contract its evidence establishes."
         )
     return expected
@@ -1246,7 +1303,7 @@ __all__ = [
     "EVIDENCE_VERDICT_EVIDENCE_CONFLICTING",
     "EVIDENCE_VERDICT_EVIDENCE_MISSING",
     "EVIDENCE_VERDICT_FALLBACK_ROW",
-    "EVIDENCE_VERDICT_LOSSY_SOURCE",
+    "EVIDENCE_VERDICT_COMPRESSION_NOT_ADMITTED",
     "EVIDENCE_VERDICT_NAMED",
     "EVIDENCE_VERDICT_NOT_THIS_PROVIDER",
     "SOURCE_COMPRESSION_CONSTANT_QP",
