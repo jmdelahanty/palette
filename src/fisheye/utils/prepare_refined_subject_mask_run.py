@@ -11,6 +11,13 @@ otherwise open an existing run for editing), then calls the function, which
 writes ``refined_subject_masks_runs/<RUN>`` with every component ``pending``
 and, for a mask seed, the seed's per-row ``seed_valid``.
 
+The new run does not become ``latest`` of ``refined_subject_masks_runs`` when
+the store already has a refined subject-mask run with any approved component
+(review finding S8): readers that follow ``latest`` keep reading the
+reviewed run, not a pending seed. On a store with no approved component it
+becomes ``latest`` as every editable run made by ``prepare_refined_subject_run``
+does. The summary says which (``took_latest``).
+
 The store is opened with unconsolidated metadata for the write, as the
 ``seed`` step opens it. If the store root carries consolidated metadata, it
 is re-consolidated as the last step and the consolidated view is checked to
@@ -26,7 +33,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 EXIT_DONE = 0
 EXIT_FAILED = 1
@@ -65,11 +72,13 @@ def prepare_refined_subject_mask_run(
     parent = root.get(STAGE)
     if parent is not None and str(refined_run) in parent:
         raise PrepareRefused(f"destination exists: {STAGE}/{refined_run}")
+    approved = approved_refined_components(root)
     _source, refined = prepare_refined_subject_run(
         root,
         subject_run=str(subject_run),
         refined_run=str(refined_run),
         components=list(components) if components else None,
+        publish_latest=not approved,
     )
     status = refined.group.attrs.get(RUN_COMPLETION_STATUS_ATTR)
     if status != RUN_STATUS_COMPLETE:
@@ -82,7 +91,26 @@ def prepare_refined_subject_mask_run(
         "components": list(refined.component_names),
         "rows": int(refined.group["masks_roi"].shape[0]),
         "seed_validity": dict(attrs["seed_validity"]) if "seed_validity" in attrs else None,
+        "took_latest": not approved,
+        "approved_components_elsewhere": approved,
     }
+
+
+def approved_refined_components(root: Any) -> list[str]:
+    """``run/component`` for every approved component of an existing refined subject-mask run."""
+
+    parent = root.get(STAGE)
+    found: list[str] = []
+    if parent is None:
+        return found
+    for run_name in sorted(parent.group_keys()):
+        reviews = parent[run_name].attrs.get("component_review_statuses")
+        if not isinstance(reviews, Mapping):
+            continue
+        for component, payload in sorted(reviews.items()):
+            if isinstance(payload, Mapping) and str(payload.get("state") or "").strip().lower() == "approved":
+                found.append(f"{run_name}/{component}")
+    return found
 
 
 def _parser() -> argparse.ArgumentParser:

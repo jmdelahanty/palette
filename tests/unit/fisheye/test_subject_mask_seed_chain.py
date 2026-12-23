@@ -236,3 +236,46 @@ def test_the_editable_run_command_refuses_and_publishes_like_the_seed_command(tm
     assert view["refined_subject_masks_runs"]["r1"].attrs[RUN_COMPLETION_STATUS_ATTR] == "complete"
     with pytest.raises(prepare_mod.PrepareRefused, match="destination exists"):
         prepare_mod.prepare_refined_subject_mask_run(store, subject_run="seed_001", refined_run="r1")
+
+
+def test_the_editable_run_does_not_take_latest_from_a_reviewed_run(tmp_path):
+    """Review finding S8: readers of refined_subject_masks_runs latest keep the reviewed run."""
+
+    from fisheye.tune import refined_subject_mask_review as review
+
+    store = fx.make_store(tmp_path / "rec_training.zarr")
+    path = tmp_path / "seed.npz"
+    fx.write_intermediate(store, path)
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, path))
+    first = prepare_mod.prepare_refined_subject_mask_run(store, subject_run="seed_001", refined_run="reviewed")
+    assert first["took_latest"] is True  # nothing approved yet: as before
+    root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
+    parent = root["refined_subject_masks_runs"]
+    assert parent.attrs["latest"] == "reviewed"
+    review.apply_component_review_status(
+        parent, "reviewed", parent["reviewed"], component_name="subject_body", state="approved",
+        method="manual", intended_use="training", reviewer="pytest", notes=None, zarr_path=store,
+    )
+    before = {key: parent.attrs.get(key) for key in
+              ("latest", "latest_complete", "refined_subject_mask_review_status_latest")}
+    fx.write_intermediate(store, tmp_path / "seed2.npz")
+    seed_mod.seed_subject_masks_promptable(
+        store, **fx.seed_kwargs(store, tmp_path / "seed2.npz", run_name="seed_002"))
+    second = prepare_mod.prepare_refined_subject_mask_run(store, subject_run="seed_002", refined_run="reseed")
+    assert second["took_latest"] is False
+    assert second["approved_components_elsewhere"] == ["reviewed/subject_body"]
+    parent = zarr.open_group(str(store), mode="r", use_consolidated=False)["refined_subject_masks_runs"]
+    assert {key: parent.attrs.get(key) for key in before} == before
+    assert parent["reseed"].attrs[RUN_COMPLETION_STATUS_ATTR] == "complete"
+    assert parent["reseed"].attrs["latest_publication"] == "withheld_by_writer"
+    assert "latest_pending" not in dict(parent.attrs) or parent.attrs.get("latest_pending") != "reseed"
+    assert len(probes.refined_subject_mask_editable_run(
+        {"training_zarr": str(store), "editable_run": "reseed", "seed_run": "seed_002"})) == 64
+    # Nor does an annotator's applied edit move latest to it.
+    summary = review.write_refined_subject_mask_edit(
+        store, refined_run="reseed", component_name="swim_bladder", roi_index=2,
+        mask=fx.disk(fx.BLADDER_XY, 4).astype(np.uint8), expected_row_revision=0,
+    )
+    assert summary["ok"] is True
+    parent = zarr.open_group(str(store), mode="r", use_consolidated=False)["refined_subject_masks_runs"]
+    assert parent.attrs.get("latest") == before["latest"]
