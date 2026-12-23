@@ -413,9 +413,17 @@ def build_gated_v6_source(
     return source, members
 
 
-def build_gated_v7_source(tmp_path: Path, monkeypatch, *, record_pixel_digest: bool = True):
+def build_gated_v7_source(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    record_pixel_digest: bool = True,
+    pixel_provider: dict[str, Any] | None = None,
+):
     """``record_pixel_digest=False`` makes the eye-geometry run a
-    ``pixels_unverified_candidate`` (its mask run recorded no pixel digest)."""
+    ``pixels_unverified_candidate`` (its mask run recorded no pixel digest).
+    ``pixel_provider`` is the run's sealed provider record; absent, the
+    standard ``verified_pixel_reader`` record (as #611's v7 fixture writes)."""
 
     source = tmp_path / "source.zarr"
     _build_v6_base(monkeypatch, source, FRAMES)
@@ -437,7 +445,12 @@ def build_gated_v7_source(tmp_path: Path, monkeypatch, *, record_pixel_digest: b
 
     monkeypatch.setattr(tv7, "_publish_refined_run", publish_then_install)
     root = zarr.open_group(str(source), mode="a", use_consolidated=False)
-    tv7.write_eye_geometry_run(root, rows=ROWS, record_pixel_digest=record_pixel_digest)
+    tv7.write_eye_geometry_run(
+        root,
+        rows=ROWS,
+        record_pixel_digest=record_pixel_digest,
+        pixel_provider=pixel_provider,
+    )
     raw_group = root.require_group(f"subject_mask_runs/{RAW_RUN}")
     raw_group.attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE] = copy.deepcopy(members.raw.manifest)
     zarr.consolidate_metadata(str(source))
@@ -712,91 +725,246 @@ def test_gated_v7_direct_run(tmp_path, monkeypatch, backend) -> None:
     assert pixels["pixels_verified"] is True
     assert pixels["pixels_verified_required"] is True
     assert pixels["allow_unverified_eye_geometry_pixels"] is False
+    # A standard run: the eye-geometry fixture records the verified pixel
+    # reader, so no provider opt-in is needed or recorded.
+    assert pixels["pixel_provider"] == STANDARD_PROVIDER
+    assert pixels["pixel_provider_standard_required"] is True
+    assert pixels["allow_custom_eye_geometry_pixel_provider"] is False
+    admission = attrs["eye_angle_source_contracts"]["ellipse_source"]["admission"]
+    assert admission["pixel_provider_standard_required"] is True
+    assert admission["allow_custom_eye_geometry_pixel_provider"] is False
     assert "mask_quality_gate" in contract
     assert eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs) == contract
 
 
+STANDARD_PROVIDER = {"kind": "verified_pixel_reader", "factory": None}
+CUSTOM_PROVIDER = dict(tv7.CUSTOM_PROVIDER)
 UNVERIFIED_FLAG = eye_writer.EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG
 UNVERIFIED_MESSAGE = (
     r"'pixels_unverified_candidate' eye-geometry run.*--allow-unverified-eye-geometry-pixels"
 )
+CUSTOM_PROVIDER_FLAG = eye_writer.EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG
+CUSTOM_PROVIDER_MESSAGE = tv7.CUSTOM_REFUSAL
+_UNVERIFIED_PIXELS_RULE = (
+    "an eye-geometry run whose crop pixels were not verified against the "
+    "digest mask inference recorded is refused unless "
+    "--allow-unverified-eye-geometry-pixels is given"
+)
+_PIXEL_PROVIDER_RULE = (
+    "an eye-geometry run whose pixels came from a custom pixel provider (not "
+    "the verified pixel reader the producer builds itself) is refused unless "
+    "--allow-custom-eye-geometry-pixel-provider is given"
+)
+# The two independent v7 eye-geometry admissions the gate must honour:
+# (source builder kwargs, refusal, opt-in flag, opt-in keyword, the
+# eye_geometry_pixels record the admitted run must carry).
+_V7_PIXEL_ADMISSIONS = {
+    "unverified_pixels": (
+        {"record_pixel_digest": False},
+        UNVERIFIED_MESSAGE,
+        UNVERIFIED_FLAG,
+        "allow_unverified_eye_geometry_pixels",
+        {
+            "pixels_verified": False,
+            "candidate_status": "pixels_unverified_candidate",
+            "pixels_verified_required": False,
+            "allow_unverified_eye_geometry_pixels": True,
+            "rule": _UNVERIFIED_PIXELS_RULE,
+            # The fixture's provider is the standard one.
+            "pixel_provider": STANDARD_PROVIDER,
+            "pixel_provider_standard_required": True,
+            "allow_custom_eye_geometry_pixel_provider": False,
+            "pixel_provider_rule": _PIXEL_PROVIDER_RULE,
+        },
+    ),
+    "custom_provider": (
+        # Verified digests: only the provider is non-standard.
+        {"pixel_provider": CUSTOM_PROVIDER},
+        CUSTOM_PROVIDER_MESSAGE,
+        CUSTOM_PROVIDER_FLAG,
+        "allow_custom_eye_geometry_pixel_provider",
+        {
+            "pixels_verified": True,
+            "candidate_status": "pixels_verified_candidate",
+            "pixels_verified_required": True,
+            "allow_unverified_eye_geometry_pixels": False,
+            "rule": _UNVERIFIED_PIXELS_RULE,
+            "pixel_provider": CUSTOM_PROVIDER,
+            "pixel_provider_standard_required": False,
+            "allow_custom_eye_geometry_pixel_provider": True,
+            "pixel_provider_rule": _PIXEL_PROVIDER_RULE,
+        },
+    ),
+}
 
 
-def test_gated_v7_unverified_pixels_refused_by_default_and_admitted_by_opt_in(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("admission_case", sorted(_V7_PIXEL_ADMISSIONS))
+def test_gated_v7_pixel_admission_refused_by_default_and_admitted_by_opt_in(
+    tmp_path, monkeypatch, admission_case
 ) -> None:
-    """The gate neither bypasses nor replaces the v7 pixel admission: a gated
-    v7 run over an unverified-pixel eye-geometry run is refused unless the
-    opt-in is given, in the direct writer and the materializer, and the opt-in
-    reaches the gated path and is recorded beside the gate block."""
+    """The gate neither bypasses nor replaces the v7 eye-geometry pixel
+    admissions: a gated v7 run over an unverified-pixel or a custom-provider
+    eye-geometry run is refused unless that admission's own opt-in is given,
+    in the direct writer and the materializer, and the opt-in reaches the
+    gated path and is recorded beside the gate block."""
 
-    source, members = build_gated_v7_source(tmp_path, monkeypatch, record_pixel_digest=False)
+    builder_kwargs, refusal, flag, keyword, expected_pixels = _V7_PIXEL_ADMISSIONS[
+        admission_case
+    ]
+    source, members = build_gated_v7_source(tmp_path, monkeypatch, **builder_kwargs)
     zarr.consolidate_metadata(str(source))
-    # Direct writer, gated, no opt-in: refused before anything is written.
-    with pytest.raises(ValueError, match=UNVERIFIED_MESSAGE):
-        run_writer(source, "eye_gated", V7, *gate_args(members))
+    # Direct writer, gated, no opt-in: refused before anything is written
+    # (serial driver and per-chunk workers).
+    for backend in ("serial_driver", "dask_worker_chunks"):
+        with pytest.raises(ValueError, match=refusal):
+            run_writer(source, "eye_gated", V7, *gate_args(members), backend=backend)
     root = zarr.open_group(str(source), mode="r", use_consolidated=False)
     assert "eye_gated" not in (root.get("analysis/eye_angle_runs") or {})
+    plan_args = dict(
+        run_name="eye_gated_m",
+        eye_angle_method_version=V7,
+        mask_quality_run=QUALITY_RUN,
+        mask_quality_store=members.store,
+        eye_geometry_run=tv7.GEOMETRY_RUN,
+        **tmv6._MATERIALIZE_ARGS,
+    )
     # Materializer plan, gated, no opt-in: refused.
-    with pytest.raises(ValueError, match=UNVERIFIED_MESSAGE):
+    with pytest.raises(ValueError, match=refusal):
         mod.build_eye_angle_materialization_plan(
-            source,
-            scratch_root=tmp_path / "scratch_refused",
-            run_name="eye_gated_m",
-            eye_angle_method_version=V7,
-            mask_quality_run=QUALITY_RUN,
-            mask_quality_store=members.store,
-            eye_geometry_run=tv7.GEOMETRY_RUN,
-            **tmv6._MATERIALIZE_ARGS,
+            source, scratch_root=tmp_path / "scratch_refused", **plan_args
         )
+    if admission_case == "custom_provider":
+        # The other admission's opt-in does not admit a custom provider.
+        with pytest.raises(ValueError, match=refusal):
+            run_writer(source, "eye_gated", V7, *gate_args(members), UNVERIFIED_FLAG)
+        with pytest.raises(ValueError, match=refusal):
+            mod.build_eye_angle_materialization_plan(
+                source,
+                scratch_root=tmp_path / "scratch_refused_other",
+                allow_unverified_eye_geometry_pixels=True,
+                **plan_args,
+            )
 
-    expected_pixels = {
-        "pixels_verified": False,
-        "candidate_status": "pixels_unverified_candidate",
-        "pixels_verified_required": False,
-        "allow_unverified_eye_geometry_pixels": True,
-        "rule": (
-            "an eye-geometry run whose crop pixels were not verified against the "
-            "digest mask inference recorded is refused unless "
-            "--allow-unverified-eye-geometry-pixels is given"
-        ),
-    }
     # Direct writer with the opt-in: admitted, gated and recorded.
-    plain = run_writer(source, "eye_plain", V7, UNVERIFIED_FLAG)
-    gated = run_writer(source, "eye_gated", V7, *gate_args(members), UNVERIFIED_FLAG)
+    plain = run_writer(source, "eye_plain", V7, flag)
+    gated = run_writer(source, "eye_gated", V7, *gate_args(members), flag)
+    gated_dask = run_writer(
+        source, "eye_gated_dask", V7, *gate_args(members), flag, backend="dask_worker_chunks"
+    )
     _assert_gated_against_ungated(gated, plain, distinct_eye_ellipses=False)
     attrs = dict(gated.attrs)
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
     assert attrs["stage_selector_eligible"] is False
     contract = attrs["eye_angle_algorithm_contract"]
     assert contract["ellipse_input"]["eye_geometry_pixels"] == expected_pixels
+    assert contract["ellipse_input"]["eye_geometry_pixels"] == (
+        dict(plain.attrs)["eye_angle_algorithm_contract"]["ellipse_input"]["eye_geometry_pixels"]
+    )
     assert "mask_quality_gate" in contract
     assert eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs) == contract
-    admission = attrs["eye_angle_source_contracts"]["ellipse_source"]["admission"]
-    assert admission["allow_unverified_eye_geometry_pixels"] is True
-    assert admission["pixels_verified_required"] is False
+    ellipse_source = attrs["eye_angle_source_contracts"]["ellipse_source"]
+    assert ellipse_source["pixel_provider"] == expected_pixels["pixel_provider"]
+    assert ellipse_source["source_authority"]["pixel_provider"] == expected_pixels["pixel_provider"]
+    admission = ellipse_source["admission"]
+    assert admission[keyword] is True
+    assert admission["pixels_verified_required"] is expected_pixels["pixels_verified_required"]
+    assert admission["pixel_provider_standard_required"] is (
+        expected_pixels["pixel_provider_standard_required"]
+    )
+    assert ellipse_source == dict(plain.attrs)["eye_angle_source_contracts"]["ellipse_source"]
+    dask_attrs = dict(gated_dask.attrs)
+    assert dask_attrs["eye_angle_source_contracts"]["ellipse_source"] == ellipse_source
+    assert dask_attrs["eye_angle_algorithm_contract"] == contract
+    # The persisted admission cannot be rewritten to claim the default.
+    forged = {
+        **attrs,
+        "eye_angle_source_contracts": {
+            **attrs["eye_angle_source_contracts"],
+            "ellipse_source": {
+                **ellipse_source,
+                "admission": {
+                    **admission,
+                    keyword: False,
+                    **(
+                        {"pixel_provider_standard_required": True}
+                        if admission_case == "custom_provider"
+                        else {"pixels_verified_required": True}
+                    ),
+                },
+            },
+        },
+    }
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(forged) != ()
 
     # Materializer with the opt-in: the plan seals it, apply passes it to the
     # gated writer, and the materialized run equals the direct gated run.
     plan = mod.build_eye_angle_materialization_plan(
-        source,
-        scratch_root=tmp_path / "scratch_plan",
-        run_name="eye_gated_m",
-        eye_angle_method_version=V7,
-        mask_quality_run=QUALITY_RUN,
-        mask_quality_store=members.store,
-        eye_geometry_run=tv7.GEOMETRY_RUN,
-        allow_unverified_eye_geometry_pixels=True,
-        **tmv6._MATERIALIZE_ARGS,
+        source, scratch_root=tmp_path / "scratch_plan", **{keyword: True}, **plan_args
     )
     payload = plan.to_receipt_payload()
-    assert payload["allow_unverified_eye_geometry_pixels"] is True
+    assert payload[keyword] is True
+    other = (
+        "allow_custom_eye_geometry_pixel_provider"
+        if keyword == "allow_unverified_eye_geometry_pixels"
+        else "allow_unverified_eye_geometry_pixels"
+    )
+    assert other not in payload
     assert payload["mask_quality_run"] == QUALITY_RUN
     assert plan.staged_input_integrity_receipt["schema_version"] == 5
     assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
-    result = _materialize(
-        source, tmp_path, V7, members, allow_unverified_eye_geometry_pixels=True
+    # Plan reuse cannot drop the opt-in from a gated plan.
+    with pytest.raises(ValueError):
+        mod.EyeAngleMaterializationPlan.from_json(
+            {k: v for k, v in payload.items() if k != keyword}
+        )
+    # The gated staged receipt (v5) seals the eye-geometry authority with its
+    # provider record; staged resolution of the gated plan needs the opt-in.
+    authority = plan.staged_input_integrity_receipt["eye_geometry_run_authority"]
+    assert authority["pixel_provider"] == expected_pixels["pixel_provider"]
+    assert authority == ellipse_source["source_authority"]
+    mod.stage_eye_angle_sources(plan, copy_backend="python", check_capacity=False)
+    staged = dict(
+        subject_shape_run="shape_1",
+        keypoint_run="kp_raw_1",
+        staged_input_integrity_receipt=plan.staged_input_integrity_receipt,
+        source_physical_profile=mod.SOURCE_PHYSICAL_PROFILE_RECEIPT_BOUND_STAGED_SUBSET,
+        verify_staged_payload=False,
+        method_version=V7,
+        eye_geometry_run=tv7.GEOMETRY_RUN,
+        mask_quality_run=QUALITY_RUN,
+        mask_quality_store=members.store,
     )
+    with pytest.raises(ValueError, match=refusal):
+        mod._resolve_source_plan(plan.staged_zarr, **staged)
+    mod._resolve_source_plan(plan.staged_zarr, **{keyword: True}, **staged)
+    # The sealed authority the gate compares cannot be swapped in the gated
+    # receipt for one naming another provider or another refined member, even
+    # with the authority resealed (receipt digest) and the receipt resealed
+    # too (the nested authority digest is unbound).
+    other_provider = (
+        STANDARD_PROVIDER if admission_case == "custom_provider" else CUSTOM_PROVIDER
+    )
+    other_refined = {
+        **authority["refined_source"],
+        "run_manifest_payload_digest": "2" * 64,
+    }
+    for forged_authority in (
+        {**authority, "pixel_provider": dict(other_provider)},
+        {**authority, "refined_source": other_refined},
+    ):
+        forged_receipt = copy.deepcopy(dict(plan.staged_input_integrity_receipt))
+        forged_receipt["eye_geometry_run_authority"] = tv7._resign(forged_authority)
+        for receipt, message in (
+            (forged_receipt, "receipt is unsupported or stale"),
+            (tv7._resign(forged_receipt), "authority is invalid, tampered or unbound"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                mod._resolve_source_plan(
+                    plan.staged_zarr,
+                    **{keyword: True},
+                    **{**staged, "staged_input_integrity_receipt": receipt},
+                )
+    result = _materialize(source, tmp_path, V7, members, **{keyword: True})
     assert result["status"] == "complete"
     root = zarr.open_group(str(source), mode="r", use_consolidated=False)
     materialized = root["analysis/eye_angle_runs/eye_gated_m"]
@@ -809,6 +977,10 @@ def test_gated_v7_unverified_pixels_refused_by_default_and_admitted_by_opt_in(
     assert m_attrs["eye_angle_algorithm_contract"]["mask_quality_gate"] == (
         contract["mask_quality_gate"]
     )
+    assert eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(m_attrs) == (
+        m_attrs["eye_angle_algorithm_contract"]
+    )
+    assert m_attrs["eye_angle_source_contracts"]["ellipse_source"]["admission"] == admission
     assert m_attrs["eye_angle_source_contracts"]["mask_quality"] == (
         attrs["eye_angle_source_contracts"]["mask_quality"]
     )
