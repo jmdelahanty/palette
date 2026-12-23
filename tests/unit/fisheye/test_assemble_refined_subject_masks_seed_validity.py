@@ -174,3 +174,89 @@ def test_an_assembled_run_carries_seed_validity_in_exactly_the_editable_run_form
     assert np.array_equal(by_path, carried[:, [labels.index("eye_left"), labels.index("subject_body")]])
     assert np.array_equal(validity.refined_run_row_validity(root, "assembled_001"), carried)
     assert validity.refined_run_row_validity(store, "refined_older") is None
+
+
+# --- sources whose payload names an upstream run (review finding N1) -----------------
+
+
+def _merged_run(store) -> str:
+    """A run made by the real merge_subject_mask_runs; its component provenance names older_001."""
+
+    from fisheye.utils.merge_subject_mask_runs import merge_subject_mask_runs
+
+    _older_reviewed_body_run(store)
+    merge_subject_mask_runs(store, body_run="older_001", eye_run="older_001", run_name="merged_001", apply=True)
+    root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    assert root["subject_mask_runs/merged_001/components/eye_left/provenance"].attrs["source_run"] == "older_001"
+    return "merged_001"
+
+
+def _backfilled_run(store) -> str:
+    """A run made by the real backfill_subject_mask_runs from a legacy eye-mask run.
+
+    The legacy eye_masks_runs input is hand-built (no current writer makes
+    one); its masks are the seed's eye channels. The backfilled run's eye
+    provenance names eye_masks_runs/eye_masks_legacy.
+    """
+
+    from fisheye.utils.backfill_subject_mask_runs import backfill_subject_mask_run
+
+    root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
+    seed = root["subject_mask_runs/seed_001"]
+    eyes = root.require_group("eye_masks_runs").create_group("eye_masks_legacy")
+    eyes.attrs.update(source_crop_run=seed.attrs["source_crop_run"], eye_labels=["eye_left", "eye_right"],
+                      probabilities_encoding="linear_uint8_0_255", method="legacy_eye_unet")
+    masks = np.asarray(seed["masks_roi"][:, 1:3])
+    eyes.create_array("masks_roi", data=masks)
+    eyes.create_array("mask_probs_roi", data=(masks * 255).astype(np.uint8))
+    eyes.create_array("detection_source", data=np.asarray(seed["detection_source"][:]))
+    backfill_subject_mask_run(store, source_stage="eye_masks_runs", source_run="eye_masks_legacy",
+                              run_name="backfilled_001", label_schema="subject_v1_lr", apply=True)
+    run = zarr.open_group(str(store), mode="r", use_consolidated=False)["subject_mask_runs/backfilled_001"]
+    assert run["components/eye_left/provenance"].attrs["source_run"] == "eye_masks_legacy"
+    return "backfilled_001"
+
+
+@pytest.mark.parametrize("option", ["subject_run", "body_run", "eye_run"])
+def test_a_merged_run_assembles_from_every_source_option(tmp_path, option):
+    from fisheye.shared.subject_mask_seed_validity import refined_run_row_validity
+
+    store = _seeded_store(tmp_path)
+    merged = _merged_run(store)
+    summary = assemble_refined_subject_masks(store, **{option: merged}, refined_run="from_merged")
+    assert summary["component_names"]
+    # No component came from a seed: no restriction, so every row stays supervised.
+    assert "seed_validity_carried" not in summary
+    assert refined_run_row_validity(store, "from_merged") is None
+
+
+@pytest.mark.parametrize("option", ["subject_run", "eye_run"])
+def test_a_backfilled_run_assembles_from_the_source_options_it_supports(tmp_path, option):
+    """A backfilled eye run has no available body, so body_run does not apply to it."""
+
+    from fisheye.shared.subject_mask_seed_validity import refined_run_row_validity
+
+    store = _seeded_store(tmp_path)
+    backfilled = _backfilled_run(store)
+    summary = assemble_refined_subject_masks(store, **{option: backfilled}, refined_run="from_backfill")
+    assert {"eye_left", "eye_right"} <= set(summary["component_names"])
+    assert refined_run_row_validity(store, "from_backfill") is None
+
+
+def test_a_merged_body_beside_seeded_eyes_is_supervised_on_every_body_row(tmp_path):
+    store = _seeded_store(tmp_path)
+    _editable(store)
+    _approve_all(store)
+    merged = _merged_run(store)
+    assemble_refined_subject_masks(
+        store, body_run=merged, eye_refined_run="refined_seed_001", swim_refined_run="refined_seed_001",
+        refined_run="mixed_001", promote_source_review=True,
+    )
+    root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    run = root["refined_subject_masks_runs/mixed_001"]
+    labels = list(run.attrs["mask_labels"])
+    carried = np.asarray(run["seed_valid"][:])
+    assert carried[:, labels.index("subject_body")].all()
+    seed_valid = _seed_valid(store)
+    assert np.array_equal(carried[:, labels.index("eye_left")], seed_valid[:, 1])
+    assert run.attrs["seed_validity"]["component_sources"]["subject_body"]["source_run"] == merged
