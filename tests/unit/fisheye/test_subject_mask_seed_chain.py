@@ -171,6 +171,18 @@ def test_each_step_runs_from_its_chain_command_line_and_passes_its_check(tmp_pat
     assert seed_mod.main(command[2:]) == seed_mod.EXIT_DONE
     assert len(chain._validated(seed, values, None)) == 64
     assert Path(values["seed_run_path"]).is_dir()
+    # Review finding S6: the seed check is bound to the sealed model identity and to infer's output.
+    for key, wrong in (("model_base_weights_sha256", "c" * 64), ("sam3_identity_sha256", "d" * 64),
+                       ("prompt_recipe_id", "sam3_text_prompts_v9"),
+                       ("seed_intermediate", str(tmp_path / "jobs" / "other.npz"))):
+        with pytest.raises(probes.ProbeNotSatisfied):
+            chain._validated(seed, {**values, key: wrong}, None)
+    intermediate = Path(values["seed_intermediate"])
+    original = intermediate.read_bytes()
+    intermediate.write_bytes(original + b"\0")
+    with pytest.raises(probes.ProbeNotSatisfied, match="intermediate now has sha256"):
+        chain._validated(seed, values, None)
+    intermediate.write_bytes(original)
 
     command = _command(editable, values)
     assert command[:2] == ["-m", "fisheye.utils.prepare_refined_subject_mask_run"]

@@ -77,7 +77,8 @@
         "name": "subject_mask_seed_run",
         "task_keys": [
           "training_zarr", "seed_run", "crop_run", "model_run_id", "model_weights_sha256",
-          "model_status_at_seal", "score_threshold", "part_outside_body_max_fraction"
+          "model_status_at_seal", "score_threshold", "part_outside_body_max_fraction",
+          "model_base_weights_sha256", "sam3_identity_sha256", "prompt_recipe_id", "seed_intermediate"
         ]
       }
     },

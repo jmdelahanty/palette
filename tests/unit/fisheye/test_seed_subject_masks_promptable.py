@@ -235,7 +235,7 @@ def test_an_editable_run_whose_job_stopped_before_consolidation_is_not_done(tmp_
 # --- the validator ---------------------------------------------------------------
 
 
-def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded):
+def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded, intermediate):
     store, _ = seeded
     digest = _validate(store)
     assert len(digest) == 64 and set(digest) <= set("0123456789abcdef")
@@ -243,7 +243,9 @@ def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded):
     values = {"training_zarr": str(store), "seed_run": "seed_001", "crop_run": fx.CROP_RUN,
               "model_run_id": fx.MODEL_RUN_ID, "model_weights_sha256": fx.WEIGHTS_SHA,
               "model_status_at_seal": "awaiting_promotion", "score_threshold": "0.5",
-              "part_outside_body_max_fraction": "0.2"}
+              "part_outside_body_max_fraction": "0.2", "model_base_weights_sha256": fx.BASE_SHA,
+              "sam3_identity_sha256": fx.ENV_SHA, "prompt_recipe_id": fx.RECIPE,
+              "seed_intermediate": str(intermediate)}
     assert probes.VALIDATORS["subject_mask_seed_run"](values) == digest
     with pytest.raises(probes.ProbeNotSatisfied, match="model binding"):
         probes.subject_mask_seed_run({**values, "model_run_id": "other"})

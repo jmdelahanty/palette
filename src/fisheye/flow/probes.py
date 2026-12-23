@@ -265,6 +265,10 @@ def subject_mask_seed_run(values: Mapping[str, str]) -> str:
             model_status_at_seal=values["model_status_at_seal"],
             score_threshold=float(values["score_threshold"]),
             part_outside_body_max_fraction=float(values["part_outside_body_max_fraction"]),
+            base_weights_sha256=values["model_base_weights_sha256"],
+            environment_identity_sha256=values["sam3_identity_sha256"],
+            prompt_recipe_id=values["prompt_recipe_id"],
+            intermediate_path=values["seed_intermediate"],
         )
     except (SubjectMaskSeedValidationError, ValueError) as exc:
         raise ProbeNotSatisfied(f"not a valid seed run: {exc}") from exc

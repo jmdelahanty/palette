@@ -23,7 +23,14 @@ else. Design: `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generi
   writes `subject_mask_runs/<seed_run>` into the training store; `editable_run`
   (`fisheye.utils.prepare_refined_subject_mask_run`) makes
   `refined_subject_masks_runs/<editable_run>` from it, carrying the seed's
-  per-row validity. A step that needs only `seed` (for example keypoint
+  per-row validity. The `seed` step's validator gets the sealed base-weights
+  and environment-identity digests, the prompt recipe and the intermediate's
+  path: the run must record those, and the intermediate is re-hashed and must
+  be the file the run was made from (its digest is known only after `infer`,
+  so it cannot be a sealed key or an argument of `seed`). What stays unbound:
+  the seed command itself is not given the intermediate's digest, and the
+  intermediate must still exist when the `seed` step is validated (the
+  campaign cleans it up only after that, as for `infer`). A step that needs only `seed` (for example keypoint
   candidates) can be added beside `editable_run`. Tasks are sealed on ws1 by
   `fisheye.utils.seal_subject_mask_seed_tasks`, which looks the model up by
   run id in the registry opened read-only (models are registered by

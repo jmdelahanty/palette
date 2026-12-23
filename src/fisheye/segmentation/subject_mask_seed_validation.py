@@ -162,8 +162,21 @@ def validate_subject_mask_seed_run(
     model_status_at_seal: str,
     score_threshold: float | None = None,
     part_outside_body_max_fraction: float | None = None,
+    base_weights_sha256: str | None = None,
+    environment_identity_sha256: str | None = None,
+    prompt_recipe_id: str | None = None,
+    intermediate_path: Path | str | None = None,
 ) -> str:
     """Return the evidence digest of a valid seed run, or raise why not.
+
+    ``base_weights_sha256``, ``environment_identity_sha256`` and
+    ``prompt_recipe_id``, when given, are the sealed task's and must be the
+    ones the run's model binding records. ``intermediate_path``, when given,
+    is the sealed job intermediate: the run must record that path, and the
+    file there is re-hashed and must have the sha256 the run recorded (the
+    ``seed`` step cannot be given the intermediate's digest as a sealed task
+    key, because it is known only after ``infer`` ran; this is how the seed run
+    is bound to the infer output instead).
 
     ``score_threshold`` and ``part_outside_body_max_fraction`` are the sealed
     task's: the run must record exactly those, and every valid eye and swim
@@ -248,9 +261,30 @@ def validate_subject_mask_seed_run(
         value = str(binding.get(key) or "")
         if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
             _fail(f"{label} model binding {key} is not a sha256")
+    for key, sealed_value in (
+        ("base_weights_sha256", base_weights_sha256),
+        ("environment_identity_sha256", environment_identity_sha256),
+        ("prompt_recipe_id", prompt_recipe_id),
+    ):
+        if sealed_value is not None and str(binding.get(key)) != str(sealed_value):
+            _fail(f"{label} model binding {key} is {binding.get(key)!r}; the task sealed {sealed_value!r}")
     intermediate = attrs.get(SEED_INTERMEDIATE_ATTR)
     if not isinstance(intermediate, Mapping) or len(str(intermediate.get("file_sha256") or "")) != 64:
         _fail(f"{label} does not record the intermediate it was made from")
+    if intermediate_path is not None:
+        sealed_path = Path(intermediate_path)
+        if str(intermediate.get("path")) != str(sealed_path):
+            _fail(f"{label} was made from intermediate {intermediate.get('path')!r}, not the sealed "
+                  f"{str(sealed_path)!r}")
+        if not sealed_path.is_file():
+            _fail(f"the sealed intermediate is absent, so the seed run cannot be checked against it: {sealed_path}")
+        file_digest = hashlib.sha256()
+        with sealed_path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                file_digest.update(chunk)
+        if file_digest.hexdigest() != str(intermediate["file_sha256"]):
+            _fail(f"the sealed intermediate now has sha256 {file_digest.hexdigest()}; {label} was made "
+                  f"from {intermediate['file_sha256']}")
 
     # Shapes and row identity against the crop run.
     if "roi_images" not in crop or "frame_indices" not in crop:
