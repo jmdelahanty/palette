@@ -3,7 +3,8 @@
 ``palette.training_selection_sha256.v2`` covers what an export read from one
 per-recording store. A merged export (``merged_training_zarr``) is promotable
 only when its own record names registered per-recording sources with such a
-digest each; ``export_subject_mask_training_zarr`` does not record them today.
+digest each, written by ``export_subject_mask_training_zarr`` with
+``record_source_selection`` (see also test_promptable_retrain_export.py).
 """
 
 from __future__ import annotations
@@ -223,17 +224,33 @@ def test_the_export_records_its_sources_but_no_per_source_digest_so_promotion_is
         conn.close()
 
 
+def _export_with_records(world: dict) -> None:
+    """Export the store again, this time recording its selection digest and receipt."""
+
+    shutil.rmtree(world["merged"])
+    _export(world["store_seed"], world["merged"], source_stage_group="refined_subject_masks_runs",
+            subject_run=RUN, subject_label_schema="subject_v1_lr", record_source_selection=True)
+
+
 def test_a_merged_export_with_per_source_digests_of_registered_stores_is_promotable(merged_world) -> None:
+    _export_with_records(merged_world)
+    result = _register_and_promote(merged_world, merged_world["document"])
+    assert result["status"] == "success"
+    assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
+    assert result["re_verified"]
+
+
+def test_per_source_digests_written_by_hand_into_an_export_are_not_promotable(merged_world) -> None:
+    """Enforcement correction (2026-12-23): records must match the export's own receipt and rows."""
+
     root = zarr.open_group(str(merged_world["merged"]), mode="r+", use_consolidated=False)
     export = dict(root.attrs["training_export"])
     record = _digest(merged_world["store_seed"], rows=range(5))
     export[models.MERGED_SOURCE_DIGESTS_KEY] = [{"dataset_id": "rec_seed", **{
         key: record[key] for key in ("digest_schema_id", "tree_sha256", "file_count", "byte_count")}}]
     root.attrs["training_export"] = export
-    result = _register_and_promote(merged_world, merged_world["document"])
-    assert result["status"] == "success"
-    assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
-    assert result["re_verified"]
+    with pytest.raises(models.PromptableMaskModelError, match="per-source digests were not verified"):
+        _register_and_promote(merged_world, merged_world["document"])
 
 
 def _row(registry_path: Path, table: str) -> dict:
@@ -246,12 +263,7 @@ def _row(registry_path: Path, table: str) -> dict:
 
 
 def test_promotion_changes_only_the_status_and_lookups_follow_it(merged_world) -> None:
-    root = zarr.open_group(str(merged_world["merged"]), mode="r+", use_consolidated=False)
-    export = dict(root.attrs["training_export"])
-    record = _digest(merged_world["store_seed"], rows=range(5))
-    export[models.MERGED_SOURCE_DIGESTS_KEY] = [{"dataset_id": "rec_seed", **{
-        key: record[key] for key in ("digest_schema_id", "tree_sha256", "file_count", "byte_count")}}]
-    root.attrs["training_export"] = export
+    _export_with_records(merged_world)
     _register(merged_world, merged_world["document"])
     before = (_row(merged_world["registry"], "training_runs"), _row(merged_world["registry"], "training_models"))
     conn = sqlite3.connect(str(merged_world["registry"]))

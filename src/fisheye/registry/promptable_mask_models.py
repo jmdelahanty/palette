@@ -21,10 +21,19 @@ never written by the generic training paths:
   (``palette.training_selection_sha256.v2``, recorded at export) that the
   export itself recorded, as a recorded source of a ``merged_training_zarr``
   input whose export recorded one such digest per source (the export's bytes
-  are re-hashed at registration). A ``training_store`` input whose digest was
-  checked only against an operator-named receipt file is not promotable
-  (``STORE_RECEIPT_NOT_EXPORT_BOUND``) until an export writes its receipt
-  where registration can find it from the registered export.
+  are re-hashed at registration). At registration each recorded source
+  digest is checked against the receipt inside the export
+  (``training_export_selection_receipt.json``), against the rows the export
+  holds for that source, and recomputed on the store as it is now; a source
+  whose selection changed since export is recorded and blocks promotion. A
+  ``training_store`` input whose digest was checked only against an
+  operator-named receipt file is not promotable
+  (``STORE_RECEIPT_NOT_EXPORT_BOUND``): register the merged export as the
+  trained input instead.
+- A merged export split by recording (``training_export.split.strategy =
+  "by_recording"``) whose content was verified at registration: a source all
+  of whose rows the export holds in ``test`` is not a trained input, so its
+  recording may be named in ``held_out_recordings``.
 - A per-recording training store is never tree-hashed at registration: it
   keeps changing after an export. Its row carries the digest recorded at
   export, checked against the export receipt it was recorded in
@@ -60,7 +69,10 @@ import re
 import sqlite3
 from typing import Any, Mapping, Optional, Sequence
 
-from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
+from fisheye.shared.training_selection_digest import (
+    EXPORT_SOURCE_DIGESTS_KEY,
+    TRAINING_SELECTION_DIGEST_SCHEMA_ID,
+)
 from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID
 
 from . import training_run_inputs as inputs
@@ -80,7 +92,7 @@ MODEL_STATUSES = (STATUS_AWAITING_PROMOTION, STATUS_SUCCESS)
 # such a receipt yet.
 STORE_RECEIPT_NOT_EXPORT_BOUND = (
     "its training-time digest was verified only against an operator-named receipt file; promotion "
-    "needs the receipt recorded by a registered export, which no export writes yet"
+    "needs the receipt recorded by a registered export: register that merged export as the trained input"
 )
 MANIFEST_SCHEMA = "palette.promptable_mask_model_registration.v1"
 METADATA_SCHEMA = "palette.promptable_mask_model.v1"
@@ -95,8 +107,9 @@ PER_RECORDING_STORE_KINDS = frozenset({
     ("recovered_training_derivative", "recovered_training"),
 })
 MERGED_EXPORT_TOOL = "fisheye.utils.export_subject_mask_training_zarr"
-# What a merged export would need to record for a promotable merged input.
-MERGED_SOURCE_DIGESTS_KEY = "source_training_selection_digests"
+# What a merged export records for a promotable merged input (written by
+# export_subject_mask_training_zarr with record_source_selection).
+MERGED_SOURCE_DIGESTS_KEY = EXPORT_SOURCE_DIGESTS_KEY
 # training_run_inputs.evidence_json "digest_basis": what the row's digest is.
 DIGEST_BASIS_TRAINING_TIME = "training_time_recorded_at_export"
 DIGEST_BASIS_REGISTRATION_TIME = "registration_time_not_training_time"
@@ -548,15 +561,15 @@ def _locator_digest(path: Path) -> dict[str, Any]:
 
 
 def merged_export_lineage(path: Path) -> dict[str, Any]:
-    """What a merged subject-mask training export records about its sources. Reads attrs only.
+    """What a merged subject-mask training export records about its sources. Reads the export only.
 
     ``export_subject_mask_training_zarr`` records each source's dataset id
-    (``source_index/source_dataset_id``), path, refined run and crop run, but
-    no digest of what it read from each source. A promotable merged input
-    needs ``training_export.source_training_selection_digests``: one
-    ``palette.training_selection_sha256.v2`` record per source, computed at
-    export time with
-    ``fisheye.shared.training_selection_digest.training_selection_digest``.
+    (``source_index/source_dataset_id``), path, refined run and crop run. A
+    promotable merged input also needs
+    ``training_export.source_training_selection_digests``: one
+    ``palette.training_selection_sha256.v2`` record per source, written by the
+    export with ``record_source_selection``. Also returned: each source's row
+    count and which sources the export holds wholly in its ``test`` split.
     """
 
     from fisheye.shared.zarr_helpers import open_zarr_group_direct
@@ -572,6 +585,19 @@ def merged_export_lineage(path: Path) -> dict[str, Any]:
         _fail(f"{path} has no source_index/source_dataset_id")
     ids = [value.decode("utf-8") if isinstance(value, bytes) else str(value)
            for value in root["source_index"]["source_dataset_id"][:].tolist()]
+    import numpy as np
+
+    index = (np.asarray(root["source_index"]["source_dataset_idx"][:], dtype=np.int64)
+             if "source_dataset_idx" in root["source_index"] else np.zeros((0,), dtype=np.int64))
+    test_rows = (set(int(v) for v in np.asarray(root["splits"]["test_indices"][:]).tolist())
+                 if "splits" in root and "test_indices" in root["splits"] else set())
+    row_counts = [int(np.sum(index == position)) for position in range(len(ids))]
+    test_only = [
+        dataset_id for position, dataset_id in enumerate(ids)
+        if row_counts[position] > 0
+        and set(int(v) for v in np.nonzero(index == position)[0].tolist()) <= test_rows
+    ]
+    split = export.get("split") if isinstance(export.get("split"), Mapping) else {}
     return {
         "export_tool": export.get("tool"),
         "export_created_at_utc": export.get("created_at_utc"),
@@ -579,6 +605,13 @@ def merged_export_lineage(path: Path) -> dict[str, Any]:
         "source_zarr_paths": list(export.get("source_zarr_paths") or []),
         "source_subject_mask_runs": list(export.get("source_subject_mask_runs") or []),
         "source_crop_runs": list(export.get("source_crop_runs") or []),
+        "label_schema_id": export.get("label_schema_id"),
+        "source_row_counts": row_counts,
+        "split_strategy": split.get("strategy"),
+        "split_test_recordings": list(split.get("test_recordings") or []),
+        # Sources the export holds wholly in test; only meaningful for a by-recording split.
+        "test_only_source_dataset_ids": test_only if split.get("strategy") == "by_recording" else [],
+        "selection_receipt": export.get("selection_receipt"),
         MERGED_SOURCE_DIGESTS_KEY: export.get(MERGED_SOURCE_DIGESTS_KEY),
     }
 
@@ -662,6 +695,113 @@ def _verify_merged_digest(item: InputDecl) -> dict[str, Any]:
         _fail(f"merged export {item.input_key!r} at {item.current_path} has digest {digest}; the manifest "
               f"recorded {dict(item.recorded_digest)}")
     return {"content_verified_at_registration": True}
+
+
+SOURCE_SELECTION_CHECK_KEY = "source_selection_check"
+
+
+def _check_merged_source_selections(conn: sqlite3.Connection, export_path: Path,
+                                    lineage: Mapping[str, Any]) -> dict[str, Any]:
+    """Check an export's recorded per-source digests; record, never refuse.
+
+    The records must equal the receipt inside the export (its sha256 as the
+    export recorded it), name the export's sources in order, and cover exactly
+    the rows the export holds for each source (every row of the source run,
+    for the export's label schema). Each selection is then recomputed on the
+    store (at its registered path when registered, else the recorded path)
+    to record whether it changed since export. ``verified`` and every
+    ``unchanged_since_export`` must hold for promotion.
+    """
+
+    from fisheye.shared.training_selection_digest import (
+        SELECTION_RECEIPT_FILENAME,
+        TrainingSelectionDigestError,
+        training_selection_digest,
+        validate_selection_receipt,
+    )
+
+    records = lineage.get(MERGED_SOURCE_DIGESTS_KEY)
+    if not isinstance(records, list):
+        return {"verified": False, "problems": ["the export records no per-source digests"], "sources": []}
+    problems: list[str] = []
+    reference = lineage.get("selection_receipt")
+    receipt_path = export_path / SELECTION_RECEIPT_FILENAME
+    if (not isinstance(reference, Mapping) or reference.get("path") != SELECTION_RECEIPT_FILENAME
+            or not receipt_path.is_file()):
+        problems.append(f"the export has no {SELECTION_RECEIPT_FILENAME} recorded in training_export.selection_receipt")
+    else:
+        actual, _size = sha256_file(receipt_path)
+        if actual != reference.get("sha256"):
+            problems.append(f"{SELECTION_RECEIPT_FILENAME} has sha256 {actual}, not the export's record")
+        else:
+            try:
+                receipt = validate_selection_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
+            except (ValueError, TrainingSelectionDigestError) as exc:
+                problems.append(f"{SELECTION_RECEIPT_FILENAME} is not valid: {exc}")
+            else:
+                if _canonical_json(receipt["selections"]) != _canonical_json(records):
+                    problems.append(f"training_export.{MERGED_SOURCE_DIGESTS_KEY} differs from the receipt")
+    ids = list(lineage.get("source_dataset_ids") or [])
+    runs = list(lineage.get("source_subject_mask_runs") or [])
+    counts = list(lineage.get("source_row_counts") or [])
+    if [entry.get("dataset_id") if isinstance(entry, Mapping) else None for entry in records] != ids:
+        problems.append("the per-source digests do not name the export's sources in order")
+    sources: list[dict[str, Any]] = []
+    for position, entry in enumerate(records):
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("coverage"), Mapping):
+            problems.append(f"per-source digest {position} has no coverage")
+            continue
+        coverage = entry["coverage"]
+        covered = coverage.get("runs") or []
+        expected_run = runs[position] if position < len(runs) else None
+        expected_rows = list(range(counts[position])) if position < len(counts) else None
+        if (len(covered) != 1 or covered[0].get("refined_run") != expected_run
+                or covered[0].get("rows") != expected_rows):
+            problems.append(f"source {entry.get('dataset_id')!r}: the digest does not cover the export's rows "
+                            f"(every row of {expected_run!r})")
+        if coverage.get("target_label_schema_id") != lineage.get("label_schema_id"):
+            problems.append(f"source {entry.get('dataset_id')!r}: the digest is for another label schema")
+        store = per_recording_store(conn, str(entry.get("dataset_id")))
+        path = Path(store["zarr_path"]) if store else Path(str(entry.get("store_path")))
+        result: dict[str, Any] = {"dataset_id": entry.get("dataset_id"), "store_path": str(path)}
+        try:
+            now = training_selection_digest(
+                path, dataset_id=str(entry.get("dataset_id")),
+                runs=[{key: run[key] for key in ("refined_run", "rows", "splits") if key in run} for run in covered],
+                target_label_schema_id=str(coverage.get("target_label_schema_id") or ""),
+            )
+            result["unchanged_since_export"] = now["tree_sha256"] == entry.get("tree_sha256")
+            result["selection_digest_now"] = now["tree_sha256"]
+        except (TrainingSelectionDigestError, OSError, KeyError, ValueError) as exc:
+            result["unchanged_since_export"] = False
+            result["selection_recompute_error"] = str(exc)
+        sources.append(result)
+    return {"verified": not problems, "problems": problems, "sources": sources}
+
+
+def _trained_dataset_ids(set_ids: Sequence[str], rows: Sequence[inputs.TrainingRunInput]) -> list[str]:
+    """The set's dataset ids less the sources that verified merged exports hold only in test.
+
+    A source is left out only when every merged input that names it is a
+    content-verified export split by recording that holds all of its rows in
+    ``test``, and it is not also a ``training_store`` input.
+    """
+
+    direct = {item.input_key for item in rows if item.role == inputs.ROLE_TRAINING_STORE}
+    named: dict[str, bool] = {}
+    for item in rows:
+        if item.role != inputs.ROLE_MERGED_TRAINING_ZARR:
+            continue
+        evidence = _evidence(item)
+        lineage = evidence.get("lineage") if isinstance(evidence.get("lineage"), Mapping) else {}
+        verified = (evidence.get("digest_basis") == DIGEST_BASIS_TRAINING_TIME
+                    and evidence.get("content_verified_at_registration") is True
+                    and lineage.get("split_strategy") == "by_recording")
+        test_only = set(lineage.get("test_only_source_dataset_ids") or []) if verified else set()
+        for source in lineage.get("source_dataset_ids") or []:
+            named[source] = named.get(source, True) and source in test_only
+    held_out_only = {source for source, only in named.items() if only} - direct
+    return [dataset_id for dataset_id in set_ids if dataset_id not in held_out_only]
 
 
 def _held_out_conflicts(conn: sqlite3.Connection, dataset_ids: Sequence[str], held_out: Sequence[str]) -> list[str]:
@@ -776,6 +916,16 @@ def _promotability(
             if per_recording_store(conn, source) is None:
                 reasons.append(f"merged export {item.input_key!r} source {source!r} is not a registered "
                                "per-recording store")
+        check = evidence.get(SOURCE_SELECTION_CHECK_KEY)
+        if isinstance(lineage.get(MERGED_SOURCE_DIGESTS_KEY), list):
+            if not isinstance(check, Mapping) or check.get("verified") is not True:
+                problems = list(check.get("problems") or []) if isinstance(check, Mapping) else []
+                reasons.append(f"merged export {item.input_key!r}: its per-source digests were not verified at "
+                               "registration" + (f" ({'; '.join(problems)})" if problems else ""))
+            for source in (check.get("sources") or []) if isinstance(check, Mapping) else []:
+                if source.get("unchanged_since_export") is not True:
+                    reasons.append(f"merged export {item.input_key!r} source {source.get('dataset_id')!r}: its "
+                                   "training selection changed since export (digest mismatch)")
         digests = lineage.get(MERGED_SOURCE_DIGESTS_KEY)
         if not isinstance(digests, list):
             reasons.append(f"merged export {item.input_key!r} records no per-source training-time digests "
@@ -884,6 +1034,9 @@ def plan_registration(
                     lineage = merged_export_lineage(item.current_path)
                     evidence["lineage"] = lineage
                     lineage_ids.update(lineage["source_dataset_ids"])
+                    if item.training_time_digest == "recorded":
+                        evidence[SOURCE_SELECTION_CHECK_KEY] = _check_merged_source_selections(
+                            conn, item.current_path, lineage)
             else:
                 digest = _digest_of(item.current_path)
                 if item.role == inputs.ROLE_BASE_WEIGHTS:
@@ -928,7 +1081,7 @@ def plan_registration(
     if keyed | lineage_ids != set(set_ids):
         _fail(f"training_store and merged_training_zarr inputs (with the merged exports' sources) cover "
               f"{sorted(keyed | lineage_ids)}; training set {manifest.set_id!r} names {list(set_ids)}")
-    conflicts = _held_out_conflicts(conn, set_ids, manifest.held_out_recordings)
+    conflicts = _held_out_conflicts(conn, _trained_dataset_ids(set_ids, rows), manifest.held_out_recordings)
     if conflicts:
         _fail("held_out_recordings names the recording behind a training dataset: " + "; ".join(conflicts))
 
