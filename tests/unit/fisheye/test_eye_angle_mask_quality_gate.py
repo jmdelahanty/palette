@@ -1913,10 +1913,18 @@ def _e2e_masks() -> np.ndarray:
     return masks
 
 
-def build_e2e_source(tmp_path: Path, monkeypatch, method: str):
+def build_e2e_source(
+    tmp_path: Path, monkeypatch, method: str, *, import_quality: bool = False
+):
     """An existing recording (its refined member is a real published core run,
     in no bundle) plus a quality run made by the real driver CLI in a separate
-    store below a shadow root."""
+    store below a shadow root.
+
+    ``import_quality`` also imports that run into the recording with the real
+    ``import --apply``, right after the driver: the v7 eye-geometry fixture
+    writer below adds fixture attributes to the refined member, after which it
+    no longer passes the core-publication validation the import requires (the
+    gate binds only its manifest and row-identity arrays)."""
 
     from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
 
@@ -1967,6 +1975,8 @@ def build_e2e_source(tmp_path: Path, monkeypatch, method: str):
         )
     assert status == 0
     store = tmp_path / "shadow" / f"{E2E_QUALITY_RUN}.zarr"
+    if import_quality:
+        import_e2e_quality_run(tmp_path, source)
     if method == V7:
         original = tv7._publish_refined_run
         real = zarr.open_group(str(member), mode="r", use_consolidated=False)
@@ -2243,3 +2253,292 @@ def test_staging_copies_the_quality_run_exactly(
         staged, plan.staged_input_integrity_receipt, verify_payload=True
     )
     assert _file_digests(Path(members.store)) == store_before
+
+
+# ---------------------------------------------------------------------------
+# A driver quality run imported into the recording, then named without a store
+# ---------------------------------------------------------------------------
+
+
+def import_e2e_quality_run(tmp_path: Path, source: Path) -> None:
+    """``publish_refined_member_quality import --apply`` (the real CLI, nothing
+    patched): the standalone driver run becomes subject_mask_quality_runs/<run>
+    in the recording; the standalone store stays as it was."""
+
+    from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+
+    argv = [
+        "import",
+        "--analysis-zarr",
+        str(source),
+        "--refined-run",
+        REFINED_RUN,
+        "--output-run",
+        E2E_QUALITY_RUN,
+        "--output-root",
+        str(tmp_path / "shadow"),
+        "--json",
+    ]
+    store = tmp_path / "shadow" / f"{E2E_QUALITY_RUN}.zarr"
+    store_before = _file_digests(store)
+    assert driver.main([*argv, "--apply"]) == 0
+    assert _file_digests(store) == store_before
+    # The in-recording run validates in place (no --output-root).
+    validated = driver.validate_refined_member_quality(
+        analysis_zarr=source,
+        refined_run=REFINED_RUN,
+        quality_recipe=None,
+        quality_recipe_version=None,
+        output_run=E2E_QUALITY_RUN,
+        output_root=None,
+    )
+    assert validated["status"] == "valid"
+    assert validated["destination"]["in_recording"] is True
+
+
+def _assert_fused_row_gated(run) -> None:
+    g = _decoded(run)
+    reasons = g["roi_qa/reason_codes"].astype(np.uint16)
+    assert reasons[E2E_FUSED] & LEFT_BIT and reasons[E2E_FUSED] & RIGHT_BIT
+    for name in ("valid_left", "valid_right", "valid_frame"):
+        assert not g[f"roi_qa/{name}"][E2E_FUSED], name
+    for base in (*LEFT_CHANNELS, *RIGHT_CHANNELS, *TWO_EYE_CHANNELS):
+        for variant in ("", "_smoothed", "_median"):
+            for table in ("roi_angles", "frame_angles"):
+                key = f"{table}/{base}{variant}"
+                if key in g:
+                    assert np.isnan(g[key][E2E_FUSED]), key
+
+
+@pytest.mark.parametrize("copy_backend", _COPY_BACKENDS)
+@pytest.mark.parametrize("method", [V6, V7])
+def test_imported_driver_quality_run_gates_direct_and_materialized_runs_without_a_store(
+    tmp_path, monkeypatch, method, copy_backend
+) -> None:
+    """Driver ``apply`` into a standalone store, ``import --apply`` into the
+    recording, then gated runs name the run with --mask-quality-run alone.
+    The admission path is unpatched: the gate reads the imported run from the
+    recording and seals it as the recording-archive store."""
+
+    from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+        QUALITY_STORE_RECORDING_ARCHIVE,
+    )
+
+    source, _store = build_e2e_source(tmp_path, monkeypatch, method, import_quality=True)
+    zarr.consolidate_metadata(str(source))
+    recording_before = _file_digests(source)
+    run_prefix = f"subject_mask_quality_runs/{E2E_QUALITY_RUN}/"
+    assert any(path.startswith(run_prefix) for path in recording_before)
+
+    gated = run_writer(source, "eye_gated", method, "--mask-quality-run", E2E_QUALITY_RUN)
+    attrs = dict(gated.attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    block = attrs["eye_angle_source_contracts"]["mask_quality"]
+    assert block["admitted_recipe"] == [CONNECTIVITY_ID, 1, CONNECTIVITY_POLICY_DIGEST]
+    record = block["quality_run"]
+    assert record["quality_store"] == QUALITY_STORE_RECORDING_ARCHIVE
+    assert record["run_path"] == f"subject_mask_quality_runs/{E2E_QUALITY_RUN}"
+    assert validate_subject_mask_quality_eye_verdict_record(record) == record
+    assert attrs["stage_selector_eligible"] is False
+    _assert_fused_row_gated(gated)
+
+    # Materializer: the in-recording run is staged from the recording's own
+    # inventory (its verdict array and ancestor group metadata), not from a
+    # separate store's.
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch_plan",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=E2E_QUALITY_RUN,
+        **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert plan.mask_quality_store is None
+    assert plan.mask_quality_physical_files == ()
+    assert "mask_quality_store" not in plan.to_receipt_payload()
+    staged_quality = {
+        item.relative_path
+        for item in plan.physical_files
+        if item.relative_path.startswith("subject_mask_quality_runs/")
+    }
+    verdict_prefix = f"{run_prefix}{eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY}/"
+    assert "subject_mask_quality_runs/zarr.json" in staged_quality
+    assert f"{run_prefix}zarr.json" in staged_quality
+    assert any(path.startswith(verdict_prefix) for path in staged_quality)
+    assert all(
+        path in {"subject_mask_quality_runs/zarr.json", f"{run_prefix}zarr.json"}
+        or path.startswith(verdict_prefix)
+        for path in staged_quality
+    ), staged_quality
+    assert (
+        plan.source_contracts["mask_quality"]["quality_run"]["quality_store"]
+        == QUALITY_STORE_RECORDING_ARCHIVE
+    )
+
+    result = tm._apply_receipt_bound_eye_angles(
+        source,
+        scratch_root=tmp_path / "scratch_m",
+        run_name="eye_gated_m",
+        eye_angle_method_version=method,
+        mask_quality_run=E2E_QUALITY_RUN,
+        copy_backend=copy_backend,
+        apply=True,
+        check_capacity=False,
+        **({"eye_geometry_run": tv7.GEOMETRY_RUN} if method == V7 else {}),
+        **tmv6._MATERIALIZE_ARGS,
+    )
+    assert result["status"] == "complete"
+    assert result["staging"]["copy_backend"] == copy_backend
+    assert result["staging"]["inventory"]["valid"] is True
+    assert result["staging"]["inventory"]["mtime_mismatches"] == []
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    materialized = root["analysis/eye_angle_runs/eye_gated_m"]
+    assert materialized.attrs["stage_selector_eligible"] is False
+    assert materialized.attrs["eye_angle_source_contracts"]["mask_quality"] == block
+    m_out = _decoded(materialized)
+    for name, values in _decoded(gated).items():
+        np.testing.assert_array_equal(m_out[name], values, err_msg=name)
+    _assert_fused_row_gated(materialized)
+
+    # Pre-existing recording files (the imported quality run included) are
+    # byte-identical except the root and eye-angle family metadata the
+    # publications rewrite; new files are only under analysis/eye_angle_runs.
+    recording_after = _file_digests(source)
+    rewritten = {"zarr.json", "analysis/zarr.json", "analysis/eye_angle_runs/zarr.json"}
+    for path, digest in recording_before.items():
+        if path not in rewritten:
+            assert recording_after.get(path) == digest, path
+    for path in set(recording_after) - set(recording_before):
+        assert path.startswith("analysis/eye_angle_runs/"), path
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_imported_and_standalone_quality_runs_give_the_same_gate(
+    tmp_path, monkeypatch, method
+) -> None:
+    """The same driver run, read from the recording after import and from its
+    standalone store: identical outputs, identical verdict records apart from
+    the store identity and the record's self-digest over it."""
+
+    from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+        QUALITY_STORE_RECORDING_ARCHIVE,
+    )
+
+    source, store = build_e2e_source(tmp_path, monkeypatch, method, import_quality=True)
+    imported = run_writer(source, "eye_imported", method, "--mask-quality-run", E2E_QUALITY_RUN)
+    standalone = run_writer(
+        source,
+        "eye_standalone",
+        method,
+        "--mask-quality-run",
+        E2E_QUALITY_RUN,
+        "--mask-quality-store",
+        str(store),
+    )
+    i_out, s_out = _decoded(imported), _decoded(standalone)
+    assert set(i_out) == set(s_out)
+    for name, values in s_out.items():
+        np.testing.assert_array_equal(i_out[name], values, err_msg=name)
+
+    i_attrs, s_attrs = dict(imported.attrs), dict(standalone.attrs)
+    i_block = i_attrs["eye_angle_source_contracts"]["mask_quality"]
+    s_block = s_attrs["eye_angle_source_contracts"]["mask_quality"]
+    i_record, s_record = i_block["quality_run"], s_block["quality_run"]
+    assert i_record["quality_store"] == QUALITY_STORE_RECORDING_ARCHIVE
+    assert s_record["quality_store"] == str(store.resolve())
+    assert set(i_record) == set(s_record)
+    differing = {key for key in i_record if i_record[key] != s_record[key]}
+    # record_sha256 is the record's digest over its other fields, so it
+    # follows quality_store.
+    assert differing == {"quality_store", "record_sha256"}
+    assert {k: v for k, v in i_block.items() if k != "quality_run"} == {
+        k: v for k, v in s_block.items() if k != "quality_run"
+    }
+    assert (
+        i_attrs["eye_angle_algorithm_contract"]["mask_quality_gate"]
+        == s_attrs["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    )
+    # The same verdicts, read straight from each location.
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    in_recording = np.asarray(
+        root[f"subject_mask_quality_runs/{E2E_QUALITY_RUN}/proposed_component_usable"][:]
+    )
+    in_store = np.asarray(
+        zarr.open_group(str(store), mode="r", use_consolidated=False)[
+            f"subject_mask_quality_runs/{E2E_QUALITY_RUN}/proposed_component_usable"
+        ][:]
+    )
+    np.testing.assert_array_equal(in_recording, in_store)
+
+
+def test_runtime_verification_of_gated_v7_from_an_imported_quality_run(
+    tmp_path, monkeypatch
+) -> None:
+    """``verify_persisted_stage_output`` accepts a gated v7 run that used an
+    imported quality run, and refuses it once its sealed eye-geometry run is
+    replaced under the same name (the live eye-geometry check applies to gated
+    v7 as to ungated v7)."""
+
+    from fisheye.analysis_workflows.execution_profiles import (
+        SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    from fisheye.analysis_workflows.runtime_verification import (
+        verify_persisted_stage_output,
+    )
+    from fisheye.shared import eye_geometry_run_contract as contract
+    from fisheye.shared.eye_geometry_run_contract import (
+        eye_geometry_run_path,
+        validate_eye_geometry_run,
+    )
+
+    source, _store = build_e2e_source(tmp_path, monkeypatch, V7, import_quality=True)
+    gated = run_writer(source, "eye_gated", V7, "--mask-quality-run", E2E_QUALITY_RUN)
+    assert gated.attrs["eye_angle_source_contracts"]["mask_quality"]["quality_run"][
+        "quality_store"
+    ] == "recording_archive"
+    zarr.consolidate_metadata(str(source))
+
+    def verify():
+        return verify_persisted_stage_output(
+            source,
+            "eye_angles",
+            requested_run="eye_gated",
+            dependency_runs={"subject_shape": "shape_1"},
+            execution_profile_id=SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+        )
+
+    accepted = verify()
+    assert accepted.available is True, accepted.reason
+
+    # Replace the eye-geometry run under the same name: a valid run written by
+    # the same fixture writer, by another publication owner.  The refined
+    # member is left as it is.
+    run_path = eye_geometry_run_path(tv7.GEOMETRY_RUN)
+    sealed_owner = gated.attrs["eye_angle_source_contracts"]["ellipse_source"][
+        "source_authority"
+    ]["source_contract_attrs"][contract.EYE_GEOMETRY_OWNER_ATTR]
+    shutil.rmtree(source.joinpath(*run_path.split("/")))
+    zarr.consolidate_metadata(str(source))
+    original_create = tv7.create_eye_geometry_run_group
+
+    def create_by_another_owner(*args: Any, **kwargs: Any):
+        kwargs["owner_uuid"] = "fedcba9876543210fedcba9876543210"
+        return original_create(*args, **kwargs)
+
+    with monkeypatch.context() as replacing:
+        replacing.setattr(tv7, "_publish_refined_run", lambda *a, **k: None)
+        replacing.setattr(tv7, "create_eye_geometry_run_group", create_by_another_owner)
+        root = zarr.open_group(str(source), mode="a", use_consolidated=False)
+        tv7.write_eye_geometry_run(root, rows=ROWS)
+    zarr.consolidate_metadata(str(source))
+    live = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    assert validate_eye_geometry_run(live, tv7.GEOMETRY_RUN, verify_payload=False) == ()
+    assert live[run_path].attrs[contract.EYE_GEOMETRY_OWNER_ATTR] != sealed_owner
+
+    refused = verify()
+    assert refused.available is False
+    assert (
+        f"eye_angle_analysis.v7 sealed eye-geometry source {run_path} is not current "
+        "against the archive"
+    ) in (refused.reason or "")
