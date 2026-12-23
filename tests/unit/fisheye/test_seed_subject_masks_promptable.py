@@ -18,8 +18,9 @@ from fisheye.segmentation.subject_mask_seed_validation import (
 from fisheye.shared.zarr_run_completion import RUN_COMPLETION_STATUS_ATTR
 from tests.unit.fisheye import _promptable_seed_fixtures as fx
 
-NO, MANY, ONE_EYE, HEADING, BODY_UNAVAILABLE = (SEED_REASON_CODES[k] for k in (
-    "no_detection", "too_many_detections", "one_eye_only", "heading_undefined", "body_unavailable"))
+NO, MANY, ONE_EYE, HEADING, BODY_UNAVAILABLE, FALLBACK = (SEED_REASON_CODES[k] for k in (
+    "no_detection", "too_many_detections", "one_eye_only", "heading_undefined", "body_unavailable",
+    "heading_reference_fallback"))
 
 
 @pytest.fixture()
@@ -67,12 +68,13 @@ def test_count_rules_and_eye_sides_per_row(seeded):
         [0, ONE_EYE, ONE_EYE, NO],
         # two fish: no accepted body, so no part is seeded.
         [MANY, BODY_UNAVAILABLE, BODY_UNAVAILABLE, BODY_UNAVAILABLE],
-        [0, 0, 0, NO],
+        # no bladder: the sides would come from the body centroid, so no eye (v3).
+        [0, FALLBACK, FALLBACK, NO],
     ]
     assert np.array_equal(valid, reasons == 0)
     masks = np.asarray(run["masks_roi"][:])
     upper, lower = fx.disk(fx.EYE_UPPER_XY, 3), fx.disk(fx.EYE_LOWER_XY, 3)
-    for row in (0, 1, 4):  # the upper eye is anatomical left in every row
+    for row in (0, 1):  # the upper eye is anatomical left in every row
         assert np.array_equal(masks[row, 1].astype(bool), upper), row
         assert np.array_equal(masks[row, 2].astype(bool), lower), row
     assert not masks[~valid].any()
@@ -85,7 +87,8 @@ def test_count_rules_and_eye_sides_per_row(seeded):
     assert metrics["part_outside_body_dropped"][:].tolist() == [[0, 0]] * 5
     scores = np.asarray(metrics["model_score"][:])
     assert np.isnan(scores[~valid]).all() and np.isfinite(scores[valid]).all()
-    assert summary["seed_valid_counts"] == {"subject_body": 4, "eye_left": 3, "eye_right": 3, "swim_bladder": 2}
+    assert summary["seed_valid_counts"] == {"subject_body": 4, "eye_left": 2, "eye_right": 2, "swim_bladder": 2}
+    assert run.attrs["eye_assignment"]["body_fallback_rows"] == 1
 
 
 def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
@@ -106,8 +109,11 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
     assert binding["model_status_at_seal"] == "awaiting_promotion"
     assert binding["prompt_recipe_id"] == fx.RECIPE and binding["score_threshold"] == 0.5
     assert binding["part_outside_body_max_fraction"] == 0.2
-    assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v2"
-    assert attrs["eye_assignment"]["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v1"
+    assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v3"
+    assert binding["eye_rule_limits"] == {"eyes_overlap_max_iou": 0.05, "heading_min_separation_ratio": 1.4,
+                                          "eye_axis_max_deviation_deg": 20.0}
+    assert attrs["eye_assignment"]["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v2"
+    assert attrs["eye_assignment"]["heading_min_separation_ratio"] == 1.4
     assert run["available_channels"][:].tolist() == [True] * 4
     crop = zarr.open_group(str(store), mode="r", use_consolidated=False)["crop_runs"][fx.CROP_RUN]
     assert np.array_equal(crop["frame_indices"][:][run["source_crop_row_ids"][:]], run["frame_indices"][:])
@@ -115,7 +121,7 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
         prov = run["components"][component]["provenance"].attrs
         assert prov["source_crop_run"] == fx.CROP_RUN and prov["source_method"] == attrs["method"]
     assert run["components"]["eye_left"]["provenance"].attrs["assignment_method"] == (
-        "subject_eye_instances_mask_heading_assignment_v1")
+        "subject_eye_instances_mask_heading_assignment_v2")
     assert "subject_eyes_union" not in json.dumps(attrs["eye_assignment"])
 
 
@@ -182,7 +188,8 @@ def test_the_keypoint_cross_check_is_stored_and_never_changes_the_seed(store, in
     run = _run(store)
     labels = run.attrs["eye_assignment"]["keypoint_check_codes"]
     checks = [labels[str(code)] for code in run["metrics"]["eye_keypoint_check"][:]]
-    assert checks == ["agree", "disagree", "not_applicable", "not_applicable", "not_available"]
+    # Row 4 has no bladder; with the body as reference its eyes are refused, so the check is not applicable.
+    assert checks == ["agree", "disagree", "not_applicable", "not_applicable", "not_applicable"]
     masks = np.asarray(run["masks_roi"][:])
     assert np.array_equal(masks[1, 1].astype(bool), fx.disk(fx.EYE_UPPER_XY, 3))
     assert run.attrs["eye_assignment"]["keypoint_source"]["keypoint_run"] == "kp_001"
@@ -367,10 +374,10 @@ def test_a_wall_blob_is_dropped_before_counting_the_eyes(tmp_path):
             "swim bladder": [(bladder, 0.9), (bladder, 0.8)]},
     }
     run, reasons, masks, dropped = _seed_plan(tmp_path, plan, rows=5)
-    assert reasons.tolist() == [[0, 0, 0, 0], [0, ONE_EYE, ONE_EYE, 0], [0, 0, 0, NO], [0, 0, 0, 0],
-                                [0, MANY, MANY, MANY]]
+    assert reasons.tolist() == [[0, 0, 0, 0], [0, ONE_EYE, ONE_EYE, 0], [0, FALLBACK, FALLBACK, NO],
+                                [0, 0, 0, 0], [0, MANY, MANY, MANY]]
     assert dropped.tolist() == [[1, 0], [1, 0], [0, 1], [0, 1], [0, 0]]
-    for row in (0, 2, 3):
+    for row in (0, 3):
         assert np.array_equal(masks[row, 1].astype(bool), upper), row
         assert np.array_equal(masks[row, 2].astype(bool), lower), row
     assert np.array_equal(masks[3, 3].astype(bool), bladder)

@@ -144,7 +144,7 @@ def make_world(tmp_path: Path, *, make_store: Callable[[Path, bytes], Path] = _s
         "environment": {"identity_path": str(identity), "identity_sha256": sha(identity),
                         "python": str(python), "pythonpath": str(env / "sam3")},
         "prompt_recipe_id": "sam3_text_prompts_v1",
-        "eye_assignment_method": "subject_eye_instances_mask_heading_assignment_v1",
+        "eye_assignment_method": "subject_eye_instances_mask_heading_assignment_v2",
         "held_out_recordings": ["recC"],
         "trained_on_crops": [{"roi_height": CROP, "roi_width": CROP, "pixel_contract": CONTRACT}],
         "training_lineage": [

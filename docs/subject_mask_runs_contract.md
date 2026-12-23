@@ -413,7 +413,7 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
 `workflows/chains/scripts/sam3_mask_seed_infer.py`, and validated by
 `fisheye.segmentation.subject_mask_seed_validation.validate_subject_mask_seed_run`.
 
-- `method = "promptable_subject_mask_seed_v2"`,
+- `method = "promptable_subject_mask_seed_v3"`,
   `run_semantics = "promptable_subject_mask_seed"`,
   `label_schema_id = "subject_v1_lr"`, `available_channels` all true,
   `stage_selector_eligible = false` (a seed is a candidate, never mask
@@ -434,10 +434,25 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   empty seed is not a valid "absent". `metrics/detection_count` keeps the
   model's raw counts, before the containment rule.
 - v2 replaced v1 on 2026-12-22 by adding the containment rule and the
-  no-body rule; v1 runs were written only to scratch copies.
-- Eyes are named by `subject_eye_instances_mask_heading_assignment_v1`
+  no-body rule; v1 runs were written only to scratch copies. v3 replaced v2
+  on 2026-12-23 (v2 runs were scratch only): a row whose eye sides would come
+  from the body-centroid fallback (no swim bladder seeded) seeds neither eye
+  (`heading_reference_fallback`; the fallback was measured wrong on 2 of 296
+  rows, the bladder reference on 0 of about 3,800), and the eye rule refuses
+  ambiguous geometry (`eyes_overlap`, `heading_too_short`,
+  `eyes_not_across_heading`).
+- Eyes are named by `subject_eye_instances_mask_heading_assignment_v2`
   (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
-  `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`).
+  `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`). After
+  the v1 refusals it refuses a row whose two eye masks have IoU above
+  `eyes_overlap_max_iou` (0.05), whose reference-to-eye-midpoint distance is
+  below `heading_min_separation_ratio` (1.4) times the eye separation, or
+  whose eye axis deviates from the perpendicular to the heading by more than
+  `eye_axis_max_deviation_deg` (20). The three limits are constants of the
+  prompt recipe (`sam3_text_prompts_v1`), fixed by the sealed
+  `prompt_recipe_id`, recorded in `seed_model_binding.eye_rule_limits` and
+  checked by the validator against the recipe; they are not separate sealed
+  task keys.
 - `seed_model_binding`: registered model run id, weights sha256, base weights
   sha256, environment identity sha256, `model_status_at_seal`, prompt recipe,
   score threshold, `seed_method` and `part_outside_body_max_fraction`. The

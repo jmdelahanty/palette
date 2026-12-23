@@ -42,7 +42,7 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
       "environment": {"identity_path": "/abs/env/IDENTITY.json", "identity_sha256": "<64 hex>",
                       "python": "/abs/env/env/bin/python", "pythonpath": "/abs/env/sam3"},
       "prompt_recipe_id": "sam3_text_prompts_v1",
-      "eye_assignment_method": "subject_eye_instances_mask_heading_assignment_v1",
+      "eye_assignment_method": "subject_eye_instances_mask_heading_assignment_v2",
       "held_out_recordings": ["<recording>"],
       "trained_on_crops": [{"roi_height": 384, "roi_width": 384,
                             "pixel_contract": "orange_mono_pynvvc_luma_uint8_v1"}],

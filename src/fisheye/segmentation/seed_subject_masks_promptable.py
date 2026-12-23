@@ -21,9 +21,12 @@ command, under Palette's environment:
    a valid body seeds no eye and no swim bladder (``body_unavailable`` when
    one was detected). A component whose rule fails is left empty and says
    why;
-3. names the two eyes with ``subject_eye_instances_mask_heading_assignment_v1``
-   (``fisheye.refinement.subject_eye_assignment``); when a keypoint run is
-   named, stores per row whether its eye keypoints agree, never acting on it;
+3. names the two eyes with ``subject_eye_instances_mask_heading_assignment_v2``
+   (``fisheye.refinement.subject_eye_assignment``) with the prompt recipe's
+   three eye-rule limits; a row whose sides would come from the body-centroid
+   fallback (no swim bladder seeded) seeds no eye
+   (``heading_reference_fallback``); when a keypoint run is named, stores per
+   row whether its eye keypoints agree, never acting on it;
 4. writes ``subject_mask_runs/<run>`` in schema ``subject_v1_lr`` with dense
    ``masks_roi`` and ``mask_probs_roi``, per-row per-component ``seed_valid``
    and ``seed_reason_code``, metrics, per-component provenance, the model
@@ -80,7 +83,7 @@ from ..shared.zarr_run_completion import (
     mark_run_started,
     require_runs_parent,
 )
-from .promptable_mask_prompt_recipes import effective_inference_parameters
+from .promptable_mask_prompt_recipes import effective_inference_parameters, prompt_recipe
 from .promptable_mask_seed_intermediate import (
     PROMPT_RECIPES,
     SeedIntermediate,
@@ -183,6 +186,7 @@ def _decide_rows(
     *,
     eye_keypoints: tuple[np.ndarray, np.ndarray] | None,
     part_outside_body_max_fraction: float,
+    eye_rule_limits: Mapping[str, float],
 ) -> dict[str, np.ndarray]:
     """Masks, probabilities, validity and eye outcomes for rows [start, stop).
 
@@ -258,11 +262,18 @@ def _decide_rows(
             body_mask=body_mask,
             eye_left_keypoint=left_kp,
             eye_right_keypoint=right_kp,
+            **eye_rule_limits,
         )
         reference[offset] = EYE_REFERENCE_CODES[assignment.reference]
         fallback[offset] = assignment.body_fallback_used
         keypoint_check[offset] = KEYPOINT_CHECK_CODES[assignment.keypoint_check]
-        if assignment.assigned:
+        if assignment.body_fallback_used:
+            # The body-centroid reference is measurably less reliable than the
+            # bladder: no side is seeded from it, whatever else the rule said.
+            reasons[offset, EYE_LEFT] = reasons[offset, EYE_RIGHT] = SEED_REASON_CODES[
+                "heading_reference_fallback"
+            ]
+        elif assignment.assigned:
             for channel, local in ((EYE_LEFT, assignment.left_index), (EYE_RIGHT, assignment.right_index)):
                 index = int(eye_ix[int(local)])
                 masks[offset, channel] = eyes.mask(index, width)
@@ -379,6 +390,7 @@ def seed_subject_masks_promptable(
         raise SeedRefused("model run id is empty")
     if prompt_recipe_id not in PROMPT_RECIPES:
         raise SeedRefused(f"unknown prompt recipe {prompt_recipe_id!r}")
+    eye_rule_limits = prompt_recipe(prompt_recipe_id).eye_rule_limits()
     effective = effective_inference_parameters(
         prompt_recipe_id,
         score_threshold=score_threshold,
@@ -466,6 +478,7 @@ def seed_subject_masks_promptable(
                 "seed_method": SEED_METHOD,
                 "part_outside_body_max_fraction": part_outside_body_max_fraction,
                 "part_outside_body_rule": PART_OUTSIDE_BODY_RULE,
+                "eye_rule_limits": dict(eye_rule_limits),
                 "weights_path": model_record.get("finetuned_state_path"),
                 "base_weights_path": model_record.get("base_weights_path"),
             },
@@ -537,6 +550,7 @@ def _write_run(
         decided = _decide_rows(
             intermediate, start, stop, eye_keypoints=eye_keypoints,
             part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
+            eye_rule_limits=binding["eye_rule_limits"],
         )
         masks_arr[start:stop] = decided["masks"]
         probs_arr[start:stop] = decided["probs"]
@@ -586,7 +600,9 @@ def _write_run(
     crop_binding_digest = crop_binding.get("payload_digest") if isinstance(crop_binding, Mapping) else None
     eye_counts = {
         "eyes_assigned_rows": int(valid[:, EYE_LEFT].sum()),
-        "body_fallback_rows": int((fallback & valid[:, EYE_LEFT]).sum()),
+        # Rows where the body centroid was the reference: never seeded (v3).
+        "body_fallback_rows": int(fallback.sum()),
+        "body_fallback_rule": "no_eye_seeded_reason_heading_reference_fallback",
         "keypoint_check_counts": {
             label: int((keypoint_check == code).sum()) for label, code in KEYPOINT_CHECK_CODES.items()
         },
@@ -641,7 +657,7 @@ def _write_run(
             "empty_seed": "seed_valid_false_never_a_trained_absent",
         },
         "eye_assignment": {
-            **eye_instance_assignment_parameters(),
+            **eye_instance_assignment_parameters(**binding["eye_rule_limits"]),
             "reference_codes": {str(code): ref for ref, code in EYE_REFERENCE_CODES.items()},
             "keypoint_check_codes": {str(code): label for label, code in KEYPOINT_CHECK_CODES.items()},
             "keypoint_source": dict(keypoint_summary) if keypoint_summary else None,

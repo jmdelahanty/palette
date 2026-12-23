@@ -43,7 +43,11 @@ SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 # v2 (2026-12-22): eye and swim bladder instances lying mostly outside the
 # accepted body are dropped before counting, and no part is seeded on a row
 # without a valid body. v1 runs were only ever written to scratch copies.
-SEED_METHOD = f"{SEED_METHOD_PREFIX}v2"
+# v3 (2026-12-23): a row whose eye sides would come from the body-centroid
+# fallback seeds no eye (heading_reference_fallback), and the eye rule refuses
+# ambiguous geometry with the recipe's three limits (eyes_overlap,
+# heading_too_short, eyes_not_across_heading). v2 runs were scratch only.
+SEED_METHOD = f"{SEED_METHOD_PREFIX}v3"
 # Applied against the accepted body only, before the count rules.
 PART_OUTSIDE_BODY_RULE = "drop_eye_and_swim_bladder_instances_with_outside_body_fraction_above_max"
 SEED_MODEL_BINDING_ATTR = "seed_model_binding"
@@ -63,6 +67,14 @@ SEED_REASON_LABELS: dict[int, str] = {
     # An eye or swim bladder instance was detected, but no body was accepted
     # on the row, so containment in the body could not be checked.
     7: "body_unavailable",
+    # Eye-rule refusals for ambiguous geometry (assignment method v2).
+    8: "eyes_overlap",
+    9: "heading_too_short",
+    10: "eyes_not_across_heading",
+    # Both eyes left empty because no swim bladder was seeded and the side
+    # would come from the body centroid (measured 2 wrong in 296, against 0 in
+    # about 3,800 with the bladder).
+    11: "heading_reference_fallback",
 }
 SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
 # Arrays covered by the sealed payload digest, in this order.
@@ -251,6 +263,9 @@ def validate_subject_mask_seed_run(
             recorded_number = None
         if recorded_number is None or recorded_number != float(expected_number):
             _fail(f"{label} recipe {key} is {binding.get(key)!r}; the task sealed {expected_number!r}")
+    if binding.get("eye_rule_limits") != recipe.eye_rule_limits():
+        _fail(f"{label} records eye-rule limits {binding.get('eye_rule_limits')!r}, not recipe "
+              f"{recipe.recipe_id!r}'s {recipe.eye_rule_limits()!r}")
     if binding.get("seed_method") != SEED_METHOD or binding.get("part_outside_body_rule") != PART_OUTSIDE_BODY_RULE:
         _fail(f"{label} records seed method {binding.get('seed_method')!r} and part rule "
               f"{binding.get('part_outside_body_rule')!r}, not this validator's")
@@ -344,6 +359,11 @@ def validate_subject_mask_seed_run(
     metrics = group.get("metrics")
     if metrics is None or "mask_present" not in metrics:
         _fail(f"{label}/metrics/mask_present is missing")
+    if "eye_assignment_body_fallback" not in metrics:
+        _fail(f"{label}/metrics/eye_assignment_body_fallback is missing")
+    fallback = np.asarray(metrics["eye_assignment_body_fallback"][:], dtype=bool)
+    if fallback.shape != (rows,) or np.any(fallback & valid[:, 1:3].any(axis=1)):
+        _fail(f"{label} seeds an eye on a row whose sides came from the body-centroid fallback")
     if not np.array_equal(np.asarray(metrics["mask_present"][:], dtype=bool), present):
         _fail(f"{label}/metrics/mask_present disagrees with masks_roi")
 

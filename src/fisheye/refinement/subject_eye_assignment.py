@@ -1368,8 +1368,11 @@ def assign_eyes_union_components_to_lr(
 # (``heading_convention.left_axis``) is ``eye_left``.  Keypoints are never
 # needed and never override; when given they are only compared.
 
+# v2 (2026-12-23): three refusals for ambiguous geometry added after the v1
+# ones (``eyes_overlap``, ``heading_too_short``, ``eyes_not_across_heading``);
+# v1 assigned a side on such rows. Only scratch seeds used v1.
 EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD = (
-    "subject_eye_instances_mask_heading_assignment_v1"
+    "subject_eye_instances_mask_heading_assignment_v2"
 )
 EYE_INSTANCE_REFERENCE_SWIM_BLADDER = "swim_bladder_mask_centroid"
 EYE_INSTANCE_REFERENCE_SUBJECT_BODY = "subject_body_mask_centroid"
@@ -1385,6 +1388,15 @@ EYE_INSTANCE_REASON_TOO_MANY = "too_many_detections"
 EYE_INSTANCE_REASON_COINCIDENT = "eyes_coincident"
 EYE_INSTANCE_REASON_HEADING_UNDEFINED = "heading_undefined"
 EYE_INSTANCE_REASON_ON_HEADING_AXIS = "eyes_on_heading_axis"
+# The two eye masks overlap: two detections of one eye, or one eye and a mask
+# over both.
+EYE_INSTANCE_REASON_OVERLAP = "eyes_overlap"
+# The reference centroid is too close to the eye midpoint, relative to the eye
+# separation, for the heading to be trusted (a bladder centroid about 1 px
+# ahead of the eye midpoint swapped the sides).
+EYE_INSTANCE_REASON_HEADING_TOO_SHORT = "heading_too_short"
+# The eye axis is too far from perpendicular to the heading.
+EYE_INSTANCE_REASON_NOT_ACROSS_HEADING = "eyes_not_across_heading"
 EYE_INSTANCE_REASONS = (
     EYE_INSTANCE_REASON_NO_DETECTION,
     EYE_INSTANCE_REASON_ONE_EYE_ONLY,
@@ -1392,7 +1404,19 @@ EYE_INSTANCE_REASONS = (
     EYE_INSTANCE_REASON_COINCIDENT,
     EYE_INSTANCE_REASON_HEADING_UNDEFINED,
     EYE_INSTANCE_REASON_ON_HEADING_AXIS,
+    EYE_INSTANCE_REASON_OVERLAP,
+    EYE_INSTANCE_REASON_HEADING_TOO_SHORT,
+    EYE_INSTANCE_REASON_NOT_ACROSS_HEADING,
 )
+# Defaults of the three geometric limits. Measured basis (2026-12-23, pentimento
+# 22_eye_rule_geometry.py): reviewed rows with a swim bladder (RedScare 200,
+# sleepyfish 200, Batman 180) have heading/separation ratio >= 1.75 and eye-axis
+# deviation <= 12 degrees, apart from one Batman row whose two reviewed eye
+# masks are the same region (IoU 0.90); on 3,126 November dry-run seeds these
+# limits refuse 5 rows, and eye IoU is 0 on all.
+DEFAULT_EYES_OVERLAP_MAX_IOU = 0.05
+DEFAULT_HEADING_MIN_SEPARATION_RATIO = 1.4
+DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG = 20.0
 # Keypoint cross-check outcomes (stored, never acted on).
 KEYPOINT_CHECK_NOT_REQUESTED = "not_requested"
 KEYPOINT_CHECK_NOT_AVAILABLE = "not_available"
@@ -1427,10 +1451,24 @@ class EyeInstanceAssignment:
     source_channels: tuple[str, ...]
 
 
-def eye_instance_assignment_parameters() -> dict[str, object]:
-    """The provenance fields of ``subject_eye_instances_mask_heading_assignment_v1``."""
+def eye_instance_assignment_parameters(
+    *,
+    eyes_overlap_max_iou: float = DEFAULT_EYES_OVERLAP_MAX_IOU,
+    heading_min_separation_ratio: float = DEFAULT_HEADING_MIN_SEPARATION_RATIO,
+    eye_axis_max_deviation_deg: float = DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG,
+) -> dict[str, object]:
+    """The provenance fields of ``subject_eye_instances_mask_heading_assignment_v2``."""
 
     return {
+        "eyes_overlap_max_iou": float(eyes_overlap_max_iou),
+        "heading_min_separation_ratio": float(heading_min_separation_ratio),
+        "eye_axis_max_deviation_deg": float(eye_axis_max_deviation_deg),
+        "geometric_limits_rule": (
+            "after the v1 refusals: eyes_overlap if IoU(eye masks) > eyes_overlap_max_iou; "
+            "heading_too_short if |midpoint - reference| / |eye separation| < heading_min_separation_ratio; "
+            "eyes_not_across_heading if asin(|heading . eye_axis| / (|heading| |eye_axis|)) > "
+            "eye_axis_max_deviation_deg"
+        ),
         "assignment_method": EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD,
         "required_eye_instance_count": 2,
         "heading_reference_order": list(EYE_INSTANCE_REFERENCE_ORDER),
@@ -1472,10 +1510,13 @@ def assign_eye_instances_by_mask_heading(
     body_mask: np.ndarray | None = None,
     eye_left_keypoint: object | None = None,
     eye_right_keypoint: object | None = None,
+    eyes_overlap_max_iou: float = DEFAULT_EYES_OVERLAP_MAX_IOU,
+    heading_min_separation_ratio: float = DEFAULT_HEADING_MIN_SEPARATION_RATIO,
+    eye_axis_max_deviation_deg: float = DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG,
 ) -> EyeInstanceAssignment:
     """Name two eye instance masks left and right from the row's own masks.
 
-    Method ``subject_eye_instances_mask_heading_assignment_v1``:
+    Method ``subject_eye_instances_mask_heading_assignment_v2``:
 
     * exactly two non-empty eye masks are required (``no_detection``,
       ``one_eye_only`` or ``too_many_detections`` otherwise);
@@ -1488,7 +1529,13 @@ def assign_eye_instances_by_mask_heading(
     * the eye whose centroid lies on ``left_axis(heading)`` from the midpoint
       is ``eye_left``. In image coordinates (y down) that is
       ``cross(heading, eye - midpoint) < 0``. An eye exactly on the heading
-      line has no side (``eyes_on_heading_axis``).
+      line has no side (``eyes_on_heading_axis``);
+    * then, for ambiguous geometry: ``eyes_overlap`` when the IoU of the two
+      eye masks exceeds ``eyes_overlap_max_iou``; ``heading_too_short`` when
+      ``|midpoint - reference| / |eye separation|`` is below
+      ``heading_min_separation_ratio``; ``eyes_not_across_heading`` when the
+      eye axis deviates from the perpendicular to the heading by more than
+      ``eye_axis_max_deviation_deg`` degrees.
 
     Eye keypoints, when both are given and finite, are compared with the
     assignment and the outcome stored in ``keypoint_check``. They never change
@@ -1564,6 +1611,17 @@ def assign_eye_instances_by_mask_heading(
     offset_norm = float(np.hypot(offset[0], offset[1]))
     if abs(side) <= _AXIS_EPS * heading_norm * offset_norm:
         return refuse(EYE_INSTANCE_REASON_ON_HEADING_AXIS, reference=reference, fallback=fallback)
+    first_mask, second_mask = masks[0] > 0, masks[1] > 0
+    union = int(np.count_nonzero(first_mask | second_mask))
+    iou = float(np.count_nonzero(first_mask & second_mask)) / float(union) if union else 0.0
+    if iou > float(eyes_overlap_max_iou):
+        return refuse(EYE_INSTANCE_REASON_OVERLAP, reference=reference, fallback=fallback)
+    separation_norm = float(np.hypot(separation[0], separation[1]))
+    if heading_norm / separation_norm < float(heading_min_separation_ratio):
+        return refuse(EYE_INSTANCE_REASON_HEADING_TOO_SHORT, reference=reference, fallback=fallback)
+    along = abs(float(np.dot(heading, separation))) / (heading_norm * separation_norm)
+    if float(np.degrees(np.arcsin(min(1.0, along)))) > float(eye_axis_max_deviation_deg):
+        return refuse(EYE_INSTANCE_REASON_NOT_ACROSS_HEADING, reference=reference, fallback=fallback)
     left_index, right_index = (0, 1) if side > 0 else (1, 0)
 
     keypoint_check = KEYPOINT_CHECK_NOT_REQUESTED
@@ -1604,6 +1662,9 @@ __all__ = [
     "EYES_UNION_ASSIGNMENT_METHOD",
     "EYES_UNION_ASSIGNMENT_METHODS",
     "EYES_UNION_COMPONENT_ASSIGNMENT_METHOD",
+    "DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG",
+    "DEFAULT_EYES_OVERLAP_MAX_IOU",
+    "DEFAULT_HEADING_MIN_SEPARATION_RATIO",
     "EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD",
     "EYE_INSTANCE_REASONS",
     "EYE_INSTANCE_REFERENCE_ORDER",

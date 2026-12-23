@@ -1,4 +1,4 @@
-"""Eye sides from two eye instance masks (subject_eye_instances_mask_heading_assignment_v1)."""
+"""Eye sides from two eye instance masks (subject_eye_instances_mask_heading_assignment_v2)."""
 
 from __future__ import annotations
 
@@ -28,11 +28,14 @@ def _fish(theta_deg: float, *, mirror: bool = False):
     lx, ly = left_axis(forward[0], forward[1])
     left = np.array([float(lx), float(ly)])
     centre = np.array([SIZE / 2.0, SIZE / 2.0])
-    bladder = centre - 6.0 * forward
+    # Reference to eye-midpoint distance / eye separation is 26/14 (bladder) and
+    # 24/14 (body), inside v2's heading_min_separation_ratio of 1.4, as measured
+    # on reviewed fish (>= 1.75 with a bladder).
+    bladder = centre - 14.0 * forward
     midpoint = centre + 12.0 * forward
     eye_l = midpoint + 7.0 * left
     eye_r = midpoint - 7.0 * left
-    body_centre = centre + 2.0 * forward
+    body_centre = centre - 12.0 * forward
     masks = [_disk(eye_l), _disk(eye_r), _disk(bladder, 4.0), _disk(body_centre, 18.0)]
     if mirror:
         masks = [mask[:, ::-1].copy() for mask in masks]
@@ -193,10 +196,64 @@ def test_empty_or_misshapen_masks_are_a_caller_error():
 
 def test_parameters_name_the_method_and_do_not_touch_the_keypoint_method():
     params = sea.eye_instance_assignment_parameters()
-    assert params["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v1"
+    assert params["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v2"
     assert params["heading_reference_order"] == [
         "swim_bladder_mask_centroid", "subject_body_mask_centroid",
     ]
     assert sea.EYES_UNION_ASSIGNMENT_METHOD == "subject_eyes_union_keypoint_assignment_v1"
     with pytest.raises(ValueError):
         sea.eye_assignment_method_parameters(sea.EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD)
+
+
+# --- v2: refusals for ambiguous geometry (review finding M4) -------------------------
+
+
+def _rect(x0, y0, x1, y1):
+    mask = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    mask[y0:y1, x0:x1] = 1
+    return mask
+
+
+@pytest.mark.parametrize(
+    ("eyes", "bladder_xy", "reason"),
+    [
+        # two detections of one eye
+        ([_disk((60, 40)), _disk((61, 41))], (30, 48), sea.EYE_INSTANCE_REASON_OVERLAP),
+        # one eye and one mask over both eyes
+        ([_disk((60, 40)), _disk((60, 48), 12.0)], (30, 48), sea.EYE_INSTANCE_REASON_OVERLAP),
+        # two eyes nearly along the heading
+        ([_disk((60, 46)), _disk((72, 50))], (20, 48), sea.EYE_INSTANCE_REASON_NOT_ACROSS_HEADING),
+        # the bladder centroid about 1 px ahead of the eye midpoint (v1 swapped the sides)
+        ([_disk((60, 40)), _disk((60, 56))], (61, 48), sea.EYE_INSTANCE_REASON_HEADING_TOO_SHORT),
+    ],
+)
+def test_the_reviewers_ambiguous_cases_are_refused_with_their_reason(eyes, bladder_xy, reason):
+    result = sea.assign_eye_instances_by_mask_heading(eyes, swim_bladder_mask=_disk(bladder_xy, 4.0))
+    assert not result.assigned
+    assert result.reason == reason
+    assert result.left_index is None and result.right_index is None
+    assert result.reference == sea.EYE_INSTANCE_REFERENCE_SWIM_BLADDER
+
+
+def test_the_v1_rule_would_have_assigned_the_ambiguous_cases():
+    """With the three limits switched off the rule assigns, as v1 did."""
+
+    off = dict(eyes_overlap_max_iou=1.0, heading_min_separation_ratio=0.0, eye_axis_max_deviation_deg=90.0)
+    result = sea.assign_eye_instances_by_mask_heading(
+        [_disk((60, 40)), _disk((60, 56))], swim_bladder_mask=_disk((61, 48), 4.0), **off)
+    assert result.assigned
+
+
+def test_each_limit_is_a_named_parameter_with_the_measured_default():
+    params = sea.eye_instance_assignment_parameters()
+    assert (params["eyes_overlap_max_iou"], params["heading_min_separation_ratio"],
+            params["eye_axis_max_deviation_deg"]) == (0.05, 1.4, 20.0)
+    eyes = [_disk((60, 46)), _disk((72, 50))]
+    bladder = _disk((20, 48), 4.0)
+    assert not sea.assign_eye_instances_by_mask_heading(eyes, swim_bladder_mask=bladder).assigned
+    assert sea.assign_eye_instances_by_mask_heading(
+        eyes, swim_bladder_mask=bladder, eye_axis_max_deviation_deg=80.0).assigned
+    from fisheye.segmentation.promptable_mask_prompt_recipes import prompt_recipe
+
+    assert prompt_recipe("sam3_text_prompts_v1").eye_rule_limits() == {
+        "eyes_overlap_max_iou": 0.05, "heading_min_separation_ratio": 1.4, "eye_axis_max_deviation_deg": 20.0}
