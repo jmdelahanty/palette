@@ -386,6 +386,8 @@ def _produce(
             resolved,
             output_root=output_root,
             pixel_provider=provider,
+            # The test builds the verified pixel reader itself, as apply does.
+            pixel_provider_record=contract.build_pixel_provider_record("verified_pixel_reader"),
             recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
             run_name=RUN_NAME,
             workers=workers,
@@ -487,6 +489,7 @@ def test_any_worker_count_writes_identical_arrays_identity_and_status(
                 _sha(recording.pixels[lo:hi]) for lo, hi in recording.bounds
             ]
             assert identity["pixel_source"]["pixels_verified"] is True
+            assert identity["pixel_provider"] == {"kind": "verified_pixel_reader", "factory": None}
             continue
         arrays, identity, status = current
         assert sorted(arrays) == sorted(reference[0])
@@ -494,6 +497,107 @@ def test_any_worker_count_writes_identical_arrays_identity_and_status(
             assert arrays[name].dtype == values.dtype and arrays[name].tobytes() == values.tobytes(), name
         assert identity == reference[1]
         assert status == reference[2]
+
+
+def custom_reader_provider_factory(context: EyeGeometryPixelSourceContext) -> Any:
+    """A custom factory (``--pixel-provider`` style) that happens to return the
+    verified reader: the run records what apply was handed, not what the
+    provider is."""
+
+    return eye_geometry_pixel_reader_provider_factory(
+        acquisition_crop_reader_factory=SyntheticLumaFrameReader, max_block_rows=64
+    )(context)
+
+
+CUSTOM_FACTORY_SPEC = f"{__name__}:custom_reader_provider_factory"
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected"),
+    [
+        (None, {"kind": "verified_pixel_reader", "factory": None}),
+        (CUSTOM_FACTORY_SPEC, {"kind": "custom", "factory": CUSTOM_FACTORY_SPEC}),
+        (custom_reader_provider_factory, {"kind": "custom", "factory": "python_callable_not_named"}),
+    ],
+    ids=["verified_reader", "module_factory_string", "python_callable"],
+)
+def test_serial_and_scope_parallel_apply_record_the_same_provider_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factory: Any, expected: dict[str, Any]
+) -> None:
+    recording = build_clipped_recording(tmp_path)
+    _patch_resolution(recording, monkeypatch)
+    source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+    outputs = []
+    for workers in (1, 3):
+        output = tmp_path / f"apply_{workers}.zarr"
+        summary = producer.apply_eye_geometry_run(
+            recording.path,
+            run_name=RUN_NAME,
+            recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+            subject_mask_bundle_id="bundle",
+            output_zarr_path=output,
+            workers=workers,
+            compute_rows=COMPUTE_ROWS,
+            command="pytest provider identity",
+            **(
+                {"pixel_provider_factory": factory}
+                if factory is not None
+                else {
+                    "pixel_reader_options": producer.default_pixel_reader_options(
+                        acquisition_crop_reader_factory=SyntheticLumaFrameReader, max_block_rows=64
+                    )
+                }
+            ),
+        )
+        assert summary["pixel_read_mode"] == ("serial" if workers == 1 else "digest_scope_workers")
+        assert summary["pixel_provider_record"] == expected
+        root = zarr.open_group(str(output), mode="r", use_consolidated=False)
+        assert validate_eye_geometry_run(root, RUN_NAME, source_root=source_root) == ()
+        identity, status = _scientific(root)
+        assert identity["pixel_provider"] == expected
+        authority = contract.build_eye_geometry_run_authority(root, RUN_NAME, source_root=source_root)
+        assert authority["pixel_provider"] == expected
+        outputs.append((_arrays(root), identity, status))
+    (serial_arrays, serial_identity, serial_status), (arrays, identity, status) = outputs
+    assert identity == serial_identity and status == serial_status
+    for name, values in serial_arrays.items():
+        assert arrays[name].tobytes() == values.tobytes(), name
+
+
+def test_a_verified_reader_record_needs_the_verified_reader_provider(tmp_path: Path) -> None:
+    """write_eye_geometry_run refuses a verified_pixel_reader record for any
+    other provider, and a record outside the closed forms."""
+
+    recording = build_clipped_recording(tmp_path)
+    resolved = _resolved(recording)
+    output_root = zarr.open_group(str(tmp_path / "never.zarr"), mode="a", use_consolidated=False)
+
+    class NotTheReader:
+        def comparison_row_ranges(self):
+            return ((0, resolved.row_count),)
+
+        def read_rows(self, start, stop):
+            raise AssertionError("never read")
+
+        def pixel_binding_inputs(self):
+            raise AssertionError("never bound")
+
+    for record, match in (
+        ({"kind": "verified_pixel_reader", "factory": None}, "needs the verified pixel reader provider"),
+        ({"kind": "standard", "factory": None}, "pixel_provider_record refused"),
+        ({"kind": "custom", "factory": None}, "pixel_provider_record refused"),
+        ({"kind": "custom", "factory": "m:f", "extra": 1}, "pixel_provider_record must be exactly"),
+    ):
+        with pytest.raises(producer.EyeGeometryProducerError, match=match):
+            producer.write_eye_geometry_run(
+                resolved,
+                output_root=output_root,
+                pixel_provider=NotTheReader(),
+                pixel_provider_record=record,
+                recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+                run_name=RUN_NAME,
+            )
+    assert "analysis" not in zarr.open_group(str(tmp_path / "never.zarr"), mode="r", use_consolidated=False)
 
 
 def test_an_unverified_scope_gives_the_same_unverified_candidate_in_parallel(tmp_path: Path) -> None:

@@ -205,6 +205,8 @@ def _produce(
     provider: Any = None,
     **kwargs: Any,
 ) -> tuple[zarr.Group, zarr.Group, dict[str, Any]]:
+    # The in-memory provider is a custom provider handed over as a callable.
+    kwargs.setdefault("pixel_provider_record", contract.build_pixel_provider_record("custom", "python_callable_not_named"))
     source_path = tmp_path / source_name
     if not source_path.exists():
         _write_source(source_path, data, record_pixel_digest=record_pixel_digest)
@@ -666,7 +668,12 @@ def test_in_archive_output_is_refused(tmp_path: Path) -> None:
         )
         with pytest.raises(producer.EyeGeometryProducerError, match="standalone output store.*`import`"):
             producer.write_eye_geometry_run(
-                source, output_root=output_root, pixel_provider=_provider(data), recipe_id=RECIPE_ID, run_name=RUN_NAME
+                source,
+                output_root=output_root,
+                pixel_provider=_provider(data),
+                pixel_provider_record=contract.build_pixel_provider_record("custom", "python_callable_not_named"),
+                recipe_id=RECIPE_ID,
+                run_name=RUN_NAME,
             )
     after = zarr.open_group(str(path), mode="r", use_consolidated=False)
     assert "analysis" not in after
@@ -757,6 +764,14 @@ def test_cli_plan_apply_validate_standalone(
     capsys.readouterr()
     assert producer.main(["validate", str(source), "--output-zarr", str(output), "--run-name", RUN_NAME, "--json"]) == 0
     assert '"valid": true' in capsys.readouterr().out
+    # The run records the custom provider and the exact module:factory string loaded.
+    identity = dict(
+        zarr.open_group(str(output), mode="r", use_consolidated=False)[eye_geometry_run_path(RUN_NAME)].attrs
+    )["eye_geometry_scientific_identity"]
+    assert identity["pixel_provider"] == {"kind": "custom", "factory": f"{__name__}:cli_provider_factory"}
+    # A malformed --pixel-provider is refused before anything is written.
+    with pytest.raises(producer.EyeGeometryProducerError, match="must be 'module:factory'"):
+        producer.main(["apply", *common[:-1], "no_colon_here"])
     # A second plan now refuses the existing run name.
     with pytest.raises(producer.EyeGeometryProducerError, match="already exists"):
         producer.main(["plan", *common])

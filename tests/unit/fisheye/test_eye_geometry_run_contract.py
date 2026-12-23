@@ -18,6 +18,7 @@ from fisheye.shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_CANDIDATE_STATUS_ATTR,
     EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_MANIFEST_ATTR,
+    EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE,
     EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE,
     EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT,
     EYE_GEOMETRY_PIXELS_UNVERIFIED_CANDIDATE,
@@ -27,10 +28,12 @@ from fisheye.shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
     EyeGeometryRunContractError,
     build_eye_geometry_run_authority,
+    build_pixel_provider_record,
     build_pixel_source_binding,
     encode_eye_geometry_reasons,
     eye_geometry_array_layout,
     eye_geometry_write_row_block,
+    pre_release_descriptor_refusal,
     validate_eye_geometry_run,
     validate_eye_geometry_run_authority,
 )
@@ -224,6 +227,111 @@ def test_pre_release_authority_record_is_refused(tmp_path, monkeypatch) -> None:
     ):
         assert [i.code for i in issues] == [EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE]
         _assert_pre_release_message(issues[0].message)
+
+
+# ------------------------------------------------------- pixel provider record
+
+
+def test_pixel_provider_record_has_closed_forms() -> None:
+    assert build_pixel_provider_record("verified_pixel_reader") == {
+        "kind": "verified_pixel_reader",
+        "factory": None,
+    }
+    assert build_pixel_provider_record("custom", "pkg.mod:make") == {"kind": "custom", "factory": "pkg.mod:make"}
+    assert build_pixel_provider_record("custom", "python_callable_not_named")["factory"] == (
+        "python_callable_not_named"
+    )
+    for kind, factory in (
+        ("verified_pixel_reader", "pkg.mod:make"),
+        ("custom", None),
+        ("custom", "pkg.mod"),
+        ("custom", "pkg.mod:make.attr"),
+        ("custom", "pkg mod:make"),
+        ("in_memory", None),
+        (None, None),
+    ):
+        with pytest.raises(ValueError):
+            build_pixel_provider_record(kind, factory)
+
+
+def test_fixture_records_its_provider_in_identity_and_authority(fx) -> None:
+    expected = {"kind": "custom", "factory": "python_callable_not_named"}
+    assert fx.run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR]["pixel_provider"] == expected
+    assert build_eye_geometry_run_authority(fx.root, fx.run_name)["pixel_provider"] == expected
+
+
+def test_run_without_a_provider_record_is_refused_by_name(fx) -> None:
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    identity = _identity(fx)
+    del identity["pixel_provider"]
+    _restamp_identity(fx, identity)
+    issues = validate_eye_geometry_run(fx.root, fx.run_name)
+    assert [(i.code, i.path) for i in issues] == [
+        (EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE, "eye_geometry_scientific_identity.pixel_provider")
+    ]
+    assert "records no pixel provider" in issues[0].message and "must be re-made" in issues[0].message
+    assert pre_release_descriptor_refusal(issues) == issues[0].message
+    with pytest.raises(EyeGeometryRunContractError, match="records no pixel provider"):
+        build_eye_geometry_run_authority(fx.root, fx.run_name)
+    # An authority sealed from such a run (no pixel_provider field, resigned).
+    from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+    body = {k: v for k, v in authority.items() if k not in {"pixel_provider", "record_sha256"}}
+    old = {**body, "record_sha256": canonical_json_sha256(body)}
+    for issues in (
+        validate_eye_geometry_run_authority(old),
+        validate_eye_geometry_run_authority(old, root=fx.root),
+    ):
+        assert [i.code for i in issues] == [EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE]
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        {"kind": "verified_pixel_reader"},
+        {"kind": "verified_pixel_reader", "factory": None, "decode_backend": "x"},
+        {"kind": "reader", "factory": None},
+        {"kind": "custom", "factory": "not a spec"},
+        "verified_pixel_reader",
+    ],
+)
+def test_edited_provider_record_is_refused(fx, forged) -> None:
+    identity = _identity(fx)
+    identity["pixel_provider"] = forged
+    _restamp_identity(fx, identity)
+    assert "pixel_provider_invalid" in _codes(fx)
+    with pytest.raises(EyeGeometryRunContractError, match="pixel_provider_invalid"):
+        build_eye_geometry_run_authority(fx.root, fx.run_name)
+
+
+def test_provider_record_edit_is_caught_by_identity_digest_and_authority(fx) -> None:
+    authority = build_eye_geometry_run_authority(fx.root, fx.run_name)
+    identity = _identity(fx)
+    identity["pixel_provider"] = {"kind": "verified_pixel_reader", "factory": None}
+    # Without resealing: the identity digest no longer reproduces.
+    fx.run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR] = identity
+    assert "scientific_identity_digest_mismatch" in _codes(fx)
+    # Resealed everywhere: the run validates, but an authority sealed before is stale.
+    _restamp_identity(fx, identity)
+    assert validate_eye_geometry_run(fx.root, fx.run_name) == ()
+    assert "authority_stale" in {
+        i.code for i in validate_eye_geometry_run_authority(authority, root=fx.root)
+    }
+    # An authority whose provider field is edited fails its own digest or vocabulary.
+    assert "authority_digest_mismatch" in {
+        i.code
+        for i in validate_eye_geometry_run_authority(
+            {**authority, "pixel_provider": {"kind": "verified_pixel_reader", "factory": None}}
+        )
+    }
+    from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+    body = {k: v for k, v in authority.items() if k != "record_sha256"}
+    body["pixel_provider"] = {"kind": "standard", "factory": None}
+    assert ("authority_invalid", "pixel_provider") in {
+        (i.code, i.path)
+        for i in validate_eye_geometry_run_authority({**body, "record_sha256": canonical_json_sha256(body)})
+    }
 
 
 def test_authority_with_another_descriptor_is_refused(fx) -> None:

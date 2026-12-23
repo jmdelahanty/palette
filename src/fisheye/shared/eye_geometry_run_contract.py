@@ -186,6 +186,35 @@ PIXEL_DECODE_BACKENDS = frozenset(
         DECODE_BACKEND_CALLER_ARRAYS,
     }
 )
+# Which pixel provider produced a run's pixels, recorded by the producer from
+# what it actually used (never from anything the provider declares about
+# itself), as the scientific identity's ``pixel_provider`` record
+# ``{"kind", "factory"}``.  ``verified_pixel_reader``: the producer built the
+# verified pixel reader itself (``factory`` None).  ``custom``: the producer
+# was handed a provider factory; ``factory`` is the ``module:factory`` string
+# it loaded (command line ``--pixel-provider``, or a string passed to apply)
+# or, for a Python callable, the stated placeholder.  The digest comparison
+# covers a custom provider's ``pixels`` only, never its ``in_frame`` map, so
+# eye angles v7 refuses a custom-provider run unless explicitly allowed.
+PIXEL_PROVIDER_KIND_VERIFIED_READER = "verified_pixel_reader"
+PIXEL_PROVIDER_KIND_CUSTOM = "custom"
+PIXEL_PROVIDER_KINDS = frozenset({PIXEL_PROVIDER_KIND_VERIFIED_READER, PIXEL_PROVIDER_KIND_CUSTOM})
+PIXEL_PROVIDER_FACTORY_PYTHON_CALLABLE = "python_callable_not_named"
+_PIXEL_PROVIDER_FACTORY_SPEC_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
+_PIXEL_PROVIDER_KEYS = frozenset({"kind", "factory"})
+# A run written before the provider record existed (never released): refused
+# by name, no compatibility reading.
+EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE = "pre_release_no_pixel_provider_record"
+EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_MESSAGE = (
+    "this eye-geometry run records no pixel provider: it was written before "
+    "eye-geometry runs recorded which pixel provider (the verified pixel reader "
+    "or a custom provider) produced their pixels; it is refused and must be "
+    "re-made with the current eye-geometry code (there is no compatibility "
+    "reading of pre-release runs)"
+)
+
 # Backends an injected acquisition crop frame-reader factory may declare (its
 # ``decode_backend`` attribute).  The PyNvVC and flat-cache names are never
 # declarable: they are recorded only for the paths that really produce them.
@@ -397,13 +426,68 @@ def _pre_release_descriptor_issue(path: str) -> EyeGeometryRunIssue:
     )
 
 
+def _no_pixel_provider_record_issue(path: str) -> EyeGeometryRunIssue:
+    return _issue(
+        EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE,
+        path,
+        EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_MESSAGE[0].upper()
+        + EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_MESSAGE[1:]
+        + ".",
+    )
+
+
+_PRE_RELEASE_REFUSAL_ISSUES = frozenset(
+    {EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE, EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE}
+)
+
+
 def pre_release_descriptor_refusal(issues: Sequence[Any]) -> str | None:
-    """The plain refusal message when ``issues`` name a pre-release run, else None."""
+    """The plain refusal message when ``issues`` name a pre-release run, else None.
+
+    Pre-release forms refused by name: the pre-release ellipse descriptor and
+    a run (or an authority sealed from one) with no pixel provider record.
+    """
 
     for issue in issues:
-        if getattr(issue, "code", None) == EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_ISSUE:
+        if getattr(issue, "code", None) in _PRE_RELEASE_REFUSAL_ISSUES:
             return str(issue.message)
     return None
+
+
+def build_pixel_provider_record(kind: str, factory: str | None = None) -> dict[str, Any]:
+    """The ``pixel_provider`` record of the scientific identity (closed forms).
+
+    ``kind`` is what the producer actually used: ``verified_pixel_reader``
+    (it built the verified reader itself; ``factory`` must be None) or
+    ``custom`` (it was handed a factory; ``factory`` is the ``module:factory``
+    string it loaded, or :data:`PIXEL_PROVIDER_FACTORY_PYTHON_CALLABLE`).
+    """
+
+    record = {"kind": kind, "factory": factory}
+    problem = _pixel_provider_record_problem(record)
+    if problem is not None:
+        raise ValueError(problem)
+    return record
+
+
+def _pixel_provider_record_problem(record: Any) -> str | None:
+    if not isinstance(record, Mapping) or set(record) != _PIXEL_PROVIDER_KEYS:
+        return f"The pixel provider record must have exactly the fields {sorted(_PIXEL_PROVIDER_KEYS)}."
+    kind, factory = record.get("kind"), record.get("factory")
+    if kind == PIXEL_PROVIDER_KIND_VERIFIED_READER:
+        if factory is not None:
+            return "A verified_pixel_reader provider record names no factory."
+        return None
+    if kind == PIXEL_PROVIDER_KIND_CUSTOM:
+        if factory == PIXEL_PROVIDER_FACTORY_PYTHON_CALLABLE or (
+            isinstance(factory, str) and _PIXEL_PROVIDER_FACTORY_SPEC_RE.fullmatch(factory)
+        ):
+            return None
+        return (
+            "A custom provider record names its factory as 'module:factory' or "
+            f"{PIXEL_PROVIDER_FACTORY_PYTHON_CALLABLE!r}."
+        )
+    return f"Pixel provider kind must be one of {sorted(PIXEL_PROVIDER_KINDS)}, got {kind!r}."
 
 
 # ---------------------------------------------------------------------------
@@ -1331,13 +1415,21 @@ def build_eye_geometry_scientific_identity(
     pixel_source: Mapping[str, Any],
     row_identity: Mapping[str, Any],
     coordinates: Mapping[str, Any],
+    pixel_provider: Mapping[str, Any],
     numerical_environment: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Science-facing identity; excludes owner, commit, timings and layout."""
+    """Science-facing identity; excludes owner, commit, timings and layout.
+
+    ``pixel_provider`` is :func:`build_pixel_provider_record` of the provider
+    the producer actually used.
+    """
 
     registered = registered_eye_geometry_recipe(recipe.recipe_id)
     if registered != recipe:
         raise ValueError("Recipe values differ from the registered recipe of that id.")
+    problem = _pixel_provider_record_problem(pixel_provider)
+    if problem is not None:
+        raise ValueError(problem)
     return {
         "schema_id": EYE_GEOMETRY_SCIENTIFIC_IDENTITY_SCHEMA_ID,
         "schema_version": EYE_GEOMETRY_RECORD_SCHEMA_VERSION,
@@ -1351,6 +1443,7 @@ def build_eye_geometry_scientific_identity(
         },
         "refined_source": dict(refined_source),
         "pixel_source": dict(pixel_source),
+        "pixel_provider": dict(pixel_provider),
         "row_identity": dict(row_identity),
         "coordinates": dict(coordinates),
         "numerical_environment": dict(
@@ -1618,6 +1711,7 @@ _IDENTITY_KEYS = frozenset(
         "recipe",
         "refined_source",
         "pixel_source",
+        "pixel_provider",
         "row_identity",
         "coordinates",
         "numerical_environment",
@@ -2013,6 +2107,9 @@ def _check_identity(source_root: Any, run: Any, row_count: int | None, issues: l
         issues.append(_issue("scientific_identity_invalid", EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, "Header or fields differ."))
         return None, None
     recipe = _check_recipe(identity, issues)
+    provider_problem = _pixel_provider_record_problem(identity.get("pixel_provider"))
+    if provider_problem is not None:
+        issues.append(_issue("pixel_provider_invalid", "identity.pixel_provider", provider_problem))
     _check_refined(source_root, run, identity.get("refined_source"), issues)
     verified = _check_pixels(
         source_root, identity.get("pixel_source"), row_count, identity.get("refined_source"), issues
@@ -2192,8 +2289,10 @@ def validate_eye_geometry_run(
     registered and its digest/record match; the refined binding matches the
     persisted refined run; the pixel binding names exactly the digest scopes
     traced from the refined run (:func:`trace_pixel_digest_scopes`), the pixel
-    crop run's reference and contract; the row identity contract and carried
-    arrays; reasons decode; params are NaN exactly where success is False.
+    crop run's reference and contract; the pixel provider record is one of
+    the closed forms (a run with none is refused by name as pre-release); the
+    row identity contract and carried arrays; reasons decode; params are NaN
+    exactly where success is False.
     Reads are row blocks of one shard, except whole-array content digests.
     """
 
@@ -2208,6 +2307,10 @@ def validate_eye_geometry_run(
     if pre_release:
         # Refused outright, with the cause named; no further check can admit it.
         return (_pre_release_descriptor_issue(pre_release[0]),)
+    stored_identity = _attrs(run).get(EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR)
+    if isinstance(stored_identity, Mapping) and set(stored_identity) == _IDENTITY_KEYS - {"pixel_provider"}:
+        # Written before the provider record existed: refused by name.
+        return (_no_pixel_provider_record_issue(f"{EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR}.pixel_provider"),)
     _check_run_attrs(run, run_name, root, require_complete, issues)
     key = _get(run, "instance_key")
     row_count = int(key.shape[0]) if _is_array(key) and len(key.shape) == 1 else None
@@ -2249,6 +2352,7 @@ _AUTHORITY_KEYS = frozenset(
         "recipe",
         "refined_source",
         "pixels_verified",
+        "pixel_provider",
         "candidate_status",
         "ellipse_descriptor",
         "source_contract_attrs",
@@ -2326,6 +2430,9 @@ def build_eye_geometry_run_authority(
             "source_subject_mask_bundle_id": refined["source_subject_mask_bundle_id"],
         },
         "pixels_verified": bool(identity["pixel_source"]["pixels_verified"]),
+        # Which provider produced the pixels (verified reader or custom), as
+        # the producer recorded it in the sealed scientific identity.
+        "pixel_provider": dict(identity["pixel_provider"]),
         "candidate_status": attrs[EYE_GEOMETRY_CANDIDATE_STATUS_ATTR],
         "ellipse_descriptor": dict(EYE_GEOMETRY_ELLIPSE_DESCRIPTOR),
         "source_contract_attrs": {name: attrs[name] for name in _AUTHORITY_SOURCE_CONTRACT_ATTRS},
@@ -2353,6 +2460,9 @@ def validate_eye_geometry_run_authority(
     """
 
     issues: list[EyeGeometryRunIssue] = []
+    if isinstance(record, Mapping) and set(record) == _AUTHORITY_KEYS - {"pixel_provider"}:
+        # Sealed from a run written before the provider record existed.
+        return (_no_pixel_provider_record_issue("pixel_provider"),)
     if not isinstance(record, Mapping) or set(record) != _AUTHORITY_KEYS:
         return (_issue("authority_invalid", "$", "Authority fields are not exact."),)
     sealed_components = record.get("component_attrs")
@@ -2383,6 +2493,9 @@ def validate_eye_geometry_run_authority(
         issues.append(
             _issue("authority_invalid", "ellipse_descriptor", "Not the eye-geometry ellipse descriptor.")
         )
+    provider_problem = _pixel_provider_record_problem(record.get("pixel_provider"))
+    if provider_problem is not None:
+        issues.append(_issue("authority_invalid", "pixel_provider", provider_problem))
     if not issues:
         recipe_block = record.get("recipe")
         try:
