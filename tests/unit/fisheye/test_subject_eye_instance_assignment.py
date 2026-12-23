@@ -238,7 +238,8 @@ def test_the_reviewers_ambiguous_cases_are_refused_with_their_reason(eyes, bladd
 def test_the_v1_rule_would_have_assigned_the_ambiguous_cases():
     """With the three limits switched off the rule assigns, as v1 did."""
 
-    off = dict(eyes_overlap_max_iou=1.0, heading_min_separation_ratio=0.0, eye_axis_max_deviation_deg=90.0)
+    off = dict(eyes_overlap_max_iou=1.0, heading_min_separation_ratio=0.0, eye_axis_max_deviation_deg=90.0,
+               heading_min_body_lead=float("-inf"))
     result = sea.assign_eye_instances_by_mask_heading(
         [_disk((60, 40)), _disk((60, 56))], swim_bladder_mask=_disk((61, 48), 4.0), **off)
     assert result.assigned
@@ -256,4 +257,37 @@ def test_each_limit_is_a_named_parameter_with_the_measured_default():
     from fisheye.segmentation.promptable_mask_prompt_recipes import prompt_recipe
 
     assert prompt_recipe("sam3_text_prompts_v1").eye_rule_limits() == {
-        "eyes_overlap_max_iou": 0.05, "heading_min_separation_ratio": 1.4, "eye_axis_max_deviation_deg": 20.0}
+        "eyes_overlap_max_iou": 0.05, "heading_min_separation_ratio": 1.4, "eye_axis_max_deviation_deg": 20.0,
+        "heading_min_body_lead": 0.3}
+    assert params["heading_min_body_lead"] == 0.3
+
+
+# --- a false bladder ahead of the eyes (review finding N3) --------------------------
+
+# Fish heading +x: body centroid at x=50 behind the eyes at x=60; the upper eye
+# (y=40) is the anatomical left. A false "bladder" 1.5 eye separations AHEAD of
+# the eyes, inside the body, points the heading tailward.
+_EYES = [_disk((60, 40)), _disk((60, 56))]
+_BODY = _disk((50, 48), 40.0)
+_FALSE_BLADDER = _disk((84, 48), 3.0)
+
+
+def test_a_false_bladder_ahead_of_the_eyes_is_refused_instead_of_swapping():
+    assert _FALSE_BLADDER[_BODY.astype(bool)].any() and not (_FALSE_BLADDER & ~_BODY).any()
+    result = sea.assign_eye_instances_by_mask_heading(_EYES, swim_bladder_mask=_FALSE_BLADDER, body_mask=_BODY)
+    assert not result.assigned
+    assert result.reason == sea.EYE_INSTANCE_REASON_NOT_AWAY_FROM_BODY
+
+
+def test_with_the_body_lead_limit_off_the_false_bladder_swaps_the_sides():
+    result = sea.assign_eye_instances_by_mask_heading(
+        _EYES, swim_bladder_mask=_FALSE_BLADDER, body_mask=_BODY, heading_min_body_lead=float("-inf"))
+    assert result.assigned and result.left_index == 1  # the lower eye: wrong side
+
+
+def test_a_real_bladder_behind_the_eyes_still_assigns_and_without_a_body_the_lead_is_not_applied():
+    real = _disk((30, 48), 4.0)
+    result = sea.assign_eye_instances_by_mask_heading(_EYES, swim_bladder_mask=real, body_mask=_BODY)
+    assert result.assigned and result.left_index == 0
+    unchecked = sea.assign_eye_instances_by_mask_heading(_EYES, swim_bladder_mask=_FALSE_BLADDER)
+    assert unchecked.assigned  # no body mask given: the lead rule does not apply

@@ -440,7 +440,7 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   (`heading_reference_fallback`; the fallback was measured wrong on 2 of 296
   rows, the bladder reference on 0 of about 3,800), and the eye rule refuses
   ambiguous geometry (`eyes_overlap`, `heading_too_short`,
-  `eyes_not_across_heading`).
+  `eyes_not_across_heading`, `heading_not_away_from_body`).
 - Eyes are named by `subject_eye_instances_mask_heading_assignment_v2`
   (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
   `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`). After
@@ -448,7 +448,12 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   `eyes_overlap_max_iou` (0.05), whose reference-to-eye-midpoint distance is
   below `heading_min_separation_ratio` (1.4) times the eye separation, or
   whose eye axis deviates from the perpendicular to the heading by more than
-  `eye_axis_max_deviation_deg` (20). The three limits are constants of the
+  `eye_axis_max_deviation_deg` (20). Last, when the swim bladder is the
+  reference and a body mask is given (the seed always gives one), it refuses
+  `heading_not_away_from_body` when the eye midpoint lies less than
+  `heading_min_body_lead` (0.3) heading lengths ahead of the body centroid
+  along the heading (a false bladder ahead of the eyes points the heading
+  tailward; reviewed rows have at least 0.67). The four limits are constants of the
   prompt recipe (`sam3_text_prompts_v1`), fixed by the sealed
   `prompt_recipe_id`, recorded in `seed_model_binding.eye_rule_limits` and
   checked by the validator against the recipe; they are not separate sealed

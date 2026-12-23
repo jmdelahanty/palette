@@ -111,7 +111,7 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
     assert binding["part_outside_body_max_fraction"] == 0.2
     assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v3"
     assert binding["eye_rule_limits"] == {"eyes_overlap_max_iou": 0.05, "heading_min_separation_ratio": 1.4,
-                                          "eye_axis_max_deviation_deg": 20.0}
+                                          "eye_axis_max_deviation_deg": 20.0, "heading_min_body_lead": 0.3}
     assert attrs["eye_assignment"]["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v2"
     assert attrs["eye_assignment"]["heading_min_separation_ratio"] == 1.4
     assert run["available_channels"][:].tolist() == [True] * 4

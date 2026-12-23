@@ -75,6 +75,8 @@ SEED_REASON_LABELS: dict[int, str] = {
     # would come from the body centroid (measured 2 wrong in 296, against 0 in
     # about 3,800 with the bladder).
     11: "heading_reference_fallback",
+    # The bladder reference lies ahead of the eyes relative to the body.
+    12: "heading_not_away_from_body",
 }
 SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
 # Arrays covered by the sealed payload digest, in this order.

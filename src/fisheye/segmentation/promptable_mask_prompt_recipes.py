@@ -12,10 +12,12 @@ it was trained for, the sealing command takes the recipe's defaults unless
 the operator overrides them, and the effective values are sealed in the task
 and recorded in every seed run's model binding.
 
-The recipe also carries the three limits of the eye-side rule
+The recipe also carries the four limits of the eye-side rule
 (``subject_eye_instances_mask_heading_assignment_v2``): the largest IoU of the
 two eye masks, the smallest heading-length to eye-separation ratio and the
-largest eye-axis deviation from the perpendicular to the heading. They are
+largest eye-axis deviation from the perpendicular to the heading, and the
+smallest lead of the eye midpoint ahead of the body centroid along the heading
+(added the same day, before anything was written to a real store). They are
 recipe constants, not sealed task keys: the sealed ``prompt_recipe_id``
 fixes them, and every seed run records them in its model binding, which the
 validator checks against the recipe.
@@ -49,12 +51,14 @@ class PromptRecipe:
     eyes_overlap_max_iou: float
     heading_min_separation_ratio: float
     eye_axis_max_deviation_deg: float
+    heading_min_body_lead: float
 
     def eye_rule_limits(self) -> dict[str, float]:
         return {
             "eyes_overlap_max_iou": float(self.eyes_overlap_max_iou),
             "heading_min_separation_ratio": float(self.heading_min_separation_ratio),
             "eye_axis_max_deviation_deg": float(self.eye_axis_max_deviation_deg),
+            "heading_min_body_lead": float(self.heading_min_body_lead),
         }
 
     def as_record(self) -> dict[str, object]:
@@ -85,6 +89,7 @@ PROMPT_RECIPE_DEFINITIONS: Mapping[str, PromptRecipe] = {
         eyes_overlap_max_iou=0.05,
         heading_min_separation_ratio=1.4,
         eye_axis_max_deviation_deg=20.0,
+        heading_min_body_lead=0.3,
     ),
 }
 

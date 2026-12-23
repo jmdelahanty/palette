@@ -1397,6 +1397,10 @@ EYE_INSTANCE_REASON_OVERLAP = "eyes_overlap"
 EYE_INSTANCE_REASON_HEADING_TOO_SHORT = "heading_too_short"
 # The eye axis is too far from perpendicular to the heading.
 EYE_INSTANCE_REASON_NOT_ACROSS_HEADING = "eyes_not_across_heading"
+# The swim bladder reference lies ahead of the eyes: along the heading, the eye
+# midpoint is not far enough ahead of the body centroid, so the heading points
+# tailward (a false bladder ahead of the eyes flips the sides).
+EYE_INSTANCE_REASON_NOT_AWAY_FROM_BODY = "heading_not_away_from_body"
 EYE_INSTANCE_REASONS = (
     EYE_INSTANCE_REASON_NO_DETECTION,
     EYE_INSTANCE_REASON_ONE_EYE_ONLY,
@@ -1407,6 +1411,7 @@ EYE_INSTANCE_REASONS = (
     EYE_INSTANCE_REASON_OVERLAP,
     EYE_INSTANCE_REASON_HEADING_TOO_SHORT,
     EYE_INSTANCE_REASON_NOT_ACROSS_HEADING,
+    EYE_INSTANCE_REASON_NOT_AWAY_FROM_BODY,
 )
 # Defaults of the three geometric limits. Measured basis (2026-12-23, pentimento
 # 22_eye_rule_geometry.py): reviewed rows with a swim bladder (RedScare 200,
@@ -1417,6 +1422,11 @@ EYE_INSTANCE_REASONS = (
 DEFAULT_EYES_OVERLAP_MAX_IOU = 0.05
 DEFAULT_HEADING_MIN_SEPARATION_RATIO = 1.4
 DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG = 20.0
+# Added 2026-12-23 (pentimento 23_eye_rule_body_direction.py): on reviewed rows
+# with body, bladder and both eyes (n = 580) the lead is at least 0.67 (medians
+# about 1.3 to 1.4); on 3,126 November dry-run seeds at least 0.65; a tailward
+# heading gives a negative lead.
+DEFAULT_HEADING_MIN_BODY_LEAD = 0.3
 # Keypoint cross-check outcomes (stored, never acted on).
 KEYPOINT_CHECK_NOT_REQUESTED = "not_requested"
 KEYPOINT_CHECK_NOT_AVAILABLE = "not_available"
@@ -1456,10 +1466,16 @@ def eye_instance_assignment_parameters(
     eyes_overlap_max_iou: float = DEFAULT_EYES_OVERLAP_MAX_IOU,
     heading_min_separation_ratio: float = DEFAULT_HEADING_MIN_SEPARATION_RATIO,
     eye_axis_max_deviation_deg: float = DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG,
+    heading_min_body_lead: float = DEFAULT_HEADING_MIN_BODY_LEAD,
 ) -> dict[str, object]:
     """The provenance fields of ``subject_eye_instances_mask_heading_assignment_v2``."""
 
     return {
+        "heading_min_body_lead": float(heading_min_body_lead),
+        "body_lead_rule": (
+            "with the swim bladder as reference and a non-empty body mask: heading_not_away_from_body "
+            "if dot(heading, eye_midpoint - body_centroid) / |heading|^2 < heading_min_body_lead"
+        ),
         "eyes_overlap_max_iou": float(eyes_overlap_max_iou),
         "heading_min_separation_ratio": float(heading_min_separation_ratio),
         "eye_axis_max_deviation_deg": float(eye_axis_max_deviation_deg),
@@ -1513,6 +1529,7 @@ def assign_eye_instances_by_mask_heading(
     eyes_overlap_max_iou: float = DEFAULT_EYES_OVERLAP_MAX_IOU,
     heading_min_separation_ratio: float = DEFAULT_HEADING_MIN_SEPARATION_RATIO,
     eye_axis_max_deviation_deg: float = DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG,
+    heading_min_body_lead: float = DEFAULT_HEADING_MIN_BODY_LEAD,
 ) -> EyeInstanceAssignment:
     """Name two eye instance masks left and right from the row's own masks.
 
@@ -1535,7 +1552,12 @@ def assign_eye_instances_by_mask_heading(
       ``|midpoint - reference| / |eye separation|`` is below
       ``heading_min_separation_ratio``; ``eyes_not_across_heading`` when the
       eye axis deviates from the perpendicular to the heading by more than
-      ``eye_axis_max_deviation_deg`` degrees.
+      ``eye_axis_max_deviation_deg`` degrees;
+    * last, only when the swim bladder is the reference and a non-empty body
+      mask is given: ``heading_not_away_from_body`` when
+      ``dot(heading, midpoint - body_centroid) / |heading|^2`` (how far ahead
+      of the body centroid the eye midpoint lies, in heading lengths) is below
+      ``heading_min_body_lead``.
 
     Eye keypoints, when both are given and finite, are compared with the
     assignment and the outcome stored in ``keypoint_check``. They never change
@@ -1622,6 +1644,12 @@ def assign_eye_instances_by_mask_heading(
     along = abs(float(np.dot(heading, separation))) / (heading_norm * separation_norm)
     if float(np.degrees(np.arcsin(min(1.0, along)))) > float(eye_axis_max_deviation_deg):
         return refuse(EYE_INSTANCE_REASON_NOT_ACROSS_HEADING, reference=reference, fallback=fallback)
+    if reference == EYE_INSTANCE_REFERENCE_SWIM_BLADDER and body_mask is not None:
+        body_xy = _foreground_centroid(body_mask)
+        if body_xy is not None:
+            lead = float(np.dot(heading, midpoint - body_xy)) / (heading_norm * heading_norm)
+            if lead < float(heading_min_body_lead):
+                return refuse(EYE_INSTANCE_REASON_NOT_AWAY_FROM_BODY, reference=reference, fallback=fallback)
     left_index, right_index = (0, 1) if side > 0 else (1, 0)
 
     keypoint_check = KEYPOINT_CHECK_NOT_REQUESTED
@@ -1663,6 +1691,7 @@ __all__ = [
     "EYES_UNION_ASSIGNMENT_METHODS",
     "EYES_UNION_COMPONENT_ASSIGNMENT_METHOD",
     "DEFAULT_EYE_AXIS_MAX_DEVIATION_DEG",
+    "DEFAULT_HEADING_MIN_BODY_LEAD",
     "DEFAULT_EYES_OVERLAP_MAX_IOU",
     "DEFAULT_HEADING_MIN_SEPARATION_RATIO",
     "EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD",
