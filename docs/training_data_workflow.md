@@ -93,6 +93,13 @@ one chain on the Snakemake runner, `training_store`
 person: a recording whose review is not accepted is listed as awaiting review
 and picked up by a later run.
 
+The crop run's pixels are named `orange_mono_pynvvc_luma_uint8_v1` only when
+the crop video is lossless and every reviewed row came from it (no full-frame
+fallback row). New runs then carry `roi_pixel_contract_name`; runs made before
+2026-12-23 resolve to the same name from their recorded evidence. A run with a
+fallback row, or from a constant-QP crop video, has no pixel contract name. See
+`docs/training_crop_materialization_providers_20260805.md`.
+
 Operator steps, all on the workstation:
 
 ```bash
