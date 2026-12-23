@@ -1,0 +1,1465 @@
+{
+  "angle_chunk_columns": 4,
+  "angle_chunk_rows": 2,
+  "angle_shard_columns": 4,
+  "chunk_rows": 3,
+  "estimated_output_bytes": 22528,
+  "execution_backend": "dask_worker_chunks",
+  "eye_angle_method_version": "eye_angle_analysis.v6",
+  "fps": 100.0,
+  "fps_source": "cli_override",
+  "frame_count": 11,
+  "full_selected_scientific_input_content_hash": true,
+  "keypoint_run": "kp_raw_1",
+  "latest_before": null,
+  "latest_complete_before": null,
+  "local_run_path": "<TMP>/scratch/eye-inputs-and-output.zarr/analysis/eye_angle_runs/eye_v6",
+  "native_threads": 1,
+  "num_workers": 1,
+  "output_shard_rows": 3,
+  "physical_file_count": 81,
+  "physical_files": [
+    "analysis/subject_shape_runs/shape_1/body_frame/axis_valid/c/0",
+    "analysis/subject_shape_runs/shape_1/body_frame/axis_valid/zarr.json",
+    "analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy/c/0/0",
+    "analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy/zarr.json",
+    "analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy/c/0/0",
+    "analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy/zarr.json",
+    "analysis/subject_shape_runs/shape_1/body_frame/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/c/0/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/c/1/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/c/2/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/c/3/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/c/4/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/c/5/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/c/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/c/1",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/c/2",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/c/3",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/c/4",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/c/5",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/c/0/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/c/1/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/c/2/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/c/3/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/c/4/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/c/5/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/c/0",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/c/1",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/c/2",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/c/3",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/c/4",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/c/5",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/zarr.json",
+    "analysis/subject_shape_runs/shape_1/components/zarr.json",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/c/0",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/c/1",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/c/2",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/c/3",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/c/4",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/c/5",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px/zarr.json",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/zarr.json",
+    "analysis/subject_shape_runs/shape_1/relations/zarr.json",
+    "analysis/subject_shape_runs/shape_1/zarr.json",
+    "analysis/subject_shape_runs/zarr.json",
+    "analysis/zarr.json",
+    "keypoints_runs/kp_raw_1/detection_success/c/0",
+    "keypoints_runs/kp_raw_1/detection_success/c/1",
+    "keypoints_runs/kp_raw_1/detection_success/c/2",
+    "keypoints_runs/kp_raw_1/detection_success/c/3",
+    "keypoints_runs/kp_raw_1/detection_success/c/4",
+    "keypoints_runs/kp_raw_1/detection_success/c/5",
+    "keypoints_runs/kp_raw_1/detection_success/zarr.json",
+    "keypoints_runs/kp_raw_1/instance_key/c/0",
+    "keypoints_runs/kp_raw_1/instance_key/c/1",
+    "keypoints_runs/kp_raw_1/instance_key/c/2",
+    "keypoints_runs/kp_raw_1/instance_key/c/3",
+    "keypoints_runs/kp_raw_1/instance_key/c/4",
+    "keypoints_runs/kp_raw_1/instance_key/c/5",
+    "keypoints_runs/kp_raw_1/instance_key/zarr.json",
+    "keypoints_runs/kp_raw_1/keypoints_roi/c/0/0/0",
+    "keypoints_runs/kp_raw_1/keypoints_roi/c/1/0/0",
+    "keypoints_runs/kp_raw_1/keypoints_roi/c/2/0/0",
+    "keypoints_runs/kp_raw_1/keypoints_roi/c/3/0/0",
+    "keypoints_runs/kp_raw_1/keypoints_roi/c/4/0/0",
+    "keypoints_runs/kp_raw_1/keypoints_roi/c/5/0/0",
+    "keypoints_runs/kp_raw_1/keypoints_roi/zarr.json",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/c/0",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/c/1",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/c/2",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/c/3",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/c/4",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/c/5",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index/zarr.json",
+    "keypoints_runs/kp_raw_1/zarr.json",
+    "keypoints_runs/zarr.json",
+    "zarr.json"
+  ],
+  "planner_git_dirty": false,
+  "planner_git_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "publication_run_path": "<TMP>/scratch/eye-angle-sharded-run",
+  "row_count": 11,
+  "run_name": "eye_v6",
+  "scheduler": "single-threaded",
+  "schema_id": "palette.eye_angle_materialization_plan",
+  "schema_version": 2,
+  "scratch_root": "<TMP>/scratch",
+  "selected_arrays": [
+    "analysis/subject_shape_runs/shape_1/body_frame/axis_valid",
+    "analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy",
+    "analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params",
+    "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params",
+    "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success",
+    "analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px",
+    "keypoints_runs/kp_raw_1/detection_success",
+    "keypoints_runs/kp_raw_1/instance_key",
+    "keypoints_runs/kp_raw_1/keypoints_roi",
+    "keypoints_runs/kp_raw_1/source_acquisition_frame_index"
+  ],
+  "shard_workers": 1,
+  "sharded_run": "<TMP>/scratch/eye-angle-sharded-run",
+  "smoothing_window": 3,
+  "source_access_policy": "authoritative_shared_read_only",
+  "source_contract_sha256": "574a0e61d322fea9d152713a04ab3d78a2e555c70f59a87e53eb4784e1ad8c7a",
+  "source_contracts": {
+    "body_frame": {
+      "axis_validity_path": "analysis/subject_shape_runs/shape_1/body_frame/axis_valid",
+      "body_frame_group_path": "analysis/subject_shape_runs/shape_1/body_frame",
+      "estimator": "subject_shape_mask_centroid_axis_with_keypoint_head_axis_fallback",
+      "forward_axis_path": "analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy",
+      "left_axis_path": "analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy",
+      "recipe": "subject_shape_body_frame_with_keypoint_fallback_v1",
+      "source_body_frame_attrs": {
+        "body_frame_angle_convention": "math_ccw_degrees_after_y_flip",
+        "body_frame_coordinate_space": "source_camera_image_px",
+        "body_frame_estimator": "mask_component_centroids",
+        "body_frame_schema_id": "fish_anatomical_body_frame",
+        "body_frame_schema_version": 1,
+        "forward_axis_definition": "swim_bladder_centroid_to_eye_pair_midpoint"
+      },
+      "source_eye_assignment": {
+        "eyes_union_assignment_method": "subject_eyes_union_component_assignment_v1",
+        "eyes_union_assignment_parameters": {
+          "minimum_pair_area_ratio": 0.3
+        },
+        "eyes_union_assignment_summary_sha256": "589b522a0430e5dfcf6530db4b2d3d4293401d0b62800a8543bd03270a5c88c6",
+        "record_sha256": "c280e34d12a5c0a29f1c8c3a9a3f042d24d8b2ff74d30f895f5bc2cfbc454cc0",
+        "refined_subject_masks_run_ref": "/refined_subject_masks_runs/refined_masks_1",
+        "schema_id": "palette.eye_geometry_refined_eye_assignment_evidence",
+        "schema_version": 1,
+        "scientific_identity_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "scientific_identity_eye_assignment_methods": {
+          "eye_left": "subject_eyes_union_component_assignment_v1",
+          "eye_right": "subject_eyes_union_component_assignment_v1"
+        },
+        "scientific_identity_present": true
+      }
+    },
+    "diagnostic_base_keypoints": {
+      "available": false,
+      "path": null,
+      "run_name": null
+    },
+    "eye_geometry": {
+      "available": true,
+      "components": [
+        {
+          "component": "eye_left",
+          "ellipse_params_path": "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params",
+          "ellipse_source_contract": {
+            "ellipse_method": "cv2.fitEllipse_component_contour_v1",
+            "geometry_schema_id": "subject_shape.eye_ellipse.v1"
+          },
+          "ellipse_success_path": "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success",
+          "group_path": "analysis/subject_shape_runs/shape_1/components/eye_left"
+        },
+        {
+          "component": "eye_right",
+          "ellipse_params_path": "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params",
+          "ellipse_source_contract": {
+            "ellipse_method": "cv2.fitEllipse_component_contour_v1",
+            "geometry_schema_id": "subject_shape.eye_ellipse.v1"
+          },
+          "ellipse_success_path": "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success",
+          "group_path": "analysis/subject_shape_runs/shape_1/components/eye_right"
+        }
+      ],
+      "geometry_kind": "subject_shape_eye_geometry",
+      "method": "subject_shape",
+      "method_version": "subject_shape.v3",
+      "palette_run_completion_status": "complete",
+      "path": "analysis/subject_shape_runs/shape_1",
+      "run_name": "shape_1",
+      "schema_id": "analysis.subject_shape_runs",
+      "schema_version": 3,
+      "source_authority": {
+        "allowed_arrays": {
+          "body_frame/axis_valid": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/body_frame/axis_valid",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "eafcd63b688a7f8d15d64a36abd1a3a6224c0efa10d24a14c5ed6a77069fb266",
+            "dtype": "|b1",
+            "relative_ref": "body_frame/axis_valid",
+            "shape": [
+              11
+            ]
+          },
+          "body_frame/forward_axis_xy": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "6c506321a246b4e82031e4f8eb76e51fe5c33f24fdc383834938ce3de603c9d8",
+            "dtype": "<f4",
+            "relative_ref": "body_frame/forward_axis_xy",
+            "shape": [
+              11,
+              2
+            ]
+          },
+          "body_frame/left_axis_xy": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "0b9554929bbff844b36bf8ae8b69e476aa6059713dd2058e091e45d1e62a236f",
+            "dtype": "<f4",
+            "relative_ref": "body_frame/left_axis_xy",
+            "shape": [
+              11,
+              2
+            ]
+          },
+          "components/eye_left/ellipse_params": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "5be7b45b0ae8da04c01c53069a6dd49c5c3dc0fcdbff259a539cb77337f9e3fb",
+            "dtype": "<f4",
+            "relative_ref": "components/eye_left/ellipse_params",
+            "shape": [
+              11,
+              5
+            ]
+          },
+          "components/eye_left/ellipse_success": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "f2c3708a741fab2b442ac433856043d763a20375c6267d1f7d1bdc32fec1971c",
+            "dtype": "|b1",
+            "relative_ref": "components/eye_left/ellipse_success",
+            "shape": [
+              11
+            ]
+          },
+          "components/eye_right/ellipse_params": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "689354429415347b68be593a9cae8b2bd4f3fe160c30edee0e071f24ae2f8950",
+            "dtype": "<f4",
+            "relative_ref": "components/eye_right/ellipse_params",
+            "shape": [
+              11,
+              5
+            ]
+          },
+          "components/eye_right/ellipse_success": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "f2c3708a741fab2b442ac433856043d763a20375c6267d1f7d1bdc32fec1971c",
+            "dtype": "|b1",
+            "relative_ref": "components/eye_right/ellipse_success",
+            "shape": [
+              11
+            ]
+          },
+          "relations/eye_pair/separation_px": {
+            "array_ref": "/analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "a06077ca67599102ba7b7232be218bbad1d671eae46e988f339ef0e84f52c920",
+            "dtype": "<f4",
+            "relative_ref": "relations/eye_pair/separation_px",
+            "shape": [
+              11
+            ]
+          }
+        },
+        "authority_scope": "eye_geometry_exact_digest_bound_staged_subset_only",
+        "body_frame_validity_array": "body_frame/axis_valid",
+        "canonical_publication": {
+          "assignment_keypoint_authority": {
+            "record_ref": "/refined_subject_masks_runs/refined_masks_1@refined_subject_mask_assignment_keypoint_authority",
+            "record_sha256": "30fda205228bdb655423bc54785653317d1f6f1d275159557829661d7b2abcf2"
+          },
+          "body_frame_axis_descriptors": {
+            "body_frame/forward_axis_xy": {
+              "descriptor_sha256": "3bec5a6221e6e9781730afb7d3d230401e986c2ff551f6d096ac18192b34d365",
+              "record_ref": "/analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy@coordinate_descriptor"
+            },
+            "body_frame/left_axis_xy": {
+              "descriptor_sha256": "3bec5a6221e6e9781730afb7d3d230401e986c2ff551f6d096ac18192b34d365",
+              "record_ref": "/analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy@coordinate_descriptor"
+            }
+          },
+          "ellipse_coordinate_descriptors": {
+            "components/eye_left/ellipse_params": {
+              "descriptor_sha256": "0df1ac8eaef21cbbea084088aae0e4e8943d6386da1f5263c7d4f059f1a7b636",
+              "record_ref": "/analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params@coordinate_descriptor"
+            },
+            "components/eye_right/ellipse_params": {
+              "descriptor_sha256": "0df1ac8eaef21cbbea084088aae0e4e8943d6386da1f5263c7d4f059f1a7b636",
+              "record_ref": "/analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params@coordinate_descriptor"
+            }
+          },
+          "manifest_ref": "/analysis/subject_shape_runs/shape_1@subject_shape_publication_manifest",
+          "manifest_sha256": "aacc124fa4fe81a254b88f37196c9f07d4f294a0d24c43eecefe7cd13c3b2c41",
+          "row_identity_ref": "/analysis/subject_shape_runs/shape_1@row_identity_contract",
+          "row_identity_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+          "separation_scalar_surface": {
+            "record_ref": "/analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px@subject_shape_scalar_surface",
+            "record_sha256": "f88847ccaf3e0523a6e050a998251a2e7278df2bf5e7af9ab699b6f4ee15fb2c"
+          }
+        },
+        "closed_array_inventory": true,
+        "normal_reader_authority": false,
+        "record_sha256": "50537bf9a921a08112c8fbfe292e1a230e71fda8c97b3f589445b408ea510868",
+        "refined_eye_assignment_evidence": {
+          "eyes_union_assignment_method": "subject_eyes_union_component_assignment_v1",
+          "eyes_union_assignment_parameters": {
+            "minimum_pair_area_ratio": 0.3
+          },
+          "eyes_union_assignment_summary_sha256": "589b522a0430e5dfcf6530db4b2d3d4293401d0b62800a8543bd03270a5c88c6",
+          "record_sha256": "c280e34d12a5c0a29f1c8c3a9a3f042d24d8b2ff74d30f895f5bc2cfbc454cc0",
+          "refined_subject_masks_run_ref": "/refined_subject_masks_runs/refined_masks_1",
+          "schema_id": "palette.eye_geometry_refined_eye_assignment_evidence",
+          "schema_version": 1,
+          "scientific_identity_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "scientific_identity_eye_assignment_methods": {
+            "eye_left": "subject_eyes_union_component_assignment_v1",
+            "eye_right": "subject_eyes_union_component_assignment_v1"
+          },
+          "scientific_identity_present": true
+        },
+        "row_count": 11,
+        "schema_id": "palette.eye_geometry_staged_subject_shape_authority",
+        "schema_version": 3,
+        "source_contract_attrs": {
+          "body_frame_schema_id": null,
+          "component_names": [
+            "eye_left",
+            "eye_right"
+          ],
+          "coordinate_binding_status": "bound_canonical_v2",
+          "coordinate_contract": "canonical_v2",
+          "method": "subject_shape",
+          "method_version": "subject_shape.v3",
+          "palette_run_completion_status": "complete",
+          "publication_manifest_sha256": "aacc124fa4fe81a254b88f37196c9f07d4f294a0d24c43eecefe7cd13c3b2c41",
+          "relation_names": [
+            "eye_pair"
+          ],
+          "schema_id": "analysis.subject_shape_runs",
+          "schema_version": 3,
+          "source_refined_subject_masks_run": "refined_masks_1",
+          "stage_selector_eligible": true,
+          "subject_shape_publication_owner_uuid": "ffffffffffffffffffffffffffffffff",
+          "tail_geometry_schema_id": null
+        },
+        "source_subject_shape_run": "shape_1",
+        "source_subject_shape_run_ref": "/analysis/subject_shape_runs/shape_1"
+      },
+      "source_fingerprint": "shape-fixture-fingerprint",
+      "source_refined_eye_run": null,
+      "source_refined_subject_masks_run": "refined_masks_1",
+      "source_subject_shape_run": "shape_1",
+      "stage_group": "analysis/subject_shape_runs"
+    },
+    "keypoints": {
+      "available": true,
+      "canonical_keypoint_authority": {
+        "arrays": {
+          "detection_success": {
+            "array_ref": "/keypoints_runs/kp_raw_1/detection_success",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "f2c3708a741fab2b442ac433856043d763a20375c6267d1f7d1bdc32fec1971c",
+            "dtype": "|b1",
+            "shape": [
+              11
+            ],
+            "source_dataset": "detection_success"
+          },
+          "instance_key": {
+            "array_ref": "/keypoints_runs/kp_raw_1/instance_key",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+            "dtype": "<u8",
+            "shape": [
+              11
+            ],
+            "source_dataset": "instance_key"
+          },
+          "keypoints_roi": {
+            "array_ref": "/keypoints_runs/kp_raw_1/keypoints_roi",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "d4dbd3e53a5db80e473a809d50d8247bccf97153812f7b15f188bf45172a1d90",
+            "dtype": "<f4",
+            "shape": [
+              11,
+              3,
+              2
+            ],
+            "source_dataset": "keypoints_roi"
+          },
+          "source_acquisition_frame_index": {
+            "array_ref": "/keypoints_runs/kp_raw_1/source_acquisition_frame_index",
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+            "dtype": "<i8",
+            "shape": [
+              11
+            ],
+            "source_dataset": "source_acquisition_frame_index"
+          }
+        },
+        "assignment_authority": {
+          "record_ref": "/refined_subject_masks_runs/refined_masks_1@refined_subject_mask_assignment_keypoint_authority",
+          "record_sha256": "30fda205228bdb655423bc54785653317d1f6f1d275159557829661d7b2abcf2"
+        },
+        "authority_scope": "materializer_private_subject_shape_assignment_keypoints_subset_v1",
+        "closed_array_inventory": true,
+        "keypoint_labels": [
+          "swim_bladder",
+          "eye_left",
+          "eye_right"
+        ],
+        "keypoint_run_name": "kp_raw_1",
+        "keypoint_run_path": "keypoints_runs/kp_raw_1",
+        "normal_reader_authority": false,
+        "ordered_row_alignment": {
+          "keypoint_row_identity": {
+            "components": [
+              "instance_key"
+            ],
+            "content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+            "domain": "observation_instance",
+            "dtype": "<u8",
+            "leading_dimension": 11,
+            "mode": "instance_key",
+            "record_ref": "/keypoints_runs/kp_raw_1@row_identity_contract",
+            "record_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+            "shape": [
+              11
+            ]
+          },
+          "keypoint_temporal_authority": {
+            "camera_id": "camera_0",
+            "frame_index_content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+            "frame_index_dtype": "<i8",
+            "frame_index_shape": [
+              11
+            ],
+            "record_ref": "/keypoints_runs/kp_raw_1@source_row_temporal_authority",
+            "record_sha256": "a9bed4356b94280a5b3c3051030401a7c818a5c8937423518305458ab1b0e084",
+            "recording_id": "eye-angle-materializer-fixture",
+            "source_identity_domain": "observation_instance",
+            "source_identity_mode": "instance_key",
+            "source_leading_dimension": 11,
+            "source_total_frames": 11
+          },
+          "policy": "same_ordered_observation_instance_and_acquisition_time_v1",
+          "shared_frame_index_content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+          "shared_instance_key_content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+          "subject_shape_row_identity": {
+            "components": [
+              "instance_key"
+            ],
+            "content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+            "domain": "observation_instance",
+            "dtype": "<u8",
+            "leading_dimension": 11,
+            "mode": "instance_key",
+            "record_ref": "/analysis/subject_shape_runs/shape_1@row_identity_contract",
+            "record_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+            "shape": [
+              11
+            ]
+          },
+          "subject_shape_temporal_authority": {
+            "camera_id": "camera_0",
+            "frame_index_content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+            "frame_index_dtype": "<i8",
+            "frame_index_shape": [
+              11
+            ],
+            "record_ref": "/analysis/subject_shape_runs/shape_1@source_row_temporal_authority",
+            "record_sha256": "a9bed4356b94280a5b3c3051030401a7c818a5c8937423518305458ab1b0e084",
+            "recording_id": "eye-angle-materializer-fixture",
+            "source_identity_domain": "observation_instance",
+            "source_identity_mode": "instance_key",
+            "source_leading_dimension": 11,
+            "source_total_frames": 11
+          }
+        },
+        "publication": {
+          "coordinate_context_ref": "/keypoints_runs/kp_raw_1@coordinate_context",
+          "coordinate_context_sha256": "aef2f2d6df1b7af6028c63cebb76b76dd0fdbc511f82483ee2b27e68a7a78dfd",
+          "coordinate_derivation_ref": "/keypoints_runs/kp_raw_1@coordinate_derivation",
+          "coordinate_derivation_sha256": "aab85e8a1197b2b4d0391b45442ea81f3d4481d4708a0a848bd6353038d9910d",
+          "keypoint_label_authority_ref": "/keypoints_runs/kp_raw_1@keypoint_label_authority",
+          "keypoint_label_authority_sha256": "f59c9250772f35d4feec61a4fdf2ca4e797b78072808b2a37ad231c17976c1d7",
+          "keypoints_roi_descriptor_sha256": "6defd6315d5be7ae6663889e310adf51dafa26666c771611709fe89ec3372119",
+          "row_identity_ref": "/keypoints_runs/kp_raw_1@row_identity_contract",
+          "row_identity_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+          "temporal_authority_ref": "/keypoints_runs/kp_raw_1@source_row_temporal_authority",
+          "temporal_authority_sha256": "a9bed4356b94280a5b3c3051030401a7c818a5c8937423518305458ab1b0e084"
+        },
+        "record_sha256": "8247ea18a2baaac8bc6af9f48a6d73acf5a27dbf179abd97fc172526c2ef736e",
+        "schema_id": "palette.eye_angle_staged_canonical_keypoint_authority",
+        "schema_version": 2,
+        "source_total_frames": 11,
+        "subject_shape_run_path": "analysis/subject_shape_runs/shape_1"
+      },
+      "lineage_hash": "raw-keypoint-lineage",
+      "method": "yolo_pose",
+      "method_version": "detector.v2",
+      "palette_run_completion_status": "complete",
+      "path": "keypoints_runs/kp_raw_1",
+      "run_name": "kp_raw_1",
+      "schema_id": "keypoints",
+      "schema_version": 2,
+      "source_mode": "canonical_subject_shape_assignment"
+    },
+    "resolved_arrays": {
+      "detection_success": "keypoints_runs/kp_raw_1/detection_success",
+      "instance_key": "keypoints_runs/kp_raw_1/instance_key",
+      "keypoints_roi": "keypoints_runs/kp_raw_1/keypoints_roi",
+      "source_acquisition_frame_index": "keypoints_runs/kp_raw_1/source_acquisition_frame_index"
+    }
+  },
+  "source_keypoint_run": "kp_raw_1",
+  "source_revision_assurance": "verified subject-shape coordinate authority (canonical or explicitly admitted candidate) plus one owned-snapshot, exact, chunked content receipt whose streamed full-array digests equal the canonical authorities and whose chunks are re-attested by the compute workers",
+  "source_zarr": "<TMP>/source.zarr",
+  "staged_input_integrity_receipt": {
+    "canonical_keypoint_authority": {
+      "arrays": {
+        "detection_success": {
+          "array_ref": "/keypoints_runs/kp_raw_1/detection_success",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "f2c3708a741fab2b442ac433856043d763a20375c6267d1f7d1bdc32fec1971c",
+          "dtype": "|b1",
+          "shape": [
+            11
+          ],
+          "source_dataset": "detection_success"
+        },
+        "instance_key": {
+          "array_ref": "/keypoints_runs/kp_raw_1/instance_key",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+          "dtype": "<u8",
+          "shape": [
+            11
+          ],
+          "source_dataset": "instance_key"
+        },
+        "keypoints_roi": {
+          "array_ref": "/keypoints_runs/kp_raw_1/keypoints_roi",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "d4dbd3e53a5db80e473a809d50d8247bccf97153812f7b15f188bf45172a1d90",
+          "dtype": "<f4",
+          "shape": [
+            11,
+            3,
+            2
+          ],
+          "source_dataset": "keypoints_roi"
+        },
+        "source_acquisition_frame_index": {
+          "array_ref": "/keypoints_runs/kp_raw_1/source_acquisition_frame_index",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+          "dtype": "<i8",
+          "shape": [
+            11
+          ],
+          "source_dataset": "source_acquisition_frame_index"
+        }
+      },
+      "assignment_authority": {
+        "record_ref": "/refined_subject_masks_runs/refined_masks_1@refined_subject_mask_assignment_keypoint_authority",
+        "record_sha256": "30fda205228bdb655423bc54785653317d1f6f1d275159557829661d7b2abcf2"
+      },
+      "authority_scope": "materializer_private_subject_shape_assignment_keypoints_subset_v1",
+      "closed_array_inventory": true,
+      "keypoint_labels": [
+        "swim_bladder",
+        "eye_left",
+        "eye_right"
+      ],
+      "keypoint_run_name": "kp_raw_1",
+      "keypoint_run_path": "keypoints_runs/kp_raw_1",
+      "normal_reader_authority": false,
+      "ordered_row_alignment": {
+        "keypoint_row_identity": {
+          "components": [
+            "instance_key"
+          ],
+          "content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+          "domain": "observation_instance",
+          "dtype": "<u8",
+          "leading_dimension": 11,
+          "mode": "instance_key",
+          "record_ref": "/keypoints_runs/kp_raw_1@row_identity_contract",
+          "record_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+          "shape": [
+            11
+          ]
+        },
+        "keypoint_temporal_authority": {
+          "camera_id": "camera_0",
+          "frame_index_content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+          "frame_index_dtype": "<i8",
+          "frame_index_shape": [
+            11
+          ],
+          "record_ref": "/keypoints_runs/kp_raw_1@source_row_temporal_authority",
+          "record_sha256": "a9bed4356b94280a5b3c3051030401a7c818a5c8937423518305458ab1b0e084",
+          "recording_id": "eye-angle-materializer-fixture",
+          "source_identity_domain": "observation_instance",
+          "source_identity_mode": "instance_key",
+          "source_leading_dimension": 11,
+          "source_total_frames": 11
+        },
+        "policy": "same_ordered_observation_instance_and_acquisition_time_v1",
+        "shared_frame_index_content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+        "shared_instance_key_content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+        "subject_shape_row_identity": {
+          "components": [
+            "instance_key"
+          ],
+          "content_sha256": "065541d5ca204f42373264f68b50353599b58c9f7dfcdb46877a4bf6841673d1",
+          "domain": "observation_instance",
+          "dtype": "<u8",
+          "leading_dimension": 11,
+          "mode": "instance_key",
+          "record_ref": "/analysis/subject_shape_runs/shape_1@row_identity_contract",
+          "record_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+          "shape": [
+            11
+          ]
+        },
+        "subject_shape_temporal_authority": {
+          "camera_id": "camera_0",
+          "frame_index_content_sha256": "e42f1cdf62401948d02b5c1b1980cb37384790206879d2ed6b299f28ee60f0a2",
+          "frame_index_dtype": "<i8",
+          "frame_index_shape": [
+            11
+          ],
+          "record_ref": "/analysis/subject_shape_runs/shape_1@source_row_temporal_authority",
+          "record_sha256": "a9bed4356b94280a5b3c3051030401a7c818a5c8937423518305458ab1b0e084",
+          "recording_id": "eye-angle-materializer-fixture",
+          "source_identity_domain": "observation_instance",
+          "source_identity_mode": "instance_key",
+          "source_leading_dimension": 11,
+          "source_total_frames": 11
+        }
+      },
+      "publication": {
+        "coordinate_context_ref": "/keypoints_runs/kp_raw_1@coordinate_context",
+        "coordinate_context_sha256": "aef2f2d6df1b7af6028c63cebb76b76dd0fdbc511f82483ee2b27e68a7a78dfd",
+        "coordinate_derivation_ref": "/keypoints_runs/kp_raw_1@coordinate_derivation",
+        "coordinate_derivation_sha256": "aab85e8a1197b2b4d0391b45442ea81f3d4481d4708a0a848bd6353038d9910d",
+        "keypoint_label_authority_ref": "/keypoints_runs/kp_raw_1@keypoint_label_authority",
+        "keypoint_label_authority_sha256": "f59c9250772f35d4feec61a4fdf2ca4e797b78072808b2a37ad231c17976c1d7",
+        "keypoints_roi_descriptor_sha256": "6defd6315d5be7ae6663889e310adf51dafa26666c771611709fe89ec3372119",
+        "row_identity_ref": "/keypoints_runs/kp_raw_1@row_identity_contract",
+        "row_identity_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+        "temporal_authority_ref": "/keypoints_runs/kp_raw_1@source_row_temporal_authority",
+        "temporal_authority_sha256": "a9bed4356b94280a5b3c3051030401a7c818a5c8937423518305458ab1b0e084"
+      },
+      "record_sha256": "8247ea18a2baaac8bc6af9f48a6d73acf5a27dbf179abd97fc172526c2ef736e",
+      "schema_id": "palette.eye_angle_staged_canonical_keypoint_authority",
+      "schema_version": 2,
+      "source_total_frames": 11,
+      "subject_shape_run_path": "analysis/subject_shape_runs/shape_1"
+    },
+    "canonical_keypoint_authority_sha256": "8247ea18a2baaac8bc6af9f48a6d73acf5a27dbf179abd97fc172526c2ef736e",
+    "chunks": [
+      {
+        "chunk_index": 0,
+        "logical_inputs": {
+          "body_frame_axis_valid": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "2a72d53a524631bd0279c3f059336e1003eed768d0b2f04ef779cc7b676ea8af",
+            "dtype": "|b1",
+            "shape": [
+              3
+            ]
+          },
+          "body_frame_forward_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "4531d4d23f74423bc480f1375e59047e55baeacdb48f16f7ff3cc3a191f75223",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "body_frame_left_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "2cc507fb30c80940adf491dd57047494da7fce78991f2e9569ac6f3affc09546",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "detection_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "31d32fdc0648277c246d557d4a8be2e5a3c5275466854a5eb354a623ca22bc73",
+            "dtype": "|b1",
+            "shape": [
+              3
+            ]
+          },
+          "ellipse_params": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "05b4317a27a5b3ebd8e1dd3e13ba953b58390e1453bb39361327aa4c74ef9329",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2,
+              5
+            ]
+          },
+          "ellipse_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "da703964bb77c9973f504b5e02d38047953472d95c561d87b3828210903e809a",
+            "dtype": "|b1",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "instance_key": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "aaf272152c71cbbc57bc10cac452a3f561a6ba15a8e5564c6c3e7d1a6b4d608a",
+            "dtype": "<u8",
+            "shape": [
+              3
+            ]
+          },
+          "keypoints_roi": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "d05c6c55d27f8e1181b71578cee25df3f5a81d506cd30fb3e347f705e6a1d9b4",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              3,
+              2
+            ]
+          },
+          "source_acquisition_frame_index": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "f6b5412c31b8c319d1192037af99da2f18164ab51a6fc9b8dea548cac6336d8a",
+            "dtype": "<i8",
+            "shape": [
+              3
+            ]
+          }
+        },
+        "record_sha256": "781e0e32920e64626127c8d36ecb43537e4ff3ce75fbb24d62065e4dc989a60a",
+        "schema_id": "palette.eye_angle_staged_input_chunk_integrity_receipt",
+        "schema_version": 2,
+        "start_row": 0,
+        "stop_row": 3
+      },
+      {
+        "chunk_index": 1,
+        "logical_inputs": {
+          "body_frame_axis_valid": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "31d32fdc0648277c246d557d4a8be2e5a3c5275466854a5eb354a623ca22bc73",
+            "dtype": "|b1",
+            "shape": [
+              3
+            ]
+          },
+          "body_frame_forward_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "c62776e68516059bf6857f01cc640170cf1c3c81a258c79a93b6a0bd848d6770",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "body_frame_left_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "03dc1667d02638126fb8a611d177294f91e7079854a89e77ba7dd2328e91c5e2",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "detection_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "31d32fdc0648277c246d557d4a8be2e5a3c5275466854a5eb354a623ca22bc73",
+            "dtype": "|b1",
+            "shape": [
+              3
+            ]
+          },
+          "ellipse_params": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "05b4317a27a5b3ebd8e1dd3e13ba953b58390e1453bb39361327aa4c74ef9329",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2,
+              5
+            ]
+          },
+          "ellipse_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "da703964bb77c9973f504b5e02d38047953472d95c561d87b3828210903e809a",
+            "dtype": "|b1",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "instance_key": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "ba126530529359bac67b4735cb98432641b5015a180ce4c3321eb619ceb799fc",
+            "dtype": "<u8",
+            "shape": [
+              3
+            ]
+          },
+          "keypoints_roi": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "d05c6c55d27f8e1181b71578cee25df3f5a81d506cd30fb3e347f705e6a1d9b4",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              3,
+              2
+            ]
+          },
+          "source_acquisition_frame_index": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "c9e523bd5ce14aab3e99994eae02048cb63b7eee65e2062fc832433f4863e78f",
+            "dtype": "<i8",
+            "shape": [
+              3
+            ]
+          }
+        },
+        "record_sha256": "12cf99ed0da5d8812c63dc68bcbb891e4d84ceb289e15382cec3ab9c410b8e36",
+        "schema_id": "palette.eye_angle_staged_input_chunk_integrity_receipt",
+        "schema_version": 2,
+        "start_row": 3,
+        "stop_row": 6
+      },
+      {
+        "chunk_index": 2,
+        "logical_inputs": {
+          "body_frame_axis_valid": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "e5bde3086cdaa58a5007a4b3f244ae43b31c1e24d0ba542575aff4ef571ea040",
+            "dtype": "|b1",
+            "shape": [
+              3
+            ]
+          },
+          "body_frame_forward_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "62cec148c80d631145b1aa5f1af0c1419c390a713464e8a73e70be8416f6de58",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "body_frame_left_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "1963e5cfaf793018f1b456ce1db6c5cfb832523b796c8e158ccef3e0982f22f4",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "detection_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "31d32fdc0648277c246d557d4a8be2e5a3c5275466854a5eb354a623ca22bc73",
+            "dtype": "|b1",
+            "shape": [
+              3
+            ]
+          },
+          "ellipse_params": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "05b4317a27a5b3ebd8e1dd3e13ba953b58390e1453bb39361327aa4c74ef9329",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              2,
+              5
+            ]
+          },
+          "ellipse_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "da703964bb77c9973f504b5e02d38047953472d95c561d87b3828210903e809a",
+            "dtype": "|b1",
+            "shape": [
+              3,
+              2
+            ]
+          },
+          "instance_key": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "8918f40a8b1749e32c1836a659bb2d9f8d18aab24736a4e70f89ede79e2c506b",
+            "dtype": "<u8",
+            "shape": [
+              3
+            ]
+          },
+          "keypoints_roi": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "d05c6c55d27f8e1181b71578cee25df3f5a81d506cd30fb3e347f705e6a1d9b4",
+            "dtype": "<f4",
+            "shape": [
+              3,
+              3,
+              2
+            ]
+          },
+          "source_acquisition_frame_index": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "e45a4494bc0348c7edc4067e0e0d2a869de80ef6765c4a78deafae0c9930afe1",
+            "dtype": "<i8",
+            "shape": [
+              3
+            ]
+          }
+        },
+        "record_sha256": "aa76d909671c93938c410b41dd23ffcdf7e0dfeb0d04d0db76017b36f7cf2888",
+        "schema_id": "palette.eye_angle_staged_input_chunk_integrity_receipt",
+        "schema_version": 2,
+        "start_row": 6,
+        "stop_row": 9
+      },
+      {
+        "chunk_index": 3,
+        "logical_inputs": {
+          "body_frame_axis_valid": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "a67c2e083e57ece8cc5c6a2ca0862d23c5396bc9197e30304ce89f9bc500927d",
+            "dtype": "|b1",
+            "shape": [
+              2
+            ]
+          },
+          "body_frame_forward_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "9054928e47cc1dde3cab9111c34c8da14fc7ae38b5a5ef5c646c0842894a23ca",
+            "dtype": "<f4",
+            "shape": [
+              2,
+              2
+            ]
+          },
+          "body_frame_left_axis_xy": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "ad22e23225e038cb05be3574eb3f0d8f352c5ed0b8458bfc2279b2f44b450def",
+            "dtype": "<f4",
+            "shape": [
+              2,
+              2
+            ]
+          },
+          "detection_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "a67c2e083e57ece8cc5c6a2ca0862d23c5396bc9197e30304ce89f9bc500927d",
+            "dtype": "|b1",
+            "shape": [
+              2
+            ]
+          },
+          "ellipse_params": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "14660d85f2ae7af3e9fc19c1159c7742855321169f65866aeaeff7ab9c10219b",
+            "dtype": "<f4",
+            "shape": [
+              2,
+              2,
+              5
+            ]
+          },
+          "ellipse_success": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "54a248c47f00d8608be51685e53ab5b4960b03f99d0d08c44c7452f5e0ea73b0",
+            "dtype": "|b1",
+            "shape": [
+              2,
+              2
+            ]
+          },
+          "instance_key": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "25215fb1703d76827736b19ece5a4bc5cbadec099f8a2a2d90f4d5136af1686a",
+            "dtype": "<u8",
+            "shape": [
+              2
+            ]
+          },
+          "keypoints_roi": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "b01c8e24d220eef41254b2fe2b1c10b8332af74a7cb5527e586d92403b82416b",
+            "dtype": "<f4",
+            "shape": [
+              2,
+              3,
+              2
+            ]
+          },
+          "source_acquisition_frame_index": {
+            "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+            "content_sha256": "a4aaaad20c5c4427645d022e88caaa33f794586070a1db4d711f3f3105c9525b",
+            "dtype": "<i8",
+            "shape": [
+              2
+            ]
+          }
+        },
+        "record_sha256": "687dbb6ced260c96bad5dc30871ace649e407438cd248fb768e481e5ba987142",
+        "schema_id": "palette.eye_angle_staged_input_chunk_integrity_receipt",
+        "schema_version": 2,
+        "start_row": 9,
+        "stop_row": 11
+      }
+    ],
+    "closed_logical_input_inventory": true,
+    "coordinate_authority": false,
+    "eye_angle_method_version": "eye_angle_analysis.v6",
+    "integrity_scope": "materializer_private_exact_worker_input_snapshot_v1",
+    "keypoint_axis": {
+      "resolved_head_keypoint_indices": {
+        "eye_left": 1,
+        "eye_right": 2,
+        "swim_bladder": 0
+      },
+      "resolved_labels": [
+        "swim_bladder",
+        "eye_left",
+        "eye_right"
+      ]
+    },
+    "logical_inputs": {
+      "body_frame_axis_valid": {
+        "assembly": "owned_c_order_astype_bool",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "|b1",
+        "snapshot_shape": [
+          11
+        ],
+        "source_array_refs": [
+          "analysis/subject_shape_runs/shape_1/body_frame/axis_valid"
+        ],
+        "source_dtypes": [
+          "|b1"
+        ],
+        "source_shapes": [
+          [
+            11
+          ]
+        ]
+      },
+      "body_frame_forward_axis_xy": {
+        "assembly": "owned_c_order_astype_float32",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "<f4",
+        "snapshot_shape": [
+          11,
+          2
+        ],
+        "source_array_refs": [
+          "analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy"
+        ],
+        "source_dtypes": [
+          "<f4"
+        ],
+        "source_shapes": [
+          [
+            11,
+            2
+          ]
+        ]
+      },
+      "body_frame_left_axis_xy": {
+        "assembly": "owned_c_order_astype_float32",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "<f4",
+        "snapshot_shape": [
+          11,
+          2
+        ],
+        "source_array_refs": [
+          "analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy"
+        ],
+        "source_dtypes": [
+          "<f4"
+        ],
+        "source_shapes": [
+          [
+            11,
+            2
+          ]
+        ]
+      },
+      "detection_success": {
+        "assembly": "owned_c_order_astype_bool",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "|b1",
+        "snapshot_shape": [
+          11
+        ],
+        "source_array_refs": [
+          "keypoints_runs/kp_raw_1/detection_success"
+        ],
+        "source_dtypes": [
+          "|b1"
+        ],
+        "source_shapes": [
+          [
+            11
+          ]
+        ]
+      },
+      "ellipse_params": {
+        "assembly": "stack_axis_1_eye_left_then_eye_right",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "<f4",
+        "snapshot_shape": [
+          11,
+          2,
+          5
+        ],
+        "source_array_refs": [
+          "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params",
+          "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params"
+        ],
+        "source_dtypes": [
+          "<f4",
+          "<f4"
+        ],
+        "source_shapes": [
+          [
+            11,
+            5
+          ],
+          [
+            11,
+            5
+          ]
+        ]
+      },
+      "ellipse_success": {
+        "assembly": "stack_axis_1_eye_left_then_eye_right",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "|b1",
+        "snapshot_shape": [
+          11,
+          2
+        ],
+        "source_array_refs": [
+          "analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success",
+          "analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success"
+        ],
+        "source_dtypes": [
+          "|b1",
+          "|b1"
+        ],
+        "source_shapes": [
+          [
+            11
+          ],
+          [
+            11
+          ]
+        ]
+      },
+      "instance_key": {
+        "assembly": "owned_c_order_astype_uint64",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "<u8",
+        "snapshot_shape": [
+          11
+        ],
+        "source_array_refs": [
+          "keypoints_runs/kp_raw_1/instance_key"
+        ],
+        "source_dtypes": [
+          "<u8"
+        ],
+        "source_shapes": [
+          [
+            11
+          ]
+        ]
+      },
+      "keypoints_roi": {
+        "assembly": "owned_c_order_identity",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "<f4",
+        "snapshot_shape": [
+          11,
+          3,
+          2
+        ],
+        "source_array_refs": [
+          "keypoints_runs/kp_raw_1/keypoints_roi"
+        ],
+        "source_dtypes": [
+          "<f4"
+        ],
+        "source_shapes": [
+          [
+            11,
+            3,
+            2
+          ]
+        ]
+      },
+      "source_acquisition_frame_index": {
+        "assembly": "owned_c_order_astype_int64",
+        "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+        "snapshot_dtype": "<i8",
+        "snapshot_shape": [
+          11
+        ],
+        "source_array_refs": [
+          "keypoints_runs/kp_raw_1/source_acquisition_frame_index"
+        ],
+        "source_dtypes": [
+          "<i8"
+        ],
+        "source_shapes": [
+          [
+            11
+          ]
+        ]
+      }
+    },
+    "normal_reader_authority": false,
+    "receipt_role": "materializer_private_integrity_not_coordinate_authority",
+    "record_sha256": "8d2daed6d09d2d963fd5a024374f46300fdb1e609498b9bcb6d3509dc0fe578c",
+    "requested_chunk_rows": 3,
+    "row_count": 11,
+    "schema_id": "palette.eye_angle_staged_input_integrity_receipt",
+    "schema_version": 2,
+    "scientific_parameters": {
+      "fps": 100.0,
+      "fps_source": "cli_override"
+    },
+    "source_contract_sha256": "574a0e61d322fea9d152713a04ab3d78a2e555c70f59a87e53eb4784e1ad8c7a",
+    "source_identity": {
+      "detection_success_path": "keypoints_runs/kp_raw_1/detection_success",
+      "diagnostic_base_keypoints_path": null,
+      "diagnostic_base_keypoints_run": null,
+      "eye_geometry_path": "analysis/subject_shape_runs/shape_1",
+      "eye_geometry_run": "shape_1",
+      "eye_geometry_stage": "analysis/subject_shape_runs",
+      "instance_key_path": "keypoints_runs/kp_raw_1/instance_key",
+      "keypoint_source_mode": "canonical_subject_shape_assignment",
+      "keypoints_path": "keypoints_runs/kp_raw_1",
+      "keypoints_run": "kp_raw_1",
+      "source_acquisition_frame_index_path": "keypoints_runs/kp_raw_1/source_acquisition_frame_index"
+    },
+    "subject_shape_authority": {
+      "allowed_arrays": {
+        "body_frame/axis_valid": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/body_frame/axis_valid",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "eafcd63b688a7f8d15d64a36abd1a3a6224c0efa10d24a14c5ed6a77069fb266",
+          "dtype": "|b1",
+          "relative_ref": "body_frame/axis_valid",
+          "shape": [
+            11
+          ]
+        },
+        "body_frame/forward_axis_xy": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "6c506321a246b4e82031e4f8eb76e51fe5c33f24fdc383834938ce3de603c9d8",
+          "dtype": "<f4",
+          "relative_ref": "body_frame/forward_axis_xy",
+          "shape": [
+            11,
+            2
+          ]
+        },
+        "body_frame/left_axis_xy": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "0b9554929bbff844b36bf8ae8b69e476aa6059713dd2058e091e45d1e62a236f",
+          "dtype": "<f4",
+          "relative_ref": "body_frame/left_axis_xy",
+          "shape": [
+            11,
+            2
+          ]
+        },
+        "components/eye_left/ellipse_params": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "5be7b45b0ae8da04c01c53069a6dd49c5c3dc0fcdbff259a539cb77337f9e3fb",
+          "dtype": "<f4",
+          "relative_ref": "components/eye_left/ellipse_params",
+          "shape": [
+            11,
+            5
+          ]
+        },
+        "components/eye_left/ellipse_success": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_success",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "f2c3708a741fab2b442ac433856043d763a20375c6267d1f7d1bdc32fec1971c",
+          "dtype": "|b1",
+          "relative_ref": "components/eye_left/ellipse_success",
+          "shape": [
+            11
+          ]
+        },
+        "components/eye_right/ellipse_params": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "689354429415347b68be593a9cae8b2bd4f3fe160c30edee0e071f24ae2f8950",
+          "dtype": "<f4",
+          "relative_ref": "components/eye_right/ellipse_params",
+          "shape": [
+            11,
+            5
+          ]
+        },
+        "components/eye_right/ellipse_success": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_success",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "f2c3708a741fab2b442ac433856043d763a20375c6267d1f7d1bdc32fec1971c",
+          "dtype": "|b1",
+          "relative_ref": "components/eye_right/ellipse_success",
+          "shape": [
+            11
+          ]
+        },
+        "relations/eye_pair/separation_px": {
+          "array_ref": "/analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px",
+          "canonicalization": "numpy_dtype_shape_c_order_bytes_v1",
+          "content_sha256": "a06077ca67599102ba7b7232be218bbad1d671eae46e988f339ef0e84f52c920",
+          "dtype": "<f4",
+          "relative_ref": "relations/eye_pair/separation_px",
+          "shape": [
+            11
+          ]
+        }
+      },
+      "authority_scope": "eye_geometry_exact_digest_bound_staged_subset_only",
+      "body_frame_validity_array": "body_frame/axis_valid",
+      "canonical_publication": {
+        "assignment_keypoint_authority": {
+          "record_ref": "/refined_subject_masks_runs/refined_masks_1@refined_subject_mask_assignment_keypoint_authority",
+          "record_sha256": "30fda205228bdb655423bc54785653317d1f6f1d275159557829661d7b2abcf2"
+        },
+        "body_frame_axis_descriptors": {
+          "body_frame/forward_axis_xy": {
+            "descriptor_sha256": "3bec5a6221e6e9781730afb7d3d230401e986c2ff551f6d096ac18192b34d365",
+            "record_ref": "/analysis/subject_shape_runs/shape_1/body_frame/forward_axis_xy@coordinate_descriptor"
+          },
+          "body_frame/left_axis_xy": {
+            "descriptor_sha256": "3bec5a6221e6e9781730afb7d3d230401e986c2ff551f6d096ac18192b34d365",
+            "record_ref": "/analysis/subject_shape_runs/shape_1/body_frame/left_axis_xy@coordinate_descriptor"
+          }
+        },
+        "ellipse_coordinate_descriptors": {
+          "components/eye_left/ellipse_params": {
+            "descriptor_sha256": "0df1ac8eaef21cbbea084088aae0e4e8943d6386da1f5263c7d4f059f1a7b636",
+            "record_ref": "/analysis/subject_shape_runs/shape_1/components/eye_left/ellipse_params@coordinate_descriptor"
+          },
+          "components/eye_right/ellipse_params": {
+            "descriptor_sha256": "0df1ac8eaef21cbbea084088aae0e4e8943d6386da1f5263c7d4f059f1a7b636",
+            "record_ref": "/analysis/subject_shape_runs/shape_1/components/eye_right/ellipse_params@coordinate_descriptor"
+          }
+        },
+        "manifest_ref": "/analysis/subject_shape_runs/shape_1@subject_shape_publication_manifest",
+        "manifest_sha256": "aacc124fa4fe81a254b88f37196c9f07d4f294a0d24c43eecefe7cd13c3b2c41",
+        "row_identity_ref": "/analysis/subject_shape_runs/shape_1@row_identity_contract",
+        "row_identity_sha256": "1e74a6098e88f344646de94063810e08d94762ebc783a7d029cd276b01ab0843",
+        "separation_scalar_surface": {
+          "record_ref": "/analysis/subject_shape_runs/shape_1/relations/eye_pair/separation_px@subject_shape_scalar_surface",
+          "record_sha256": "f88847ccaf3e0523a6e050a998251a2e7278df2bf5e7af9ab699b6f4ee15fb2c"
+        }
+      },
+      "closed_array_inventory": true,
+      "normal_reader_authority": false,
+      "record_sha256": "50537bf9a921a08112c8fbfe292e1a230e71fda8c97b3f589445b408ea510868",
+      "refined_eye_assignment_evidence": {
+        "eyes_union_assignment_method": "subject_eyes_union_component_assignment_v1",
+        "eyes_union_assignment_parameters": {
+          "minimum_pair_area_ratio": 0.3
+        },
+        "eyes_union_assignment_summary_sha256": "589b522a0430e5dfcf6530db4b2d3d4293401d0b62800a8543bd03270a5c88c6",
+        "record_sha256": "c280e34d12a5c0a29f1c8c3a9a3f042d24d8b2ff74d30f895f5bc2cfbc454cc0",
+        "refined_subject_masks_run_ref": "/refined_subject_masks_runs/refined_masks_1",
+        "schema_id": "palette.eye_geometry_refined_eye_assignment_evidence",
+        "schema_version": 1,
+        "scientific_identity_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "scientific_identity_eye_assignment_methods": {
+          "eye_left": "subject_eyes_union_component_assignment_v1",
+          "eye_right": "subject_eyes_union_component_assignment_v1"
+        },
+        "scientific_identity_present": true
+      },
+      "row_count": 11,
+      "schema_id": "palette.eye_geometry_staged_subject_shape_authority",
+      "schema_version": 3,
+      "source_contract_attrs": {
+        "body_frame_schema_id": null,
+        "component_names": [
+          "eye_left",
+          "eye_right"
+        ],
+        "coordinate_binding_status": "bound_canonical_v2",
+        "coordinate_contract": "canonical_v2",
+        "method": "subject_shape",
+        "method_version": "subject_shape.v3",
+        "palette_run_completion_status": "complete",
+        "publication_manifest_sha256": "aacc124fa4fe81a254b88f37196c9f07d4f294a0d24c43eecefe7cd13c3b2c41",
+        "relation_names": [
+          "eye_pair"
+        ],
+        "schema_id": "analysis.subject_shape_runs",
+        "schema_version": 3,
+        "source_refined_subject_masks_run": "refined_masks_1",
+        "stage_selector_eligible": true,
+        "subject_shape_publication_owner_uuid": "ffffffffffffffffffffffffffffffff",
+        "tail_geometry_schema_id": null
+      },
+      "source_subject_shape_run": "shape_1",
+      "source_subject_shape_run_ref": "/analysis/subject_shape_runs/shape_1"
+    },
+    "subject_shape_authority_sha256": "50537bf9a921a08112c8fbfe292e1a230e71fda8c97b3f589445b408ea510868"
+  },
+  "staged_input_integrity_receipt_sha256": "8d2daed6d09d2d963fd5a024374f46300fdb1e609498b9bcb6d3509dc0fe578c",
+  "staged_zarr": "<TMP>/scratch/eye-inputs-and-output.zarr",
+  "storage_profile_id": "legacy_explicit_chunks",
+  "subject_shape_candidate_admission": null,
+  "subject_shape_candidate_admission_sha256": null,
+  "subject_shape_run": "shape_1",
+  "target_run_path": "<TMP>/source.zarr/analysis/eye_angle_runs/eye_v6"
+}

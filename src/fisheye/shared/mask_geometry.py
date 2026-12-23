@@ -7,10 +7,15 @@ stage-specific review routing in the caller.
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import operator
+from typing import Any
 
 import cv2
 import numpy as np
+
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 _COORD_GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
@@ -416,3 +421,392 @@ def measure_mask_ellipse_moments(
         return _failed_ellipse("ellipse_invalid_params", centroid)
     ellipse = np.array([center[0], center[1], major, minor, theta], dtype=np.float32)
     return True, ellipse, centroid, None, None
+
+
+# ---------------------------------------------------------------------------
+# Darkness-weighted eye geometry (recipe C).
+#
+# The refined mask says where the eye is; the image's darkness inside that mask
+# says how much each mask pixel counts.  The reference grey level comes from the
+# mask grown by about 2 px (minus the other eye), but only the eye's own mask
+# pixels are weighted.  The moments are those of
+# ``measure_mask_ellipse_moments``; this section only builds the weights.
+# Every mechanical choice is pinned in the recipe record, and any change to a
+# value is a different recipe digest.  The v1 values are the 2026-12-21
+# prototype's and are uncalibrated.
+# ---------------------------------------------------------------------------
+
+EYE_GEOMETRY_RECIPE_SCHEMA_ID = "palette.eye_geometry_recipe"
+EYE_GEOMETRY_RECIPE_SCHEMA_VERSION = 1
+DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID = "darkness_weighted_second_moments_in_refined_mask_v1"
+
+# Failure reasons beyond the kernel's own (``empty_mask``,
+# ``ellipse_insufficient_foreground_support``, ``weights_zero`` and
+# ``ellipse_invalid_params``, which pass through unchanged).
+PIXELS_UNAVAILABLE_REASON = "pixels_unavailable"
+MASK_TOUCHES_OUT_OF_FRAME_PADDING_REASON = "mask_touches_out_of_frame_padding"
+REFERENCE_REGION_INSUFFICIENT_REASON = "reference_region_insufficient"
+INSUFFICIENT_WEIGHTED_SUPPORT_REASON = "insufficient_weighted_support"
+DARKNESS_WEIGHTED_FAILURE_REASONS = (
+    "empty_mask",
+    "ellipse_insufficient_foreground_support",
+    PIXELS_UNAVAILABLE_REASON,
+    MASK_TOUCHES_OUT_OF_FRAME_PADDING_REASON,
+    REFERENCE_REGION_INSUFFICIENT_REASON,
+    INSUFFICIENT_WEIGHTED_SUPPORT_REASON,
+    "weights_zero",
+    "ellipse_invalid_params",
+)
+
+
+def opencv_uint8_gaussian_kernel_size(sigma_px: float) -> int:
+    """Kernel size ``cv2.GaussianBlur`` resolves for ``ksize=(0, 0)`` on uint8.
+
+    OpenCV's rule for 8-bit images is ``cvRound(sigma * 3 * 2 + 1) | 1``
+    (``cvRound`` rounds half to even, as Python's ``round`` does).
+    """
+
+    return int(round(float(sigma_px) * 3.0 * 2.0 + 1.0)) | 1
+
+
+@dataclasses.dataclass(frozen=True)
+class DarknessWeightedEyeGeometryRecipe:
+    """Values of a darkness-weighted eye-geometry recipe.
+
+    Use a registered recipe (``DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1``);
+    a recipe built with other values must carry another ``recipe_id``.
+    ``record()`` states every mechanical choice, and ``digest`` is the
+    canonical JSON SHA-256 of that record.
+    """
+
+    recipe_id: str
+    blur_sigma_px: float
+    reference_percentile: float
+    reference_growth_element_size_px: int
+    reference_growth_iterations: int
+    weight_floor: float
+    min_reference_pixels: int
+    min_positive_weight_pixels: int
+    min_foreground_pixels: int
+    min_axis_length_px: float
+    uncalibrated_parameters: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.recipe_id, str) or not self.recipe_id:
+            raise ValueError("recipe_id must be a non-empty string.")
+        for name in ("blur_sigma_px", "reference_percentile", "weight_floor", "min_axis_length_px"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number, got {value!r}.")
+        if self.blur_sigma_px <= 0.0:
+            raise ValueError("blur_sigma_px must be positive.")
+        if not 0.0 <= self.reference_percentile <= 100.0:
+            raise ValueError("reference_percentile must be within [0, 100].")
+        if self.weight_floor < 0.0 or self.min_axis_length_px < 0.0:
+            raise ValueError("weight_floor and min_axis_length_px must be nonnegative.")
+        for name in (
+            "reference_growth_element_size_px",
+            "reference_growth_iterations",
+            "min_reference_pixels",
+            "min_positive_weight_pixels",
+            "min_foreground_pixels",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 1:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+        if self.reference_growth_element_size_px % 2 != 1:
+            raise ValueError("reference_growth_element_size_px must be odd.")
+        fields = {field.name for field in dataclasses.fields(self)}
+        unknown = set(self.uncalibrated_parameters) - fields
+        if unknown:
+            raise ValueError(f"uncalibrated_parameters names unknown fields: {sorted(unknown)}.")
+
+    @property
+    def blur_kernel_size_px(self) -> int:
+        return opencv_uint8_gaussian_kernel_size(self.blur_sigma_px)
+
+    @property
+    def padding_touch_distance_px(self) -> int:
+        """Chebyshev radius of the blur's support: pixels this close to padding mix it in."""
+
+        return self.blur_kernel_size_px // 2
+
+    def growth_element(self) -> np.ndarray:
+        size = int(self.reference_growth_element_size_px)
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+
+    def record(self) -> dict[str, Any]:
+        """Every value and mechanical choice of the recipe, as canonical JSON data."""
+
+        size = int(self.reference_growth_element_size_px)
+        return {
+            "schema_id": EYE_GEOMETRY_RECIPE_SCHEMA_ID,
+            "schema_version": EYE_GEOMETRY_RECIPE_SCHEMA_VERSION,
+            "recipe_id": self.recipe_id,
+            "kernel": "fisheye.shared.mask_geometry.measure_mask_ellipse_moments(weights=...)",
+            "pixel_input": {
+                "dtype": "uint8",
+                "layout": "2d_single_grey_plane_rows_by_columns",
+                "value_mapping": "identity_no_range_stretch",
+            },
+            "blur": {
+                "implementation": "cv2.GaussianBlur",
+                "ksize_argument": [0, 0],
+                "sigma_x_px": float(self.blur_sigma_px),
+                "sigma_y": "0_argument_equals_sigma_x",
+                "kernel_size_rule": "opencv_8u_cvRound_sigma_x6_plus_1_or_1",
+                "resolved_kernel_size_px": self.blur_kernel_size_px,
+                "border_mode": "cv2.BORDER_DEFAULT_reflect_101",
+                "computed_dtype": "uint8_opencv_8u_path",
+                "working_dtype": "float32_cast_of_uint8_result",
+            },
+            "weighted_region": "this_eye_refined_binary_mask_all_pixels_no_growth_holes_not_filled",
+            "reference_level": {
+                "statistic": "numpy.percentile",
+                "percentile": float(self.reference_percentile),
+                "interpolation": "linear",
+                "input": "blurred_float32",
+                "region": (
+                    "this_eye_mask_grown_minus_other_eye_mask_grown_minus_pixels_"
+                    "whose_blur_support_contains_out_of_frame_padding"
+                ),
+                "growth": {
+                    "implementation": "cv2.dilate",
+                    "element": "cv2.MORPH_ELLIPSE",
+                    "element_size_px": [size, size],
+                    "element_rows": self.growth_element().astype(int).tolist(),
+                    "iterations": int(self.reference_growth_iterations),
+                    "border": "opencv_default_constant_does_not_grow_from_outside",
+                },
+                "min_reference_pixels": int(self.min_reference_pixels),
+            },
+            "weight": {
+                "formula": "maximum(reference_level - blurred, 0) + weight_floor",
+                "weight_floor": float(self.weight_floor),
+                "dtype": "float32_floor_added_in_float32",
+                "positive_weight_pixel": "reference_level - blurred > 0",
+                "min_positive_weight_pixels": int(self.min_positive_weight_pixels),
+            },
+            "moments": {
+                "coordinates": "pixel_index_pixel_row_r_col_c_at_x_c_y_r_as_measure_mask_ellipse",
+                "accumulation_dtype": "float64",
+                "axes": "4_sqrt_covariance_eigenvalues_full_length_px",
+                "theta": "major_axis_degrees_0_to_180_y_down",
+            },
+            "out_of_frame_padding": {
+                "input": "optional_in_frame_boolean_mask_true_on_camera_pixels",
+                "touch_rule": "blur_support_chebyshev_radius_contains_a_padding_pixel",
+                "touch_distance_px": self.padding_touch_distance_px,
+                "mask_touches": MASK_TOUCHES_OUT_OF_FRAME_PADDING_REASON,
+                "reference_region": "touching_pixels_excluded",
+            },
+            "validity": {
+                "min_foreground_pixels": int(self.min_foreground_pixels),
+                "min_axis_length_px": float(self.min_axis_length_px),
+            },
+            "failure_policy": "nan_parameters_success_false_reason_stored_never_falls_back_to_contour_fit",
+            "failure_reasons": list(DARKNESS_WEIGHTED_FAILURE_REASONS),
+            "uncalibrated_parameters": sorted(self.uncalibrated_parameters),
+        }
+
+    @property
+    def digest(self) -> str:
+        return canonical_json_sha256(self.record())
+
+
+DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1 = DarknessWeightedEyeGeometryRecipe(
+    recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+    blur_sigma_px=1.0,
+    reference_percentile=85.0,
+    reference_growth_element_size_px=5,
+    reference_growth_iterations=1,
+    weight_floor=1e-6,
+    min_reference_pixels=DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS,
+    min_positive_weight_pixels=DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS,
+    min_foreground_pixels=DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS,
+    min_axis_length_px=1.0,
+    uncalibrated_parameters=(
+        "blur_sigma_px",
+        "reference_percentile",
+        "reference_growth_element_size_px",
+        "reference_growth_iterations",
+        "weight_floor",
+        "min_reference_pixels",
+        "min_positive_weight_pixels",
+    ),
+)
+REGISTERED_EYE_GEOMETRY_RECIPES: dict[str, DarknessWeightedEyeGeometryRecipe] = {
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.recipe_id: DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+}
+
+
+def registered_eye_geometry_recipe(recipe_id: str) -> DarknessWeightedEyeGeometryRecipe:
+    """Return the registered recipe named ``recipe_id``; refuse unknown ids."""
+
+    recipe = REGISTERED_EYE_GEOMETRY_RECIPES.get(recipe_id) if isinstance(recipe_id, str) else None
+    if recipe is None:
+        raise ValueError(
+            f"Unknown eye-geometry recipe {recipe_id!r}; registered: "
+            + ", ".join(sorted(REGISTERED_EYE_GEOMETRY_RECIPES))
+        )
+    return recipe
+
+
+@dataclasses.dataclass(frozen=True)
+class DarknessWeightedEllipseResult:
+    """One eye's darkness-weighted ellipse and its QC values.
+
+    ``ellipse`` is float32 ``[cx, cy, major, minor, theta]`` exactly as
+    ``measure_mask_ellipse_moments`` returns it (NaN on failure).  QC values
+    not reached before a failure are NaN (floats) or -1 (counts).
+    """
+
+    success: bool
+    ellipse: np.ndarray
+    centroid: np.ndarray
+    failure_reason: str | None
+    reference_level: float
+    weight_sum: float
+    positive_weight_pixel_count: int
+    reference_pixel_count: int
+
+
+def _darkness_failure(
+    reason: str,
+    *,
+    reference_level: float = math.nan,
+    weight_sum: float = math.nan,
+    positive_weight_pixel_count: int = -1,
+    reference_pixel_count: int = -1,
+) -> DarknessWeightedEllipseResult:
+    return DarknessWeightedEllipseResult(
+        success=False,
+        ellipse=np.full(5, np.nan, dtype=np.float32),
+        centroid=np.full(2, np.nan, dtype=np.float32),
+        failure_reason=reason,
+        reference_level=reference_level,
+        weight_sum=weight_sum,
+        positive_weight_pixel_count=positive_weight_pixel_count,
+        reference_pixel_count=reference_pixel_count,
+    )
+
+
+def wrap_float32_major_axis_angle(ellipse: np.ndarray) -> np.ndarray:
+    """Return a float32 ``[cx, cy, major, minor, theta]`` copy with theta in ``[0, 180)``.
+
+    ``measure_mask_ellipse_moments`` wraps theta with ``% 180`` in float64 and
+    then casts to float32, so a float64 angle within half a float32 ulp below
+    180 becomes exactly ``180.0``.  That is the same major axis as ``0.0``, so
+    it is stored as ``0.0``; every other value is returned unchanged.  Only the
+    darkness-weighted (recipe C) path applies this; the shared moments kernel
+    keeps its output bytes for its other callers.
+    """
+
+    values = np.array(ellipse, dtype=np.float32, copy=True)
+    if values[4] >= np.float32(180.0):
+        values[4] = np.float32(values[4] - np.float32(180.0))
+    if not (np.float32(0.0) <= values[4] < np.float32(180.0)):
+        raise ValueError(f"Major-axis angle {values[4]!r} is outside [0, 180) after wrapping.")
+    return values
+
+
+def measure_mask_ellipse_darkness_weighted(
+    image: np.ndarray | None,
+    mask: np.ndarray,
+    other_mask: np.ndarray | None = None,
+    in_frame: np.ndarray | None = None,
+    recipe: DarknessWeightedEyeGeometryRecipe = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+) -> DarknessWeightedEllipseResult:
+    """Fit one eye's ellipse from its refined mask, weighted by image darkness.
+
+    ``image`` is the uint8 grey crop the mask was inferred on (``None`` when
+    the row's pixels are unavailable); ``mask`` is this eye's binary mask,
+    ``other_mask`` the other eye's (excluded from the reference region), and
+    ``in_frame`` is True on real camera pixels and False on out-of-frame zero
+    padding (``None``: every pixel is in frame).  Only this eye's own mask
+    pixels are weighted; the grown rim only sets the reference grey level.
+
+    Padding rule: a mask pixel whose blur support reaches a padding pixel
+    fails the row with ``mask_touches_out_of_frame_padding`` (the eye may be
+    cut by the frame edge and its blurred values are pulled toward zero), and
+    such pixels are dropped from the reference region.  A failed row is NaN
+    with a reason; there is no fallback to the contour fit.
+    """
+
+    mask_bool = np.asarray(mask) > 0
+    if mask_bool.ndim != 2:
+        raise ValueError(f"Expected a 2D mask, got shape {mask_bool.shape!r}.")
+    shape = mask_bool.shape
+    other_bool = None
+    if other_mask is not None:
+        other_bool = np.asarray(other_mask) > 0
+        if other_bool.shape != shape:
+            raise ValueError(f"other_mask shape {other_bool.shape!r} does not match mask shape {shape!r}.")
+    in_frame_bool = None
+    if in_frame is not None:
+        in_frame_bool = np.asarray(in_frame)
+        if in_frame_bool.dtype != np.bool_ or in_frame_bool.shape != shape:
+            raise ValueError("in_frame must be a boolean array with the mask's shape.")
+    if image is not None:
+        image = np.asarray(image)
+        if image.dtype != np.uint8 or image.shape != shape:
+            raise ValueError(f"image must be uint8 with the mask's shape {shape!r}, got {image.dtype} {image.shape!r}.")
+
+    foreground = int(np.count_nonzero(mask_bool))
+    if foreground == 0:
+        return _darkness_failure("empty_mask")
+    if foreground < int(recipe.min_foreground_pixels):
+        return _darkness_failure("ellipse_insufficient_foreground_support")
+    if image is None:
+        return _darkness_failure(PIXELS_UNAVAILABLE_REASON)
+
+    contaminated = None
+    if in_frame_bool is not None and not bool(in_frame_bool.all()):
+        side = 2 * recipe.padding_touch_distance_px + 1
+        contaminated = cv2.dilate(
+            (~in_frame_bool).astype(np.uint8), np.ones((side, side), dtype=np.uint8)
+        ) > 0
+        if bool(np.any(contaminated & mask_bool)):
+            return _darkness_failure(MASK_TOUCHES_OUT_OF_FRAME_PADDING_REASON)
+
+    blurred = cv2.GaussianBlur(image, (0, 0), float(recipe.blur_sigma_px)).astype(np.float32)
+    element = recipe.growth_element()
+    iterations = int(recipe.reference_growth_iterations)
+    region = cv2.dilate(mask_bool.astype(np.uint8), element, iterations=iterations) > 0
+    if other_bool is not None:
+        region &= ~(cv2.dilate(other_bool.astype(np.uint8), element, iterations=iterations) > 0)
+    if contaminated is not None:
+        region &= ~contaminated
+    reference_pixels = int(np.count_nonzero(region))
+    if reference_pixels < int(recipe.min_reference_pixels):
+        return _darkness_failure(REFERENCE_REGION_INSUFFICIENT_REASON, reference_pixel_count=reference_pixels)
+    reference_level = np.percentile(blurred[region], float(recipe.reference_percentile))
+
+    ys, xs = np.nonzero(mask_bool)
+    darkness = np.maximum(reference_level - blurred[ys, xs], 0)
+    positive = int(np.count_nonzero(darkness > 0))
+    weights_on_mask = darkness + float(recipe.weight_floor)
+    weight_sum = float(weights_on_mask.astype(np.float64).sum())
+    qc = {
+        "reference_level": float(reference_level),
+        "weight_sum": weight_sum,
+        "positive_weight_pixel_count": positive,
+        "reference_pixel_count": reference_pixels,
+    }
+    if positive < int(recipe.min_positive_weight_pixels):
+        return _darkness_failure(INSUFFICIENT_WEIGHTED_SUPPORT_REASON, **qc)
+
+    weights = np.zeros(shape, dtype=np.float64)
+    weights[ys, xs] = weights_on_mask
+    success, ellipse, centroid, _contour, reason = measure_mask_ellipse_moments(
+        mask_bool,
+        weights,
+        min_foreground_pixels=int(recipe.min_foreground_pixels),
+        min_axis_length_px=float(recipe.min_axis_length_px),
+    )
+    if not success:
+        return _darkness_failure(str(reason), **qc)
+    ellipse = wrap_float32_major_axis_angle(ellipse)
+    return DarknessWeightedEllipseResult(
+        success=True, ellipse=ellipse, centroid=centroid, failure_reason=None, **qc
+    )

@@ -17,7 +17,7 @@ import zarr
 
 import fisheye.analysis.eye_angle_analysis as eye_angle_analysis
 from fisheye.analysis.eye_angle_io import (
-    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
     load_eye_angle_median_rows,
 )
 from fisheye.analytics_exports.contracts import EYE_TRACE_SAMPLES_TABLE
@@ -115,7 +115,7 @@ def test_median_reader_reads_through_the_channel_index(tmp_path, monkeypatch) ->
         start_row=2,
         stop_row=9,
         median_channels=EYE_TRACE_MEDIAN_CHANNELS,
-        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
     )
     assert window.available
     assert window.procedure == dict(v6_run.attrs["eye_angle_median_filter"])
@@ -132,9 +132,9 @@ def test_median_reader_reads_through_the_channel_index(tmp_path, monkeypatch) ->
     assert not v5_window.available and v5_window.values == {}
 
 
-def test_v6_canary_projection_carries_medians_and_procedure(tmp_path, monkeypatch) -> None:
-    """v6 runs are selector-ineligible; the explicit canary profile reaches them
-    (the same path the core-behaviour cohort adapter uses)."""
+def test_v6_projection_carries_medians_and_procedure(tmp_path, monkeypatch) -> None:
+    """v6 runs are selector-eligible like v5; the production profile reaches
+    them (the same path the core-behaviour cohort adapter uses)."""
 
     (v6_source, v6_run), _v5 = _sources(tmp_path, monkeypatch)
     root = zarr.open_group(str(v6_source), mode="r", use_consolidated=False)
@@ -142,7 +142,7 @@ def test_v6_canary_projection_carries_medians_and_procedure(tmp_path, monkeypatc
         root,
         zarr_path=v6_source,
         eye_angle_run="eye_direct",
-        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+        authority_profile_id=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
     )
     procedure = dict(v6_run.attrs["eye_angle_median_filter"])
     assert binding["median_filter"] == procedure
@@ -165,13 +165,10 @@ def test_v6_canary_projection_carries_medians_and_procedure(tmp_path, monkeypatc
 
 def test_real_export_of_v6_and_v5_runs(tmp_path, monkeypatch) -> None:
     """Through ``export_eye_trace_samples``.  The exporter reaches only
-    selector-eligible runs; this test makes the v6 fixture run reachable by
-    marking that fixture run selector-eligible (the selector rules themselves
-    are unchanged: real v6 runs stay ineligible)."""
+    selector-eligible runs; v6 runs are selector-eligible like v5."""
 
-    (v6_source, _v6_run), (v5_source, _v5_run) = _sources(tmp_path, monkeypatch)
-    writable = zarr.open_group(str(v6_source), mode="a", use_consolidated=False)
-    writable["analysis/eye_angle_runs/eye_direct"].attrs["stage_selector_eligible"] = True
+    (v6_source, v6_run), (v5_source, _v5_run) = _sources(tmp_path, monkeypatch)
+    assert v6_run.attrs["stage_selector_eligible"] is True
     zarr.consolidate_metadata(str(v6_source))
     v6 = export_eye_trace_samples(
         v6_source,
