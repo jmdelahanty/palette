@@ -17,6 +17,15 @@ from fisheye.shared.batch_logging import utc_now
 from fisheye.shared.frame_flags import resolve_row_identity_arrays
 from fisheye.shared.mask_store import DENSE_MASK_ENCODING_V1, MaskStore, open_mask_store
 from fisheye.shared.subject_mask_chunks import refined_subject_mask_storage_chunks
+from fisheye.shared.subject_mask_seed_validity import (
+    EXPORT_RULE as SEED_VALIDITY_EXPORT_RULE,
+    SeedValidityError,
+    training_row_validity,
+)
+
+# A source that is itself a merged training export supervises only where its
+# own target_valid_channels is true.
+SOURCE_TARGET_VALID_RULE = "supervised_only_where_source_target_valid_channels"
 from fisheye.shared.training_zarr_helpers import (
     json_dict as _json_dict,
     json_list as _json_list,
@@ -304,6 +313,12 @@ class SubjectResolvedSource:
     mask_store_surface: str
     row_count: int
     input_format: str
+    # Per row and source channel, whether it may be supervised: only for a
+    # mask seed or an editable run made from one; None means every row.
+    row_valid: Optional[np.ndarray] = None
+    # What ``row_valid`` comes from (seed validity, the source's own
+    # target_valid_channels, or both); None when row_valid is None.
+    row_valid_rule: Optional[str] = None
 
 
 def _resolve_source_spec(
@@ -353,6 +368,32 @@ def _resolve_source_spec(
             available_channels=available_channels,
         )
     projection_mode = _projection_mode(source_schema_id, target_schema_id)
+    try:
+        row_valid = training_row_validity(
+            subject_group,
+            stage_group=stage_group,
+            mask_labels=source_labels,
+            rows=int(mask_store.n_rows),
+            label=f"{source_path.name}: {stage_group}/{subject_run}",
+        )
+    except SeedValidityError as exc:
+        raise ValueError(str(exc)) from exc
+    row_valid_rule = SEED_VALIDITY_EXPORT_RULE if row_valid is not None else None
+    if "target_valid_channels" in subject_group:
+        # A merged training export used as a source (review finding N2): its rows
+        # are supervised only where it said so; its empty unsupervised rows must
+        # not become supervised absents in the re-export.
+        source_target_valid = np.asarray(subject_group["target_valid_channels"][:], dtype=np.bool_)
+        if source_target_valid.shape != (int(mask_store.n_rows), len(source_labels)):
+            raise ValueError(
+                f"{source_path.name}: {stage_group}/{subject_run}/target_valid_channels has shape "
+                f"{tuple(source_target_valid.shape)}, not {(int(mask_store.n_rows), len(source_labels))}."
+            )
+        if row_valid is None:
+            row_valid, row_valid_rule = source_target_valid, SOURCE_TARGET_VALID_RULE
+        else:
+            row_valid = np.asarray(row_valid, dtype=np.bool_) & source_target_valid
+            row_valid_rule = f"{SEED_VALIDITY_EXPORT_RULE}+{SOURCE_TARGET_VALID_RULE}"
     roi_images = crop_group["roi_images"]
     if int(roi_images.shape[0]) != int(mask_store.n_rows):
         raise ValueError(
@@ -406,6 +447,8 @@ def _resolve_source_spec(
         mask_store_surface=str(mask_store.storage_surface),
         row_count=int(mask_store.n_rows),
         input_format=input_format,
+        row_valid=row_valid,
+        row_valid_rule=row_valid_rule,
     )
 
 
@@ -450,8 +493,29 @@ def _project_masks_and_validity(
     source_schema_id: str,
     source_available: np.ndarray,
     target_schema_id: str,
+    source_row_valid: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """Project masks to the target schema; validity is channel availability per row.
+
+    ``source_row_valid`` ``(rows, source channels)`` further restricts validity
+    row by row (a mask seed's ``seed_valid``, or ``seed_valid | edit_applied``
+    for an editable run made from one). Without it every row of an available
+    channel is valid, as before.
+    """
+
     total_rows = int(source_masks.shape[0])
+    if source_row_valid is not None:
+        row_valid = np.asarray(source_row_valid, dtype=np.bool_)
+        if row_valid.shape != (total_rows, int(source_masks.shape[1])):
+            raise ValueError(
+                f"row validity shape {tuple(row_valid.shape)} != {(total_rows, int(source_masks.shape[1]))}."
+            )
+    else:
+        row_valid = None
+
+    def rows_valid(s_idx: int) -> Any:
+        return True if row_valid is None else row_valid[:, s_idx]
+
     height = int(source_masks.shape[2])
     width = int(source_masks.shape[3])
     target_labels = TARGET_SCHEMAS[target_schema_id]
@@ -467,7 +531,7 @@ def _project_masks_and_validity(
             t_idx = target_idx[label]
             target_masks[:, t_idx] = source_masks[:, s_idx].astype(np.uint8, copy=False)
             if bool(source_available[s_idx]):
-                target_valid[:, t_idx] = True
+                target_valid[:, t_idx] = rows_valid(s_idx)
         return target_masks, target_valid
 
     if source_schema_id == "subject_v1_lr" and target_schema_id == "subject_v1_union":
@@ -484,11 +548,14 @@ def _project_masks_and_validity(
         target_masks[:, target_idx["swim_bladder"]] = source_masks[:, bladder_src].astype(np.uint8, copy=False)
 
         if bool(source_available[body_src]):
-            target_valid[:, target_idx["subject_body"]] = True
+            target_valid[:, target_idx["subject_body"]] = rows_valid(body_src)
         if bool(source_available[left_src]) and bool(source_available[right_src]):
-            target_valid[:, target_idx["eyes_union"]] = True
+            # The union is supervised only where both eyes are.
+            target_valid[:, target_idx["eyes_union"]] = np.logical_and(
+                rows_valid(left_src), rows_valid(right_src)
+            )
         if bool(source_available[bladder_src]):
-            target_valid[:, target_idx["swim_bladder"]] = True
+            target_valid[:, target_idx["swim_bladder"]] = rows_valid(bladder_src)
         return target_masks, target_valid
 
     raise ValueError(f"Unsupported source/target schema projection: {source_schema_id} -> {target_schema_id}.")
@@ -959,6 +1026,9 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 source_schema_id=source.source_schema_id,
                 source_available=source.available_channels,
                 target_schema_id=target_schema_id,
+                source_row_valid=(
+                    source.row_valid[start:stop] if source.row_valid is not None else None
+                ),
             )
             masks_dest[dest_chunk] = projected_masks
             target_valid_dest[dest_chunk] = projected_valid
@@ -1104,6 +1174,24 @@ def export_merged_subject_mask_training_zarr_from_sources(
         "channel_supervision_summary": training_summary,
         "training_set_id": _as_text(training_set_id),
     }
+    seeded_sources = [
+        {
+            "source_index": int(index),
+            "source_stage_group": str(source.stage_group),
+            "source_run": str(source.subject_run),
+            "rule": str(source.row_valid_rule),
+            "unsupervised_rows_by_channel": {
+                str(label): int(np.sum(~source.row_valid[:, channel]))
+                for channel, label in enumerate(source.source_mask_labels)
+                if bool(source.available_channels[channel])
+            },
+        }
+        for index, source in enumerate(resolved_sources)
+        if source.row_valid is not None
+    ]
+    # Written only when a source carries seed validity, so other exports are unchanged.
+    if seeded_sources:
+        training_export["seed_validity"] = seeded_sources
     root.attrs["training_export"] = training_export
 
     registry_summary: Optional[Dict[str, Any]] = None

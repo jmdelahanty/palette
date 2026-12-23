@@ -172,14 +172,32 @@ def open_mask_selection_source(
         or len(np.unique(crop_rows)) != row_count
     ):
         raise ValueError("Invalid mask-to-crop row identity.")
+    # ``frames`` (and so ``frame_array`` and ``frame_identity_digest``) prefer
+    # acquisition frames, as before. Each frame array the mask run carries is
+    # compared with the crop's array of the same meaning: on a training store
+    # the crop's ``frame_indices`` are store-local rows and its acquisition
+    # frames are ``source_acquisition_frame_index``; on an analysis zarr the
+    # crop's ``frame_indices`` are acquisition frames.
     frame_name = (
         "source_acquisition_frame_index"
         if "source_acquisition_frame_index" in raw
         else "frame_indices"
     )
     frames = np.asarray(raw[frame_name][:], dtype=np.int64)
-    if not np.array_equal(frames, crop_frames[crop_rows]):
+    if "frame_indices" in raw and not np.array_equal(
+        np.asarray(raw["frame_indices"][:], dtype=np.int64), crop_frames[crop_rows]
+    ):
         raise ValueError("Mask and crop frame identities differ.")
+    if "source_acquisition_frame_index" in raw:
+        crop_acquisition = (
+            np.asarray(crop["source_acquisition_frame_index"][:], dtype=np.int64)
+            if "source_acquisition_frame_index" in crop
+            else crop_frames
+        )
+        if len(crop_acquisition) != len(crop_frames) or not np.array_equal(
+            frames, crop_acquisition[crop_rows]
+        ):
+            raise ValueError("Mask and crop frame identities differ.")
     if "instance_key" in raw and not np.array_equal(
         raw["instance_key"][:], _take(crop["instance_key"], crop_rows)
     ):

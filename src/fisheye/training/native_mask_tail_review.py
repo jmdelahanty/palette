@@ -37,6 +37,10 @@ from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     consolidate_metadata_capture_expected_warnings,
 )
+from fisheye.shared.subject_mask_seed_validity import (
+    SeedValidityError,
+    refined_run_row_validity,
+)
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.training.mask_tail_keypoints import (
     SCHEMA_NAME,
@@ -84,12 +88,10 @@ def _approved(value):
 DETECTION_SOURCE_FROM_SOURCE_KIND_RULE = "refined_detect_source_kind_interpolated_is_1_else_0_v1"
 # A mask run made from a promptable mask seed (PR #631) records per-row,
 # per-component seed validity; an empty, unedited seed row is not supervision.
-# This applies the seed contract's export rule (``seed_valid | edit_applied``,
-# fisheye.shared.subject_mask_seed_validity once #631 is merged).
+# This applies the seed contract's export rule (``seed_valid | edit_applied``)
+# through fisheye.shared.subject_mask_seed_validity.refined_run_row_validity.
 SEED_VALIDITY_ATTR = "seed_validity"
-SEED_VALIDITY_SCHEMA = "palette.refined_subject_mask_seed_validity.v1"
 SEED_SUPERVISION_RULE = "supervised_where_seed_valid_or_edit_applied"
-_SEED_METHOD_PREFIX = "promptable_subject_mask_seed_"
 
 
 def _bool_matrix_sha256(values):
@@ -163,53 +165,30 @@ _PARTIAL_HINT = (
 )
 
 
-def _mask_supervision(mask, labels, n, *, keep_partial=False):
-    """Per-row, per-channel supervision of the mask snapshot, and its record.
+def _seed_supervision_validity(mask, labels, n):
+    """Step 1: the run's rows x components supervision from the shared seed rule.
 
-    A run without seed validity keeps today's rule: ``target_valid_channels``
-    when present, else every row supervised, with no record. A run made from
-    a promptable mask seed is supervised where ``seed_valid | edit_applied``;
-    one that came from a seed but carries no validity is refused. With
-    ``keep_partial`` an incompletely supervised run is returned, not refused.
+    ``None`` for a run with no seed validity and no seed in its provenance.
+    A seeded run whose validity is missing or inconsistent is refused here
+    (``fisheye.shared.subject_mask_seed_validity.refined_run_row_validity``,
+    which also follows ``upstream_component_provenance``, so an assembled run
+    whose validity was stripped is refused).
     """
-    attrs = mask.attrs
-    seed_derived = (
-        "seed_valid" in mask
-        or SEED_VALIDITY_ATTR in attrs
-        or str(attrs.get("source_subject_mask_method") or "").startswith(_SEED_METHOD_PREFIX)
-        or str(attrs.get("method") or "").startswith(_SEED_METHOD_PREFIX)
-    )
-    if not seed_derived:
-        target_valid = np.ones((n, len(labels)), bool)
-        if "target_valid_channels" in mask:
-            target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
-            if target_valid.shape != (n, len(labels)):
-                raise ValueError("Partially supervised mask rows are not accepted")
-            if not target_valid.all() and not keep_partial:
-                raise ValueError(
-                    "Partially supervised mask rows are not accepted" + _PARTIAL_HINT
-                )
-        return target_valid, None
-    record = attrs.get(SEED_VALIDITY_ATTR)
-    if (
-        not isinstance(record, dict)
-        or record.get("schema") != SEED_VALIDITY_SCHEMA
-        or list(record.get("components") or []) != list(labels)
-        or "seed_valid" not in mask
-        or "edit_applied" not in mask
-    ):
+    try:
+        valid = refined_run_row_validity(mask, None, list(labels))
+    except SeedValidityError as exc:
         raise ValueError(
             "The mask run was made from a mask seed but carries no valid seed "
-            "validity, so its empty seed rows cannot be told from reviewed ones"
-        )
-    seed_valid = np.asarray(mask["seed_valid"][:], dtype=bool)
-    edited = np.asarray(mask["edit_applied"][:], dtype=bool)
-    if seed_valid.shape != (n, len(labels)) or edited.shape != (n, len(labels)):
+            f"validity, so its empty seed rows cannot be told from reviewed ones ({exc})"
+        ) from exc
+    if valid is not None and valid.shape != (n, len(labels)):
         raise ValueError("Seed validity and edit arrays do not match the mask rows")
-    if record.get("seed_valid_sha256") != _bool_matrix_sha256(seed_valid):
-        raise ValueError("seed_valid changed after the editable mask run was made")
-    supervised = seed_valid | edited
-    if not supervised.all() and not keep_partial:
+    return valid
+
+
+def _refuse_incomplete_supervision(supervised, labels):
+    """Step 2: refuse a seeded run that leaves any row unsupervised."""
+    if not supervised.all():
         missing = {
             str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c])][:10]
             for c in range(len(labels))
@@ -220,6 +199,35 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
             "left empty by the model and nobody drew and applied them "
             f"(component: first rows) {missing}" + _PARTIAL_HINT
         )
+
+
+def _mask_supervision(mask, labels, n, *, keep_partial=False):
+    """Per-row, per-channel supervision of the mask snapshot, and its record.
+
+    A run without seed validity keeps today's rule: ``target_valid_channels``
+    when present, else every row supervised, with no record. A run made from
+    a promptable mask seed is supervised where ``seed_valid | edit_applied``
+    (the shared rule of ``fisheye.shared.subject_mask_seed_validity``); one
+    that came from a seed but carries no valid validity is refused. With
+    ``keep_partial`` an incompletely supervised run is returned, not refused.
+    """
+    supervised = _seed_supervision_validity(mask, labels, n)
+    if supervised is None:
+        target_valid = np.ones((n, len(labels)), bool)
+        if "target_valid_channels" in mask:
+            target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
+            if target_valid.shape != (n, len(labels)):
+                raise ValueError("Partially supervised mask rows are not accepted")
+            if not target_valid.all() and not keep_partial:
+                raise ValueError(
+                    "Partially supervised mask rows are not accepted" + _PARTIAL_HINT
+                )
+        return target_valid, None
+    if not keep_partial:
+        _refuse_incomplete_supervision(supervised, labels)
+    record = mask.attrs.get(SEED_VALIDITY_ATTR)
+    seed_valid = np.asarray(mask["seed_valid"][:], dtype=bool)
+    edited = np.asarray(mask["edit_applied"][:], dtype=bool)
     return supervised, {
         "rule": SEED_SUPERVISION_RULE,
         "seed_validity": dict(record),

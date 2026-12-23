@@ -33,6 +33,14 @@ skeleton, so a review in a training zarr records the review and sets no
 selector (``review_selects_recording_run``). Analysis zarrs keep their single
 selected run.
 
+Mask re-approval
+----------------
+
+An approved mask-derived tail version may carry a ``mask_reapproval`` record
+in its status (``write_keypoint_mask_reapproval``): rows approved again
+against corrected masks, each with its own reviewer and time. It is not a review state; any ordinary status write
+drops it.
+
 Crop anchoring
 --------------
 
@@ -46,6 +54,7 @@ or a point count instead.
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +104,176 @@ def write_keypoint_review_status(
     stored = dict(payload)
     attrs[KEYPOINT_REVIEW_STATUS_ATTR] = stored
     return stored
+
+
+# Mask re-approval
+# ----------------
+#
+# A mask-derived tail version whose masks were corrected in some rows may keep
+# its labels when a reviewer approves those rows again against the corrected
+# masks. The record of that lives under ``MASK_REAPPROVAL_KEY`` inside the
+# approved status. Ordinary status writes rebuild the status from scratch and
+# so drop it: any later review-state change withdraws the re-approval.
+# ``fisheye.training.mask_derivation_currency`` owns the digests in the record
+# and decides what export accepts; this module owns the record's shape and is
+# its only writer.
+
+MASK_REAPPROVAL_KEY = "mask_reapproval"
+MASK_REAPPROVAL_SCHEMA_ID = "palette.keypoint_review.mask_reapproval"
+MASK_REAPPROVAL_SCHEMA_VERSION = 1
+_MASK_REAPPROVAL_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "digest_rule",
+        "head_source",
+        "channels",
+        "sealed_mask_run",
+        "rows",
+    }
+)
+# Each row names who re-approved it and when: rows carried from an earlier
+# re-approval keep their own reviewer, so no one is credited with another's rows.
+_MASK_REAPPROVAL_ROW_FIELDS = frozenset(
+    {"roi_idx", "runs", "reapproved_by", "reapproved_at_utc"}
+)
+_SEALED_MASK_PARENT = "subject_mask_runs/"
+_HEX = frozenset("0123456789abcdef")
+
+
+def _nonempty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+
+
+def _utc_iso_time(value: object) -> bool:
+    try:
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return False
+    return parsed is not None and parsed.utcoffset() == timedelta(0)
+
+
+def _mask_reapproval_row_problems(index: int, row: object) -> list[str]:
+    if not isinstance(row, Mapping):
+        return [f"rows[{index}] is not a mapping"]
+    problems = []
+    if set(map(str, row)) != _MASK_REAPPROVAL_ROW_FIELDS:
+        problems.append(
+            f"rows[{index}] fields {sorted(map(str, row))} are not "
+            f"{sorted(_MASK_REAPPROVAL_ROW_FIELDS)}"
+        )
+    roi = row.get("roi_idx")
+    if isinstance(roi, bool) or not isinstance(roi, int) or roi < 0:
+        problems.append(f"rows[{index}].roi_idx {roi!r} is not a row index")
+    runs = row.get("runs")
+    if not isinstance(runs, Mapping) or not runs:
+        problems.append(f"rows[{index}].runs is not a non-empty mapping")
+    elif not all(_nonempty_text(k) and _sha256_hex(v) for k, v in runs.items()):
+        problems.append(f"rows[{index}].runs must map run paths to sha256 hex digests")
+    if not _nonempty_text(row.get("reapproved_by")):
+        problems.append(f"rows[{index}].reapproved_by is not a non-empty string")
+    stamp = row.get("reapproved_at_utc")
+    if not _utc_iso_time(stamp):
+        problems.append(f"rows[{index}].reapproved_at_utc {stamp!r} is not an ISO time in UTC")
+    return problems
+
+
+def mask_reapproval_record_problems(record: object) -> tuple[str, ...]:
+    """Why ``record`` is not a well-formed mask re-approval; empty when it is.
+
+    Checks the shape of schema version 1 only: an unknown schema id or version
+    is a problem. Whether the digest rule is known and the digests still match
+    is decided by ``fisheye.training.mask_derivation_currency``.
+    """
+
+    if not isinstance(record, Mapping):
+        return (f"the record is a {type(record).__name__}, not a mapping",)
+    problems: list[str] = []
+    fields = set(map(str, record))
+    if fields != _MASK_REAPPROVAL_FIELDS:
+        missing = sorted(_MASK_REAPPROVAL_FIELDS - fields)
+        extra = sorted(fields - _MASK_REAPPROVAL_FIELDS)
+        problems.append(f"fields differ (missing {missing}, unexpected {extra})")
+    if record.get("schema_id") != MASK_REAPPROVAL_SCHEMA_ID:
+        problems.append(f"unknown schema_id {record.get('schema_id')!r}")
+    version = record.get("schema_version")
+    if isinstance(version, bool) or version != MASK_REAPPROVAL_SCHEMA_VERSION:
+        problems.append(f"unknown schema_version {version!r}")
+    for name in ("digest_rule", "head_source"):
+        if not _nonempty_text(record.get(name)):
+            problems.append(f"{name} is not a non-empty string")
+    channels = record.get("channels")
+    if (
+        not isinstance(channels, (list, tuple))
+        or not channels
+        or not all(_nonempty_text(name) for name in channels)
+        or len(set(channels)) != len(channels)
+    ):
+        problems.append("channels is not a non-empty list of distinct names")
+    sealed = record.get("sealed_mask_run")
+    if not (
+        isinstance(sealed, str)
+        and sealed.startswith(_SEALED_MASK_PARENT)
+        and len(sealed) > len(_SEALED_MASK_PARENT)
+    ):
+        problems.append(
+            f"sealed_mask_run {sealed!r} is not a {_SEALED_MASK_PARENT}<run> path"
+        )
+    rows = record.get("rows")
+    if not isinstance(rows, (list, tuple)) or not rows:
+        problems.append("rows is not a non-empty list")
+    else:
+        for index, row in enumerate(rows):
+            problems.extend(_mask_reapproval_row_problems(index, row))
+        indices = [repr(row.get("roi_idx")) for row in rows if isinstance(row, Mapping)]
+        if len(set(indices)) != len(indices):
+            problems.append("rows lists a roi_idx more than once")
+    return tuple(problems)
+
+
+def write_keypoint_mask_reapproval(
+    attrs: MutableMapping[str, Any], record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Add a mask re-approval ``record`` to an approved run's review status.
+
+    Refuses unless the current state is ``approved`` (a re-approval keeps an
+    approval; it does not create one) and the record is well formed. Every
+    existing status field is kept unchanged; ``MASK_REAPPROVAL_KEY`` is set,
+    replacing an earlier record. Returns the stored status.
+    """
+
+    status = attrs.get(KEYPOINT_REVIEW_STATUS_ATTR)
+    state = status.get("state") if isinstance(status, Mapping) else None
+    if state != APPROVED:
+        raise KeypointReviewStateError(
+            "A mask re-approval keeps an existing approval; the run's review state "
+            f"is {state!r}, not {APPROVED!r}."
+        )
+    problems = mask_reapproval_record_problems(record)
+    if problems:
+        raise KeypointReviewStateError(
+            "Malformed mask re-approval record: " + "; ".join(problems) + "."
+        )
+    stored_record = {
+        **dict(record),
+        "channels": [str(name) for name in record["channels"]],
+        "rows": [
+            {
+                "roi_idx": int(row["roi_idx"]),
+                "runs": {str(k): str(v) for k, v in row["runs"].items()},
+                "reapproved_by": str(row["reapproved_by"]),
+                "reapproved_at_utc": str(row["reapproved_at_utc"]),
+            }
+            for row in record["rows"]
+        ],
+    }
+    return write_keypoint_review_status(
+        attrs, {**dict(status), MASK_REAPPROVAL_KEY: stored_record}
+    )
 
 
 ANCHORED = "anchored"

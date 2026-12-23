@@ -124,25 +124,22 @@ def write_seed_run(store, crop_run, *, empty=()):
 
 
 def write_editable_run(store, seed_valid):
-    """The editable run: main's ``prepare_refined_subject_run`` plus #631's ``seed_valid``."""
+    """The editable run made by the real ``prepare_refined_subject_run``.
+
+    Since the merge with #631, ``prepare_refined_subject_run`` itself carries
+    the seed's ``seed_valid`` and the ``seed_validity`` record (before, this
+    test added them by hand in the same form).
+    """
     root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
     _source, refined = review_mod.prepare_refined_subject_run(
         root, subject_run=SEED_RUN, refined_run=EDIT_RUN
     )
     group = refined.group
-    # What #631's _create_refined_subject_run_from_component_seeds adds.
-    group.create_array("seed_valid", data=np.asarray(seed_valid, dtype=bool), overwrite=False)
-    group.attrs["seed_validity"] = {
-        "schema": "palette.refined_subject_mask_seed_validity.v1",
-        "array": "seed_valid",
-        "components": list(SEED_LABELS),
-        "source_stage": "subject_mask_runs",
-        "source_run": SEED_RUN,
-        "source_method": SEED_METHOD,
-        "source_seed_payload_sha256": "0" * 64,
-        "seed_valid_sha256": _bool_digest(seed_valid),
-        "export_rule": "supervised_where_seed_valid_or_edit_applied",
-    }
+    np.testing.assert_array_equal(np.asarray(group["seed_valid"][:]), np.asarray(seed_valid, dtype=bool))
+    record = dict(group.attrs["seed_validity"])
+    assert record["schema"] == "palette.refined_subject_mask_seed_validity.v1"
+    assert record["components"] == list(SEED_LABELS)
+    assert record["seed_valid_sha256"] == _bool_digest(seed_valid)
     return group
 
 

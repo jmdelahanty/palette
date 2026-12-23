@@ -131,6 +131,9 @@ def parse_training_config(raw: Mapping[str, Any]) -> TrainingFlowConfig:
             raise FlowConfigError(f"{name} must be under durable_root {config.durable_root}")
     if not config.lsf.gpu:
         raise FlowConfigError("training needs lsf.gpu (for example 'num=1')")
+    if config.lsf.backend != "bsub":
+        # The training job runs inside the pinned image, and csub has no Apptainer.
+        raise FlowConfigError("training runs on lsf.backend 'bsub' only")
     return config
 
 
@@ -613,7 +616,7 @@ def container_for(plan: Mapping[str, Any]) -> ContainerSpec:
 
 
 def train(config: TrainingFlowConfig, plan_id: str, *, run=None) -> int:
-    from fisheye.flow.lsf import BjobsCache, build_ssh_bjobs_runner, run_attempt
+    from fisheye.flow.lsf import run_attempt, scheduler_cache
 
     plan_dir = config.plan_dir(plan_id)
     plan_path = plan_dir / "plan.json"
@@ -621,8 +624,7 @@ def train(config: TrainingFlowConfig, plan_id: str, *, run=None) -> int:
     sentinel = plan_dir / "train.done.json"
     if sentinel.exists():
         return 0
-    cache = BjobsCache(config.lsf_state_dir, min_interval_s=config.lsf.bjobs_min_interval_s,
-                       query=build_ssh_bjobs_runner(config.lsf.submit_host))
+    cache = scheduler_cache(config.lsf_state_dir, config.lsf)
     result = (run or run_attempt)(
         plan_dir / "train",
         job_name=f"palette-train-{plan_id[:12]}",

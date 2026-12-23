@@ -205,6 +205,133 @@ def training_store_crop_run(values: Mapping[str, str]) -> str:
 
 
 # --------------------------------------------------------------------------
+# the mask-seed chain (docs/design/2026-12-20-sam3-mask-seeds)
+
+
+def promptable_mask_seed_intermediate(values: Mapping[str, str]) -> str:
+    """The ``infer`` step's job intermediate belongs to the sealed crop run.
+
+    Row count and every ``source_row_signature`` row equal the crop run's; the
+    file's own payload digest holds. Returns the file's sha256.
+    """
+
+    from fisheye.segmentation.promptable_mask_seed_intermediate import (
+        SeedIntermediateError,
+        check_seed_intermediate_against_crop_run,
+        read_seed_intermediate,
+    )
+
+    store = _store(values)
+    crop_run = values["crop_run"]
+    if not (store / "crop_runs" / crop_run / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"crop run is absent: {store / 'crop_runs' / crop_run}")
+    path = Path(values["seed_intermediate"])
+    if not path.is_file():
+        raise ProbeNotSatisfied(f"seed intermediate is absent: {path}")
+    try:
+        intermediate = read_seed_intermediate(path)
+        if str(intermediate.header["store_path"]) != str(store):
+            raise SeedIntermediateError(
+                f"intermediate was made from store {intermediate.header['store_path']!r}, "
+                f"not {str(store)!r}"
+            )
+        check_seed_intermediate_against_crop_run(
+            intermediate, _open(store)["crop_runs"][crop_run], crop_run=crop_run
+        )
+    except (SeedIntermediateError, KeyError, OSError) as exc:
+        raise ProbeNotSatisfied(f"not the sealed crop run's seed intermediate: {exc}") from exc
+    return intermediate.file_sha256
+
+
+def subject_mask_seed_run(values: Mapping[str, str]) -> str:
+    """The ``seed`` step's ``subject_mask_runs/<run>`` is valid and bound to the sealed model."""
+
+    from fisheye.segmentation.subject_mask_seed_validation import (
+        SubjectMaskSeedValidationError,
+        validate_subject_mask_seed_run,
+    )
+
+    store = _store(values)
+    run_path = store / "subject_mask_runs" / values["seed_run"]
+    if not (run_path / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"seed run is absent: {run_path}")
+    try:
+        return validate_subject_mask_seed_run(
+            store,
+            run=values["seed_run"],
+            crop_run=values["crop_run"],
+            model_run_id=values["model_run_id"],
+            weights_sha256=values["model_weights_sha256"],
+            model_status_at_seal=values["model_status_at_seal"],
+            score_threshold=float(values["score_threshold"]),
+            part_outside_body_max_fraction=float(values["part_outside_body_max_fraction"]),
+            base_weights_sha256=values["model_base_weights_sha256"],
+            environment_identity_sha256=values["sam3_identity_sha256"],
+            prompt_recipe_id=values["prompt_recipe_id"],
+            intermediate_path=values["seed_intermediate"],
+        )
+    except (SubjectMaskSeedValidationError, ValueError) as exc:
+        raise ProbeNotSatisfied(f"not a valid seed run: {exc}") from exc
+
+
+def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
+    """The ``editable_run`` step's run passes the refined contract and carries its seed's validity.
+
+    Calls ``validate_refined_subject_mask_contract`` and
+    ``check_editable_run_seed_validity``, and requires the run to name the
+    sealed seed run as its source.
+    """
+
+    from fisheye.shared.subject_mask_seed_validity import (
+        SeedValidityError,
+        check_editable_run_seed_validity,
+    )
+    from fisheye.utils.validate_refined_subject_mask_contract import (
+        validate_refined_subject_mask_contract,
+    )
+
+    store = _store(values)
+    run, seed_run = values["editable_run"], values["seed_run"]
+    run_path = store / "refined_subject_masks_runs" / run
+    if not (run_path / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"editable run is absent: {run_path}")
+    report = validate_refined_subject_mask_contract(store, run_name=run)
+    if not report.get("valid") or report.get("run_name") != run:
+        errors = [str(issue.get("message")) for issue in report.get("errors") or []]
+        raise ProbeNotSatisfied("; ".join(errors) or f"editable run {run!r} is not valid")
+    from fisheye.segmentation.subject_mask_seed_validation import (
+        SubjectMaskSeedValidationError,
+        require_published_run_view,
+    )
+
+    try:
+        published_view = require_published_run_view(
+            store, stage="refined_subject_masks_runs", run_name=run
+        )
+    except SubjectMaskSeedValidationError as exc:
+        raise ProbeNotSatisfied(f"the editable run is not published: {exc}") from exc
+    root = _open(store)
+    source = root["refined_subject_masks_runs"][run].attrs.get("source_subject_mask_run")
+    if source != seed_run:
+        raise ProbeNotSatisfied(
+            f"the editable run was made from {source!r}, not the sealed seed run {seed_run!r}"
+        )
+    try:
+        carried = check_editable_run_seed_validity(root, editable_run=run, seed_run=seed_run)
+    except SeedValidityError as exc:
+        raise ProbeNotSatisfied(f"the editable run does not carry its seed's validity: {exc}") from exc
+    return _digest({
+        "run_name": run,
+        "seed_run": seed_run,
+        "mask_labels": report["mask_labels"],
+        "available_components": report["available_components"],
+        "warnings": report["warnings"],
+        "seed_validity": carried,
+        "published_view": published_view,
+    })
+
+
+# --------------------------------------------------------------------------
 # the recovered-training-store chain (workflows/chains/recovered_training_store.json)
 
 
@@ -421,6 +548,9 @@ VALIDATORS: dict[str, Probe] = {
     "sampled_training_detection_run": sampled_training_detection_run,
     "refined_detect_review_run": refined_detect_review_run,
     "training_store_crop_run": training_store_crop_run,
+    "promptable_mask_seed_intermediate": promptable_mask_seed_intermediate,
+    "subject_mask_seed_run": subject_mask_seed_run,
+    "refined_subject_mask_editable_run": refined_subject_mask_editable_run,
     "recovered_training_frame_base": recovered_training_frame_base,
     "recovered_boxes_run": recovered_boxes_run,
     "recovered_boxes_accepted": recovered_boxes_accepted,
