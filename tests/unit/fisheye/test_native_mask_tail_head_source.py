@@ -372,26 +372,57 @@ def test_tail_successor_publishers_refuse_a_mask_sourced_payload(mask_only_store
 
 
 @pytest.mark.parametrize("component", ["subject_body", "swim_bladder", "eye_left", "eye_right"])
-def test_browser_mask_apply_declines_a_successor_by_name(mask_only_store, both_store, scratch, component):
+def test_browser_mask_apply_declines_a_successor_by_name(mask_only_store, both_store, scratch, tmp_path, component):
+    from fisheye.labeling.assignment_store import LabelingStore
+    from fisheye.labeling.web_subject_mask_apply_state import (
+        TAIL_SUCCESSOR_EVENT,
+        tail_successor_offer,
+    )
+
     result = generate(mask_only_store, "m1", head_source="masks", apply=True, scratch=scratch)
     root = zarr.open_group(str(mask_only_store), mode="r", use_consolidated=False)
+    mask_run = result["paths"]["mask_edit"].split("/")[1]
+    store = LabelingStore(tmp_path / "review.sqlite")
+    store.assign_recording(recording_id="native", assignee_user="reviewer", assigned_by="reviewer")
+    store.upsert_task(
+        recording_id="native", task_id="mask-task", workflow_kind="subject_mask_component",
+        run_name=mask_run, component_name=component,
+        scope={"zarr_path": str(mask_only_store), "refined_run": mask_run},
+    )
     runtime = SimpleNamespace(
-        refined=SimpleNamespace(group=root[result["paths"]["mask_edit"]], run_name="unused"),
-        component_name=component,
+        refined=SimpleNamespace(group=root[result["paths"]["mask_edit"]], run_name=mask_run),
+        component_name=component, task_id="mask-task", recording_id="native", user="reviewer",
     )
     offer = refresh_training_tail_after_mask_apply(
-        store=None, runtime=runtime, apply_id="apply-1", expected_mask_revision=0
+        store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=0
     )
     assert offer["tail_refresh_status"] == "not_supported_mask_head_source"
     assert "--head-source masks" in offer["tail_refresh_detail"]
+    assert offer["tail_refresh_mask_revision"] == 0
+    # A retry of the same Apply reuses the one recorded refusal.
+    assert refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=0
+    ) == offer
+    events = store.list_events(task_id="mask-task", event_type=TAIL_SUCCESSOR_EVENT)
+    assert len(events) == 1 and events[0]["target"] == {"apply_id": "apply-1"}
+    assert tail_successor_offer(store, runtime) == offer
+    # A different recorded revision does not represent the current edit.
+    assert tail_successor_offer(store, runtime, expected_mask_revision=1) == {}
+    with pytest.raises(RuntimeError, match="different mask revision"):
+        tail_successor_offer(store, runtime, apply_id="apply-1", expected_mask_revision=1)
     # A keypoint-sourced payload is unaffected: eye Apply stays not applicable.
     kp = generate(both_store, "kp", keypoint_run="pose", apply=True, scratch=scratch)
     kp_root = zarr.open_group(str(both_store), mode="r", use_consolidated=False)
     runtime.refined.group = kp_root[kp["paths"]["mask_edit"]]
     if component.startswith("eye"):
         assert refresh_training_tail_after_mask_apply(
-            store=None, runtime=runtime, apply_id="apply-1", expected_mask_revision=0
+            store=store, runtime=runtime, apply_id="apply-2", expected_mask_revision=0
         ) == {"tail_refresh_status": "not_applicable"}
+    # A recorded refusal cannot be read against a keypoint-sourced mask run.
+    runtime.refined.run_name = mask_run
+    with pytest.raises(RuntimeError, match="conflicting source binding"):
+        tail_successor_offer(store, runtime, apply_id="apply-1", expected_mask_revision=0)
+    store.close()
 
 
 def test_tampered_head_source_is_refused_not_read_as_either(mask_only_store, scratch):
@@ -417,3 +448,116 @@ def test_lineage_readers_see_a_mask_sourced_payload_as_a_root_version(mask_only_
     assert read_family_lineage(root, KEYPOINT_FAMILY).parent[pose_run] is None
     assert read_family_lineage(root, MASK_FAMILY).parent[mask_run] is None
     assert newer_version_of(mask_only_store, pose_run) is None
+
+
+def _http(base, route, payload=None):
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        base + route,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Content-Type": "application/json"},
+        method="POST" if payload is not None else "GET",
+    )
+    try:
+        response = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        return response.status, json.loads(response.read())
+
+
+@pytest.mark.parametrize("component", ["subject_body", "eye_left"])
+def test_http_mask_apply_on_mask_sourced_payload_reports_the_refusal_after_reload(
+    mask_only_store, scratch, tmp_path, component
+):
+    from fisheye.labeling import web
+    from fisheye.labeling.assignment_store import LabelingStore
+    from tests.unit.fisheye.test_labeling_web_routes import _running_server
+
+    result = generate(mask_only_store, "m1", head_source="masks", apply=True, scratch=scratch)
+    mask_run = result["paths"]["mask_edit"].split("/")[1]
+    pose_run = result["paths"]["pose_edit"].split("/")[1]
+    store = LabelingStore(tmp_path / "review.sqlite")
+    store.assign_recording(recording_id="native", assignee_user="reviewer", assigned_by="reviewer")
+    store.upsert_labeling_user(user_id="reviewer", status="active")
+    store.upsert_task(
+        recording_id="native", task_id="pose-task", workflow_kind="keypoints",
+        run_name=pose_run, scope={"zarr_path": str(mask_only_store), "refined_run": pose_run},
+    )
+    store.upsert_task(
+        recording_id="native", task_id="mask-task", workflow_kind="subject_mask_component",
+        run_name=mask_run, component_name=component,
+        scope={"zarr_path": str(mask_only_store), "refined_run": mask_run},
+    )
+    session = store.create_session(task_id="mask-task", user="reviewer")
+    route = f"/api/sessions/{session.session_id}/subject-mask"
+    channel = NAMED_EYE_LABELS.index(component)
+    edit_path = mask_only_store / result["paths"]["mask_edit"]
+    changed = np.asarray(
+        zarr.open_group(str(edit_path), mode="r", use_consolidated=False)["masks_roi"][1, channel]
+    ).copy()
+    changed[0, 0] = 1
+    pose_before = np.asarray(_published(mask_only_store, result, "pose_edit")["keypoints_roi"][:])
+    try:
+        with _running_server(store, user="reviewer") as base:
+            status, nav = _http(base, route + "/nav", {"position": 1})
+            assert status == 200, nav
+            status, saved = _http(base, route + "/save", {
+                "mask": web._raw_array_payload(changed),
+                "target_token": nav["state"]["target_token"],
+            })
+            assert status == 200, saved
+            status, applied = _http(base, route + "/apply", {
+                "apply_id": "mask-apply", "target_token": saved["state"]["target_token"],
+            })
+            assert status == 200, applied
+            revision = applied["result"]["edit_revision_after"]
+            assert revision == applied["state"]["edit_revision"] == 1
+            for offer in (applied["result"], applied["state"]["tail_refresh"]):
+                assert offer["tail_refresh_status"] == "not_supported_mask_head_source"
+                assert "--head-source masks" in offer["tail_refresh_detail"]
+                assert offer["tail_refresh_mask_revision"] == revision
+            assert store.count_pending_session_checkpoint_apply_effects(task_id="mask-task") == 0
+            assert store.get_task("pose-task")["state"] == "pending"
+        # Reload: a fresh server and a fresh state read return the same notice.
+        with _running_server(store, user="reviewer") as base:
+            status, state = _http(base, route + "/state")
+            assert status == 200, state
+            assert state["state"]["edit_revision"] == revision
+            assert state["state"]["tail_refresh"] == {
+                key: applied["state"]["tail_refresh"][key]
+                for key in ("tail_refresh_status", "tail_refresh_detail", "tail_refresh_mask_revision")
+            }
+            status, row = _http(base, route + "/roi/status")
+            assert status == 200, row
+            status, replay = _http(base, route + "/apply", {
+                "apply_id": "mask-apply", "target_token": state["state"]["target_token"],
+            })
+            assert status == 200, replay
+            assert replay["result"]["tail_refresh_status"] == "not_supported_mask_head_source"
+    finally:
+        store.close()
+    current = zarr.open_group(str(mask_only_store), mode="r", use_consolidated=False)
+    np.testing.assert_array_equal(current[result["paths"]["mask_edit"]]["masks_roi"][1, channel], changed)
+    # The refused refresh leaves the keypoint version untouched (see report:
+    # nothing marks it stale) and publishes no successor.
+    np.testing.assert_array_equal(current[result["paths"]["pose_edit"]]["keypoints_roi"][:], pose_before)
+    assert sorted(current["refined_keypoints_runs"].group_keys()) == [pose_run]
+
+
+def test_editor_script_shows_the_refusal_notice_for_the_current_revision():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for the browser script regression"
+    repo = Path(__file__).resolve().parents[3]
+    run = subprocess.run(
+        [node, str(repo / "tests/unit/fisheye/test_subject_mask_tail_refusal_notice_ui.cjs")],
+        cwd=repo, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr

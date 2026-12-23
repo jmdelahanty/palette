@@ -26,6 +26,7 @@ from fisheye.shared.recovered_training_review_contract import (
     native_head_source,
 )
 from fisheye.labeling.web_subject_mask_apply_state import (
+    TAIL_REFRESH_MASK_HEAD_REFUSED,
     TAIL_SUCCESSOR_EVENT,
     tail_successor_event,
     tail_successor_offer,
@@ -54,12 +55,10 @@ def refresh_training_tail_after_mask_apply(
         # Any component, eyes included: the head points are mask centroids.
         # The mask edit itself stays applied; no successor is published, and
         # the training-layer publisher refuses one by the same name.
-        from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
-
-        return {
-            "tail_refresh_status": "not_supported_mask_head_source",
-            "tail_refresh_detail": MASK_HEAD_SOURCE_REFUSAL,
-        }
+        return _record_mask_head_refusal(
+            store, runtime, apply_id=apply_id,
+            expected_mask_revision=expected_mask_revision,
+        )
     if runtime.component_name not in {"subject_body", "swim_bladder"}:
         return {"tail_refresh_status": "not_applicable"}
     from fisheye.training.mask_tail_apply_refresh import (
@@ -217,6 +216,39 @@ def refresh_training_tail_after_mask_apply(
         source_task_id=runtime.task_id, user=runtime.user
     )
     return offer
+
+
+def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revision):
+    """Record (once per Apply) and return the refusal offer for the editor.
+
+    Recorded like a completed successor (same event type, keyed by Apply ID)
+    so ``tail_successor_offer`` returns it after a reload, with the same
+    post-Apply ``tail_refresh_mask_revision`` the successor path records.
+    """
+    from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
+
+    existing = tail_successor_event(
+        store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision
+    )
+    if existing is None:
+        store.record_event(
+            task_id=runtime.task_id,
+            recording_id=runtime.recording_id,
+            user=runtime.user,
+            event_type=TAIL_SUCCESSOR_EVENT,
+            target={"apply_id": str(apply_id)},
+            after={
+                "source_mask_run": f"refined_subject_masks_runs/{runtime.refined.run_name}",
+                "tail_refresh": {
+                    "tail_refresh_status": TAIL_REFRESH_MASK_HEAD_REFUSED,
+                    "tail_refresh_detail": MASK_HEAD_SOURCE_REFUSAL,
+                    "tail_refresh_mask_revision": int(expected_mask_revision),
+                },
+            },
+        )
+    return tail_successor_offer(
+        store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision
+    )
 
 
 def _replaced_tasks(store, runtime, *, archive: Path, pose_name: str):

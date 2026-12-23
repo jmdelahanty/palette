@@ -764,7 +764,9 @@ Both are dry runs unless `--apply` is given.
   Keypoint-sourced versions are written exactly as before, without these keys.
 - A mask Apply in the labeling web app does not refresh the tail of a
   mask-sourced version (`tail_refresh_status:
-  not_supported_mask_head_source`); the mask edits are still applied. Derive a
+  not_supported_mask_head_source`, shown in the mask editor as a notice and
+  recorded so it is still shown after a reload); the mask edits are still
+  applied. Nothing marks the existing keypoint version stale. Derive a
   new version from the corrected masks with `--head-source masks
   --refined-mask-run <mask edit run>`. Its head points are recomputed from the
   corrected masks. A version's corrected masks seed only a version with the
