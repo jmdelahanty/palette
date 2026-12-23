@@ -281,6 +281,95 @@ def test_a_job_that_leaves_no_evidence_is_recorded_lost_and_the_next_run_resubmi
     assert len(bsub_calls) == 2
 
 
+def _listings(tmp_path, clock, responses):
+    """A bjobs stand-in that answers each refresh with the next response (the last one repeats)."""
+
+    served = []
+
+    def query():
+        served.append(responses[min(len(served), len(responses) - 1)])
+        return _completed(**served[-1])
+
+    return BjobsCache(tmp_path / "lsf", min_interval_s=300, query=query, clock=clock), served
+
+
+def test_a_listing_cut_short_that_omits_a_live_job_records_nothing(tmp_path, config):
+    # ssh dropped part-way: exit 255 with some rows printed, and ours is not among them.
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache, served = _listings(tmp_path, clock, [{"returncode": 255, "stdout": "9999 RUN\n"}])
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "job may still run" in result.reason and len(served) > 10
+    assert cache.read()["ok"] is True and cache.read()["jobs_complete"] is False
+    assert read_lost(attempt) is None and attachable(attempt)
+
+
+def test_an_ended_state_in_a_listing_cut_short_still_counts(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache, _ = _listings(tmp_path, clock, [{"returncode": 255, "stdout": "4242 EXIT\n"}])
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "LSF reports EXIT" in result.reason and read_lost(attempt)["lsf_state"] == "EXIT"
+
+
+def test_one_listing_without_the_job_then_one_with_it_records_nothing(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache, served = _listings(tmp_path, clock, [
+        {"stdout": "4242 PEND\n"}, {"stdout": "4242 PEND\n"},
+        {"stdout": "9999 RUN\n"},  # complete, more than an interval after submission, job absent
+        {"stdout": "4242 PEND\n"},
+    ])
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "job may still run" in result.reason
+    assert {"stdout": "9999 RUN\n"} in served
+    assert read_lost(attempt) is None and attachable(attempt)
+
+
+def test_two_separate_complete_listings_without_the_job_record_the_loss(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache, served = _listings(tmp_path, clock, [
+        {"stdout": "4242 PEND\n"}, {"stdout": "4242 PEND\n"},
+        {"stdout": "9999 RUN\n"},
+        {"returncode": 255, "stdout": "9999 RUN\n"},  # cut short: not a second look
+        {"stdout": "9999 RUN\n"},
+    ])
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "no longer knows the job" in result.reason and len(served) == 5
+    lost = read_lost(attempt)
+    assert lost["lsf_state"] is None and lost["jobs_fetched_at"] == cache.read()["jobs_fetched_at"]
+
+
+def test_an_attempt_past_the_time_limit_that_lsf_forgot_is_found_on_one_reattach(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    clock.sleep(config.lsf.max_wait_s + 3600)
+    cache, served = _listings(tmp_path, clock, [{"stdout": "9999 RUN\n"}])
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "no longer knows the job" in result.reason and len(served) == 2
+    assert not attachable(attempt)
+
+
+def test_waiting_for_a_second_listing_past_the_time_limit_is_bounded(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    clock.sleep(config.lsf.max_wait_s + 3600)
+    started = clock()
+    cache, _ = _listings(tmp_path, clock, [
+        {"stdout": "9999 RUN\n"}, {"returncode": 255, "stderr": "LSF is down"}])
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "job may still run" in result.reason
+    assert clock() - started <= 2 * 300 + 2 * config.lsf.poll_s
+    assert read_lost(attempt) is None and attachable(attempt)
+
+
 def test_the_time_limit_is_not_a_loss_and_the_attempt_stays_attachable(tmp_path, config):
     clock = Clock()
     attempt = tmp_path / "attempt-1"

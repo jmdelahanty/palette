@@ -17,7 +17,9 @@ A job can also die and leave nothing on NFS (killed while pending, or its
 output never written). The scheduler listing is then the only evidence, and
 the listing forgets a job after a while, so ``wait`` writes what it saw to
 ``lost.json`` in the attempt folder. A lost attempt is over: it is never
-attached to again, and the next run starts a new numbered attempt.
+attached to again, and the next run starts a new numbered attempt. Because a
+second job follows, absence from the listing counts only when two separate
+complete listings (exit 0) both lack the job; an ended state counts at once.
 
 A step may run inside the Palette cluster image (``ContainerSpec``): the job
 hashes the ``.sif`` on the node, records the digest beside the attempt, and
@@ -146,8 +148,12 @@ class BjobsCache:
                 ok = completed.returncode == 0 or bool(parse_bjobs(completed.stdout))
                 error = None if ok else (completed.stderr or "").strip()[-500:]
                 jobs = parse_bjobs(completed.stdout) if ok else {}
+                # A listing that came with a non-zero exit may be cut short (ssh
+                # dropped part-way). The rows it has are real; a job it lacks
+                # proves nothing.
+                complete = completed.returncode == 0
             except (OSError, subprocess.SubprocessError) as exc:
-                ok, error, jobs = False, str(exc), {}
+                ok, error, jobs, complete = False, str(exc), {}, False
             # A failed query still consumes the interval: never retry-spam.
             document = {
                 "fetched_at": attempted_at,
@@ -155,6 +161,7 @@ class BjobsCache:
                 "error": error,
                 "jobs": jobs if ok else (cached or {}).get("jobs", {}),
                 "jobs_fetched_at": attempted_at if ok else (cached or {}).get("jobs_fetched_at"),
+                "jobs_complete": complete if ok else bool((cached or {}).get("jobs_complete")),
             }
             write_json_atomic(self.path, document)
             return document
@@ -420,6 +427,10 @@ def wait(
     job_id = str(submission["job_id"])
     submitted_at = float(submission["submitted_at"])
     ended_seen_at: float | None = None
+    # The first complete listing that lacked the job: its ``jobs_fetched_at``,
+    # and when this wait saw it.
+    missing_listing_at: float | None = None
+    missing_seen_at: float | None = None
     while True:
         code, document = read_exit(attempt_dir)
         if code is not None:
@@ -446,18 +457,35 @@ def wait(
                     return _record_lost(
                         attempt_dir, job_id=job_id, lsf_state=state, snapshot=snapshot, now=now,
                         reason=f"LSF reports {state} but no exit record appeared")
+            elif state is not None:
+                missing_listing_at = missing_seen_at = None
             elif (
-                state is None
+                (snapshot or {}).get("jobs_complete") is True
                 and isinstance(jobs_at, (int, float))
                 and jobs_at - submitted_at > settings.bjobs_min_interval_s
             ):
-                return _record_lost(
-                    attempt_dir, job_id=job_id, lsf_state=None, snapshot=snapshot, now=now,
-                    reason="LSF no longer knows the job and it left no evidence")
+                # Absence is weaker evidence than an ended state, and a loss
+                # leads to a second job: it takes two separate complete
+                # listings, with the job in neither.
+                if missing_listing_at is None:
+                    missing_listing_at, missing_seen_at = jobs_at, now
+                elif jobs_at > missing_listing_at:
+                    return _record_lost(
+                        attempt_dir, job_id=job_id, lsf_state=None, snapshot=snapshot, now=now,
+                        reason="LSF no longer knows the job and it left no evidence")
+            # Waiting for the second listing is bounded: two refresh intervals
+            # cover one failed query.
+            if missing_seen_at is not None and (
+                now - missing_seen_at <= 2 * settings.bjobs_min_interval_s + settings.poll_s
+            ):
+                in_grace = True
+        else:
+            missing_listing_at = missing_seen_at = None
         # The time limit is not a loss: the job may still run, so nothing is
         # recorded and a later run attaches again. It comes after the scheduler
-        # check, and never cuts the grace poll short, so that an attempt that is
-        # past the limit and dead is still found and recorded.
+        # check, and never cuts short the grace poll or the wait for a second
+        # listing, so that an attempt that is past the limit and dead is still
+        # found and recorded.
         if not in_grace and now - submitted_at > settings.max_wait_s:
             return AttemptResult(attempt_dir, job_id, EXIT_LOST, None,
                                  f"stopped waiting after {settings.max_wait_s}s (job may still run)")
