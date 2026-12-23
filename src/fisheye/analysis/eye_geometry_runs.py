@@ -163,6 +163,7 @@ from ..shared.atomic_run_publisher import (
 from ..shared.eye_geometry_pixel_source import (
     DEFAULT_MAX_BLOCK_ROWS,
     PIXELS_UNAVAILABLE_POLICY,
+    EyeGeometryPixelReader,
     EyeGeometryPixelReaderProvider,
     EyeGeometryPixelVerificationError,
     eye_geometry_pixel_reader_provider_factory,
@@ -1054,7 +1055,8 @@ def write_eye_geometry_run(
     provider the caller actually used and is sealed in the scientific
     identity; :func:`apply_eye_geometry_run` builds it from how it obtained
     the provider.  A ``verified_pixel_reader`` record is refused unless
-    ``pixel_provider`` is an ``EyeGeometryPixelReaderProvider``.
+    ``pixel_provider`` is exactly an ``EyeGeometryPixelReaderProvider`` (not a
+    subclass) whose ``reader`` is exactly an ``EyeGeometryPixelReader``.
     ``workers > 1`` needs a filesystem source archive.  With a provider that
     offers ``scope_worker_spec`` (the verified pixel reader) and more than one
     digest scope, ``workers > 1`` reads each digest scope in its own worker
@@ -1088,11 +1090,15 @@ def write_eye_geometry_run(
         raise EyeGeometryProducerError(f"pixel_provider_record refused: {exc}") from exc
     if not isinstance(pixel_provider_record, Mapping) or dict(pixel_provider_record) != provider_record:
         raise EyeGeometryProducerError("pixel_provider_record must be exactly {'kind', 'factory'}.")
-    if provider_record["kind"] == PIXEL_PROVIDER_KIND_VERIFIED_READER and not isinstance(
-        provider, EyeGeometryPixelReaderProvider
+    # Exact types, not isinstance: a subclass, or the real provider wrapped
+    # around another reader, is not the verified pixel reader.
+    if provider_record["kind"] == PIXEL_PROVIDER_KIND_VERIFIED_READER and (
+        type(provider) is not EyeGeometryPixelReaderProvider
+        or type(getattr(provider, "reader", None)) is not EyeGeometryPixelReader
     ):
         raise EyeGeometryProducerError(
-            "A verified_pixel_reader record needs the verified pixel reader provider."
+            "A verified_pixel_reader record needs the verified pixel reader provider "
+            "(exactly EyeGeometryPixelReaderProvider over an EyeGeometryPixelReader)."
         )
     _require_standalone_output(source, output_root)
     _require_new_run(output_root, run_name)
