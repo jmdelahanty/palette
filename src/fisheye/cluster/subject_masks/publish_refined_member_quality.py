@@ -3,8 +3,9 @@
 An existing recording's analysis Zarr already holds published refined
 subject-mask members.  This driver computes a mask-quality run for exactly one
 of them, named by the operator, under a named registered quality recipe.  It
-re-finalizes nothing and never writes into the recording: the recording is
-opened read-only, and the run is written by the existing inline publisher
+re-finalizes nothing, and computing a run never writes into the recording
+(only ``import --apply`` does, below): the recording is opened read-only, and
+the run is written by the existing inline publisher
 (:func:`publish_selector_ineligible_subject_mask_quality_snapshot`) as a sealed,
 manifest-validated, selector-ineligible standalone store below an explicit
 output root that must pass the existing shadow-destination guard::
@@ -30,7 +31,24 @@ Verbs:
     Opens the sealed run read-only, validates it with the existing quality
     publication validator against the refined member's manifest in the
     recording, checks its producing-code binding, and reports the same
-    summary counts.
+    summary counts.  Without ``--output-root`` it validates the run imported
+    into the recording (``subject_mask_quality_runs/<output-run>``) through
+    the recording's consolidated metadata.
+``import``
+    Read-only by default: runs ``validate`` on the standalone run and refuses
+    a run name already present in the recording (on disk, in direct or in
+    consolidated metadata), then reports what ``--apply`` would write.  With
+    ``--apply`` it publishes the run group (only) into the recording as the
+    named, selector-ineligible candidate
+    ``subject_mask_quality_runs/<output-run>`` through the shared atomic run
+    publisher (recording publication lock, SHA-256-verified hidden copy,
+    atomic rename), consolidates the recording root as the final visibility
+    step and validates the run in place in both metadata views.  The
+    standalone store's root and family labels are not copied; no selector,
+    ``latest``, ``authoritative_run``, root ``subject_mask_authority`` or
+    bundle is created or changed.  A failure before the rename leaves the
+    recording unchanged and may be retried; a failure after it leaves a
+    failed, selector-ineligible tombstone at the name, which is then spent.
 
 Every run records its producing code and environment as the run group's
 ``run_provenance`` attribute (``palette.run_provenance.v1``: commit, dirty
@@ -51,6 +69,7 @@ raw-bound publication path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -65,6 +84,12 @@ import numpy as np
 import zarr
 
 from fisheye.shared import system_metadata
+from fisheye.shared.atomic_run_publisher import (
+    ATOMIC_PUBLICATION_OWNER_ATTR,
+    AtomicRunPublishSpec,
+    atomic_publish_run_group,
+    tree_inventory,
+)
 from fisheye.shared.run_provenance import (
     RUN_PROVENANCE_ATTR,
     build_writer_run_provenance,
@@ -75,6 +100,9 @@ from fisheye.shared.subject_mask_worker_pool import (
     cap_subject_mask_driver_opencv_threads,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.metadata_equivalence import (
+    validate_direct_consolidated_subtree,
+)
 from fisheye.shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
     validate_persisted_subject_mask_core_publication,
@@ -113,16 +141,28 @@ from fisheye.shared.zarr.subject_mask_schema import (
     SubjectMaskComponentRegistry,
     SubjectMaskDimensions,
 )
+from fisheye.shared.zarr_helpers import (
+    archive_metadata_publication_lock,
+    archive_metadata_publication_lock_path,
+    consolidate_metadata_capture_expected_warnings,
+)
+from fisheye.shared.zarr_io import open_zarr_root
 from fisheye.shared.zarr_run_completion import (
+    COMPLETION_EPOCH_ATTR,
+    COMPLETION_EPOCH_STRICT,
+    PALETTE_STORE_EPOCH_ATTR,
     RUN_COMPLETION_CONTRACT,
     RUN_COMPLETION_CONTRACT_ATTR,
     RUN_COMPLETION_STATUS_ATTR,
     RUN_STATUS_COMPLETE,
+    require_runs_parent,
 )
 
 REPORT_SCHEMA_ID = "palette.subject_mask_quality.refined_member_driver_report"
 REPORT_SCHEMA_VERSION = 1
 CREATED_BY = "publish_refined_member_quality"
+IMPORT_PUBLISH_SCHEMA_ID = "palette.subject_mask_quality.refined_member_import.v1"
+_IMPORT_LOCK_SUFFIX = "subject-mask-quality-import"
 # Bound on each git call that reads the producing-code identity. The default
 # 2 s is too short for a first ``git status`` on a cold /groups worktree
 # (measured 2.0-2.3 s), and the driver refuses without a known identity.
@@ -896,13 +936,30 @@ class _PathOnlyPlans:
 
 
 def _sealed_quality_run_errors(
-    store: Path, run_name: str, *, source_manifest: Mapping[str, Any]
+    store: Path,
+    run_name: str,
+    *,
+    source_manifest: Mapping[str, Any],
+    use_consolidated: bool = False,
 ) -> tuple[tuple[str, ...], Any, Mapping[str, Any] | None]:
+    """Every reason the sealed run at ``store`` does not validate.
+
+    The metadata declarations always compare the run's direct ``zarr.json``
+    files with the store root's consolidated map.  ``use_consolidated``
+    selects how the run's attributes and arrays are opened: directly (the
+    default; a standalone store) or through the root's consolidated metadata
+    (a run published into a recording archive).
+    """
+
     run_path = store / QUALITY_FAMILY / run_name
     if not (run_path / "zarr.json").is_file():
         return (f"quality run is missing: {run_path}",), None, None
     try:
-        run = zarr.open_group(str(run_path), mode="r", use_consolidated=False)
+        if use_consolidated:
+            view = open_zarr_root(store, mode="r", use_consolidated=True)
+            run = view[f"{QUALITY_FAMILY}/{run_name}"]
+        else:
+            run = zarr.open_group(str(run_path), mode="r", use_consolidated=False)
         manifest = run.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
         if not isinstance(manifest, Mapping):
             return ("quality run_manifest is absent",), run, None
@@ -933,8 +990,12 @@ def _sealed_quality_run_errors(
             errors.append("quality run completion marker is not complete")
         if run.attrs.get("stage_selector_eligible") is not False:
             errors.append("quality run is selector eligible")
-        family = zarr.open_group(
-            str(store / QUALITY_FAMILY), mode="r", use_consolidated=False
+        family = (
+            view[QUALITY_FAMILY]
+            if use_consolidated
+            else zarr.open_group(
+                str(store / QUALITY_FAMILY), mode="r", use_consolidated=False
+            )
         )
         selected = [
             name for name in _SELECTOR_ATTRIBUTES if family.attrs.get(name) == run_name
@@ -1046,11 +1107,17 @@ def validate_refined_member_quality(
     analysis_zarr: Path,
     refined_run: str,
     output_run: str,
-    output_root: Path,
+    output_root: Path | None,
     quality_recipe: str | None = None,
     quality_recipe_version: int | None = None,
 ) -> dict[str, Any]:
-    """Validate a sealed run against the named member's manifest; read-only."""
+    """Validate a sealed run against the named member's manifest; read-only.
+
+    With ``output_root`` the standalone run ``<output_root>/<output_run>.zarr``
+    is validated (direct view).  With ``output_root=None`` the run imported
+    into the recording, ``subject_mask_quality_runs/<output_run>``, is
+    validated through the recording's consolidated metadata.
+    """
 
     started = time.perf_counter()
     refined_name = require_explicit_run_name(refined_run, role="Refined run")
@@ -1059,13 +1126,68 @@ def validate_refined_member_quality(
     _run, source_manifest, _dimensions, components = _open_refined_member(
         recording, refined_name
     )
-    store = Path(output_root).expanduser().resolve() / f"{output_name}.zarr"
+    in_recording = output_root is None
+    store = (
+        recording
+        if in_recording
+        else Path(output_root).expanduser().resolve() / f"{output_name}.zarr"
+    )
+    run, manifest, producer = _require_valid_quality_run(
+        store,
+        output_name,
+        refined_name=refined_name,
+        source_manifest=source_manifest,
+        quality_recipe=quality_recipe,
+        quality_recipe_version=quality_recipe_version,
+        use_consolidated=in_recording,
+    )
+    summary = summarize_quality_run(run, manifest, components.labels)
+    destination: dict[str, Any] = {
+        "output_root": (
+            None if in_recording else str(Path(output_root).expanduser().resolve())
+        ),
+        "store": str(store),
+        "run_name": output_name,
+        "run_path": f"{QUALITY_FAMILY}/{output_name}",
+        "selector_eligible": False,
+    }
+    if in_recording:
+        destination.update(in_recording=True, metadata_view="consolidated")
+    return _report(
+        "validate",
+        "valid",
+        recording=str(recording),
+        refined_run=refined_name,
+        refined_run_path=f"{REFINED_FAMILY}/{refined_name}",
+        destination=destination,
+        **_bindings_report(manifest),
+        producer=producer,
+        durations_seconds={"total": time.perf_counter() - started},
+        summary=summary,
+    )
+
+
+def _require_valid_quality_run(
+    store: Path,
+    run_name: str,
+    *,
+    refined_name: str,
+    source_manifest: Mapping[str, Any],
+    quality_recipe: str | None,
+    quality_recipe_version: int | None,
+    use_consolidated: bool = False,
+) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    """``validate``'s checks: sealed run, member binding, recipe, producer."""
+
     errors, run, manifest = _sealed_quality_run_errors(
-        store, output_name, source_manifest=source_manifest
+        store,
+        run_name,
+        source_manifest=source_manifest,
+        use_consolidated=use_consolidated,
     )
     if errors or manifest is None:
         raise _refuse(
-            f"Quality run {output_name!r} in {store} does not validate: "
+            f"Quality run {run_name!r} in {store} does not validate: "
             + "; ".join(errors)
         )
     source = manifest["payload"]["source_refined_subject_mask_snapshot"]
@@ -1084,24 +1206,556 @@ def validate_refined_member_quality(
                 f"version {recipe.profile_version}."
             )
     producer = quality_run_producer(run)
-    summary = summarize_quality_run(run, manifest, components.labels)
+    return run, dict(manifest), producer
+
+
+# ---------------------------------------------------------------------------
+# import: publish a validated standalone run into the recording archive
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ImportPaths:
+    recording: Path
+    standalone: Path
+    run_name: str
+    run_path: str
+    local_run: Path
+    target_run: Path
+
+
+def _import_paths(recording: Path, output_root: Path, output_run: str) -> _ImportPaths:
+    standalone = Path(output_root).expanduser().resolve() / f"{output_run}.zarr"
+    if _within(standalone, recording) or _within(recording, standalone):
+        raise _refuse(
+            "The standalone store and the recording must be distinct, non-nested "
+            f"stores: {standalone} and {recording}."
+        )
+    if not standalone.is_dir() or not (standalone / "zarr.json").is_file():
+        raise _refuse(f"Standalone store is not a Zarr v3 store: {standalone}")
+    run_path = f"{QUALITY_FAMILY}/{output_run}"
+    local_run = standalone / QUALITY_FAMILY / output_run
+    if not local_run.is_dir() or local_run.is_symlink():
+        raise _refuse(f"Standalone run {local_run} does not exist.")
+    links = [path for path in local_run.rglob("*") if path.is_symlink()]
+    if links:
+        raise _refuse(
+            f"Standalone run {local_run} contains symbolic links: {links[:3]}."
+        )
+    return _ImportPaths(
+        recording=recording,
+        standalone=standalone,
+        run_name=output_run,
+        run_path=run_path,
+        local_run=local_run,
+        target_run=recording / QUALITY_FAMILY / output_run,
+    )
+
+
+def _target_presence(paths: _ImportPaths) -> list[str]:
+    """Where the target run name is already present (disk, direct or consolidated)."""
+
+    found: list[str] = []
+    if paths.target_run.exists() or paths.target_run.is_symlink():
+        found.append(f"directory {paths.target_run}")
+    for consolidated in (False, True):
+        try:
+            root = open_zarr_root(
+                paths.recording, mode="r", use_consolidated=consolidated
+            )
+        except Exception:
+            if consolidated:
+                continue  # no consolidated metadata generation yet
+            raise
+        try:
+            node = root.get(paths.run_path)
+        except Exception:
+            node = None
+        if node is not None:
+            found.append("consolidated metadata" if consolidated else "direct metadata")
+    return found
+
+
+def _refuse_existing_target(paths: _ImportPaths) -> None:
+    present = _target_presence(paths)
+    if present:
+        raise _refuse(
+            f"{paths.run_path} already exists in {paths.recording} "
+            f"({', '.join(present)}); an import never replaces a run."
+        )
+
+
+def _file_digests(root: Path) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            digests[path.relative_to(root).as_posix()] = digest.hexdigest()
+    return digests
+
+
+def _copy_differences(copy: Path, standalone_digests: Mapping[str, str]) -> list[str]:
+    """How a copied run differs from the validated standalone bytes.
+
+    Every file must be byte-identical except the run group's own
+    ``zarr.json``, whose attributes may differ only by the publication owner
+    the atomic publisher stamps on the hidden copy (a transport attribute the
+    sealed manifest's metadata-declarations digest redacts).
+    """
+
+    observed = _file_digests(copy)
+    differences: list[str] = []
+    if set(observed) != set(standalone_digests):
+        mismatched = sorted(set(observed) ^ set(standalone_digests))
+        differences.append(f"file set differs: {mismatched[:5]}")
+    differences.extend(
+        f"{name} bytes differ"
+        for name in sorted(set(observed) & set(standalone_digests))
+        if name != "zarr.json" and observed[name] != standalone_digests[name]
+    )
+    return differences
+
+
+def _run_document_differences(copy: Path, standalone_run: Path) -> list[str]:
+    copied = json.loads((copy / "zarr.json").read_text("utf-8"))
+    original = json.loads((standalone_run / "zarr.json").read_text("utf-8"))
+    copied_attrs = dict(copied.pop("attributes", {}) or {})
+    original_attrs = dict(original.pop("attributes", {}) or {})
+    differences: list[str] = []
+    if copied != original:
+        differences.append("run group declaration differs outside its attributes")
+    owner = copied_attrs.pop(ATOMIC_PUBLICATION_OWNER_ATTR, None)
+    if ATOMIC_PUBLICATION_OWNER_ATTR in original_attrs:
+        differences.append(
+            f"standalone run already carries {ATOMIC_PUBLICATION_OWNER_ATTR!r}"
+        )
+    if not isinstance(owner, str) or not owner:
+        differences.append(f"copy lacks its {ATOMIC_PUBLICATION_OWNER_ATTR!r}")
+    if copied_attrs != original_attrs:
+        changed = sorted(
+            name
+            for name in set(copied_attrs) | set(original_attrs)
+            if copied_attrs.get(name) != original_attrs.get(name)
+        )
+        differences.append(f"run group attributes differ: {changed}")
+    return differences
+
+
+def _transport_only_copy_check(
+    copy: Path, standalone_run: Path, standalone_digests: Mapping[str, str] | None
+) -> dict[str, Any]:
+    if standalone_digests is None:
+        differences = ["the standalone run was not validated first"]
+    else:
+        differences = _copy_differences(copy, standalone_digests)
+        if not differences:
+            differences = _run_document_differences(copy, standalone_run)
+    return {
+        "valid": not differences,
+        "check": "byte_identical_to_validated_standalone_run_except_publication_owner",
+        "differences": differences,
+    }
+
+
+def _root_attributes(recording: Path) -> dict[str, Any]:
+    document = json.loads((recording / "zarr.json").read_text("utf-8"))
+    return json.loads(json.dumps(document.get("attributes") or {}))
+
+
+def _json_attrs(group: Any) -> dict[str, Any]:
+    return json.loads(json.dumps(dict(group.attrs), default=str))
+
+
+def _remove_created_empty_family(recording: Path, created: bool) -> bool:
+    """Undo the runs-parent group this import created, when nothing is in it."""
+
+    if not created:
+        return False
+    allowed_attrs = {COMPLETION_EPOCH_ATTR, PALETTE_STORE_EPOCH_ATTR}
+    directory = recording / QUALITY_FAMILY
+    with archive_metadata_publication_lock(recording):
+        if not directory.is_dir() or sorted(
+            path.name for path in directory.iterdir()
+        ) != ["zarr.json"]:
+            return False
+        try:
+            document = json.loads((directory / "zarr.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if document.get("node_type") != "group" or not set(
+            document.get("attributes") or {}
+        ) <= allowed_attrs:
+            return False
+        (directory / "zarr.json").unlink()
+        directory.rmdir()
+    return True
+
+
+def _import_inputs(
+    *,
+    analysis_zarr: Path,
+    refined_run: str,
+    output_run: str,
+    output_root: Path,
+) -> tuple[_ImportPaths, Mapping[str, Any], SubjectMaskComponentRegistry]:
+    refined_name = require_explicit_run_name(refined_run, role="Refined run")
+    output_name = require_explicit_run_name(output_run, role="Output run")
+    recording = _require_recording(analysis_zarr)
+    paths = _import_paths(recording, output_root, output_name)
+    _run, source_manifest, _dimensions, components = _open_refined_member(
+        recording, refined_name
+    )
+    return paths, source_manifest, components
+
+
+def _validate_standalone_for_import(
+    paths: _ImportPaths,
+    *,
+    refined_name: str,
+    source_manifest: Mapping[str, Any],
+    quality_recipe: str | None,
+    quality_recipe_version: int | None,
+) -> dict[str, Any]:
+    """``validate`` on the standalone run, with its bytes pinned before and after."""
+
+    before = _file_digests(paths.local_run)
+    run, manifest, producer = _require_valid_quality_run(
+        paths.standalone,
+        paths.run_name,
+        refined_name=refined_name,
+        source_manifest=source_manifest,
+        quality_recipe=quality_recipe,
+        quality_recipe_version=quality_recipe_version,
+    )
+    if manifest["payload"].get("run_id") != paths.run_name:
+        raise _refuse(
+            f"Standalone run manifest names run {manifest['payload'].get('run_id')!r}, "
+            f"not {paths.run_name!r}."
+        )
+    inventory = tree_inventory(paths.local_run, hash_content=True)
+    if _file_digests(paths.local_run) != before:
+        raise _refuse("The standalone run changed while it was being validated.")
+    return {
+        "run": run,
+        "manifest": manifest,
+        "producer": producer,
+        "digests": before,
+        "inventory": inventory,
+    }
+
+
+def plan_refined_member_quality_import(
+    *,
+    analysis_zarr: Path,
+    refined_run: str,
+    output_run: str,
+    output_root: Path,
+    quality_recipe: str | None = None,
+    quality_recipe_version: int | None = None,
+) -> dict[str, Any]:
+    """Describe the import of a standalone run into the recording; writes nothing.
+
+    Runs every check ``import --apply`` runs before copying: the full
+    ``validate`` of the standalone run against the named refined member in
+    the recording, and the refusal of a run name already present.
+    """
+
+    paths, source_manifest, _components = _import_inputs(
+        analysis_zarr=analysis_zarr,
+        refined_run=refined_run,
+        output_run=output_run,
+        output_root=output_root,
+    )
+    _refuse_existing_target(paths)
+    validated = _validate_standalone_for_import(
+        paths,
+        refined_name=refined_run,
+        source_manifest=source_manifest,
+        quality_recipe=quality_recipe,
+        quality_recipe_version=quality_recipe_version,
+    )
+    family_exists = (
+        open_zarr_root(paths.recording, mode="r").get(QUALITY_FAMILY) is not None
+    )
+    inventory = validated["inventory"]
+    manifest = validated["manifest"]
     return _report(
-        "validate",
-        "valid",
-        recording=str(recording),
-        refined_run=refined_name,
-        refined_run_path=f"{REFINED_FAMILY}/{refined_name}",
-        destination={
-            "output_root": str(Path(output_root).expanduser().resolve()),
-            "store": str(store),
-            "run_name": output_name,
-            "run_path": f"{QUALITY_FAMILY}/{output_name}",
-            "selector_eligible": False,
+        "import",
+        "planned",
+        mutates_recording=False,
+        **_import_report_fields(paths, refined_run),
+        file_count=len(inventory.files),
+        physical_bytes=inventory.physical_bytes,
+        content_sha256=inventory.content_sha256,
+        **_bindings_report(manifest),
+        producer=validated["producer"],
+        parent_groups_to_create=[] if family_exists else [QUALITY_FAMILY],
+        apply_writes=[
+            *(
+                []
+                if family_exists
+                else [f"{QUALITY_FAMILY} (empty runs-parent group, completion epoch 1)"]
+            ),
+            f"{paths.run_path} (SHA-256-verified copy of the run group only, "
+            f"plus the publisher's {ATOMIC_PUBLICATION_OWNER_ATTR!r} attribute; "
+            "published by atomic rename)",
+            "zarr.json at the recording root (consolidated metadata only; final "
+            "visibility step)",
+        ],
+        selectors_touched=[],
+        registry_touched=False,
+        publication_lock=str(archive_metadata_publication_lock_path(paths.recording)),
+    )
+
+
+def _import_report_fields(paths: _ImportPaths, refined_run: str) -> dict[str, Any]:
+    return {
+        "recording": str(paths.recording),
+        "refined_run": refined_run,
+        "refined_run_path": f"{REFINED_FAMILY}/{refined_run}",
+        "standalone_store": str(paths.standalone),
+        "standalone_run_path": str(paths.local_run),
+        "run_name": paths.run_name,
+        "run_path": paths.run_path,
+        "target_run_path": str(paths.target_run),
+        "selector_eligible": False,
+    }
+
+
+def import_refined_member_quality(
+    *,
+    analysis_zarr: Path,
+    refined_run: str,
+    output_run: str,
+    output_root: Path,
+    quality_recipe: str | None = None,
+    quality_recipe_version: int | None = None,
+    copy_backend: str = "python",
+) -> dict[str, Any]:
+    """Publish one validated standalone run into the recording archive.
+
+    The run group (only) becomes the named, selector-ineligible candidate
+    ``subject_mask_quality_runs/<output_run>``; no selector, ``latest``,
+    ``authoritative_run``, root ``subject_mask_authority`` or bundle is
+    created or changed, and the standalone store's root and family labels are
+    not copied.  Through :func:`atomic_publish_run_group`, under the
+    recording's metadata publication lock:
+
+    1. the standalone run passes ``validate`` against the named refined member
+       of the recording, and its bytes are pinned by SHA-256;
+    2. the target name must not exist; the run group is copied to a hidden
+       sibling, every file's SHA-256 is compared with the validated bytes, and
+       the publisher stamps its publication owner on the copy (the only
+       difference allowed, a transport attribute the manifest's
+       metadata-declarations digest redacts);
+    3. an atomic rename makes it a child of ``subject_mask_quality_runs``
+       (created with the bundle publisher's runs-parent stamp if absent);
+    4. the recording root is consolidated (the final visibility step), the
+       subtree's direct and consolidated declarations are compared, and the
+       run is validated in place in both the direct and the consolidated
+       view; its manifest and producer must equal the standalone run's, and
+       the recording's root attributes and the family's attributes must be
+       unchanged.
+
+    A failure before the rename leaves the recording unchanged (a runs-parent
+    group this call created is removed again) and can be retried under the
+    same name.  A failure after it leaves the publisher's failed,
+    selector-ineligible tombstone at the target name (consistent in both
+    metadata views); ``validate`` refuses it, and the run name cannot be
+    reused.
+    """
+
+    paths, source_manifest, components = _import_inputs(
+        analysis_zarr=analysis_zarr,
+        refined_run=refined_run,
+        output_run=output_run,
+        output_root=output_root,
+    )
+    _refuse_existing_target(paths)
+    if copy_backend not in ("python", "rsync"):
+        raise _refuse(f"Unsupported copy backend {copy_backend!r}.")
+    created_family = (
+        open_zarr_root(paths.recording, mode="r").get(QUALITY_FAMILY) is None
+    )
+    root_attrs_before = _root_attributes(paths.recording)
+    state: dict[str, Any] = {}
+
+    def validate_run(path: Path) -> dict[str, Any]:
+        if Path(path).resolve() == paths.local_run.resolve():
+            try:
+                validated = _validate_standalone_for_import(
+                    paths,
+                    refined_name=refined_run,
+                    source_manifest=source_manifest,
+                    quality_recipe=quality_recipe,
+                    quality_recipe_version=quality_recipe_version,
+                )
+            except RefinedMemberQualityRefusal as exc:
+                state["local_refusal"] = exc
+                return {"valid": False, "check": "validate", "error": str(exc)}
+            state.update(validated)
+            return {
+                "valid": True,
+                "check": "validate_against_recording_refined_member",
+                "content_sha256": validated["inventory"].content_sha256,
+                "manifest_digest": canonical_json_sha256(validated["manifest"]),
+            }
+        # The hidden sibling and the renamed target: the validated bytes plus
+        # the publisher's owner stamp.  The full validation in place follows
+        # the root consolidation (finalize_visibility).
+        return _transport_only_copy_check(
+            Path(path), paths.local_run, state.get("digests")
+        )
+
+    def prepare_parents(root: Any) -> tuple[Any, ...]:
+        parent = require_runs_parent(
+            root, QUALITY_FAMILY, completion_epoch=COMPLETION_EPOCH_STRICT
+        )
+        if "parent_attrs" not in state:
+            state["parent_attrs"] = _json_attrs(parent)
+        return (parent,)
+
+    def require_unchanged(root_attrs: Mapping[str, Any], parent: Any, label: str) -> None:
+        attrs = _json_attrs(parent)
+        if attrs != state["parent_attrs"] or any(
+            attrs.get(name) == paths.run_name for name in _SELECTOR_ATTRIBUTES
+        ):
+            raise RuntimeError(
+                f"{label} {QUALITY_FAMILY} selectors or attributes changed during "
+                "import."
+            )
+        if dict(root_attrs) != root_attrs_before:
+            raise RuntimeError(
+                f"{label} recording root attributes changed during import."
+            )
+
+    def complete_run(_root: Any, parent: Any, run: Any) -> None:
+        # The run was sealed complete in the standalone store; nothing is written.
+        if (
+            run.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE
+            or run.attrs.get("stage_selector_eligible") is not False
+        ):
+            raise RuntimeError(
+                "Imported quality run is not a complete selector-ineligible run."
+            )
+        require_unchanged(_root_attributes(paths.recording), parent, "Direct")
+
+    def verify_pointers(root: Any) -> None:
+        require_unchanged(
+            _root_attributes(paths.recording), root[QUALITY_FAMILY], "Direct"
+        )
+
+    def finalize_visibility(_root: Any, _parent: Any, _run: Any) -> None:
+        consolidate_metadata_capture_expected_warnings(paths.recording)
+        receipt = validate_direct_consolidated_subtree(
+            paths.recording, subtree_path=paths.run_path
+        )
+        for label, consolidated in (("Direct", False), ("Consolidated", True)):
+            view = open_zarr_root(
+                paths.recording, mode="r", use_consolidated=consolidated
+            )
+            require_unchanged(_json_attrs(view), view[QUALITY_FAMILY], label)
+            try:
+                _run_view, manifest, producer = _require_valid_quality_run(
+                    paths.recording,
+                    paths.run_name,
+                    refined_name=refined_run,
+                    source_manifest=source_manifest,
+                    quality_recipe=quality_recipe,
+                    quality_recipe_version=quality_recipe_version,
+                    use_consolidated=consolidated,
+                )
+            except RefinedMemberQualityRefusal as exc:
+                raise RuntimeError(
+                    f"Imported run does not validate in the recording ({label} "
+                    f"view): {exc}"
+                ) from exc
+            if manifest != state["manifest"] or producer != state["producer"]:
+                raise RuntimeError(
+                    f"Imported run's manifest or producer differs from the "
+                    f"validated standalone run's ({label} view)."
+                )
+        state["metadata_receipt"] = receipt
+
+    def repair_failed_publication_visibility(target_run_path: Path) -> None:
+        if Path(target_run_path).resolve() != paths.target_run.resolve():
+            raise RuntimeError("Quality import repair received an unexpected target.")
+        consolidate_metadata_capture_expected_warnings(paths.recording)
+
+    try:
+        publication = atomic_publish_run_group(
+            AtomicRunPublishSpec(
+                source_zarr=paths.recording,
+                local_run_path=paths.local_run,
+                target_run_path=paths.target_run,
+                run_name=paths.run_name,
+                lock_suffix=_IMPORT_LOCK_SUFFIX,
+                publish_schema_id=IMPORT_PUBLISH_SCHEMA_ID,
+                policy=(
+                    "validated_standalone_run_sha256_verified_copy_atomic_rename_"
+                    "then_root_consolidation_then_in_place_validation"
+                ),
+                rollback_policy=(
+                    "retain_failed_public_tombstone_leave_parent_selectors_untouched"
+                ),
+                content_checksum=True,
+                # The operational receipt is returned, never written into the run.
+                persist_run_receipt=False,
+            ),
+            copy_backend=copy_backend,
+            validate_run=validate_run,
+            prepare_parents=prepare_parents,
+            complete_run=complete_run,
+            verify_pointers=verify_pointers,
+            activate_run=finalize_visibility,
+            repair_failed_publication_visibility=repair_failed_publication_visibility,
+            accept_persisted_activation_on_callback_error=False,
+            payload_metadata={"standalone_store": str(paths.standalone)},
+        )
+    except BaseException as exc:
+        if not (paths.target_run.exists() or paths.target_run.is_symlink()):
+            _remove_created_empty_family(paths.recording, created_family)
+        if "local_refusal" in state:
+            raise state["local_refusal"] from exc
+        raise
+    final = _transport_only_copy_check(
+        paths.target_run, paths.local_run, state["digests"]
+    )
+    if not final["valid"]:
+        raise RuntimeError(
+            "Imported run bytes differ from the validated standalone run: "
+            + "; ".join(final["differences"])
+        )
+    view = open_zarr_root(paths.recording, mode="r", use_consolidated=True)
+    run = view[paths.run_path]
+    manifest = state["manifest"]
+    receipt = state["metadata_receipt"]
+    return _report(
+        "import",
+        "imported",
+        mutates_recording=True,
+        **_import_report_fields(paths, refined_run),
+        file_count=len(state["inventory"].files),
+        physical_bytes=state["inventory"].physical_bytes,
+        standalone_content_sha256=state["inventory"].content_sha256,
+        publication_owner={
+            "attribute": ATOMIC_PUBLICATION_OWNER_ATTR,
+            "value": run.attrs.get(ATOMIC_PUBLICATION_OWNER_ATTR),
         },
         **_bindings_report(manifest),
-        producer=producer,
-        durations_seconds={"total": time.perf_counter() - started},
-        summary=summary,
+        producer=state["producer"],
+        family_created=created_family,
+        selectors_touched=[],
+        registry_touched=False,
+        direct_consolidated_metadata={
+            "array_count": receipt.array_count,
+            "declarations_sha256": receipt.declarations_sha256,
+        },
+        summary=summarize_quality_run(run, manifest, components.labels),
+        publication=publication,
     )
 
 
@@ -1116,7 +1770,12 @@ def build_parser() -> argparse.ArgumentParser:
         + ". Recipes needing extra inputs are refused."
     )
 
-    def common(sub: argparse.ArgumentParser, *, recipe_required: bool) -> None:
+    def common(
+        sub: argparse.ArgumentParser,
+        *,
+        recipe_required: bool,
+        output_root_help: str | None = None,
+    ) -> None:
         sub.add_argument("--analysis-zarr", required=True, type=Path)
         sub.add_argument(
             "--refined-run",
@@ -1128,9 +1787,10 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--output-run", required=True)
         sub.add_argument(
             "--output-root",
-            required=True,
+            required=output_root_help is None,
             type=Path,
-            help=(
+            help=output_root_help
+            or (
                 "Shadow root; the run is written to <output-root>/<output-run>.zarr. "
                 f"Conventional root: {DEFAULT_SUBJECT_MASK_QUALITY_SHADOW_ROOT}"
             ),
@@ -1170,7 +1830,37 @@ def build_parser() -> argparse.ArgumentParser:
                 "in the run provenance."
             ),
         )
-    common(commands.add_parser("validate"), recipe_required=False)
+    common(
+        commands.add_parser(
+            "validate",
+            help=(
+                "Validate the standalone run <output-root>/<output-run>.zarr or, "
+                "without --output-root, the run imported into the recording."
+            ),
+        ),
+        recipe_required=False,
+        output_root_help=(
+            "Shadow root holding <output-run>.zarr. Omit it to validate the run "
+            "imported into the recording, subject_mask_quality_runs/<output-run>, "
+            "through the recording's consolidated metadata."
+        ),
+    )
+    import_help = (
+        "Describe (default; writes nothing) or, with --apply, publish the "
+        "validated standalone run <output-root>/<output-run>.zarr into the "
+        "recording as the named, selector-ineligible candidate "
+        "subject_mask_quality_runs/<output-run>. Only the run group is copied; "
+        "no selector, latest, authority or bundle changes. A name already "
+        "present in the recording is refused."
+    )
+    importer = commands.add_parser("import", help=import_help, description=import_help)
+    common(importer, recipe_required=False)
+    importer.add_argument(
+        "--apply", action="store_true", help="Publish; without it nothing is written."
+    )
+    importer.add_argument(
+        "--copy-backend", choices=("python", "rsync"), default="python"
+    )
     return parser
 
 
@@ -1188,6 +1878,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "validate":
             result = validate_refined_member_quality(**common)
+        elif args.command == "import":
+            if args.apply:
+                result = import_refined_member_quality(
+                    **common, copy_backend=args.copy_backend
+                )
+            else:
+                result = plan_refined_member_quality_import(**common)
         else:
             options = dict(
                 common,
@@ -1234,8 +1931,10 @@ __all__ = [
     "apply_refined_member_quality",
     "build_parser",
     "build_quality_run_provenance",
+    "import_refined_member_quality",
     "main",
     "plan_refined_member_quality",
+    "plan_refined_member_quality_import",
     "quality_run_producer",
     "require_clean_quality_producer",
     "require_explicit_run_name",
