@@ -36,12 +36,14 @@ The 153 recordings with bouts, with the run to use for each cohort:
 
 | Cohort | Recordings | Frame rate | Bouts | Strain in the registry | Resolved by |
 |---|---|---|---|---|---|
-| goodbatbadbat, August | 84 | 100 | 153,792 | AB (pigmented) | exact run name only; these runs are selector-ineligible |
+| goodbatbadbat, August | 80 (4 more have only an unusable run) | 100 | 147,563 | AB (pigmented) | exact run name only; these runs are selector-ineligible |
 | GoodCopBadCop, May and June | 33 | 100 | 61,193 | AB; 12 recorded as `EXPERIMENTAL` | `latest_complete` |
 | RedScare, June | 28 | 100 | 43,839 | AB | `latest_complete` |
 | sleepyfish 05-05 | 4 cameras | 30 | 120,571 | none recorded | `latest_complete` |
 | sleepyfish 08-06 | 4 cameras | 30 | 79,235 | none recorded; non-pigmented by the user's statement of 2026-12-22 | `latest_complete` |
 
+- Four goodbatbadbat recordings (2026-08-12T21-14-36/37Z, arenas 1 to 4) have only a run made with a 0.25 s smoothing constant, whose bouts are smoothed-speed humps and not discrete bouts. They are not selectable, which leaves 149 recordings.
+- Per-bout kinematics exist on RedScare (28), one GoodCopBadCop recording and sleepyfish (8). No goodbatbadbat recording has them.
 - Nothing dated after 2026-08-12 has bouts. No recording from the current rig (2026-11-05 onward, 206 on disk) has bout segmentation, track kinematics or a tail product.
 - The registry records no non-pigmented fish at all. The user's rule is to confirm pigmentation by looking at a frame, not from a label.
 - Megabouts: the one batch that ran (45 January recordings, May) lived on `/nvme1`, which is gone, and those recordings' videos are lost. One classified recording survives in a share folder outside the live store. Megabouts is not installed in any Palette environment.
@@ -86,7 +88,7 @@ The design separates four things that are mixed today: **what was selected and w
 The `bout-segmentation` session measured that bout numbers are not stable: across two runs on one recording, 2,013 of 2,018 bouts kept their frames and only 110 of 2,017 kept their number. So:
 
 - **Segment identity:** the recording, the frame-index domain, and the first and last stored frame. Nothing else.
-- **Segment source (provenance):** what the segment was cut around. For a swim bout: the run family, the run name and its `lineage_hash`, the method and its version, `candidate_id`, `signal_id`, `bout_id`, and the bout's start, end and peak frames. A different segmenter is another source value with its own fields; the segment record does not change shape.
+- **Segment source (provenance):** what the segment was cut around. For a swim bout: the run family, the run name and its `lineage_hash`, the method and its version, `candidate_id`, `signal_id`, `bout_id`, and the bout's start and end frames, with the peak frame where the segmenter has one (a segmenter not based on speed peaks has none). A different segmenter is another source value with its own fields; the segment record does not change shape.
 - **Segment labels (zero or more):** each label names its classification run, the classifier and its version, the adapter version, the class and its probability, and the classifier's own window. A new classifier version adds a label; it never changes the segment.
 
 This is what keeps a class "tied to the dataset, classification, etc that it came from" without making the class part of anything's key.
@@ -127,11 +129,11 @@ The base validator checks them against the frame list the store was built from. 
 Ten to thirty bouts in one recording cannot cover the rare kinds. The `bout-segmentation` session's recommendation, adopted here:
 
 - **Select at cohort level.** One sealed cohort plan names the recordings, the bout run of each (by exact name; `latest` is not trusted, and the goodbatbadbat runs have none), the strata and their fixed bin edges, and the quota per stratum. The plan is filled across recordings, then one frame list per recording is written, each citing the plan's digest.
-- **Strata are measured kinematics, not Megabouts classes:** peak speed, absolute heading change where per-bout kinematics exist, and duration. Bin edges are fixed for the cohort. Equal counts per non-empty bin, plus the extremes (fastest, largest turns).
+- **Strata are measured kinematics, not Megabouts classes.** From the bout table itself, available for every cohort: peak speed, duration, and net displacement or path length. Absolute heading change is added only for cohorts that have a per-bout kinematics run (RedScare, sleepyfish); goodbatbadbat has none, and computing heading change there would be a new analysis product, not something the selector does quietly. Bin edges are fixed for the cohort. Equal counts per non-empty bin, plus the extremes (fastest, and largest turns where heading change exists).
 - **Spread** through the recording and over context (for the chaser recordings, chase against rest).
 - **Gates:** the run's default signal only (the bout table holds five signals); `threshold_crossing_valid`; the whole segment inside the recording and present in the video; duration bounds.
-- **Tracking gaps are kept on purpose.** Bouts with a tracking gap inside them (`gap_censored`, 3 to 18% depending on cohort) are the fast bouts where tracking failed, which new labels should fix. They form a small, flagged stratum.
-- **Margin:** 100 ms before the bout start and after its end, scaled by frame rate (3 frames at 30 frames per second, 10 at 100). The speed-based start is late for the tail. Segments whose margins would contain a neighbouring bout are either avoided or record both bouts.
+- **Tracking gaps are kept on purpose, as a small flagged stratum.** Bouts with a tracking gap inside them (`gap_censored`, 3 to 18% depending on cohort) are frames where tracking failed, which new labels should fix. Whether they are the fast bouts depends on the cohort: on sleepyfish 08-06 camera 93 they are (median peak speed 31.0 mm/s with a gap against 12.6 without; 32% of the fastest 5% of bouts have a gap); on two goodbatbadbat recordings measured they are not clearly so. The gap also cuts the bout: on goodbatbadbat the gap bouts are short (median 12 to 14 frames against 23 to 24), so their recorded start or end is the gap and not a true bout boundary. Segments in this stratum are therefore cut around the peak frame with a fixed half-width, and their flag says the bout boundaries are not trusted.
+- **Margin:** 100 ms before the bout start and after its end, scaled by frame rate (3 frames at 30 frames per second, 10 at 100). At 30 frames per second the speed-based start is about one frame late for the tail (the tail has already bent at the start frame in 40 to 48% of isolated bouts). At 100 it is not late in general (median 0 to 10 ms after the first movement) but is 20 ms or more late in 12 to 22% of bouts. The margin covers those and gives posture before and after. Segments whose margins would contain a neighbouring bout are either avoided or record both bouts.
 - **Reuse:** the bout table loader and its frame-axis check in `labeling/selection/swim_bout_rows.py`. It must gain the exact-run reader for selector-ineligible runs, which it refuses today.
 
 A recording's list can hold both kinds: the isolated frames from the motion-weighted selector and the segments from this one.
@@ -141,7 +143,9 @@ A recording's list can hold both kinds: the isolated frames from the motion-weig
 No recording has Megabouts classes today, so nothing can be selected by them. The design does not depend on them:
 
 - The label table of section 1 is ready for them. When a classification run exists for a recording, its label for each selected bout is attached, with the classifier's version and probability.
-- The `bout-segmentation` session's trials on our data argue against driving selection by these classes: 18 to 22% of labels change when the image is mirrored; capture swims are assigned to fish with no prey; at 30 frames per second the median probability is about 0.6. And in the mode Palette's adapter uses, the classifier reads tail angles from the mask midline, so choosing by it would favour frames where masks already work.
+- Two separate reasons argue against driving selection by these classes.
+  - **Reliability on our data.** In the `bout-segmentation` session's by-hand runs of Megabouts in trajectory-only mode, outside Palette's adapter: 18 to 22% of labels change when the input trajectory is mirrored left for right; capture swims are assigned to fish with no prey; at 30 frames per second the median probability is about 0.6.
+  - **Circularity in Palette's adapter.** The adapter feeds the classifier tail angles built from the subject-shape tail samples, which come from the masks, and it drops windows with too few valid tail samples. Choosing by its classes would favour frames where masks already work.
 - Producing Megabouts labels at all needs the package installed in a Palette environment (a dependency change that needs the user's approval) and a run on the cluster. That is a separate piece of work.
 
 ### 7. Storage: a declared kind of base without camera frames (a pixel-contract decision)
@@ -176,7 +180,7 @@ The user's need is whole bouts from non-pigmented fish. The two facts above coll
 So one of these has to happen first, and which is the user's choice (question 2):
 
 - **A. Produce bout segmentation on the November recordings.** The speed-based detector needs only a position series and the frame clock. The existing route is the provider-behaviour chain, which needs a subject-position run and a body-frame run in each recording's analysis store; seven current-rig recordings have the inputs for that today, and none has run it. The `full-pipeline-runner` session owns that walkthrough. Then the November stores would be rebuilt with a list that holds both the existing isolated frames and the new segments, under new run names. Whether the finished box reviews can be carried to a rebuilt store is not established.
-- **B. Start with the recordings that have bouts and no store** (goodbatbadbat, 84 recordings, 100 frames per second, lossless 384 px crop video, AB). This proves the whole design end to end on pigmented fish, with no dependency on other work.
+- **B. Start with the recordings that have bouts and no store** (goodbatbadbat, 80 usable recordings, 100 frames per second, lossless 384 px crop video, AB). Its strata would be peak speed, duration and displacement, without heading change. This proves the whole design end to end on pigmented fish, with no dependency on other work.
 - **C. Sleepyfish 08-06 camera 93** (non-pigmented, bouts exist, no store). It needs the sealer to accept clip recordings, and 30 frames per second gives about 16 frames per bout.
 
 ## Review load
@@ -205,4 +209,5 @@ Each step is its own PR and needs the user's merge word. Steps 1 to 3 change for
 
 ## Decision log
 
+- 2026-12-23: corrected after the `bout-segmentation` session read the draft: the reason for the margin (late by one frame at 30 frames per second, late in a minority of bouts at 100); the tracking-gap stratum (not reliably the fast bouts; boundaries not trusted, cut around the peak); heading change is not available for goodbatbadbat; the two Megabouts arguments separated by source; four goodbatbadbat recordings with only an unusable run excluded; peak frame optional in the source record.
 - 2026-12-23: drafted after the user asked for a spec. Inputs: the `bout-segmentation` session's answer, a reading of the training-store framework, and a census of bout products and videos on disk. No code written.
