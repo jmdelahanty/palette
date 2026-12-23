@@ -12,9 +12,9 @@ mask array.
 
 The dense pixels are bound by digest, not re-hashed: the quality run's own
 dense ``masks_roi`` digest is compared with the refined member manifest's
-``masks_roi`` declaration when both use the same digest rule (refused when
-they differ), and the record states plainly when the two rules differ and no
-comparison was possible.
+``masks_roi`` declaration and must be equal.  A run whose dense digest uses
+another rule than the refined declaration is refused: its pixels cannot be
+shown to be the refined member's without re-hashing them.
 
 The record is consumer evidence, not quality authority: it applies no recipe
 policy (the consumer decides which recipes it admits) and grants no selector
@@ -131,10 +131,10 @@ _REFINED_NARROW_SOURCE_ARRAYS = (
     "available_channels",
 )
 QUALITY_STORE_RECORDING_ARCHIVE = "recording_archive"
-# Outcomes of comparing the quality run's dense masks_roi digest with the
-# refined member manifest's masks_roi declaration.  Neither re-hashes pixels.
+# The only admitted outcome of comparing the quality run's dense masks_roi
+# digest with the refined member manifest's masks_roi declaration (no pixels
+# are re-hashed; any other outcome is refused).
 REFINED_DENSE_DIGEST_EQUAL = "equal"
-REFINED_DENSE_DIGEST_NOT_COMPARED = "not_compared_digest_rules_differ"
 # The two masks_roi digest rules a refined core manifest declares:
 # sha256 over the whole array's C-order decoded bytes (``sha256``), or
 # per-256-row unit digests (the comparable digest is the canonical-JSON
@@ -254,10 +254,11 @@ def _refined_dense_digest_comparison(
     source carries the refined ``masks_roi`` unit identity and its
     canonical-JSON digest.  The refined side is the refined core manifest's
     ``logical_content`` ``masks_roi`` declaration, whole-array (``sha256``)
-    or composable units.  Under the same rule the digests must be equal
-    (refused otherwise); under different rules nothing can be compared
-    without re-hashing the pixels, and the result says so.  Refuses a
-    refined manifest that declares no ``masks_roi`` digest or an unknown rule.
+    or composable units.  The two must use the same rule and be equal.
+    Refused: digests that differ; two different rules (the quality run's
+    pixels cannot be shown to be the refined member's without re-hashing
+    them, which this metadata-level comparison does not do); a refined
+    manifest that declares no ``masks_roi`` digest or an unknown rule.
     Reads metadata only.
     """
 
@@ -297,22 +298,25 @@ def _refined_dense_digest_comparison(
         quality_digest = source.dense_array_values_sha256
     else:  # pragma: no cover - the manifest parser owns the source kinds
         raise ValueError("Unsupported subject-mask quality source kind.")
-    if quality_rule == refined_rule:
-        if quality_digest != refined_digest:
-            raise ValueError(
-                f"The quality run's dense masks_roi digest ({quality_rule}) differs "
-                "from the refined member manifest's masks_roi digest: the run was "
-                "computed over other pixels than the refined member it binds."
-            )
-        outcome = REFINED_DENSE_DIGEST_EQUAL
-    else:
-        outcome = REFINED_DENSE_DIGEST_NOT_COMPARED
+    if quality_rule != refined_rule:
+        raise ValueError(
+            f"The quality run's dense masks_roi digest uses rule {quality_rule} and "
+            f"the refined member manifest's masks_roi digest uses rule {refined_rule}: "
+            "the run's dense pixels cannot be shown to be the refined member's "
+            "without re-hashing them, so the run is refused."
+        )
+    if quality_digest != refined_digest:
+        raise ValueError(
+            f"The quality run's dense masks_roi digest ({quality_rule}) differs "
+            "from the refined member manifest's masks_roi digest: the run was "
+            "computed over other pixels than the refined member it binds."
+        )
     return {
         "quality_source_digest_algorithm": quality_rule,
         "quality_source_digest": quality_digest,
         "refined_manifest_digest_algorithm": str(refined_rule),
         "refined_manifest_digest": refined_digest,
-        "outcome": outcome,
+        "outcome": REFINED_DENSE_DIGEST_EQUAL,
         "masks_roi_rehashed": False,
     }
 
@@ -334,10 +338,9 @@ def build_subject_mask_quality_eye_verdict_record(
     manifest in the recording does not reproduce the digest the run binds, a
     whole-array source whose refined row-identity array digests differ from
     the recording's refined member, a run whose dense ``masks_roi`` digest
-    differs from the refined member manifest's ``masks_roi`` digest under the
-    same digest rule (``refined_dense_digest_comparison`` records the
-    comparison, or that the two rules differ and it was not possible), and a
-    run without both eye components.
+    differs from the refined member manifest's ``masks_roi`` digest or uses
+    another digest rule (``refined_dense_digest_comparison`` records the
+    equality it checked), and a run without both eye components.
     """
 
     name = exact_subject_mask_quality_run_name(run_name)
@@ -695,21 +698,15 @@ def _require_strict_record_fields(record: Mapping[str, Any]) -> None:
         or not _is_sha256_text(comparison["quality_source_digest"])
         or not _is_sha256_text(comparison["refined_manifest_digest"])
         or comparison["masks_roi_rehashed"] is not False
-        or comparison["outcome"]
-        not in (REFINED_DENSE_DIGEST_EQUAL, REFINED_DENSE_DIGEST_NOT_COMPARED)
+        or comparison["outcome"] != REFINED_DENSE_DIGEST_EQUAL
     ):
         fail("dense digest comparison is not exact.")
-    same_rule = (
+    if (
         comparison["quality_source_digest_algorithm"]
-        == comparison["refined_manifest_digest_algorithm"]
-    )
-    if comparison["outcome"] == REFINED_DENSE_DIGEST_EQUAL and not (
-        same_rule
-        and comparison["quality_source_digest"] == comparison["refined_manifest_digest"]
+        != comparison["refined_manifest_digest_algorithm"]
+        or comparison["quality_source_digest"] != comparison["refined_manifest_digest"]
     ):
         fail("dense digest comparison claims equality it does not show.")
-    if comparison["outcome"] == REFINED_DENSE_DIGEST_NOT_COMPARED and same_rule:
-        fail("dense digest comparison was not made under one digest rule.")
     counts = record["eye_unusable_row_counts"]
     if not isinstance(counts, Mapping) or set(counts) != {
         "eye_left",
@@ -1110,7 +1107,6 @@ def validate_live_subject_mask_quality_eye_verdict_record(
 __all__ = [
     "QUALITY_STORE_RECORDING_ARCHIVE",
     "REFINED_DENSE_DIGEST_EQUAL",
-    "REFINED_DENSE_DIGEST_NOT_COMPARED",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID",
