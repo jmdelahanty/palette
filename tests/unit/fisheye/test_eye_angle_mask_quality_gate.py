@@ -1403,6 +1403,88 @@ def test_incomplete_and_tampered_quality_runs_are_refused(tmp_path, monkeypatch)
         _resolve(source, V6, mask_quality_run="quality_missing", mask_quality_store=members.store)
 
 
+NO_FRAME_UNGATED = 2  # the fixture's supplied frame is invalid on rows 2 and 7
+
+
+def _drop_swim_bladder_keypoint(monkeypatch, rows: tuple[int, ...]) -> None:
+    """Writer-path seam: the snapshot the kernel reads has a NaN swim-bladder
+    keypoint on ``rows`` (global row numbers), so the keypoint frame is
+    invalid there; the eye midpoint (the v6 origin) stays finite."""
+
+    import dataclasses
+
+    original = eye_writer._load_eye_angle_chunk_input_snapshot
+
+    def load(context, *, start_row, stop_row):
+        snapshot = original(context, start_row=start_row, stop_row=stop_row)
+        local = [row - start_row for row in rows if start_row <= row < stop_row]
+        if not local:
+            return snapshot
+        keypoints = np.array(snapshot.keypoints_roi, copy=True)
+        keypoints[local, int(context.keypoint_indices["swim_bladder"])] = np.nan
+        keypoints.setflags(write=False)
+        return dataclasses.replace(snapshot, keypoints_roi=keypoints)
+
+    monkeypatch.setattr(eye_writer, "_load_eye_angle_chunk_input_snapshot", load)
+
+
+def test_no_frame_rows_base_nan_and_filtered_variants_of_ungated_channels(
+    tmp_path, monkeypatch
+) -> None:
+    """What the sealed text must state: on a row with no body frame every base
+    angle is NaN; filtered variants of the gated eye's and two-eye channels
+    are re-masked to NaN on gated rows; filtered variants of the other
+    channels (head-centroid angles, the surviving eye) are filled from finite
+    neighbours by the temporal operators, exactly as on an ungated run's
+    no-frame row."""
+
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    _drop_swim_bladder_keypoint(monkeypatch, (NO_FRAME_UNGATED, SHAVED))
+    plain = run_writer(source, "eye_plain", V6)
+    gated = run_writer(source, "eye_gated", V6, *gate_args(members))
+    g, p = _decoded(gated), _decoded(plain)
+    # Ungated run: row 2 (supplied invalid, keypoint frame invalid) has no
+    # frame; SHAVED keeps its usable supplied frame.
+    assert not p["support/body_frame/valid"][NO_FRAME_UNGATED]
+    assert p["support/body_frame/valid"][SHAVED]
+    # Gated run: SHAVED (left eye gated, supplied frame usable) takes the
+    # invalid keypoint frame, so it has no frame either.
+    assert not g["support/body_frame/valid"][SHAVED]
+    assert np.isnan(g["support/body_frame/heading_deg"][SHAVED])
+    assert g["roi_qa/reason_codes"][SHAVED] & FALLBACK_BIT
+    for run, row in ((p, NO_FRAME_UNGATED), (g, NO_FRAME_UNGATED), (g, SHAVED)):
+        for name in (*CENTROID_CHANNELS, *LEFT_CHANNELS, *RIGHT_CHANNELS, *TWO_EYE_CHANNELS):
+            assert np.isnan(run[f"roi_angles/{name}"][row]), (row, name)
+        # Ungated channels: filtered variants filled from finite neighbours.
+        kept = (*CENTROID_CHANNELS, *(RIGHT_CHANNELS if run is g and row == SHAVED else ()))
+        if row == NO_FRAME_UNGATED:
+            kept = (*CENTROID_CHANNELS, *LEFT_CHANNELS, *RIGHT_CHANNELS, *TWO_EYE_CHANNELS)
+        for name in kept:
+            key = f"roi_angles/{name}_smoothed"
+            if key in run:
+                assert np.isfinite(run[key][row]), (row, key)
+    # Gated eye and two-eye channels: re-masked NaN in every filtered variant.
+    for name in (*LEFT_CHANNELS, *TWO_EYE_CHANNELS):
+        for variant in ("_smoothed", "_median"):
+            key = f"roi_angles/{name}{variant}"
+            if key in g:
+                assert np.isnan(g[key][SHAVED]), key
+    # The surviving right eye's median keeps its own NaN-aware rule (a NaN
+    # input sample stays NaN), unlike its boxcar.
+    assert np.isnan(g["roi_angles/right_deg_median"][SHAVED])
+    assert np.isfinite(g["roi_angles/right_deg_smoothed"][SHAVED])
+    assert np.isfinite(g["roi_angles/left_centroid_deg_smoothed"][SHAVED])
+    # Delta of the base sample is NaN, its boxcar delta is finite; speed uses
+    # the eye validity, so it is NaN; the median keeps the NaN sample NaN.
+    for run, row in ((p, NO_FRAME_UNGATED), (g, SHAVED)):
+        assert np.isnan(run["roi_angles/left_centroid_delta_deg"][row])
+        assert np.isfinite(run["roi_angles/left_centroid_delta_deg_smoothed"][row])
+        assert np.isnan(run["roi_angles/right_speed_deg_s"][row])
+        assert np.isnan(run["roi_angles/right_deg_median"][row])
+        if "roi_angles/left_centroid_deg_median" in run:
+            assert np.isnan(run["roi_angles/left_centroid_deg_median"][row])
+
+
 def test_gate_grammar_must_match_its_reason_map(tmp_path, monkeypatch) -> None:
     source, members = build_gated_v6_source(tmp_path, monkeypatch)
     plain = dict(run_writer(source, "eye_plain", V6).attrs)

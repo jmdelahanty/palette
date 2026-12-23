@@ -1930,9 +1930,10 @@ def validate_eye_angle_mask_quality_body_frame_row_counts(
 ) -> Dict[str, int]:
     """The gate block's body-frame row counts, checked against the run's facts.
 
-    Every gated row (either eye gated) is exactly one of: switched from a
-    usable supplied frame to the keypoint frame by the gate, or a row whose
-    supplied frame was unusable anyway.  The two counts must therefore be exact
+    Every gated row (either eye gated) is exactly one of: a row whose supplied
+    axes were usable under the reason-bit-64 rule (counted as switched, whether
+    or not it ends with a body frame), or a row whose supplied axes were
+    unusable anyway.  The two counts must therefore be exact
     non-negative integers summing to the sealed quality record's
     ``either_eye`` count.
     """
@@ -2037,9 +2038,18 @@ def _mask_quality_gate_contract(
             ),
             "no_keypoint_frame": (
                 "when the keypoint body frame is invalid on a gated row, the row has no "
-                "body frame: heading_deg, the body-frame axes and origin and every "
-                "angle (including the head-centroid angles) are NaN and "
-                "body_frame/valid is false; the supplied frame is never used"
+                "body frame: heading_deg and the body-frame axes and origin are NaN, "
+                "body_frame/valid is false and the supplied frame is never used; every "
+                "base angle of the row (both eyes, the two-eye quantities and the "
+                "head-centroid angles) is NaN; the filtered variants of the gated "
+                "eye's channels and of the two-eye channels are re-masked to NaN "
+                "(gated_variants); the filtered variants of the other channels (the "
+                "head-centroid angles and, on a one-eye-gated row, the surviving eye) "
+                "are not re-masked and follow the unchanged temporal operators exactly "
+                "as on an ungated row without a body frame: the boxcar _smoothed value "
+                "and the _delta_smoothed value computed from it may be filled from "
+                "finite neighbours, while the _delta, _median, speed and acceleration "
+                "values stay NaN"
             ),
             "surviving_eye": (
                 "on a row where one eye is gated, the other eye's angles are measured "
@@ -2064,10 +2074,14 @@ def _mask_quality_gate_contract(
         "ungated_channels": {
             "keypoint_centroid_channels": list(_MASK_QUALITY_UNGATED_KEYPOINT_CHANNELS),
             "keypoint_centroid_statement": (
-                "head-centroid angles use keypoint positions and are not made NaN by "
-                "the gate; on a row where either eye is gated they are projected on "
-                "the keypoint body frame (mask_quality_gate.body_frame), and they are "
-                "NaN when that row has no body frame"
+                "head-centroid angles use keypoint positions and are not gated: none "
+                "of their variants is re-masked; on a row where either eye is gated "
+                "they are projected on the keypoint body frame "
+                "(mask_quality_gate.body_frame); when that row has no body frame the "
+                "base angle is NaN and the filtered variants follow the unchanged "
+                "temporal operators, so the _smoothed and _delta_smoothed values may "
+                "be filled from finite neighbours "
+                "(mask_quality_gate.body_frame.no_keypoint_frame)"
             ),
             "body_frame_statement": (
                 "the body frame and heading_deg are not made NaN by the gate itself; a "
@@ -2104,11 +2118,16 @@ def _mask_quality_gate_contract(
         "gated_row_counts": dict(record["eye_unusable_row_counts"]),
         "body_frame_row_counts": frame_counts,
         "body_frame_row_counts_rule": (
-            "every row counted in gated_row_counts.either_eye is counted once here: "
-            "switched_from_supplied_frame when its supplied axes were usable (the "
-            "row takes the keypoint frame only because of the gate), "
-            "supplied_frame_already_unusable when its supplied axes were unusable "
-            "anyway (an ordinary keypoint-fallback row)"
+            "every row counted in gated_row_counts.either_eye is counted once here, "
+            "by whether its supplied axes were usable under the reason-bit-"
+            f"{int(REASON_BODY_FRAME_KEYPOINT_FALLBACK)} rule (axis validity true, "
+            "both axes finite and keypoint eye midpoint finite; detection success is "
+            "not part of this rule): switched_from_supplied_frame when they were "
+            "usable, so the row carries the bit only because of the gate, whether or "
+            "not it ends with a body frame (a gated row whose detection failed or "
+            "whose keypoint body frame is invalid has none); "
+            "supplied_frame_already_unusable when they were unusable anyway (an "
+            "ordinary keypoint-fallback row)"
         ),
         "selector_eligibility": (
             "a gated run is never selector eligible: it is published complete as a "

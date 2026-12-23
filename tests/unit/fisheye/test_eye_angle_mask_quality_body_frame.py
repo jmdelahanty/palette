@@ -351,3 +351,40 @@ def test_persisted_body_frame_row_counts_are_validated(value) -> None:
         {"supplied_frame_already_unusable": 0, "switched_from_supplied_frame": 2},
         gated_row_count=2,
     ) == {"switched_from_supplied_frame": 2, "supplied_frame_already_unusable": 0}
+
+
+def test_gated_row_with_failed_detection_is_counted_switched_and_has_no_frame() -> None:
+    """The switched count follows the bit-64 rule (supplied axes usable),
+    not whether the row ends with a frame: a gated row whose detection failed
+    has no frame with or without the gate, yet it is counted as switched."""
+
+    data = _inputs()
+    row = 3  # detection failed in the synthetic inputs
+    assert not data["success"][row] and data["valid"][row]
+    origin = kernel._v6_supplied_origin_xy(data["keypoints"], keypoint_indices=KEYPOINT_INDICES)
+    assert np.isfinite(origin[row]).all()  # supplied axes usable under the v6 rule
+    usable = data["usable"].copy()
+    usable[row, 0] = False
+    plain, plain_source = _v6(data)
+    assert plain_source[row] == kernel.EYE_ANGLE_BODY_FRAME_SOURCE_NONE
+    assert not plain.reason_codes[row] & FALLBACK
+    result, source = _v6(data, usable=usable)
+    assert source[row] == kernel.EYE_ANGLE_BODY_FRAME_SOURCE_NONE
+    assert not result.body_frame_valid[row]
+    assert np.isnan(result.heading_deg[row])
+    assert result.reason_codes[row] & FALLBACK
+    assert result.reason_codes[row] & LEFT_GATE
+
+    def counts(gate):
+        return kernel._mask_quality_body_frame_row_counts(
+            data["keypoints"],
+            keypoint_indices=KEYPOINT_INDICES,
+            body_frame_forward_axis_xy=data["forward"],
+            body_frame_left_axis_xy=data["left"],
+            body_frame_axis_valid=data["valid"],
+            eye_mask_usable=gate,
+        )
+
+    before, after = counts(data["usable"]), counts(usable)
+    assert after["switched_from_supplied_frame"] == before["switched_from_supplied_frame"] + 1
+    assert after["supplied_frame_already_unusable"] == before["supplied_frame_already_unusable"]

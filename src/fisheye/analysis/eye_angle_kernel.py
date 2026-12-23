@@ -298,8 +298,11 @@ def _mask_quality_body_frame_row_counts(
     """Gated runs only: how the gated rows of a chunk lost the supplied frame.
 
     ``switched_from_supplied_frame`` counts rows where either eye is gated and
-    the supplied (subject-shape) axes were usable under the v6 rule, so the
-    row takes the keypoint frame only because of the gate.
+    the supplied (subject-shape) axes were usable under the v6 reason-bit-64
+    rule (axis validity, finite axes, finite keypoint eye midpoint; detection
+    success is not part of it), so the row carries bit 64 only because of the
+    gate, whether or not it ends with a body frame (a gated row whose
+    detection failed or whose keypoint frame is invalid has none).
     ``supplied_frame_already_unusable`` counts the other gated rows: their
     supplied axes were unusable anyway (ordinary keypoint-fallback rows).
     """
