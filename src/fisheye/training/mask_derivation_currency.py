@@ -19,8 +19,9 @@ Re-approval. A reviewer may approve an outdated version's labels again
 against the corrected masks. The approved status then carries a
 ``mask_reapproval`` record (written only through
 ``fisheye.shared.keypoint_review_state.write_keypoint_mask_reapproval``)
-listing each re-approved row with the digest of its derivation pixels in every
-compared editable run, as the reviewer was shown them. A differing row is
+listing each re-approved row, who re-approved it and when, with the digest of
+its derivation pixels in every compared editable run, as the reviewer was
+shown them. A differing row is
 accepted while its pixels still have those digests; a later edit makes it
 outdated again. ``ROW_PIXEL_DIGEST_RULE`` is defined here and nowhere else;
 a record with an unknown schema or digest rule makes the version
@@ -685,14 +686,16 @@ def reapprove_mask_derived_rows(
 
     ``served_digests`` maps each re-approved roi_idx to its digests as
     ``mask_derivation_row_digests`` gave them when the row was shown to the
-    reviewer. ``root`` must be open for writing.
+    reviewer. ``root`` must be open for writing. Each row re-approved now is
+    recorded with ``reviewer`` and the current UTC time.
 
     Refuses (``MaskReapprovalError``) unless the version is ``outdated``; the
     served rows are exactly its outdated rows; each served row names exactly
     the compared runs; and every served digest equals the row's current digest
     (the masks have not changed since the reviewer saw them). The shared
     writer then refuses unless the run is ``approved``. Rows an earlier record
-    still accepts are carried into the new record unchanged. Writes only the
+    still accepts are carried into the new record unchanged, with their own
+    reviewer and time. Writes only the
     ``mask_reapproval`` entry of the review status; returns the record.
     """
     reviewer_text = str(reviewer or "").strip()
@@ -731,12 +734,24 @@ def reapprove_mask_derived_rows(
     derivation = _resolve(root, run, run_name)
     if isinstance(derivation, MaskDerivationCheck):  # pragma: no cover - checked above
         raise MaskReapprovalError(f"{label}: {derivation.reason}.")
-    rows = {row: current[row] for row in outdated}
+    now_utc = datetime.now(timezone.utc).isoformat()
+    rows = {
+        row: {
+            "roi_idx": row,
+            "runs": {path: current[row][path] for path in derivation.compared},
+            "reapproved_by": reviewer_text,
+            "reapproved_at_utc": now_utc,
+        }
+        for row in outdated
+    }
     if check.reapproved_rows:
+        # Rows an earlier record still accepts keep their entry exactly:
+        # digests, reviewer and time. A row whose masks changed since is
+        # outdated, so it is not carried but re-approved now.
         previous = derivation.pose.attrs[KEYPOINT_REVIEW_STATUS_ATTR][MASK_REAPPROVAL_KEY]
         carried = {row.roi_idx for row in check.reapproved_rows}
         rows.update(
-            (int(entry["roi_idx"]), dict(entry["runs"]))
+            (int(entry["roi_idx"]), {**entry, "runs": dict(entry["runs"])})
             for entry in previous["rows"]
             if int(entry["roi_idx"]) in carried
         )
@@ -747,12 +762,7 @@ def reapprove_mask_derived_rows(
         "head_source": derivation.head_source,
         "channels": list(derivation.channels),
         "sealed_mask_run": derivation.sealed_mask_run,
-        "rows": [
-            {"roi_idx": row, "runs": {path: rows[row][path] for path in derivation.compared}}
-            for row in sorted(rows)
-        ],
-        "reapproved_by": reviewer_text,
-        "reapproved_at_utc": datetime.now(timezone.utc).isoformat(),
+        "rows": [rows[row] for row in sorted(rows)],
     }
     try:
         stored = write_keypoint_mask_reapproval(derivation.pose.attrs, record)

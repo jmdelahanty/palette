@@ -125,7 +125,9 @@ def test_reapproving_every_outdated_row_makes_the_version_exportable(keypoint_ve
     assert record["sealed_mask_run"] == result["paths"]["mask"]
     assert [row["roi_idx"] for row in record["rows"]] == [0, 2]
     assert all(list(row["runs"]) == [edit] for row in record["rows"])
-    assert record["reapproved_by"] == "second-reviewer"
+    assert all(row["reapproved_by"] == "second-reviewer" for row in record["rows"])
+    assert record["rows"][0]["reapproved_at_utc"] == record["rows"][1]["reapproved_at_utc"]
+    assert "reapproved_by" not in record and "reapproved_at_utc" not in record
     after = _status(path, run)
     assert {k: v for k, v in after.items() if k != MASK_REAPPROVAL_KEY} == before
     assert after[MASK_REAPPROVAL_KEY] == record
@@ -208,8 +210,54 @@ def test_a_later_edit_refuses_only_the_edited_row(keypoint_version):
     assert [row["roi_idx"] for row in second["rows"]] == [0, 2]
     assert second["rows"][0] == first["rows"][0]
     assert second["rows"][1] != first["rows"][1]
-    assert second["reapproved_by"] == "third-reviewer"
+    assert second["rows"][1]["reapproved_by"] == "third-reviewer"
     assert check_mask_derivation(_root(path), run).status == CURRENT
+
+
+def test_a_second_reviewer_leaves_the_first_reviewers_rows_unchanged(keypoint_version):
+    path, result, run = keypoint_version
+    edit = result["paths"]["mask_edit"]
+    _paint(path, edit, 0, BODY, 5, 5)
+    _paint(path, edit, 2, SWIM, 7, 9)
+    _reapprove(path, run, reviewer="first-reviewer")
+    first_bytes = json.dumps(_status(path, run)[MASK_REAPPROVAL_KEY]["rows"], sort_keys=True).encode()
+    # Row 1 is corrected later; a second reviewer re-approves it.
+    _paint(path, edit, 1, BODY, 3, 3)
+    check = check_mask_derivation(_root(path), run)
+    assert [r.roi_idx for r in check.outdated_rows] == [1]
+    assert [r.roi_idx for r in check.reapproved_rows] == [0, 2]
+    record = _reapprove(path, run, reviewer="second-reviewer")
+    print(json.dumps(record, indent=2))
+    assert [(r["roi_idx"], r["reapproved_by"]) for r in record["rows"]] == [
+        (0, "first-reviewer"), (1, "second-reviewer"), (2, "first-reviewer")
+    ]
+    kept = [r for r in record["rows"] if r["roi_idx"] != 1]
+    assert json.dumps(kept, sort_keys=True).encode() == first_bytes
+    stored = _status(path, run)[MASK_REAPPROVAL_KEY]
+    assert stored == record
+    assert json.dumps([r for r in stored["rows"] if r["roi_idx"] != 1], sort_keys=True).encode() == first_bytes
+    # Export accepts both reviewers' rows, through both callers.
+    check = require_current_mask_derivation(_root(path), run)
+    assert check.reason == "current; 3 row(s) re-approved against corrected masks"
+    assert [r.roi_idx for r in check.reapproved_rows] == [0, 1, 2]
+    _selection(path)
+    _discover(path, run)
+
+    # A first-reviewer row corrected again is not carried: it is outdated and
+    # is recorded under whoever re-approves it now.
+    _paint(path, edit, 2, SWIM, 8, 9)
+    check = check_mask_derivation(_root(path), run)
+    assert [r.roi_idx for r in check.outdated_rows] == [2]
+    assert [r.roi_idx for r in check.reapproved_rows] == [0, 1]
+    with pytest.raises(MaskReapprovalError, match=r"not re-approved: \[2\]"):
+        _reapprove(path, run, {}, reviewer="third-reviewer")
+    third = _reapprove(path, run, reviewer="third-reviewer")
+    by_row = {r["roi_idx"]: r for r in third["rows"]}
+    assert by_row[2]["reapproved_by"] == "third-reviewer"
+    assert by_row[2]["runs"] != {r["roi_idx"]: r for r in record["rows"]}[2]["runs"]
+    assert by_row[2]["reapproved_at_utc"] > by_row[0]["reapproved_at_utc"]
+    assert [by_row[0], by_row[1]] == [r for r in record["rows"] if r["roi_idx"] in (0, 1)]
+    assert require_current_mask_derivation(_root(path), run).status == CURRENT
 
 
 def test_an_edit_to_a_row_never_outdated_refuses_only_that_row(keypoint_version):
@@ -259,9 +307,9 @@ def _tamper(path, run, **changes):
         ({"schema_id": "other"}, "unknown schema"),
         ({"digest_rule": "palette.mask_derivation_row_pixels.v2"}, "unknown digest rule"),
         ({"rows": []}, "malformed: rows is not a non-empty list"),
-        ({"reapproved_at_utc": "yesterday"}, "malformed"),
+        ({"reapproved_by": "r"}, r"malformed: fields differ \(missing \[\], unexpected \['reapproved_by'\]\)"),
     ],
-    ids=["version", "bool-version", "schema-id", "digest-rule", "no-rows", "time"],
+    ids=["version", "bool-version", "schema-id", "digest-rule", "no-rows", "record-level-reviewer"],
 )
 def test_an_unknown_or_malformed_record_is_unverifiable(keypoint_version, changes, reason):
     path, result, run = keypoint_version
@@ -315,16 +363,24 @@ def test_writer_refuses_unless_approved_and_validates_the_record(keypoint_versio
             write_keypoint_mask_reapproval({STATUS: {"state": state}}, record)
     with pytest.raises(KeypointReviewStateError, match="keeps an existing approval"):
         write_keypoint_mask_reapproval({}, record)
+    row = record["rows"][0]
     bad = [
-        {k: v for k, v in record.items() if k != "reapproved_by"},
+        {k: v for k, v in record.items() if k != "head_source"},
         {**record, "extra": 1},
-        {**record, "rows": [{"roi_idx": True, "runs": record["rows"][0]["runs"]}]},
-        {**record, "rows": [{"roi_idx": 2, "runs": {"r": "abc"}}]},
+        # Record-level attribution is an unknown key: attribution is per row.
+        {**record, "reapproved_by": "r"},
+        {**record, "reapproved_at_utc": row["reapproved_at_utc"]},
+        {**record, "rows": [{**row, "roi_idx": True}]},
+        {**record, "rows": [{**row, "runs": {"r": "abc"}}]},
         {**record, "rows": record["rows"] * 2},
+        {**record, "rows": [{k: v for k, v in row.items() if k != "reapproved_by"}]},
+        {**record, "rows": [{k: v for k, v in row.items() if k != "reapproved_at_utc"}]},
+        {**record, "rows": [{**row, "reapproved_by": " "}]},
+        {**record, "rows": [{**row, "reapproved_at_utc": "2026-12-23T10:00:00+05:00"}]},
+        {**record, "rows": [{**row, "reapproved_at_utc": "2026-12-23T10:00:00"}]},
+        {**record, "rows": [{**row, "reapproved_at_utc": "yesterday"}]},
         {**record, "channels": ["subject_body", "subject_body"]},
         {**record, "sealed_mask_run": "refined_subject_masks_runs/x"},
-        {**record, "reapproved_at_utc": "2026-12-23T10:00:00+05:00"},
-        {**record, "reapproved_by": " "},
     ]
     for malformed in bad:
         with pytest.raises(KeypointReviewStateError, match="Malformed mask re-approval record"):

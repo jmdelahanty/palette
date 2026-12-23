@@ -819,14 +819,20 @@ run's approved `keypoint_review_status` and changes nothing else:
   "channels": ["subject_body", "swim_bladder"],
   "sealed_mask_run": "subject_mask_runs/mask_tail_snapshot_v1",
   "rows": [
-    {"roi_idx": 2, "runs": {"refined_subject_masks_runs/mask_tail_edit_v1": "<sha256>"}}
-  ],
-  "reapproved_by": "<reviewer>",
-  "reapproved_at_utc": "2026-12-23T17:43:52+00:00"
+    {
+      "roi_idx": 2,
+      "runs": {"refined_subject_masks_runs/mask_tail_edit_v1": "<sha256>"},
+      "reapproved_by": "<reviewer>",
+      "reapproved_at_utc": "2026-12-23T17:43:52+00:00"
+    }
+  ]
 }
 ```
 
-`rows` lists only re-approved outdated rows. Each digest covers that row's
+`rows` lists only re-approved outdated rows, each with who re-approved it and
+when. A later re-approval of other rows carries the earlier rows unchanged
+(digests, reviewer and time); a carried row whose masks changed again is
+outdated and is recorded under whoever re-approves it then. Each digest covers that row's
 derivation channels in one compared editable run, as the reviewer was shown
 them: sha256 over a header naming the digest rule, the channels and the array
 shape, then the uint8 pixels (`ROW_PIXEL_DIGEST_RULE` in

@@ -38,7 +38,7 @@ Mask re-approval
 
 An approved mask-derived tail version may carry a ``mask_reapproval`` record
 in its status (``write_keypoint_mask_reapproval``): rows approved again
-against corrected masks. It is not a review state; any ordinary status write
+against corrected masks, each with its own reviewer and time. It is not a review state; any ordinary status write
 drops it.
 
 Crop anchoring
@@ -130,11 +130,13 @@ _MASK_REAPPROVAL_FIELDS = frozenset(
         "channels",
         "sealed_mask_run",
         "rows",
-        "reapproved_by",
-        "reapproved_at_utc",
     }
 )
-_MASK_REAPPROVAL_ROW_FIELDS = frozenset({"roi_idx", "runs"})
+# Each row names who re-approved it and when: rows carried from an earlier
+# re-approval keep their own reviewer, so no one is credited with another's rows.
+_MASK_REAPPROVAL_ROW_FIELDS = frozenset(
+    {"roi_idx", "runs", "reapproved_by", "reapproved_at_utc"}
+)
 _SEALED_MASK_PARENT = "subject_mask_runs/"
 _HEX = frozenset("0123456789abcdef")
 
@@ -145,6 +147,14 @@ def _nonempty_text(value: object) -> bool:
 
 def _sha256_hex(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+
+
+def _utc_iso_time(value: object) -> bool:
+    try:
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return False
+    return parsed is not None and parsed.utcoffset() == timedelta(0)
 
 
 def _mask_reapproval_row_problems(index: int, row: object) -> list[str]:
@@ -164,6 +174,11 @@ def _mask_reapproval_row_problems(index: int, row: object) -> list[str]:
         problems.append(f"rows[{index}].runs is not a non-empty mapping")
     elif not all(_nonempty_text(k) and _sha256_hex(v) for k, v in runs.items()):
         problems.append(f"rows[{index}].runs must map run paths to sha256 hex digests")
+    if not _nonempty_text(row.get("reapproved_by")):
+        problems.append(f"rows[{index}].reapproved_by is not a non-empty string")
+    stamp = row.get("reapproved_at_utc")
+    if not _utc_iso_time(stamp):
+        problems.append(f"rows[{index}].reapproved_at_utc {stamp!r} is not an ISO time in UTC")
     return problems
 
 
@@ -188,7 +203,7 @@ def mask_reapproval_record_problems(record: object) -> tuple[str, ...]:
     version = record.get("schema_version")
     if isinstance(version, bool) or version != MASK_REAPPROVAL_SCHEMA_VERSION:
         problems.append(f"unknown schema_version {version!r}")
-    for name in ("digest_rule", "head_source", "reapproved_by"):
+    for name in ("digest_rule", "head_source"):
         if not _nonempty_text(record.get(name)):
             problems.append(f"{name} is not a non-empty string")
     channels = record.get("channels")
@@ -217,13 +232,6 @@ def mask_reapproval_record_problems(record: object) -> tuple[str, ...]:
         indices = [repr(row.get("roi_idx")) for row in rows if isinstance(row, Mapping)]
         if len(set(indices)) != len(indices):
             problems.append("rows lists a roi_idx more than once")
-    stamp = record.get("reapproved_at_utc")
-    try:
-        parsed = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
-    except ValueError:
-        parsed = None
-    if parsed is None or parsed.utcoffset() != timedelta(0):
-        problems.append(f"reapproved_at_utc {stamp!r} is not an ISO time in UTC")
     return tuple(problems)
 
 
@@ -257,6 +265,8 @@ def write_keypoint_mask_reapproval(
             {
                 "roi_idx": int(row["roi_idx"]),
                 "runs": {str(k): str(v) for k, v in row["runs"].items()},
+                "reapproved_by": str(row["reapproved_by"]),
+                "reapproved_at_utc": str(row["reapproved_at_utc"]),
             }
             for row in record["rows"]
         ],
