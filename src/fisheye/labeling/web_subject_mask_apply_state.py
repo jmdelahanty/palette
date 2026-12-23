@@ -23,7 +23,12 @@ TAIL_OFFER_KEYS = (
 # no successor (see fisheye.training.mask_tail_apply_refresh). Its refusal is
 # recorded as a TAIL_SUCCESSOR_EVENT so the editor shows it after a reload:
 # ``after`` holds ``source_mask_run`` and a ``tail_refresh`` offer with exactly
-# these keys, and no version, paths, source bindings or tasks.
+# these keys, and no version, paths, source bindings or tasks. Re-approval
+# tasks opened for versions the Apply left outdated are recorded in their own
+# event (web_keypoint_mask_reapproval.TASK_OFFER_EVENT); the offer returned to
+# the editor adds them as ``tail_refresh_tasks``, and outdated versions that
+# are not approved (no task: regenerate them) as
+# ``tail_refresh_outdated_unapproved``.
 TAIL_REFRESH_MASK_HEAD_REFUSED = "not_supported_mask_head_source"
 TAIL_REFUSAL_OFFER_KEYS = (
     "tail_refresh_status",
@@ -317,7 +322,17 @@ def tail_successor_offer(store, runtime, *, apply_id=None, expected_mask_revisio
         return {}
     offer = event["after"]["tail_refresh"]
     if offer.get("tail_refresh_status") == TAIL_REFRESH_MASK_HEAD_REFUSED:
-        return {key: offer[key] for key in TAIL_REFUSAL_OFFER_KEYS}
+        refusal = {key: offer[key] for key in TAIL_REFUSAL_OFFER_KEYS}
+        from .web_keypoint_mask_reapproval import recorded_reapproval_offer
+
+        # Re-approval tasks opened for approved versions this Apply left
+        # outdated, and outdated versions that are not approved (no task).
+        refusal.update(recorded_reapproval_offer(
+            store,
+            task_id=str(event.get("task_id") or runtime.task_id),
+            apply_id=str((event.get("target") or {}).get("apply_id") or ""),
+        ))
+        return refusal
     result = {key: offer[key] for key in TAIL_OFFER_KEYS}
     if "tail_refresh_visible_endpoint_rows" in offer:
         result["tail_refresh_visible_endpoint_rows"] = offer["tail_refresh_visible_endpoint_rows"]

@@ -762,6 +762,8 @@
       const tailOffer = Number(savedOffer?.tail_refresh_mask_revision) === Number(state.edit_revision || 0) ? savedOffer : null;
       const tailTasks = Array.isArray(tailOffer?.tail_refresh_tasks)
         ? tailOffer.tail_refresh_tasks : [];
+      const tailUnapproved = Array.isArray(tailOffer?.tail_refresh_outdated_unapproved)
+        ? tailOffer.tail_refresh_outdated_unapproved : [];
       const tailFailures = Array.isArray(tailOffer?.tail_refresh_failures)
         ? tailOffer.tail_refresh_failures : [];
       const tailSummary = tailOffer?.tail_refresh_status === "complete"
@@ -774,7 +776,13 @@
             " in <a href=\"/my-work\">your task queue</a>." : "") + "</p>"
         : (tailOffer?.tail_refresh_detail
           ? "<p class=\"status error\"><b>Tail review not refreshed</b> Mask revision " + Number(tailOffer.tail_refresh_mask_revision) + ". " +
-            escapeSupportText(tailOffer.tail_refresh_detail) + "</p>"
+            escapeSupportText(tailOffer.tail_refresh_detail) +
+            (tailTasks.length ? " The tail labels are outdated against the corrected masks; re-approve them in " +
+              tailTasks.map((task) => escapeSupportText(task.task_id)).join(", ") +
+              " (<a href=\"/my-work\">your task queue</a>) or regenerate them." : "") +
+            (tailUnapproved.length ? " " + tailUnapproved.length + " version(s) that are not approved (" +
+              tailUnapproved.map((item) => escapeSupportText(item.refined_run)).join(", ") +
+              ") are outdated against the corrected masks and must be regenerated from them; they cannot be re-approved." : "") + "</p>"
           : "");
       document.getElementById("summary").innerHTML =
         "<p><b>ROI</b> " + payload.roi_idx + " / <b>" + (payload.frame_index_domain === "legacy_training_sample_row" ? "source training row" : "frame") + "</b> " + (payload.frame_idx ?? "") + "</p>" +

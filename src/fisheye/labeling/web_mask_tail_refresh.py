@@ -224,7 +224,16 @@ def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revisio
     Recorded like a completed successor (same event type, keyed by Apply ID)
     so ``tail_successor_offer`` returns it after a reload, with the same
     post-Apply ``tail_refresh_mask_revision`` the successor path records.
+
+    The refused refresh leaves every mask-derived version compared with this
+    mask run outdated if the edit changed its derivation pixels; each such
+    approved version gets a re-approval task scoped to its outdated rows
+    (``web_keypoint_mask_reapproval``), recorded once per Apply in its own
+    event. The offer lists them as ``tail_refresh_tasks`` and outdated
+    versions that are not approved as ``tail_refresh_outdated_unapproved``;
+    the refusal event itself keeps its recorded shape.
     """
+    from .web_keypoint_mask_reapproval import mask_reapproval_tasks_after_refused_refresh
     from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
 
     existing = tail_successor_event(
@@ -246,6 +255,9 @@ def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revisio
                 },
             },
         )
+    mask_reapproval_tasks_after_refused_refresh(
+        store, runtime, apply_id=apply_id, mask_revision=int(expected_mask_revision)
+    )
     return tail_successor_offer(
         store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision
     )

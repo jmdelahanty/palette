@@ -48,6 +48,9 @@ class KeypointRuntimeSession:
     task_scope_sha256: str | None = None
     request_generation: int = 0
     request_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    # (key, MaskDerivationCheck) for a mask-derived version; see
+    # web_keypoint_mask_reapproval.runtime_mask_derivation_check.
+    mask_derivation_cache: tuple | None = field(default=None, repr=False)
 
 @dataclass
 class DetectRuntimeSession:
@@ -686,7 +689,30 @@ def _keypoint_runtime_state(
 
         state.update(keypoint_checkpoint_state(store, runtime))
         state["task_review_scope"] = runtime_task_review_scope(store, runtime, workflow_kind="keypoints")
+    notice = _keypoint_mask_derivation_notice(runtime, store)
+    if notice is not None:
+        # Only mask-derived versions that are outdated, unverifiable or carry a
+        # re-approval (or a re-approval task's session) carry this key.
+        state["mask_derivation"] = notice
     return dict(_redact_labeler_runtime_payload(state))
+
+
+def _keypoint_mask_derivation_notice(runtime: KeypointRuntimeSession, store: Any = None) -> dict[str, object] | None:
+    from .web_keypoint_mask_reapproval import (
+        is_mask_derived_runtime,
+        keypoint_mask_derivation_notice,
+    )
+
+    if not is_mask_derived_runtime(runtime):
+        return None
+    try:
+        return keypoint_mask_derivation_notice(runtime, store)
+    except Exception as exc:  # the editor must still open; export checks again
+        return {
+            "status": "check_failed",
+            "reason": _labeler_safe_error_details(exc),
+            "message": "Whether these mask-derived labels are current with their masks could not be checked.",
+        }
 
 def _refresh_keypoint_queue(runtime: KeypointRuntimeSession, backend_module: Any) -> None:
     indices = backend_module.filter_review_rois(

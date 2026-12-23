@@ -79,6 +79,16 @@ async function summaryFor(tailRefresh, editRevision) {
   assert(!shown.includes("Refreshed tail review"));
   const older = await summaryFor(refusal, 4);
   assert(!older.includes("Tail review not refreshed"), "an older revision's refusal must not show");
+  assert(!shown.includes("re-approve them in"), "no task, no re-approval line");
+  const withTask = await summaryFor({...refusal, tail_refresh_tasks: [
+    {task_id: "native-mask-reapproval-pose-r3", workflow_kind: "keypoints", title: "Re-approve"},
+  ]}, 3);
+  assert(withTask.includes("re-approve them in [native-mask-reapproval-pose-r3]"));
+  const unapproved = await summaryFor({...refusal, tail_refresh_outdated_unapproved: [
+    {refined_run: "pose_m1", review_state: "pending", outdated_row_count: 2},
+  ]}, 3);
+  assert(unapproved.includes("1 version(s) that are not approved ([pose_m1]) are outdated against the corrected masks and must be regenerated from them; they cannot be re-approved."));
+  assert(!unapproved.includes("re-approve them in"));
   const none = await summaryFor({}, 3);
   assert(!none.includes("Tail review not refreshed"));
   const complete = await summaryFor({

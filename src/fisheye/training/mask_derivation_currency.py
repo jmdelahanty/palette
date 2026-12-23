@@ -421,6 +421,12 @@ def mask_derivation_row_digests(
             f"({derivation.status}): {derivation.reason}."
         )
     wanted = _row_indices(rows, derivation.rows)
+    opened = _open_compared_for_rows(root, derivation, wanted)
+    return _digests(derivation, opened, wanted) if wanted else {}
+
+
+def _open_compared_for_rows(root: Any, derivation: _Derivation, wanted: list[int]) -> dict[str, Any]:
+    """Every compared run, opened; refuses one whose row identity differs in ``wanted``."""
     opened = {}
     for path in derivation.compared:
         found = _open_compared(root, derivation, path)
@@ -441,7 +447,52 @@ def mask_derivation_row_digests(
                     f"rows do not match the version ({name})."
                 )
         opened[path] = found
-    return _digests(derivation, opened, wanted) if wanted else {}
+    return opened
+
+
+def mask_derivation_compared_runs(
+    root: Any, run: Any, *, run_name: str | None = None
+) -> tuple[str, ...]:
+    """The editable mask runs a mask-derived version is compared with.
+
+    Empty for a run that is not a mask-derived tail version or whose
+    derivation cannot be resolved (``check_mask_derivation`` says why).
+    Reads attributes and array shapes only, never pixels.
+    """
+    derivation = _resolve(root, run, run_name)
+    if isinstance(derivation, MaskDerivationCheck):
+        return tuple(derivation.compared_runs)
+    return derivation.compared
+
+
+def mask_derivation_row_pixels(
+    root: Any, run: Any, row: int, *, run_name: str | None = None
+) -> dict[str, tuple[np.ndarray, str]]:
+    """One row's current derivation pixels in every compared run, with their digests.
+
+    Returns ``{compared run path: (pixels, digest)}``: ``pixels`` is the row's
+    ``(channels, H, W)`` uint8 derivation channels in ``DERIVATION_CHANNELS``
+    order and ``digest`` is ``ROW_PIXEL_DIGEST_RULE`` applied to exactly those
+    pixels, so a caller that shows them can bind the digests to what it
+    showed. The digests equal ``mask_derivation_row_digests`` for the row.
+    Refuses like ``mask_derivation_row_digests``. Read-only.
+    """
+    derivation = _resolve(root, run, run_name)
+    if isinstance(derivation, MaskDerivationCheck):
+        raise MaskReapprovalError(
+            f"Refined keypoint run {derivation.run!r} has no mask derivation pixels "
+            f"({derivation.status}): {derivation.reason}."
+        )
+    (index,) = _row_indices([row], derivation.rows)
+    opened = _open_compared_for_rows(root, derivation, [index])
+    out = {}
+    for path in derivation.compared:
+        _, masks, labels = opened[path]
+        channels = [labels.index(channel) for channel in derivation.channels]
+        pixels = np.asarray(masks.oindex[index:index + 1, channels])[0]
+        digest = _row_pixel_digest(pixels, derivation.channels)
+        out[path] = (np.asarray(pixels, dtype=np.uint8), digest)
+    return out
 
 
 def check_mask_derivation(
