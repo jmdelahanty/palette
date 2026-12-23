@@ -541,6 +541,11 @@ session, handed over by PR-monitor.
   - fixtures with one preserved rig and one reflected rig (omnifin0 as the reflected one);
   - move the space registry and transform-record schemas to agent-contracts, next to `citrus-palette/coordinate_spaces_v1/` (`systems/` holds links only).
 
+**Known deviation fixed for new labels, 2026-12-23 (Jeremy's go, given in a Palette session): mask-derived tail keypoints.**
+- Stored ROI keypoints are `continuous` (§2: pixel `i` centred at `i + 0.5`). The training tail recipes (`training/mask_tail_keypoints.py`) stored the subject-shape raster geometry's tail stations and snout tip unshifted, so those points were `pixel_center` values in a `continuous` array: 0.5 px up and left.
+- New versions use named successor recipes (`…_continuous_px_v1` to `…_continuous_px_v4`, `stored_point_convention: continuous_pixel_edge`). They shift head points by −0.5 px into the geometry and every mask-derived output by +0.5 px. Historical recipe ids keep their meaning and outputs; no stored version is rewritten, and export applies no shift to them. Mask-Apply successors keep their source's convention.
+- Not changed here: the analysis subject-shape runs (`analysis/subject_shape_runs.py`) have the same raster-index points, and `shared/subject_shape_coordinate_publication.py` translates them with the `continuous` row offsets and no +0.5 (`transform_subject_shape_geometry_to_source_camera`). That is a separate decision.
+
 ### Orientation check, omnifin0, 2026-11-15 (NIR filters off)
 
 Run on Jeremy's go. Rig `omnifin0`, `rig_geometry_revision` 16, rig file
