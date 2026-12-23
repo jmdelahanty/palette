@@ -112,6 +112,46 @@ def _exact(group: Any, name: str, *, dtype: Any, shape: tuple[int, ...], label: 
     return array
 
 
+def require_published_run_view(store: Path | str, *, stage: str, run_name: str) -> str:
+    """Refuse a run that a consolidated store root does not yet show as complete.
+
+    A training store is a mutable archive, so writers and this validator read
+    it unconsolidated (AGENTS.md, "Consolidated Metadata Read Policy"). A store
+    root may still carry consolidated metadata for readers that use it; then the
+    writer re-consolidates as its last step, and until it has, the run is only
+    half published (a job killed between ``mark_run_complete`` and the
+    consolidation). Returns ``"unconsolidated_store"`` when the root carries no
+    consolidated metadata, else ``"consolidated_view_complete"`` once the
+    consolidated view shows ``stage/run_name`` complete with the same
+    completion timestamp as the direct metadata.
+    """
+
+    import zarr
+
+    store = Path(store)
+    try:
+        root_meta = json.loads((store / "zarr.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _fail(f"store root metadata unreadable: {exc}")
+    if root_meta.get("consolidated_metadata") is None:
+        return "unconsolidated_store"
+    direct = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    view = zarr.open_group(str(store), mode="r", use_consolidated=True)
+    label = f"{stage}/{run_name}"
+    try:
+        shown = dict(view[stage][run_name].attrs)
+    except KeyError:
+        _fail(f"{label} is not in the store's consolidated metadata: the run was not published "
+              "(re-consolidate the store root)")
+    written = dict(direct[stage][run_name].attrs)
+    if (shown.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE
+            or shown.get(RUN_COMPLETED_AT_ATTR) != written.get(RUN_COMPLETED_AT_ATTR)):
+        _fail(f"{label}: the store's consolidated metadata shows it as "
+              f"{shown.get(RUN_COMPLETION_STATUS_ATTR)!r}, not the completed run: the run was not "
+              "published (re-consolidate the store root)")
+    return "consolidated_view_complete"
+
+
 def validate_subject_mask_seed_run(
     store: Path | str,
     *,
@@ -150,6 +190,7 @@ def validate_subject_mask_seed_run(
 
     if attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
         _fail(f"{label} is not marked complete ({attrs.get(RUN_COMPLETION_STATUS_ATTR)!r})")
+    published_view = require_published_run_view(store, stage="subject_mask_runs", run_name=str(run))
     if attrs.get("stage_selector_eligible") is not False:
         _fail(f"{label} must be selector-ineligible (a seed is a candidate)")
     if attrs.get("method") != SEED_METHOD or attrs.get("run_semantics") != SEED_RUN_SEMANTICS:
@@ -305,6 +346,7 @@ def validate_subject_mask_seed_run(
         "seed_valid_counts": [int(v) for v in valid.sum(axis=0)],
         "component_provenance": provenance,
         "completed_at": attrs.get(RUN_COMPLETED_AT_ATTR),
+        "published_view": published_view,
     })
 
 
@@ -322,6 +364,7 @@ __all__ = [
     "SEED_VALID_ARRAY",
     "SEED_VALIDITY_CONTRACT_ATTR",
     "SubjectMaskSeedValidationError",
+    "require_published_run_view",
     "seed_payload_sha256",
     "validate_subject_mask_seed_run",
 ]

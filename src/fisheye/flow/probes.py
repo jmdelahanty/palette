@@ -295,6 +295,17 @@ def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
     if not report.get("valid") or report.get("run_name") != run:
         errors = [str(issue.get("message")) for issue in report.get("errors") or []]
         raise ProbeNotSatisfied("; ".join(errors) or f"editable run {run!r} is not valid")
+    from fisheye.segmentation.subject_mask_seed_validation import (
+        SubjectMaskSeedValidationError,
+        require_published_run_view,
+    )
+
+    try:
+        published_view = require_published_run_view(
+            store, stage="refined_subject_masks_runs", run_name=run
+        )
+    except SubjectMaskSeedValidationError as exc:
+        raise ProbeNotSatisfied(f"the editable run is not published: {exc}") from exc
     root = _open(store)
     source = root["refined_subject_masks_runs"][run].attrs.get("source_subject_mask_run")
     if source != seed_run:
@@ -312,6 +323,7 @@ def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
         "available_components": report["available_components"],
         "warnings": report["warnings"],
         "seed_validity": carried,
+        "published_view": published_view,
     })
 
 

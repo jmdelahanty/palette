@@ -75,8 +75,6 @@ from ..shared.zarr_helpers import (
     open_zarr_group_direct,
 )
 from ..shared.zarr_run_completion import (
-    RUN_COMPLETION_STATUS_ATTR,
-    RUN_STATUS_COMPLETE,
     mark_run_complete,
     mark_run_failed,
     mark_run_started,
@@ -723,8 +721,15 @@ def publish_consolidated_run_view(store: Path, *, stage: str, run_name: str) -> 
 
     A store root without consolidated metadata is left as it is. Shared with
     ``fisheye.utils.prepare_refined_subject_mask_run`` so both steps that write
-    into a training store publish it the same way.
+    into a training store publish it the same way. The check is the one the
+    validators apply (``require_published_run_view``): a run whose job stopped
+    before this step does not validate.
     """
+
+    from .subject_mask_seed_validation import (
+        SubjectMaskSeedValidationError,
+        require_published_run_view,
+    )
 
     try:
         root_meta = json.loads((Path(store) / "zarr.json").read_text(encoding="utf-8"))
@@ -733,15 +738,10 @@ def publish_consolidated_run_view(store: Path, *, stage: str, run_name: str) -> 
     if root_meta.get("consolidated_metadata") is None:
         return
     consolidate_metadata_capture_expected_warnings(store)
-    import zarr
-
-    view = zarr.open_group(str(store), mode="r", use_consolidated=True)
     try:
-        status = view[stage][run_name].attrs.get(RUN_COMPLETION_STATUS_ATTR)
-    except KeyError as exc:
-        raise RuntimeError(f"the consolidated view does not show {stage}/{run_name}") from exc
-    if status != RUN_STATUS_COMPLETE:
-        raise RuntimeError(f"the consolidated view shows {stage}/{run_name} as {status!r}")
+        require_published_run_view(store, stage=stage, run_name=run_name)
+    except SubjectMaskSeedValidationError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def _parser() -> argparse.ArgumentParser:

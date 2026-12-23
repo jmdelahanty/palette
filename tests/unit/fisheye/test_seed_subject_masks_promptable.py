@@ -197,6 +197,41 @@ def test_a_consolidated_store_is_reconsolidated_to_show_the_run(tmp_path):
     assert view["subject_mask_runs"]["seed_001"].attrs[RUN_COMPLETION_STATUS_ATTR] == "complete"
 
 
+def test_a_run_whose_job_stopped_before_consolidation_does_not_validate(tmp_path, monkeypatch):
+    """Review finding S2: complete in the direct metadata, absent from the consolidated view."""
+
+    store = fx.make_store(tmp_path / "c.zarr", consolidated=True)
+    path = tmp_path / "c.npz"
+    fx.write_intermediate(store, path)
+    # The job is killed after mark_run_complete, before the re-consolidation.
+    monkeypatch.setattr(seed_mod, "publish_consolidated_run_view", lambda *a, **k: None)
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, path))
+    monkeypatch.undo()
+    assert _run(store).attrs[RUN_COMPLETION_STATUS_ATTR] == "complete"
+    with pytest.raises(SubjectMaskSeedValidationError, match="not published"):
+        _validate(store)
+    # Publishing it (as the writer's last step does) makes it valid.
+    from fisheye.shared.zarr_helpers import consolidate_metadata_capture_expected_warnings
+
+    consolidate_metadata_capture_expected_warnings(store)
+    assert len(_validate(store)) == 64
+
+
+def test_an_editable_run_whose_job_stopped_before_consolidation_is_not_done(tmp_path, monkeypatch):
+    from fisheye.utils import prepare_refined_subject_mask_run as prepare_mod
+
+    store = fx.make_store(tmp_path / "c.zarr", consolidated=True)
+    path = tmp_path / "c.npz"
+    fx.write_intermediate(store, path)
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, path))
+    monkeypatch.setattr(seed_mod, "publish_consolidated_run_view", lambda *a, **k: None)
+    prepare_mod.prepare_refined_subject_mask_run(store, subject_run="seed_001", refined_run="edit_001")
+    monkeypatch.undo()
+    with pytest.raises(probes.ProbeNotSatisfied, match="not published"):
+        probes.refined_subject_mask_editable_run(
+            {"training_zarr": str(store), "editable_run": "edit_001", "seed_run": "seed_001"})
+
+
 # --- the validator ---------------------------------------------------------------
 
 

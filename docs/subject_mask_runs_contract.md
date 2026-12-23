@@ -446,6 +446,14 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   valid body, and a valid one with more than that fraction outside the body. `seed_intermediate` records the intermediate's sha256.
   `seed_payload_sha256` covers `masks_roi`, `mask_probs_roi`, `seed_valid` and
   `seed_reason_code` as written.
+- Publication: the training store is a mutable archive, so the writer and the
+  validator read it unconsolidated and the completion marker is written
+  before any consolidation. When the store root carries consolidated
+  metadata, the writer re-consolidates as its last step, and the validator
+  (and the editable-run probe) refuse a run that the consolidated view does
+  not show complete with the same completion timestamp: a job stopped
+  between the marker and the consolidation leaves a run that does not
+  validate until the root is re-consolidated.
 - The editable run made from a seed by `prepare_refined_subject_run` carries
   `seed_valid` (see "`seed_valid` semantics" in
   `docs/refined_subject_masks_runs_contract.md`), and the training export
