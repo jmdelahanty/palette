@@ -65,6 +65,7 @@ from fisheye.shared.zarr.storage_profiles import (
     DETECTION_PUBLISHED_ACCESS_AWARE_V1,
     StorageProfile,
 )
+from fisheye.shared.zarr.training_base_frames import require_camera_frames
 from fisheye.shared.zarr.training_image_storage import (
     SAMPLED_TRAINING_DOWNSAMPLE_TRANSFORM_SCHEMA_ID,
     SAMPLED_TRAINING_IMAGE_STORAGE_SCHEMA_ID,
@@ -231,6 +232,7 @@ def _mapping_from_archive(
     root = open_zarr_group_direct(archive, mode="r")
     if str(root.attrs.get("zarr_purpose") or "").strip().lower() != "training":
         raise ValueError("Sampled detection binding requires a training-purpose Zarr.")
+    require_camera_frames(root, consumer="Publishing a detector run on the training base")
     raw = root.get("raw_video")
     if raw is None:
         raise ValueError("Training Zarr lacks raw_video.")

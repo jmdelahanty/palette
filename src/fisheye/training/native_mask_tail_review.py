@@ -1,8 +1,17 @@
-"""Seed versioned ROI annotations from reviewed native masks and named keypoints.
+"""Seed versioned ROI annotations from reviewed native masks and a named head source.
 
 The source archive and its selectors remain intact. Outputs are independent,
 selector-ineligible annotation snapshots using the same tail geometry and editor
 as recovered datasets, with native frame/crop identities explicitly preserved.
+
+The three head points (swim_bladder, eye_left, eye_right) that orient the tail
+come from the head source the caller names; there is no fallback between them:
+
+- ``keypoints`` (default): a manually approved ``refined_keypoints_runs`` run.
+  Its head, snout and fin landmarks are carried by name.
+- ``masks``: the pixel centroids of the approved mask run's own
+  ``swim_bladder``, ``eye_left`` and ``eye_right`` channels. No keypoint run is
+  read; the snout tip is mask-derived and fins start missing.
 """
 
 from __future__ import annotations
@@ -18,11 +27,21 @@ import zarr
 from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
+from fisheye.shared.recovered_training_review_contract import (
+    NATIVE_HEAD_SOURCE_KEYPOINTS,
+    NATIVE_HEAD_SOURCE_MASKS,
+    NATIVE_HEAD_SOURCES,
+    checked_native_head_source,
+)
 from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     consolidate_metadata_capture_expected_warnings,
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
+from fisheye.training.mask_tail_keypoints import (
+    MASK_HEAD_POINT_METHOD,
+    mask_centroid_head_points,
+)
 from fisheye.training.recover_merged_training_recording import _sha256_array
 from fisheye.training.recover_merged_subject_masks import (
     publish_review_payload,
@@ -65,7 +84,21 @@ def _row_ids(group, crop_frames):
     return ids.astype(np.int64)
 
 
-def read_native_source(archive, *, mask_run, keypoint_run):
+def read_native_source(
+    archive, *, mask_run, keypoint_run=None, head_source=NATIVE_HEAD_SOURCE_KEYPOINTS
+):
+    """Snapshot one native source; ``head_source`` names where head points come from.
+
+    ``keypoints`` requires ``keypoint_run`` and reads it exactly as before this
+    option existed. ``masks`` refuses a ``keypoint_run`` and reads none.
+    """
+    checked_native_head_source(head_source)
+    if head_source == NATIVE_HEAD_SOURCE_MASKS:
+        if keypoint_run is not None:
+            raise ValueError(
+                "Head source 'masks' reads no keypoint run; do not name one"
+            )
+        return _read_native_mask_head_source(archive, mask_run=mask_run)
     # The native archive contains mutable reviewed labels; consolidated metadata
     # must not hide new groups or current review attrs while taking the snapshot.
     root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
@@ -79,6 +112,11 @@ def read_native_source(archive, *, mask_run, keypoint_run):
         if not name or name.startswith(".") or "/" in name:
             raise ValueError("Exact non-hidden run names are required")
     mask = root[f"refined_subject_masks_runs/{mask_run}"]
+    if f"refined_keypoints_runs/{keypoint_run}" not in root:
+        raise ValueError(
+            f"Head source 'keypoints' needs refined_keypoints_runs/{keypoint_run}, "
+            "which this archive does not have"
+        )
     pose = root[f"refined_keypoints_runs/{keypoint_run}"]
     crop_run = keypoint_source_crop_run_from_attributes(mask.attrs)
     if keypoint_source_crop_run_from_attributes(pose.attrs) != crop_run:
@@ -192,16 +230,140 @@ def read_native_source(archive, *, mask_run, keypoint_run):
     return arrays, labels, binding
 
 
+def _read_native_mask_head_source(archive, *, mask_run):
+    """Snapshot approved masks; head points are their head-channel centroids.
+
+    Every requirement of the keypoint-sourced reader that concerns the masks
+    holds here too: a complete run, every component manually approved for
+    training, binary pixels, every channel available and no partially
+    supervised rows. The run must also carry ``eye_left`` and ``eye_right``.
+    """
+    root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
+    if root.attrs.get("zarr_purpose") != "training" or not root.attrs.get(
+        "recording_id"
+    ):
+        raise ValueError(
+            "A native training archive with recording identity is required"
+        )
+    if not mask_run or mask_run.startswith(".") or "/" in mask_run:
+        raise ValueError("Exact non-hidden run names are required")
+    mask = root[f"refined_subject_masks_runs/{mask_run}"]
+    crop_run = keypoint_source_crop_run_from_attributes(mask.attrs)
+    crop = root[f"crop_runs/{crop_run}"]
+    labels = tuple(mask.attrs.get("mask_labels", []))
+    reviews = mask.attrs.get("component_review_statuses", {})
+    if (
+        not {"subject_body", "swim_bladder"}.issubset(labels)
+        or len(set(labels)) != len(labels)
+        or not mask.attrs.get("label_schema_id")
+        or any(not _approved(reviews.get(name)) for name in labels)
+        or not is_run_complete(mask, legacy_default=False)
+    ):
+        raise ValueError("Complete, manually approved training masks are required")
+    missing = [name for name in HEAD_LABELS if name not in labels]
+    if missing:
+        raise ValueError(
+            "Head source 'masks' needs mask channels "
+            + ", ".join(HEAD_LABELS)
+            + f"; mask run {mask_run!r} lacks "
+            + ", ".join(missing)
+        )
+    frames = np.asarray(crop["frame_indices"][:])
+    mask_ids = _row_ids(mask, frames)
+    n = len(mask_ids)
+    images, masks = crop["roi_images"], mask["masks_roi"]
+    if (
+        images.ndim != 3
+        or images.dtype != np.uint8
+        or images.shape[0] != len(frames)
+        or masks.shape != (n, len(labels), *images.shape[1:])
+        or masks.dtype != np.uint8
+    ):
+        raise ValueError("Dense masks and grayscale images disagree")
+    size = n * (
+        np.prod(images.shape[1:])
+        + np.prod(masks.shape[1:])
+        + len(HEAD_LABELS) * 2 * np.dtype(np.float32).itemsize
+    )
+    if size > MAX_SOURCE_BYTES:
+        raise ValueError(
+            "Native snapshot exceeds the bounded 512 MiB source payload limit"
+        )
+    mask_values = np.asarray(masks[:])
+    if np.any(mask_values > 1):
+        raise ValueError("Native multilabel masks must contain only binary 0/1 pixels")
+    available = np.asarray(mask["available_channels"][:], dtype=bool)
+    if available.shape != (len(labels),) or not available.all():
+        raise ValueError("Every declared mask channel must be available")
+    target_valid = np.ones((n, len(labels)), bool)
+    if "target_valid_channels" in mask:
+        target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
+        if target_valid.shape != (n, len(labels)) or not target_valid.all():
+            raise ValueError("Partially supervised mask rows are not accepted")
+    arrays = {
+        "roi_images": np.asarray(images.oindex[mask_ids]),
+        "masks_roi": mask_values,
+        "head_keypoints_roi": mask_centroid_head_points(mask_values, labels),
+        "source_training_crop_row_ids": mask_ids,
+        "frame_indices": frames[mask_ids],
+        "source_bbox_norm_coords": np.asarray(
+            crop["bbox_norm_coords"].oindex[mask_ids]
+        ),
+        "target_valid_channels": target_valid,
+        "detection_source": np.asarray(crop["detection_source"].oindex[mask_ids]),
+    }
+    if arrays["source_bbox_norm_coords"].shape != (n, 4) or arrays[
+        "detection_source"
+    ].shape != (n,):
+        raise ValueError("Native crop metadata axes disagree")
+    if "roi_coordinates_full" in crop:
+        arrays["source_roi_coordinates_full"] = np.asarray(
+            crop["roi_coordinates_full"].oindex[mask_ids]
+        )
+        if arrays["source_roi_coordinates_full"].shape != (n, 2):
+            raise ValueError("Native crop origins must have one xy pair per row")
+    binding = {
+        "source_kind": "native_reviewed_training_masks_v1",
+        "source_archive": str(Path(archive).resolve()),
+        "source_metadata_mode": "unconsolidated_mutable_snapshot",
+        "recording_id": root.attrs["recording_id"],
+        # No keypoint run is read, so none is named.
+        "head_source": NATIVE_HEAD_SOURCE_MASKS,
+        "head_point_method": MASK_HEAD_POINT_METHOD,
+        "head_point_labels": list(HEAD_LABELS),
+        "mask_run": mask_run,
+        "crop_run": crop_run,
+        "mask_run_attrs": dict(mask.attrs),
+        "crop_run_attrs": dict(crop.attrs),
+        "source_array_sha256": {
+            name: _sha256_array(value) for name, value in arrays.items()
+        },
+        "historical_edit_records": "source_run_retained; no invented per-point edit history",
+        "coordinate_projection": "identity_roi_copy; sensor origins retained only as sealed source lineage",
+    }
+    return arrays, labels, binding
+
+
 def generate_native_mask_review(
     *,
     archive,
     mask_run,
-    keypoint_run,
+    keypoint_run=None,
     version,
+    head_source=NATIVE_HEAD_SOURCE_KEYPOINTS,
     apply=False,
     scratch_root=Path("/tmp"),
     refined_mask_run=None,
 ):
+    """Plan, or with ``apply`` publish, one native annotation version.
+
+    ``head_source`` must name where the head points come from:
+    ``"keypoints"`` (default; needs ``keypoint_run``) or ``"masks"`` (refuses
+    ``keypoint_run``). With ``masks`` and ``refined_mask_run``, the head points
+    are recomputed from the corrected masks the tail is derived from, and
+    ``derivation_head_keypoints_sha256`` binds them.
+    """
+    checked_native_head_source(head_source)
     archive = Path(archive).resolve()
     paths = run_paths(version, native=True)
     if any((archive / path).exists() for path in paths.values()):
@@ -209,12 +371,21 @@ def generate_native_mask_review(
 
     def read_source():
         arrays, labels, binding = read_native_source(
-            archive, mask_run=mask_run, keypoint_run=keypoint_run
+            archive, mask_run=mask_run, keypoint_run=keypoint_run,
+            head_source=head_source,
         )
         if refined_mask_run is not None:
             arrays, binding = use_refined_mask_snapshot(
                 archive, refined_mask_run, arrays, labels, binding
             )
+            if head_source == NATIVE_HEAD_SOURCE_MASKS:
+                # Mask-sourced head points follow the masks the tail uses.
+                head = mask_centroid_head_points(arrays["masks_roi"], labels)
+                arrays = {**arrays, "head_keypoints_roi": head}
+                binding = {
+                    **binding,
+                    "derivation_head_keypoints_sha256": _sha256_array(head),
+                }
         return arrays, labels, binding
 
     arrays, labels, binding = read_source()
@@ -262,7 +433,14 @@ def generate_native_mask_review(
     tasks = review_tasks(archive, binding["recording_id"], result, version)
     for task in tasks:
         task["dataset_id"] = f"{binding['recording_id']}:native_mask_tail:{version}"
-        if task["workflow_kind"] == "keypoints":
+        if task["workflow_kind"] == "keypoints" and head_source == NATIVE_HEAD_SOURCE_MASKS:
+            task["title"] = (
+                "Review mask-derived head, snout, and tail; add pectoral fin labels (19 points)"
+            )
+            task["notes"] = (
+                "Head3 are centroids of the approved swim-bladder and eye masks (no keypoint run was read). Snout tip and tail11 derived from the body mask; fins missing. Rows with an empty head mask have no head point and no tail. Complete missing labels and review every crop."
+            )
+        elif task["workflow_kind"] == "keypoints":
             task["title"] = (
                 "Review mask-derived tail and retained head, snout, and fin labels (19 points)"
             )
@@ -285,7 +463,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--mask-run", required=True)
-    parser.add_argument("--keypoint-run", required=True)
+    parser.add_argument(
+        "--head-source",
+        choices=NATIVE_HEAD_SOURCES,
+        default=NATIVE_HEAD_SOURCE_KEYPOINTS,
+        help="Where the swim_bladder/eye_left/eye_right head points come from: "
+        "an approved keypoint run (--keypoint-run), or the centroids of the "
+        "approved mask run's own head channels (no keypoint run is read)",
+    )
+    parser.add_argument(
+        "--keypoint-run",
+        help="Approved refined_keypoints_runs run; required with --head-source "
+        "keypoints, refused with --head-source masks",
+    )
     parser.add_argument(
         "--refined-mask-run",
         help="Use corrected dense masks from an earlier native annotation version",
@@ -295,6 +485,10 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
     args = vars(parser.parse_args(argv))
+    if args["head_source"] == NATIVE_HEAD_SOURCE_KEYPOINTS and not args["keypoint_run"]:
+        parser.error("--keypoint-run is required with --head-source keypoints")
+    if args["head_source"] == NATIVE_HEAD_SOURCE_MASKS and args["keypoint_run"]:
+        parser.error("--head-source masks reads no keypoint run; omit --keypoint-run")
     report = args.pop("report")
     if report.exists():
         raise FileExistsError(report)

@@ -15,6 +15,7 @@ from typing import Any
 from fisheye.analysis.eye_angle_analysis import (
     EYE_ANGLE_METHOD_VERSION_V7,
     v7_ellipse_eye_geometry_run_from_attrs,
+    v7_ellipse_source_authority_from_attrs,
     validate_eye_angle_persisted_contract_manifests,
 )
 from fisheye.analysis.eye_angle_io import (
@@ -54,8 +55,10 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     load_completed_ineligible_subject_shape_coordinate_publication,
     validate_sealed_subject_shape_publication_metadata,
 )
+from fisheye.shared.eye_geometry_run_contract import eye_geometry_run_path
 from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
+    validate_live_eye_geometry_run_authority,
     validate_staged_subject_shape_eye_geometry_authority,
 )
 from fisheye.shared.zarr_io import open_zarr_root
@@ -270,6 +273,45 @@ def _verify_subject_shape(
     )
 
 
+def _verify_v7_eye_geometry_source(root: Any, attrs: Mapping[str, Any]) -> None:
+    """Require a v7 run's sealed eye-geometry source to be the live sealed run.
+
+    Metadata level, like the subject-shape re-check (``verify_payload=False``):
+    no array contents are read.  Checked: the ``ellipse_source`` fields copied
+    from its sealed eye-geometry authority equal that authority; the
+    eye-geometry run exists (a missing one is refused, as a missing
+    subject-shape publication is); the live run passes the contract
+    validator's attribute and array-metadata checks (complete,
+    selector-ineligible, closed group/array/attr inventories, dtypes, shapes,
+    fill values and layout, pre-release forms refused by name, scientific
+    identity, execution and manifest records reproduce their stored digests,
+    the manifest's non-content fields match the run, recipe, pixel provider,
+    the refined source binding against the refined run's attributes, the
+    pixel binding's own consistency, the row-identity contract digest); and
+    the authority rebuilt from those attributes equals the sealed one.
+    Not checked: that the arrays' bytes still match their recorded content
+    digests, the row-identity key values and carried row arrays, the pixel
+    digest scopes re-traced from the source runs, and the per-row values.
+    v7 consumed the arrays at apply, where the full validation ran; run the
+    eye-geometry ``validate`` command to re-check the bytes.
+    """
+
+    authority = v7_ellipse_source_authority_from_attrs(attrs)
+    run_path = eye_geometry_run_path(str(authority["source_eye_geometry_run"]))
+    if root.get(run_path) is None:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} sealed eye-geometry source {run_path} is "
+            "missing from the archive."
+        )
+    try:
+        validate_live_eye_geometry_run_authority(root, authority, verify_payload=False)
+    except ValueError as exc:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} sealed eye-geometry source {run_path} is "
+            f"not current against the archive: {exc}"
+        ) from exc
+
+
 def _verify_eye_angles(
     zarr_path: Path,
     availability: StageAvailability,
@@ -371,6 +413,8 @@ def _verify_eye_angles(
                 else None
             ),
         )
+        if attrs.get("method_version") == EYE_ANGLE_METHOD_VERSION_V7:
+            _verify_v7_eye_geometry_source(root, attrs)
     except Exception as exc:
         return StageAvailability(
             stage_id=availability.stage_id,
