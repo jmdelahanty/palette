@@ -711,6 +711,14 @@ run's own record (the keypoint source and its review). It does not say a
 person looked at the frames. The command refuses a run whose record does not
 carry that evidence, and a run that leaves any frame without a box.
 
+The basis covers only the boxes the tool wrote. At acceptance the run's boxes
+are read and compared with them: with the digest the anchor tool recorded when
+it wrote the run (`written_boxes`), or, for `recovered_historical_review`, with
+the store's recovered boxes. A run with a changed, added, removed or reordered
+row is refused, and so is an anchor run made before that digest was recorded
+(seed it again). A run a person edited is accepted the usual way, after a
+review session in the box app.
+
 ### Recordings whose video no longer exists (recovered stores)
 
 Some recordings survive only as `<recording>_recovered_training.zarr`: the

@@ -16,12 +16,26 @@ Neither claims that a person looked at the run's frames. The review method
 vocabulary (``manual``, ``algorithmic``, ``hybrid``, ``spotcheck``) is not
 extended; the basis is a separate field of the review status.
 
+A basis holds only for the boxes its tool wrote. A candidate run can be edited
+after it is seeded, for example in the box labeling app, and its record would
+still describe the boxes as they were. So the run's boxes are read at
+acceptance and compared with what the tool wrote: the recovered boxes
+themselves for the first basis, the digest the tool recorded when it wrote the
+run (``written_boxes``) for the second. A changed, added, removed or reordered
+row is refused. A run edited by a person is accepted the normal way, after a
+review session.
+
 Design: ``docs/design/2026-12-22-recovered-store-frame-base/README.md``.
 """
 
 from __future__ import annotations
 
 from typing import Any, Mapping
+
+import numpy as np
+
+from fisheye.shared.zarr.materialized_pose_training_source import _sha256_recovered_array
+from fisheye.shared.zarr.training_detection_producer_artifact import array_payload_sha256
 
 REVIEW_BASIS_KEY = "review_basis"
 REVIEW_BASIS_EVIDENCE_KEY = "review_basis_evidence"
@@ -37,6 +51,7 @@ REVIEW_BASIS_METHOD = {
 SOURCE_RECOVERED_BOXES_ATTR = "source_recovered_boxes"
 RECOVERED_BOXES_SCHEMA_ID = "palette.refined_detect_recovered_boxes"
 RECOVERED_BOXES_SCHEMA_VERSION = 1
+RECOVERED_BOXES_SOURCE_PATH = "recovered_sources/detect/bbox_norm_coords"
 
 # Record of ``seed_refined_detect_from_keypoint_anchor``. Version 1 takes its
 # keypoints from an approved refined keypoint run; version 2 takes them from a
@@ -44,6 +59,11 @@ RECOVERED_BOXES_SCHEMA_VERSION = 1
 SOURCE_KEYPOINT_ANCHOR_ATTR = "source_keypoint_anchor"
 ANCHOR_BOXES_SCHEMA_ID = "palette.refined_detect_keypoint_anchor_boxes"
 ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE = "recovered_pose_rows"
+# Digest of the boxes the anchor tool wrote, kept in its record. A run whose
+# record has none was made before the digest existed and cannot be accepted on
+# this basis.
+WRITTEN_BOXES_KEY = "written_boxes"
+WRITTEN_BOXES_DIGEST_RULE = "palette.ndarray_payload.v1"
 
 _TRAINING_USES = {"training", "analysis_and_training"}
 
@@ -62,7 +82,117 @@ def _record(refined_run: Any, attr: str, schema_id: str) -> Mapping[str, Any]:
     return record
 
 
-def _recovered_historical(refined_run: Any) -> dict[str, Any]:
+def _run_boxes(refined_run: Any) -> tuple[np.ndarray, np.ndarray]:
+    """The run's boxes as they are stored now: frame indices and coordinates."""
+
+    instances = refined_run.get("instances") if hasattr(refined_run, "get") else None
+    if instances is None or "frame_indices" not in instances or "bbox_norm_coords" not in instances:
+        raise ReviewBasisError("The run holds no instances with frame indices and boxes.")
+    frames = np.asarray(instances["frame_indices"][:])
+    boxes = np.asarray(instances["bbox_norm_coords"][:])
+    if frames.ndim != 1 or boxes.shape != (frames.shape[0], 4):
+        raise ReviewBasisError(
+            f"The run's instances are not one [cx, cy, w, h] box per row "
+            f"({frames.shape} frame indices, {boxes.shape} boxes)."
+        )
+    return frames, boxes
+
+
+def written_boxes_record(frame_indices: Any, bbox_norm_coords: Any) -> dict[str, Any]:
+    """Digest of a run's boxes in row order, independent of their stored dtype."""
+
+    frames = np.asarray(frame_indices)
+    boxes = np.asarray(bbox_norm_coords)
+    if frames.ndim != 1 or boxes.shape != (frames.shape[0], 4):
+        raise ReviewBasisError(
+            f"Expected one [cx, cy, w, h] box per frame index "
+            f"({frames.shape} frame indices, {boxes.shape} boxes)."
+        )
+    return {
+        "digest_rule": WRITTEN_BOXES_DIGEST_RULE,
+        "row_count": int(frames.shape[0]),
+        "frame_indices_dtype": "<i8",
+        "frame_indices_sha256": array_payload_sha256(np.ascontiguousarray(frames, dtype="<i8")),
+        "bbox_norm_coords_dtype": "<f4",
+        "bbox_norm_coords_sha256": array_payload_sha256(np.ascontiguousarray(boxes, dtype="<f4")),
+    }
+
+
+def _what_differs(frames: np.ndarray, boxes: np.ndarray, expected_rows: int) -> str:
+    if int(frames.shape[0]) != int(expected_rows):
+        return f"the run now has {int(frames.shape[0])} rows and the tool wrote {int(expected_rows)}"
+    return "a row's frame index or box was changed, or rows were reordered"
+
+
+def _require_recovered_boxes_unchanged(
+    root: Any, refined_run: Any, record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The run's boxes are still the store's recovered boxes, row for row."""
+
+    path = RECOVERED_BOXES_SOURCE_PATH
+    recorded = root.attrs.get("array_sha256") if root is not None else None
+    if (
+        record.get("boxes") != path
+        or not isinstance(recorded, Mapping)
+        or path not in root
+        or not record.get("boxes_sha256")
+        or recorded.get(path) != record.get("boxes_sha256")
+    ):
+        raise ReviewBasisError(
+            f"The run's record and the store do not name the same {path} digest."
+        )
+    source = root[path]
+    if _sha256_recovered_array(source) != record["boxes_sha256"]:
+        raise ReviewBasisError(
+            f"{path} no longer matches the digest the recovery recorded."
+        )
+    recovered = np.asarray(source[:], dtype=np.float32)
+    frames, boxes = _run_boxes(refined_run)
+    rows = int(recovered.shape[0])
+    if (
+        int(frames.shape[0]) != rows
+        or record.get("box_count") != rows
+        or not np.array_equal(frames.astype(np.int64), np.arange(rows, dtype=np.int64))
+        or not np.array_equal(boxes.astype(np.float32), recovered)
+    ):
+        raise ReviewBasisError(
+            "The run's boxes are no longer the recovered boxes: "
+            f"{_what_differs(frames, boxes, rows)}. The earlier review covers the "
+            "recovered boxes only; accept an edited run after a review session."
+        )
+    return written_boxes_record(frames, boxes)
+
+
+def _require_written_boxes_unchanged(
+    refined_run: Any, record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The run's boxes are still the ones its tool wrote, by the recorded digest."""
+
+    written = record.get(WRITTEN_BOXES_KEY)
+    if (
+        not isinstance(written, Mapping)
+        or written.get("digest_rule") != WRITTEN_BOXES_DIGEST_RULE
+        or not written.get("frame_indices_sha256")
+        or not written.get("bbox_norm_coords_sha256")
+    ):
+        raise ReviewBasisError(
+            f"The run's record holds no digest of the boxes its tool wrote "
+            f"({WRITTEN_BOXES_KEY}): it was made before that digest was recorded, "
+            "so nothing shows its boxes are still the ones placed on the reviewed "
+            "keypoints. Seed the run again, or accept it after a review session."
+        )
+    frames, boxes = _run_boxes(refined_run)
+    current = written_boxes_record(frames, boxes)
+    if current != dict(written) or record.get("box_count") != current["row_count"]:
+        raise ReviewBasisError(
+            "The run's boxes are not the boxes its tool placed on the reviewed "
+            f"keypoints: {_what_differs(frames, boxes, int(written.get('row_count', -1)))}. "
+            "Accept an edited run after a review session."
+        )
+    return current
+
+
+def _recovered_historical(refined_run: Any, root: Any) -> dict[str, Any]:
     record = _record(refined_run, SOURCE_RECOVERED_BOXES_ATTR, RECOVERED_BOXES_SCHEMA_ID)
     gate = str(record.get("review_gate") or "")
     source = record.get("source_detect")
@@ -78,6 +208,7 @@ def _recovered_historical(refined_run: Any) -> dict[str, Any]:
             "The run's record does not show unchanged boxes from a merged set "
             "whose manifest required approved boxes."
         )
+    current = _require_recovered_boxes_unchanged(root, refined_run, record)
     return {
         "run_record": SOURCE_RECOVERED_BOXES_ATTR,
         "review_gate": gate,
@@ -86,16 +217,21 @@ def _recovered_historical(refined_run: Any) -> dict[str, Any]:
         "source_manifest_sha256": source.get("manifest_sha256"),
         "boxes_sha256": record.get("boxes_sha256"),
         "box_count": record.get("box_count"),
+        "boxes_compared_at_acceptance": "equal to " + RECOVERED_BOXES_SOURCE_PATH,
+        "boxes_at_acceptance": current,
         "review_happened": "before the recovery; not repeated at acceptance",
     }
 
 
 def _derived_from_keypoints(refined_run: Any) -> dict[str, Any]:
     record = _record(refined_run, SOURCE_KEYPOINT_ANCHOR_ATTR, ANCHOR_BOXES_SCHEMA_ID)
+    current = _require_written_boxes_unchanged(refined_run, record)
     evidence: dict[str, Any] = {
         "run_record": SOURCE_KEYPOINT_ANCHOR_ATTR,
         "anchor": record.get("anchor"),
         "box_count": record.get("box_count"),
+        "boxes_compared_at_acceptance": "equal to the record's " + WRITTEN_BOXES_KEY,
+        "boxes_at_acceptance": current,
         "frames_reviewed_at_acceptance": False,
     }
     if record.get("keypoint_source_kind") == ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE:
@@ -140,11 +276,16 @@ def _derived_from_keypoints(refined_run: Any) -> dict[str, Any]:
     return evidence
 
 
-def review_basis_evidence(refined_run: Any, basis: str) -> dict[str, Any]:
-    """The evidence the run's own record gives for this basis, or refuse."""
+def review_basis_evidence(refined_run: Any, basis: str, *, root: Any) -> dict[str, Any]:
+    """The evidence for this basis, or refuse.
+
+    Reads the run's own record, and the run's boxes as they are stored now:
+    the basis holds only while they are the boxes the tool wrote. ``root`` is
+    the store the run lives in.
+    """
 
     if basis == REVIEW_BASIS_RECOVERED_HISTORICAL:
-        return _recovered_historical(refined_run)
+        return _recovered_historical(refined_run, root)
     if basis == REVIEW_BASIS_DERIVED_FROM_KEYPOINTS:
         return _derived_from_keypoints(refined_run)
     raise ReviewBasisError(f"Unknown review basis {basis!r}; expected one of {REVIEW_BASES}.")
@@ -155,6 +296,7 @@ __all__ = [
     "ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE",
     "RECOVERED_BOXES_SCHEMA_ID",
     "RECOVERED_BOXES_SCHEMA_VERSION",
+    "RECOVERED_BOXES_SOURCE_PATH",
     "REVIEW_BASES",
     "REVIEW_BASIS_DERIVED_FROM_KEYPOINTS",
     "REVIEW_BASIS_EVIDENCE_KEY",
@@ -164,5 +306,8 @@ __all__ = [
     "ReviewBasisError",
     "SOURCE_KEYPOINT_ANCHOR_ATTR",
     "SOURCE_RECOVERED_BOXES_ATTR",
+    "WRITTEN_BOXES_DIGEST_RULE",
+    "WRITTEN_BOXES_KEY",
     "review_basis_evidence",
+    "written_boxes_record",
 ]

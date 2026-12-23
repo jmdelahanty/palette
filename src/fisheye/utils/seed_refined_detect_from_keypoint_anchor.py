@@ -54,6 +54,8 @@ from fisheye.shared.detect_review_basis import (
     ANCHOR_BOXES_SCHEMA_ID,
     ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
+    WRITTEN_BOXES_KEY,
+    written_boxes_record,
 )
 from fisheye.shared.keypoint_review_state import APPROVED
 from fisheye.shared.refined_detect_curation import write_curated_refined_detect_surfaces
@@ -655,6 +657,18 @@ def seed_refined_detect_from_keypoint_anchor(
             raise ValueError(
                 "the refined run did not record the camera frame as its box reference"
             )
+        stored_frames = np.asarray(instances["frame_indices"][:])
+        stored_boxes = np.asarray(instances["bbox_norm_coords"][:])
+        if not np.array_equal(
+            stored_frames.astype(np.int64), np.asarray(frame_indices, dtype=np.int64)
+        ) or not np.array_equal(
+            stored_boxes.astype(np.float32), np.asarray(boxes, dtype=np.float32)
+        ):
+            raise ValueError("the refined run's boxes differ from the boxes that were derived")
+        # What acceptance on the keypoints' review compares the run with: a run
+        # edited after this point is no longer the derived boxes.
+        record = {**record, WRITTEN_BOXES_KEY: written_boxes_record(stored_frames, stored_boxes)}
+        group.attrs[SOURCE_ANCHOR_ATTR] = record
         mark_run_complete(
             group,
             parent_group=parent,

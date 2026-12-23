@@ -18,6 +18,8 @@ from fisheye.shared.detect_review_basis import (
     REVIEW_BASIS_RECOVERED_HISTORICAL,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
     SOURCE_RECOVERED_BOXES_ATTR,
+    WRITTEN_BOXES_KEY,
+    written_boxes_record,
 )
 from fisheye.shared.refined_detect_curation import REFINED_SOURCE_KIND_CODE_MAP
 from fisheye.shared.zarr.detect_frame_decisions import (
@@ -468,6 +470,11 @@ def test_the_recovered_boxes_are_accepted_only_on_their_stated_basis(tmp_path: P
     evidence = status["review_basis_evidence"]
     assert evidence["source_manifest_sha256"] == "ab" * 32
     assert evidence["frame_review_contract_declared_at_acceptance"] is True
+    # The untouched run's boxes were read and compared with the recovered boxes.
+    assert evidence["boxes_at_acceptance"]["row_count"] == 4
+    assert evidence["boxes_at_acceptance"] == written_boxes_record(
+        np.arange(4), root["recovered_sources/detect/bbox_norm_coords"][:]
+    )
     assert run.attrs[FRAME_REVIEW_CONTRACT_ATTR] == FRAME_REVIEW_CONTRACT_ID
     assert status["selector_ineligible_candidate_receipt"]["positive_frame_count"] == 4
     assert f"{DETECT_FRAME_DECISION_FAMILY}/{BOXES_RUN}" in root
@@ -476,22 +483,150 @@ def test_the_recovered_boxes_are_accepted_only_on_their_stated_basis(tmp_path: P
     validate_recovered_recording(store, require_source_only=True)
 
 
-def test_a_review_basis_needs_a_box_on_every_frame(tmp_path: Path, capsys) -> None:
+def _edit_run(store: Path, run: str, array: str, row: int, value) -> None:
+    """Change one stored row of a run, as an edit after seeding would."""
+
+    node = _open(store, "r+")[f"refined_detect_runs/{run}/instances/{array}"]
+    values = np.asarray(node[:])
+    values[row] = value
+    node[:] = values
+
+
+def _refused_unaccepted(store: Path, run: str, *, basis: str, method: str, capsys) -> str:
+    code, out = _accept(store, run, basis=basis, method=method, capsys=capsys)
+    attrs = _open(store)[f"refined_detect_runs/{run}"].attrs
+    assert code == 1, out
+    assert FRAME_REVIEW_CONTRACT_ATTR not in attrs and "detect_review_status" not in attrs
+    return out["error"]
+
+
+@pytest.mark.parametrize(
+    ("array", "row", "value"),
+    [
+        ("bbox_norm_coords", 1, [0.5, 0.5, 0.2, 0.2]),  # a moved box
+        ("frame_indices", 3, 2),  # a box moved to another frame
+    ],
+)
+def test_recovered_boxes_edited_after_seeding_are_not_accepted_as_reviewed(
+    tmp_path: Path, capsys, array: str, row: int, value
+) -> None:
+    store = _recovered_store(tmp_path / "rec_a_recovered_training.zarr")
+    _publish(store)
+    box_seed.seed_refined_detect_from_recovered_boxes(store, run_name=BOXES_RUN, apply=True)
+    _edit_run(store, BOXES_RUN, array, row, value)
+
+    error = _refused_unaccepted(
+        store, BOXES_RUN, basis=REVIEW_BASIS_RECOVERED_HISTORICAL, method="manual", capsys=capsys
+    )
+
+    assert "no longer the recovered boxes" in error
+
+
+def test_recovered_boxes_with_a_row_removed_are_not_accepted_as_reviewed(
+    tmp_path: Path, capsys
+) -> None:
     store = _recovered_store(tmp_path / "rec_a_recovered_training.zarr")
     _publish(store)
     box_seed.seed_refined_detect_from_recovered_boxes(store, run_name=BOXES_RUN, apply=True)
     instances = _open(store, "r+")[f"refined_detect_runs/{BOXES_RUN}/instances"]
-    frames = np.asarray(instances["frame_indices"][:])
-    frames[3] = 2
-    instances["frame_indices"][:] = frames
+    for name in ("frame_indices", "bbox_norm_coords"):
+        instances[name].resize((3, *instances[name].shape[1:]))
 
-    code, out = _accept(
+    error = _refused_unaccepted(
         store, BOXES_RUN, basis=REVIEW_BASIS_RECOVERED_HISTORICAL, method="manual", capsys=capsys
     )
 
-    assert code == 1 and "needs a box on every frame" in out["error"]
-    run = _open(store)[f"refined_detect_runs/{BOXES_RUN}"]
-    assert FRAME_REVIEW_CONTRACT_ATTR not in run.attrs and "detect_review_status" not in run.attrs
+    assert "now has 3 rows and the tool wrote 4" in error
+
+
+@pytest.mark.parametrize(
+    ("array", "row", "value"),
+    [
+        ("bbox_norm_coords", 1, [0.5, 0.5, 0.2, 0.2]),
+        ("frame_indices", 3, 2),
+    ],
+)
+def test_anchor_boxes_edited_after_seeding_are_not_accepted_on_the_keypoints(
+    tmp_path: Path, capsys, array: str, row: int, value
+) -> None:
+    store = _store_with_accepted_boxes(tmp_path, capsys)
+    anchor_seed.seed_refined_detect_from_keypoint_anchor(
+        store, anchor="swim_bladder", run_name=ANCHOR_RUN, source_refined_run=BOXES_RUN,
+        apply=True,
+    )
+    _edit_run(store, ANCHOR_RUN, array, row, value)
+
+    error = _refused_unaccepted(
+        store, ANCHOR_RUN, basis=REVIEW_BASIS_DERIVED_FROM_KEYPOINTS, method="algorithmic",
+        capsys=capsys,
+    )
+
+    assert "not the boxes its tool placed on the reviewed keypoints" in error
+
+
+def test_anchor_boxes_in_another_row_order_are_not_accepted_on_the_keypoints(
+    tmp_path: Path, capsys
+) -> None:
+    store = _store_with_accepted_boxes(tmp_path, capsys)
+    anchor_seed.seed_refined_detect_from_keypoint_anchor(
+        store, anchor="swim_bladder", run_name=ANCHOR_RUN, source_refined_run=BOXES_RUN,
+        apply=True,
+    )
+    instances = _open(store, "r+")[f"refined_detect_runs/{ANCHOR_RUN}/instances"]
+    for name in ("frame_indices", "bbox_norm_coords"):
+        instances[name][:] = np.asarray(instances[name][:])[[1, 0, 2, 3]]
+
+    error = _refused_unaccepted(
+        store, ANCHOR_RUN, basis=REVIEW_BASIS_DERIVED_FROM_KEYPOINTS, method="algorithmic",
+        capsys=capsys,
+    )
+
+    assert "rows were reordered" in error
+
+
+def test_an_anchor_run_made_before_the_box_digest_is_refused_by_name(
+    tmp_path: Path, capsys
+) -> None:
+    store = _store_with_accepted_boxes(tmp_path, capsys)
+    anchor_seed.seed_refined_detect_from_keypoint_anchor(
+        store, anchor="swim_bladder", run_name=ANCHOR_RUN, source_refined_run=BOXES_RUN,
+        apply=True,
+    )
+    run = _open(store, "r+")[f"refined_detect_runs/{ANCHOR_RUN}"]
+    record = dict(run.attrs[SOURCE_KEYPOINT_ANCHOR_ATTR])
+    del record[WRITTEN_BOXES_KEY]
+    run.attrs[SOURCE_KEYPOINT_ANCHOR_ATTR] = record
+
+    error = _refused_unaccepted(
+        store, ANCHOR_RUN, basis=REVIEW_BASIS_DERIVED_FROM_KEYPOINTS, method="algorithmic",
+        capsys=capsys,
+    )
+
+    assert "made before that digest was recorded" in error and "Seed the run again" in error
+
+
+def test_a_review_basis_needs_a_box_on_every_frame(tmp_path: Path, capsys) -> None:
+    store = _store_with_accepted_boxes(tmp_path, capsys)
+    anchor_seed.seed_refined_detect_from_keypoint_anchor(
+        store, anchor="swim_bladder", run_name=ANCHOR_RUN, source_refined_run=BOXES_RUN,
+        apply=True,
+    )
+    # A run whose record agrees with its boxes but leaves a frame without one.
+    # The tools never write this; the rule is kept for a record that claims it.
+    _edit_run(store, ANCHOR_RUN, "frame_indices", 3, 2)
+    run = _open(store, "r+")[f"refined_detect_runs/{ANCHOR_RUN}"]
+    record = dict(run.attrs[SOURCE_KEYPOINT_ANCHOR_ATTR])
+    record[WRITTEN_BOXES_KEY] = written_boxes_record(
+        run["instances/frame_indices"][:], run["instances/bbox_norm_coords"][:]
+    )
+    run.attrs[SOURCE_KEYPOINT_ANCHOR_ATTR] = record
+
+    error = _refused_unaccepted(
+        store, ANCHOR_RUN, basis=REVIEW_BASIS_DERIVED_FROM_KEYPOINTS, method="algorithmic",
+        capsys=capsys,
+    )
+
+    assert "needs a box on every frame" in error
 
 
 # --------------------------------------------------------------------------
@@ -570,6 +705,9 @@ def test_anchor_boxes_are_centred_on_the_reviewed_swim_bladder(tmp_path: Path, c
     assert record["schema_version"] == 2
     assert record["crop_origin_rule"] == LEGACY_CROP_ORIGIN_RULE
     assert record["placement_check"]["rows_checked"] == 4
+    assert record[WRITTEN_BOXES_KEY] == written_boxes_record(
+        run["instances/frame_indices"][:], run["instances/bbox_norm_coords"][:]
+    )
     assert "detect_review_status" not in run.attrs
     assert _identity_ok(store, ANCHOR_RUN)
 
@@ -583,6 +721,7 @@ def test_anchor_boxes_are_centred_on_the_reviewed_swim_bladder(tmp_path: Path, c
         "algorithmic", REVIEW_BASIS_DERIVED_FROM_KEYPOINTS,
     )
     assert status["review_basis_evidence"]["frames_reviewed_at_acceptance"] is False
+    assert status["review_basis_evidence"]["boxes_at_acceptance"] == record[WRITTEN_BOXES_KEY]
     assert status["review_basis_evidence"]["placement_check"]["rows_failed"] == 0
     validate_recovered_recording(store, require_source_only=True)
 
