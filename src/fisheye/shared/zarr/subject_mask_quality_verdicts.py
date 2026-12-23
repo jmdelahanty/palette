@@ -300,11 +300,24 @@ def _refined_dense_digest_comparison(
     else:  # pragma: no cover - the manifest parser owns the source kinds
         raise ValueError("Unsupported subject-mask quality source kind.")
     if quality_rule != refined_rule:
+        hint = ""
+        if (
+            quality_rule == SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM
+            and refined_rule == SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM
+        ):
+            hint = (
+                " A whole-array quality source over a per-row-unit refined member "
+                "was made by a refined-member quality driver from before the "
+                "per-unit seal: re-make it with the current driver "
+                "(publish_refined_member_quality) under a new run name."
+            )
         raise ValueError(
             f"The quality run's dense masks_roi digest uses rule {quality_rule} and "
             f"the refined member manifest's masks_roi digest uses rule {refined_rule}: "
             "the run's dense pixels cannot be shown to be the refined member's "
-            "without re-hashing them, so the run is refused."
+            "without re-hashing them, so the run is refused. Make the quality run "
+            "again with a producer that seals the refined member's own digest "
+            "rule." + hint
         )
     if quality_digest != refined_digest:
         raise ValueError(

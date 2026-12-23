@@ -85,6 +85,15 @@ RUN = gate.E2E_QUALITY_RUN
 RUN_PATH = gate.QUALITY_RUN_PATH
 FORGED_RUN = "quality_conn_forged_001"
 RULES_DIFFER = "cannot be shown to be the refined member's without re-hashing"
+REMAKE_GENERAL = (
+    "Make the quality run again with a producer that seals the refined member's "
+    "own digest rule."
+)
+REMAKE_DRIVER = (
+    "re-make it with the current driver (publish_refined_member_quality) under a "
+    "new run name"
+)
+RULES_DIFFER_REMAKE = RULES_DIFFER + ".*re-make it with the current driver"
 DIGESTS_DIFFER = "masks_roi digest.*differs from the refined"
 _NARROW = gate._NARROW
 _no_registry = gate._no_registry
@@ -718,11 +727,16 @@ def test_old_form_run_over_composable_member_is_refused_before_output(
         build_subject_mask_quality_eye_verdict_record(root, RUN)
     assert SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM in str(refused.value)
     assert SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM in str(refused.value)
-    with pytest.raises(ValueError, match=RULES_DIFFER):
+    # It tells the operator what to do: make the run again with the current
+    # driver, under a new run name.
+    assert REMAKE_GENERAL in str(refused.value)
+    assert REMAKE_DRIVER in str(refused.value)
+    assert "from before the per-unit seal" in str(refused.value)
+    with pytest.raises(ValueError, match=RULES_DIFFER_REMAKE):
         gate._resolve(source, method, mask_quality_run=RUN)
-    with pytest.raises(ValueError, match=RULES_DIFFER):
+    with pytest.raises(ValueError, match=RULES_DIFFER_REMAKE):
         gate.run_writer(source, "eye_gated_old", method, "--mask-quality-run", RUN)
-    with pytest.raises(ValueError, match=RULES_DIFFER):
+    with pytest.raises(ValueError, match=RULES_DIFFER_REMAKE):
         gate.run_writer(
             source,
             "eye_gated_old_store",
@@ -732,7 +746,7 @@ def test_old_form_run_over_composable_member_is_refused_before_output(
             "--mask-quality-store",
             str(store),
         )
-    with pytest.raises(ValueError, match=RULES_DIFFER):
+    with pytest.raises(ValueError, match=RULES_DIFFER_REMAKE):
         _plan(source, tmp_path, method, mask_quality_run=RUN)
     # Nothing was written to the recording.
     assert gate._file_digests(source) == before
@@ -740,6 +754,28 @@ def test_old_form_run_over_composable_member_is_refused_before_output(
     # The ungated writer is unaffected by the run's presence.
     plain = gate.run_writer(source, "eye_plain", method)
     assert "mask_quality" not in plain.attrs["eye_angle_source_contracts"]
+
+
+def test_rules_differ_message_for_each_pairing() -> None:
+    """Both pairings say to make the run again; only a whole-array source over
+    a per-row-unit member names the pre-seal driver and its re-make."""
+
+    from fisheye.shared.zarr import subject_mask_quality_verdicts as verdicts_mod
+    from tests.unit.fisheye import test_eye_angle_mask_quality_dense_digest as dd
+
+    masks = dd._masks(1)
+    compare = verdicts_mod._refined_dense_digest_comparison
+    with pytest.raises(ValueError) as whole_over_units:
+        compare(dd._whole_source(masks), dd._manifest(dd._composable_declaration(masks)))
+    with pytest.raises(ValueError) as units_over_whole:
+        compare(dd._composable_source(masks), dd._manifest(dd._whole_declaration(masks)))
+    for refused in (whole_over_units, units_over_whole):
+        text = str(refused.value)
+        assert "cannot be shown to be the refined member's without re-hashing" in text
+        assert REMAKE_GENERAL in text
+    assert REMAKE_DRIVER in str(whole_over_units.value)
+    assert "publish_refined_member_quality" not in str(units_over_whole.value)
+    assert "per-unit seal" not in str(units_over_whole.value)
 
 
 # ---------------------------------------------------------------------------
