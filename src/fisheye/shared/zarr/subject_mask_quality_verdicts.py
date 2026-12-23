@@ -120,9 +120,10 @@ _RECORD_FIELDS = frozenset(
         "record_sha256",
     }
 )
-# Refined row-identity arrays a whole-array quality source binds by digest;
-# re-hashed from the recording's refined member by the admission.  masks_roi
-# (the dense pixels) is deliberately not re-hashed.
+# Refined row-identity arrays a quality source (whole-array or composable)
+# binds by their whole-array digest; re-hashed from the recording's refined
+# member by the admission.  masks_roi (the dense pixels) is deliberately not
+# re-hashed.
 _REFINED_NARROW_SOURCE_ARRAYS = (
     "instance_key",
     "source_crop_row_ids",
@@ -336,9 +337,10 @@ def build_subject_mask_quality_eye_verdict_record(
     selector-ineligible quality publication), opened read-only.  Refuses an
     absent, incomplete or invalid run, a run whose refined (or raw) member
     manifest in the recording does not reproduce the digest the run binds, a
-    whole-array source whose refined row-identity array digests differ from
-    the recording's refined member, a run whose dense ``masks_roi`` digest
-    differs from the refined member manifest's ``masks_roi`` digest or uses
+    source (whole-array or composable) whose refined row-identity array
+    digests differ from the recording's refined member, a run whose dense
+    ``masks_roi`` digest differs from the refined member manifest's
+    ``masks_roi`` digest or uses
     another digest rule (``refined_dense_digest_comparison`` records the
     equality it checked), and a run without both eye components.
     """
@@ -385,18 +387,22 @@ def build_subject_mask_quality_eye_verdict_record(
         )
     refined_manifest = dict(refined_manifest)
     verified_refined_arrays: list[str] = []
-    if isinstance(source, SubjectMaskQualitySourceReference):
-        for array_name in _REFINED_NARROW_SOURCE_ARRAYS:
-            node = refined.get(array_name)
-            if node is None or _sha256_blocks(
-                node, block_rows=int(block_rows)
-            ) != source.source_array_values_sha256[array_name]:
-                raise ValueError(
-                    f"Subject-mask quality run {run_path} binds a {refined_path}/"
-                    f"{array_name} digest that the recording's refined member does "
-                    "not reproduce."
-                )
-            verified_refined_arrays.append(array_name)
+    for array_name in _REFINED_NARROW_SOURCE_ARRAYS:
+        # Both source kinds bind each narrow array by its whole-array
+        # sha256_c_contiguous_bytes_v1 digest (a composable source carries
+        # it in the array's logical identity; its schema requires that rule).
+        if isinstance(source, SubjectMaskQualityComposableSourceReference):
+            expected_digest = source.source_array_logical_identities[array_name]["sha256"]
+        else:
+            expected_digest = source.source_array_values_sha256[array_name]
+        node = refined.get(array_name)
+        if node is None or _sha256_blocks(node, block_rows=int(block_rows)) != expected_digest:
+            raise ValueError(
+                f"Subject-mask quality run {run_path} binds a {refined_path}/"
+                f"{array_name} digest that the recording's refined member does "
+                "not reproduce."
+            )
+        verified_refined_arrays.append(array_name)
     refined_payload_digest = _require_sha256(
         refined_manifest.get("payload_digest"),
         name=f"{refined_path} run_manifest payload_digest",
@@ -682,13 +688,10 @@ def _require_strict_record_fields(record: Mapping[str, Any]) -> None:
         type(store) is str and Path(store).is_absolute() and str(Path(store)) == store
     ):
         fail("quality store is neither the recording archive nor one absolute path.")
-    verified = record["refined_source_arrays_verified"]
-    if (
-        not isinstance(verified, list)
-        or any(name not in _REFINED_NARROW_SOURCE_ARRAYS for name in verified)
-        or verified != [name for name in _REFINED_NARROW_SOURCE_ARRAYS if name in verified]
-    ):
-        fail("verified refined array list names unknown or repeated arrays.")
+    # The admission re-hashes every refined row-identity array, for either
+    # source kind, so the list is always the complete one.
+    if record["refined_source_arrays_verified"] != list(_REFINED_NARROW_SOURCE_ARRAYS):
+        fail("verified refined array list is not every refined row-identity array.")
     comparison = record["refined_dense_digest_comparison"]
     if (
         not isinstance(comparison, Mapping)
