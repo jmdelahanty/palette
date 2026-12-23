@@ -164,8 +164,8 @@ def test_bsub_is_the_default_and_its_settings_are_as_before(tmp_path):
 def test_csub_settings_parse_and_convert_the_shared_resources(tmp_path, settings):
     assert settings.backend == "csub" and settings.submit_host == ""
     assert settings.walltime_min == 90 and settings.gpu_count == 1
-    assert settings.scheduler_min_interval_s == 30
-    assert settings.bjobs_min_interval_s == 300  # the bsub budget is not touched
+    # The login-node budget is the same for both backends: one call per 5 minutes.
+    assert settings.scheduler_min_interval_s == settings.bjobs_min_interval_s == 300
     assert settings.csub.mount_of(tmp_path / "flow" / "x" / "attempt-1") == (str(tmp_path / "flow"), "rw")
     assert settings.csub.mount_of(tmp_path / "flowers") is None
 
@@ -178,7 +178,8 @@ def test_csub_settings_parse_and_convert_the_shared_resources(tmp_path, settings
     ({"mounts": [{"path": "/a/b", "mode": "rwx"}]}, "mode must be 'ro' or 'rw'"),
     ({"mounts": [{"path": "/a:b", "mode": "ro"}]}, "must not contain ':' or ','"),
     ({"mounts": [{"path": "/a/../b", "mode": "ro"}]}, "plain absolute path"),
-    ({"status_min_interval_s": 10}, "must be an integer >= 30"),
+    ({"status_min_interval_s": 30}, "must be an integer >= 300"),
+    ({"status_min_interval_s": 299}, "must be an integer >= 300"),
     ({"settle_after_s": 60}, "must be an integer >= 300"),
     ({"env_identity_sha256": "0" * 63}, "64 lowercase hex"),
     ({"extra": 1}, "unknown keys"),
@@ -502,6 +503,27 @@ def test_a_listing_taken_too_soon_does_not_settle_an_unknown_submission(tmp_path
     assert len(calls) == 1 and submission_unresolved(step / "attempt-1")
 
 
+def test_a_listing_cached_just_before_the_settle_time_delays_settling_to_the_next_one(
+    tmp_path, settings
+):
+    clock = Clock()
+    step = tmp_path / "flow" / "step"
+    runner, calls = _client([_completed(returncode=4), _completed(stdout=_answer("4243"))])
+    cache, served = _status(tmp_path, clock, settings, [_listing()])
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    clock.sleep(299)
+    with pytest.raises(RuntimeError, match="still unknown"):
+        _attempt(tmp_path, settings, runner, cache, clock)  # fetches a listing at 299 s
+    clock.sleep(299)  # 598 s: the cache still serves the 299 s listing
+    with pytest.raises(RuntimeError, match="still unknown"):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    assert len(served) == 1 and len(calls) == 1
+    clock.sleep(1)  # 599 s: the cache refreshes, 5 minutes after its last call
+    result = _attempt(tmp_path, settings, runner, cache, clock, _finish(step / "attempt-2", clock))
+    assert result.attempt_dir == step / "attempt-2" and len(calls) == 2
+
+
 def test_settling_counts_from_when_the_client_call_returned(tmp_path, settings):
     clock = Clock()
     step = tmp_path / "flow" / "step"
@@ -661,7 +683,7 @@ def test_other_settings_cannot_settle_a_csub_submission(tmp_path, settings):
 # --- status and waiting ---------------------------------------------------------------
 
 
-def test_status_is_one_shared_session_call_at_most_every_thirty_seconds(tmp_path, settings):
+def test_status_is_one_shared_session_call_at_most_every_five_minutes(tmp_path, settings):
     clock = Clock()
     cache, served = _status(tmp_path, clock, settings, [
         _listing(("1", "PEND", "/a", "x"), ("2", "RUN", "/b", "y"), ("3", "SUSP", "/c", "z"),
@@ -674,9 +696,9 @@ def test_status_is_one_shared_session_call_at_most_every_thirty_seconds(tmp_path
     assert first["jobs"] == {"1": "PEND", "2": "RUN", "3": "SUSP", "4": "DONE", "5": "EXIT"}
     assert first["jobs_complete"] is True and first["cwds"]["6"] == "/f"
     assert cache.path.name == "csub_palette-toy_cache.json"
-    clock.sleep(29)
+    clock.sleep(299)
     cache.get()
-    assert len(served) == 1
+    assert other.get() == first and len(served) == 1
     clock.sleep(1)
     failed = cache.get()
     assert len(served) == 2 and failed["ok"] is False and "transport_error" in failed["error"]
@@ -720,7 +742,7 @@ def test_the_lsf_footer_is_read_from_the_brokers_job_folder(tmp_path, settings):
     assert served == [] and unfinished_reason(attempt) == "LSF job ended without an exit record"
 
 
-def test_a_job_csub_no_longer_lists_is_lost_after_two_listings_thirty_seconds_apart(tmp_path, settings):
+def test_a_job_csub_no_longer_lists_is_lost_after_two_listings_five_minutes_apart(tmp_path, settings):
     clock = Clock()
     attempt = _submitted(tmp_path, settings, clock)
     cache, served = _status(tmp_path, clock, settings, [
@@ -731,7 +753,11 @@ def test_a_job_csub_no_longer_lists_is_lost_after_two_listings_thirty_seconds_ap
     started = clock()
     result = wait(attempt, settings=settings, cache=cache, clock=clock, sleep=clock.sleep)
     assert "no longer knows the job" in result.reason and read_lost(attempt)["lsf_state"] is None
-    assert len(served) == 3 and clock() - started <= 180
+    # Listed at 0 s; unlisted at 300 s (too soon after submission to count) and at
+    # 600 s (first look); recorded on the second look at 900 s. Four calls in 15 minutes.
+    assert len(served) == 4 and clock() - started == 900
+    fetched = read_lost(attempt)["jobs_fetched_at"]
+    assert fetched - started == 900
 
 
 def test_an_ended_csub_job_with_no_exit_record_is_lost_after_the_grace_poll(tmp_path, settings):
@@ -749,7 +775,7 @@ def test_scheduler_cache_picks_the_backend(tmp_path, settings):
     assert cache.path == state / "bjobs_cache.json" and cache.min_interval_s == 300
     assert cache.carry == ()
     csub = scheduler_cache(state, settings)
-    assert csub.path == state / "csub_palette-toy_cache.json" and csub.min_interval_s == 30
+    assert csub.path == state / "csub_palette-toy_cache.json" and csub.min_interval_s == 300
 
 
 # --- bsub is unchanged -------------------------------------------------------------------

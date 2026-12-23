@@ -11,7 +11,8 @@ home directory. This module is the whole of Palette's contact with it:
 - ``status_cache`` is the shared cache of :mod:`fisheye.flow.lsf`, filled by
   one ``csub status`` call for the whole session. That call reaches a login
   node, so it is made only for a job with no fresh NFS evidence and at most
-  once per ``status_min_interval_s`` (30 s or more) across every waiting step.
+  once per ``status_min_interval_s`` (5 minutes or more, the same floor as
+  ``bjobs``) across every waiting step that shares the runner state folder.
 - LSF's own output for a job is in the broker's state directory, not the
   attempt folder. The submission record names the file, and the footer check
   reads it there.

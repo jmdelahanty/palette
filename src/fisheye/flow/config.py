@@ -18,8 +18,10 @@ _CSUB_SESSION = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _HEX = frozenset("0123456789abcdef")
 BACKENDS = ("bsub", "csub")
 CSUB_MOUNT_MODES = ("ro", "rw")
-# csub's status call reaches a login node: this is its floor.
-CSUB_STATUS_MIN_INTERVAL_S = 30
+# csub's status call reaches a login node, so it has the same floor as
+# ``bjobs``: the login-node budget (Jeremy, 2026-10-07) is one check-in every
+# 5 to 10 minutes. A lower value in a config is refused.
+CSUB_STATUS_MIN_INTERVAL_S = 300
 # How long after a csub client call returned its broker may still be working:
 # the broker runs ``bjobs`` and then ``bsub``, each for up to its LSF timeout
 # (120 s unless the broker's policy sets another), so 2 x 120 s plus a margin.

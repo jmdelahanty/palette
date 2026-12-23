@@ -18,7 +18,7 @@
 1. **Palette decides done (§4).** Nothing here touches validators or sentinels.
 2. **NFS evidence first (§5.1).** The job script publishes `heartbeat`, `result.json` and `exit_code` exactly as the `bsub` job does. The scheduler is asked only about a job with no fresh evidence.
 3. **One submission per attempt, and never two jobs for one attempt.** See "A submission nobody knows the outcome of".
-4. **The `bsub` login-node budget.** `bjobs` stays at most once per 5 minutes. csub's status call has its own floor (below).
+4. **The login-node budget (§5.1, §10).** `bjobs` stays at most once per 5 minutes. csub's status call also reaches a login node and has the same floor: 5 minutes, and a lower value in a config is refused (the user, 2026-12-23: "Set 5 minutes first").
 
 ## Config
 
@@ -40,7 +40,7 @@
     "python": "<the environment>/bin/python",
     "env_identity": "<the environment>/IDENTITY.json",
     "env_identity_sha256": "<64 hex>",
-    "status_min_interval_s": 30,
+    "status_min_interval_s": 300,
     "settle_after_s": 300
   }
 }
@@ -70,10 +70,20 @@
 ## Status
 
 - LSF's own output for job N is `<broker_jobs_dir>/N/lsf.out`, which ws1 can read. The submission record names it (`lsf_out`), and the footer check reads it there.
-- The shared cache is filled by one `csub status` call for the whole session. That call reaches a login node, so it is made only for a job with no fresh NFS evidence, at most once per `status_min_interval_s` (30 s or more) across every waiting step and process. It has its own cache file, `csub_<session>_cache.json`.
+- The shared cache is filled by one `csub status` call for the whole session. That call reaches a login node, so it is made only for a job with no fresh NFS evidence, and at most once per `status_min_interval_s`. The default and the minimum are both 300 s, the same as `bjobs`.
 - The runner never calls `csub wait`.
-- csub reports `UNKNOWN` for a job LSF has forgotten that recorded no exit code. The cache leaves such a job out, so the loss rule of §5.1 applies to it: two separate complete listings without the job.
+- csub reports `UNKNOWN` for a job LSF has forgotten that recorded no exit code. The cache leaves such a job out, so the loss rule of §5.1 applies to it: two separate complete listings without the job. With a 5-minute floor those listings are at least 5 minutes apart, and a job that vanishes is recorded lost 10 to 15 minutes after it was submitted, as on `bsub`.
 - A session listing names every job the session has ever had. Use one session per campaign so it stays short.
+
+### What the 5-minute limit covers
+
+The limit holds per status cache, and it always has: it is not one limit for the whole of ws1.
+
+- A cache lives in a runner state folder, `<flow_root>/lsf`. Every step and process that waits under one `flow_root` shares it. This is how `bjobs` already works: intake's shadow and each chain campaign have their own `flow_root`, so each can make one `bjobs` call per 5 minutes.
+- A runner config has one backend and, for csub, one session, so one flow makes at most one status call per 5 minutes on either backend.
+- The `bjobs` cache and each csub session's cache are separate files (`bjobs_cache.json`, `csub_<session>_cache.json`). If two configs share a `flow_root` and differ in backend or session, each makes its own call. Nothing does this today.
+- So the number of status calls per 5 minutes is the number of flows that have a job with no fresh evidence at that moment. Running N campaigns at once means up to N calls per 5 minutes. This PR does not change that; one limit across every flow on ws1 would be a separate change that also touches the `bsub` path.
+- Apart from status: each submission is one client call, in which the broker runs `bjobs` once and `bsub` once on the login node.
 
 ## A submission nobody knows the outcome of
 
@@ -82,7 +92,7 @@ A csub submission can fail after the job is already in LSF. The ssh call can die
 - The client's exit codes 2, 3 and 7 (invalid request, policy violation, broker misconfigured) are raised before `bsub`: nothing was submitted. For any other failure, or an answer with no job id, `submit` writes `submission_unknown.json` in the attempt folder.
 - No new attempt is submitted while that is unsettled. A later run settles it in this order:
   1. **The job's own folder.** csub's wrapper makes `<attempt>/.csub/jobs/<job id>/` when a job starts. One such folder: that job is adopted (`submission.json` with `adopted: true`) and waited on. This needs neither the broker nor LSF to remember the job. Two folders, or a heartbeat or result with no folder: nothing is submitted until an operator looks.
-  2. **A session listing**, complete, and fetched at least `settle_after_s` (300 s) after the client call returned. The broker may run `bjobs` and then `bsub`, each for up to 120 s, after our call has already failed, so an earlier listing proves nothing.
+  2. **A session listing**, complete, and fetched at least `settle_after_s` (300 s) after the client call returned. The broker may run `bjobs` and then `bsub`, each for up to 120 s, after our call has already failed, so an earlier listing proves nothing. The listing comes from the same cache, which is refreshed at most every 5 minutes: one fetched just before the 300 s mark does not count, and the next is 5 minutes later. So settling by listing takes between 5 and about 10 minutes after the failed call, and then happens on the controller's next run.
      - One job whose working directory is the attempt folder (compared with symbolic links resolved, as the broker records it): adopted.
      - Any job in the session that the broker has no record of: nothing is submitted. It could be this attempt's, and its name cannot tell, because LSF's name is the broker's own form. Once it starts, step 1 adopts it.
      - Otherwise `submission_absent.json` is written, and a new attempt may start.
