@@ -31,7 +31,12 @@ from fisheye.shared.zarr.columnar import (
     write_columnar_dataset,
 )
 from fisheye.analysis.detect_bouts_multi_level import normalize_speed_level
-from fisheye.analysis.eye_angle_io import EyeAngleIOError, load_eye_gaze_frame_series
+from fisheye.analysis.eye_angle_io import (
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+    EyeAngleIOError,
+    load_eye_gaze_frame_series,
+)
 from fisheye.analysis.swim_bout_io import load_swim_bout_tables
 from fisheye.analysis.track_kinematics_io import load_track_kinematics_track
 from fisheye.shared.plot_artifacts import (
@@ -90,6 +95,10 @@ PRE_POST_MODES = ("fixed_window", "interbout_epoch")
 EYE_GAZE_LEVEL = "eye_gaze"
 MOVEMENT_LEVEL = "movement"
 EYE_ANGLE_FAMILIES = ("gaze",)
+EYE_ANGLE_AUTHORITY_PROFILES = (
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+    EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
+)
 PHYSICAL_ACTIVE_BOUNDARY_POLICY = "physical_active"
 PHYSICAL_ACTIVE_BOUNDARY_CONSTRAINTS = (
     "clip_to_detector",
@@ -1060,8 +1069,20 @@ def _load_eye_gaze_frame_series(
     eye_angle_family: str,
     frames: np.ndarray,
     legacy_compatibility: bool = False,
+    authority_profile_id: str = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     try:
+        if authority_profile_id == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1:
+            # Unchanged call: readers patched or wrapped around the default
+            # profile keep receiving exactly the arguments they always did.
+            return load_eye_gaze_frame_series(
+                root,
+                eye_angle_run=eye_angle_run,
+                eye_angle_family=eye_angle_family,
+                frames=frames,
+                allowed_families=EYE_ANGLE_FAMILIES,
+                legacy_compatibility=legacy_compatibility,
+            )
         return load_eye_gaze_frame_series(
             root,
             eye_angle_run=eye_angle_run,
@@ -1069,6 +1090,7 @@ def _load_eye_gaze_frame_series(
             frames=frames,
             allowed_families=EYE_ANGLE_FAMILIES,
             legacy_compatibility=legacy_compatibility,
+            authority_profile_id=authority_profile_id,
         )
     except EyeAngleIOError as exc:
         raise ValueError(
@@ -2880,6 +2902,7 @@ def compute_and_save_bout_kinematics(
     eye_angle_run: str = "latest",
     eye_angle_family: str = "gaze",
     legacy_eye_angle_compatibility: bool = False,
+    eye_angle_authority_profile: str = EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
     eye_validity_min_fraction: float = 1.0,
     vergence_threshold_deg: Optional[float] = None,
     write_visualizations: bool = False,
@@ -2905,6 +2928,41 @@ def compute_and_save_bout_kinematics(
         raise ValueError(f"Unsupported eye_angle_family {eye_angle_family!r}; expected one of: {expected}")
     if type(legacy_eye_angle_compatibility) is not bool:
         raise TypeError("legacy_eye_angle_compatibility must be an exact bool")
+    if eye_angle_authority_profile not in EYE_ANGLE_AUTHORITY_PROFILES:
+        expected = ", ".join(EYE_ANGLE_AUTHORITY_PROFILES)
+        raise ValueError(
+            f"Unsupported eye_angle_authority_profile {eye_angle_authority_profile!r}; "
+            f"expected one of: {expected}"
+        )
+    candidate_eye_angle_source = (
+        eye_angle_authority_profile
+        == EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
+    )
+    if candidate_eye_angle_source:
+        if not include_eye_gaze:
+            raise ValueError(
+                "A selector-ineligible eye-angle authority profile requires "
+                "include_eye_gaze=True."
+            )
+        if legacy_eye_angle_compatibility:
+            raise ValueError(
+                "A selector-ineligible eye-angle run cannot be read with legacy "
+                "eye-angle compatibility."
+            )
+        if str(eye_angle_run).strip().lower() in {"", "latest"}:
+            raise ValueError(
+                "A selector-ineligible eye-angle authority profile requires one "
+                "explicit --eye-angle-run; latest discovery is forbidden."
+            )
+        if output_zarr_path is None:
+            # Writing in place completes the run behind the parent selectors.
+            # A candidate input may only feed a separately published candidate.
+            raise ValueError(
+                "A selector-ineligible eye-angle run cannot feed an in-place "
+                "bout-kinematics run, which moves the parent selectors. Compute "
+                "to a separate output Zarr and publish it as a named candidate "
+                "(bout-kinematics materializer --compute --selector-ineligible)."
+            )
     if physical_active_boundary_constraint not in PHYSICAL_ACTIVE_BOUNDARY_CONSTRAINTS:
         expected = ", ".join(PHYSICAL_ACTIVE_BOUNDARY_CONSTRAINTS)
         raise ValueError(
@@ -3151,6 +3209,7 @@ def compute_and_save_bout_kinematics(
             eye_angle_family=eye_angle_family,
             frames=frames,
             legacy_compatibility=legacy_eye_angle_compatibility,
+            authority_profile_id=eye_angle_authority_profile,
         )
 
     if "analysis" not in output_root:
@@ -3255,6 +3314,12 @@ def compute_and_save_bout_kinematics(
             ),
         },
     }
+    if candidate_eye_angle_source:
+        # Recorded only for a candidate source so runs made from a selected
+        # eye-angle run keep their existing parameter field set.
+        parameters["eye_gaze"]["eye_angle_authority_profile"] = str(
+            eye_angle_authority_profile
+        )
     run_group.attrs["schema_id"] = SCHEMA_ID
     run_group.attrs["schema_version"] = SCHEMA_VERSION
     run_group.attrs["method"] = METHOD
@@ -3640,6 +3705,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "Maintained production inputs remain strict compact v7 by default."
         ),
     )
+    parser.add_argument(
+        "--eye-angle-authority-profile",
+        choices=EYE_ANGLE_AUTHORITY_PROFILES,
+        default=EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_ELIGIBLE_V1,
+        help=(
+            "Lifecycle the named eye-angle run must have. The default reads a "
+            "selector-eligible run. The selector-ineligible canary profile reads "
+            "one exact named complete candidate; it requires --output-zarr-path "
+            "and the result must be published as a named candidate."
+        ),
+    )
     parser.add_argument("--eye-validity-min-fraction", type=float, default=1.0)
     parser.add_argument(
         "--vergence-threshold-deg",
@@ -3706,6 +3782,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eye_angle_run=args.eye_angle_run,
         eye_angle_family=args.eye_angle_family,
         legacy_eye_angle_compatibility=args.legacy_eye_angle_compatibility,
+        eye_angle_authority_profile=args.eye_angle_authority_profile,
         eye_validity_min_fraction=args.eye_validity_min_fraction,
         vergence_threshold_deg=args.vergence_threshold_deg,
         write_visualizations=args.write_zarr_artifacts,
