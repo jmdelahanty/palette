@@ -49,9 +49,38 @@ Every output written by either provider has:
   "palette.training_crop_materialization.v1"`;
 - `training_materialization_provider` equal to one of the three exact provider
   identifiers above;
-- the canonical Orange mono PyNvVideoCodec-luma pixel contract;
+- the canonical Orange mono PyNvVideoCodec-luma pixel contract where the
+  provider's pixels are named (for acquisition crop-video runs, see the rule
+  below);
 - `stage_selector_eligible = false` until the enclosing training publication
   passes validation and is activated explicitly.
+
+### Pixel contract of acquisition crop-video runs (2026-12-23)
+
+A run of the `sampled_acquisition_crop_video_hybrid` provider (the
+`training_store` chain's `publish_crops` step) is named
+`orange_mono_pynvvc_luma_uint8_v1`, the acquisition crop-video contract, only
+when it is lossless and every row came from the crop video:
+`source_pixels = "lossless_acquisition_crop_or_explicit_full_frame_fallback"`,
+a PyNvVC luma `decode_backend`, range `0_255`, the frozen lossless GOP-1
+encoder with source pixels `orange.crop.mono8.v1`, all-row byte verification,
+the v1 code map, and `pixel_source_codes` all 0. New runs that meet this carry
+`roi_pixel_contract` and `roi_pixel_contract_name`; runs written before
+2026-12-23 resolve to the same name from the evidence they already hold
+(`authoritative_crop_roi_pixel_contract`), without being rewritten.
+
+A run with any full-frame fallback row, or from a constant-QP
+(`cqp_acquisition_crop_or_explicit_full_frame_fallback`) crop video, is
+unnamed. The hybrid contract `orange_mono_pynvvc_luma_hybrid_uint8_v1` does not
+apply to a run with fallback rows: it routes rows through
+`source_pixel_kind_codes` with a different kind map. Missing or contradicting
+evidence leaves a run unnamed; a declared contract the evidence does not
+establish is refused. `acquisition_crop_pixel_contract_evidence(run)` (in
+`fisheye.shared.zarr.training_crop_materialization`) says why: every piece is
+listed as present, missing or conflicting, and the verdict is one of `named`,
+`lossy_source`, `evidence_missing`, `evidence_conflicting` or `fallback_row`,
+with `source_compression` (`lossless` or `constant_qp` with its QP) kept
+separately.
 
 The cache provider additionally records the cache manifest and payload
 digests. Cache bytes are copied into the destination Zarr; deleting the

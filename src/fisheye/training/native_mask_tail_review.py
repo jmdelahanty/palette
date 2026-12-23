@@ -39,7 +39,9 @@ from fisheye.shared.zarr_helpers import (
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.training.mask_tail_keypoints import (
+    CONTINUOUS_PIXEL_EDGE_POINTS,
     MASK_HEAD_POINT_METHOD,
+    checked_point_convention,
     mask_centroid_head_points,
 )
 from fisheye.training.recover_merged_training_recording import _sha256_array
@@ -382,8 +384,14 @@ def generate_native_mask_review(
     apply=False,
     scratch_root=Path("/tmp"),
     refined_mask_run=None,
+    point_convention=CONTINUOUS_PIXEL_EDGE_POINTS,
 ):
     """Plan, or with ``apply`` publish, one native annotation version.
+
+    Mask-derived points are stored in the stored keypoint convention
+    (``continuous_pixel_edge`` recipes). ``point_convention="raster_index"``
+    reproduces the historical recipes; it is for compatibility tests and
+    reproduction only and is not offered on the command line.
 
     ``head_source`` must name where the head points come from:
     ``"keypoints"`` (default; needs ``keypoint_run``) or ``"masks"`` (refuses
@@ -392,6 +400,7 @@ def generate_native_mask_review(
     ``derivation_head_keypoints_sha256`` binds them.
     """
     checked_native_head_source(head_source)
+    checked_point_convention(point_convention)
     archive = Path(archive).resolve()
     paths = run_paths(version, native=True)
     if any((archive / path).exists() for path in paths.values()):
@@ -442,7 +451,8 @@ def generate_native_mask_review(
         root = zarr.open_group(str(local), mode="w", use_consolidated=False)
         root.attrs.update(zarr_purpose="training", recording_id=binding["recording_id"])
         result = build_review_payload(
-            root, arrays, labels, binding, version=version, native=True
+            root, arrays, labels, binding, version=version, native=True,
+            point_convention=point_convention,
         )
         # Release the source buffers before the publisher rechecks their hashes.
         del arrays

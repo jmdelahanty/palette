@@ -49,6 +49,8 @@ from fisheye.shared.coordinate_identity import (
     ROW_IDENTITY_CONTRACT_DIGEST_ATTR,
     RowIdentityContractError,
     build_row_identity_contract,
+    load_row_identity_contract_attrs,
+    load_row_identity_key_attrs,
     stamp_and_bind_row_identity_contract,
     validate_stamped_row_identity,
 )
@@ -1596,6 +1598,35 @@ def _array_entry(run: Any, relative_path: str) -> dict[str, Any]:
 def build_eye_geometry_run_manifest(run: Any) -> dict[str, Any]:
     """Publication seal: identity/execution digests and every array's content digest."""
 
+    return _build_manifest(run, lambda path: _array_entry(run, path))
+
+
+def _metadata_manifest(run: Any, stored: Mapping[str, Any]) -> dict[str, Any]:
+    """The manifest rebuilt from metadata alone: each array entry's
+    ``content_sha256`` is the stored one (not recomputed); every other field,
+    including dtype and shape, comes from the persisted run."""
+
+    stored_arrays = stored.get("arrays")
+    stored_arrays = stored_arrays if isinstance(stored_arrays, Mapping) else {}
+
+    def entry(path: str) -> dict[str, Any]:
+        node = run[path]
+        stored_entry = stored_arrays.get(path)
+        return {
+            "array_ref": f"/{canonical_node_path(node)}",
+            "relative_ref": path,
+            "dtype": np.dtype(node.dtype).str,
+            "shape": [int(v) for v in node.shape],
+            "content_sha256": (
+                stored_entry.get("content_sha256") if isinstance(stored_entry, Mapping) else None
+            ),
+            "canonicalization": ARRAY_PAYLOAD_CANONICALIZATION,
+        }
+
+    return _build_manifest(run, entry)
+
+
+def _build_manifest(run: Any, array_entry: Any) -> dict[str, Any]:
     attrs = _attrs(run)
     run_path = canonical_node_path(run)
     return {
@@ -1611,7 +1642,7 @@ def build_eye_geometry_run_manifest(run: Any) -> dict[str, Any]:
             "record_ref": f"/{run_path}@{ROW_IDENTITY_CONTRACT_ATTR}",
             "record_sha256": attrs.get(ROW_IDENTITY_CONTRACT_DIGEST_ATTR),
         },
-        "arrays": {path: _array_entry(run, path) for path in EYE_GEOMETRY_ARRAY_PATHS},
+        "arrays": {path: array_entry(path) for path in EYE_GEOMETRY_ARRAY_PATHS},
         "groups": list(EYE_GEOMETRY_GROUP_PATHS),
         "closed_array_inventory": True,
         "closed_group_inventory": True,
@@ -1959,8 +1990,20 @@ def _check_refined(root: Any, run: Any, binding: Any, issues: list) -> None:
         )
 
 
-def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_binding: Any, issues: list) -> bool | None:
+def _check_pixels(
+    root: Any,
+    binding: Any,
+    row_count: int | None,
+    refined_binding: Any,
+    issues: list,
+    *,
+    trace_scopes: bool = True,
+) -> bool | None:
     """Check the pixel binding against the digest scopes re-traced from ``root``.
+
+    ``trace_scopes=False`` keeps only the binding's own checks (header, row
+    tiling, digest forms, verified/unverified consistency) and skips the
+    trace, which reads the source runs' ``instance_key`` arrays.
 
     ``root`` is the source archive (refined run, mask runs, crop runs).  The
     comparisons must be exactly the scopes of :func:`trace_pixel_digest_scopes`
@@ -2030,7 +2073,7 @@ def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_bindin
                 _issue("unverified_reason_invalid", path, "All digests are present; the binding is verifiable.")
             )
     refined_name = refined_binding.get("run_name") if isinstance(refined_binding, Mapping) else None
-    if not isinstance(refined_name, str):
+    if not isinstance(refined_name, str) or not trace_scopes:
         return verified
     try:
         trace = trace_pixel_digest_scopes(root, refined_name)
@@ -2091,7 +2134,9 @@ def _check_pixels(root: Any, binding: Any, row_count: int | None, refined_bindin
     return verified
 
 
-def _check_identity(source_root: Any, run: Any, row_count: int | None, issues: list) -> tuple[Mapping[str, Any] | None, DarknessWeightedEyeGeometryRecipe | None]:
+def _check_identity(
+    source_root: Any, run: Any, row_count: int | None, issues: list, *, verify_payload: bool = True
+) -> tuple[Mapping[str, Any] | None, DarknessWeightedEyeGeometryRecipe | None]:
     identity = _check_record_digest(
         run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, issues, "scientific_identity_digest_mismatch"
     )
@@ -2112,7 +2157,12 @@ def _check_identity(source_root: Any, run: Any, row_count: int | None, issues: l
         issues.append(_issue("pixel_provider_invalid", "identity.pixel_provider", provider_problem))
     _check_refined(source_root, run, identity.get("refined_source"), issues)
     verified = _check_pixels(
-        source_root, identity.get("pixel_source"), row_count, identity.get("refined_source"), issues
+        source_root,
+        identity.get("pixel_source"),
+        row_count,
+        identity.get("refined_source"),
+        issues,
+        trace_scopes=verify_payload,
     )
     expected_status = (
         None
@@ -2151,9 +2201,20 @@ def _check_identity(source_root: Any, run: Any, row_count: int | None, issues: l
     return identity, recipe
 
 
-def _check_row_identity(source_root: Any, run: Any, identity: Mapping[str, Any] | None, issues: list) -> None:
+def _check_row_identity(
+    source_root: Any,
+    run: Any,
+    identity: Mapping[str, Any] | None,
+    issues: list,
+    *,
+    verify_payload: bool = True,
+) -> None:
     try:
-        contract = validate_stamped_row_identity(run, run["instance_key"], verify_values=True)
+        contract = (
+            validate_stamped_row_identity(run, run["instance_key"], verify_values=True)
+            if verify_payload
+            else _row_identity_contract_from_metadata(run)
+        )
     except (RowIdentityContractError, KeyError, ValueError) as exc:
         issues.append(_issue("row_identity_invalid", "instance_key", str(exc)))
         return
@@ -2162,6 +2223,14 @@ def _check_row_identity(source_root: Any, run: Any, identity: Mapping[str, Any] 
     if identity is None:
         return
     binding = identity.get("row_identity")
+    if not verify_payload:
+        # Metadata only: the bound contract digest; the carried row arrays'
+        # content digests and the refined run's rows are not read.
+        if not isinstance(binding, Mapping) or binding.get("row_identity_contract_sha256") != contract.digest():
+            issues.append(
+                _issue("row_identity_digest_mismatch", "identity.row_identity", "Contract digest differs.")
+            )
+        return
     try:
         expected = build_row_identity_binding(run, source_root)
     except Exception as exc:  # unreadable carried arrays are reported by inventory checks
@@ -2185,6 +2254,26 @@ def _check_row_identity(source_root: Any, run: Any, identity: Mapping[str, Any] 
                 )
 
 
+def _row_identity_contract_from_metadata(run: Any) -> Any:
+    """The run's row-identity contract from attributes and key metadata only.
+
+    The stored contract and key records parse canonically and reproduce
+    their digests; the key array is the run's ``instance_key`` with the
+    contract's dtype and shape.  The key values are not read.
+    """
+
+    contract = load_row_identity_contract_attrs(_attrs(run))
+    key = run["instance_key"]
+    load_row_identity_key_attrs(_attrs(key), contract=contract)
+    if (
+        contract.key_array.ref != "instance_key"
+        or tuple(int(v) for v in key.shape) != tuple(contract.key_array.shape)
+        or np.dtype(key.dtype).str != contract.key_array.dtype
+    ):
+        raise ValueError("Row-identity key array metadata differs from its contract.")
+    return contract
+
+
 def _check_execution(run: Any, issues: list) -> None:
     record = _check_record_digest(run, EYE_GEOMETRY_EXECUTION_ATTR, issues, "execution_record_invalid")
     if record is None:
@@ -2201,11 +2290,12 @@ def _check_execution(run: Any, issues: list) -> None:
         issues.append(_issue("execution_record_invalid", EYE_GEOMETRY_EXECUTION_ATTR, "Execution record is invalid."))
 
 
-def _check_manifest(run: Any, issues: list) -> None:
+def _check_manifest(run: Any, issues: list, *, verify_payload: bool = True) -> None:
     stored = _check_record_digest(run, EYE_GEOMETRY_MANIFEST_ATTR, issues, "manifest_digest_mismatch")
     if stored is None:
         return
-    if dict(stored) != build_eye_geometry_run_manifest(run):
+    rebuilt = build_eye_geometry_run_manifest(run) if verify_payload else _metadata_manifest(run, stored)
+    if dict(stored) != rebuilt:
         issues.append(
             _issue("manifest_stale", EYE_GEOMETRY_MANIFEST_ATTR, "Manifest does not match the persisted run.")
         )
@@ -2275,6 +2365,7 @@ def validate_eye_geometry_run(
     *,
     require_complete: bool = True,
     source_root: Any | None = None,
+    verify_payload: bool = True,
 ) -> tuple[EyeGeometryRunIssue, ...]:
     """Validate one persisted run; returns issues (empty when the run is valid).
 
@@ -2294,8 +2385,20 @@ def validate_eye_geometry_run(
     row identity contract and carried arrays; reasons decode; params are NaN
     exactly where success is False.
     Reads are row blocks of one shard, except whole-array content digests.
+
+    ``verify_payload=False`` reads attributes and array metadata only (no
+    array contents, here or in the source runs).  It keeps every check above
+    except: the manifest's per-array content digests are taken as stored,
+    not recomputed (every other manifest field is rebuilt and compared); the
+    row-identity key values and the carried row arrays' digests (against the
+    run and the refined run) are not checked, only the bound contract digest;
+    the pixel digest scopes are not re-traced from the source runs (the
+    binding's own checks remain); and the per-row value checks are skipped.
+    It shows the run is the same sealed run, not that its bytes still match.
     """
 
+    if type(verify_payload) is not bool:
+        raise ValueError("verify_payload must be an exact bool.")
     source = root if source_root is None else source_root
     issues: list[EyeGeometryRunIssue] = []
     if not is_valid_eye_geometry_run_name(run_name):
@@ -2318,18 +2421,23 @@ def validate_eye_geometry_run(
         issues.append(_issue("row_count_invalid", "instance_key", "instance_key must be a nonempty 1-D array."))
         row_count = None
     inventory_ok = _check_inventory(run, row_count, issues)
-    identity, recipe = _check_identity(source, run, row_count, issues)
+    identity, recipe = _check_identity(source, run, row_count, issues, verify_payload=verify_payload)
     _check_component_attrs(run, recipe, issues)
     _check_execution(run, issues)
     if inventory_ok and row_count is not None:
-        _check_row_identity(source, run, identity, issues)
-        _check_manifest(run, issues)
-        _check_values(run, recipe, row_count, issues)
+        _check_row_identity(source, run, identity, issues, verify_payload=verify_payload)
+        _check_manifest(run, issues, verify_payload=verify_payload)
+        if verify_payload:
+            _check_values(run, recipe, row_count, issues)
     return tuple(issues)
 
 
-def require_valid_eye_geometry_run(root: Any, run_name: str, *, source_root: Any | None = None) -> None:
-    issues = validate_eye_geometry_run(root, run_name, source_root=source_root)
+def require_valid_eye_geometry_run(
+    root: Any, run_name: str, *, source_root: Any | None = None, verify_payload: bool = True
+) -> None:
+    issues = validate_eye_geometry_run(
+        root, run_name, source_root=source_root, verify_payload=verify_payload
+    )
     if issues:
         raise EyeGeometryRunContractError(issues)
 
@@ -2385,7 +2493,7 @@ _AUTHORITY_ARRAY_ENTRY_KEYS = frozenset(
 
 
 def build_eye_geometry_run_authority(
-    root: Any, run_name: str, *, source_root: Any | None = None
+    root: Any, run_name: str, *, source_root: Any | None = None, verify_payload: bool = True
 ) -> dict[str, Any]:
     """Return the self-digested record a consumer seals; refuses an invalid run.
 
@@ -2393,10 +2501,14 @@ def build_eye_geometry_run_authority(
     consumer-facing run attrs, every per-eye component group attr
     (``component_attrs``) and the content digests of the arrays a consumer
     reads (``allowed_arrays``).  ``source_root`` as for
-    :func:`validate_eye_geometry_run`.
+    :func:`validate_eye_geometry_run`; ``verify_payload=False`` validates the
+    run from metadata only (see there).  The record is built from attributes
+    either way.
     """
 
-    require_valid_eye_geometry_run(root, run_name, source_root=source_root)
+    require_valid_eye_geometry_run(
+        root, run_name, source_root=source_root, verify_payload=verify_payload
+    )
     run_path = eye_geometry_run_path(run_name)
     run = root[run_path]
     attrs = _attrs(run)
@@ -2450,13 +2562,19 @@ def build_eye_geometry_run_authority(
 
 
 def validate_eye_geometry_run_authority(
-    record: Any, *, root: Any | None = None, source_root: Any | None = None
+    record: Any,
+    *,
+    root: Any | None = None,
+    source_root: Any | None = None,
+    verify_payload: bool = True,
 ) -> tuple[EyeGeometryRunIssue, ...]:
     """Validate an authority record; with ``root``, also require it is current.
 
     The current check rebuilds the record, which runs the full validator
     (every array is read once and the pixel digest scopes are re-traced from
-    ``source_root``, default ``root``).
+    ``source_root``, default ``root``).  With ``verify_payload=False`` the
+    rebuild validates from metadata only (:func:`validate_eye_geometry_run`):
+    the run is the same sealed run, its bytes are not re-read.
     """
 
     issues: list[EyeGeometryRunIssue] = []
@@ -2523,7 +2641,10 @@ def validate_eye_geometry_run_authority(
     if root is not None and not issues:
         try:
             current = build_eye_geometry_run_authority(
-                root, record["source_eye_geometry_run"], source_root=source_root
+                root,
+                record["source_eye_geometry_run"],
+                source_root=source_root,
+                verify_payload=verify_payload,
             )
         except (EyeGeometryRunContractError, KeyError, ValueError) as exc:
             issues.append(_issue("authority_source_invalid", "source_eye_geometry_run", str(exc)))

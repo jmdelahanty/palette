@@ -803,3 +803,43 @@ def test_timed_out_git_status_reports_unknown_dirty_state_and_its_reason(monkeyp
     assert identity["git_dirty"] is None
     assert "timed out after 60.0 seconds" in identity["git_dirty_unavailable_reason"]
     assert "git_unavailable_reason" not in identity
+
+
+def test_stage_record_provenance_forwards_only_an_explicit_git_bound(monkeypatch) -> None:
+    calls = _recording_git(monkeypatch)
+
+    build_run_provenance_from_stage_record({"command": "unit"})
+    build_run_provenance_from_stage_record(
+        {"command": "unit"},
+        git_timeout_seconds=run_provenance_module.PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
+    )
+
+    assert run_provenance_module.PRODUCING_CODE_GIT_TIMEOUT_SECONDS == 60.0
+    assert [timeout for _, timeout in calls] == [2.0] * 3 + [60.0] * 3
+
+
+def test_known_commit_and_dirty_and_the_unknown_identity_reason() -> None:
+    known = run_provenance_module.known_commit_and_dirty
+    describe = run_provenance_module.describe_unknown_git_identity
+
+    assert known({"git_sha": "a" * 40, "git_dirty": False}) == ("a" * 40, False)
+    assert known({"git_sha": "a" * 40, "git_dirty": True}) == ("a" * 40, True)
+    for identity in (
+        {"git_sha": "a" * 40, "git_dirty": None},
+        {"git_sha": None, "git_dirty": False},
+        {"git_sha": "a" * 9, "git_dirty": False},
+        {"git_sha": "a" * 40, "git_dirty": 0},
+        {},
+    ):
+        assert known(identity) is None, identity
+
+    assert describe(
+        {"git_sha": "a" * 40, "git_dirty": None, "git_dirty_unavailable_reason": "timed out"},
+        git_timeout_seconds=60.0,
+    ) == (
+        f"commit '{'a' * 40}', dirty None; git_dirty_unavailable_reason: timed out; "
+        "each git call is bounded by 60 s"
+    )
+    assert describe({}, git_timeout_seconds=2.0) == (
+        "commit None, dirty None; git reported no reason; each git call is bounded by 2 s"
+    )
