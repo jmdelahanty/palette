@@ -246,6 +246,11 @@ class EyeAngleMaterializationPlan:
     @property
     def mask_quality_files_manifest_path(self) -> Path:
         return self.scratch_root / "mask-quality-store-files.txt"
+    # eye_angle_analysis.v7 only: explicit, recorded opt-in admitting an
+    # eye-geometry run whose pixels came from a custom pixel provider.
+    # Serialized only when True, so default plans keep their bytes; also
+    # sealed in the source contracts (ellipse_source.admission).
+    allow_custom_eye_geometry_pixel_provider: bool = False
 
     @property
     def files_manifest_path(self) -> Path:
@@ -348,6 +353,8 @@ class EyeAngleMaterializationPlan:
             payload["mask_quality_run"] = self.mask_quality_run
         if self.mask_quality_store is not None:
             payload["mask_quality_store"] = _mask_quality_store_payload(self)
+        if self.allow_custom_eye_geometry_pixel_provider:
+            payload["allow_custom_eye_geometry_pixel_provider"] = True
         return json_attr_safe(payload)
 
     def to_receipt_payload(self) -> dict[str, Any]:
@@ -513,6 +520,18 @@ class EyeAngleMaterializationPlan:
                 mask_quality_metadata,
             ) = _parse_mask_quality_store_payload(payload["mask_quality_store"])
             expected_fields = expected_fields | {"mask_quality_store"}
+        allow_custom_eye_geometry_pixel_provider = False
+        if "allow_custom_eye_geometry_pixel_provider" in payload:
+            # Serialized only when set, and only for v7.
+            if (
+                payload["allow_custom_eye_geometry_pixel_provider"] is not True
+                or eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+            ):
+                raise ValueError(
+                    "Eye-angle plan allow_custom_eye_geometry_pixel_provider is not one v7 opt-in."
+                )
+            allow_custom_eye_geometry_pixel_provider = True
+            expected_fields = expected_fields | {"allow_custom_eye_geometry_pixel_provider"}
         if set(payload) != expected_fields:
             raise ValueError("Eye-angle materialization plan fields are not exact.")
         if (
@@ -788,10 +807,11 @@ class EyeAngleMaterializationPlan:
                     source_contracts.get("ellipse_source"),
                     allow_dirty_eye_geometry_producer=allow_dirty_eye_geometry_producer,
                 )
-                # The sealed pixel admission must be the plan's opt-in.
+                # The sealed pixel admission must be the plan's opt-ins.
                 eye_writer.require_eye_geometry_pixels_admission(
                     source_contracts.get("ellipse_source"),
                     allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
+                    allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
                 )
             except ValueError as exc:
                 raise ValueError(f"Eye-angle v7 plan admission is invalid: {exc}") from exc
@@ -887,6 +907,7 @@ class EyeAngleMaterializationPlan:
             mask_quality_store=mask_quality_store,
             mask_quality_physical_files=mask_quality_files,
             mask_quality_metadata_sha256=mask_quality_metadata,
+            allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
         )
         if plan.to_receipt_payload() != payload:
             raise ValueError(
@@ -1482,6 +1503,7 @@ def _resolve_source_plan(
     allow_unverified_eye_geometry_pixels: bool = False,
     mask_quality_run: str | None = None,
     mask_quality_store: str | Path | None = None,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> tuple[
     Any,
     dict[str, Any],
@@ -1558,6 +1580,7 @@ def _resolve_source_plan(
         eye_geometry_run=eye_geometry_run,
         _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
         allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
+        allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
         _completed_ineligible_subject_shape_candidate=(
             completed_ineligible_subject_shape_candidate
         ),
@@ -1684,6 +1707,7 @@ def build_eye_angle_materialization_plan(
     allow_unverified_eye_geometry_pixels: bool = False,
     mask_quality_run: str | None = None,
     mask_quality_store: str | Path | None = None,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> EyeAngleMaterializationPlan:
     """Resolve exact inputs without creating scratch or mutating the archive.
 
@@ -1750,6 +1774,16 @@ def build_eye_angle_materialization_plan(
     if mask_quality_store is not None:
         mask_quality_store = eye_writer.resolve_subject_mask_quality_store_path(
             mask_quality_store
+        )
+    if type(allow_custom_eye_geometry_pixel_provider) is not bool:
+        raise ValueError("allow_custom_eye_geometry_pixel_provider must be an exact bool.")
+    if (
+        allow_custom_eye_geometry_pixel_provider
+        and eye_angle_method_version != eye_writer.EYE_ANGLE_METHOD_VERSION_V7
+    ):
+        raise ValueError(
+            f"{eye_writer.EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG} applies only to "
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}."
         )
 
     planner_identity = git_identity()
@@ -1855,6 +1889,7 @@ def build_eye_angle_materialization_plan(
         allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
         mask_quality_run=mask_quality_run,
         mask_quality_store=mask_quality_store,
+        allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
     )
     mask_quality_files: tuple[PhysicalFile, ...] = ()
     mask_quality_metadata = None
@@ -2035,6 +2070,7 @@ def build_eye_angle_materialization_plan(
         mask_quality_store=mask_quality_store,
         mask_quality_physical_files=mask_quality_files,
         mask_quality_metadata_sha256=mask_quality_metadata,
+        allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
     )
 
 
@@ -2072,6 +2108,7 @@ def _validate_reused_plan_request(
     allow_unverified_eye_geometry_pixels: bool = False,
     mask_quality_run: str | None = None,
     mask_quality_store: str | Path | None = None,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> None:
     """Require an apply request to equal every receipt-bound plan setting."""
 
@@ -2119,6 +2156,14 @@ def _validate_reused_plan_request(
     ):
         raise ValueError(
             "Eye-angle admission receipt allow_unverified_eye_geometry_pixels differs "
+            "from request."
+        )
+    if (
+        bool(allow_custom_eye_geometry_pixel_provider)
+        != plan.allow_custom_eye_geometry_pixel_provider
+    ):
+        raise ValueError(
+            "Eye-angle admission receipt allow_custom_eye_geometry_pixel_provider differs "
             "from request."
         )
 
@@ -2788,6 +2833,9 @@ def _audit_eye_angle_source_revision(
                 ),
                 mask_quality_run=plan.mask_quality_run,
                 mask_quality_store=plan.mask_quality_store,
+                allow_custom_eye_geometry_pixel_provider=(
+                    plan.allow_custom_eye_geometry_pixel_provider
+                ),
             )
             if context.eye_geometry.run_name != plan.subject_shape_run:
                 errors.append("resolved subject-shape run changed")
@@ -2934,6 +2982,7 @@ def stage_eye_angle_sources(
         eye_geometry_run=plan.eye_geometry_run,
         allow_unverified_eye_geometry_pixels=plan.allow_unverified_eye_geometry_pixels,
         mask_quality_run=plan.mask_quality_run,
+        allow_custom_eye_geometry_pixel_provider=plan.allow_custom_eye_geometry_pixel_provider,
     )
     if (
         staged_context.eye_geometry.run_name != plan.subject_shape_run
@@ -4026,6 +4075,7 @@ def materialize_eye_angles(
     allow_unverified_eye_geometry_pixels: bool = False,
     mask_quality_run: str | None = None,
     mask_quality_store: str | Path | None = None,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> dict[str, Any]:
     """Plan or execute the complete staged eye-angle materialization."""
 
@@ -4105,6 +4155,7 @@ def materialize_eye_angles(
                 allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
                 mask_quality_run=mask_quality_run,
                 mask_quality_store=mask_quality_store,
+                allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
             )
             receipt_source_check = _validate_reused_plan_source(receipt_plan)
             plan = receipt_plan
@@ -4136,6 +4187,7 @@ def materialize_eye_angles(
                 allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
                 mask_quality_run=mask_quality_run,
                 mask_quality_store=mask_quality_store,
+                allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
             )
     telemetry.context["plan_resolution"] = {
         "mode": receipt_reuse_mode,
@@ -4281,6 +4333,8 @@ def materialize_eye_angles(
             writer_argv.append(eye_writer.EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG)
         if plan.mask_quality_run is not None:
             writer_argv.extend(("--mask-quality-run", plan.mask_quality_run))
+        if plan.allow_custom_eye_geometry_pixel_provider:
+            writer_argv.append(eye_writer.EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG)
         with telemetry.phase("scientific_compute"):
             compute_started = time.perf_counter()
             eye_writer.main(
@@ -4694,6 +4748,7 @@ def apply_eye_angle_materialization_plan(
         allow_unverified_eye_geometry_pixels=plan.allow_unverified_eye_geometry_pixels,
         mask_quality_run=plan.mask_quality_run,
         mask_quality_store=plan.mask_quality_store,
+        allow_custom_eye_geometry_pixel_provider=plan.allow_custom_eye_geometry_pixel_provider,
     )
     if receipt_path is not None:
         result["admission_receipt_path"] = str(receipt_path)
@@ -4788,6 +4843,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "Opened read-only and never written; its resolved path and the exact "
             "files staged from it are recorded in the plan and must be repeated at "
             "apply."
+        ),
+    )
+    parser.add_argument(
+        eye_writer.EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG,
+        dest="allow_custom_eye_geometry_pixel_provider",
+        action="store_true",
+        help=(
+            f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7} only: admit an eye-geometry run "
+            "whose pixels came from a custom pixel provider (not the verified pixel "
+            "reader). Refused by default; when set it is recorded in the plan and in "
+            "the run's ellipse_source and algorithm contracts, and must be repeated at "
+            "apply. Independent of --allow-unverified-eye-geometry-pixels."
         ),
     )
     parser.add_argument(
@@ -4890,6 +4957,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         allow_unverified_eye_geometry_pixels=bool(args.allow_unverified_eye_geometry_pixels),
         mask_quality_run=args.mask_quality_run,
         mask_quality_store=args.mask_quality_store,
+        allow_custom_eye_geometry_pixel_provider=bool(
+            args.allow_custom_eye_geometry_pixel_provider
+        ),
     )
     if args.report is not None:
         _write_json_atomic(args.report.expanduser().resolve(), result)

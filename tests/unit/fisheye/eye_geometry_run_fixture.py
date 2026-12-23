@@ -29,6 +29,7 @@ from fisheye.shared.eye_geometry_run_contract import (
     build_coordinates_binding,
     build_eye_geometry_execution_record,
     build_eye_geometry_scientific_identity,
+    build_pixel_provider_record,
     build_pixel_source_binding,
     build_refined_source_binding,
     build_row_identity_binding,
@@ -271,12 +272,15 @@ def write_eye_geometry_run_fixture(
     row_count: int = 6,
     record_pixel_digest: bool = True,
     seed: int = 0,
+    pixel_provider: Mapping[str, Any] | None = None,
 ) -> EyeGeometryRunFixture:
     """Write a complete, valid, selector-ineligible eye-geometry run at ``path``.
 
     ``record_pixel_digest=False`` models masks that predate the pixel digest:
     the run is valid but ``pixels_verified`` is False with reason
-    ``mask_run_records_no_pixel_digest``.
+    ``mask_run_records_no_pixel_digest``.  The pixels are caller arrays, so
+    the run records a custom provider passed as a Python callable unless
+    ``pixel_provider`` says otherwise.
     """
 
     root = zarr.open_group(str(path), mode="w")
@@ -337,6 +341,11 @@ def write_eye_geometry_run_fixture(
         pixel_source=pixel_source,
         row_identity=build_row_identity_binding(run, root),
         coordinates=build_coordinates_binding(offsets),
+        pixel_provider=(
+            build_pixel_provider_record("custom", "python_callable_not_named")
+            if pixel_provider is None
+            else pixel_provider
+        ),
     )
     seal_eye_geometry_run(
         root,
