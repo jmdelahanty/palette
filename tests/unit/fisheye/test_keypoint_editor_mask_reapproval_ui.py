@@ -75,6 +75,19 @@ vm.runInContext(fs.readFileSync(process.argv[1],"utf8"), context);
 const run = (code) => vm.runInContext(code, context);
 (async()=>{
   await new Promise(resolve=>setImmediate(resolve));
+  if (mode === "cap") {
+    const list = (n) => JSON.stringify([...Array(n).keys()]);
+    const twenty = [...Array(20).keys()].join(", ");
+    assert.strictEqual(run("cappedRowList(" + list(20) + ")"), twenty);
+    assert.strictEqual(run("cappedRowList(" + list(21) + ")"), twenty + " and 1 more");
+    assert.strictEqual(run("cappedRowList(" + list(300) + ")"), twenty + " and 280 more");
+    // The notice uses it for the rows still to view.
+    run("payload.state.mask_derivation = {...payload.state.mask_derivation, rows_to_view: " + list(300) + "}");
+    run("renderMaskReapproval(payload.state)");
+    const text = getNode("mask-reapproval-notice").textContent;
+    assert(text.includes("Rows still to view (ROI): " + twenty + " and 280 more."), text);
+    return;
+  }
   const controls = getNode("mask-reapproval-controls");
   const approveWarning = getNode("ordinary-approve-warning");
   if (mode === "current") {
@@ -140,7 +153,7 @@ const run = (code) => vm.runInContext(code, context);
 """
 
 
-@pytest.mark.parametrize("mode", ["outdated", "current", "record"])
+@pytest.mark.parametrize("mode", ["outdated", "current", "record", "cap"])
 def test_editor_outline_notice_and_reapproval(mode):
     node = shutil.which("node")
     if node is None:
