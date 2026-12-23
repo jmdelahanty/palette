@@ -75,6 +75,9 @@ from ...shared.run_provenance import (
     known_commit_and_dirty,
 )
 from ...shared.zarr_io import open_zarr_root
+from ...shared.zarr.subject_mask_quality_verdicts import (
+    sealed_subject_mask_quality_run_metadata_errors,
+)
 from ...shared.zarr.benchmark_runtime import storage_stats
 from ...shared.zarr.manifest_digest import canonical_json_sha256
 from ...shared.zarr.metadata_equivalence import validate_direct_consolidated_subtree
@@ -2391,24 +2394,7 @@ def _live_mask_quality_metadata_errors(
                 != plan.mask_quality_metadata_sha256
             ):
                 errors.append("quality-store metadata changed")
-    group = quality_root.get(str(record["run_path"]))
-    if not isinstance(group, zarr.Group):
-        return [*errors, "sealed eye-mask quality run is missing"]
-    manifest = group.attrs.get("run_manifest")
-    if group.attrs.get("palette_run_completion_status") != "complete":
-        errors.append("sealed eye-mask quality run is no longer complete")
-    if not isinstance(manifest, Mapping) or (
-        manifest.get("payload_digest") != record["manifest_payload_digest"]
-        or canonical_json_sha256(dict(manifest)) != record["manifest_sha256"]
-    ):
-        errors.append("eye-mask quality run manifest changed")
-    verdicts = group.get(eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY)
-    declared = record["arrays"][eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
-    if verdicts is None or (
-        [int(value) for value in verdicts.shape] != declared["shape"]
-        or np.dtype(verdicts.dtype) != np.dtype(bool)
-    ):
-        errors.append("eye-mask quality verdict array metadata changed")
+    errors.extend(sealed_subject_mask_quality_run_metadata_errors(quality_root, record))
     return errors
 
 

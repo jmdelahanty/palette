@@ -1914,7 +1914,12 @@ def _e2e_masks() -> np.ndarray:
 
 
 def build_e2e_source(
-    tmp_path: Path, monkeypatch, method: str, *, import_quality: bool = False
+    tmp_path: Path,
+    monkeypatch,
+    method: str,
+    *,
+    import_quality: bool = False,
+    alternate_recipe: str | None = None,
 ):
     """An existing recording (its refined member is a real published core run,
     in no bundle) plus a quality run made by the real driver CLI in a separate
@@ -1924,7 +1929,12 @@ def build_e2e_source(
     ``import --apply``, right after the driver: the v7 eye-geometry fixture
     writer below adds fixture attributes to the refined member, after which it
     no longer passes the core-publication validation the import requires (the
-    gate binds only its manifest and row-identity arrays)."""
+    gate binds only its manifest and row-identity arrays).
+
+    ``alternate_recipe`` also has the driver compute a second, different run
+    under the same name with that recipe, in ``tmp_path / "shadow_alt"`` (a
+    replacement for tests that swap the run under its name).
+    """
 
     from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
 
@@ -1973,6 +1983,27 @@ def build_e2e_source(
                 "--json",
             ]
         )
+        if alternate_recipe is not None:
+            alternate_scratch = tmp_path / "scratch_quality_alt"
+            alternate_scratch.mkdir()
+            assert driver.main(
+                [
+                    "apply",
+                    "--analysis-zarr",
+                    str(source),
+                    "--refined-run",
+                    REFINED_RUN,
+                    "--quality-recipe",
+                    alternate_recipe,
+                    "--output-run",
+                    E2E_QUALITY_RUN,
+                    "--output-root",
+                    str(tmp_path / "shadow_alt"),
+                    "--scratch-root",
+                    str(alternate_scratch),
+                    "--json",
+                ]
+            ) == 0
     assert status == 0
     store = tmp_path / "shadow" / f"{E2E_QUALITY_RUN}.zarr"
     if import_quality:
@@ -2542,3 +2573,273 @@ def test_runtime_verification_of_gated_v7_from_an_imported_quality_run(
         f"eye_angle_analysis.v7 sealed eye-geometry source {run_path} is not current "
         "against the archive"
     ) in (refused.reason or "")
+
+
+# ---------------------------------------------------------------------------
+# Runtime verification re-checks the sealed quality run (metadata level)
+# ---------------------------------------------------------------------------
+
+
+ALTERNATE_RECIPE = "subject_v1_lr_observation_local"
+
+
+def _verify_gated(source: Path, run: str = "eye_gated"):
+    from fisheye.analysis_workflows.execution_profiles import (
+        SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+    from fisheye.analysis_workflows.runtime_verification import (
+        verify_persisted_stage_output,
+    )
+
+    return verify_persisted_stage_output(
+        source,
+        "eye_angles",
+        requested_run=run,
+        dependency_runs={"subject_shape": "shape_1"},
+        execution_profile_id=SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID,
+    )
+
+
+def _assert_refused(source: Path, *fragments: str) -> None:
+    refused = _verify_gated(source)
+    assert refused.available is False
+    for fragment in fragments:
+        assert fragment in (refused.reason or ""), refused.reason
+
+
+def _replace_tree(target: Path, replacement: Path) -> None:
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(replacement, target)
+
+
+def _rewrite_attrs(group_dir: Path, archive: Path, edit) -> None:
+    group = zarr.open_group(str(group_dir), mode="a", use_consolidated=False)
+    attrs = copy.deepcopy(dict(group.attrs))
+    edit(attrs)
+    group.attrs.put(attrs)
+    zarr.consolidate_metadata(str(archive))
+
+
+QUALITY_RUN_PATH = f"subject_mask_quality_runs/{E2E_QUALITY_RUN}"
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_runtime_verification_rechecks_an_in_recording_quality_run(
+    tmp_path, monkeypatch, method
+) -> None:
+    """A gated run that used an imported quality run verifies; deleting the run
+    (with or without re-consolidating), replacing it under its name by another
+    valid run, editing its run_manifest without its digest, or changing the
+    refined member's manifest afterwards is each refused."""
+
+    source, _store = build_e2e_source(
+        tmp_path, monkeypatch, method, import_quality=True, alternate_recipe=ALTERNATE_RECIPE
+    )
+    run_writer(source, "eye_gated", method, "--mask-quality-run", E2E_QUALITY_RUN)
+    zarr.consolidate_metadata(str(source))
+    run_dir = source / QUALITY_RUN_PATH
+    backup = tmp_path / "quality_backup"
+    shutil.copytree(run_dir, backup)
+
+    def restore() -> None:
+        _replace_tree(run_dir, backup)
+        zarr.consolidate_metadata(str(source))
+        accepted = _verify_gated(source)
+        assert accepted.available is True, accepted.reason
+
+    accepted = _verify_gated(source)
+    assert accepted.available is True, accepted.reason
+    missing = f"{method} sealed eye-mask quality run {QUALITY_RUN_PATH} is missing"
+    stale = f"{method} sealed eye-mask quality run {QUALITY_RUN_PATH} is not current"
+
+    # Deleted; the stale consolidated map still lists it the first time.
+    shutil.rmtree(run_dir)
+    _assert_refused(source, missing)
+    zarr.consolidate_metadata(str(source))
+    _assert_refused(source, missing)
+    restore()
+
+    # Replaced under the same name by a different valid run.
+    alternate = tmp_path / "shadow_alt" / f"{E2E_QUALITY_RUN}.zarr" / QUALITY_RUN_PATH
+    alternate_manifest = zarr.open_group(str(alternate), mode="r", use_consolidated=False).attrs[
+        "run_manifest"
+    ]
+    assert alternate_manifest != zarr.open_group(
+        str(run_dir), mode="r", use_consolidated=False
+    ).attrs["run_manifest"]
+    _replace_tree(run_dir, alternate)
+    zarr.consolidate_metadata(str(source))
+    _assert_refused(source, stale, "eye-mask quality run manifest changed")
+    restore()
+
+    # run_manifest edited without its digests (direct and consolidated).
+    def tamper_manifest(attrs: dict) -> None:
+        attrs["run_manifest"]["payload"]["run_id_note"] = "edited"
+
+    _rewrite_attrs(run_dir, source, tamper_manifest)
+    _assert_refused(source, stale, "eye-mask quality run manifest changed")
+    restore()
+
+    # Another run attribute edited in direct metadata only: the publication
+    # validator's direct/consolidated declaration comparison refuses it.
+    zarr.open_group(str(run_dir), mode="a", use_consolidated=False).attrs[
+        "artifact_class"
+    ] = "edited"
+    _assert_refused(
+        source,
+        stale,
+        "publication metadata: subject-mask quality metadata validation failed: "
+        "Direct and consolidated metadata differ",
+    )
+    # Re-consolidated: the declarations no longer match the sealed manifest.
+    zarr.consolidate_metadata(str(source))
+    _assert_refused(
+        source, stale, "publication metadata: subject-mask quality metadata digest mismatch"
+    )
+    restore()
+
+    # The refined member's manifest changed after the gated run.
+    refined_dir = source / "refined_subject_masks_runs" / REFINED_RUN
+    refined_backup = copy.deepcopy(
+        dict(zarr.open_group(str(refined_dir), mode="r", use_consolidated=False).attrs)
+    )
+
+    def edit_refined(attrs: dict) -> None:
+        attrs[SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE]["payload"]["edited"] = True
+
+    _rewrite_attrs(refined_dir, source, edit_refined)
+    refined_stale = (
+        f"refined member refined_subject_masks_runs/{REFINED_RUN} run_manifest no "
+        "longer reproduces the sealed digests"
+    )
+    if method == V6:
+        _assert_refused(source, stale, refined_stale)
+    else:
+        # v7's eye-geometry re-check binds the same refined member and runs
+        # first, so it reports the change; the quality check refuses it too.
+        _assert_refused(source, "sealed eye-geometry source")
+        from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+            validate_live_subject_mask_quality_eye_verdict_record,
+        )
+
+        gated = zarr.open_group(str(source), mode="r", use_consolidated=False)[
+            "analysis/eye_angle_runs/eye_gated"
+        ]
+        record = gated.attrs["eye_angle_source_contracts"]["mask_quality"]["quality_run"]
+        with pytest.raises(ValueError, match=refined_stale):
+            validate_live_subject_mask_quality_eye_verdict_record(
+                zarr.open_group(str(source), mode="r"), record
+            )
+    _rewrite_attrs(refined_dir, source, lambda attrs: (attrs.clear(), attrs.update(refined_backup)))
+    assert _verify_gated(source).available is True
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_runtime_verification_rechecks_a_separate_store_quality_run(
+    tmp_path, monkeypatch, method
+) -> None:
+    """The sealed absolute store path is the store: a run replaced inside it is
+    refused, and so is the store once deleted (the message names the path)."""
+
+    source, store = build_e2e_source(
+        tmp_path, monkeypatch, method, alternate_recipe=ALTERNATE_RECIPE
+    )
+    run_writer(
+        source,
+        "eye_gated",
+        method,
+        "--mask-quality-run",
+        E2E_QUALITY_RUN,
+        "--mask-quality-store",
+        str(store),
+    )
+    zarr.consolidate_metadata(str(source))
+    accepted = _verify_gated(source)
+    assert accepted.available is True, accepted.reason
+    where = f"{QUALITY_RUN_PATH} in quality store {store.resolve()}"
+
+    run_dir = store / QUALITY_RUN_PATH
+    backup = tmp_path / "quality_backup"
+    shutil.copytree(run_dir, backup)
+    _replace_tree(
+        run_dir, tmp_path / "shadow_alt" / f"{E2E_QUALITY_RUN}.zarr" / QUALITY_RUN_PATH
+    )
+    zarr.consolidate_metadata(str(store))
+    _assert_refused(
+        source,
+        f"{method} sealed eye-mask quality run {where} is not current",
+        "eye-mask quality run manifest changed",
+    )
+    _replace_tree(run_dir, backup)
+    zarr.consolidate_metadata(str(store))
+    assert _verify_gated(source).available is True
+
+    # Deleted (the probe that once still verified).
+    moved = tmp_path / "moved_store.zarr"
+    shutil.move(str(store), str(moved))
+    _assert_refused(
+        source,
+        f"{method} sealed eye-mask quality run {where} is missing",
+        f"the gated run is bound to quality store {store.resolve()}, which is absent",
+    )
+
+
+@pytest.mark.parametrize("method", [V6, V7])
+def test_runtime_verification_of_the_quality_run_reads_no_array_data(
+    tmp_path, monkeypatch, method
+) -> None:
+    """Every chunk file of the in-recording quality run is emptied, so every
+    array read fails; runtime verification still passes."""
+
+    source, _store = build_e2e_source(tmp_path, monkeypatch, method, import_quality=True)
+    run_writer(source, "eye_gated", method, "--mask-quality-run", E2E_QUALITY_RUN)
+    zarr.consolidate_metadata(str(source))
+    run_dir = source / QUALITY_RUN_PATH
+    emptied = 0
+    for path in sorted(run_dir.rglob("*")):
+        if path.is_file() and path.name != "zarr.json":
+            path.write_bytes(b"")
+            emptied += 1
+    assert emptied > 0
+    run = zarr.open_group(str(run_dir), mode="r", use_consolidated=False)
+    names = [name for name, _ in run.arrays()]
+    assert eye_writer.SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY in names
+    for name in names:
+        with pytest.raises(Exception):
+            np.asarray(run[name][...])
+    verified = _verify_gated(source)
+    assert verified.available is True, verified.reason
+
+
+def test_runtime_verification_does_not_catch_changed_verdict_bytes_but_admission_does(
+    tmp_path, monkeypatch
+) -> None:
+    """The pinned limit of the metadata-level check: verdict bytes changed after
+    sealing pass runtime verification; the full admission and the quality
+    driver's validate refuse them."""
+
+    from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+
+    source, _store = build_e2e_source(tmp_path, monkeypatch, V6, import_quality=True)
+    run_writer(source, "eye_gated", V6, "--mask-quality-run", E2E_QUALITY_RUN)
+    zarr.consolidate_metadata(str(source))
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    verdicts = writable[f"{QUALITY_RUN_PATH}/proposed_component_usable"]
+    values = np.asarray(verdicts[...])
+    values[0, 1] = not values[0, 1]
+    verdicts[...] = values
+
+    assert _verify_gated(source).available is True
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    with pytest.raises(ValueError, match="content differs from decoded arrays"):
+        resolve_subject_mask_quality_eye_verdicts(root, E2E_QUALITY_RUN, validate_live=True)
+    with pytest.raises(driver.RefinedMemberQualityRefusal):
+        driver.validate_refined_member_quality(
+            analysis_zarr=source,
+            refined_run=REFINED_RUN,
+            quality_recipe=None,
+            quality_recipe_version=None,
+            output_run=E2E_QUALITY_RUN,
+            output_root=None,
+        )

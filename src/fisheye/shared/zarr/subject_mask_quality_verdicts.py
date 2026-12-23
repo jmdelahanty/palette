@@ -36,6 +36,7 @@ from fisheye.shared.zarr.subject_mask_quality_manifest import (
     component_registry_from_manifest,
     quality_profile_from_manifest,
     quality_source_from_manifest,
+    validate_receipt_bound_subject_mask_quality_publication,
     validate_subject_mask_quality_publication,
 )
 from fisheye.shared.zarr.subject_mask_quality_publication import (
@@ -754,6 +755,203 @@ def resolve_subject_mask_quality_eye_verdicts(
     return verdicts
 
 
+class SubjectMaskQualityRunMissingError(ValueError):
+    """The quality run (or the separate store) a sealed record names is gone."""
+
+
+def sealed_subject_mask_quality_run_metadata_errors(
+    quality_root: Any, record: Mapping[str, Any]
+) -> list[str]:
+    """Run-level metadata checks of a sealed record against its live run.
+
+    Attributes and array metadata only: the run group exists, is complete,
+    its ``run_manifest`` reproduces the record's ``manifest_payload_digest``
+    and ``manifest_sha256``, and the verdict array has the recorded shape and
+    a bool dtype.  ``["sealed eye-mask quality run is missing"]`` when the
+    group is absent.  ``record`` is a sealed verdict record (grammar checked
+    by the caller).
+    """
+
+    group = quality_root.get(str(record["run_path"]))
+    if not isinstance(group, zarr.Group):
+        return ["sealed eye-mask quality run is missing"]
+    errors: list[str] = []
+    manifest = group.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
+    if group.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+        errors.append("sealed eye-mask quality run is no longer complete")
+    if not isinstance(manifest, Mapping) or (
+        manifest.get("payload_digest") != record["manifest_payload_digest"]
+        or canonical_json_sha256(dict(manifest)) != record["manifest_sha256"]
+    ):
+        errors.append("eye-mask quality run manifest changed")
+    verdicts = group.get(SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY)
+    declared = record["arrays"][SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+    if verdicts is None or (
+        [int(value) for value in verdicts.shape] != declared["shape"]
+        or np.dtype(verdicts.dtype) != np.dtype(bool)
+    ):
+        errors.append("eye-mask quality verdict array metadata changed")
+    return errors
+
+
+def _member_manifest_errors(
+    archive_root: Any,
+    binding: Mapping[str, Any],
+    *,
+    role: str,
+) -> tuple[list[str], Optional[dict[str, Any]]]:
+    path = str(binding["run_path"])
+    group = archive_root.get(path)
+    manifest = (
+        group.attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
+        if isinstance(group, zarr.Group)
+        else None
+    )
+    if not isinstance(manifest, Mapping):
+        return [f"{role} member {path} has no core run_manifest in the recording"], None
+    manifest = dict(manifest)
+    try:
+        reproduces = (
+            canonical_json_sha256(manifest) == binding["manifest_sha256"]
+            and manifest.get("payload_digest") == binding["manifest_payload_digest"]
+            and canonical_json_sha256(manifest.get("payload"))
+            == binding["manifest_payload_digest"]
+        )
+    except (TypeError, ValueError):
+        reproduces = False
+    if not reproduces:
+        return [
+            f"{role} member {path} run_manifest no longer reproduces the sealed digests"
+        ], None
+    return [], manifest
+
+
+def validate_live_subject_mask_quality_eye_verdict_record(
+    root: Any, record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Require the quality run a sealed verdict record names to be that run.
+
+    Metadata level: reads ``zarr.json`` documents only (no array contents),
+    so its cost does not depend on the run's row count.  ``root`` is the
+    recording archive.  The run is located from the record: inside the
+    recording (``quality_store == "recording_archive"``), or in the separate
+    store at the absolute path the record seals.  That path *is* the store:
+    a separate store that is gone or was moved is refused (the gated run is
+    bound to the path), and so is a recorded store that is, or overlaps, the
+    recording.  Group attributes are read from direct (unconsolidated)
+    metadata, so a run deleted from disk is missing even while a stale
+    consolidated map still lists it; the publication validator's
+    metadata-declaration comparison then requires the direct and the
+    consolidated declarations to match the sealed manifest.
+
+    Refused (``SubjectMaskQualityRunMissingError`` when missing, otherwise
+    ``ValueError`` listing every difference): a missing store or run group; a
+    run that is not complete, is selector eligible or is named by a family
+    selector; a ``run_manifest`` that does not reproduce the record's
+    digests; a verdict array whose shape or dtype differs; a refined (and,
+    when bound, raw) member manifest in the recording that no longer
+    reproduces the digests the record seals; and the receipt-bound
+    publication validator's findings (manifest envelope, source and raw
+    manifest bindings, direct/consolidated metadata declarations digest,
+    physical array metadata against the storage plan), which it computes
+    without reading array contents.
+
+    Not checked: array bytes against their recorded content digests (changed
+    verdict bytes pass here); the full admission
+    (``resolve_subject_mask_quality_eye_verdicts(validate_live=True)`` or the
+    quality driver's ``validate``) re-hashes them.  Returns the record.
+    """
+
+    record = validate_subject_mask_quality_eye_verdict_record(record)
+    archive = _local_archive_path(root).expanduser().resolve()
+    store = record["quality_store"]
+    if store == QUALITY_STORE_RECORDING_ARCHIVE:
+        quality_archive = archive
+    else:
+        quality_archive = Path(store)
+        if not quality_archive.is_dir():
+            raise SubjectMaskQualityRunMissingError(
+                f"the gated run is bound to quality store {store}, which is absent "
+                "(a moved store is not followed)"
+            )
+        resolved = quality_archive.resolve()
+        if resolved == archive or archive in resolved.parents or resolved in archive.parents:
+            raise ValueError(
+                f"recorded quality store {store} is, or overlaps, the recording "
+                f"archive {archive}"
+            )
+    run_path = str(record["run_path"])
+    if not (quality_archive / run_path / "zarr.json").is_file():
+        raise SubjectMaskQualityRunMissingError(
+            f"{run_path} has no group metadata in "
+            + ("the recording" if quality_archive == archive else f"quality store {store}")
+        )
+    quality_root = zarr.open_group(str(quality_archive), mode="r", use_consolidated=False)
+    errors = sealed_subject_mask_quality_run_metadata_errors(quality_root, record)
+    if errors == ["sealed eye-mask quality run is missing"]:
+        raise SubjectMaskQualityRunMissingError(f"{run_path} is not a group")
+    group = quality_root[run_path]
+    if group.attrs.get("stage_selector_eligible") is not False:
+        errors.append("sealed eye-mask quality run is selector eligible")
+    family = quality_root.get(SUBJECT_MASK_QUALITY_RUNS_FAMILY)
+    naming = sorted(
+        name
+        for name in _SELECTOR_NAMES
+        if isinstance(family, zarr.Group) and family.attrs.get(name) == record["run_name"]
+    )
+    if naming:
+        errors.append(f"family selector(s) {naming} name the sealed eye-mask quality run")
+    recording_root = (
+        quality_root
+        if quality_archive == archive
+        else zarr.open_group(str(archive), mode="r", use_consolidated=False)
+    )
+    refined_errors, refined_manifest = _member_manifest_errors(
+        recording_root, record["refined_source"], role="refined"
+    )
+    errors.extend(refined_errors)
+    raw_manifest = None
+    if record["raw_source"] is not None:
+        raw_errors, raw_manifest = _member_manifest_errors(
+            recording_root, record["raw_source"], role="raw"
+        )
+        errors.extend(raw_errors)
+    manifest = group.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
+    if not errors and isinstance(manifest, Mapping):
+        manifest = dict(manifest)
+        plans = manifest["payload"].get("storage_plan", {}).get("arrays")
+
+        class _Entry:
+            def __init__(self, path: str) -> None:
+                self.rule = type("_Rule", (), {"path": path})()
+
+        class _Plans:
+            entries = tuple(_Entry(str(item["path"])) for item in plans or ())
+
+        try:
+            direct, consolidated = subject_mask_quality_metadata_declaration_maps(
+                quality_archive, run_id=str(record["run_name"]), plans=_Plans()
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            errors.append(f"publication metadata declarations unreadable: {exc}")
+        else:
+            errors.extend(
+                f"publication metadata: {error}"
+                for error in validate_receipt_bound_subject_mask_quality_publication(
+                    manifest,
+                    expected_manifest_payload_digest=record["manifest_payload_digest"],
+                    direct_metadata_declarations=direct,
+                    consolidated_metadata_declarations=consolidated,
+                    arrays={},
+                    source_manifest=refined_manifest,
+                    raw_source_manifest=raw_manifest,
+                )
+            )
+    if errors:
+        raise ValueError("; ".join(errors))
+    return record
+
+
 __all__ = [
     "QUALITY_STORE_RECORDING_ARCHIVE",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY",
@@ -763,9 +961,12 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS",
     "SUBJECT_MASK_QUALITY_RUNS_FAMILY",
     "SubjectMaskQualityEyeVerdicts",
+    "SubjectMaskQualityRunMissingError",
     "build_subject_mask_quality_eye_verdict_record",
     "exact_subject_mask_quality_run_name",
     "resolve_subject_mask_quality_store_path",
     "resolve_subject_mask_quality_eye_verdicts",
+    "sealed_subject_mask_quality_run_metadata_errors",
+    "validate_live_subject_mask_quality_eye_verdict_record",
     "validate_subject_mask_quality_eye_verdict_record",
 ]

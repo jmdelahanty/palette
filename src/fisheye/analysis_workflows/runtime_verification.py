@@ -62,6 +62,11 @@ from fisheye.shared.eye_geometry_source import (
     validate_staged_subject_shape_eye_geometry_authority,
 )
 from fisheye.shared.zarr_io import open_zarr_root
+from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+    QUALITY_STORE_RECORDING_ARCHIVE,
+    SubjectMaskQualityRunMissingError,
+    validate_live_subject_mask_quality_eye_verdict_record,
+)
 from fisheye.shared.tail_coordinate_publication import (
     load_completed_ineligible_tail_kinematics_coordinate_publication,
     load_tail_kinematics_coordinate_publication,
@@ -312,6 +317,44 @@ def _verify_v7_eye_geometry_source(root: Any, attrs: Mapping[str, Any]) -> None:
         ) from exc
 
 
+def _verify_mask_quality_source(root: Any, attrs: Mapping[str, Any]) -> None:
+    """Require a gated v6/v7 run's sealed eye-mask quality run to be the live run.
+
+    Metadata level, like the eye-geometry re-check: no array contents are
+    read (see ``validate_live_subject_mask_quality_eye_verdict_record`` for
+    exactly what is checked).  The run is found where the sealed record says:
+    in this recording, or in the separate quality store at the absolute path
+    the record seals.  That path is the store the gated run is bound to; a
+    store that was deleted or moved is refused, not searched for.  Importing
+    the quality run into the recording is the intended route.  Not checked:
+    the quality arrays' bytes against their recorded digests (the full
+    admission or the quality driver's ``validate`` re-hashes them).  Ungated
+    runs carry no ``mask_quality`` source contract and are not affected.
+    """
+
+    method = attrs.get("method_version")
+    record = attrs["eye_angle_source_contracts"]["mask_quality"]["quality_run"]
+    run_path = record.get("run_path") if isinstance(record, Mapping) else None
+    store = record.get("quality_store") if isinstance(record, Mapping) else None
+    where = (
+        f"{run_path}"
+        if store == QUALITY_STORE_RECORDING_ARCHIVE
+        else f"{run_path} in quality store {store}"
+    )
+    try:
+        validate_live_subject_mask_quality_eye_verdict_record(root, record)
+    except SubjectMaskQualityRunMissingError as exc:
+        detail = str(exc).rstrip(".")
+        raise ValueError(
+            f"{method} sealed eye-mask quality run {where} is missing: {detail}."
+        ) from exc
+    except ValueError as exc:
+        detail = str(exc).rstrip(".")
+        raise ValueError(
+            f"{method} sealed eye-mask quality run {where} is not current: {detail}."
+        ) from exc
+
+
 def _verify_eye_angles(
     zarr_path: Path,
     availability: StageAvailability,
@@ -415,6 +458,8 @@ def _verify_eye_angles(
         )
         if attrs.get("method_version") == EYE_ANGLE_METHOD_VERSION_V7:
             _verify_v7_eye_geometry_source(root, attrs)
+        if "mask_quality" in source_contracts:
+            _verify_mask_quality_source(root, attrs)
     except Exception as exc:
         return StageAvailability(
             stage_id=availability.stage_id,
