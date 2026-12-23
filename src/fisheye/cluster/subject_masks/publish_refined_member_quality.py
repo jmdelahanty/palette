@@ -66,9 +66,12 @@ import zarr
 
 from fisheye.shared import system_metadata
 from fisheye.shared.run_provenance import (
+    PRODUCING_CODE_GIT_TIMEOUT_SECONDS as _SHARED_PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
     RUN_PROVENANCE_ATTR,
     build_writer_run_provenance,
+    describe_unknown_git_identity,
     git_identity,
+    known_commit_and_dirty,
     validate_run_provenance,
 )
 from fisheye.shared.subject_mask_worker_pool import (
@@ -123,10 +126,11 @@ from fisheye.shared.zarr_run_completion import (
 REPORT_SCHEMA_ID = "palette.subject_mask_quality.refined_member_driver_report"
 REPORT_SCHEMA_VERSION = 1
 CREATED_BY = "publish_refined_member_quality"
-# Bound on each git call that reads the producing-code identity. The default
-# 2 s is too short for a first ``git status`` on a cold /groups worktree
-# (measured 2.0-2.3 s), and the driver refuses without a known identity.
-PRODUCING_CODE_GIT_TIMEOUT_SECONDS = 60.0
+# Bound on each git call that reads the producing-code identity (the shared
+# run_provenance bound): the default 2 s is too short for a first
+# ``git status`` on a cold /groups worktree, and the driver refuses without a
+# known identity.
+PRODUCING_CODE_GIT_TIMEOUT_SECONDS = _SHARED_PRODUCING_CODE_GIT_TIMEOUT_SECONDS
 REFINED_FAMILY = "refined_subject_masks_runs"
 QUALITY_FAMILY = "subject_mask_quality_runs"
 QUALITY_SOURCE_PATHS = (
@@ -577,20 +581,16 @@ def _active_authority_refined_run(recording: Path) -> str | None:
 def _require_known_producing_code(identity: Mapping[str, Any]) -> tuple[str, bool]:
     """The identity's commit and dirty flag, or a refusal that says why not."""
 
-    sha = identity.get("git_sha")
-    dirty = identity.get("git_dirty")
-    if isinstance(sha, str) and len(sha) == 40 and type(dirty) is bool:
-        return sha, dirty
-    reasons = [
-        f"{key}: {identity[key]}"
-        for key in ("git_unavailable_reason", "git_dirty_unavailable_reason")
-        if identity.get(key)
-    ]
+    known = known_commit_and_dirty(identity)
+    if known is not None:
+        return known
     raise _refuse(
         "The producing commit and its dirty state must be known to publish a "
-        f"quality run (commit {sha!r}, dirty {dirty!r}; "
-        + ("; ".join(reasons) if reasons else "git reported no reason")
-        + f"; each git call is bounded by {PRODUCING_CODE_GIT_TIMEOUT_SECONDS:g} s)."
+        "quality run ("
+        + describe_unknown_git_identity(
+            identity, git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS
+        )
+        + ")."
     )
 
 

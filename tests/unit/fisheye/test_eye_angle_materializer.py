@@ -611,7 +611,7 @@ def _accept_synthetic_subject_shape_publication(
     monkeypatch.setattr(
         mod,
         "git_identity",
-        lambda: {
+        lambda **_kwargs: {
             "git_sha": "a" * 40,
             "git_short_sha": "a" * 8,
             "git_dirty": False,
@@ -4569,3 +4569,166 @@ def test_candidate_atomic_acceptance_failure_is_failed_and_ineligible(
     assert failed.attrs["stage_selector_eligible"] is False
     assert parent.attrs["latest"] == "eye_source"
     assert parent.attrs["latest_complete"] == "eye_source"
+
+
+# ---------------------------------------------------------------------------
+# Planner/apply code identity: the git bound and an unknown identity's reason
+# ---------------------------------------------------------------------------
+
+
+def test_admission_plan_and_apply_read_git_with_the_long_bound(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Plan, the apply-time identity check and both completion run_provenance
+    records ask git with the 60 s bound; the plan payload is unchanged."""
+
+    from fisheye.shared import run_provenance
+
+    source = tmp_path / "source.zarr"
+    _build_canonical_admission_source(monkeypatch, source)
+    bounds: dict[str, list[object]] = {"materializer": [], "run_provenance": []}
+
+    def recorder(name: str):
+        def identity(**kwargs: object) -> dict[str, object]:
+            bounds[name].append(kwargs.get("git_timeout_seconds"))
+            return {"git_sha": "a" * 40, "git_short_sha": "a" * 8, "git_dirty": False}
+
+        return identity
+
+    monkeypatch.setattr(mod, "git_identity", recorder("materializer"))
+    monkeypatch.setattr(run_provenance, "git_identity", recorder("run_provenance"))
+    assert mod.PRODUCING_CODE_GIT_TIMEOUT_SECONDS == 60.0
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch",
+        subject_shape_run="shape_1",
+        keypoint_run="kp_raw_1",
+        run_name="eye_1",
+        chunk_rows=2,
+        fps=100.0,
+    )
+    assert bounds["materializer"] == [60.0]
+    assert (plan.planner_git_sha, plan.planner_git_dirty) == ("a" * 40, False)
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    result = mod.apply_eye_angle_materialization_plan(
+        receipt, copy_backend="python", check_capacity=False
+    )
+    assert result["status"] == "complete"
+    assert bounds["materializer"] == [60.0, 60.0]
+    # The writer's and the materializer's completion provenance.
+    assert bounds["run_provenance"] and set(bounds["run_provenance"]) == {60.0}
+
+
+@pytest.mark.parametrize("failing_call", ["rev-parse", "status"])
+def test_admission_apply_refuses_an_unknown_git_identity_with_its_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failing_call: str,
+) -> None:
+    """Real ``git_identity`` with git simulated: git that cannot report the
+    commit or dirty state is refused as such, not as a different commit."""
+
+    import subprocess
+
+    from fisheye.shared import run_provenance
+
+    source, scratch, _plan, receipt, _receipt_path = _admission_fixture(
+        monkeypatch,
+        tmp_path,
+    )
+    timeouts: list[object] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> object:
+        timeouts.append(kwargs.get("timeout"))
+        if command[1] == failing_call:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        stdout = "" if command[1] == "status" else "a" * 40
+        if "--short" in command:
+            stdout = "a" * 9
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(mod, "git_identity", run_provenance.git_identity)
+    monkeypatch.setattr(
+        run_provenance.system_metadata, "image_identity_for", lambda _cwd: None
+    )
+    monkeypatch.setattr(run_provenance.subprocess, "run", fake_run)
+    if failing_call == "status":
+        reason = (
+            r"commit 'a{40}', dirty None; git_dirty_unavailable_reason: "
+            r"Command .*status.* timed out after 60\.0 seconds"
+        )
+    else:
+        reason = (
+            r"commit None, dirty False; git_unavailable_reason: "
+            r"Command .*rev-parse.* timed out after 60\.0 seconds"
+        )
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^Eye-angle admission receipt cannot be checked against the running "
+            r"code: git could not report the current commit or dirty state "
+            rf"\({reason}; each git call is bounded by 60 s\)\.$"
+        ),
+    ):
+        mod.materialize_eye_angles(
+            source,
+            scratch_root=scratch,
+            subject_shape_run="shape_1",
+            keypoint_run="kp_raw_1",
+            run_name="eye_1",
+            chunk_rows=2,
+            fps=100.0,
+            admission_receipt=receipt,
+            apply=True,
+        )
+    assert timeouts == [60.0, 60.0, 60.0]
+    assert not scratch.exists()
+
+    # A known identity that differs keeps the existing refusal.
+    monkeypatch.setattr(
+        mod,
+        "git_identity",
+        lambda **_kwargs: {"git_sha": "a" * 40, "git_dirty": True},
+    )
+    with pytest.raises(ValueError, match="^Eye-angle admission receipt was not planned by this exact clean Git commit\\.$"):
+        mod.materialize_eye_angles(
+            source,
+            scratch_root=scratch,
+            subject_shape_run="shape_1",
+            keypoint_run="kp_raw_1",
+            run_name="eye_1",
+            chunk_rows=2,
+            fps=100.0,
+            admission_receipt=receipt,
+            apply=True,
+        )
+    assert not scratch.exists()
+
+
+def test_a_plan_with_an_unknown_planner_identity_cannot_be_sealed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Plan still stores an unknown identity as None (payload unchanged); such a
+    plan cannot become an admission receipt, so it can never be applied."""
+
+    source = tmp_path / "source.zarr"
+    _build_canonical_admission_source(monkeypatch, source)
+    monkeypatch.setattr(
+        mod,
+        "git_identity",
+        lambda **_kwargs: {"git_sha": "a" * 40, "git_dirty": None},
+    )
+    plan = mod.build_eye_angle_materialization_plan(
+        source,
+        scratch_root=tmp_path / "scratch",
+        subject_shape_run="shape_1",
+        keypoint_run="kp_raw_1",
+        run_name="eye_1",
+        chunk_rows=2,
+        fps=100.0,
+    )
+    assert (plan.planner_git_sha, plan.planner_git_dirty) == ("a" * 40, None)
+    with pytest.raises(ValueError, match="one clean, full Git commit identity"):
+        mod.build_eye_angle_materialization_admission_receipt(plan)
