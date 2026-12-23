@@ -1,7 +1,7 @@
 # A standard frame base inside the recovered January training stores
 
-- **Status:** draft for the user's decision. No Palette code is written.
-- **Owner:** the user. Drafted by the `palette-training-data` session. Last reviewed 2026-12-22, against `main` at `780c58549`.
+- **Status:** questions 1 to 3 decided by the user on 2026-12-23 (see "Decision log"); questions 4 and 5 are open and do not block the code. Implementation follows in a separate code PR.
+- **Owner:** the user. Drafted by the `palette-training-data` session. Last reviewed 2026-12-23, against `main` at `01d76aef0`.
 - **Requested by:** the user, 2026-12-22: "The January recentered boxes should live as a detection run in those training zarrs", "We're not making bespoke datasets are we??", then "We need these frames then, let's make the design".
 - **Builds on:**
   - `docs/training_data_workflow.md` ("Boxes centred on a reviewed keypoint", the anchor tool merged in #626).
@@ -42,7 +42,7 @@ These stores are registered (`recovered_training_derivative`) and are already wh
 |---|---|
 | `raw_video/images_ds` | Yes, under `recovered_sources/detect/images_ds`, in 16-frame chunks. |
 | `raw_video/images_full` (camera frames) | No. Only the 640 px frames survive. |
-| `raw_video/original_frame_indices`, the camera frame of each stored frame | No. `source_frame_idx` is the row in the deleted January training store (0, 1, 2, …). The camera frame number is not recorded anywhere that remains. |
+| `raw_video/original_frame_indices`, the camera frame of each stored frame | No. `source_frame_idx` is the row in the deleted January training store. In all 52 stores it is exactly 0, 1, 2, … with no gap. The camera frame number is not recorded anywhere that remains. |
 | The camera frame size | Not recorded. It is 4512 × 4512: the 512 px crops match the 640 px frames at exactly that scale (see "Checks"). |
 | A named pixel decode contract | No. The merged set records no decode backend. |
 | The video it was built from | Deleted. The source is the merged detector set `detect_cedar_shadow_v007`, bound by manifest digest. |
@@ -65,6 +65,8 @@ The standard surface is written into the existing `<recording>_recovered_trainin
 
 Nothing already in the store is changed. Every existing array keeps its bytes, and the tool proves it by recomputing the recorded digests before and after.
 
+All 52 stores carry consolidated metadata that lists every group they hold today. Each tool that adds a group refreshes it as its last step, so a reader of the consolidated view never sees a store without its newest groups.
+
 ### 2. A second, declared kind of base: the recovered frame base
 
 A new publication record, `palette.recovered_training_frame_base` version 1, sits beside the existing `palette.sampled_training_base_publication`. It is a different kind on purpose: it must never be mistaken for a base decoded from video.
@@ -75,6 +77,7 @@ It writes, under `raw_video`:
 - `original_frame_indices`: `source_frame_idx`, with `frame_index_domain = "legacy_training_sample_row"`. That value already exists in Palette for exactly this meaning (the labeling pages show it as "source training row").
 - `original_resolution = [4512, 4512]`, declared with its evidence (design section 5).
 - No `images_full`.
+- No `downsample_method` and no `downsample_transform`. How January's 640 px frames were resized is not recorded, so none is claimed. The merged export already accepts a source with a recorded frame size of the same aspect ratio and no recorded transform.
 
 The publication record states, in fields a reader can test:
 
@@ -100,7 +103,13 @@ This is an enforcement change in two existing tools and a refusal added to the t
 
 The boxes in `recovered_sources/detect/bbox_norm_coords` are written as `refined_detect_runs/<run>` through the existing writer (`write_curated_refined_detect_surfaces`), one box per frame.
 
-Their review is historical: the September recovery admitted them under `require_approved/manual_from_historical_manifest`. The run records that as its review status, with `method: "recovered_historical_review"` and the manifest digest as evidence. It does not claim a review happened in December. Question 2 asks whether that is acceptable.
+Their review is historical: the September recovery admitted them under `require_approved/manual_from_historical_manifest`. The user decided on 2026-12-23 that this approval carries over.
+
+The run is accepted by the existing acceptance command, which gains a stated *review basis*:
+
+- `method` stays `manual`. That is how the boxes were reviewed in January, and Palette's four review methods (`manual`, `algorithmic`, `hybrid`, `spotcheck`) are not extended.
+- `review_basis: "recovered_historical_review"` says the review was carried over and not repeated. The acceptance copies the evidence from the run's own record (merged set, manifest digest, review gate) and refuses a run whose record does not carry it.
+- The acceptance time is the time of the record, not of the review, and the notes say so.
 
 ### 5. Swim-bladder boxes from the reviewed points
 
@@ -111,20 +120,44 @@ The anchor tool from #626 gains a second declared source of reviewed points: the
 
 The rule is read from the crop code at the commit the January export recorded (`f867543e`, `src/fisheye/tracking/crop.py`). It is recorded on the run as `legacy_crop_origin_int_centre_minus_half_v1`.
 
-Because the rule comes from old code and not from a stored origin, every row is checked before it is used: the 512 px crop, reduced to the 640 px frame's scale, must match the frame at the place the rule gives. A row that fails is left out and counted; it never gets a box. The threshold and the counts are recorded on the run.
+Because the rule comes from old code and not from a stored origin, every row is checked against its own frame before a box is written. Two checks, both on the 640 px frame:
 
-Everything else is the existing tool: the box is the median width and height of that store's accepted boxes, centred on the point, cut at the frame edge, written as an unreviewed candidate `refined_detect_runs/<run>` for the user's box review and the existing acceptance.
+- **Place.** The in-frame part of the 512 px crop, reduced to the frame's scale, is searched for within 6 px of where the rule puts it. The best match must be within 2.5 px of the rule's place (about 18 camera pixels).
+- **Fish.** A 128 px window around the anchor point in the crop must match the frame at the rule's place with a correlation of at least 0.9.
 
-Frames with no pose row (221, including the one store with no pose rows) get no swim-bladder box.
+Both thresholds were set from the measurement over every row (section 6), with a margin. They guard against a wrong origin or a wrong frame; they are not a sub-pixel measurement. The thresholds, and each store's worst values, are recorded on the run.
+
+Everything else is the existing tool: the box is the median width and height of that store's accepted boxes (the run of section 4), centred on the point, cut at the frame edge, written as `refined_detect_runs/<run>`.
+
+**Acceptance.** The user decided on 2026-12-23 to accept these boxes directly, because each is placed by rule on a keypoint the user labelled by hand. The existing acceptance command records `method: algorithmic` and `review_basis: "derived_from_reviewed_keypoints"`, and copies the keypoint source and the check results from the run's record. It does not claim that a person looked at each frame.
+
+**Every frame needs a box.** Acceptance on a training store requires each frame to have a box or a reviewed "no fish" decision. A frame with a fish and no swim-bladder point is neither, and marking it "no fish" would teach the detector something false. So the tool writes a store's swim-bladder run only when every frame of the store has a point that passes both checks, the same rule the tool already applies to standard stores. Where that fails it writes nothing and reports the frames.
+
+Three stores are affected today (section 6): one has no pose rows at all, and two lack a point on 10 and 23 frames. Question 5 asks what to do about the two.
 
 ### 6. Checks made for this design (read-only)
 
-- All 52 stores hold 640 × 640 frames; 10,942 frames and 10,721 pose rows in total.
-- Pixel match of the crop-placement rule: on 174 sampled rows the correlation between crop and frame was above 0.9 on every row (median 0.985); the same crops placed 20 px away scored 0.36.
+- All 52 stores hold 640 × 640 frames; 10,942 frames and 10,721 pose rows in total. Every store's metadata is consolidated and complete.
+- `source_frame_idx` is exactly 0, 1, 2, … in every store.
 - The swim-bladder points in the stores agree with the later five-point reviewed set: 10,483 shared rows, median distance 0.8 px on the camera frame, largest 4.3 px. They are the same labels.
-- `source_frame_idx` is strictly increasing in the store examined and starts at 0.
+- The two per-row checks of section 5, run on all 10,721 rows on 2026-12-23:
 
-The 174-row sample is not proof for all rows. The per-row check in section 5 is what makes the claim hold for every box written.
+| Check | Result on the row's own frame | Control |
+|---|---|---|
+| Place: distance between the best match and the rule's place | median 0.46 px, largest 1.96 px of the 640 px frame (14 camera px); lowest match score 0.83 | not applicable (the check measures the distance directly) |
+| Fish: correlation of the anchor window | lowest 0.951, median 0.988 | window moved 3 px (21 camera px): median 0.46, 332 of 10,721 at or above 0.9. Another frame of the same recording with the fish at least 150 camera px away: median 0.21, 2,154 of 10,467 at or above 0.9 |
+
+  No row fails either check. The fish check alone would miss some wrong placements (the controls above), which is why the place check is applied with it. Which frame a crop belongs to is not proved by pixels: it is the row binding the September recovery validated (each pose row's crop box equals its detector row's box, and the arrays' digests are recorded).
+
+- Frames with a reviewed box and no pose row: 221, in three stores.
+
+| Store | Frames | Frames with no point |
+|---|---|---|
+| `2026-01-28T22-22-57Z_arena_3` | 188 | 188 (no pose rows) |
+| `2026-01-28T19-22-28Z_arena_2` | 231 | 10 |
+| `2026-01-28T21-27-20Z_arena_2` | 184 | 23 |
+
+  So 49 stores can take a swim-bladder run today: 10,339 boxes. The two partly labelled stores hold 382 more reviewed points.
 
 ### 7. Tests
 
@@ -132,14 +165,14 @@ The 174-row sample is not proof for all rows. The per-row check in section 5 is 
 - Preservation: every existing array digest in a recovered store is unchanged after the base is added.
 - A recovered frame base is accepted by box import, the anchor tool and acceptance, and refused by the crop publisher and the detector step, each with its reason.
 - Malformed cases: a copy whose digest differs from the recorded one, a frame index that is not increasing, a store already holding `raw_video`, a store whose recorded source digests no longer match.
-- The crop-placement check: a correct row passes, a row shifted by 20 px fails, an edge row is compared on its in-frame part only.
+- The crop-placement checks: a correct row passes, a row whose crop origin is 5 px off on the 640 px frame fails, an edge row is compared on its in-frame part only, and a store with one failing or missing row gets no run.
+- Acceptance: a review basis is refused on a run whose record does not carry its evidence, and on a run that leaves a frame without a box.
 
 ### 8. Rollout
 
-1. Code PR (the base kind, the shared reader, the two tool changes, the anchor source, tests, docs), through the user.
+1. Code PR (the base kind, the shared reader, the two tool changes, the January box run, the anchor source, the review basis, a chain definition, tests, docs), through the user.
 2. One store on a scratch copy, end to end, with the digests and counts reported.
-3. One real store on the user's word, then the other 51.
-4. Box review of the swim-bladder runs by the user (question 3), then acceptance.
+3. One real store on the user's word, then the others, as one campaign of the generic chain runner (`workflows/chains/`), not a loop of one-off commands.
 
 The stores are already registered, so no registry schema change is needed. A rescan after the runs are written is a live registry write and needs the user's word.
 
@@ -152,13 +185,26 @@ The stores are already registered, so no registry schema change is needed. A res
 
 ## Questions for the user
 
-1. **One store or two.** Recommended: add the base inside the existing `<recording>_recovered_training.zarr` (section 1). The alternative is a new `<recording>_training.zarr` beside it, which gives January two training stores per recording.
-2. **The historical box review.** Recommended: carry the January approval as "recovered historical review", clearly marked (section 4). The alternative is that the user re-reviews 10,942 frames of boxes that were already approved in January.
-3. **Review of 10,721 new swim-bladder boxes.** They are placed by rule on reviewed points, so the review is a check on the rule. Options: review every frame; or review a stated sample per store and accept the store on that. This needs the user's answer because acceptance today means the reviewer saw the run.
-4. **Pixels without a contract in a deployment detector.** The current detector (v004) is already trained on these same frames. Is it acceptable for the new set to include them, marked as having no pixel contract, or should January be weighted or held out at export?
-5. **The 221 frames with a box and no point.** Recommended: leave them out of the swim-bladder run. The alternative is a model-derived point with review, which the user agreed to in principle for unlabelled frames on 2026-12-22.
-6. **Failing rows.** Recommended: a row that fails the crop-placement check is dropped and counted, and the store still completes. The alternative is to refuse the whole store on any failure.
+Decided on 2026-12-23:
+
+1. **One store or two.** One: the base goes inside the existing `<recording>_recovered_training.zarr`.
+2. **The historical box review.** It carries over, marked as a recovered historical review.
+3. **Review of the new swim-bladder boxes.** Accepted directly, because they are placed by rule on keypoints the user labelled by hand.
+
+Open:
+
+4. **Pixels without a contract in a deployment detector.** The current detector (v004) is already trained on these same frames. Is it acceptable for the new set to include them, marked as having no pixel contract, or should January be weighted or held out at export? This is decided when the merged set is built; it does not block the base or the boxes.
+5. **The two partly labelled stores** (33 frames with a reviewed box and no point; 382 reviewed points beside them). Until decided they get no swim-bladder run. Options:
+   - leave them out;
+   - give the 33 frames a point from a model, reviewed by the user (the user agreed to this in principle for unlabelled frames on 2026-12-22), which also makes the 188-frame store usable;
+   - add a third frame decision, "left out of training", beside "has a box" and "no fish". That changes the frame-review record's grammar and is the user's decision.
+
+Closed by measurement:
+
+6. **Failing rows.** No row fails the checks. The rule is the stricter one: a store with a failing row gets no run and the rows are reported, because acceptance needs every frame to have a box (section 5).
 
 ## Decision log
 
 - 2026-12-22: drafted after the user's "let's make the design". No code written.
+- 2026-12-23: the user answered questions 1 to 3: "One store, I think it carries over, and since the swim bladders are derived from keypoints I hand labeled previously I'm okay with accepting them directly."
+- 2026-12-23: every row checked (section 6). Found that acceptance needs a box on every frame, which changes question 5 and closes question 6. Review method vocabulary kept; the basis of a carried-over or rule-derived acceptance is recorded separately (sections 4 and 5).
