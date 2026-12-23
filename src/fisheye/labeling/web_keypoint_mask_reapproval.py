@@ -35,6 +35,7 @@ Tasks
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from http import HTTPStatus
 from pathlib import Path
@@ -66,9 +67,14 @@ from fisheye.training.mask_derivation_currency import (
 
 from .assignment_store import OPEN_TASK_STATES
 
+_LOG = logging.getLogger(__name__)
+
 ROW_SERVED_EVENT = "mask_reapproval_row_served"
 REAPPROVAL_EVENT = "keypoint_mask_reapproval"
 TASK_OFFER_EVENT = "mask_reapproval_task_offer"
+# Opening re-approval tasks failed for one Apply; the Apply itself completes.
+TASK_ERROR_EVENT = "mask_reapproval_task_error"
+_TASK_ERROR_MAX_CHARS = 500
 # Scope key naming a keypoint task as a mask re-approval task.
 TASK_SCOPE_KEY = "mask_reapproval"
 REAPPROVAL_TASK_PRIORITY = 85
@@ -736,18 +742,29 @@ def _ensure_reapproval_task(store, runtime, *, archive, zarr_path, run, check, a
             },
         },
     }
+    previous = {}
     if open_tasks:
-        store.supersede_tasks(
+        previous = store.supersede_tasks(
             task_ids=[str(item["task_id"]) for item in open_tasks],
             user=runtime.user,
             reason="mask_reapproval_rows_changed",
             details={"replacing_task_id": task_id, "source_mask_apply_id": str(apply_id)},
         )
-    created = store.upsert_task(
-        **task,
-        actor_user=runtime.user,
-        task_assignee_user=None if assigned_whole else (str(runtime.user) or None),
-    )
+    try:
+        created = store.upsert_task(
+            **task,
+            actor_user=runtime.user,
+            task_assignee_user=None if assigned_whole else (str(runtime.user) or None),
+        )
+    except Exception:
+        # As the successor path does: a replacement that was not created
+        # must not leave the older task superseded.
+        if previous:
+            store.restore_superseded_tasks(
+                previous_states=previous, user=runtime.user,
+                reason="mask_reapproval_task_not_created",
+            )
+        raise
     return _task_summary(created)
 
 
@@ -823,16 +840,73 @@ def mask_reapproval_tasks_after_refused_refresh(
     return tasks
 
 
+def _short_error(exc: Exception) -> str:
+    """Exception class and message, path-redacted like labeler payloads, no traceback."""
+    from .web_runtimes import _labeler_safe_error_details
+
+    text = _labeler_safe_error_details(f"{type(exc).__name__}: {exc}") or type(exc).__name__
+    return text[:_TASK_ERROR_MAX_CHARS]
+
+
+def open_reapproval_tasks_after_refused_refresh(
+    store: Any, runtime: Any, *, apply_id: str, mask_revision: int
+) -> None:
+    """``mask_reapproval_tasks_after_refused_refresh`` that cannot fail the mask Apply.
+
+    Called from the Apply's derived effects (``_record_mask_head_refusal``,
+    under the refined-run write lock, before the registry refresh and the
+    effects receipt). Any ``Exception`` from the task work is recorded once
+    per Apply as a ``TASK_ERROR_EVENT`` instead of propagating, so the Apply
+    still completes. No offer event is recorded then, so a later run of the
+    same Apply's effect can still open the tasks. If recording the error
+    fails too, it is logged. ``BaseException`` is not caught.
+    """
+    try:
+        mask_reapproval_tasks_after_refused_refresh(
+            store, runtime, apply_id=apply_id, mask_revision=mask_revision
+        )
+    except Exception as exc:
+        reason = _short_error(exc)
+        try:
+            target = {"apply_id": str(apply_id)}
+            if store.get_event_for_target(
+                task_id=str(runtime.task_id), event_type=TASK_ERROR_EVENT, target=target
+            ) is None:
+                store.record_event(
+                    task_id=runtime.task_id,
+                    recording_id=runtime.recording_id,
+                    user=runtime.user,
+                    event_type=TASK_ERROR_EVENT,
+                    target=target,
+                    after={"error": reason, "mask_revision": int(mask_revision)},
+                )
+        except Exception:
+            _LOG.exception(
+                "Could not record that mask re-approval tasks failed for Apply %s: %s",
+                apply_id, reason,
+            )
+
+
 def recorded_reapproval_offer(store: Any, *, task_id: str, apply_id: str) -> dict[str, object]:
     """Offer keys recorded for one Apply: tasks opened and outdated unapproved versions.
 
     ``tail_refresh_tasks`` lists the re-approval tasks;
     ``tail_refresh_outdated_unapproved`` the outdated versions that got no task
     because they are not approved. Each key is present only when non-empty.
+    Without an offer event, a recorded task error is given as
+    ``tail_refresh_reapproval_task_error``; once the tasks were opened the
+    error is no longer shown.
     """
+    target = {"apply_id": str(apply_id)}
     event = store.get_event_for_target(
-        task_id=str(task_id), event_type=TASK_OFFER_EVENT, target={"apply_id": str(apply_id)}
+        task_id=str(task_id), event_type=TASK_OFFER_EVENT, target=target
     )
+    if event is None:
+        error = store.get_event_for_target(
+            task_id=str(task_id), event_type=TASK_ERROR_EVENT, target=target
+        )
+        reason = ((error or {}).get("after") or {}).get("error")
+        return {"tail_refresh_reapproval_task_error": str(reason)} if reason else {}
     after = (event or {}).get("after") or {}
     out: dict[str, object] = {}
     tasks = list(after.get("tasks") or [])

@@ -744,3 +744,173 @@ def test_ordinary_approve_in_a_task_naming_every_row_after_reapproval_discards_t
         everything, backend, store=store)["mask_derivation"]["ordinary_approve_warning"]
     _ordinary_review(store, everything, "alice")
     assert _after(outdated.path, outdated.run) == (False, OUTDATED, False, "approved")
+
+
+# --------------------------------------------------------------------------
+# Opening re-approval tasks can never fail the mask Apply
+
+
+class _FailingStore(LabelingStore):
+    """A labeling store whose task writes can be made to fail."""
+
+    fail_upsert = False
+    fail_supersede = False
+
+    def upsert_task(self, **kwargs):
+        if self.fail_upsert and TASK_SCOPE_KEY in (kwargs.get("scope") or {}):
+            raise ValueError("cannot write this task")
+        return super().upsert_task(**kwargs)
+
+    def supersede_tasks(self, **kwargs):
+        if self.fail_supersede:
+            raise ValueError("cannot supersede")
+        return super().supersede_tasks(**kwargs)
+
+
+def _failing_store(tmp_path):
+    store = _FailingStore(tmp_path / "failing.sqlite")
+    store.initialize()
+    store.upsert_labeling_user(user_id="alice", status="active")
+    return store
+
+
+def test_http_apply_completes_when_the_reapproval_task_cannot_be_created(mask_version, tmp_path, monkeypatch):
+    from fisheye.labeling import web
+    from fisheye.labeling.web_keypoint_mask_reapproval import TASK_ERROR_EVENT
+    from fisheye.labeling.web_responses import raw_array_payload
+    from tests.unit.fisheye.test_labeling_web_routes import _running_server
+
+    path, result, run = mask_version  # approved: a task would be opened
+    mask_run = result["paths"]["mask_edit"].split("/")[1]
+    store = _failing_store(tmp_path)
+    store.fail_upsert = True
+    store.upsert_task(
+        recording_id=RECORDING, task_id="mask-task", workflow_kind="subject_mask_component",
+        run_name=mask_run, component_name="eye_left", task_assignee_user="alice",
+        scope={"zarr_path": str(path), "refined_run": mask_run},
+    )
+    registry_calls = []
+
+    def registry_effect(**kwargs):
+        registry_calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(web, "_refresh_registry_for_scope", registry_effect)
+    session = store.create_session(task_id="mask-task", user="alice")
+    route = f"/api/sessions/{session.session_id}/subject-mask"
+    changed = np.asarray(_root(path)[result["paths"]["mask_edit"]]["masks_roi"][1, LEFT]).copy()
+    changed[0, 0] = 1
+    with _running_server(store, user="alice") as base:
+        status, nav = _http(base, route + "/nav", {"position": 1})
+        assert status == 200, nav
+        status, saved = _http(base, route + "/save", {
+            "mask": raw_array_payload(changed), "target_token": nav["state"]["target_token"],
+        })
+        assert status == 200, saved
+        status, applied = _http(base, route + "/apply", {
+            "apply_id": "mask-apply", "target_token": saved["state"]["target_token"],
+        })
+        assert status == 200, applied
+        offer = applied["result"]
+        assert offer["tail_refresh_status"] == "not_supported_mask_head_source"
+        assert offer["tail_refresh_reapproval_task_error"] == "ValueError: cannot write this task"
+        assert "tail_refresh_tasks" not in offer
+        # The registry refresh ran and the effects receipt was completed.
+        assert [c["workflow_kind"] for c in registry_calls] == ["subject_mask_component"]
+        assert store.count_pending_session_checkpoint_apply_effects(task_id="mask-task") == 0
+    with _running_server(store, user="alice") as base:
+        status, state = _http(base, route + "/state")
+        assert state["state"]["tail_refresh"]["tail_refresh_reapproval_task_error"] == (
+            "ValueError: cannot write this task"
+        )
+    assert len(store.list_events(task_id="mask-task", event_type=TASK_ERROR_EVENT)) == 1
+    assert store.list_events(task_id="mask-task", event_type=TASK_OFFER_EVENT) == []
+
+    # The same Apply's effect run again with a working store opens the task,
+    # and the offer no longer carries the error.
+    store.fail_upsert = False
+    runtime = _mask_runtime(store, path, result)
+    retried = refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="mask-apply", expected_mask_revision=1
+    )
+    (offered,) = retried["tail_refresh_tasks"]
+    assert store.get_task(offered["task_id"])["scope"]["target_roi_indices"] == [1]
+    assert "tail_refresh_reapproval_task_error" not in retried
+    assert tail_successor_offer(store, runtime) == retried
+    store.close()
+
+
+def test_a_failing_task_write_is_recorded_once_per_apply(mask_version, tmp_path):
+    from fisheye.labeling.web_keypoint_mask_reapproval import TASK_ERROR_EVENT
+
+    path, result, run = mask_version
+    edit = result["paths"]["mask_edit"]
+    store = _failing_store(tmp_path)
+    store.fail_upsert = True
+    _paint(path, edit, 0, LEFT, 26, 58)
+    _stamp_revision(path, edit, 1, "apply-1")
+    runtime = _mask_runtime(store, path, result)
+    for _ in range(2):  # a failing effect run twice
+        offer = refresh_training_tail_after_mask_apply(
+            store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=1
+        )
+        assert offer["tail_refresh_reapproval_task_error"] == "ValueError: cannot write this task"
+    assert len(store.list_events(task_id="mask-task", event_type=TASK_ERROR_EVENT)) == 1
+    assert _reapproval_tasks(store) == []
+    store.close()
+
+
+def test_a_failing_supersede_is_handled_like_a_failing_task_write(mask_version, tmp_path):
+    from fisheye.labeling.web_keypoint_mask_reapproval import TASK_ERROR_EVENT
+
+    path, result, run = mask_version
+    edit = result["paths"]["mask_edit"]
+    store = _failing_store(tmp_path)
+    _paint(path, edit, 0, LEFT, 26, 58)
+    _stamp_revision(path, edit, 1, "apply-1")
+    runtime = _mask_runtime(store, path, result)
+    (first,) = refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=1
+    )["tail_refresh_tasks"]
+    store.fail_supersede = True
+    _paint(path, edit, 2, LEFT, 26, 58)
+    _stamp_revision(path, edit, 2, "apply-2")
+    runtime = _mask_runtime(store, path, result)
+    offer = refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="apply-2", expected_mask_revision=2
+    )
+    assert offer["tail_refresh_reapproval_task_error"] == "ValueError: cannot supersede"
+    assert "tail_refresh_tasks" not in offer
+    assert store.get_task(first["task_id"])["state"] == "pending"  # not stranded
+    assert len(store.list_events(task_id="mask-task", event_type=TASK_ERROR_EVENT)) == 1
+    store.fail_supersede = False
+    retried = refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="apply-2", expected_mask_revision=2
+    )
+    (newer,) = retried["tail_refresh_tasks"]
+    assert store.get_task(first["task_id"])["state"] == "superseded"
+    assert store.get_task(newer["task_id"])["scope"]["target_roi_indices"] == [0, 2]
+    assert "tail_refresh_reapproval_task_error" not in retried
+    store.close()
+
+
+def test_a_replacement_task_that_cannot_be_created_restores_the_older_task(mask_version, tmp_path):
+    path, result, run = mask_version
+    edit = result["paths"]["mask_edit"]
+    store = _failing_store(tmp_path)
+    _paint(path, edit, 0, LEFT, 26, 58)
+    _stamp_revision(path, edit, 1, "apply-1")
+    runtime = _mask_runtime(store, path, result)
+    (first,) = refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=1
+    )["tail_refresh_tasks"]
+    store.fail_upsert = True
+    _paint(path, edit, 2, LEFT, 26, 58)
+    _stamp_revision(path, edit, 2, "apply-2")
+    runtime = _mask_runtime(store, path, result)
+    offer = refresh_training_tail_after_mask_apply(
+        store=store, runtime=runtime, apply_id="apply-2", expected_mask_revision=2
+    )
+    assert offer["tail_refresh_reapproval_task_error"] == "ValueError: cannot write this task"
+    assert store.get_task(first["task_id"])["state"] == "pending"
+    store.close()

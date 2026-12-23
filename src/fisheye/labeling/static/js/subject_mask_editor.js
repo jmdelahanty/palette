@@ -782,7 +782,9 @@
               " (<a href=\"/my-work\">your task queue</a>) or regenerate them." : "") +
             (tailUnapproved.length ? " " + tailUnapproved.length + " version(s) that are not approved (" +
               tailUnapproved.map((item) => escapeSupportText(item.refined_run)).join(", ") +
-              ") are outdated against the corrected masks and must be regenerated from them; they cannot be re-approved." : "") + "</p>"
+              ") are outdated against the corrected masks and must be regenerated from them; they cannot be re-approved." : "") +
+            (tailOffer.tail_refresh_reapproval_task_error ? " The tail labels are outdated against the corrected masks, and the re-approval task could not be created (" +
+              escapeSupportText(tailOffer.tail_refresh_reapproval_task_error) + "). Tell the administrator." : "") + "</p>"
           : "");
       document.getElementById("summary").innerHTML =
         "<p><b>ROI</b> " + payload.roi_idx + " / <b>" + (payload.frame_index_domain === "legacy_training_sample_row" ? "source training row" : "frame") + "</b> " + (payload.frame_idx ?? "") + "</p>" +

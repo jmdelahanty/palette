@@ -231,9 +231,11 @@ def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revisio
     (``web_keypoint_mask_reapproval``), recorded once per Apply in its own
     event. The offer lists them as ``tail_refresh_tasks`` and outdated
     versions that are not approved as ``tail_refresh_outdated_unapproved``;
-    the refusal event itself keeps its recorded shape.
+    the refusal event itself keeps its recorded shape. Opening the tasks
+    cannot fail this Apply: an error is recorded and offered as
+    ``tail_refresh_reapproval_task_error``.
     """
-    from .web_keypoint_mask_reapproval import mask_reapproval_tasks_after_refused_refresh
+    from .web_keypoint_mask_reapproval import open_reapproval_tasks_after_refused_refresh
     from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
 
     existing = tail_successor_event(
@@ -255,7 +257,8 @@ def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revisio
                 },
             },
         )
-    mask_reapproval_tasks_after_refused_refresh(
+    # Never fails the Apply: a task error is recorded and shown in the offer.
+    open_reapproval_tasks_after_refused_refresh(
         store, runtime, apply_id=apply_id, mask_revision=int(expected_mask_revision)
     )
     return tail_successor_offer(

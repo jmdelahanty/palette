@@ -966,7 +966,11 @@ again until it is re-approved.
   Apply finds the same task; a later Apply that changes the outdated rows
   supersedes it with a new one. An outdated version that is not approved gets
   no task (re-approval keeps an existing approval); the notice names it for
-  regeneration from the corrected masks.
+  regeneration from the corrected masks. Opening the tasks never fails the
+  mask Apply: an error is recorded once per Apply
+  (`mask_reapproval_task_error`), the Apply's effects still complete, and the
+  notice says the re-approval task could not be created. Running the same
+  Apply's effect again opens the tasks and clears the notice.
 - `scripts/make_outdated_mask_derived_smoke_fixture.py` builds such a version
   in a scratch copy of a training store, for walking this path on a spare
   server; it approves the new version first unless `--leave-unapproved`. It
