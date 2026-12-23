@@ -145,7 +145,7 @@ def test_v5_publication_from_candidate_subject_shape_is_unchanged(
     monkeypatch.setattr(
         mod,
         "git_identity",
-        lambda: {"git_sha": "a" * 40, "git_short_sha": "a" * 8, "git_dirty": False},
+        lambda **_kwargs: {"git_sha": "a" * 40, "git_short_sha": "a" * 8, "git_dirty": False},
     )
     source = tmp_path / "source.zarr"
     tm._build_source(source)

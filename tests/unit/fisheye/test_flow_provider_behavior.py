@@ -616,6 +616,21 @@ def test_status_reads_nfs_evidence_only(tmp_path, config, capsys):
     assert "5 recordings: 1 done, 1 running, 2 failed, 1 not started" in capsys.readouterr().out
 
 
+def test_status_shows_why_a_recorded_loss_failed(tmp_path, config):
+    _write_task(tmp_path, "lost")
+    attempt = config.recording_dir("lost") / "chain" / "attempt-1"
+    attempt.mkdir(parents=True)
+    write_json_atomic(attempt / "submission.json", {"job_id": "77", "submitted_at": 1.0})
+    write_json_atomic(attempt / "lost.json", {
+        "schema": "palette.flow.lsf_attempt_lost.v1", "job_id": "77", "lsf_state": "EXIT",
+        "reason": "LSF reports EXIT but no exit record appeared",
+        "jobs_fetched_at": 400.0, "recorded_at": 460.0})
+
+    row = flow.status_rows(config)[0]
+    assert row["state"] == "failed" and row["exit_code"] is None
+    assert "LSF reports EXIT but no exit record appeared" in row["detail"]
+
+
 # --- the Snakefile never owns data --------------------------------------------
 
 
