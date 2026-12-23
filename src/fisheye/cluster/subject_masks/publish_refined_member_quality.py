@@ -1061,6 +1061,11 @@ def apply_refined_member_quality(**kwargs: Any) -> dict[str, Any]:
         compute_workers=plan.compute_workers,
         created_by=CREATED_BY,
         run_provenance=build_quality_run_provenance(plan),
+        # Over a per-row-unit refined member, seal the verified unit identity
+        # (the member manifest's own masks_roi declaration) so a consumer can
+        # compare it with that manifest from metadata alone.  No effect on a
+        # whole-array member.
+        seal_verified_composable_source=True,
     )
     published = time.perf_counter()
     errors, run, manifest = _sealed_quality_run_errors(
@@ -1196,6 +1201,20 @@ def _require_valid_quality_run(
             f"Quality run binds refined run {source.get('run_name')!r}, not "
             f"{refined_name!r}."
         )
+    if source.get("source_identity_kind") == "composable_logical_arrays_v1":
+        # Metadata-only: a composable source must be exactly the member
+        # manifest's own array declarations.  (A whole-array source over a
+        # per-row-unit member, as runs made before the composable seal carry,
+        # has no same-rule declaration to compare and is accepted as before.)
+        declared = source_manifest["payload"]["logical_content"]["document"]["arrays"]
+        identities = source.get("source_array_logical_identities")
+        if not isinstance(identities, Mapping) or {
+            path: dict(record) for path, record in identities.items()
+        } != {path: dict(declared[path]) for path in QUALITY_SOURCE_PATHS}:
+            raise _refuse(
+                f"Quality run {run_name!r} binds composable source identities that "
+                f"differ from refined member {refined_name!r}'s manifest."
+            )
     profile = manifest["payload"]["logical_schema"]["profile"]
     if quality_recipe is not None:
         recipe = resolve_driver_recipe(quality_recipe, quality_recipe_version)
