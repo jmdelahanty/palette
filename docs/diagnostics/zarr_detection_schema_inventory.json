@@ -3257,7 +3257,7 @@
       "dtypes": [
         "int8"
       ],
-      "occurrence_count": 30,
+      "occurrence_count": 31,
       "path_patterns": [
         "<_create_refined_keypoint_diagnostic_candidate(kp_refined_root, run_name=run_name, started_at_utc=created_timestamp)>/detection_source",
         "<boundary.require_owned_run()>/detection_source",
@@ -3277,6 +3277,7 @@
         "<require_runs_parent(root, 'subject_mask_runs')>/review_seeds/detection_source",
         "<required-array-set:REQUIRED_RUN_ARRAYS>/detection_source",
         "<root.get('subject_mask_runs')>/<str(output_run)>/detection_source",
+        "<run>/detection_source",
         "<run_group>/detection_source",
         "<run_group>/tracks/<f'id_{track_id}'>/detection_source",
         "crop_runs/<run>/detection_source",
@@ -5742,6 +5743,24 @@
       "shape_template": null,
       "status": "current",
       "symbol": "fisheye.segmentation.infer_unet_subject_masks:main"
+    },
+    {
+      "affiliation_basis": "shared detection identity/lineage leaf",
+      "affiliation_role": "downstream_detection_lineage",
+      "array_name": "detection_source",
+      "array_name_expression": "'detection_source'",
+      "declaring_stage": "subject_masks",
+      "dtype": null,
+      "dtype_expression": null,
+      "evidence_id": "schema-writer-58528a7048835a7d",
+      "evidence_kind": "writer_observed_schema",
+      "file": "src/fisheye/segmentation/seed_subject_masks_promptable.py",
+      "ordinal": 0,
+      "path_pattern": "<run>/detection_source",
+      "shape_expression": "shape(np.asarray(crop['detection_source'][:], dtype=np.int8) if 'detection_source' in crop else np.zeros((rows,), dtype=np.int8))",
+      "shape_template": null,
+      "status": "current",
+      "symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run"
     },
     {
       "affiliation_basis": "shared detection identity/lineage leaf",
@@ -12508,6 +12527,32 @@
       "status": "current",
       "symbol": "fisheye.segmentation.infer_unet_subject_masks:main",
       "writer_symbol": "fisheye.segmentation.infer_unet_subject_masks:main",
+      "zarr_format_expression": null
+    },
+    {
+      "affiliation_basis": "shared detection identity/lineage leaf",
+      "affiliation_role": "downstream_detection_lineage",
+      "array_name": "detection_source",
+      "array_name_expression": "'detection_source'",
+      "call_kind": "direct_zarr_api",
+      "chunks_expression": null,
+      "compressor_expression": null,
+      "compressors_expression": null,
+      "declaring_stage": "subject_masks",
+      "dtype": null,
+      "dtype_expression": null,
+      "evidence_id": "writer-e7f984f450fc7796",
+      "evidence_kind": "writer_site",
+      "file": "src/fisheye/segmentation/seed_subject_masks_promptable.py",
+      "ordinal": 0,
+      "path_pattern": "<run>/detection_source",
+      "serializer_expression": null,
+      "shape_expression": "shape(np.asarray(crop['detection_source'][:], dtype=np.int8) if 'detection_source' in crop else np.zeros((rows,), dtype=np.int8))",
+      "shape_template": null,
+      "shards_expression": null,
+      "status": "current",
+      "symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "writer_symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
       "zarr_format_expression": null
     },
     {

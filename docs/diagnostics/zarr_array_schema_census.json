@@ -424,7 +424,7 @@
       "array_name": "available_channels",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 10,
+      "signature_count": 11,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -447,6 +447,13 @@
             "schema-writer-b6d3a5eabb4c24f3"
           ],
           "shape": "shape(available[:])"
+        },
+        {
+          "dtype": "bool",
+          "occurrence_ids": [
+            "schema-writer-cbeb20f68f4f22ce"
+          ],
+          "shape": "(4,)"
         },
         {
           "dtype": "bool",
@@ -2346,7 +2353,7 @@
       "array_name": "detection_source",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 21,
+      "signature_count": 22,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -2380,6 +2387,13 @@
             "schema-writer-1b0226fc9ae331ee"
           ],
           "shape": "shape(data['detection_source'])"
+        },
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-58528a7048835a7d"
+          ],
+          "shape": "shape(np.asarray(crop['detection_source'][:], dtype=np.int8) if 'detection_source' in crop else np.zeros((rows,), dtype=np.int8))"
         },
         {
           "dtype": "<unresolved>",
@@ -5120,7 +5134,7 @@
       "array_name": "mask_probs_roi",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 10,
+      "signature_count": 11,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -5167,6 +5181,13 @@
             "schema-writer-f8c8381e0f79da70"
           ],
           "shape": "(roi_count, n_channels, roi_h, roi_w)"
+        },
+        {
+          "dtype": "float16",
+          "occurrence_ids": [
+            "schema-writer-192a1d5045adc0cb"
+          ],
+          "shape": "shape"
         },
         {
           "dtype": "float16/float32/uint8",
@@ -5241,7 +5262,7 @@
       "array_name": "masks_roi",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 15,
+      "signature_count": 16,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -5328,6 +5349,13 @@
             "schema-writer-1501307ed37a220e"
           ],
           "shape": "(total_rows, len(target_labels), height, width)"
+        },
+        {
+          "dtype": "uint8",
+          "occurrence_ids": [
+            "schema-writer-93244c96c8e0dfa6"
+          ],
+          "shape": "shape"
         },
         {
           "dtype": "uint8",
@@ -11589,6 +11617,7 @@
       "sample_valid",
       "second_indices",
       "secondary_axis_length_px",
+      "seed_valid",
       "selected_canvas_to_source_camera",
       "selected_live_detection_bbox_crop_norm_coords",
       "selected_live_detection_bbox_img_xyxy",
@@ -41812,6 +41841,146 @@
       "consumer_basis": "consumer is not provable from static creation/declaration",
       "contract_mapping_basis": "no initial catalog candidate for this leaf name",
       "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "bool",
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/segmentation/seed_subject_masks_promptable.py",
+      "occurrence_id": "schema-writer-cbeb20f68f4f22ce",
+      "ordinal": 0,
+      "path_pattern": "<run>/available_channels",
+      "required": null,
+      "shape_expression": "(4,)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-5ceebd0500bb19b4"
+    },
+    {
+      "access_pattern": "unclassified",
+      "access_pattern_basis": "no high-confidence static access rule",
+      "array_name": "detection_source",
+      "array_name_expression": "'detection_source'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "unclassified",
+      "consumer_basis": "consumer is not provable from static creation/declaration",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/segmentation/seed_subject_masks_promptable.py",
+      "occurrence_id": "schema-writer-58528a7048835a7d",
+      "ordinal": 0,
+      "path_pattern": "<run>/detection_source",
+      "required": null,
+      "shape_expression": "shape(np.asarray(crop['detection_source'][:], dtype=np.int8) if 'detection_source' in crop else np.zeros((rows,), dtype=np.int8))",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-e7f984f450fc7796"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "mask_probs_roi",
+      "array_name_expression": "'mask_probs_roi'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_and_probable_crimson",
+      "consumer_basis": "name is in the known viewer-facing archive families; verify per path",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "float16",
+      "dtype_expression": "np.float16",
+      "dynamic_name": false,
+      "file": "src/fisheye/segmentation/seed_subject_masks_promptable.py",
+      "occurrence_id": "schema-writer-192a1d5045adc0cb",
+      "ordinal": 0,
+      "path_pattern": "<run>/mask_probs_roi",
+      "required": null,
+      "shape_expression": "shape",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-3f0032c79287f729"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "masks_roi",
+      "array_name_expression": "'masks_roi'",
+      "canonical_contract_id": "palette.array.subject_masks_roi_dense",
+      "canonical_contract_version": 1,
+      "consumer": "palette_and_probable_crimson",
+      "consumer_basis": "name is in the known viewer-facing archive families; verify per path",
+      "contract_mapping_basis": "leaf name matches, but dtype or shape is unresolved/different",
+      "contract_mapping_status": "candidate",
+      "declaration_symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "uint8",
+      "dtype_expression": "np.uint8",
+      "dynamic_name": false,
+      "file": "src/fisheye/segmentation/seed_subject_masks_promptable.py",
+      "occurrence_id": "schema-writer-93244c96c8e0dfa6",
+      "ordinal": 0,
+      "path_pattern": "<run>/masks_roi",
+      "required": null,
+      "shape_expression": "shape",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "symbol": "fisheye.segmentation.seed_subject_masks_promptable:_write_run",
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-6b55fa250924a671"
+    },
+    {
+      "access_pattern": "unclassified",
+      "access_pattern_basis": "no high-confidence static access rule",
+      "array_name": "available_channels",
+      "array_name_expression": "'available_channels'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "unclassified",
+      "consumer_basis": "consumer is not provable from static creation/declaration",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
       "declaration_symbol": "fisheye.segmentation.subject_segmentation:segment_subject_masks_from_root",
       "declaring_stage": null,
       "declaring_stage_basis": "stage is not statically bound at this writer call",
@@ -46009,6 +46178,41 @@
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
       "writer_site_id": "writer-db21641a6768b3cc"
+    },
+    {
+      "access_pattern": "unclassified",
+      "access_pattern_basis": "no high-confidence static access rule",
+      "array_name": "seed_valid",
+      "array_name_expression": "SEED_VALID_ARRAY",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "unclassified",
+      "consumer_basis": "consumer is not provable from static creation/declaration",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.shared.subject_mask_seed_validity:copy_seed_validity",
+      "declaring_stage": "subject_masks",
+      "declaring_stage_basis": "writer module is specific to subject masks",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/shared/subject_mask_seed_validity.py",
+      "occurrence_id": "schema-writer-99889dbf5e28a3c1",
+      "ordinal": 0,
+      "path_pattern": "<dest_group>/seed_valid",
+      "required": null,
+      "shape_expression": "shape(np.ascontiguousarray(carried))",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "packaged Palette module without a maintenance marker",
+      "subgroup": null,
+      "symbol": "fisheye.shared.subject_mask_seed_validity:copy_seed_validity",
+      "write_lifecycle": "append_or_build_then_publish",
+      "write_lifecycle_basis": "production output; exact write mode unverified",
+      "writer_site_id": "writer-ce7adec07c537654"
     },
     {
       "access_pattern": "windowed",

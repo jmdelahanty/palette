@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Seal one mask-seed task per training store for the runner's ``subject_mask_seed`` chain.
+
+Design: docs/design/2026-12-20-sam3-mask-seeds/README.md ("Model identity",
+"The chain"). The chain (``workflows/chains/subject_mask_seed.json``) runs a
+registered promptable mask model on a crop run of a training store: ``infer``
+(SAM 3 environment, writes a job intermediate), ``seed``
+(``subject_mask_runs/<seed run>``) and ``editable_run``
+(``refined_subject_masks_runs/<editable run>``). No step opens the registry,
+so this command, run on ws1, decides everything and freezes it in a sealed
+task under ``<campaign-dir>/tasks/``:
+
+- The model is the one named by ``--model-run-id`` and
+  ``--model-weights-sha256``, looked up by id in the registry opened
+  read-only (SQLite ``mode=ro``; never ``Registry()``, never migrated). Its
+  status is sealed as ``model_status_at_seal``; an ``awaiting_promotion``
+  model is taken only because it is named here, never chosen by ranking.
+- The fine-tuned weights, the base weights and the environment identity file
+  are re-hashed on disk against the registry record, and the environment is
+  checked with the chain's own ``require_environment_shape`` and
+  ``check_environment``.
+- Each store must be a registered per-recording training store (given by
+  path or dataset id). Its crop run's ROI size and pixel contract must be one
+  the model was trained on.
+- The seed and editable runs and the intermediate must not exist yet, unless
+  this campaign's task for the store already exists (then the task must be
+  byte for byte what this command would write).
+- The prompt recipe is the model's; the score threshold and the outside-body
+  fraction are the recipe's defaults unless given.
+- Human edits are never re-seeded without a decision (design, "Re-seeding
+  masks that have not been reviewed"). Every existing
+  ``refined_subject_masks_runs/<run>`` of the store, except the editable run
+  this task creates, is listed per component as ``approved``,
+  ``pending_untouched`` or ``pending_with_edits`` (``edit_applied`` true on
+  any row); a store with any ``pending_with_edits`` component is refused and
+  the list is in the refusal. Every run is checked, not only ``latest``: a
+  person who drew in any pending component has drawn there.
+
+**Not done: unapplied saves in the labeling store.** The design also refuses
+a store whose pending components have unapplied saves in the labeling store.
+That check needs a read-only query agreed with the labeling owner
+(``palette-labeling``); it is not built, so a store whose only human work is
+unapplied saves is not refused here.
+
+The sealed task holds exactly the chain definition's task keys. This command
+writes only inside ``--campaign-dir``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from typing import Any, Mapping, Optional, Sequence
+
+import numpy as np
+
+from fisheye.flow.chain import (
+    ENVIRONMENT_KIND_PINNED_ENV_DIR,
+    ResolvedEnvironment,
+    check_environment,
+    parse_definition,
+    require_environment_shape,
+    seal_task,
+)
+from fisheye.flow.config import FlowConfigError
+from fisheye.registry import promptable_mask_models as models
+from fisheye.registry.recording_identity_authority import canonical_dataset_path_hash
+from fisheye.segmentation.promptable_mask_prompt_recipes import effective_inference_parameters
+from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
+from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
+from fisheye.shared.zarr.training_crop_materialization import (
+    EVIDENCE_VERDICT_NOT_THIS_PROVIDER,
+    acquisition_crop_pixel_contract_evidence,
+)
+from fisheye.shared.zarr_helpers import open_zarr_group_direct
+from fisheye.utils.seal_training_store_tasks import _write_once
+
+CHAIN_ID = "subject_mask_seed"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFINITION_PATH = _REPO_ROOT / "workflows" / "chains" / f"{CHAIN_ID}.json"
+_RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+class SealRefused(ValueError):
+    """The store, crop run or model cannot be sealed as asked."""
+
+
+def _definition_task_keys() -> tuple[str, ...]:
+    return parse_definition(json.loads(DEFINITION_PATH.read_text(encoding="utf-8"))).task_keys
+
+
+def _read_only(registry: Path) -> sqlite3.Connection:
+    if not registry.is_file():
+        raise SealRefused(f"registry does not exist: {registry}")
+    return sqlite3.connect(f"file:{registry}?mode=ro", uri=True)
+
+
+def _registered_store(conn: sqlite3.Connection, *, path: Path | None, dataset_id: str | None) -> dict[str, Any]:
+    if dataset_id is None:
+        row = conn.execute(
+            "SELECT dataset_id FROM datasets WHERE path_hash = ? OR zarr_path = ? ORDER BY dataset_id",
+            (canonical_dataset_path_hash(path), str(path)),
+        ).fetchall()
+        if len(row) != 1:
+            raise SealRefused(f"{path} is registered as {len(row)} datasets; it must be exactly one")
+        dataset_id = str(row[0][0])
+    store = models.per_recording_store(conn, dataset_id)
+    if store is None:
+        raise SealRefused(f"dataset {dataset_id!r} is not a registered per-recording training store")
+    resolved = Path(store["zarr_path"]).expanduser().resolve()
+    if path is not None and resolved != path:
+        raise SealRefused(f"dataset {dataset_id!r} is registered at {resolved}, not {path}")
+    return {"dataset_id": dataset_id, "path": resolved}
+
+
+def crop_run_facts(store: Path, crop_run: str) -> dict[str, Any]:
+    """ROI size and pixel contract of a materialized crop run. Reads only."""
+
+    root = open_zarr_group_direct(store, mode="r")
+    try:
+        crop = root["crop_runs"][crop_run]
+    except KeyError:
+        raise SealRefused(f"crop run is absent: {store}/crop_runs/{crop_run}") from None
+    if "roi_images" not in crop:
+        raise SealRefused(f"crop_runs/{crop_run} has no materialized roi_images")
+    shape = tuple(int(v) for v in crop["roi_images"].shape)
+    if len(shape) != 3 or shape[0] < 1:
+        raise SealRefused(f"crop_runs/{crop_run}/roi_images has shape {shape}")
+    try:
+        contract = authoritative_crop_roi_pixel_contract(crop, run_id=crop_run)
+    except ValueError as exc:
+        raise SealRefused(f"crop_runs/{crop_run}: {exc}") from exc
+    source = "authoritative"
+    if contract is None:
+        contract = normalize_pixel_contract(crop.attrs.get("roi_pixel_contract"))
+        source = "declared_roi_pixel_contract"
+    name = (contract or {}).get("name") or crop.attrs.get("roi_pixel_contract_name")
+    if contract is None and name:
+        source = "declared_roi_pixel_contract_name"
+    evidence = acquisition_crop_pixel_contract_evidence(crop)
+    if not name:
+        why = ""
+        if evidence["verdict"] != EVIDENCE_VERDICT_NOT_THIS_PROVIDER:
+            why = (f" (acquisition crop evidence: {evidence['verdict']}; "
+                   f"reasons {list(evidence['unnamed_reasons'])})")
+        raise SealRefused(f"crop_runs/{crop_run} declares no pixel contract{why}")
+    return {"rows": shape[0], "roi_height": shape[1], "roi_width": shape[2],
+            "pixel_contract": str(name), "pixel_contract_source": source,
+            "source_compression": str(evidence["source_compression"])}
+
+
+def refined_component_inventory(store: Path, *, exclude_run: str | None = None) -> list[dict[str, Any]]:
+    """Per existing refined subject-mask run and component: approved, pending untouched, or pending with edits.
+
+    Reads only. ``exclude_run`` (the editable run this task creates) is left out.
+    """
+
+    root = open_zarr_group_direct(store, mode="r")
+    parent = root.get("refined_subject_masks_runs")
+    inventory: list[dict[str, Any]] = []
+    if parent is None:
+        return inventory
+    for run_name in sorted(parent.group_keys()):
+        if exclude_run is not None and run_name == exclude_run:
+            continue
+        group = parent[run_name]
+        labels = [str(item) for item in group.attrs.get("mask_labels") or []]
+        reviews = group.attrs.get("component_review_statuses")
+        reviews = reviews if isinstance(reviews, Mapping) else {}
+        edits = None
+        if "edit_applied" in group:
+            edits = np.asarray(group["edit_applied"][:], dtype=bool)
+            if edits.ndim != 2 or edits.shape[1] != len(labels):
+                raise SealRefused(f"{store}: refined_subject_masks_runs/{run_name}/edit_applied has shape "
+                                  f"{tuple(edits.shape)}, not (N, {len(labels)})")
+        for index, component in enumerate(labels):
+            payload = reviews.get(component)
+            state = str(payload.get("state") or "").strip().lower() if isinstance(payload, Mapping) else ""
+            edited_rows = int(edits[:, index].sum()) if edits is not None else 0
+            if state == "approved":
+                status = "approved"
+            elif edited_rows:
+                status = "pending_with_edits"
+            else:
+                status = "pending_untouched"
+            inventory.append({"refined_run": run_name, "component": component, "review_state": state or None,
+                              "status": status, "edited_rows": edited_rows})
+    return inventory
+
+
+def _require_trained_on(model: models.PromptableMaskModel, facts: Mapping[str, Any], *, label: str) -> None:
+    wanted = {"roi_height": facts["roi_height"], "roi_width": facts["roi_width"],
+              "pixel_contract": facts["pixel_contract"]}
+    if wanted not in [dict(item) for item in model.trained_on_crops]:
+        raise SealRefused(
+            f"{label}: crops of {facts['roi_height']}x{facts['roi_width']} px with pixel contract "
+            f"{facts['pixel_contract']!r} are not ones model {model.run_id!r} was trained on "
+            f"({[dict(item) for item in model.trained_on_crops]})"
+        )
+
+
+def resolve_model(registry: Path, *, run_id: str, weights_sha256: str) -> models.PromptableMaskModel:
+    conn = _read_only(registry)
+    try:
+        model = models.get_promptable_mask_model(conn, run_id)
+    finally:
+        conn.close()
+    if model.model_sha256 != weights_sha256:
+        raise SealRefused(f"model {run_id!r} is registered with weights sha256 {model.model_sha256}; "
+                          f"the command named {weights_sha256}")
+    return model
+
+
+def model_environment(model: models.PromptableMaskModel) -> ResolvedEnvironment:
+    env = model.environment
+    environment = require_environment_shape(
+        ResolvedEnvironment(
+            kind=ENVIRONMENT_KIND_PINNED_ENV_DIR,
+            python=Path(env["python"]),
+            identity_file=Path(env["identity_path"]),
+            identity_sha256=str(env["identity_sha256"]),
+            pythonpath=(Path(env["pythonpath"]),),
+        ),
+        label=f"model {model.run_id!r} environment",
+    )
+    check_environment(environment)
+    return environment
+
+
+def seal_store(
+    store: Path,
+    *,
+    dataset_id: str,
+    campaign_dir: Path,
+    intermediate_dir: Path,
+    crop_run: str,
+    seed_run: str,
+    editable_run: str,
+    model: models.PromptableMaskModel,
+    environment: ResolvedEnvironment,
+    parameters: Mapping[str, float],
+    task_keys: Sequence[str],
+) -> dict[str, Any]:
+    task_id = store.name[: -len(".zarr")] if store.name.endswith(".zarr") else store.name
+    if not _TASK_ID.fullmatch(task_id):
+        raise SealRefused(f"store name {store.name!r} does not give a safe task id")
+    if not (store / "zarr.json").is_file():
+        raise SealRefused(f"training store is absent: {store}")
+    facts = crop_run_facts(store, crop_run)
+    _require_trained_on(model, facts, label=str(store))
+    inventory = refined_component_inventory(store, exclude_run=editable_run)
+    edited = [item for item in inventory if item["status"] == "pending_with_edits"]
+    if edited:
+        listed = "; ".join(f"refined_subject_masks_runs/{item['refined_run']} {item['component']} "
+                           f"({item['edited_rows']} edited rows)" for item in edited)
+        raise SealRefused(f"{store}: pending components with human edits; a person has drawn there, so this "
+                          f"store is not seeded without a decision: {listed}")
+    task_path = campaign_dir / "tasks" / f"{task_id}.json"
+    seed_run_path = store / "subject_mask_runs" / seed_run
+    editable_run_path = store / "refined_subject_masks_runs" / editable_run
+    intermediate = intermediate_dir / f"{task_id}.{seed_run}.npz"
+    if not task_path.exists():
+        existing = [str(path) for path in (seed_run_path, editable_run_path, intermediate) if path.exists()]
+        if existing:
+            raise SealRefused(f"{store}: destination already exists and no task of this campaign made it: "
+                              f"{existing}")
+    values = {
+        "training_zarr": str(store),
+        "crop_run": crop_run,
+        "seed_intermediate": str(intermediate),
+        "seed_run": seed_run,
+        "seed_run_path": str(seed_run_path),
+        "editable_run": editable_run,
+        "editable_run_path": str(editable_run_path),
+        "model_run_id": model.run_id,
+        "model_status_at_seal": model.status,
+        "model_weights": str(model.model_path),
+        "model_weights_sha256": model.model_sha256,
+        "model_base_weights": str(model.base_weights.path),
+        "model_base_weights_sha256": model.base_weights.sha256,
+        "prompt_recipe_id": model.prompt_recipe_id,
+        "score_threshold": repr(float(parameters["score_threshold"])),
+        "part_outside_body_max_fraction": repr(float(parameters["part_outside_body_max_fraction"])),
+        "sam3_python": str(environment.python),
+        "sam3_identity_file": str(environment.identity_file),
+        "sam3_identity_sha256": environment.identity_sha256,
+        "sam3_pythonpath": str(environment.pythonpath[0]),
+    }
+    if set(values) != set(task_keys) or len(values) != len(task_keys):
+        raise SealRefused(f"sealed values {sorted(values)} are not the chain's task keys {sorted(task_keys)}")
+    if not all(isinstance(value, str) and value for value in values.values()):
+        raise SealRefused("every sealed value must be a non-empty string")
+    task = seal_task(CHAIN_ID, task_id, values)
+    _write_once(task_path, json.dumps(task, indent=2, sort_keys=True) + "\n", what="Task")
+    return {"task_id": task_id, "task": str(task_path), "task_sha256": task["task_sha256"],
+            "training_zarr": str(store), "dataset_id": dataset_id, "crop_rows": facts["rows"],
+            "pixel_contract": facts["pixel_contract"],
+            "pixel_contract_source": facts["pixel_contract_source"],
+            "crop_source_compression": facts["source_compression"],
+            "refined_component_inventory": inventory,
+            "labeling_store_unapplied_saves": "not_checked_query_not_agreed_with_labeling_owner"}
+
+
+def seal(
+    *,
+    registry: Path,
+    campaign_dir: Path,
+    intermediate_dir: Path,
+    stores: Sequence[Path] = (),
+    dataset_ids: Sequence[str] = (),
+    crop_run: str,
+    model_run_id: str,
+    model_weights_sha256: str,
+    seed_run: str,
+    editable_run: str,
+    score_threshold: Optional[float] = None,
+    part_outside_body_max_fraction: Optional[float] = None,
+) -> dict[str, Any]:
+    for label, name in (("crop run", crop_run), ("seed run", seed_run), ("editable run", editable_run)):
+        if not _RUN_NAME.fullmatch(name):
+            raise SealRefused(f"{label} name {name!r} must match {_RUN_NAME.pattern}")
+    if not stores and not dataset_ids:
+        raise SealRefused("name at least one training store (--training-zarr or --dataset-id)")
+    if not intermediate_dir.is_absolute() or not intermediate_dir.is_dir():
+        raise SealRefused(f"intermediate folder must be an existing absolute folder: {intermediate_dir}")
+    task_keys = _definition_task_keys()
+    model = resolve_model(registry, run_id=model_run_id, weights_sha256=model_weights_sha256)
+    conn = _read_only(registry)
+    try:
+        targets = [_registered_store(conn, path=Path(path).expanduser().resolve(), dataset_id=None)
+                   for path in stores]
+        targets += [_registered_store(conn, path=None, dataset_id=item) for item in dataset_ids]
+    finally:
+        conn.close()
+    if len({target["path"] for target in targets}) != len(targets):
+        raise SealRefused("a training store is named twice")
+    files = models.verify_promptable_mask_model_files(model)
+    environment = model_environment(model)
+    parameters = effective_inference_parameters(
+        model.prompt_recipe_id, score_threshold=score_threshold,
+        part_outside_body_max_fraction=part_outside_body_max_fraction,
+    )
+    sealed = [
+        seal_store(target["path"], dataset_id=target["dataset_id"], campaign_dir=campaign_dir,
+                   intermediate_dir=intermediate_dir, crop_run=crop_run, seed_run=seed_run,
+                   editable_run=editable_run, model=model, environment=environment,
+                   parameters=parameters, task_keys=task_keys)
+        for target in targets
+    ]
+    return {"chain_id": CHAIN_ID, "campaign_dir": str(campaign_dir), "model_run_id": model.run_id,
+            "model_status_at_seal": model.status, "verified_files": files,
+            "inference_parameters": dict(parameters), "sealed": sealed}
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--registry", type=Path, required=True,
+                        help="Registry SQLite file; opened read-only. Required; there is no default.")
+    parser.add_argument("--campaign-dir", type=Path, required=True,
+                        help="Campaign folder; tasks/ is written inside it.")
+    parser.add_argument("--intermediate-dir", type=Path, required=True,
+                        help="Existing shared folder for the infer step's job intermediates.")
+    parser.add_argument("--training-zarr", type=Path, action="append", default=[],
+                        help="A registered per-recording training store; repeatable.")
+    parser.add_argument("--dataset-id", action="append", default=[],
+                        help="A registered per-recording training store by dataset id; repeatable.")
+    parser.add_argument("--crop-run", required=True)
+    parser.add_argument("--model-run-id", required=True, help="Registered promptable model run id.")
+    parser.add_argument("--model-weights-sha256", required=True,
+                        help="The model's registered weights sha256, named explicitly.")
+    parser.add_argument("--seed-run", required=True, help="subject_mask_runs/<name> to write.")
+    parser.add_argument("--editable-run", required=True, help="refined_subject_masks_runs/<name> to write.")
+    parser.add_argument("--score-threshold", type=float, default=None,
+                        help="default: the model's prompt recipe's")
+    parser.add_argument("--part-outside-body-max-fraction", type=float, default=None,
+                        help="default: the model's prompt recipe's")
+    args = parser.parse_args(argv)
+    from fisheye.registry.write_policy import running_inside_lsf_job
+
+    if running_inside_lsf_job():
+        print("refused: tasks are sealed on the workstation, never inside an LSF job", file=sys.stderr)
+        return 65
+    try:
+        result = seal(
+            registry=args.registry.expanduser().resolve(),
+            campaign_dir=args.campaign_dir.expanduser().resolve(),
+            intermediate_dir=args.intermediate_dir.expanduser(),
+            stores=args.training_zarr, dataset_ids=args.dataset_id, crop_run=args.crop_run,
+            model_run_id=args.model_run_id, model_weights_sha256=args.model_weights_sha256,
+            seed_run=args.seed_run, editable_run=args.editable_run,
+            score_threshold=args.score_threshold,
+            part_outside_body_max_fraction=args.part_outside_body_max_fraction,
+        )
+    except (SealRefused, models.PromptableMaskModelError, FlowConfigError, FileExistsError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 65
+    json.dump(result, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

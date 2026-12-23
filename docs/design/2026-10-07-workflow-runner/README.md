@@ -207,6 +207,8 @@ Consequences:
   - an LSF output footer with no `exit_code` means the job died;
   - a job can die and leave nothing on NFS (killed while pending, or its output never written). When the `bjobs` cache shows such a job ended, or no longer lists it, `wait` writes `lost.json` in the attempt folder (2026-12-23). The listing forgets a job after a while, so without this file a later run could not tell the dead attempt from a live one. A loss leads to a second job, so absence counts only when two separate complete listings (`bjobs` exit 0) both lack the job. A listing that came with a non-zero exit may be cut short: an ended state in it still counts, a missing job does not.
 
+  A job can also reach LSF through csub's broker (`lsf.backend: "csub"`); only the submission, the place LSF's output is read and the status call differ. See `addendum_2026-12-23_csub_backend.md`.
+
   Only a job with no fresh heartbeat (pending, or silent) consults the shared `bjobs` cache. If the controller restarts, it re-attaches to a submitted attempt that has no exit record, no footer and no `lost.json`. A lost attempt is a failure: the next run starts a new numbered attempt, up to the limit. Reaching `max_wait_s` is not a loss, because the job may still run; nothing is recorded and the attempt stays attachable.
   - **Login-node contact budget (Jeremy, 2026-10-07): no per-job polling of the login nodes; at most one check-in every 5-10 minutes.** Concretely:
     - Snakemake's frequent per-job `status` calls never leave ws1. `status` reads only NFS evidence: the runtime envelope's running/final status JSON, and as a fallback the LSF `<job_id>.out` "Resource usage summary" footer (the same "ended" signal #286 uses). "Ended with no status JSON" means **failed**, not pending.

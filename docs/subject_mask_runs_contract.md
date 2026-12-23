@@ -405,6 +405,84 @@ This distinction matters because multiple methods may produce the same kind of
 raw subject-mask run, while downstream tools and registry views often need to
 query the artifact meaning rather than the exact algorithm label.
 
+### Promptable-model mask seed runs
+
+Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
+`fisheye.segmentation.seed_subject_masks_promptable` (the `seed` step of the
+`subject_mask_seed` chain) from the job intermediate of
+`workflows/chains/scripts/sam3_mask_seed_infer.py`, and validated by
+`fisheye.segmentation.subject_mask_seed_validation.validate_subject_mask_seed_run`.
+
+- `method = "promptable_subject_mask_seed_v3"`,
+  `run_semantics = "promptable_subject_mask_seed"`,
+  `label_schema_id = "subject_v1_lr"`, `available_channels` all true,
+  `stage_selector_eligible = false` (a seed is a candidate, never mask
+  authority; writing it does not move `latest`).
+- Dense `masks_roi` (uint8, the model's instance mask) and `mask_probs_roi`
+  (float16, that instance's probability) of shape `(N, 4, H, W)`, row-aligned
+  with the crop run (`source_crop_row_ids` is the identity).
+- `seed_valid` `(N, 4)` bool and `seed_reason_code` `(N, 4)` uint8: a component
+  is written only when its rule holds. The body needs exactly one fish. Then,
+  against that body only, every eye and swim bladder instance with more than
+  `part_outside_body_max_fraction` of its pixels outside the body is dropped
+  (per row, `metrics/part_outside_body_dropped` `(N, 2)` counts the dropped
+  eye and swim bladder instances), and what is left must be exactly two eyes
+  and one swim bladder. A row without a valid body seeds no eye and no swim
+  bladder (`body_unavailable` when one was detected, `no_detection` when not).
+  A component whose rule fails has zero mask and probabilities, `seed_valid`
+  false and its reason stored (`seed_validity_contract.reason_labels`). An
+  empty seed is not a valid "absent". `metrics/detection_count` keeps the
+  model's raw counts, before the containment rule.
+- v2 replaced v1 on 2026-12-22 by adding the containment rule and the
+  no-body rule; v1 runs were written only to scratch copies. v3 replaced v2
+  on 2026-12-23 (v2 runs were scratch only): a row whose eye sides would come
+  from the body-centroid fallback (no swim bladder seeded) seeds neither eye
+  (`heading_reference_fallback`; the fallback was measured wrong on 2 of 296
+  rows, the bladder reference on 0 of about 3,800), and the eye rule refuses
+  ambiguous geometry (`eyes_overlap`, `heading_too_short`,
+  `eyes_not_across_heading`, `heading_not_away_from_body`).
+- Eyes are named by `subject_eye_instances_mask_heading_assignment_v2`
+  (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
+  `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`). After
+  the v1 refusals it refuses a row whose two eye masks have IoU above
+  `eyes_overlap_max_iou` (0.05), whose reference-to-eye-midpoint distance is
+  below `heading_min_separation_ratio` (1.4) times the eye separation, or
+  whose eye axis deviates from the perpendicular to the heading by more than
+  `eye_axis_max_deviation_deg` (20). Last, when the swim bladder is the
+  reference and a body mask is given (the seed always gives one), it refuses
+  `heading_not_away_from_body` when the eye midpoint lies less than
+  `heading_min_body_lead` (0.3) heading lengths ahead of the body centroid
+  along the heading (a false bladder ahead of the eyes points the heading
+  tailward; reviewed rows have at least 0.67). The four limits are constants of the
+  prompt recipe (`sam3_text_prompts_v1`), fixed by the sealed
+  `prompt_recipe_id`, recorded in `seed_model_binding.eye_rule_limits` and
+  checked by the validator against the recipe; they are not separate sealed
+  task keys.
+- `seed_model_binding`: registered model run id, weights sha256, base weights
+  sha256, environment identity sha256, `model_status_at_seal`, prompt recipe,
+  score threshold, `seed_method` and `part_outside_body_max_fraction`. The
+  validator refuses a run whose score threshold or outside-body fraction is
+  not the sealed task's, a valid eye or swim bladder seed on a row without a
+  valid body, and a valid one with more than that fraction outside the body. `seed_intermediate` records the intermediate's sha256.
+  `seed_payload_sha256` covers `masks_roi`, `mask_probs_roi`, `seed_valid` and
+  `seed_reason_code` as written.
+- Publication: the training store is a mutable archive, so the writer and the
+  validator read it unconsolidated and the completion marker is written
+  before any consolidation. When the store root carries consolidated
+  metadata, the writer re-consolidates as its last step, and the validator
+  (and the editable-run probe) refuse a run that the consolidated view does
+  not show complete with the same completion timestamp: a job stopped
+  between the marker and the consolidation leaves a run that does not
+  validate until the root is re-consolidated.
+- The editable run made from a seed by `prepare_refined_subject_run` carries
+  `seed_valid` (see "`seed_valid` semantics" in
+  `docs/refined_subject_masks_runs_contract.md`), and the training export
+  sets `target_valid_channels` false where the seed was invalid and no edit
+  was applied. A seed run exported directly is supervised only where
+  `seed_valid` is true. Assembly carries the validity of seed-derived source
+  components into the assembled run (same section of the refined contract)
+  and refuses a seed-derived source that carries none.
+
 ### U-Net subject-mask inference attrs
 
 When a `subject_mask_runs/<run>` entry is produced by the unified U-Net

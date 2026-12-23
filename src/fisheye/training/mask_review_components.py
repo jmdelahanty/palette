@@ -45,6 +45,11 @@ ANATOMY_MASKS = "review_anatomy_masks"
 
 
 def _source_components(source, plan):
+    masks, evidence, _group, _rows = _source_components_with_rows(source, plan)
+    return masks, evidence
+
+
+def _source_components_with_rows(source, plan):
     if source["bound"] is not None:
         group = source["bound"].refined_run
     else:
@@ -111,7 +116,7 @@ def _source_components(source, plan):
         "selected_masks_sha256": _digest(masks),
         "components": list(COMPONENTS),
     }
-    return masks, evidence
+    return masks, evidence, group, rows
 
 
 def add_anatomy_review_components(dataset_path, *, parts=1, assignees=None):
@@ -137,7 +142,7 @@ def add_anatomy_review_components(dataset_path, *, parts=1, assignees=None):
     source = _source(plan["source"]["path"], plan["source"]["subject_run"])
     if source["identity"] != plan["source"]:
         raise ValueError("Source changed since original review plan")
-    masks, evidence = _source_components(source, plan)
+    masks, evidence, source_group, source_rows = _source_components_with_rows(source, plan)
     crop = root[f"crop_runs/{CROP_RUN}"]
     if (
         masks.shape[0] != len(plan["rows"])
@@ -230,6 +235,14 @@ def add_anatomy_review_components(dataset_path, *, parts=1, assignees=None):
                 data=data,
                 chunks=(1, *data.shape[1:]) if data.ndim == 4 else data.shape,
             )
+        # Seed rows that are not valid stay unsupervised in the copy (review finding S1).
+        from fisheye.shared.subject_mask_seed_validity import copy_seed_validity
+
+        copy_seed_validity(
+            source_group, source_stage="refined_subject_masks_runs",
+            source_labels=[str(v) for v in source_group.attrs.get("mask_labels") or []],
+            rows=source_rows, components=COMPONENTS, dest_group=raw, label=str(source_group.path),
+        )
         from fisheye.shared.zarr_run_completion import (
             mark_run_started,
             mark_run_complete,
