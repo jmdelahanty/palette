@@ -9,6 +9,11 @@ import numpy as np
 import pytest
 import zarr
 
+from fisheye.shared.detect_review_basis import (
+    REVIEW_BASIS_DERIVED_FROM_KEYPOINTS,
+    WRITTEN_BOXES_KEY,
+    written_boxes_record,
+)
 from fisheye.tune import detect_review_backend as backend
 from fisheye.utils import accept_detect_review
 from fisheye.utils import seed_refined_detect_from_keypoint_anchor as seed
@@ -127,6 +132,10 @@ def test_apply_writes_one_candidate_box_per_accepted_box_centred_on_the_keypoint
     assert record["keypoints_review_status"]["state"] == "approved"
     assert record["size_rule"] == seed.SIZE_RULE
     assert (record["box_count"], record["boxes_cut_at_frame_edge"]) == (3, 0)
+    # The record holds a digest of the boxes as written, for acceptance to compare.
+    assert record[WRITTEN_BOXES_KEY] == written_boxes_record(
+        instances["frame_indices"][:], instances["bbox_norm_coords"][:]
+    )
 
     # The accepted review and the crops cut from it are byte for byte as they were.
     assert _tree_bytes(accepted) == accepted_before
@@ -145,6 +154,43 @@ def test_apply_writes_one_candidate_box_per_accepted_box_centred_on_the_keypoint
         _seed(store, apply=True)
     assert not no_registry.exists()
     capsys.readouterr()
+
+
+def _accept_on_the_keypoints(store: Path, capsys) -> tuple[int, dict]:
+    capsys.readouterr()
+    code = accept_detect_review.main([
+        str(store), "--refined-run", NEW_RUN, "--strict", "--state", "approved",
+        "--method", "algorithmic", "--intended-use", "training", "--reviewer", "tester",
+        "--notes", "Accepted on the user's decision.",
+        "--review-basis", REVIEW_BASIS_DERIVED_FROM_KEYPOINTS,
+        "--selector-ineligible-candidate", "--json",
+    ])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_the_keypoints_review_covers_the_run_only_while_its_boxes_are_untouched(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    store = _store(tmp_path, monkeypatch)
+    _seed(store, apply=True)
+    boxes = _open(store, "r+")["refined_detect_runs"][NEW_RUN]["instances"]["bbox_norm_coords"]
+    written = np.asarray(boxes[:])
+    edited = written.copy()
+    edited[1, 0] += 0.01  # a box moved after seeding, as the labeling app would
+    boxes[:] = edited
+
+    code, out = _accept_on_the_keypoints(store, capsys)
+
+    assert code == 1 and "not the boxes its tool placed on the reviewed keypoints" in out["error"]
+    assert "detect_review_status" not in _open(store)["refined_detect_runs"][NEW_RUN].attrs
+
+    # Put back as written, the same run is accepted.
+    boxes[:] = written
+    code, out = _accept_on_the_keypoints(store, capsys)
+    assert code == 0, out
+    status = _open(store)["refined_detect_runs"][NEW_RUN].attrs["detect_review_status"]
+    assert status["review_basis"] == REVIEW_BASIS_DERIVED_FROM_KEYPOINTS
+    assert status["review_basis_evidence"]["boxes_at_acceptance"]["row_count"] == 3
 
 
 def test_a_box_that_would_cross_the_frame_edge_is_cut_at_the_edge(

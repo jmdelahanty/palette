@@ -566,7 +566,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "--review-basis requires --notes saying who decided to accept "
                     "the run on this basis, and when."
                 )
-            basis_evidence = review_basis_evidence(refined_run, args.review_basis)
+            basis_evidence = review_basis_evidence(
+                refined_run, args.review_basis, root=root
+            )
             # The receipt below is an exact, validated document; what the basis
             # adds is recorded here and not in it.
             basis_evidence["frame_review_contract_declared_at_acceptance"] = (

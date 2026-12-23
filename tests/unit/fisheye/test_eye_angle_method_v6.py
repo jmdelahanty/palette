@@ -428,7 +428,9 @@ def test_v6_run_uses_supplied_frame_and_flags_fallback(
 
     attrs = dict(v6.attrs)
     assert attrs["method_version"] == V6
-    assert attrs["stage_selector_eligible"] is False
+    # v6 is an accepted method version: a direct canonical run is eligible.
+    assert attrs["stage_selector_eligible"] is True
+    assert "publication_scope" not in attrs
     assert attrs["reason_code_map"][str(FALLBACK_BIT)] == "body_frame_keypoint_fallback"
     assert attrs["body_frame_estimator"] == eye_angle_analysis.EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR
     assert attrs["body_frame_recipe"] == "subject_shape_body_frame_with_keypoint_fallback_v1"
@@ -659,19 +661,20 @@ def test_exporter_binding_distinguishes_v5_and_v6(tmp_path, monkeypatch) -> None
     v5 = eye_trace_samples.bind_eye_trace_source(
         root, zarr_path=zarr_path, eye_angle_run="eye_v5"
     )
-    # v6 runs are selector-ineligible, so they bind only as explicit canaries.
-    with pytest.raises(eye_angle_io.EyeAngleIOError, match="not selector-eligible"):
-        eye_trace_samples.bind_eye_trace_source(
-            root, zarr_path=zarr_path, eye_angle_run="eye_v6"
-        )
+    # v6 runs are selector-eligible like v5, so they bind through the default
+    # (production) profile and are refused as canaries.
     v6 = eye_trace_samples.bind_eye_trace_source(
-        root,
-        zarr_path=zarr_path,
-        eye_angle_run="eye_v6",
-        authority_profile_id=(
-            eye_angle_io.EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
-        ),
+        root, zarr_path=zarr_path, eye_angle_run="eye_v6"
     )
+    with pytest.raises(eye_angle_io.EyeAngleIOError, match="not selector-ineligible"):
+        eye_trace_samples.bind_eye_trace_source(
+            root,
+            zarr_path=zarr_path,
+            eye_angle_run="eye_v6",
+            authority_profile_id=(
+                eye_angle_io.EYE_ANGLE_AUTHORITY_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1
+            ),
+        )
     assert v5["source_method_version"] == "eye_angle_analysis.v5"
     assert v6["source_method_version"] == V6
     for digest in (

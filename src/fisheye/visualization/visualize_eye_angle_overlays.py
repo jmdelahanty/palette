@@ -30,6 +30,10 @@ import numpy as np
 import zarr
 from matplotlib.widgets import Button, Slider
 
+from fisheye.analysis.eye_angle_analysis import (
+    EYE_ANGLE_METHOD_VERSION_V7,
+    v7_ellipse_eye_geometry_run_from_attrs,
+)
 from fisheye.analysis.eye_angle_io import (
     load_eye_angle_run_tables,
     resolve_eye_angle_run,
@@ -483,11 +487,34 @@ def _load_keypoints(root: zarr.Group, keypoint_run: str) -> tuple[Optional[zarr.
     return None, None
 
 
+def _refuse_v7_overlay(run_attrs: Mapping[str, object]) -> None:
+    """Refuse an eye_angle_analysis.v7 run; never fall back to other geometry.
+
+    v7 ellipses come from an analysis/eye_geometry_runs run whose centres are
+    in source-camera pixels; drawing them over ROI masks needs the run's bound
+    ROI-to-camera translation, which this viewer does not apply.  Showing the
+    subject-shape or refined-subject ellipses instead would misrepresent what
+    the angles were computed from.
+    """
+
+    if run_attrs.get("method_version") != EYE_ANGLE_METHOD_VERSION_V7:
+        return
+    # Refuses the pre-release v7 attribute form with its own message.
+    geometry_run = v7_ellipse_eye_geometry_run_from_attrs(run_attrs)
+    raise RuntimeError(
+        f"{EYE_ANGLE_METHOD_VERSION_V7} eye-angle overlays are not supported: the "
+        f"ellipses come from analysis/eye_geometry_runs/{geometry_run}, which this "
+        "viewer cannot place over ROI masks; it will not substitute subject-shape "
+        "or refined-subject ellipses."
+    )
+
+
 def _resolve_eye_angle_geometry_source(
     root: zarr.Group,
     *,
     run_attrs: Mapping[str, object],
 ):
+    _refuse_v7_overlay(run_attrs)
     source_stage = str(run_attrs.get("source_eye_geometry_stage") or "")
     source_run = str(run_attrs.get("source_eye_geometry_run") or "")
     if source_stage == EYE_GEOMETRY_STAGE_SUBJECT_SHAPE:
@@ -736,6 +763,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         legacy_compatibility=bool(args.legacy_eye_angle_compatibility),
     )
 
+    _refuse_v7_overlay(run_group.attrs)
     source_stage = str(run_group.attrs.get("source_eye_geometry_stage") or "")
     source_run = str(run_group.attrs.get("source_eye_geometry_run") or "")
     refined_subject_run = args.refined_subject_run

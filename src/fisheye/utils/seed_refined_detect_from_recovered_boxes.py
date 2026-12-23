@@ -31,6 +31,7 @@ import numpy as np
 from fisheye.shared.detect_review_basis import (
     RECOVERED_BOXES_SCHEMA_ID,
     RECOVERED_BOXES_SCHEMA_VERSION,
+    RECOVERED_BOXES_SOURCE_PATH,
     REVIEW_BASIS_RECOVERED_HISTORICAL,
     SOURCE_RECOVERED_BOXES_ATTR,
 )
@@ -49,7 +50,7 @@ from fisheye.utils.import_refined_detect_boxes import require_candidate_training
 
 TOOL_NAME = "seed_refined_detect_from_recovered_boxes"
 REFINED_FAMILY = "refined_detect_runs"
-SOURCE_BOXES = "recovered_sources/detect/bbox_norm_coords"
+SOURCE_BOXES = RECOVERED_BOXES_SOURCE_PATH
 SEED_REASON = "recovered_reviewed_box"
 SEED_OPERATION = "recovered_box_seed"
 REQUIRED_REVIEW_GATE_PREFIX = "require_approved/"

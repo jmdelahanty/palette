@@ -156,6 +156,7 @@ def build_eye_angle_candidate_storage_plan(
     declarations = build_eye_angle_array_declarations(
         byte_planner_adopted=True,
         median_filtered=dimensions.median_filtered,
+        moment_equivalent_ellipses=dimensions.moment_equivalent_ellipses,
     )
     declared_paths = {declaration.path for declaration in declarations}
     nan_paths, false_paths, zero_paths = _fill_path_classes(dimensions.median_filtered)
