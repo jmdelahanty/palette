@@ -4260,8 +4260,15 @@
       "array_name": "images_ds",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 6,
+      "signature_count": 7,
       "signatures": [
+        {
+          "dtype": "<unresolved>",
+          "occurrence_ids": [
+            "schema-writer-47fcdeb2e99b7315"
+          ],
+          "shape": "(frame_count, stored_h, stored_w)"
+        },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
@@ -5819,7 +5826,7 @@
       "array_name": "original_frame_indices",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 5,
+      "signature_count": 6,
       "signatures": [
         {
           "dtype": "int32",
@@ -5827,6 +5834,13 @@
             "schema-writer-8b9d2d3fd1684f24"
           ],
           "shape": "shape(frame_indices)"
+        },
+        {
+          "dtype": "int32",
+          "occurrence_ids": [
+            "schema-writer-08ce522c397b5dee"
+          ],
+          "shape": "shape(indices)"
         },
         {
           "dtype": "int32",
@@ -64954,6 +64968,76 @@
       "write_lifecycle": "training_build_then_immutable",
       "write_lifecycle_basis": "training artifact surface",
       "writer_site_id": "writer-5b5ce0eb30796a1a"
+    },
+    {
+      "access_pattern": "per_row",
+      "access_pattern_basis": "pixel payload name",
+      "array_name": "images_ds",
+      "array_name_expression": "'images_ds'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.recovered_training_frame_base:publish_recovered_training_frame_base",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": null,
+      "dtype_expression": "'uint8'",
+      "dynamic_name": false,
+      "file": "src/fisheye/training/recovered_training_frame_base.py",
+      "occurrence_id": "schema-writer-47fcdeb2e99b7315",
+      "ordinal": 0,
+      "path_pattern": "<open_zarr_group_direct(zarr_path, mode='r+')>/raw_video/images_ds",
+      "required": null,
+      "shape_expression": "(frame_count, stored_h, stored_w)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "symbol": "fisheye.training.recovered_training_frame_base:publish_recovered_training_frame_base",
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-f000a6e07d8749ec"
+    },
+    {
+      "access_pattern": "windowed",
+      "access_pattern_basis": "row/timeline/coordinate naming",
+      "array_name": "original_frame_indices",
+      "array_name_expression": "'original_frame_indices'",
+      "canonical_contract_id": null,
+      "canonical_contract_version": null,
+      "consumer": "palette_training",
+      "consumer_basis": "training writer/reader surface",
+      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
+      "contract_mapping_status": "unmapped",
+      "declaration_symbol": "fisheye.training.recovered_training_frame_base:publish_recovered_training_frame_base",
+      "declaring_stage": null,
+      "declaring_stage_basis": "stage is not statically bound at this writer call",
+      "description": "Schema evidence recovered from a physical writer call site.",
+      "dtype": "int32",
+      "dtype_expression": null,
+      "dynamic_name": false,
+      "file": "src/fisheye/training/recovered_training_frame_base.py",
+      "occurrence_id": "schema-writer-08ce522c397b5dee",
+      "ordinal": 0,
+      "path_pattern": "<open_zarr_group_direct(zarr_path, mode='r+')>/raw_video/original_frame_indices",
+      "required": null,
+      "shape_expression": "shape(indices)",
+      "shape_template": null,
+      "source_kind": "writer_observed_schema",
+      "stage_spec_symbol": null,
+      "status": "current",
+      "status_basis": "module is a training reader/writer or training export",
+      "subgroup": null,
+      "symbol": "fisheye.training.recovered_training_frame_base:publish_recovered_training_frame_base",
+      "write_lifecycle": "training_build_then_immutable",
+      "write_lifecycle_basis": "training artifact surface",
+      "writer_site_id": "writer-81ec8f645bf01db0"
     },
     {
       "access_pattern": "per_row",

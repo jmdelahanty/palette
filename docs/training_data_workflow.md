@@ -693,6 +693,85 @@ accepted review or the crops cut from it. Training export still needs the new
 run reviewed in the labeling web app and accepted with
 `accept_detect_review --selector-ineligible-candidate`.
 
+Acceptance without a review session is possible on a stated basis, when the
+person responsible decides the rule and the reviewed keypoints are enough:
+
+```bash
+scripts/py -m fisheye.utils.accept_detect_review "$TRAINING_ZARR" \
+  --refined-run refined_swim_bladder_boxes_YYYYMMDD \
+  --state approved --method algorithmic --intended-use training \
+  --reviewer <who decided> --notes "<who decided, when, and why>" \
+  --selector-ineligible-candidate --review-basis derived_from_reviewed_keypoints
+```
+
+The review status then records `review_basis` and the evidence copied from the
+run's own record (the keypoint source and its review). It does not say a
+person looked at the frames. The command refuses a run whose record does not
+carry that evidence, and a run that leaves any frame without a box.
+
+### Recordings whose video no longer exists (recovered stores)
+
+Some recordings survive only as `<recording>_recovered_training.zarr`: the
+downsampled frames, reviewed boxes and reviewed pose crops that a merged
+training set kept (`recovered_sources`). The video and the camera frames are
+gone. Such a store takes a second, declared kind of base, the **recovered
+training frame base**, inside the same store:
+
+```bash
+# 1. The base: the recovered 640 px frames, pixel for pixel.
+scripts/py -m fisheye.utils.publish_recovered_training_frame_base \
+  "$RECOVERED_ZARR" --camera-frame-hw 4512 4512
+
+# 2. The reviewed boxes the store already holds, as a refined run.
+scripts/py -m fisheye.utils.seed_refined_detect_from_recovered_boxes \
+  "$RECOVERED_ZARR" --run-name refined_recovered_boxes_YYYYMMDD
+
+# 3. Accept them on the review that happened before the recovery.
+scripts/py -m fisheye.utils.accept_detect_review "$RECOVERED_ZARR" \
+  --refined-run refined_recovered_boxes_YYYYMMDD \
+  --state approved --method manual --intended-use training \
+  --reviewer <who decided> --notes "<who decided, when, and why>" \
+  --selector-ineligible-candidate --review-basis recovered_historical_review
+
+# 4. Boxes centred on the reviewed swim bladder, from the recovered pose rows.
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$RECOVERED_ZARR" --anchor swim_bladder \
+  --source-refined-run refined_recovered_boxes_YYYYMMDD \
+  --run-name refined_swim_bladder_boxes_YYYYMMDD
+```
+
+Steps 1, 2 and 4 are dry runs unless `--apply` is given.
+
+What the base is, and is not:
+
+- It holds `raw_video/images_ds` only. There is no `images_full`, no resize
+  method and no pixel contract, and its publication record
+  (`recovered_training_frame_base_publication`) says so:
+  `camera_frames_available: false`, `pixel_contract: null`.
+- `raw_video/original_frame_indices` is each frame's row in the deleted
+  training store (`frame_index_domain: legacy_training_sample_row`), not a
+  camera frame number. The camera frame number is not known.
+- The camera frame size is not recorded in recovered data. It is stated on the
+  command line and checked against the store's pose crops, which are at camera
+  scale: they only land where the crop rule puts them if the size is right.
+- Nothing the recovery wrote is changed. Its array digests are recomputed
+  before and after, and the store's consolidated metadata is refreshed after
+  every write.
+
+Box import, the two seeding tools, box review in the labeling web app and box
+acceptance work on it. The crop publisher and the publication of a registered
+detector run refuse it, saying that the base has no camera frames.
+
+For step 4 the keypoints are the recovered pose rows, and each crop's corner
+on the camera frame comes from the crop rule of the time
+(`fisheye.training.recovered_pose_placement`; known to within one camera
+pixel). Every row is checked against its own stored frame before a box is
+written: the crop must be found within 2.5 px (of the stored frame) of the
+rule's place, and a window around the anchor must match there. A store gets a
+run only if every frame has a reviewed row that passes, because acceptance
+needs a box on every frame; otherwise the command writes nothing and names the
+frames.
+
 The archive must be a published sampled training base that is still a
 selector-ineligible candidate, as for `import_refined_detect_boxes`.
 

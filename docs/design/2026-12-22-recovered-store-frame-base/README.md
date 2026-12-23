@@ -94,7 +94,7 @@ One shared function answers "what are this base's frames": frame count, camera f
 |---|---|
 | Box import, box seeding from a keypoint, box review, box acceptance | Works. These need frame count, frame size and 640 px frames only. |
 | Merged detector export | Works; it already reads `images_ds`. The export must record that the frames have no pixel contract. |
-| Detector step of the chain | Not needed (the boxes exist). Refuses. |
+| Detector step of the chain | Not needed (the boxes exist). Publishing a registered detector run refuses, naming the reason. |
 | Crop publisher, keypoint and mask crops, anything reading camera pixels | Refuses, naming the reason: "this base has no camera frames". |
 
 This is an enforcement change in two existing tools and a refusal added to the tools that need camera pixels. Standard bases must behave exactly as before; that is a preservation test, not an assumption.
@@ -120,9 +120,11 @@ The anchor tool from #626 gains a second declared source of reviewed points: the
 
 The rule is read from the crop code at the commit the January export recorded (`f867543e`, `src/fisheye/tracking/crop.py`). It is recorded on the run as `legacy_crop_origin_int_centre_minus_half_v1`.
 
+The corner is known to within one camera pixel, and the run records that. The product is taken in `float32`, as the old code did with the stored box; one other code path of that commit truncates after the subtraction, which differs by a pixel for a crop that crosses the top or left edge. One camera pixel is 0.14 px of the stored frame, well inside the 0.8 px agreement between the two reviewed keypoint sets.
+
 Because the rule comes from old code and not from a stored origin, every row is checked against its own frame before a box is written. Two checks, both on the 640 px frame:
 
-- **Place.** The in-frame part of the 512 px crop, reduced to the frame's scale, is searched for within 6 px of where the rule puts it. The best match must be within 2.5 px of the rule's place (about 18 camera pixels).
+- **Place.** The in-frame part of the 512 px crop, reduced to the frame's scale, is searched for within 6 px of where the rule puts it. The best match must be within 2.5 px of the rule's place (about 18 camera pixels), with a match score of at least 0.7.
 - **Fish.** A 128 px window around the anchor point in the crop must match the frame at the rule's place with a correlation of at least 0.9.
 
 Both thresholds were set from the measurement over every row (section 6), with a margin. They guard against a wrong origin or a wrong frame; they are not a sub-pixel measurement. The thresholds, and each store's worst values, are recorded on the run.
@@ -178,6 +180,8 @@ The stores are already registered, so no registry schema change is needed. A res
 
 ### What this design does not do
 
+- It does not choose which box run the merged detector set reads. Today's export preparation finds a store's boxes through the store's selectors, and candidate training stores (November's as well as January's) have none. Naming the run per store belongs to the merged-set step.
+
 - It does not recreate camera frames or claim a decode contract for January pixels.
 - It does not move January keypoints into `refined_keypoints_runs` or make new crops.
 - It does not build the merged detector set or train the detector.
@@ -207,4 +211,5 @@ Closed by measurement:
 
 - 2026-12-22: drafted after the user's "let's make the design". No code written.
 - 2026-12-23: the user answered questions 1 to 3: "One store, I think it carries over, and since the swim bladders are derived from keypoints I hand labeled previously I'm okay with accepting them directly."
+- 2026-12-23: implemented (tools, shared base reader, review basis, tests). Dry run of that code on all 52 stores: no error, 10,721 of 10,721 rows pass, 49 stores ready for 10,339 swim-bladder boxes. Run end to end on a scratch copy of one store: the recovery's arrays byte-identical afterwards.
 - 2026-12-23: every row checked (section 6). Found that acceptance needs a box on every frame, which changes question 5 and closes question 6. Review method vocabulary kept; the basis of a carried-over or rule-derived acceptance is recorded separately (sections 4 and 5).
