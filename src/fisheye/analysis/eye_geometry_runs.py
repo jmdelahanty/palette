@@ -176,12 +176,16 @@ from ..shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_COMPONENT_ORDER,
     EYE_GEOMETRY_OWNER_ATTR,
     EYE_GEOMETRY_RUNS_PARENT,
+    PIXEL_PROVIDER_FACTORY_PYTHON_CALLABLE,
+    PIXEL_PROVIDER_KIND_CUSTOM,
+    PIXEL_PROVIDER_KIND_VERIFIED_READER,
     EyeGeometryRunContractError,
     archive_path_of,
     build_coordinates_binding,
     build_eye_geometry_run_authority,
     build_eye_geometry_execution_record,
     build_eye_geometry_scientific_identity,
+    build_pixel_provider_record,
     build_pixel_source_binding,
     build_refined_source_binding,
     build_row_identity_binding,
@@ -1014,6 +1018,7 @@ def write_eye_geometry_run(
     *,
     output_root: Any,
     pixel_provider: Any,
+    pixel_provider_record: Mapping[str, Any],
     recipe_id: str,
     run_name: str,
     workers: int = 1,
@@ -1027,6 +1032,11 @@ def write_eye_geometry_run(
 
     ``output_root`` is a standalone output store, never the recording archive
     (publish into the recording with :func:`import_eye_geometry_run`).
+    ``pixel_provider_record`` (``build_pixel_provider_record``) states which
+    provider the caller actually used and is sealed in the scientific
+    identity; :func:`apply_eye_geometry_run` builds it from how it obtained
+    the provider.  A ``verified_pixel_reader`` record is refused unless
+    ``pixel_provider`` is an ``EyeGeometryPixelReaderProvider``.
     ``workers > 1`` needs a filesystem source archive.  With a provider that
     offers ``scope_worker_spec`` (the verified pixel reader) and more than one
     digest scope, ``workers > 1`` reads each digest scope in its own worker
@@ -1051,6 +1061,21 @@ def write_eye_geometry_run(
     if workers > 1 and source.source_zarr_path is None:
         raise EyeGeometryProducerError("workers > 1 needs a filesystem source archive path.")
     provider = _require_provider(pixel_provider)
+    try:
+        provider_record = build_pixel_provider_record(
+            pixel_provider_record.get("kind") if isinstance(pixel_provider_record, Mapping) else None,
+            pixel_provider_record.get("factory") if isinstance(pixel_provider_record, Mapping) else None,
+        )
+    except ValueError as exc:
+        raise EyeGeometryProducerError(f"pixel_provider_record refused: {exc}") from exc
+    if not isinstance(pixel_provider_record, Mapping) or dict(pixel_provider_record) != provider_record:
+        raise EyeGeometryProducerError("pixel_provider_record must be exactly {'kind', 'factory'}.")
+    if provider_record["kind"] == PIXEL_PROVIDER_KIND_VERIFIED_READER and not isinstance(
+        provider, EyeGeometryPixelReaderProvider
+    ):
+        raise EyeGeometryProducerError(
+            "A verified_pixel_reader record needs the verified pixel reader provider."
+        )
     _require_standalone_output(source, output_root)
     _require_new_run(output_root, run_name)
     row_count = int(source.row_count)
@@ -1212,6 +1237,7 @@ def write_eye_geometry_run(
             pixel_source=pixel_source,
             row_identity=build_row_identity_binding(run, output_root, source_root=source.source_root),
             coordinates=build_coordinates_binding(offsets),
+            pixel_provider=provider_record,
         )
         version = fisheye_version()
         params = {
@@ -1286,6 +1312,7 @@ def write_eye_geometry_run(
         "row_count": row_count,
         "candidate_status": dict(run.attrs).get("eye_geometry_candidate_status"),
         "pixels_verified": bool(pixel_source["pixels_verified"]),
+        "pixel_provider_record": dict(provider_record),
         "manifest_sha256": manifest_digest,
         "success_rows": success_counts,
         "write_blocks": written_blocks,
@@ -1647,6 +1674,13 @@ def apply_eye_geometry_run(
 ) -> dict[str, Any]:
     """Plan, then write the run into a standalone output store.
 
+    ``pixel_provider_factory`` is a callable or a ``"module:factory"`` string
+    (the command line's ``--pixel-provider``), which apply loads itself.  The
+    run's sealed ``pixel_provider`` record states what apply used: the
+    verified pixel reader it built itself, or a custom factory named by its
+    ``module:factory`` string (or, for a callable, the stated placeholder
+    ``python_callable_not_named``).
+
     Without ``pixel_provider_factory`` the verified pixel reader is used
     (``pixel_reader_options``, see :func:`default_pixel_reader_options`), and a
     run with any unservable row is refused at plan time.  The provider is
@@ -1670,8 +1704,20 @@ def apply_eye_geometry_run(
     if pixel_provider_factory is None:
         options = dict(pixel_reader_options or default_pixel_reader_options())
         pixel_provider_factory = eye_geometry_pixel_reader_provider_factory(**options)
+        provider_record = build_pixel_provider_record(PIXEL_PROVIDER_KIND_VERIFIED_READER)
+    elif isinstance(pixel_provider_factory, str):
+        options = None
+        spec = pixel_provider_factory
+        pixel_provider_factory = _load_provider_factory(spec)
+        try:
+            provider_record = build_pixel_provider_record(PIXEL_PROVIDER_KIND_CUSTOM, spec)
+        except ValueError as exc:
+            raise EyeGeometryProducerError(f"--pixel-provider {spec!r} refused: {exc}") from exc
     else:
         options = None
+        provider_record = build_pixel_provider_record(
+            PIXEL_PROVIDER_KIND_CUSTOM, PIXEL_PROVIDER_FACTORY_PYTHON_CALLABLE
+        )
     plan, source = _plan(
         source_zarr_path,
         run_name=run_name,
@@ -1700,6 +1746,7 @@ def apply_eye_geometry_run(
             source,
             output_root=output_root,
             pixel_provider=provider,
+            pixel_provider_record=provider_record,
             recipe_id=recipe_id,
             run_name=run_name,
             workers=workers,
@@ -1982,6 +2029,7 @@ def plan_eye_geometry_run_import(
         "content_sha256": inventory.content_sha256,
         "candidate_status": authority["candidate_status"],
         "pixels_verified": authority["pixels_verified"],
+        "pixel_provider": dict(authority["pixel_provider"]),
         "run_manifest_sha256": authority["run_manifest"]["record_sha256"],
         "authority_sha256": authority["record_sha256"],
         "producing_commit": execution["producing_commit"],
@@ -2202,6 +2250,7 @@ def import_eye_geometry_run(
         "file_count": final["file_count"],
         "candidate_status": authority["candidate_status"],
         "pixels_verified": authority["pixels_verified"],
+        "pixel_provider": dict(authority["pixel_provider"]),
         "authority_sha256": authority["record_sha256"],
         "selector_eligible": False,
         "selectors_touched": [],
@@ -2285,7 +2334,9 @@ def _build_parser() -> argparse.ArgumentParser:
             help=(
                 "module:factory returning a pixel provider.  Default: the verified pixel reader "
                 "(flat ROI cache, else the acquisition crop video decoded by CropImageSource's "
-                "PyNvVideoCodec luma reader)."
+                "PyNvVideoCodec luma reader).  The run records a custom provider and this "
+                "module:factory string; eye angles v7 refuses such a run unless "
+                "--allow-custom-eye-geometry-pixel-provider is given."
             ),
         )
         reader(sub)
@@ -2404,9 +2455,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         result = apply_eye_geometry_run(
             args.zarr_path,
-            pixel_provider_factory=(
-                None if args.pixel_provider is None else _load_provider_factory(args.pixel_provider)
-            ),
+            # The string itself: apply loads it and records it in the run.
+            pixel_provider_factory=args.pixel_provider,
             pixel_reader_options=reader_options,
             native_threads=int(args.native_threads),
             command=" ".join(["eye_geometry_runs", *(argv if argv is not None else sys.argv[1:])]),

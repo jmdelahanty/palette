@@ -49,6 +49,7 @@ from fisheye.shared.eye_geometry_run_contract import (
     build_eye_geometry_execution_record,
     build_eye_geometry_run_authority,
     build_eye_geometry_scientific_identity,
+    build_pixel_provider_record,
     build_pixel_source_binding,
     build_refined_source_binding,
     build_row_identity_binding,
@@ -205,8 +206,14 @@ def write_eye_geometry_run(
     record_pixel_digest: bool = True,
     run_name: str = GEOMETRY_RUN,
     producing_commit_dirty: bool = False,
+    pixel_provider: dict[str, Any] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Write a valid eye-geometry run (contract writer sequence) into ``root``."""
+    """Write a valid eye-geometry run (contract writer sequence) into ``root``.
+
+    It stands in for a verified-pixel-reader run (the standard provider)
+    unless ``pixel_provider`` says otherwise; the producer's own recording of
+    the provider is tested in test_eye_geometry_end_to_end.
+    """
 
     keys = (
         np.arange(1, rows + 1, dtype=np.uint64)
@@ -276,6 +283,11 @@ def write_eye_geometry_run(
         pixel_source=pixel_source,
         row_identity=build_row_identity_binding(run, root),
         coordinates=build_coordinates_binding(offsets),
+        pixel_provider=(
+            build_pixel_provider_record("verified_pixel_reader")
+            if pixel_provider is None
+            else pixel_provider
+        ),
     )
     seal_eye_geometry_run(
         root,
@@ -749,6 +761,11 @@ def test_verified_run_is_admitted_by_default_and_records_the_default(tmp_path, m
     assert contract["admission"]["pixels_verified_required"] is True
     assert contract["admission"]["allow_unverified_eye_geometry_pixels"] is False
     assert "allow_unverified_eye_geometry_pixels" not in plan.to_json()
+    # The standard provider is admitted by default and recorded.
+    assert contract["pixel_provider"] == {"kind": "verified_pixel_reader", "factory": None}
+    assert contract["admission"]["pixel_provider_standard_required"] is True
+    assert contract["admission"]["allow_custom_eye_geometry_pixel_provider"] is False
+    assert "allow_custom_eye_geometry_pixel_provider" not in plan.to_json()
     receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
     assert mod.apply_eye_angle_materialization_plan(
         receipt, copy_backend="python", check_capacity=False
@@ -759,6 +776,9 @@ def test_verified_run_is_admitted_by_default_and_records_the_default(tmp_path, m
     assert pixels["pixels_verified_required"] is True
     assert pixels["allow_unverified_eye_geometry_pixels"] is False
     assert pixels["candidate_status"] == "pixels_verified_candidate"
+    assert pixels["pixel_provider"] == {"kind": "verified_pixel_reader", "factory": None}
+    assert pixels["pixel_provider_standard_required"] is True
+    assert pixels["allow_custom_eye_geometry_pixel_provider"] is False
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
 
 
@@ -841,6 +861,15 @@ def test_unverified_pixels_opt_in_admits_and_records_it(tmp_path, monkeypatch) -
             "digest mask inference recorded is refused unless "
             "--allow-unverified-eye-geometry-pixels is given"
         ),
+        # The provider admission (independent opt-in; standard provider here).
+        "pixel_provider": {"kind": "verified_pixel_reader", "factory": None},
+        "pixel_provider_standard_required": True,
+        "allow_custom_eye_geometry_pixel_provider": False,
+        "pixel_provider_rule": (
+            "an eye-geometry run whose pixels came from a custom pixel provider (not "
+            "the verified pixel reader the producer builds itself) is refused unless "
+            "--allow-custom-eye-geometry-pixel-provider is given"
+        ),
     }
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
     # Staged resolution of a sealed receipt without the opt-in refuses.
@@ -870,6 +899,299 @@ def test_unverified_pixels_opt_in_admits_and_records_it(tmp_path, monkeypatch) -
     )
     direct = dict(_open(source)["analysis/eye_angle_runs/eye_direct"].attrs)
     assert direct["eye_angle_source_contracts"]["ellipse_source"]["admission"] == sealed["admission"]
+
+
+# ---------------------------------------------------------------------------
+# (e2) Pixel provider admission: a custom provider's in-frame map is unchecked.
+# ---------------------------------------------------------------------------
+
+CUSTOM_PROVIDER_FLAG = "--allow-custom-eye-geometry-pixel-provider"
+CUSTOM_PROVIDER = {"kind": "custom", "factory": "tests.unit.fisheye.some_module:make_provider"}
+CUSTOM_REFUSAL = r"custom pixel provider .*--allow-custom-eye-geometry-pixel-provider"
+_DASK_DIRECT_ARGV = ("--execution-backend", "dask_worker_chunks")
+
+
+def test_custom_provider_run_with_matching_digests_is_refused_by_default(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source, pixel_provider=dict(CUSTOM_PROVIDER))
+    # Its pixel digests match: only the provider is non-standard.
+    authority = build_eye_geometry_run_authority(_open(source), GEOMETRY_RUN)
+    assert authority["pixels_verified"] is True
+    assert authority["pixel_provider"] == CUSTOM_PROVIDER
+    # Materializer plan.
+    with pytest.raises(ValueError, match=CUSTOM_REFUSAL):
+        _plan(source, tmp_path)
+    # The unverified-pixels opt-in does not admit it.
+    with pytest.raises(ValueError, match=CUSTOM_REFUSAL):
+        _plan(source, tmp_path, allow_unverified_eye_geometry_pixels=True)
+    # Direct writer, serial driver and per-chunk workers.
+    for extra in ((), _DASK_DIRECT_ARGV):
+        with pytest.raises(ValueError, match=CUSTOM_REFUSAL):
+            eye_writer.run(
+                eye_writer.build_parser().parse_args(
+                    [str(source), "--run-name", "eye_direct", *_DIRECT_ARGV, *extra]
+                )
+            )
+    assert "eye_direct" not in (_open(source).get("analysis/eye_angle_runs") or {})
+    # The opt-in is v7-only and exact-bool.
+    for version in (V5, V6):
+        with pytest.raises(ValueError, match="applies only to"):
+            mod.build_eye_angle_materialization_plan(
+                source,
+                scratch_root=tmp_path / f"scratch_{version}",
+                run_name="eye_other",
+                eye_angle_method_version=version,
+                allow_custom_eye_geometry_pixel_provider=True,
+                **tmv6._MATERIALIZE_ARGS,
+            )
+    with pytest.raises(ValueError, match="exact bool"):
+        _plan(source, tmp_path, allow_custom_eye_geometry_pixel_provider=1)
+
+
+def test_custom_provider_opt_in_admits_and_records_it(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source, pixel_provider=dict(CUSTOM_PROVIDER))
+    # Verified digests: the custom-provider opt-in alone admits it.
+    plan = _plan(source, tmp_path, allow_custom_eye_geometry_pixel_provider=True)
+    contract = plan.source_contracts["ellipse_source"]
+    assert contract["pixels_verified"] is True
+    assert contract["pixel_provider"] == CUSTOM_PROVIDER
+    assert contract["source_authority"]["pixel_provider"] == CUSTOM_PROVIDER
+    assert contract["admission"]["pixel_provider_standard_required"] is False
+    assert contract["admission"]["allow_custom_eye_geometry_pixel_provider"] is True
+    assert contract["admission"]["pixels_verified_required"] is True
+    assert contract["admission"]["allow_unverified_eye_geometry_pixels"] is False
+    payload = plan.to_receipt_payload()
+    assert payload["allow_custom_eye_geometry_pixel_provider"] is True
+    assert "allow_unverified_eye_geometry_pixels" not in payload
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+    # Plan reuse cannot drop or add the opt-in.
+    with pytest.raises(ValueError, match="admitted with --allow-custom-eye-geometry-pixel-provider"):
+        mod.EyeAngleMaterializationPlan.from_json(
+            {k: v for k, v in payload.items() if k != "allow_custom_eye_geometry_pixel_provider"}
+        )
+    with pytest.raises(ValueError, match="not one v7 opt-in"):
+        mod.EyeAngleMaterializationPlan.from_json(
+            {**payload, "allow_custom_eye_geometry_pixel_provider": False}
+        )
+    receipt = mod.build_eye_angle_materialization_admission_receipt(plan)
+    with pytest.raises(ValueError, match="allow_custom_eye_geometry_pixel_provider differs"):
+        mod.materialize_eye_angles(
+            source,
+            scratch_root=tmp_path / "scratch_eye_v7",
+            run_name="eye_v7",
+            apply=True,
+            admission_receipt=receipt,
+            copy_backend="python",
+            check_capacity=False,
+            eye_angle_method_version=V7,
+            eye_geometry_run=GEOMETRY_RUN,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+    # Staged apply (writer argv, per-chunk workers) under the sealed opt-in.
+    assert mod.apply_eye_angle_materialization_plan(
+        receipt, copy_backend="python", check_capacity=False
+    )["status"] == "complete"
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    sealed = attrs["eye_angle_source_contracts"]["ellipse_source"]
+    assert sealed["pixel_provider"] == CUSTOM_PROVIDER
+    assert sealed["admission"]["allow_custom_eye_geometry_pixel_provider"] is True
+    pixels = attrs["eye_angle_algorithm_contract"]["ellipse_input"]["eye_geometry_pixels"]
+    assert pixels["pixel_provider"] == CUSTOM_PROVIDER
+    assert pixels["pixel_provider_standard_required"] is False
+    assert pixels["allow_custom_eye_geometry_pixel_provider"] is True
+    assert pixels["pixels_verified_required"] is True
+    assert pixels == eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs)[
+        "ellipse_input"
+    ]["eye_geometry_pixels"]
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    # The run's algorithm contract cannot claim a different admission.
+    forged = {
+        **attrs,
+        "eye_angle_source_contracts": {
+            **attrs["eye_angle_source_contracts"],
+            "ellipse_source": {
+                **sealed,
+                "admission": {
+                    **sealed["admission"],
+                    "pixel_provider_standard_required": True,
+                    "allow_custom_eye_geometry_pixel_provider": False,
+                },
+            },
+        },
+    }
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(forged) != ()
+    # Staged resolution of the sealed receipt without the opt-in refuses.
+    staged_plan = _plan(
+        source, tmp_path, run_name="eye_staged", allow_custom_eye_geometry_pixel_provider=True
+    )
+    mod.stage_eye_angle_sources(staged_plan, copy_backend="python", check_capacity=False)
+    staged = dict(
+        subject_shape_run="shape_1",
+        keypoint_run="kp_raw_1",
+        staged_input_integrity_receipt=staged_plan.staged_input_integrity_receipt,
+        source_physical_profile=mod.SOURCE_PHYSICAL_PROFILE_RECEIPT_BOUND_STAGED_SUBSET,
+        verify_staged_payload=False,
+        method_version=V7,
+        eye_geometry_run=GEOMETRY_RUN,
+    )
+    with pytest.raises(ValueError, match=CUSTOM_REFUSAL):
+        mod._resolve_source_plan(staged_plan.staged_zarr, **staged)
+    mod._resolve_source_plan(
+        staged_plan.staged_zarr, allow_custom_eye_geometry_pixel_provider=True, **staged
+    )
+    # The direct writer with the opt-in (serial and per-chunk workers) records it too.
+    for name, extra in (("eye_direct", ()), ("eye_direct_dask", _DASK_DIRECT_ARGV)):
+        eye_writer.run(
+            eye_writer.build_parser().parse_args(
+                [str(source), "--run-name", name, *_DIRECT_ARGV, *extra, CUSTOM_PROVIDER_FLAG]
+            )
+        )
+        direct = dict(_open(source)[f"analysis/eye_angle_runs/{name}"].attrs)
+        assert direct["eye_angle_source_contracts"]["ellipse_source"]["admission"] == sealed["admission"]
+        assert direct["eye_angle_source_contracts"]["ellipse_source"]["pixel_provider"] == CUSTOM_PROVIDER
+
+
+def test_custom_provider_with_unverified_pixels_needs_both_opt_ins(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(
+        monkeypatch, source, record_pixel_digest=False, pixel_provider=dict(CUSTOM_PROVIDER)
+    )
+    with pytest.raises(ValueError, match="pixels_unverified_candidate"):
+        _plan(source, tmp_path, allow_custom_eye_geometry_pixel_provider=True)
+    with pytest.raises(ValueError, match=CUSTOM_REFUSAL):
+        _plan(source, tmp_path, allow_unverified_eye_geometry_pixels=True)
+    plan = _plan(
+        source,
+        tmp_path,
+        allow_unverified_eye_geometry_pixels=True,
+        allow_custom_eye_geometry_pixel_provider=True,
+    )
+    admission = plan.source_contracts["ellipse_source"]["admission"]
+    assert admission["allow_unverified_eye_geometry_pixels"] is True
+    assert admission["allow_custom_eye_geometry_pixel_provider"] is True
+    payload = plan.to_receipt_payload()
+    assert payload["allow_unverified_eye_geometry_pixels"] is True
+    assert payload["allow_custom_eye_geometry_pixel_provider"] is True
+    assert mod.EyeAngleMaterializationPlan.from_json(payload) == plan
+
+
+def _strip_pixel_provider(source: Path) -> None:
+    """Rewrite the eye-geometry run as the code before the provider record wrote it."""
+
+    root = _open(source, "a")
+    run = root[GEOMETRY_PATH]
+    identity = dict(run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR])
+    del identity["pixel_provider"]
+    restamp_record(run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, identity)
+    stamp_eye_geometry_run_manifest(run)
+    zarr.consolidate_metadata(str(source))
+
+
+NO_PROVIDER_RECORD = "records no pixel provider: it was written before"
+
+
+def test_eye_geometry_run_without_provider_record_is_refused_by_name(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    plan = _plan(source, tmp_path)
+    old_authority = {
+        k: v
+        for k, v in plan.staged_input_integrity_receipt["eye_geometry_run_authority"].items()
+        if k != "pixel_provider"
+    }
+    _strip_pixel_provider(source)
+    # The run itself (live plan) and both opt-ins together: refused by name.
+    for kwargs in (
+        {},
+        {"allow_custom_eye_geometry_pixel_provider": True, "allow_unverified_eye_geometry_pixels": True},
+    ):
+        with pytest.raises(ValueError, match=NO_PROVIDER_RECORD):
+            _plan(source, tmp_path, **kwargs)
+    with pytest.raises(ValueError, match=NO_PROVIDER_RECORD):
+        eye_writer.run(
+            eye_writer.build_parser().parse_args(
+                [str(source), "--run-name", "eye_direct", *_DIRECT_ARGV]
+            )
+        )
+    # An authority sealed from such a run (resigned, no provider field).
+    with pytest.raises(ValueError, match=NO_PROVIDER_RECORD):
+        egs.validate_live_eye_geometry_run_authority(_open(source), _resign(old_authority))
+    # v7 admission itself names the cause for an authority with no record.
+    with pytest.raises(ValueError, match=NO_PROVIDER_RECORD):
+        eye_writer._admit_v7_ellipse_source(
+            eye_geometry=None,
+            body_frame_supplier={},
+            ellipse_source=dataclasses.make_dataclass("Source", ["source_authority"])(old_authority),
+            row_count=ROWS,
+            allow_custom_eye_geometry_pixel_provider=True,
+        )
+
+
+def test_edited_provider_record_is_refused(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source, pixel_provider=dict(CUSTOM_PROVIDER))
+    root = _open(source, "a")
+    run = root[GEOMETRY_PATH]
+    original = dict(run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR])
+    # Relabelled as the standard provider without resealing: the identity
+    # digest no longer reproduces.
+    run.attrs[EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR] = {
+        **original,
+        "pixel_provider": {"kind": "verified_pixel_reader", "factory": None},
+    }
+    zarr.consolidate_metadata(str(source))
+    with pytest.raises(ValueError, match="scientific_identity_digest_mismatch"):
+        _plan(source, tmp_path)
+    # Resealed outside the closed vocabulary: refused as an invalid record.
+    for forged in (
+        {"kind": "reader", "factory": None},
+        {"kind": "custom", "factory": "not a factory"},
+        {"kind": "verified_pixel_reader", "factory": "m:f"},
+        {"kind": "custom", "factory": "m:f", "decode_backend": "x"},
+    ):
+        restamp_record(run, EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR, {**original, "pixel_provider": forged})
+        stamp_eye_geometry_run_manifest(run)
+        zarr.consolidate_metadata(str(source))
+        with pytest.raises(ValueError, match="pixel_provider_invalid"):
+            _plan(source, tmp_path, allow_custom_eye_geometry_pixel_provider=True)
+
+
+def test_v7_run_without_the_pixel_admission_records_is_refused_by_name(tmp_path, monkeypatch) -> None:
+    source = _materialize_v7(tmp_path, monkeypatch)
+    attrs = dict(_open(source)["analysis/eye_angle_runs/eye_v7"].attrs)
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    contracts = attrs["eye_angle_source_contracts"]
+    ellipse_source = contracts["ellipse_source"]
+
+    def with_source(**changes: Any) -> dict[str, Any]:
+        admission_drop = changes.pop("admission_drop", ())
+        source_drop = changes.pop("source_drop", ())
+        block = {k: v for k, v in ellipse_source.items() if k not in source_drop}
+        block["admission"] = {
+            k: v for k, v in ellipse_source["admission"].items() if k not in admission_drop
+        }
+        return {**attrs, "eye_angle_source_contracts": {**contracts, "ellipse_source": block}}
+
+    # Made before 7411e4a9e: no pixel admission at all.
+    before_pixels = with_source(
+        admission_drop=("pixels_verified_required", "allow_unverified_eye_geometry_pixels"),
+        source_drop=("pixel_provider",),
+    )
+    message = "written before v7 recorded its eye-geometry pixel admission and must be re-made"
+    with pytest.raises(ValueError, match=message):
+        eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(before_pixels)
+    assert any(message in error for error in eye_writer.validate_eye_angle_persisted_contract_manifests(before_pixels))
+    # Made before this change: a pixel admission but no provider admission.
+    before_provider = with_source(
+        admission_drop=("pixel_provider_standard_required", "allow_custom_eye_geometry_pixel_provider"),
+        source_drop=("pixel_provider",),
+    )
+    message = "written before v7 recorded which pixel provider made its eye-geometry run"
+    with pytest.raises(ValueError, match=message):
+        eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(before_provider)
+    with pytest.raises(ValueError, match=message):
+        eye_writer.require_eye_geometry_pixels_admission(before_provider["eye_angle_source_contracts"]["ellipse_source"])
 
 
 def test_incomplete_eye_geometry_run_is_refused(tmp_path, monkeypatch) -> None:

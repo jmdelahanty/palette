@@ -78,7 +78,10 @@ from fisheye.shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE,
     EYE_GEOMETRY_PRE_RELEASE_ELLIPSE_DESCRIPTOR,
+    EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_MESSAGE,
     EYE_GEOMETRY_SUBJECT_SHAPE_SHARED_ELLIPSE_LAYOUT,
+    PIXEL_PROVIDER_KIND_VERIFIED_READER,
+    build_pixel_provider_record,
     pre_release_descriptor_refusal,
     validate_eye_geometry_run_authority,
 )
@@ -267,6 +270,13 @@ EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS = frozenset(
 # recorded in eye_angle_source_contracts.ellipse_source.admission and in the
 # algorithm contract's ellipse_input.eye_geometry_pixels.
 EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG = "--allow-unverified-eye-geometry-pixels"
+# v7 refuses an eye-geometry run whose pixels came from a custom pixel provider
+# (sealed ``pixel_provider.kind`` other than ``verified_pixel_reader``) unless
+# this explicit opt-in is given: the digest comparison covers a custom
+# provider's pixels only, never its in-frame map.  Independent of the
+# unverified-pixels opt-in; recorded beside it in ellipse_source.admission and
+# in ellipse_input.eye_geometry_pixels.
+EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG = "--allow-custom-eye-geometry-pixel-provider"
 EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_ID = "palette.eye_angle_ellipse_source"
 EYE_ANGLE_V7_ELLIPSE_SOURCE_SCHEMA_VERSION = 1
 # Flat ``source_geometry_kind`` of a v7 run: its ellipses come from an
@@ -1455,17 +1465,56 @@ def _v7_eye_geometry_pixels_record(ellipse_source_contract: Any) -> Dict[str, ob
         if isinstance(ellipse_source_contract, Mapping)
         else None
     )
+    if not isinstance(admission, Mapping) or (
+        "pixels_verified_required" not in admission
+        and "allow_unverified_eye_geometry_pixels" not in admission
+    ):
+        # A v7 run made before the pixel-admission record existed.
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source records no eye-geometry "
+            "pixel admission: the run was written before v7 recorded its "
+            "eye-geometry pixel admission and must be re-made with the current code."
+        )
     if (
-        not isinstance(admission, Mapping)
-        or type(ellipse_source_contract.get("pixels_verified")) is not bool
+        type(ellipse_source_contract.get("pixels_verified")) is not bool
         or type(admission.get("pixels_verified_required")) is not bool
         or type(admission.get("allow_unverified_eye_geometry_pixels")) is not bool
         or admission["pixels_verified_required"]
         == admission["allow_unverified_eye_geometry_pixels"]
     ):
         raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source records an invalid "
+            "eye-geometry pixel admission."
+        )
+    provider = ellipse_source_contract.get("pixel_provider")
+    if not isinstance(provider, Mapping) or (
+        "pixel_provider_standard_required" not in admission
+        and "allow_custom_eye_geometry_pixel_provider" not in admission
+    ):
+        # A v7 run made before the pixel-provider admission existed.
+        raise ValueError(
             f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source records no eye-geometry "
-            "pixel admission."
+            "pixel provider admission: the run was written before v7 recorded which "
+            "pixel provider made its eye-geometry run and must be re-made with the "
+            "current code."
+        )
+    try:
+        provider = build_pixel_provider_record(provider.get("kind"), provider.get("factory"))
+    except ValueError as exc:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source records an invalid pixel "
+            f"provider: {exc}"
+        ) from exc
+    if (
+        dict(ellipse_source_contract["pixel_provider"]) != provider
+        or type(admission.get("pixel_provider_standard_required")) is not bool
+        or type(admission.get("allow_custom_eye_geometry_pixel_provider")) is not bool
+        or admission["pixel_provider_standard_required"]
+        == admission["allow_custom_eye_geometry_pixel_provider"]
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source records an invalid "
+            "eye-geometry pixel provider admission."
         )
     return {
         "pixels_verified": ellipse_source_contract["pixels_verified"],
@@ -1478,6 +1527,16 @@ def _v7_eye_geometry_pixels_record(ellipse_source_contract: Any) -> Dict[str, ob
             "an eye-geometry run whose crop pixels were not verified against the "
             "digest mask inference recorded is refused unless "
             f"{EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG} is given"
+        ),
+        "pixel_provider": provider,
+        "pixel_provider_standard_required": admission["pixel_provider_standard_required"],
+        "allow_custom_eye_geometry_pixel_provider": admission[
+            "allow_custom_eye_geometry_pixel_provider"
+        ],
+        "pixel_provider_rule": (
+            "an eye-geometry run whose pixels came from a custom pixel provider (not "
+            "the verified pixel reader the producer builds itself) is refused unless "
+            f"{EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG} is given"
         ),
     }
 
@@ -2906,6 +2965,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG,
+        dest="allow_custom_eye_geometry_pixel_provider",
+        action="store_true",
+        help=(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} only: admit an eye-geometry run whose pixels "
+            "came from a custom pixel provider (--pixel-provider), not the verified "
+            "pixel reader. Refused by default; the opt-in and the run's recorded "
+            "provider are recorded in ellipse_source.admission and the algorithm "
+            "contract. Independent of --allow-unverified-eye-geometry-pixels."
+        ),
+    )
+    parser.add_argument(
         "--chunk-size",
         type=int,
         default=8192,
@@ -4161,12 +4232,16 @@ def _admit_v7_ellipse_source(
     ellipse_source: Any,
     row_count: int,
     allow_unverified_eye_geometry_pixels: bool = False,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> dict[str, Any]:
     """Admit one eye-geometry run as the v7 ellipse source, or refuse.
 
     A run whose pixels were not verified (``pixels_unverified_candidate``) is
-    refused unless ``allow_unverified_eye_geometry_pixels``; the observed
-    status and the admission are recorded in the returned contract.
+    refused unless ``allow_unverified_eye_geometry_pixels``; a run whose
+    sealed pixel provider is not the verified pixel reader is refused unless
+    ``allow_custom_eye_geometry_pixel_provider`` (independent opt-ins).  The
+    observed status, provider and admission are recorded in the returned
+    contract.
 
     The subject-shape side (body frame and row source) and the eye-geometry
     run must derive from the same refined subject-mask run and the same rows:
@@ -4228,6 +4303,38 @@ def _admit_v7_ellipse_source(
             "were not verified against the digest mask inference recorded). Re-make it "
             "from verified pixels, or pass "
             f"{EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG} (recorded in the run's "
+            "ellipse_source and algorithm contracts)."
+        )
+
+    # The standard (verified-reader) provider is required unless the explicit
+    # opt-in is given; independent of the pixel-verification opt-in.
+    if type(allow_custom_eye_geometry_pixel_provider) is not bool:
+        raise ValueError("allow_custom_eye_geometry_pixel_provider must be an exact bool.")
+    sealed_provider = authority.get("pixel_provider")
+    if not isinstance(sealed_provider, Mapping):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: "
+            f"{EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_MESSAGE}."
+        )
+    try:
+        pixel_provider = build_pixel_provider_record(
+            sealed_provider.get("kind"), sealed_provider.get("factory")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: its pixel provider "
+            f"record is invalid: {exc}"
+        ) from exc
+    if (
+        pixel_provider["kind"] != PIXEL_PROVIDER_KIND_VERIFIED_READER
+        and not allow_custom_eye_geometry_pixel_provider
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses {run_ref}: its pixels came from a "
+            f"custom pixel provider ({pixel_provider['factory']!r}), not the verified "
+            "pixel reader; the digest check covers such a provider's pixels but not "
+            "its in-frame map. Re-make it with the verified pixel reader, or pass "
+            f"{EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG} (recorded in the run's "
             "ellipse_source and algorithm contracts)."
         )
 
@@ -4364,6 +4471,7 @@ def _admit_v7_ellipse_source(
             "recipe_sha256": recipe["recipe_sha256"],
             "pixels_verified": bool(authority["pixels_verified"]),
             "candidate_status": authority["candidate_status"],
+            "pixel_provider": pixel_provider,
             "selector_eligible": False,
             "producer": producer,
             "ellipse_descriptor": authority["ellipse_descriptor"],
@@ -4399,6 +4507,10 @@ def _admit_v7_ellipse_source(
                 "row_count": int(row_count),
                 "pixels_verified_required": not allow_unverified_eye_geometry_pixels,
                 "allow_unverified_eye_geometry_pixels": allow_unverified_eye_geometry_pixels,
+                "pixel_provider_standard_required": not allow_custom_eye_geometry_pixel_provider,
+                "allow_custom_eye_geometry_pixel_provider": (
+                    allow_custom_eye_geometry_pixel_provider
+                ),
             },
             "components": components,
         }
@@ -4444,18 +4556,41 @@ def require_eye_geometry_pixels_admission(
     ellipse_source_contract: Any,
     *,
     allow_unverified_eye_geometry_pixels: bool = False,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> None:
     """Require a sealed v7 ellipse source to record exactly this pixel admission.
 
-    The contract records the observed ``pixels_verified`` and the admission
-    (``pixels_verified_required`` / ``allow_unverified_eye_geometry_pixels``)
-    it was admitted under.  A caller replaying it (plan reuse) must name the
-    same opt-in, and an unverified run is never accepted without it.
+    The contract records the observed ``pixels_verified`` and pixel provider
+    and the admission (``pixels_verified_required`` /
+    ``allow_unverified_eye_geometry_pixels``, ``pixel_provider_standard_required``
+    / ``allow_custom_eye_geometry_pixel_provider``) it was admitted under.  A
+    caller replaying it (plan reuse) must name the same opt-ins, and an
+    unverified or custom-provider run is never accepted without its opt-in.
     """
 
     if type(allow_unverified_eye_geometry_pixels) is not bool:
         raise ValueError("allow_unverified_eye_geometry_pixels must be an exact bool.")
+    if type(allow_custom_eye_geometry_pixel_provider) is not bool:
+        raise ValueError("allow_custom_eye_geometry_pixel_provider must be an exact bool.")
     record = _v7_eye_geometry_pixels_record(ellipse_source_contract)
+    if record["allow_custom_eye_geometry_pixel_provider"] != allow_custom_eye_geometry_pixel_provider:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source was admitted "
+            + (
+                f"with {EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG}"
+                if record["allow_custom_eye_geometry_pixel_provider"]
+                else f"without {EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG}"
+            )
+            + "; the request differs."
+        )
+    if (
+        record["pixel_provider"]["kind"] != PIXEL_PROVIDER_KIND_VERIFIED_READER
+        and not allow_custom_eye_geometry_pixel_provider
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} refuses a custom-pixel-provider eye-geometry "
+            f"run without {EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG}."
+        )
     if record["allow_unverified_eye_geometry_pixels"] != allow_unverified_eye_geometry_pixels:
         raise ValueError(
             f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse source was admitted "
@@ -4490,6 +4625,7 @@ def _resolve_eye_angle_inputs(
     eye_geometry_run: Optional[str] = None,
     _staged_eye_geometry_run_authority: Optional[Mapping[str, Any]] = None,
     allow_unverified_eye_geometry_pixels: bool = False,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> EyeAngleInputContext:
     method_version = _require_eye_angle_method_version(method_version)
     if type(allow_unverified_eye_geometry_pixels) is not bool:
@@ -4497,6 +4633,13 @@ def _resolve_eye_angle_inputs(
     if allow_unverified_eye_geometry_pixels and method_version != EYE_ANGLE_METHOD_VERSION_V7:
         raise ValueError(
             f"{EYE_ANGLE_V7_ALLOW_UNVERIFIED_PIXELS_FLAG} applies only to "
+            f"{EYE_ANGLE_METHOD_VERSION_V7}."
+        )
+    if type(allow_custom_eye_geometry_pixel_provider) is not bool:
+        raise ValueError("allow_custom_eye_geometry_pixel_provider must be an exact bool.")
+    if allow_custom_eye_geometry_pixel_provider and method_version != EYE_ANGLE_METHOD_VERSION_V7:
+        raise ValueError(
+            f"{EYE_ANGLE_V7_ALLOW_CUSTOM_PIXEL_PROVIDER_FLAG} applies only to "
             f"{EYE_ANGLE_METHOD_VERSION_V7}."
         )
     if method_version == EYE_ANGLE_METHOD_VERSION_V7:
@@ -4665,6 +4808,7 @@ def _resolve_eye_angle_inputs(
             ellipse_source=ellipse_source,
             row_count=row_count,
             allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
+            allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
         )
     return EyeAngleInputContext(
         eye_geometry=eye_geometry,
@@ -6692,6 +6836,7 @@ def _process_and_write_eye_angle_chunk(
     method_version: str = EYE_ANGLE_METHOD_VERSION_V5,
     eye_geometry_run: Optional[str] = None,
     allow_unverified_eye_geometry_pixels: bool = False,
+    allow_custom_eye_geometry_pixel_provider: bool = False,
 ) -> dict[str, object]:
     staged_eye_geometry_run_authority = (
         _staged_eye_geometry_run_authority_from_input_receipt(
@@ -6728,6 +6873,7 @@ def _process_and_write_eye_angle_chunk(
         eye_geometry_run=eye_geometry_run,
         _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
         allow_unverified_eye_geometry_pixels=allow_unverified_eye_geometry_pixels,
+        allow_custom_eye_geometry_pixel_provider=allow_custom_eye_geometry_pixel_provider,
     )
     staged_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -6859,6 +7005,9 @@ def run(
     allow_unverified_pixels = bool(
         getattr(args, "allow_unverified_eye_geometry_pixels", False)
     )
+    allow_custom_pixel_provider = bool(
+        getattr(args, "allow_custom_eye_geometry_pixel_provider", False)
+    )
     context = _resolve_eye_angle_inputs(
         root,
         subject_shape_run=args.subject_shape_run,
@@ -6876,6 +7025,7 @@ def run(
         eye_geometry_run=eye_geometry_run,
         _staged_eye_geometry_run_authority=staged_eye_geometry_run_authority,
         allow_unverified_eye_geometry_pixels=allow_unverified_pixels,
+        allow_custom_eye_geometry_pixel_provider=allow_custom_pixel_provider,
     )
     staged_input_integrity_receipt = (
         _validate_staged_eye_angle_input_integrity_receipt(
@@ -7186,6 +7336,9 @@ def run(
                     {
                         "eye_geometry_run": context.ellipse_source.run_name,
                         "allow_unverified_eye_geometry_pixels": allow_unverified_pixels,
+                        "allow_custom_eye_geometry_pixel_provider": (
+                            allow_custom_pixel_provider
+                        ),
                     }
                     if method_version == EYE_ANGLE_METHOD_VERSION_V7
                     else {}
@@ -8311,6 +8464,7 @@ def run(
             else None
         ),
         allow_unverified_eye_geometry_pixels=allow_unverified_pixels,
+        allow_custom_eye_geometry_pixel_provider=allow_custom_pixel_provider,
     )
     if staged_input_integrity_receipt is not None:
         verified_staged_receipt = (

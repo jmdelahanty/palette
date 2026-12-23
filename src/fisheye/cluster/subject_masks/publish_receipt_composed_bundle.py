@@ -21,6 +21,10 @@ from uuid import uuid4
 
 import zarr
 
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    selected_subject_mask_quality_recipe_name,
+    subject_mask_quality_recipe_names,
+)
 from fisheye.cluster.subject_masks.publish_recording_bundle import (
     publish_recording_subject_mask_bundle,
 )
@@ -259,9 +263,17 @@ def publish_receipt_composed_bundle(
     package_extract_workers: int = DEFAULT_PACKAGE_EXTRACT_WORKERS,
     copy_backend: str = "python",
     allow_signed_hybrid_crop_rebase: bool = False,
+    quality_recipe: str | None = None,
 ) -> dict[str, object]:
-    """Stage exact worker views and invoke the fail-closed composable publisher."""
+    """Stage exact worker views and invoke the fail-closed composable publisher.
 
+    ``quality_recipe`` is the opt-in quality recipe the clip packages' quality
+    partitions were made with; ``None`` keeps the default recipe and the
+    exact existing publisher call.
+    """
+
+    # Naming the default recipe is the same as omitting it.
+    quality_recipe = selected_subject_mask_quality_recipe_name(quality_recipe)
     if not raw_draft_runs or len(raw_draft_runs) != len(refined_package_paths):
         raise ValueError("Raw runs and refined clip packages must have 1:1 coverage.")
     if type(package_extract_workers) is not int or package_extract_workers <= 0:
@@ -334,6 +346,12 @@ def publish_receipt_composed_bundle(
                 expected_work_units=list(extracted.work_units),
                 activate=False,
                 copy_backend=copy_backend,
+                # Passed only when selected so the default call is unchanged.
+                **(
+                    {"quality_recipe": quality_recipe}
+                    if quality_recipe is not None
+                    else {}
+                ),
             )
     finally:
         with telemetry.phase("staging_cleanup"):
@@ -394,6 +412,15 @@ def _parser() -> argparse.ArgumentParser:
             "candidate published from that provider."
         ),
     )
+    parser.add_argument(
+        "--quality-recipe",
+        choices=subject_mask_quality_recipe_names(),
+        default=None,
+        help=(
+            "Opt-in subject-mask quality recipe the clip packages were made "
+            "with. Omit for the default recipe."
+        ),
+    )
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -417,6 +444,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         package_extract_workers=int(args.package_extract_workers),
         copy_backend=args.copy_backend,
         allow_signed_hybrid_crop_rebase=bool(args.allow_signed_hybrid_crop_rebase),
+        **(
+            {"quality_recipe": args.quality_recipe}
+            if args.quality_recipe is not None
+            else {}
+        ),
     )
     print(
         json.dumps(json_ready(result), indent=None if args.json else 2, sort_keys=True)

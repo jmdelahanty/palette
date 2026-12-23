@@ -100,6 +100,7 @@ from tests.unit.fisheye.eye_geometry_synthetic_frames import SyntheticLumaFrameR
 from tests.unit.fisheye.eye_geometry_run_fixture import (
     PRE_RELEASE_ELLIPSE_DESCRIPTOR,
     pre_release_descriptor_writer,
+    restamp_record,
 )
 from tests.unit.fisheye.test_eye_geometry_pixel_source import (
     CROP,
@@ -467,6 +468,8 @@ def _produce(source: Path, output_root: Any, source_root: Any, **reader_options:
             resolved,
             output_root=output_root,
             pixel_provider=provider,
+            # The test builds the verified pixel reader itself, as apply does.
+            pixel_provider_record=contract.build_pixel_provider_record("verified_pixel_reader"),
             recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
             run_name=RUN_NAME,
             compute_rows=4,
@@ -593,6 +596,7 @@ def test_verified_pixels_through_producer_import_and_v7(tmp_path: Path, monkeypa
         }
     ]
     assert pixel_source["crop_run_reference"]["run_id"] == CROP
+    assert dict(run.attrs)["eye_geometry_scientific_identity"]["pixel_provider"] == STANDARD_PROVIDER
     # The supplemental cache's payload SHA-256 was recorded and verified.
     params = dict(run.attrs)["run_provenance"]["params"]
     assert [item["status"] for item in params["pixel_cache_payload_authentication"]] == [
@@ -657,6 +661,9 @@ def test_verified_pixels_through_producer_import_and_v7(tmp_path: Path, monkeypa
     assert ellipse_source["selector_eligible"] is False
     assert ellipse_source["producer"]["producing_commit"] == PRODUCING_COMMIT
     assert ellipse_source["producer"]["producing_commit_dirty"] is False
+    assert ellipse_source["pixel_provider"] == STANDARD_PROVIDER
+    assert ellipse_source["admission"]["pixel_provider_standard_required"] is True
+    assert ellipse_source["admission"]["allow_custom_eye_geometry_pixel_provider"] is False
     assert [c["ellipse_source_contract"]["ellipse_recipe_sha256"] for c in ellipse_source["components"]] == [
         RECIPE.digest,
         RECIPE.digest,
@@ -975,6 +982,169 @@ def test_verify_pixels_serves_every_row_and_writes_only_its_report(tmp_path: Pat
     assert result["scopes"][0]["matches"] is False
     assert "EyeGeometryPixelDigestMismatchError" in result["scopes"][0]["error"]
     assert producer.main(["verify-pixels", str(source), "--subject-mask-bundle-id", "b", "--json"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Which pixel provider made the run: recorded by apply, enforced by v7
+# ---------------------------------------------------------------------------
+
+STANDARD_PROVIDER = {"kind": "verified_pixel_reader", "factory": None}
+
+
+def custom_e2e_provider_factory(context: EyeGeometryPixelSourceContext) -> Any:
+    """A ``--pixel-provider`` factory that returns the verified reader: its
+    digests match, yet the run records a custom provider (what apply was handed)."""
+
+    return eye_geometry_pixel_reader_provider_factory(
+        acquisition_crop_reader_factory=SyntheticLumaFrameReader, max_block_rows=3
+    )(context)
+
+
+CUSTOM_SPEC = f"{__name__}:custom_e2e_provider_factory"
+
+
+def _patch_producer_resolution(monkeypatch, source: Path) -> None:
+    resolved = _resolved(zarr.open_group(str(source), mode="r", use_consolidated=False), source)
+    monkeypatch.setattr(
+        producer,
+        "resolve_eye_geometry_producer_source",
+        lambda source_root, **_kwargs: producer.ResolvedEyeGeometrySource(
+            **{**resolved.__dict__, "source_root": source_root}
+        ),
+    )
+
+
+def _cli_apply(source: Path, output: Path, *extra: str) -> int:
+    return producer.main(
+        [
+            "apply", str(source), "--subject-mask-bundle-id", "b", "--run-name", RUN_NAME,
+            "--recipe-id", DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID, "--output-zarr", str(output),
+            "--compute-rows", "4", "--json", *extra,
+        ]
+    )
+
+
+def test_cli_apply_records_the_standard_provider_and_v7_admits_it_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    _patch_producer_resolution(monkeypatch, source)
+    output = tmp_path / "standard.zarr"
+    assert _cli_apply(source, output) == 0
+    identity = dict(zarr.open_group(str(output), mode="r")[eye_geometry_run_path(RUN_NAME)].attrs)[
+        "eye_geometry_scientific_identity"
+    ]
+    assert identity["pixel_provider"] == STANDARD_PROVIDER
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+    assert _import(source, output)["pixel_provider"] == STANDARD_PROVIDER
+    plan = _plan_v7(source, tmp_path)
+    contract_block = plan.source_contracts["ellipse_source"]
+    assert contract_block["pixel_provider"] == STANDARD_PROVIDER
+    assert contract_block["admission"]["allow_custom_eye_geometry_pixel_provider"] is False
+
+
+def test_custom_provider_run_with_matching_digests_is_refused_by_v7_unless_allowed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    _patch_producer_resolution(monkeypatch, source)
+    output = tmp_path / "custom.zarr"
+    assert _cli_apply(source, output, "--pixel-provider", CUSTOM_SPEC) == 0
+    run = zarr.open_group(str(output), mode="r")[eye_geometry_run_path(RUN_NAME)]
+    identity = dict(run.attrs)["eye_geometry_scientific_identity"]
+    # The digests match (the factory returns the verified reader) ...
+    assert identity["pixel_source"]["pixels_verified"] is True
+    assert dict(run.attrs)["eye_geometry_candidate_status"] == "pixels_verified_candidate"
+    # ... but the run records what apply was handed.
+    assert identity["pixel_provider"] == {"kind": "custom", "factory": CUSTOM_SPEC}
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+    imported = _import(source, output)
+    assert imported["pixel_provider"] == {"kind": "custom", "factory": CUSTOM_SPEC}
+    with pytest.raises(ValueError, match=r"custom pixel provider .*--allow-custom-eye-geometry-pixel-provider"):
+        _plan_v7(source, tmp_path)
+    result = _apply_v7(source, tmp_path, allow_custom_eye_geometry_pixel_provider=True)
+    assert result["status"] == "complete"
+    v7_run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    attrs = dict(v7_run.attrs)
+    ellipse_source = attrs["eye_angle_source_contracts"]["ellipse_source"]
+    assert ellipse_source["pixel_provider"] == {"kind": "custom", "factory": CUSTOM_SPEC}
+    assert ellipse_source["admission"]["allow_custom_eye_geometry_pixel_provider"] is True
+    assert ellipse_source["admission"]["allow_unverified_eye_geometry_pixels"] is False
+    pixels = attrs["eye_angle_algorithm_contract"]["ellipse_input"]["eye_geometry_pixels"]
+    assert pixels["allow_custom_eye_geometry_pixel_provider"] is True
+    assert tv7.eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    assert v7_run.attrs["stage_selector_eligible"] is False
+    # The imported eye-geometry run still validates.
+    assert validate_eye_geometry_run(zarr.open_group(str(source), mode="r"), RUN_NAME) == ()
+
+
+NO_PROVIDER = "records no pixel provider: it was written before"
+
+
+def test_run_without_or_with_an_edited_provider_record_is_refused_at_validate_and_import(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    _produce(source, out_root, source_root)
+    run = out_root[eye_geometry_run_path(RUN_NAME)]
+    original = dict(dict(run.attrs)["eye_geometry_scientific_identity"])
+    before = _archive_state(source)
+
+    # Removed (as the code before the record wrote it), identity and manifest resealed.
+    restamp_record(
+        run,
+        "eye_geometry_scientific_identity",
+        {k: v for k, v in original.items() if k != "pixel_provider"},
+    )
+    contract.stamp_eye_geometry_run_manifest(run)
+    issues = producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME)
+    assert [issue.code for issue in issues] == [contract.EYE_GEOMETRY_NO_PIXEL_PROVIDER_RECORD_ISSUE]
+    assert NO_PROVIDER in issues[0].message and "must be re-made" in issues[0].message
+    capsys.readouterr()
+    assert producer.main(["validate", str(source), "--run-name", RUN_NAME, "--output-zarr", str(output), "--json"]) == 1
+    assert NO_PROVIDER in capsys.readouterr().out
+    for call in (
+        lambda: producer.plan_eye_geometry_run_import(source, standalone_zarr_path=output, run_name=RUN_NAME),
+        lambda: _import(source, output),
+    ):
+        with pytest.raises(producer.EyeGeometryImportError, match=NO_PROVIDER):
+            call()
+
+    # Edited outside the closed vocabulary, resealed.
+    restamp_record(
+        run,
+        "eye_geometry_scientific_identity",
+        {**original, "pixel_provider": {"kind": "verified_pixel_reader_v2", "factory": None}},
+    )
+    contract.stamp_eye_geometry_run_manifest(run)
+    assert "pixel_provider_invalid" in {
+        issue.code for issue in producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME)
+    }
+    with pytest.raises(producer.EyeGeometryImportError, match="pixel_provider_invalid"):
+        _import(source, output)
+    # Edited (standard relabelled custom) without resealing: the digest fails.
+    run.attrs["eye_geometry_scientific_identity"] = {
+        **original,
+        "pixel_provider": {"kind": "custom", "factory": CUSTOM_SPEC},
+    }
+    assert "scientific_identity_digest_mismatch" in {
+        issue.code for issue in producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME)
+    }
+    assert _archive_state(source) == before
+
+    # Restored exactly: valid again and importable.
+    restamp_record(run, "eye_geometry_scientific_identity", original)
+    contract.stamp_eye_geometry_run_manifest(run)
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+    assert _import(source, output)["status"] == "imported"
 
 
 # ---------------------------------------------------------------------------
