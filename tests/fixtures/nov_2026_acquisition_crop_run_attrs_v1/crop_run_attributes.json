@@ -1,0 +1,2610 @@
+{
+ "acquisition_crop_meta_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/Cam2010093_crop_meta.csv",
+ "acquisition_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+ "acquisition_crop_shape": [
+  384,
+  384
+ ],
+ "acquisition_crop_summary_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_crop_recorder/Cam2010093_crop_external_summary.json",
+ "acquisition_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+ "acquisition_crop_video_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_crop_recorder/Cam2010093_crop_external.mp4",
+ "acquisition_crop_video_stat": {
+  "mtime_ns": 1793917844836953124,
+  "size_bytes": 17026178304,
+  "strategy": "stat_v1"
+ },
+ "acquisition_encoder_contract": {
+  "container_color_range": "pc",
+  "encode_dropped": 0,
+  "encoder": {
+   "codec": "hevc",
+   "output_height": 384,
+   "output_width": 384,
+   "profile_name": "external_crop_hevc_lossless_gop1",
+   "qp": 0,
+   "rate_control_strategy": "lossless",
+   "requested_gop_length": 25,
+   "resize_enabled": false,
+   "resolved_gop_length": 1,
+   "source_format": "mono8",
+   "tuning": "lossless"
+  },
+  "frames_encoded": 182099,
+  "schema_id": "palette.orange_acquisition_crop_encoder_binding",
+  "schema_version": 1,
+  "source_pixel_contract": {
+   "dtype": "uint8",
+   "height": 384,
+   "id": "orange.crop.mono8.v1",
+   "memory_layout": "HxW",
+   "pixel_format": "mono8",
+   "value_range": "0_255",
+   "width": 384
+  }
+ },
+ "artifact_class": "sampled_training_materialized_crops",
+ "atomic_publication_owner_uuid": "b7b6c4b7-cd94-459a-9878-bbe23cd4ccee",
+ "cluster_output_staging": {
+  "acquisition_crop_meta_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/Cam2010093_crop_meta.csv",
+  "acquisition_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+  "acquisition_crop_summary_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_crop_recorder/Cam2010093_crop_external_summary.json",
+  "acquisition_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+  "acquisition_crop_video_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_crop_recorder/Cam2010093_crop_external.mp4",
+  "allow_full_frame_fallback": true,
+  "copy_duration_seconds": 4.438648039475083,
+  "failed_public_child_policy": "retain_owner_bound_selector_ineligible_tombstone",
+  "final_validation": {
+   "binding_digest": "1aa087495e84dc81f86c589d7de740329dc7ead8323ffb1ac09beb14e84e6ca5",
+   "roi_shape": [
+    384,
+    384
+   ],
+   "row_count": 200,
+   "valid": true
+  },
+  "hidden_temporary_policy": "same_parent_hidden_sibling_then_os_replace",
+  "host": "h08u06.int.janelia.org",
+  "local_validation": {
+   "binding_digest": "1aa087495e84dc81f86c589d7de740329dc7ead8323ffb1ac09beb14e84e6ca5",
+   "roi_shape": [
+    384,
+    384
+   ],
+   "row_count": 200,
+   "valid": true
+  },
+  "lsb_jobid": "156958434",
+  "materialization_provider": "sampled_acquisition_crop_video_hybrid",
+  "parent_attrs_after": {
+   "/": {
+    "acquisition_frame_clock_available": true,
+    "acquisition_frame_clock_camera_id": "2010093",
+    "acquisition_frame_clock_ref": "analysis/acquisition_frame_clock_runs/acquisition_frame_clock_87d89478ff7abc9c",
+    "acquisition_frame_clock_row_count": 182099,
+    "acquisition_frame_clock_sha256": "87d89478ff7abc9c97160f9fb2bc27a1639d59944f6bf1c7ea8f6a962a73d917",
+    "acquisition_frame_clock_status": "complete",
+    "arena_id": "arena_1",
+    "artifact_schema_id": "orange_transfer_parent_v1",
+    "behavior_mode": "free",
+    "camera_id": "2010093",
+    "canvas_name": "shadow",
+    "created_at_utc": "2026-12-21T04:38:57.513989+00:00",
+    "import_profile": "sampled_training_pynvvc_luma",
+    "import_profile_schema_id": "palette.import_profile_contract.v1",
+    "protocol_name_from_definition": "solid_black_30min",
+    "recording_id": "source_recording_395e43debbaf789c5132ff4ceb2ab2737eec6724ceff304068064d73c99e5437",
+    "recording_manifest_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/recording_manifest.json",
+    "recording_name": "2026_11_05_17_00_17_Cam2010093",
+    "recording_type": "behavior",
+    "registry_activation": "deferred",
+    "rig_id": "omnifin0",
+    "sampled_training_base_publication": {
+     "created_at_utc": "2026-12-21T04:53:47.149746+00:00",
+     "metadata_mode": "direct_mutable",
+     "policy": "node_local_build_checked_copy_hidden_sibling_rename_v1",
+     "publication_status": "complete",
+     "registry_activation": "deferred",
+     "run_provenance": {
+      "code_identity_source": "git",
+      "command": "fisheye.training.training_base_publication",
+      "config_hash": "00ccea2401de1b0482a707416cf01d818d80eecf9f3d97530197d6dad9c1c5dc",
+      "fisheye_version": "0.1.0",
+      "git_dirty": false,
+      "git_root": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929",
+      "git_sha": "90384929ebbe1534f4187ed10d5b77456b3409b4",
+      "git_short_sha": "90384929e",
+      "input_artifacts": [
+       {
+        "path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_recorder/Cam2010093_external.mp4",
+        "role": "source_video"
+       },
+       {
+        "path": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929/configs/fisheye/import_batman_training_canary.yaml",
+        "role": "import_config",
+        "sha256": "b8782ab8d60f0805e644246ce59c9ef59b22d9da8a77a9ec5beb6795d0c8f49a"
+       },
+       {
+        "path": "/groups/johnson/johnsonlab/jeremy/operations/training_store_nov_20261220_v1/frame_lists/2026_11_05_17_00_17_Cam2010093.frames.json",
+        "role": "frame_list",
+        "sha256": "82e4487250748721cd224bffd685a746df565d87b6ed94a5fec2e76e08e1c3f2"
+       }
+      ],
+      "input_run_ids": {},
+      "params": {
+       "config_path": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929/configs/fisheye/import_batman_training_canary.yaml",
+       "downsample_transform": {
+        "interpolation": "area",
+        "mode": "aspect_preserving_letterbox",
+        "padding_tblr": [
+         0,
+         0,
+         0,
+         0
+        ],
+        "padding_value_uint8": 0,
+        "resized_shape_hw": [
+         640,
+         640
+        ],
+        "schema_id": "palette.sampled_training_downsample_transform.v1",
+        "source_shape_hw": [
+         4512,
+         4512
+        ],
+        "stored_shape_hw": [
+         640,
+         640
+        ]
+       },
+       "downsampled_chunks": [
+        1,
+        640,
+        640
+       ],
+       "frame_list_selection": {
+        "counts": {
+         "accepted_segments": 9,
+         "candidate_rows": 178049,
+         "jump_steps": 152,
+         "moving_candidate_rows": 21886,
+         "moving_selected": 140,
+         "rows": 182099,
+         "rows_in_accepted_segments": 178337,
+         "rows_with_usable_detection": 182079,
+         "segments": 172,
+         "still_candidate_rows": 156163,
+         "still_selected": 60
+        },
+        "frame_motion_class": [
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving"
+        ],
+        "frame_motion_score_px": [
+         102.117,
+         72.266,
+         5.576,
+         27.357,
+         53.3,
+         51.706,
+         32.232,
+         41.89,
+         22.765,
+         0.881,
+         33.542,
+         14.588,
+         30.692,
+         56.481,
+         85.96,
+         56.928,
+         17.632,
+         59.931,
+         50.511,
+         2.496,
+         30.992,
+         62.876,
+         75.323,
+         73.8,
+         28.686,
+         74.495,
+         36.254,
+         23.404,
+         50.684,
+         87.31,
+         5.733,
+         31.494,
+         23.264,
+         15.916,
+         22.657,
+         52.059,
+         190.071,
+         63.19,
+         48.553,
+         75.573,
+         76.606,
+         14.401,
+         18.066,
+         36.165,
+         3.178,
+         26.851,
+         29.965,
+         81.081,
+         34.323,
+         34.543,
+         21.307,
+         2.506,
+         112.824,
+         39.714,
+         12.236,
+         14.48,
+         50.829,
+         1.411,
+         67.99,
+         49.353,
+         12.342,
+         50.235,
+         15.382,
+         21.891,
+         12.467,
+         17.444,
+         63.673,
+         5.251,
+         63.945,
+         50.418,
+         21.828,
+         13.746,
+         64.8,
+         55.121,
+         35.837,
+         28.223,
+         3.184,
+         50.843,
+         39.415,
+         17.487,
+         4.41,
+         25.782,
+         52.94,
+         24.489,
+         71.405,
+         78.787,
+         26.766,
+         17.735,
+         71.048,
+         13.105,
+         14.979,
+         28.251,
+         11.989,
+         116.45,
+         15.009,
+         16.833,
+         22.03,
+         17.379,
+         16.311,
+         46.876,
+         45.314,
+         41.496,
+         30.58,
+         27.007,
+         8.81,
+         67.36,
+         25.3,
+         12.113,
+         26.057,
+         12.153,
+         12.384,
+         23.677,
+         16.461,
+         8.866,
+         41.144,
+         64.764,
+         7.55,
+         15.741,
+         73.233,
+         34.29,
+         3.175,
+         12.621,
+         35.944,
+         52.699,
+         31.155,
+         73.573,
+         13.768,
+         22.488,
+         13.458,
+         21.752,
+         42.37,
+         7.879,
+         25.561,
+         0.881,
+         12.482,
+         79.894,
+         75.795,
+         51.601,
+         10.25,
+         12.462,
+         14.671,
+         1.822,
+         0.887,
+         1.817,
+         4.151,
+         1.816,
+         0.0,
+         4.678,
+         2.494,
+         0.441,
+         2.819,
+         1.816,
+         0.0,
+         1.767,
+         1.762,
+         2.201,
+         93.411,
+         37.19,
+         16.834,
+         1.758,
+         3.633,
+         0.0,
+         0.0,
+         578.101,
+         21.018,
+         56.256,
+         50.36,
+         23.287,
+         12.195,
+         38.518,
+         6.888,
+         24.93,
+         12.466,
+         1.757,
+         2.65,
+         2.494,
+         1.318,
+         2.197,
+         1.816,
+         1.319,
+         1.762,
+         0.0,
+         14.093,
+         2.207,
+         0.006,
+         0.439,
+         1.819,
+         1.975,
+         2.199,
+         0.881,
+         25.054,
+         18.739,
+         1.965,
+         0.0,
+         14.092,
+         2.639,
+         1.767,
+         0.005,
+         2.5,
+         14.215
+        ],
+        "method_id": "palette.motion_weighted_crop_detection_frames",
+        "method_version": 1,
+        "parameters": {
+         "context_half_window_frames": 16,
+         "max_step_px": 100.0,
+         "min_gap_frames": 33,
+         "min_segment_frames": 2000,
+         "min_segment_median_confidence": 0.6,
+         "motion_half_window_frames": 5,
+         "moving_count": 140,
+         "moving_threshold_px": 12.0,
+         "seed": 0,
+         "still_count": 60
+        },
+        "source": {
+         "crop_meta_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/Cam2010093_crop_meta.csv",
+         "crop_meta_row_count": 182099,
+         "crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+         "source_frame_count": 182099
+        }
+       },
+       "frame_selection": "explicit_frame_list",
+       "full_chunks": [
+        1,
+        4512,
+        4512
+       ],
+       "gpu_id": 0,
+       "image_storage_contract_schema_id": "palette.sampled_training_image_storage.v1",
+       "selected_frame_count": 200,
+       "skip_tail_frames": 0,
+       "source_frame_count": 182099
+      },
+      "runtime": {
+       "cpu": {
+        "architecture": "x86_64",
+        "logical_count": 128,
+        "model": "INTEL(R) XEON(R) PLATINUM 8562Y+"
+       },
+       "host": {
+        "hostname": "h08u16.int.janelia.org"
+       },
+       "platform": {
+        "kernel_release": "5.14.0-687.10.1.el9_8.x86_64",
+        "system": "Linux"
+       }
+      },
+      "scheduler": {
+       "lsf": {
+        "lsb_djob_numproc": "4",
+        "lsb_hosts": "h08u16 h08u16 h08u16 h08u16",
+        "lsb_jobid": "156916026",
+        "lsb_jobindex": "0",
+        "lsb_jobname": "palette_flow_training_store_nov_20261220_v1_2026_11_05_17_00_17_Cam2010093_publish_base",
+        "lsb_mcpu_hosts": "h08u16 4 ",
+        "lsb_queue": "gpu_l4"
+       }
+      },
+      "schema": "palette.run_provenance.v1"
+     },
+     "schema_id": "palette.sampled_training_base_publication",
+     "schema_version": 1,
+     "stage_selector_eligible": false,
+     "training_artifact_status": "awaiting_detection_review"
+    },
+    "session_start_iso8601_utc": "2026-11-05T22-00-32Z",
+    "session_uuid": "2026_11_05_17_00_17",
+    "source_video_colorimetry_source": "ffprobe_stream",
+    "source_video_fingerprint": "6ac1c4bee27d4cfb443410e034e8ac53bfce10160d11399742705dba2eca4199",
+    "source_video_fingerprint_payload": {
+     "decode_backend": "pynvvc_luma",
+     "frame_count": 182099,
+     "frame_selection": "explicit_frame_list",
+     "height": 4512,
+     "mtime_ns": 1793917844888954294,
+     "path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_recorder/Cam2010093_external.mp4",
+     "selected_frame_count": 200,
+     "size_bytes": 11494448627,
+     "skip_tail_frames": 0,
+     "strategy": "stat_v1",
+     "width": 4512
+    },
+    "source_video_fingerprint_strategy": "stat_v1",
+    "source_video_height": 4512,
+    "source_video_mtime_ns": 1793917844888954294,
+    "source_video_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_recorder/Cam2010093_external.mp4",
+    "source_video_size_bytes": 11494448627,
+    "source_video_width": 4512,
+    "stage_selector_eligible": false,
+    "training_artifact_status": "review_complete",
+    "video_color_range": "pc",
+    "video_height": 4512,
+    "video_width": 4512,
+    "zarr_purpose": "training",
+    "zarr_use": "training"
+   },
+   "crop_runs": {
+    "palette_completion_epoch": 1
+   }
+  },
+  "parent_attrs_before": {
+   "/": {
+    "acquisition_frame_clock_available": true,
+    "acquisition_frame_clock_camera_id": "2010093",
+    "acquisition_frame_clock_ref": "analysis/acquisition_frame_clock_runs/acquisition_frame_clock_87d89478ff7abc9c",
+    "acquisition_frame_clock_row_count": 182099,
+    "acquisition_frame_clock_sha256": "87d89478ff7abc9c97160f9fb2bc27a1639d59944f6bf1c7ea8f6a962a73d917",
+    "acquisition_frame_clock_status": "complete",
+    "arena_id": "arena_1",
+    "artifact_schema_id": "orange_transfer_parent_v1",
+    "behavior_mode": "free",
+    "camera_id": "2010093",
+    "canvas_name": "shadow",
+    "created_at_utc": "2026-12-21T04:38:57.513989+00:00",
+    "import_profile": "sampled_training_pynvvc_luma",
+    "import_profile_schema_id": "palette.import_profile_contract.v1",
+    "protocol_name_from_definition": "solid_black_30min",
+    "recording_id": "source_recording_395e43debbaf789c5132ff4ceb2ab2737eec6724ceff304068064d73c99e5437",
+    "recording_manifest_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/recording_manifest.json",
+    "recording_name": "2026_11_05_17_00_17_Cam2010093",
+    "recording_type": "behavior",
+    "registry_activation": "deferred",
+    "rig_id": "omnifin0",
+    "sampled_training_base_publication": {
+     "created_at_utc": "2026-12-21T04:53:47.149746+00:00",
+     "metadata_mode": "direct_mutable",
+     "policy": "node_local_build_checked_copy_hidden_sibling_rename_v1",
+     "publication_status": "complete",
+     "registry_activation": "deferred",
+     "run_provenance": {
+      "code_identity_source": "git",
+      "command": "fisheye.training.training_base_publication",
+      "config_hash": "00ccea2401de1b0482a707416cf01d818d80eecf9f3d97530197d6dad9c1c5dc",
+      "fisheye_version": "0.1.0",
+      "git_dirty": false,
+      "git_root": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929",
+      "git_sha": "90384929ebbe1534f4187ed10d5b77456b3409b4",
+      "git_short_sha": "90384929e",
+      "input_artifacts": [
+       {
+        "path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_recorder/Cam2010093_external.mp4",
+        "role": "source_video"
+       },
+       {
+        "path": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929/configs/fisheye/import_batman_training_canary.yaml",
+        "role": "import_config",
+        "sha256": "b8782ab8d60f0805e644246ce59c9ef59b22d9da8a77a9ec5beb6795d0c8f49a"
+       },
+       {
+        "path": "/groups/johnson/johnsonlab/jeremy/operations/training_store_nov_20261220_v1/frame_lists/2026_11_05_17_00_17_Cam2010093.frames.json",
+        "role": "frame_list",
+        "sha256": "82e4487250748721cd224bffd685a746df565d87b6ed94a5fec2e76e08e1c3f2"
+       }
+      ],
+      "input_run_ids": {},
+      "params": {
+       "config_path": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929/configs/fisheye/import_batman_training_canary.yaml",
+       "downsample_transform": {
+        "interpolation": "area",
+        "mode": "aspect_preserving_letterbox",
+        "padding_tblr": [
+         0,
+         0,
+         0,
+         0
+        ],
+        "padding_value_uint8": 0,
+        "resized_shape_hw": [
+         640,
+         640
+        ],
+        "schema_id": "palette.sampled_training_downsample_transform.v1",
+        "source_shape_hw": [
+         4512,
+         4512
+        ],
+        "stored_shape_hw": [
+         640,
+         640
+        ]
+       },
+       "downsampled_chunks": [
+        1,
+        640,
+        640
+       ],
+       "frame_list_selection": {
+        "counts": {
+         "accepted_segments": 9,
+         "candidate_rows": 178049,
+         "jump_steps": 152,
+         "moving_candidate_rows": 21886,
+         "moving_selected": 140,
+         "rows": 182099,
+         "rows_in_accepted_segments": 178337,
+         "rows_with_usable_detection": 182079,
+         "segments": 172,
+         "still_candidate_rows": 156163,
+         "still_selected": 60
+        },
+        "frame_motion_class": [
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "moving",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving",
+         "moving",
+         "still",
+         "still",
+         "moving",
+         "still",
+         "still",
+         "still",
+         "still",
+         "moving"
+        ],
+        "frame_motion_score_px": [
+         102.117,
+         72.266,
+         5.576,
+         27.357,
+         53.3,
+         51.706,
+         32.232,
+         41.89,
+         22.765,
+         0.881,
+         33.542,
+         14.588,
+         30.692,
+         56.481,
+         85.96,
+         56.928,
+         17.632,
+         59.931,
+         50.511,
+         2.496,
+         30.992,
+         62.876,
+         75.323,
+         73.8,
+         28.686,
+         74.495,
+         36.254,
+         23.404,
+         50.684,
+         87.31,
+         5.733,
+         31.494,
+         23.264,
+         15.916,
+         22.657,
+         52.059,
+         190.071,
+         63.19,
+         48.553,
+         75.573,
+         76.606,
+         14.401,
+         18.066,
+         36.165,
+         3.178,
+         26.851,
+         29.965,
+         81.081,
+         34.323,
+         34.543,
+         21.307,
+         2.506,
+         112.824,
+         39.714,
+         12.236,
+         14.48,
+         50.829,
+         1.411,
+         67.99,
+         49.353,
+         12.342,
+         50.235,
+         15.382,
+         21.891,
+         12.467,
+         17.444,
+         63.673,
+         5.251,
+         63.945,
+         50.418,
+         21.828,
+         13.746,
+         64.8,
+         55.121,
+         35.837,
+         28.223,
+         3.184,
+         50.843,
+         39.415,
+         17.487,
+         4.41,
+         25.782,
+         52.94,
+         24.489,
+         71.405,
+         78.787,
+         26.766,
+         17.735,
+         71.048,
+         13.105,
+         14.979,
+         28.251,
+         11.989,
+         116.45,
+         15.009,
+         16.833,
+         22.03,
+         17.379,
+         16.311,
+         46.876,
+         45.314,
+         41.496,
+         30.58,
+         27.007,
+         8.81,
+         67.36,
+         25.3,
+         12.113,
+         26.057,
+         12.153,
+         12.384,
+         23.677,
+         16.461,
+         8.866,
+         41.144,
+         64.764,
+         7.55,
+         15.741,
+         73.233,
+         34.29,
+         3.175,
+         12.621,
+         35.944,
+         52.699,
+         31.155,
+         73.573,
+         13.768,
+         22.488,
+         13.458,
+         21.752,
+         42.37,
+         7.879,
+         25.561,
+         0.881,
+         12.482,
+         79.894,
+         75.795,
+         51.601,
+         10.25,
+         12.462,
+         14.671,
+         1.822,
+         0.887,
+         1.817,
+         4.151,
+         1.816,
+         0.0,
+         4.678,
+         2.494,
+         0.441,
+         2.819,
+         1.816,
+         0.0,
+         1.767,
+         1.762,
+         2.201,
+         93.411,
+         37.19,
+         16.834,
+         1.758,
+         3.633,
+         0.0,
+         0.0,
+         578.101,
+         21.018,
+         56.256,
+         50.36,
+         23.287,
+         12.195,
+         38.518,
+         6.888,
+         24.93,
+         12.466,
+         1.757,
+         2.65,
+         2.494,
+         1.318,
+         2.197,
+         1.816,
+         1.319,
+         1.762,
+         0.0,
+         14.093,
+         2.207,
+         0.006,
+         0.439,
+         1.819,
+         1.975,
+         2.199,
+         0.881,
+         25.054,
+         18.739,
+         1.965,
+         0.0,
+         14.092,
+         2.639,
+         1.767,
+         0.005,
+         2.5,
+         14.215
+        ],
+        "method_id": "palette.motion_weighted_crop_detection_frames",
+        "method_version": 1,
+        "parameters": {
+         "context_half_window_frames": 16,
+         "max_step_px": 100.0,
+         "min_gap_frames": 33,
+         "min_segment_frames": 2000,
+         "min_segment_median_confidence": 0.6,
+         "motion_half_window_frames": 5,
+         "moving_count": 140,
+         "moving_threshold_px": 12.0,
+         "seed": 0,
+         "still_count": 60
+        },
+        "source": {
+         "crop_meta_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/Cam2010093_crop_meta.csv",
+         "crop_meta_row_count": 182099,
+         "crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+         "source_frame_count": 182099
+        }
+       },
+       "frame_selection": "explicit_frame_list",
+       "full_chunks": [
+        1,
+        4512,
+        4512
+       ],
+       "gpu_id": 0,
+       "image_storage_contract_schema_id": "palette.sampled_training_image_storage.v1",
+       "selected_frame_count": 200,
+       "skip_tail_frames": 0,
+       "source_frame_count": 182099
+      },
+      "runtime": {
+       "cpu": {
+        "architecture": "x86_64",
+        "logical_count": 128,
+        "model": "INTEL(R) XEON(R) PLATINUM 8562Y+"
+       },
+       "host": {
+        "hostname": "h08u16.int.janelia.org"
+       },
+       "platform": {
+        "kernel_release": "5.14.0-687.10.1.el9_8.x86_64",
+        "system": "Linux"
+       }
+      },
+      "scheduler": {
+       "lsf": {
+        "lsb_djob_numproc": "4",
+        "lsb_hosts": "h08u16 h08u16 h08u16 h08u16",
+        "lsb_jobid": "156916026",
+        "lsb_jobindex": "0",
+        "lsb_jobname": "palette_flow_training_store_nov_20261220_v1_2026_11_05_17_00_17_Cam2010093_publish_base",
+        "lsb_mcpu_hosts": "h08u16 4 ",
+        "lsb_queue": "gpu_l4"
+       }
+      },
+      "schema": "palette.run_provenance.v1"
+     },
+     "schema_id": "palette.sampled_training_base_publication",
+     "schema_version": 1,
+     "stage_selector_eligible": false,
+     "training_artifact_status": "awaiting_detection_review"
+    },
+    "session_start_iso8601_utc": "2026-11-05T22-00-32Z",
+    "session_uuid": "2026_11_05_17_00_17",
+    "source_video_colorimetry_source": "ffprobe_stream",
+    "source_video_fingerprint": "6ac1c4bee27d4cfb443410e034e8ac53bfce10160d11399742705dba2eca4199",
+    "source_video_fingerprint_payload": {
+     "decode_backend": "pynvvc_luma",
+     "frame_count": 182099,
+     "frame_selection": "explicit_frame_list",
+     "height": 4512,
+     "mtime_ns": 1793917844888954294,
+     "path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_recorder/Cam2010093_external.mp4",
+     "selected_frame_count": 200,
+     "size_bytes": 11494448627,
+     "skip_tail_frames": 0,
+     "strategy": "stat_v1",
+     "width": 4512
+    },
+    "source_video_fingerprint_strategy": "stat_v1",
+    "source_video_height": 4512,
+    "source_video_mtime_ns": 1793917844888954294,
+    "source_video_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_recorder/Cam2010093_external.mp4",
+    "source_video_size_bytes": 11494448627,
+    "source_video_width": 4512,
+    "stage_selector_eligible": false,
+    "training_artifact_status": "review_complete",
+    "video_color_range": "pc",
+    "video_height": 4512,
+    "video_width": 4512,
+    "zarr_purpose": "training",
+    "zarr_use": "training"
+   },
+   "crop_runs": {
+    "palette_completion_epoch": 1
+   }
+  },
+  "physical_copy": {
+   "backend": "python",
+   "content_sha256": "2fac1a48a5187716ae3e7c910f4e281115722e2f5de5cbed93c57158883ab79e",
+   "file_count": 240,
+   "inventory_sha256": "d81ac2c3683b3096700a516eab286210d2603d2717dd3719c06d1bb11dbecb59",
+   "physical_bytes": 22385679,
+   "verification": "sha256_all_physical_files"
+  },
+  "policy": "node_local_materialize_then_atomic_selector_ineligible_import_v1",
+  "pre_pointer_validation": {
+   "binding_digest": "1aa087495e84dc81f86c589d7de740329dc7ead8323ffb1ac09beb14e84e6ca5",
+   "roi_shape": [
+    384,
+    384
+   ],
+   "row_count": 200,
+   "valid": true
+  },
+  "publication_owner_attr": "atomic_publication_owner_uuid",
+  "publication_owner_uuid": "b7b6c4b7-cd94-459a-9878-bbe23cd4ccee",
+  "publication_source_run_path": "/scratch/delahantyj/palette_flow_chain_156958434_3qgk69zj/work/palette-training-store-crops-crop_acquisition_384_nov_20261220_v1-cnf0fa1r/2026_11_05_17_00_17_Cam2010093_training.zarr/crop_runs/crop_acquisition_384_nov_20261220_v1",
+  "published_at_utc": "2026-12-22T06:02:02.102934+00:00",
+  "publisher_contract": {
+   "schema_id": "palette.atomic_run_group_publisher",
+   "schema_version": 1
+  },
+  "recording_dir": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093",
+  "rollback_policy": "retain_failed_owner_bound_selector_ineligible_child_v1",
+  "schema_id": "palette.training_crop_materialization_publication",
+  "selector_activation": "deferred",
+  "serialization_policy": "per_recording_advisory_file_lock",
+  "source_detect_review_status_digest": "b2dda7bb07212b1fd485252d1c4c2795aadd379e32d337b5bff42daaeb0237f9",
+  "source_detect_run": "detect_nov_20261220_v1",
+  "source_refined_detect_run": "refined_detect_review_nov_20261220_v1",
+  "source_zarr": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/zarr/2026_11_05_17_00_17_Cam2010093_training.zarr",
+  "target_run_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/zarr/2026_11_05_17_00_17_Cam2010093_training.zarr/crop_runs/crop_acquisition_384_nov_20261220_v1",
+  "temporary_validation": {
+   "binding_digest": "1aa087495e84dc81f86c589d7de740329dc7ead8323ffb1ac09beb14e84e6ca5",
+   "roi_shape": [
+    384,
+    384
+   ],
+   "row_count": 200,
+   "valid": true
+  }
+ },
+ "coordinate_contract": "sampled_training_local_to_acquisition_v1",
+ "crop_storage_mode": "materialized",
+ "decode_backend": "pynvvc_luma_exact_gop1_seek_torch",
+ "decode_evidence": {
+  "backend": "pynvvc_luma_exact_gop1_seek_torch",
+  "decoded_packet_count_total": 600,
+  "elapsed_seconds": 35.13389302045107,
+  "exact_frame_proof": "demuxer_isSeekDone_exact_monotonic_pts_ordered_display_queue",
+  "gpu_id": 0,
+  "seek_count": 200
+ },
+ "fallback_policy": "sampled_images_full_zero_padded_v1",
+ "fallback_reason_code_map": {
+  "0": "none",
+  "1": "missing_crop_metadata",
+  "2": "blank_crop_frame",
+  "3": "crop_has_no_detection",
+  "4": "invalid_crop_geometry",
+  "5": "reviewed_bbox_outside_recorded_crop"
+ },
+ "height": 4512,
+ "immutable_training_materialization": true,
+ "logical_schema_id": "palette.sampled_training_crop_geometry",
+ "logical_schema_version": 1,
+ "palette_run_completed_at_utc": "2026-12-22T06:02:02.382330+00:00",
+ "palette_run_completion_contract": "palette.zarr_run_completion.v1",
+ "palette_run_completion_status": "complete",
+ "palette_run_name": "crop_acquisition_384_nov_20261220_v1",
+ "palette_run_stage": "crop",
+ "palette_run_started_at_utc": "2026-12-22T06:01:19.020013+00:00",
+ "pixel_source_code_map": {
+  "0": "acquisition_crop_video_lossless",
+  "1": "sampled_images_full_fallback"
+ },
+ "pixel_verification": "all_rows_byte_equal_to_declared_provider_v1",
+ "roi_chunk_len": 1,
+ "roi_size": [
+  384,
+  384
+ ],
+ "roi_storage": "compressed",
+ "roi_use_sharding": false,
+ "run_provenance": {
+  "code_identity_source": "git",
+  "command": "fisheye.training.sampled_training_acquisition_crop_materialization",
+  "config_hash": "1a66553072cb729ff6890f7f40fd1772ebe5e77de4a0b89c6898ecdca9886d34",
+  "fisheye_version": "0.1.0",
+  "git_dirty": false,
+  "git_root": "/groups/johnson/johnsonlab/jeremy/gitrepos/palette-worktrees/training-store-canary-r3-20261220-90384929",
+  "git_sha": "90384929ebbe1534f4187ed10d5b77456b3409b4",
+  "git_short_sha": "90384929e",
+  "input_artifacts": [],
+  "input_run_ids": {
+   "source_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+   "source_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+   "source_frame_decision_path": "detect_frame_decision_runs/refined_detect_review_nov_20261220_v1",
+   "source_refined_detect_run": "refined_detect_review_nov_20261220_v1"
+  },
+  "params": {
+   "fallback_policy": "sampled_images_full_zero_padded_v1",
+   "materialization_provider": "sampled_acquisition_crop_video_hybrid",
+   "pixel_verification": "all_rows_byte_equal_to_declared_provider_v1",
+   "writer_schema_id": "palette.sampled_acquisition_crop_video_hybrid_writer",
+   "writer_schema_version": 1
+  },
+  "runtime": {
+   "cpu": {
+    "architecture": "x86_64",
+    "logical_count": 128,
+    "model": "INTEL(R) XEON(R) PLATINUM 8562Y+"
+   },
+   "host": {
+    "hostname": "h08u06.int.janelia.org"
+   },
+   "platform": {
+    "kernel_release": "5.14.0-687.10.1.el9_8.x86_64",
+    "system": "Linux"
+   }
+  },
+  "scheduler": {
+   "lsf": {
+    "lsb_djob_numproc": "4",
+    "lsb_hosts": "h08u06 h08u06 h08u06 h08u06",
+    "lsb_jobid": "156958434",
+    "lsb_jobindex": "0",
+    "lsb_jobname": "palette_flow_training_store_nov_20261220_v1_2026_11_05_17_00_17_Cam2010093_publish_crops",
+    "lsb_mcpu_hosts": "h08u06 4 ",
+    "lsb_queue": "gpu_l4"
+   }
+  },
+  "schema": "palette.run_provenance.v1"
+ },
+ "source_crop_archive_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/zarr/2026_11_05_17_00_17_Cam2010093_training.zarr",
+ "source_crop_manifest_binding": {
+  "authority_kind": "sampled_detection_review_plus_acquisition_crop_video",
+  "source_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+  "source_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+  "source_frame_decision_digest": "1f4e20c81a1717d452ad1572b71a0d30e7d68b51c5169b6862d41aa6f89733a7",
+  "source_refined_detect_run": "refined_detect_review_nov_20261220_v1"
+ },
+ "source_crop_path": "refined_detect_runs/refined_detect_review_nov_20261220_v1/instances",
+ "source_crop_run": "refined_detect_review_nov_20261220_v1",
+ "source_frame_decision_digest": "1f4e20c81a1717d452ad1572b71a0d30e7d68b51c5169b6862d41aa6f89733a7",
+ "source_frame_decision_path": "detect_frame_decision_runs/refined_detect_review_nov_20261220_v1",
+ "source_images_dtype": "uint8",
+ "source_images_path": "raw_video/images_full",
+ "source_images_shape": [
+  200,
+  4512,
+  4512
+ ],
+ "source_pixel_range": "0_255",
+ "source_pixels": "lossless_acquisition_crop_or_explicit_full_frame_fallback",
+ "source_refined_detect_run": "refined_detect_review_nov_20261220_v1",
+ "source_row_signature_algorithm": "sha256",
+ "source_row_signature_basis": "content",
+ "source_row_signature_canonicalization": "canonical_json_spec_and_little_endian_numeric_rows_v1",
+ "source_row_signature_schema_id": "palette.row_source_signature",
+ "source_row_signature_schema_version": 1,
+ "source_row_signature_spec": {
+  "algorithm": "sha256",
+  "basis": "content",
+  "canonicalization": "canonical_json_spec_and_little_endian_numeric_rows_v1",
+  "compatibility_context": {
+   "fallback_reason_code_map": {
+    "0": "none",
+    "1": "missing_crop_metadata",
+    "2": "blank_crop_frame",
+    "3": "crop_has_no_detection",
+    "4": "invalid_crop_geometry",
+    "5": "reviewed_bbox_outside_recorded_crop"
+   },
+   "pixel_source_code_map": {
+    "0": "acquisition_crop_video_lossless",
+    "1": "sampled_images_full_fallback"
+   },
+   "provider": "sampled_acquisition_crop_video_hybrid",
+   "roi_size_wh": [
+    384,
+    384
+   ],
+   "source_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+   "source_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+   "source_crop_video_stat": {
+    "mtime_ns": 1793917844836953124,
+    "size_bytes": 17026178304,
+    "strategy": "stat_v1"
+   },
+   "source_frame_decision_digest": "1f4e20c81a1717d452ad1572b71a0d30e7d68b51c5169b6862d41aa6f89733a7",
+   "source_refined_detect_run": "refined_detect_review_nov_20261220_v1"
+  },
+  "components": [
+   {
+    "basis": "content",
+    "dtype": "<f4",
+    "name": "bbox_norm_coords",
+    "trailing_shape": [
+     4
+    ]
+   },
+   {
+    "basis": "content",
+    "dtype": "|u1",
+    "name": "fallback_reason_codes",
+    "trailing_shape": []
+   },
+   {
+    "basis": "content",
+    "dtype": "<i8",
+    "name": "frame_indices",
+    "trailing_shape": []
+   },
+   {
+    "basis": "content",
+    "dtype": "|u1",
+    "name": "pixel_source_codes",
+    "trailing_shape": []
+   },
+   {
+    "basis": "content",
+    "dtype": "<i4",
+    "name": "roi_coordinates_full",
+    "trailing_shape": [
+     2
+    ]
+   },
+   {
+    "basis": "content",
+    "dtype": "<i4",
+    "name": "roi_sizes_full",
+    "trailing_shape": [
+     2
+    ]
+   },
+   {
+    "basis": "content",
+    "dtype": "<i8",
+    "name": "source_refined_row_ids",
+    "trailing_shape": []
+   }
+  ],
+  "schema_id": "palette.row_source_signature",
+  "schema_version": 1,
+  "stage": "sampled_acquisition_crop_video_hybrid_materialization"
+ },
+ "source_row_signature_spec_digest": "d67087c3db07992892a73e165211133990a95e8bb72eb1981fd75d26db947043",
+ "source_row_signature_stage": "sampled_acquisition_crop_video_hybrid_materialization",
+ "source_row_signature_width_bytes": 32,
+ "stage_selector_eligible": false,
+ "status": "completed",
+ "storage_plan": {
+  "arrays": [
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "instance_key",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1
+     ],
+     "array_name": "instance_key",
+     "chunk_grid_shape": [
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "uint64",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.detection.instance_key",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "source_refined_row_ids",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1
+     ],
+     "array_name": "source_refined_row_ids",
+     "chunk_grid_shape": [
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "int64",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.crop.source_refined_row_ids",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "frame_indices",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1
+     ],
+     "array_name": "frame_indices",
+     "chunk_grid_shape": [
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "int64",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.crop.frame_indices",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "source_acquisition_frame_index",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1
+     ],
+     "array_name": "source_acquisition_frame_index",
+     "chunk_grid_shape": [
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "int64",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.detection.source_acquisition_frame_index",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_frame_boundary_offset",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "frame_row_offsets",
+    "plan": {
+     "access_pattern": "eager",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1
+     ],
+     "array_name": "frame_row_offsets",
+     "chunk_grid_shape": [
+      1
+     ],
+     "chunk_nbytes": 1608,
+     "chunk_shape": [
+      201
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "int64",
+     "logical_nbytes": 1608,
+     "logical_schema_id": "palette.array.frame_row_offsets",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      201
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "eager array fits the full-array byte cap and uses one inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "whole_retained_frame_index"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "bbox_norm_coords",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 16,
+     "access_unit_shape": [
+      1,
+      4
+     ],
+     "array_name": "bbox_norm_coords",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 3200,
+     "chunk_shape": [
+      200,
+      4
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "float32",
+     "logical_nbytes": 3200,
+     "logical_schema_id": "palette.array.detection.bbox_norm_coords",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      4
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 16 bytes each for a 3200-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "bbox_img_xyxy",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 16,
+     "access_unit_shape": [
+      1,
+      4
+     ],
+     "array_name": "bbox_img_xyxy",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 3200,
+     "chunk_shape": [
+      200,
+      4
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "float32",
+     "logical_nbytes": 3200,
+     "logical_schema_id": "palette.array.detection.bbox_img_xyxy",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      4
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 16 bytes each for a 3200-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "centers_img_xy",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1,
+      2
+     ],
+     "array_name": "centers_img_xy",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200,
+      2
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "float32",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.detection.centers_img_xy",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      2
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "roi_coordinates_full",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1,
+      2
+     ],
+     "array_name": "roi_coordinates_full",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200,
+      2
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "int32",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.crop.roi_coordinates_full",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      2
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "roi_sizes_full",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 8,
+     "access_unit_shape": [
+      1,
+      2
+     ],
+     "array_name": "roi_sizes_full",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 1600,
+     "chunk_shape": [
+      200,
+      2
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "int32",
+     "logical_nbytes": 1600,
+     "logical_schema_id": "palette.array.crop.roi_sizes_full",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      2
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 8 bytes each for a 1600-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "source_crop_xywh",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 16,
+     "access_unit_shape": [
+      1,
+      4
+     ],
+     "array_name": "source_crop_xywh",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 3200,
+     "chunk_shape": [
+      200,
+      4
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "float32",
+     "logical_nbytes": 3200,
+     "logical_schema_id": "palette.array.crop.source_crop_xywh",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      4
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 16 bytes each for a 3200-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "bbox_roi_xyxy",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 16,
+     "access_unit_shape": [
+      1,
+      4
+     ],
+     "array_name": "bbox_roi_xyxy",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 3200,
+     "chunk_shape": [
+      200,
+      4
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "float32",
+     "logical_nbytes": 3200,
+     "logical_schema_id": "palette.array.crop.bbox_roi_xyxy",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      4
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 16 bytes each for a 3200-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   },
+   {
+    "access_unit_semantics": "one_complete_crop_observation_row",
+    "estimated_total_objects": 2,
+    "metadata_object_count": 1,
+    "path": "source_row_signature",
+    "plan": {
+     "access_pattern": "windowed",
+     "access_unit_nbytes": 32,
+     "access_unit_shape": [
+      1,
+      32
+     ],
+     "array_name": "source_row_signature",
+     "chunk_grid_shape": [
+      1,
+      1
+     ],
+     "chunk_nbytes": 6400,
+     "chunk_shape": [
+      200,
+      32
+     ],
+     "codec_profile_id": "zstd_fast_v1",
+     "estimated_chunk_count": 1,
+     "estimated_payload_objects": 1,
+     "estimated_regular_chunk_objects": 1,
+     "estimated_shard_count": 0,
+     "growth_axis": 0,
+     "logical_dtype": "uint8",
+     "logical_nbytes": 6400,
+     "logical_schema_id": "palette.array.crop.source_row_signature",
+     "logical_schema_version": 1,
+     "logical_shape": [
+      200,
+      32
+     ],
+     "object_budget_satisfied": true,
+     "policy_version": "palette.storage_planner.v1",
+     "profile_id": "training_immutable_v1",
+     "rationale": [
+      "inner chunk derived from uncompressed access-unit bytes",
+      "windowed access uses a 1048576-byte target from the storage profile",
+      "selected 200 access units at 32 bytes each for a 6400-byte inner chunk",
+      "single-chunk array does not benefit from outer sharding"
+     ],
+     "schema_id": "palette.array_storage_contract",
+     "schema_version": 1,
+     "shard_axes": [
+      0
+     ],
+     "shard_byte_budget_satisfied": true,
+     "shard_nbytes": null,
+     "shard_shape": null,
+     "write_mode": "immutable",
+     "write_ownership": "single_writer_immutable_materialization"
+    },
+    "representative_request": "contiguous_frame_or_downstream_batch_row_range"
+   }
+  ],
+  "dimensions": {
+   "n_frame_boundaries": 201,
+   "n_frames": 200,
+   "n_instances": 200,
+   "source_height": 4512,
+   "source_width": 4512
+  },
+  "logical_stage_schema": {
+   "id": "palette.stage.crop_geometry",
+   "version": 1
+  },
+  "metadata_open_contract": {
+   "archive_root_request_count_target": 1,
+   "mutable_or_in_progress": "direct_metadata",
+   "published": "validated_consolidated_root"
+  },
+  "object_estimate": {
+   "array_metadata_objects": 13,
+   "fill_elision_note": "payload count is a conservative populated-object estimate",
+   "group_metadata_objects": 2,
+   "inner_chunk_count": 13,
+   "logical_nbytes": 32008,
+   "payload_objects": 13,
+   "sharded_arrays": 0,
+   "stage_objects": 28
+  },
+  "schema_id": "palette.stage_storage.crop_geometry",
+  "schema_version": 1,
+  "storage_profile": {
+   "codec_profile_id": "zstd_fast_v1",
+   "eager_max_bytes": 8388608,
+   "max_chunk_bytes": 2097152,
+   "max_payload_objects": 4096,
+   "max_shard_bytes": 536870912,
+   "min_chunk_bytes": 524288,
+   "per_row_target_shard_bytes": 134217728,
+   "profile_id": "training_immutable_v1",
+   "schema_id": "palette.storage_profile",
+   "schema_version": 2,
+   "shard_immutable": true,
+   "shard_owned_appends": true,
+   "target_chunk_bytes": 1048576,
+   "target_chunk_bytes_by_access": {},
+   "target_shard_bytes": 33554432
+  },
+  "write_partition_contract": {
+   "axis": 0,
+   "partial_physical_unit_writes": "forbidden",
+   "sharded": "one writer owns each complete outer shard",
+   "unsharded": "one writer owns the complete inner chunk grid"
+  }
+ },
+ "summary_statistics": {
+  "acquisition_crop_video_rows": 200,
+  "fallback_reason_counts": {
+   "blank_crop_frame": 0,
+   "crop_has_no_detection": 0,
+   "invalid_crop_geometry": 0,
+   "missing_crop_metadata": 0,
+   "reviewed_bbox_outside_recorded_crop": 0
+  },
+  "pixel_rows_verified": 200,
+  "sampled_images_full_fallback_rows": 0,
+  "total_rois_cropped": 200
+ },
+ "training_crop_materialization_binding": {
+  "payload": {
+   "array_declarations": {
+    "bbox_img_xyxy": {
+     "dtype": "<f4",
+     "shape": [
+      200,
+      4
+     ]
+    },
+    "bbox_norm_coords": {
+     "dtype": "<f4",
+     "shape": [
+      200,
+      4
+     ]
+    },
+    "bbox_roi_xyxy": {
+     "dtype": "<f4",
+     "shape": [
+      200,
+      4
+     ]
+    },
+    "centers_img_xy": {
+     "dtype": "<f4",
+     "shape": [
+      200,
+      2
+     ]
+    },
+    "fallback_reason_codes": {
+     "dtype": "|u1",
+     "shape": [
+      200
+     ]
+    },
+    "frame_indices": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "frame_row_offsets": {
+     "dtype": "<i8",
+     "shape": [
+      201
+     ]
+    },
+    "instance_key": {
+     "dtype": "<u8",
+     "shape": [
+      200
+     ]
+    },
+    "pixel_source_codes": {
+     "dtype": "|u1",
+     "shape": [
+      200
+     ]
+    },
+    "roi_coordinates_full": {
+     "dtype": "<i4",
+     "shape": [
+      200,
+      2
+     ]
+    },
+    "roi_images": {
+     "dtype": "|u1",
+     "shape": [
+      200,
+      384,
+      384
+     ]
+    },
+    "roi_sizes_full": {
+     "dtype": "<i4",
+     "shape": [
+      200,
+      2
+     ]
+    },
+    "source_acquisition_frame_index": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "source_crop_local_frame_ids": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "source_crop_meta_row_indices": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "source_crop_video_frame_indices": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "source_crop_xywh": {
+     "dtype": "<f4",
+     "shape": [
+      200,
+      4
+     ]
+    },
+    "source_frame_indices": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "source_refined_row_ids": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    },
+    "source_row_signature": {
+     "dtype": "|u1",
+     "shape": [
+      200,
+      32
+     ]
+    },
+    "source_training_row_indices": {
+     "dtype": "<i8",
+     "shape": [
+      200
+     ]
+    }
+   },
+   "dimensions": {
+    "roi_shape": [
+     384,
+     384
+    ],
+    "row_count": 200,
+    "source_height": 4512,
+    "source_width": 4512
+   },
+   "identity_array_sha256": {
+    "bbox_img_xyxy": "a2b4cdfe476f58cf90526aeed8f8369eb345e9c47639a15904d367ef859a1500",
+    "bbox_norm_coords": "655aa505f555004bb2787111501240afd94cb7b06b065ab28501b830f1b179bf",
+    "bbox_roi_xyxy": "0d78f0b10689fdfb4e3f1a11808452de2c6cba736e91ace58607de1b226e7241",
+    "centers_img_xy": "73f439b0e28877dd5d85446a61d53624b99a4a2e01c5310467bf2293ca1b911a",
+    "fallback_reason_codes": "6d9c54dee5660c46886f32d80e57e9dd0ffa57ee0cd2a762b036d9c8e0c3a33a",
+    "frame_indices": "de663cfb3b82787ec7c32624aba8cd8de6555fc906b507971a2c2f3207b5fe52",
+    "frame_row_offsets": "f43c1024ef5e1fe8e3240e73d0833880cdbdfbd39d8a689f04d4e76841c3e0da",
+    "instance_key": "ff423ae8c44cc560c98fff019fb073e76ce4a4bb8c37a3232ebcfd05371077c6",
+    "pixel_source_codes": "6d9c54dee5660c46886f32d80e57e9dd0ffa57ee0cd2a762b036d9c8e0c3a33a",
+    "roi_coordinates_full": "56db7f17dd31373117f6da8f3ca6bccff9694cdb4ef20d4298779f14292fc4ea",
+    "roi_sizes_full": "9e3b9572c7cee953b8fd06df865ddd6d3e6131c33f030687f0548c8814498830",
+    "source_acquisition_frame_index": "cae0bb4cc45c7a756b350e07ef940615c7a48c4eaeeaf0e46e57a75a195dd275",
+    "source_crop_local_frame_ids": "108b8033d09b3e870c2f194637886d3dcc728e8250055408c11c265963a1c4d1",
+    "source_crop_meta_row_indices": "cae0bb4cc45c7a756b350e07ef940615c7a48c4eaeeaf0e46e57a75a195dd275",
+    "source_crop_video_frame_indices": "cae0bb4cc45c7a756b350e07ef940615c7a48c4eaeeaf0e46e57a75a195dd275",
+    "source_crop_xywh": "8e341365a91cf527ad8fadfb461b6ee073c2f42312d98026c45f778960a38d6f",
+    "source_frame_indices": "cae0bb4cc45c7a756b350e07ef940615c7a48c4eaeeaf0e46e57a75a195dd275",
+    "source_refined_row_ids": "de663cfb3b82787ec7c32624aba8cd8de6555fc906b507971a2c2f3207b5fe52",
+    "source_row_signature": "0cffa2ccfaf4e01e732fe2663ebffd646f15d28c32ad5b0a3892ed998d5c8523",
+    "source_training_row_indices": "de663cfb3b82787ec7c32624aba8cd8de6555fc906b507971a2c2f3207b5fe52"
+   },
+   "pixel_payload_validation": "physical_publication_checksum_plus_provider_evidence_v1",
+   "provider": "sampled_acquisition_crop_video_hybrid",
+   "provider_evidence": {
+    "acquisition_crop_meta_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/Cam2010093_crop_meta.csv",
+    "acquisition_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+    "acquisition_crop_summary_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_crop_recorder/Cam2010093_crop_external_summary.json",
+    "acquisition_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+    "acquisition_crop_video_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/cams/acquisition/external_crop_recorder/Cam2010093_crop_external.mp4",
+    "acquisition_crop_video_stat": {
+     "mtime_ns": 1793917844836953124,
+     "size_bytes": 17026178304,
+     "strategy": "stat_v1"
+    },
+    "acquisition_encoder_contract": {
+     "container_color_range": "pc",
+     "encode_dropped": 0,
+     "encoder": {
+      "codec": "hevc",
+      "output_height": 384,
+      "output_width": 384,
+      "profile_name": "external_crop_hevc_lossless_gop1",
+      "qp": 0,
+      "rate_control_strategy": "lossless",
+      "requested_gop_length": 25,
+      "resize_enabled": false,
+      "resolved_gop_length": 1,
+      "source_format": "mono8",
+      "tuning": "lossless"
+     },
+     "frames_encoded": 182099,
+     "schema_id": "palette.orange_acquisition_crop_encoder_binding",
+     "schema_version": 1,
+     "source_pixel_contract": {
+      "dtype": "uint8",
+      "height": 384,
+      "id": "orange.crop.mono8.v1",
+      "memory_layout": "HxW",
+      "pixel_format": "mono8",
+      "value_range": "0_255",
+      "width": 384
+     }
+    },
+    "decode_backend": "pynvvc_luma_exact_gop1_seek_torch",
+    "fallback_policy": "sampled_images_full_zero_padded_v1",
+    "fallback_reason_code_map": {
+     "0": "none",
+     "1": "missing_crop_metadata",
+     "2": "blank_crop_frame",
+     "3": "crop_has_no_detection",
+     "4": "invalid_crop_geometry",
+     "5": "reviewed_bbox_outside_recorded_crop"
+    },
+    "pixel_source_code_map": {
+     "0": "acquisition_crop_video_lossless",
+     "1": "sampled_images_full_fallback"
+    },
+    "pixel_verification": "all_rows_byte_equal_to_declared_provider_v1",
+    "source_frame_decision_digest": "1f4e20c81a1717d452ad1572b71a0d30e7d68b51c5169b6862d41aa6f89733a7",
+    "source_frame_decision_path": "detect_frame_decision_runs/refined_detect_review_nov_20261220_v1",
+    "source_images_path": "raw_video/images_full",
+    "source_images_shape": [
+     200,
+     4512,
+     4512
+    ],
+    "source_refined_detect_run": "refined_detect_review_nov_20261220_v1"
+   },
+   "schema_id": "palette.training_crop_materialization_binding",
+   "schema_version": 1,
+   "source": {
+    "archive_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/zarr/2026_11_05_17_00_17_Cam2010093_training.zarr",
+    "crop_manifest": {
+     "authority_kind": "sampled_detection_review_plus_acquisition_crop_video",
+     "source_crop_meta_sha256": "026a0dd8c3850435ad38a8ad151d32a453b3d98363b805a3ea49591a5735a22e",
+     "source_crop_summary_sha256": "386f01d28ae9b979b43d0c3cda7edb61e45be1e6bc62355a3d4c8cffca32b519",
+     "source_frame_decision_digest": "1f4e20c81a1717d452ad1572b71a0d30e7d68b51c5169b6862d41aa6f89733a7",
+     "source_refined_detect_run": "refined_detect_review_nov_20261220_v1"
+    },
+    "crop_path": "refined_detect_runs/refined_detect_review_nov_20261220_v1/instances",
+    "crop_run": "refined_detect_review_nov_20261220_v1"
+   },
+   "stage_selector_eligible": false
+  },
+  "payload_digest": "1aa087495e84dc81f86c589d7de740329dc7ead8323ffb1ac09beb14e84e6ca5",
+  "payload_digest_algorithm": "sha256_canonical_json_v1"
+ },
+ "training_crop_materialization_binding_status": "strict_v1",
+ "training_materialization_provider": "sampled_acquisition_crop_video_hybrid",
+ "training_materialization_provider_contract": [
+  "source_video_pynvvc_luma",
+  "verified_flat_roi_cache",
+  "crop_image_source_v1",
+  "sampled_training_images_full",
+  "sampled_acquisition_crop_video_hybrid"
+ ],
+ "training_materialization_schema": "palette.training_crop_materialization.v1",
+ "width": 4512
+}
