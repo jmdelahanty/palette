@@ -474,6 +474,36 @@ def test_check_4_a_failed_job_is_retried_only_while_the_destination_is_absent(tm
     assert json.loads(config.sentinel_path(REC, "make").read_text())["attempt_dir"].endswith("attempt-2")
 
 
+def test_check_4_a_job_lost_without_a_trace_is_retried_and_counts_toward_the_cap(
+    tmp_path, config, capsys
+):
+    _write_task(tmp_path, REC)
+    git, _ = _git()
+    clock = Clock()
+    submitted = []
+
+    def bsub(command, cwd=None):
+        submitted.append(command)
+        return _completed(stdout=f"Job <{4241 + len(submitted)}> is submitted to queue <short>.\n")
+
+    # The scheduler has forgotten every job this step submits.
+    cache = BjobsCache(config.lsf_state_dir, min_interval_s=300,
+                       query=lambda: _completed(stdout="1 RUN\n"), clock=clock)
+
+    def run():
+        return flow.run_step(config, REC, "make", runner=git, cache=cache, bsub_runner=bsub,
+                             clock=clock, sleep=clock.sleep)
+
+    assert run() == 1 and len(submitted) == 1
+    row = [row for row in flow.status_rows(config) if row["step"] == "make"][0]
+    assert row["state"] == "failed" and "no longer knows the job" in row["detail"]
+    # The second run starts a new attempt; it used to attach to the dead one for ever.
+    assert run() == 1 and len(submitted) == 2
+    assert (config.step_dir(REC, "make") / "attempt-2" / "lost.json").is_file()
+    assert run() == 65 and len(submitted) == 2
+    assert "attempt cap reached (2)" in capsys.readouterr().err
+
+
 def test_check_4_the_attempt_cap_refuses_a_further_attempt(tmp_path, config, capsys):
     _write_task(tmp_path, REC)
     for _ in range(flow.DEFAULT_MAX_ATTEMPTS):
