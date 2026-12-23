@@ -50,9 +50,11 @@ from fisheye.training.recovered_subject_mask_source import (
     use_refined_mask_snapshot,
 )
 from fisheye.training.mask_tail_keypoints import (
+    CONTINUOUS_PIXEL_EDGE_POINTS,
     LEGACY_SCHEMA_NAME,
     SCHEMA_NAME,
     recipe_for_schema,
+    recipe_point_convention,
 )
 
 
@@ -213,6 +215,22 @@ def publish_review_payload(
     return publications
 
 
+def _version_point_convention(archive, paths):
+    """Convention for this version: the published seed's when resuming one.
+
+    A new version stores mask-derived points in the stored (continuous
+    pixel-edge) convention. A ``--resume`` of a version whose seed or pose
+    children were already published rebuilds them in the convention they
+    recorded, so their initial digests still match.
+    """
+    for key in ("seed", "pose_edit"):
+        target = Path(archive) / paths[key]
+        if target.exists():
+            group = zarr.open_group(str(target), mode="r", use_consolidated=False)
+            return recipe_point_convention(group.attrs.get("derivation_recipe"))
+    return CONTINUOUS_PIXEL_EDGE_POINTS
+
+
 def recover_subject_masks(
     *,
     archive: Path,
@@ -226,7 +244,13 @@ def recover_subject_masks(
     legacy_unconsolidated_source=False,
     refined_mask_run=None,
     pose_schema=SCHEMA_NAME,
+    point_convention=None,
 ):
+    """Recover one version; ``point_convention`` is for reproduction only.
+
+    By default a new version uses the ``continuous_pixel_edge`` recipes and a
+    resumed one keeps the convention its published seed recorded.
+    """
     recipe_for_schema(pose_schema)
     archive, merged = archive.resolve(), merged.resolve()
     paths = run_paths(version)
@@ -265,7 +289,8 @@ def recover_subject_masks(
             {"zarr_purpose": "training", "recording_id": binding["recording_id"]}
         )
         result = build_review_payload(
-            root, arrays, labels, binding, version=version, pose_schema=pose_schema
+            root, arrays, labels, binding, version=version, pose_schema=pose_schema,
+            point_convention=point_convention or _version_point_convention(archive, paths),
         )
 
         def check_source(current):

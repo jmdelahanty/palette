@@ -33,7 +33,8 @@ from fisheye.shared.zarr_run_completion import (
 )
 from fisheye.training.mask_tail_keypoints import (
     HEAD_POINT_LABELS,
-    MASK_CENTROID_HEAD_ORIENTATION,
+    RASTER_INDEX_POINTS,
+    mask_head_orientation,
     MASK_HEAD_POINT_METHOD,
     ORIGIN_CODES,
     SCHEMA_NAME,
@@ -128,8 +129,14 @@ def build_review_payload(
     derivation_method="legacy",
     row_method_codes=None,
     reference_crop_run=None,
+    point_convention=RASTER_INDEX_POINTS,
 ):
     """Build one payload version in a private local root.
+
+    ``point_convention`` selects the recipe family (``mask_tail_keypoints``):
+    ``raster_index`` reproduces the historical recipes byte for byte and is
+    the default for that reason; new initial versions pass
+    ``continuous_pixel_edge``, and successors pass their source's convention.
 
     With ``reference_crop_run`` (tail-successor format v2) no crop run is
     written; every run records that existing crop run as ``source_crop_run``
@@ -166,6 +173,7 @@ def build_review_payload(
     recipe = registered_recipe(
         pose_schema, method=derivation_method,
         visible_endpoint=accepted_rows is not None,
+        point_convention=point_convention,
     )
     mask_head = native and native_head_source(binding) == NATIVE_HEAD_SOURCE_MASKS
     if mask_head:
@@ -178,7 +186,7 @@ def build_review_payload(
             raise ValueError("Invalid mask-sourced native head-point binding")
         recipe = {
             **recipe,
-            "orientation": MASK_CENTROID_HEAD_ORIENTATION,
+            "orientation": mask_head_orientation(point_convention),
             "head_point_method": MASK_HEAD_POINT_METHOD,
             "existing_keypoint_policy": "none_no_keypoint_run_read_v1",
             "tail_policy": "derive_all_11_stations_from_mask",
@@ -301,7 +309,7 @@ def build_review_payload(
             raise ValueError("Legacy recipe cannot accept per-row method codes")
         derived = derive_tail_seed(
             arrays["masks_roi"], labels, arrays["head_keypoints_roi"],
-            schema_name=pose_schema,
+            schema_name=pose_schema, point_convention=point_convention,
             **({"accepted_crop_border_rows": accepted_rows} if accepted_rows is not None else {}),
         )
     else:
@@ -318,7 +326,7 @@ def build_review_payload(
         if np.any(codes == 0):
             derived = derive_tail_seed(
                 arrays["masks_roi"], labels, arrays["head_keypoints_roi"],
-                schema_name=pose_schema,
+                schema_name=pose_schema, point_convention=point_convention,
                 **({"accepted_crop_border_rows": accepted_rows} if accepted_rows is not None else {}),
             )
         else:
@@ -329,6 +337,7 @@ def build_review_payload(
                 arrays["masks_roi"][selected], labels,
                 arrays["head_keypoints_roi"][selected],
                 schema_name=pose_schema, method=derivation_method,
+                point_convention=point_convention,
                 **({"accepted_crop_border_rows": accepted_rows[selected]} if accepted_rows is not None else {}),
             )
             if derived is None:
