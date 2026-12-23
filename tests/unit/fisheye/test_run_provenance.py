@@ -737,3 +737,69 @@ def test_get_git_info_is_unchanged_when_the_identity_is_malformed(
     assert explicit["commit_hash"] == "N/A"
     assert explicit["short_hash"] == "N/A"
     assert "code_identity_source" not in explicit
+
+
+def _recording_git(monkeypatch, *, time_out_status: bool = False) -> list[tuple[tuple[str, ...], object]]:
+    """Fake ``subprocess.run`` for ``_run_git``; records (args, timeout) per call."""
+
+    calls: list[tuple[tuple[str, ...], object]] = []
+
+    def fake_run(command, **kwargs):
+        args = tuple(command[1:])
+        calls.append((args, kwargs.get("timeout")))
+        if time_out_status and args[0] == "status":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        stdout = {"rev-parse": "a" * 40, "status": ""}[args[0]]
+        if args[:2] == ("rev-parse", "--short"):
+            stdout = "a" * 9
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(run_provenance_module.system_metadata, "image_identity_for", lambda cwd: None)
+    monkeypatch.setattr(run_provenance_module, "_git_command_cwd", lambda cwd: None)
+    monkeypatch.setattr(run_provenance_module.subprocess, "run", fake_run)
+    return calls
+
+
+def test_git_identity_default_bounds_every_git_call_at_two_seconds(monkeypatch) -> None:
+    calls = _recording_git(monkeypatch)
+
+    identity = run_provenance_module.git_identity()
+    build_writer_run_provenance(command="unit", params={})
+    build_run_provenance(command="unit", params={}, include_system_context=False)
+
+    assert run_provenance_module.DEFAULT_GIT_TIMEOUT_SECONDS == 2.0
+    assert [args for args, _ in calls[:3]] == [
+        ("rev-parse", "HEAD"),
+        ("rev-parse", "--short", "HEAD"),
+        ("status", "--porcelain"),
+    ]
+    assert len(calls) == 9
+    assert {timeout for _, timeout in calls} == {2.0}
+    assert identity == {
+        "git_sha": "a" * 40,
+        "git_short_sha": "a" * 9,
+        "git_dirty": False,
+        "code_identity_source": "git",
+    }
+
+
+def test_git_identity_passes_an_explicit_timeout_to_every_git_call(monkeypatch) -> None:
+    calls = _recording_git(monkeypatch)
+
+    default = run_provenance_module.git_identity()
+    explicit = run_provenance_module.git_identity(git_timeout_seconds=60.0)
+    build_writer_run_provenance(command="unit", params={}, git_timeout_seconds=45.0)
+
+    assert explicit == default
+    assert [timeout for _, timeout in calls] == [2.0] * 3 + [60.0] * 3 + [45.0] * 3
+
+
+def test_timed_out_git_status_reports_unknown_dirty_state_and_its_reason(monkeypatch) -> None:
+    _recording_git(monkeypatch, time_out_status=True)
+
+    identity = run_provenance_module.git_identity(git_timeout_seconds=60.0)
+
+    assert identity["git_sha"] == "a" * 40
+    assert identity["git_dirty"] is None
+    assert "timed out after 60.0 seconds" in identity["git_dirty_unavailable_reason"]
+    assert "git_unavailable_reason" not in identity
