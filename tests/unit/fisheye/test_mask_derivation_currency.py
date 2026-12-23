@@ -70,7 +70,10 @@ def _approved_version(path, version, scratch, **kwargs):
 @pytest.fixture
 def keypoint_version(tmp_path, scratch):
     path = build_native_store(tmp_path / "native.zarr")
-    result, run = _approved_version(path, "v1", scratch, keypoint_run="pose")
+    # The historical recipe, so selection can be compared with main's output.
+    result, run = _approved_version(
+        path, "v1", scratch, keypoint_run="pose", point_convention="raster_index"
+    )
     return path, result, run
 
 
