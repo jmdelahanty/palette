@@ -274,15 +274,26 @@ def _verify_subject_shape(
 
 
 def _verify_v7_eye_geometry_source(root: Any, attrs: Mapping[str, Any]) -> None:
-    """Require a v7 run's sealed eye-geometry source to be current in ``root``.
+    """Require a v7 run's sealed eye-geometry source to be the live sealed run.
 
-    The ``ellipse_source`` fields copied from its sealed eye-geometry authority
-    must equal that authority (attributes only), and the authority must equal
-    the one rebuilt from the live eye-geometry run.  The rebuild runs the
-    eye-geometry run's full validator: every array of the run is read and
-    content-hashed and its pixel digest scopes are re-traced (no pixels are
-    decoded).  A missing eye-geometry run is refused, as a missing
-    subject-shape publication is.
+    Metadata level, like the subject-shape re-check (``verify_payload=False``):
+    no array contents are read.  Checked: the ``ellipse_source`` fields copied
+    from its sealed eye-geometry authority equal that authority; the
+    eye-geometry run exists (a missing one is refused, as a missing
+    subject-shape publication is); the live run passes the contract
+    validator's attribute and array-metadata checks (complete,
+    selector-ineligible, closed group/array/attr inventories, dtypes, shapes,
+    fill values and layout, pre-release forms refused by name, scientific
+    identity, execution and manifest records reproduce their stored digests,
+    the manifest's non-content fields match the run, recipe, pixel provider,
+    the refined source binding against the refined run's attributes, the
+    pixel binding's own consistency, the row-identity contract digest); and
+    the authority rebuilt from those attributes equals the sealed one.
+    Not checked: that the arrays' bytes still match their recorded content
+    digests, the row-identity key values and carried row arrays, the pixel
+    digest scopes re-traced from the source runs, and the per-row values.
+    v7 consumed the arrays at apply, where the full validation ran; run the
+    eye-geometry ``validate`` command to re-check the bytes.
     """
 
     authority = v7_ellipse_source_authority_from_attrs(attrs)
@@ -293,7 +304,7 @@ def _verify_v7_eye_geometry_source(root: Any, attrs: Mapping[str, Any]) -> None:
             "missing from the archive."
         )
     try:
-        validate_live_eye_geometry_run_authority(root, authority)
+        validate_live_eye_geometry_run_authority(root, authority, verify_payload=False)
     except ValueError as exc:
         raise ValueError(
             f"{EYE_ANGLE_METHOD_VERSION_V7} sealed eye-geometry source {run_path} is "

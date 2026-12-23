@@ -1449,3 +1449,71 @@ def test_runtime_verification_refuses_a_consistently_rewritten_v7_ellipse_source
     # Restored, it verifies again.
     _rewrite_v7_consistently(source, original)
     assert tv7._verify_v7(source).available is True
+
+
+def test_runtime_verification_of_v7_reads_no_eye_geometry_array_data(tmp_path: Path, monkeypatch) -> None:
+    """Every chunk/shard file of the imported eye-geometry run is emptied, so
+    any array read fails (checked for every array); runtime verification of
+    the v7 run still passes, and no content hash or scope trace is run."""
+
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    emptied = 0
+    for path in sorted(_run_dir(source).rglob("*")):
+        if path.is_file() and path.name != "zarr.json":
+            path.write_bytes(b"")
+            emptied += 1
+    assert emptied > 0
+    live = zarr.open_group(str(source), mode="r")
+    run = live[eye_geometry_run_path(RUN_NAME)]
+    array_paths = contract.EYE_GEOMETRY_ARRAY_PATHS
+    for relative in array_paths:
+        with pytest.raises(Exception):
+            np.asarray(run[relative][...])
+    counts = _counting(monkeypatch)
+    verified = tv7._verify_v7(source)
+    assert verified.available is True, verified.reason
+    assert counts == {"validate_eye_geometry_run": 1, "trace_pixel_digest_scopes": 0, "array_payload_sha256": 0}
+
+
+def test_runtime_verification_does_not_catch_corrupted_eye_geometry_bytes_but_validate_does(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The pinned limit of the metadata-level check: array bytes changed after
+    sealing pass v7 runtime verification; the full eye-geometry validate
+    refuses them."""
+
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    params = writable[f"{eye_geometry_run_path(RUN_NAME)}/components/eye_left/weight_sum"]
+    values = np.asarray(params[...])
+    values[0] = values[0] + 1.0 if np.isfinite(values[0]) else 1.0
+    params[...] = values
+
+    assert tv7._verify_v7(source).available is True
+    live = zarr.open_group(str(source), mode="r")
+    assert validate_eye_geometry_run(live, RUN_NAME, verify_payload=False) == ()
+    assert "manifest_stale" in {issue.code for issue in validate_eye_geometry_run(live, RUN_NAME)}
+    assert producer.main(["validate", str(source), "--run-name", RUN_NAME, "--json"]) == 1
+
+
+def test_runtime_verification_refuses_a_manifest_attr_tampered_without_its_digest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    run = writable[eye_geometry_run_path(RUN_NAME)]
+    manifest = dict(run.attrs[contract.EYE_GEOMETRY_MANIFEST_ATTR])
+    manifest["owner_uuid"] = "f" * 32
+    run.attrs[contract.EYE_GEOMETRY_MANIFEST_ATTR] = manifest
+    zarr.consolidate_metadata(str(source))
+
+    live = zarr.open_group(str(source), mode="r")
+    assert "manifest_digest_mismatch" in {
+        issue.code for issue in validate_eye_geometry_run(live, RUN_NAME, verify_payload=False)
+    }
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert (
+        f"sealed eye-geometry source analysis/eye_geometry_runs/{RUN_NAME} is not current against "
+        "the archive: Sealed eye-geometry run authority is not current: authority_source_invalid."
+    ) in (refused.reason or "")
