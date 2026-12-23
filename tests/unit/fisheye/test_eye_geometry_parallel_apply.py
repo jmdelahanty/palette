@@ -82,7 +82,7 @@ COMMIT = "d" * 40
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        producer, "git_identity", lambda: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
+        producer, "git_identity", lambda **_kwargs: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
     )
     monkeypatch.setattr(contract, "EYE_GEOMETRY_ROWS_PER_SHARD", WRITE_ROWS)
 
@@ -1052,7 +1052,7 @@ def test_real_pynvvc_reader_reproduces_every_clip_digest(tmp_path: Path, monkeyp
 
     monkeypatch.undo()  # restore the real PynvvcLumaRgbReader (and the git identity seam below)
     monkeypatch.setattr(
-        producer, "git_identity", lambda: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
+        producer, "git_identity", lambda **_kwargs: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
     )
     monkeypatch.setattr(contract, "EYE_GEOMETRY_ROWS_PER_SHARD", WRITE_ROWS)
 

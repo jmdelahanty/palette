@@ -211,7 +211,14 @@ from ..shared.mask_geometry import (
     registered_eye_geometry_recipe,
 )
 from ..shared.mask_store import MaskStore, open_mask_store
-from ..shared.run_provenance import build_writer_run_provenance, fisheye_version, git_identity
+from ..shared.run_provenance import (
+    PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
+    build_writer_run_provenance,
+    describe_unknown_git_identity,
+    fisheye_version,
+    git_identity,
+    known_commit_and_dirty,
+)
 from ..shared.subject_shape_coordinate_publication import project_subject_shape_ellipses
 from ..shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
@@ -944,14 +951,25 @@ def _check_consumed_digests(
 
 
 def _producing_code_identity() -> tuple[str, bool]:
-    identity = git_identity()
-    sha = identity.get("git_sha")
-    dirty = identity.get("git_dirty")
-    if not isinstance(sha, str) or len(sha) != 40 or type(dirty) is not bool:
+    """The commit and dirty state sealed in the run's execution record.
+
+    Each git call is bounded by ``PRODUCING_CODE_GIT_TIMEOUT_SECONDS`` (the
+    2 s default is too short for a first ``git status`` on a cold network
+    worktree); an unknown identity is refused with git's reason.
+    """
+
+    identity = git_identity(git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS)
+    known = known_commit_and_dirty(identity)
+    if known is None:
         raise EyeGeometryProducerError(
-            "The producing commit and its dirty state must be known to seal an eye-geometry run."
+            "The producing commit and its dirty state must be known to seal an "
+            "eye-geometry run ("
+            + describe_unknown_git_identity(
+                identity, git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS
+            )
+            + ")."
         )
-    return sha, dirty
+    return known
 
 
 def _require_standalone_output(source: ResolvedEyeGeometrySource, output_root: Any) -> None:
@@ -1268,6 +1286,7 @@ def write_eye_geometry_run(
             command=command or (" ".join(sys.argv) if sys.argv else "eye_geometry_runs"),
             params=params,
             input_run_ids={REFINED_RUNS_PARENT: source.refined_run_name},
+            git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
         )
         manifest_digest = seal_eye_geometry_run(
             output_root,

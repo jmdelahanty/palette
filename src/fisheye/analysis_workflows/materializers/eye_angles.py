@@ -68,8 +68,11 @@ from ...shared.metadata import get_fps
 from ...shared.proof_verification import proof_verification_operation
 from ...shared.run_lineage_fingerprint import write_best_effort_run_lineage_attrs
 from ...shared.run_provenance import (
+    PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
     build_run_provenance_from_stage_record,
+    describe_unknown_git_identity,
     git_identity,
+    known_commit_and_dirty,
 )
 from ...shared.zarr_io import open_zarr_root
 from ...shared.zarr.benchmark_runtime import storage_stats
@@ -1543,7 +1546,10 @@ def build_eye_angle_materialization_plan(
             f"{eye_writer.EYE_ANGLE_METHOD_VERSION_V7}."
         )
 
-    planner_identity = git_identity()
+    # The longer bound: a first ``git status`` on a cold network worktree can
+    # exceed the 2 s default, and an unknown identity cannot be sealed in an
+    # admission receipt.  What the plan stores is unchanged.
+    planner_identity = git_identity(git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS)
     planner_git_sha = planner_identity.get("git_sha")
     planner_git_dirty = planner_identity.get("git_dirty")
     planner_git_sha = planner_git_sha if isinstance(planner_git_sha, str) else None
@@ -1873,7 +1879,17 @@ def _validate_reused_plan_request(
             "from request."
         )
 
-    current_identity = git_identity()
+    current_identity = git_identity(git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS)
+    if known_commit_and_dirty(current_identity) is None:
+        # Not a difference from the plan: git could not say what is running.
+        raise ValueError(
+            "Eye-angle admission receipt cannot be checked against the running code: "
+            "git could not report the current commit or dirty state ("
+            + describe_unknown_git_identity(
+                current_identity, git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS
+            )
+            + ")."
+        )
     if (
         current_identity.get("git_sha") != plan.planner_git_sha
         or current_identity.get("git_dirty") is not False
@@ -3342,6 +3358,7 @@ def publish_eye_angle_run(
             run_provenance=build_run_provenance_from_stage_record(
                 run_group.attrs.get("provenance", {}),
                 fallback_command="eye_angle_materializer",
+                git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
             ),
         )
         run_group.attrs["stage_selector_eligible"] = False

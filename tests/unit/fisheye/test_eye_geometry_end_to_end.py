@@ -155,7 +155,7 @@ def _producer_identity(monkeypatch, *, dirty: bool) -> None:
     monkeypatch.setattr(
         producer,
         "git_identity",
-        lambda: {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": dirty},
+        lambda **_kwargs: {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": dirty},
     )
 
 
@@ -1207,3 +1207,94 @@ def test_pre_release_descriptor_run_is_refused_at_validate_import_and_v7(
         )
     parent = zarr.open_group(str(source), mode="r", use_consolidated=False).get("analysis/eye_angle_runs")
     assert parent is None or "eye_v7_old" not in parent and "eye_v7_new" not in parent
+
+
+# ---------------------------------------------------------------------------
+# Producing-code identity: the git bound and the reason an unknown one is refused
+# ---------------------------------------------------------------------------
+
+
+def test_producer_reads_the_producing_code_identity_with_the_long_git_bound(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The sealed commit and the completion run_provenance both ask git with 60 s."""
+
+    from fisheye.shared import run_provenance
+
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    bounds: dict[str, list[Any]] = {"producer": [], "run_provenance": []}
+
+    def recorder(name: str) -> Any:
+        def identity(**kwargs: Any) -> dict[str, Any]:
+            bounds[name].append(kwargs.get("git_timeout_seconds"))
+            return {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": False}
+
+        return identity
+
+    monkeypatch.setattr(producer, "git_identity", recorder("producer"))
+    monkeypatch.setattr(run_provenance, "git_identity", recorder("run_provenance"))
+    assert producer.PRODUCING_CODE_GIT_TIMEOUT_SECONDS == 60.0
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    summary = _produce(source, out_root, source_root)
+    assert summary["status"] == "complete"
+    assert bounds == {"producer": [60.0], "run_provenance": [60.0]}
+    execution = dict(out_root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_execution"]
+    assert execution["producing_commit"] == PRODUCING_COMMIT
+    assert execution["producing_commit_dirty"] is False
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+
+
+@pytest.mark.parametrize("failing_call", ["rev-parse", "status"])
+def test_producer_refuses_an_unknown_producing_code_identity_with_its_reason(
+    tmp_path: Path, monkeypatch, failing_call: str
+) -> None:
+    """Real ``git_identity`` with git simulated: a timed-out call is refused by
+    name, with the bound, before any run group is created."""
+
+    import subprocess
+
+    from fisheye.shared import run_provenance
+
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    timeouts: list[Any] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        timeouts.append(kwargs.get("timeout"))
+        if command[1] == failing_call:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        stdout = "" if command[1] == "status" else PRODUCING_COMMIT
+        if "--short" in command:
+            stdout = PRODUCING_COMMIT[:9]
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    # The real ``git_identity`` (not the autouse pin), with git simulated.
+    monkeypatch.setattr(producer, "git_identity", run_provenance.git_identity)
+    monkeypatch.setattr(run_provenance.system_metadata, "image_identity_for", lambda _cwd: None)
+    monkeypatch.setattr(run_provenance.subprocess, "run", fake_run)
+    if failing_call == "status":
+        reason = (
+            rf"commit '{PRODUCING_COMMIT}', dirty None; git_dirty_unavailable_reason: "
+            r"Command .*status.* timed out after 60\.0 seconds"
+        )
+    else:
+        reason = (
+            r"commit None, dirty False; git_unavailable_reason: "
+            r"Command .*rev-parse.* timed out after 60\.0 seconds"
+        )
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    with pytest.raises(
+        producer.EyeGeometryProducerError,
+        match=(
+            r"^The producing commit and its dirty state must be known to seal an "
+            rf"eye-geometry run \({reason}; each git call is bounded by 60 s\)\.$"
+        ),
+    ):
+        _produce(source, out_root, source_root)
+    assert timeouts == [60.0, 60.0, 60.0]
+    assert eye_geometry_run_path(RUN_NAME) not in out_root

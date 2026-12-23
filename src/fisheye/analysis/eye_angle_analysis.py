@@ -54,7 +54,10 @@ from fisheye.registry.derived_analysis_status import (
     emit_eye_angle_stage_completion,
 )
 from fisheye.shared.run_lineage_fingerprint import write_best_effort_run_lineage_attrs
-from fisheye.shared.run_provenance import build_writer_run_provenance
+from fisheye.shared.run_provenance import (
+    PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
+    build_writer_run_provenance,
+)
 from fisheye.shared.zarr_run_completion import mark_run_complete, mark_run_started, require_runs_parent
 from fisheye.shared.detect_reason_codec import REASON_BYTES_ENCODING, REASON_BYTES_MIN_WIDTH
 from fisheye.refinement.subject_eye_assignment import (
@@ -9027,6 +9030,9 @@ def run(
                 "instance_key_path": context.instance_key_path,
                 "source_acquisition_frame_index_path": context.frame_indices_path,
             },
+            # Completion under a provenance-requiring epoch refuses an unknown
+            # git_sha; the 2 s default can miss a cold network worktree.
+            git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
         ),
     )
     if _is_selector_eligible_eye_angle_output(
