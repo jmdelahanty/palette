@@ -204,9 +204,10 @@ Consequences:
 - **`fisheye.flow.lsf`** (as built): submits one job per attempt through `cluster.lsf.backend` (`build_ssh_bsub_runner`, `parse_bsub_job_id`) and waits on NFS evidence:
   - while a job runs, its job script touches a heartbeat file every 60 s;
   - on exit it writes `result.json` and then `exit_code`;
-  - an LSF output footer with no `exit_code` means the job died.
+  - an LSF output footer with no `exit_code` means the job died;
+  - a job can die and leave nothing on NFS (killed while pending, or its output never written). When the `bjobs` cache shows such a job ended, or no longer lists it, `wait` writes `lost.json` in the attempt folder (2026-12-23). The listing forgets a job after a while, so without this file a later run could not tell the dead attempt from a live one.
 
-  Only a job with no fresh heartbeat (pending, or silent) consults the shared `bjobs` cache. If the controller restarts, it re-attaches to a submitted attempt that has no exit record.
+  Only a job with no fresh heartbeat (pending, or silent) consults the shared `bjobs` cache. If the controller restarts, it re-attaches to a submitted attempt that has no exit record, no footer and no `lost.json`. A lost attempt is a failure: the next run starts a new numbered attempt, up to the limit. Reaching `max_wait_s` is not a loss, because the job may still run; nothing is recorded and the attempt stays attachable.
   - **Login-node contact budget (Jeremy, 2026-10-07): no per-job polling of the login nodes; at most one check-in every 5-10 minutes.** Concretely:
     - Snakemake's frequent per-job `status` calls never leave ws1. `status` reads only NFS evidence: the runtime envelope's running/final status JSON, and as a fallback the LSF `<job_id>.out` "Resource usage summary" footer (the same "ended" signal #286 uses). "Ended with no status JSON" means **failed**, not pending.
     - Only jobs with no file evidence (still `PEND`, or killed before the envelope started) need LSF itself. These are covered by **one batched `bjobs` call for all such jobs, at most once per 5 minutes**. The result is cached on ws1 (`<flow_root>/lsf_state.json` with its timestamp), and every `status` call reads that cache.

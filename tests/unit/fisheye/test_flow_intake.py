@@ -14,10 +14,14 @@ import pytest
 from fisheye.flow import intake as flow_intake
 from fisheye.flow.config import FlowConfigError, parse_config
 from fisheye.flow.lsf import (
+    LOST_SCHEMA,
     BjobsCache,
+    attachable,
     job_script,
     parse_bjobs,
+    read_lost,
     run_attempt,
+    unfinished_reason,
     wait,
     write_json_atomic,
 )
@@ -220,6 +224,130 @@ def test_run_attempt_submits_once_then_attaches_after_a_controller_restart(tmp_p
                          settings=config.lsf, cache=cache, bsub_runner=bsub, clock=clock, sleep=finish)
     assert result.exit_code == 0 and result.attempt_dir == attempt
     assert len(bsub_calls) == 1  # attached, not resubmitted
+
+
+# --- a job that dies and leaves nothing on NFS -------------------------------
+
+
+def _lost_then_retried(tmp_path, config, listing):
+    """Three controller runs over one step whose first job vanishes without a trace."""
+
+    clock = Clock()
+    step_dir = tmp_path / "flow" / "intake" / SHA / "import"
+    bsub_calls = []
+
+    def bsub(command, cwd=None):
+        bsub_calls.append(command)
+        return _completed(stdout=f"Job <{4241 + len(bsub_calls)}> is submitted to queue <short>.\n")
+
+    cache = BjobsCache(tmp_path / "lsf", min_interval_s=300,
+                       query=lambda: _completed(stdout=listing), clock=clock)
+
+    def run(sleep):
+        return run_attempt(step_dir, job_name="j", remote_repo=Path("/repo"), argv=["x"],
+                           settings=config.lsf, cache=cache, bsub_runner=bsub, clock=clock,
+                           sleep=sleep)
+
+    first = run(clock.sleep)
+
+    def finish(seconds):
+        clock.sleep(seconds)
+        (step_dir / "attempt-2" / "result.json").write_text(json.dumps(_probe("import")))
+        (step_dir / "attempt-2" / "exit_code").write_text("0\n")
+
+    second = run(finish)
+    return step_dir, first, second, bsub_calls
+
+
+@pytest.mark.parametrize("listing, lsf_state, reason", [
+    ("4242 EXIT\n", "EXIT", "LSF reports EXIT"),
+    ("9999 RUN\n", None, "no longer knows the job"),
+])
+def test_a_job_that_leaves_no_evidence_is_recorded_lost_and_the_next_run_resubmits(
+    tmp_path, config, listing, lsf_state, reason
+):
+    step_dir, first, second, bsub_calls = _lost_then_retried(tmp_path, config, listing)
+
+    assert first.exit_code == 1 and reason in first.reason
+    assert first.attempt_dir == step_dir / "attempt-1"
+    lost = read_lost(step_dir / "attempt-1")
+    assert lost["schema"] == LOST_SCHEMA and lost["job_id"] == "4242"
+    assert lost["lsf_state"] == lsf_state and lost["reason"] == first.reason
+    assert isinstance(lost["jobs_fetched_at"], float) and isinstance(lost["recorded_at"], float)
+    assert not attachable(step_dir / "attempt-1")
+    assert unfinished_reason(step_dir / "attempt-1") == first.reason
+    # Before the record existed, this run attached to the dead attempt again.
+    assert second.exit_code == 0 and second.attempt_dir == step_dir / "attempt-2"
+    assert len(bsub_calls) == 2
+
+
+def test_the_time_limit_is_not_a_loss_and_the_attempt_stays_attachable(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache = BjobsCache(tmp_path / "lsf", min_interval_s=300,
+                       query=lambda: _completed(stdout="4242 RUN\n"), clock=clock)
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert result.exit_code == 1 and "job may still run" in result.reason
+    assert clock() - 1_000_000 > config.lsf.max_wait_s
+    assert read_lost(attempt) is None and attachable(attempt)
+
+
+def test_an_attempt_past_the_time_limit_that_then_died_is_found_and_recorded(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    listing = {"stdout": "4242 RUN\n"}
+    cache = BjobsCache(tmp_path / "lsf", min_interval_s=300,
+                       query=lambda: _completed(**listing), clock=clock)
+    wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert attachable(attempt)
+
+    listing["stdout"] = "4242 EXIT\n"
+    clock.sleep(3600)
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert result.exit_code == 1 and "LSF reports EXIT" in result.reason
+    assert read_lost(attempt)["lsf_state"] == "EXIT" and not attachable(attempt)
+
+
+def test_a_failed_scheduler_query_never_records_a_loss(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache = BjobsCache(tmp_path / "lsf", min_interval_s=300,
+                       query=lambda: _completed(returncode=255, stderr="LSF is down"), clock=clock)
+    result = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert "job may still run" in result.reason
+    assert read_lost(attempt) is None and attachable(attempt)
+
+
+def test_an_exit_record_that_arrives_late_outranks_the_loss_record(tmp_path, config):
+    clock = Clock()
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, clock)
+    cache = BjobsCache(tmp_path / "lsf", min_interval_s=300,
+                       query=lambda: _completed(stdout="4242 EXIT\n"), clock=clock)
+    assert wait(attempt, settings=config.lsf, cache=cache, clock=clock,
+                sleep=clock.sleep).exit_code == 1
+    again = wait(attempt, settings=config.lsf, cache=cache, clock=clock,
+                 sleep=lambda _s: pytest.fail("a recorded loss is answered at once"))
+    assert again.exit_code == 1 and "LSF reports EXIT" in again.reason
+
+    (attempt / "result.json").write_text(json.dumps(_probe("import")))
+    (attempt / "exit_code").write_text("0\n")
+    late = wait(attempt, settings=config.lsf, cache=cache, clock=clock, sleep=clock.sleep)
+    assert late.exit_code == 0 and late.reason == "job reported"
+    assert not attachable(attempt)
+
+
+def test_a_loss_record_that_is_not_ours_is_ignored(tmp_path):
+    attempt = tmp_path / "attempt-1"
+    _submitted(attempt, Clock())
+    (attempt / "lost.json").write_text("{\"schema\": \"something.else\"}")
+    assert read_lost(attempt) is None and attachable(attempt)
+    (attempt / "lost.json").write_text("not json")
+    assert read_lost(attempt) is None and attachable(attempt)
+    assert unfinished_reason(tmp_path / "attempt-9") == "attempt was never submitted"
 
 
 def test_job_script_publishes_result_exit_code_and_heartbeat(tmp_path):

@@ -13,6 +13,12 @@ A running job proves liveness by touching ``heartbeat`` on NFS; it reports
 its result as ``result.json`` plus ``exit_code`` (both renamed into place).
 An LSF output footer with no ``exit_code`` means the job died: failed.
 
+A job can also die and leave nothing on NFS (killed while pending, or its
+output never written). The scheduler listing is then the only evidence, and
+the listing forgets a job after a while, so ``wait`` writes what it saw to
+``lost.json`` in the attempt folder. A lost attempt is over: it is never
+attached to again, and the next run starts a new numbered attempt.
+
 A step may run inside the Palette cluster image (``ContainerSpec``): the job
 hashes the ``.sif`` on the node, records the digest beside the attempt, and
 refuses (exit ``EXIT_IMAGE_MISMATCH``) before running anything when it differs
@@ -40,6 +46,8 @@ from fisheye.cluster.lsf.backend import (
 from fisheye.flow.config import LsfSettings
 
 ATTEMPT_SCHEMA = "palette.flow.lsf_attempt.v1"
+LOST_SCHEMA = "palette.flow.lsf_attempt_lost.v1"
+LOST_FILE = "lost.json"
 ATTEMPT_PLACEHOLDER = "{ATTEMPT}"
 LSF_FOOTER = "Resource usage summary"
 ENDED_STATES = frozenset({"DONE", "EXIT"})
@@ -320,6 +328,41 @@ def footer_present(attempt_dir: Path) -> bool:
         return False
 
 
+def read_lost(attempt_dir: Path) -> dict | None:
+    """The record ``wait`` left when the scheduler showed the job was gone."""
+
+    try:
+        document = json.loads((attempt_dir / LOST_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict) or document.get("schema") != LOST_SCHEMA:
+        return None
+    return document
+
+
+def _record_lost(
+    attempt_dir: Path,
+    *,
+    job_id: str,
+    reason: str,
+    lsf_state: str | None,
+    snapshot: dict[str, Any] | None,
+    now: float,
+) -> AttemptResult:
+    """Make a scheduler-only loss durable, so a later run does not attach to it."""
+
+    write_json_atomic(attempt_dir / LOST_FILE, {
+        "schema": LOST_SCHEMA,
+        "job_id": job_id,
+        "reason": reason,
+        # None: the listing no longer had the job.
+        "lsf_state": lsf_state,
+        "jobs_fetched_at": (snapshot or {}).get("jobs_fetched_at"),
+        "recorded_at": now,
+    })
+    return AttemptResult(attempt_dir, job_id, EXIT_LOST, None, reason)
+
+
 def submit(
     *,
     attempt_dir: Path,
@@ -384,28 +427,40 @@ def wait(
         if footer_present(attempt_dir):
             return AttemptResult(attempt_dir, job_id, EXIT_LOST, None,
                                  "LSF job ended without an exit record (killed or crashed)")
-        now = clock()
-        if now - submitted_at > settings.max_wait_s:
+        lost = read_lost(attempt_dir)
+        if lost is not None:
             return AttemptResult(attempt_dir, job_id, EXIT_LOST, None,
-                                 f"stopped waiting after {settings.max_wait_s}s (job may still run)")
+                                 str(lost.get("reason") or "attempt was recorded as lost"))
+        now = clock()
+        in_grace = False
         if not _heartbeat_fresh(attempt_dir, now, settings.heartbeat_stale_s):
             snapshot = cache.get()
             state = ((snapshot or {}).get("jobs") or {}).get(job_id)
             jobs_at = (snapshot or {}).get("jobs_fetched_at")
             if state in ENDED_STATES:
                 # Output files can trail the scheduler over NFS: one grace poll.
+                in_grace = True
                 if ended_seen_at is None:
                     ended_seen_at = now
                 elif now - ended_seen_at >= settings.poll_s:
-                    return AttemptResult(attempt_dir, job_id, EXIT_LOST, None,
-                                         f"LSF reports {state} but no exit record appeared")
+                    return _record_lost(
+                        attempt_dir, job_id=job_id, lsf_state=state, snapshot=snapshot, now=now,
+                        reason=f"LSF reports {state} but no exit record appeared")
             elif (
                 state is None
                 and isinstance(jobs_at, (int, float))
                 and jobs_at - submitted_at > settings.bjobs_min_interval_s
             ):
-                return AttemptResult(attempt_dir, job_id, EXIT_LOST, None,
-                                     "LSF no longer knows the job and it left no evidence")
+                return _record_lost(
+                    attempt_dir, job_id=job_id, lsf_state=None, snapshot=snapshot, now=now,
+                    reason="LSF no longer knows the job and it left no evidence")
+        # The time limit is not a loss: the job may still run, so nothing is
+        # recorded and a later run attaches again. It comes after the scheduler
+        # check, and never cuts the grace poll short, so that an attempt that is
+        # past the limit and dead is still found and recorded.
+        if not in_grace and now - submitted_at > settings.max_wait_s:
+            return AttemptResult(attempt_dir, job_id, EXIT_LOST, None,
+                                 f"stopped waiting after {settings.max_wait_s}s (job may still run)")
         sleep(settings.poll_s)
 
 
@@ -417,12 +472,23 @@ def _heartbeat_fresh(attempt_dir: Path, now: float, stale_s: int) -> bool:
 
 
 def attachable(attempt_dir: Path | None) -> bool:
-    """A submitted attempt with no exit record and no LSF footer: wait on it."""
+    """A submitted attempt with no exit record, LSF footer or loss record: wait on it."""
 
     if attempt_dir is None or not (attempt_dir / "submission.json").is_file():
         return False
     code, _ = read_exit(attempt_dir)
-    return code is None and not footer_present(attempt_dir)
+    return code is None and not footer_present(attempt_dir) and read_lost(attempt_dir) is None
+
+
+def unfinished_reason(attempt_dir: Path) -> str:
+    """Why an attempt that is not attachable has no exit record (for status)."""
+
+    if footer_present(attempt_dir):
+        return "LSF job ended without an exit record"
+    lost = read_lost(attempt_dir)
+    if lost is not None:
+        return str(lost.get("reason") or "attempt was recorded as lost")
+    return "attempt was never submitted"
 
 
 def run_attempt(
@@ -462,13 +528,17 @@ __all__ = [
     "ContainerSpec",
     "EXIT_IMAGE_MISMATCH",
     "IMAGE_SHA256_FILE",
+    "LOST_FILE",
+    "LOST_SCHEMA",
     "attachable",
     "build_ssh_bjobs_runner",
     "job_script",
     "latest_attempt_dir",
     "parse_bjobs",
+    "read_lost",
     "run_attempt",
     "submit",
+    "unfinished_reason",
     "wait",
     "write_json_atomic",
 ]
