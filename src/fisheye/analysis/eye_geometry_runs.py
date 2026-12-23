@@ -163,6 +163,7 @@ from ..shared.atomic_run_publisher import (
 from ..shared.eye_geometry_pixel_source import (
     DEFAULT_MAX_BLOCK_ROWS,
     PIXELS_UNAVAILABLE_POLICY,
+    EyeGeometryPixelReader,
     EyeGeometryPixelReaderProvider,
     EyeGeometryPixelVerificationError,
     eye_geometry_pixel_reader_provider_factory,
@@ -211,7 +212,14 @@ from ..shared.mask_geometry import (
     registered_eye_geometry_recipe,
 )
 from ..shared.mask_store import MaskStore, open_mask_store
-from ..shared.run_provenance import build_writer_run_provenance, fisheye_version, git_identity
+from ..shared.run_provenance import (
+    PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
+    build_writer_run_provenance,
+    describe_unknown_git_identity,
+    fisheye_version,
+    git_identity,
+    known_commit_and_dirty,
+)
 from ..shared.subject_shape_coordinate_publication import project_subject_shape_ellipses
 from ..shared.zarr.subject_mask_core_publication import (
     SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
@@ -944,14 +952,25 @@ def _check_consumed_digests(
 
 
 def _producing_code_identity() -> tuple[str, bool]:
-    identity = git_identity()
-    sha = identity.get("git_sha")
-    dirty = identity.get("git_dirty")
-    if not isinstance(sha, str) or len(sha) != 40 or type(dirty) is not bool:
+    """The commit and dirty state sealed in the run's execution record.
+
+    Each git call is bounded by ``PRODUCING_CODE_GIT_TIMEOUT_SECONDS`` (the
+    2 s default is too short for a first ``git status`` on a cold network
+    worktree); an unknown identity is refused with git's reason.
+    """
+
+    identity = git_identity(git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS)
+    known = known_commit_and_dirty(identity)
+    if known is None:
         raise EyeGeometryProducerError(
-            "The producing commit and its dirty state must be known to seal an eye-geometry run."
+            "The producing commit and its dirty state must be known to seal an "
+            "eye-geometry run ("
+            + describe_unknown_git_identity(
+                identity, git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS
+            )
+            + ")."
         )
-    return sha, dirty
+    return known
 
 
 def _require_standalone_output(source: ResolvedEyeGeometrySource, output_root: Any) -> None:
@@ -1036,7 +1055,8 @@ def write_eye_geometry_run(
     provider the caller actually used and is sealed in the scientific
     identity; :func:`apply_eye_geometry_run` builds it from how it obtained
     the provider.  A ``verified_pixel_reader`` record is refused unless
-    ``pixel_provider`` is an ``EyeGeometryPixelReaderProvider``.
+    ``pixel_provider`` is exactly an ``EyeGeometryPixelReaderProvider`` (not a
+    subclass) whose ``reader`` is exactly an ``EyeGeometryPixelReader``.
     ``workers > 1`` needs a filesystem source archive.  With a provider that
     offers ``scope_worker_spec`` (the verified pixel reader) and more than one
     digest scope, ``workers > 1`` reads each digest scope in its own worker
@@ -1070,11 +1090,15 @@ def write_eye_geometry_run(
         raise EyeGeometryProducerError(f"pixel_provider_record refused: {exc}") from exc
     if not isinstance(pixel_provider_record, Mapping) or dict(pixel_provider_record) != provider_record:
         raise EyeGeometryProducerError("pixel_provider_record must be exactly {'kind', 'factory'}.")
-    if provider_record["kind"] == PIXEL_PROVIDER_KIND_VERIFIED_READER and not isinstance(
-        provider, EyeGeometryPixelReaderProvider
+    # Exact types, not isinstance: a subclass, or the real provider wrapped
+    # around another reader, is not the verified pixel reader.
+    if provider_record["kind"] == PIXEL_PROVIDER_KIND_VERIFIED_READER and (
+        type(provider) is not EyeGeometryPixelReaderProvider
+        or type(getattr(provider, "reader", None)) is not EyeGeometryPixelReader
     ):
         raise EyeGeometryProducerError(
-            "A verified_pixel_reader record needs the verified pixel reader provider."
+            "A verified_pixel_reader record needs the verified pixel reader provider "
+            "(exactly EyeGeometryPixelReaderProvider over an EyeGeometryPixelReader)."
         )
     _require_standalone_output(source, output_root)
     _require_new_run(output_root, run_name)
@@ -1268,6 +1292,7 @@ def write_eye_geometry_run(
             command=command or (" ".join(sys.argv) if sys.argv else "eye_geometry_runs"),
             params=params,
             input_run_ids={REFINED_RUNS_PARENT: source.refined_run_name},
+            git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
         )
         manifest_digest = seal_eye_geometry_run(
             output_root,
