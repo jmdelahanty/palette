@@ -39,11 +39,13 @@ from fisheye.shared.detect_reason_codec import (
     write_reason_columns,
 )
 from fisheye.shared.recovered_training_review_contract import (
+    NATIVE_HEAD_SOURCE_MASKS,
     NATIVE_REVIEW_SCHEMA,
     HEAD_ANCHORED_FALLBACK_SUCCESSOR_POLICY,
     REFERENCED_CROP_SUCCESSOR_POLICIES,
     REFERENCED_CROP_SUCCESSOR_POLICY,
     initial_contract_digest,
+    native_head_source,
 )
 from fisheye.shared.refined_subject_mask_mutation import (
     resolve_mutable_refined_subject_mask_run,
@@ -117,6 +119,28 @@ _IDENTITY_ARRAYS = (
     "source_refined_row_ids",
     "source_detect_row_index",
 )
+
+
+# A successor carries the source pose's head points as the orientation
+# supplier. For a payload whose head points are mask centroids, those are
+# centroids of the masks *before* the Apply, and the payload has no source
+# keypoint run to fall back on, so no successor is derived for it.
+MASK_HEAD_SOURCE_REFUSAL = (
+    "Tail successor refresh does not support a native payload whose head points "
+    "came from masks (head_source='masks'): its head points are centroids of the "
+    "masks before this Apply. Generate a new version from the corrected masks "
+    "instead: python -m fisheye.training.native_mask_tail_review ARCHIVE "
+    "--head-source masks --mask-run MASK_RUN --refined-mask-run MASK_EDIT_RUN "
+    "--version NEW_VERSION --report REPORT"
+)
+
+
+def refuse_mask_head_source(pose_attrs):
+    """Refuse, by name, a successor of a mask-sourced native payload."""
+    if native_head_source(pose_attrs.get("source_bindings") or {}) == (
+        NATIVE_HEAD_SOURCE_MASKS
+    ):
+        raise ValueError(MASK_HEAD_SOURCE_REFUSAL)
 
 
 def _safe_name(value):
@@ -208,6 +232,7 @@ def _capture(
     reference_crop = successor_format in _REFERENCED_CROP_FORMATS
     mask = resolve_mutable_refined_subject_mask_run(root, mask_name)
     pose = root[f"refined_keypoints_runs/{pose_name}"]
+    refuse_mask_head_source(pose.attrs)
     crop_name = keypoint_source_crop_run_from_attributes(pose.attrs)
     crop = root[f"crop_runs/{crop_name}"]
     if crop_anchoring(root, crop) != UNANCHORED or not is_recovered_roi_review(
@@ -771,6 +796,7 @@ def regenerate_training_tail_version(
         raise ValueError("A durable mask Apply ID is required")
     with archive_metadata_publication_lock(archive):
         root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
+        refuse_mask_head_source(root[f"refined_keypoints_runs/{pose_name}"].attrs)
         prior_proofs = _prior_apply_proofs(
             root,
             apply_id=apply_id,

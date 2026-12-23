@@ -719,6 +719,59 @@ row is refused, and so is an anchor run made before that digest was recorded
 (seed it again). A run a person edited is accepted the usual way, after a
 review session in the box app.
 
+### Tail keypoints from reviewed masks: where the head points come from
+
+`fisheye.training.native_mask_tail_review` seeds a 19-point annotation version
+(`head_tail11_fins_v2`) from a store's approved dense masks; the full
+description is in `docs/training/native_mask_tail_review.md`. The tail is
+oriented by three head points, `swim_bladder`, `eye_left` and `eye_right`.
+`--head-source` names where they come from, and there is no fallback between
+the two:
+
+```bash
+# Head points from an approved keypoint run (the default).
+scripts/py -m fisheye.training.native_mask_tail_review "$TRAINING_ZARR" \
+  --mask-run <approved mask run> --head-source keypoints \
+  --keypoint-run <approved refined keypoint run> \
+  --version tail19_v001 --report receipt.json
+
+# Head points from the approved masks themselves; no keypoint run is read.
+scripts/py -m fisheye.training.native_mask_tail_review "$TRAINING_ZARR" \
+  --mask-run <approved mask run> --head-source masks \
+  --version tail19_v002 --report receipt.json
+```
+
+Both are dry runs unless `--apply` is given.
+
+- `keypoints` behaves exactly as before the option existed. `--keypoint-run`
+  is required, and the run's head, snout and fin landmarks are carried by name
+  (origin `existing_keypoint`).
+- `masks` refuses `--keypoint-run`. The mask run must also carry `eye_left`
+  and `eye_right` channels, with every component approved as before. Each head
+  point is the pixel centroid of that row's channel
+  (`fisheye.shared.mask_geometry.mask_pixel_centroid`) plus half a pixel, which
+  puts it in the stored keypoint convention (pixel `i` is centred at
+  `i + 0.5`). Left and right are the mask run's own channel names. The snout
+  tip is derived from the body mask and the fins start missing. Head points
+  are recorded with origin `mask_derived`.
+- With `masks`, a row whose swim-bladder or eye channel is empty keeps that
+  head point missing. The row stays in the version, no tail is derived, and
+  the reason is recorded (`tail_derivation_failed:...`).
+- The version records its head source: the source binding carries
+  `head_source: masks` and `head_point_method`, and names no keypoint run; the
+  recipe's `orientation` is
+  `approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi`.
+  Keypoint-sourced versions are written exactly as before, without these keys.
+- A mask Apply in the labeling web app does not refresh the tail of a
+  mask-sourced version (`tail_refresh_status:
+  not_supported_mask_head_source`, shown in the mask editor as a notice and
+  recorded so it is still shown after a reload); the mask edits are still
+  applied. Nothing marks the existing keypoint version stale. Derive a
+  new version from the corrected masks with `--head-source masks
+  --refined-mask-run <mask edit run>`. Its head points are recomputed from the
+  corrected masks. A version's corrected masks seed only a version with the
+  same head source.
+
 ### Recordings whose video no longer exists (recovered stores)
 
 Some recordings survive only as `<recording>_recovered_training.zarr`: the
