@@ -538,8 +538,9 @@ def test_http_mask_apply_on_mask_sourced_payload_reports_the_refusal_after_reloa
             assert state["state"]["edit_revision"] == revision
             # The edit changed a derivation channel of row 1 of a version
             # that was never approved, so the refused refresh opens no
-            # re-approval task and names the version for regeneration
-            # (2026-12-23; web_keypoint_mask_reapproval). The refusal itself
+            # re-approval task; the offer names the version, which is to be
+            # approved and then re-approved (2026-12-23;
+            # web_keypoint_mask_reapproval). The refusal itself
             # is unchanged.
             assert state["state"]["tail_refresh"] == {
                 key: applied["state"]["tail_refresh"][key]

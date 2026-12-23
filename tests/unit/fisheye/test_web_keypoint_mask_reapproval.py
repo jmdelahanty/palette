@@ -341,7 +341,9 @@ def test_editor_state_names_outdated_rows_and_ordinary_approve_stays_refused(out
     assert notice["status"] == OUTDATED
     assert [r["roi_idx"] for r in notice["outdated_rows"]] == [0, 2]
     assert notice["reapproval_available"] is True
-    assert "Approving them as usual does not change that" in notice["message"]
+    assert "approving the version as usual does not change that" in notice["message"]
+    assert "Use 'Re-approve against corrected masks'" in notice["message"]
+    assert notice["rows_to_view"] == [0, 2] and notice["rows_changed_since_viewed"] == []
     # An ordinary approval is recorded but export still refuses the version,
     # and the editor still says why.
     _set_state(path, run, "approved")
@@ -662,7 +664,7 @@ def test_an_erased_channel_is_marked_empty_and_still_served(outdated):
 # Re-approval tasks only for approved versions
 
 
-def test_an_unapproved_outdated_version_gets_no_task_and_is_named_for_regeneration(mask_version, tmp_path):
+def test_an_unapproved_outdated_version_gets_no_task_until_it_is_approved(mask_version, tmp_path):
     path, result, run = mask_version
     edit = result["paths"]["mask_edit"]
     _set_state(path, run, "needs_review")
@@ -675,13 +677,14 @@ def test_an_unapproved_outdated_version_gets_no_task_and_is_named_for_regenerati
     )
     assert "tail_refresh_tasks" not in offer
     assert offer["tail_refresh_outdated_unapproved"] == [
-        {"refined_run": run, "review_state": "needs_review", "outdated_row_count": 1}
+        {"refined_run": run, "review_state": "needs_review", "outdated_row_count": 1,
+         "head_source": "masks"}
     ]
     assert _reapproval_tasks(store) == []
     (event,) = store.list_events(task_id="mask-task", event_type=TASK_OFFER_EVENT)
     (version,) = event["after"]["versions"]
     assert version["task_opened"] is False
-    assert version["no_task_reason"] == "not_approved_regenerate_from_corrected_masks"
+    assert version["no_task_reason"] == "not_approved_yet_reapprove_after_approval"
     assert tail_successor_offer(store, runtime) == offer
     store.close()
 
@@ -913,4 +916,126 @@ def test_a_replacement_task_that_cannot_be_created_restores_the_older_task(mask_
     )
     assert offer["tail_refresh_reapproval_task_error"] == "ValueError: cannot write this task"
     assert store.get_task(first["task_id"])["state"] == "pending"
+    store.close()
+
+
+# --------------------------------------------------------------------------
+# A version still being labeled: keep labeling, approve, then re-approve
+
+
+def test_http_unapproved_version_is_finished_approved_and_reapproved_keeping_hand_points(tmp_path, scratch):
+    from fisheye.labeling.web_responses import raw_array_payload
+    from fisheye.training import native_mask_tail_review as native
+    from tests.unit.fisheye.native_mask_head_fixtures import build_native_store
+    from tests.unit.fisheye.test_labeling_web_routes import _running_server
+
+    path = build_native_store(tmp_path / "labeling.zarr", with_pose=False)
+    result = native.generate_native_mask_review(
+        archive=path, mask_run="masks", version="m1", head_source="masks", apply=True,
+        scratch_root=scratch,
+    )
+    run = result["paths"]["pose_edit"].split("/")[1]
+    mask_run = result["paths"]["mask_edit"].split("/")[1]
+    store = _store(tmp_path, "alice")
+    _keypoint_task(store, path, run, "kp", "alice")
+    store.upsert_task(
+        recording_id=RECORDING, task_id="mask-task", workflow_kind="subject_mask_component",
+        run_name=mask_run, component_name="eye_left", task_assignee_user="alice",
+        scope={"zarr_path": str(path), "refined_run": mask_run},
+    )
+    kp = f"/api/sessions/{store.create_session(task_id='kp', user='alice').session_id}/keypoints"
+    mask = f"/api/sessions/{store.create_session(task_id='mask-task', user='alice').session_id}/subject-mask"
+    pose_path = f"refined_keypoints_runs/{run}"
+
+    with _running_server(store, user="alice") as base:
+        # 1. Hand-place fin points on rows 0 and 1 through Save and Apply.
+        for position in (0, 1):
+            status, nav = _http(base, kp + "/nav", {"position": position})
+            assert status == 200, nav
+            status, current = _http(base, kp + "/roi/current")
+            assert "mask_reapproval_row" not in current and "mask_derivation" not in current["state"]
+            fins = [i for i, label in enumerate(current["labels"]) if "pectoral" in label]
+            assert fins
+            points = [list(p) for p in current["points"]]
+            for offset, index in enumerate(fins):
+                points[index] = [70.0 + offset + position, 50.0 + offset]
+            assert all(None not in p for p in points)
+            status, saved = _http(base, kp + "/save", {
+                "points": points, "target_token": current["state"]["target_token"],
+            })
+            assert status == 200, saved
+        status, applied = _http(base, kp + "/apply", {
+            "apply_id": "fins", "checkpoint_snapshot_sha256": saved["state"]["checkpoint_snapshot_sha256"],
+            "target_token": saved["state"]["target_token"],
+        })
+        assert status == 200, applied
+        pose = _root(path)[pose_path]
+        hand_points = np.asarray(pose["keypoints_roi"][:, fins]).copy()
+        hand_origins = np.asarray(pose["keypoint_origin"][:]).copy()
+        assert np.isfinite(hand_points[:2]).all()
+
+        # 2. Correct a derivation channel of row 1 through mask Save and Apply.
+        status, nav = _http(base, mask + "/nav", {"position": 1})
+        changed = np.asarray(_root(path)[result["paths"]["mask_edit"]]["masks_roi"][1, LEFT]).copy()
+        changed[26, 63] = 1 - changed[26, 63]
+        status, saved_mask = _http(base, mask + "/save", {
+            "mask": raw_array_payload(changed), "target_token": nav["state"]["target_token"],
+        })
+        assert status == 200, saved_mask
+        status, mask_applied = _http(base, mask + "/apply", {
+            "apply_id": "mask-fix", "target_token": saved_mask["state"]["target_token"],
+        })
+        assert status == 200, mask_applied
+        offer = mask_applied["result"]
+        assert offer["tail_refresh_status"] == "not_supported_mask_head_source"
+        assert "tail_refresh_tasks" not in offer
+        assert offer["tail_refresh_outdated_unapproved"] == [{
+            "refined_run": run, "review_state": None, "outdated_row_count": 1,
+            "head_source": "masks",
+        }]
+        assert _reapproval_tasks(store) == []
+        (event,) = store.list_events(task_id="mask-task", event_type=TASK_OFFER_EVENT)
+        assert event["after"]["versions"][0]["no_task_reason"] == "not_approved_yet_reapprove_after_approval"
+
+        # 3. The keypoint editor says what to do, in order, and shows row 1's
+        # corrected outline already; viewing it now counts later.
+        status, state = _http(base, kp + "/state")
+        notice = state["state"]["mask_derivation"]
+        assert notice["status"] == "outdated" and notice["review_state"] is None  # never reviewed
+        assert [r["roi_idx"] for r in notice["outdated_rows"]] == [1]
+        assert notice["next_steps"][0] == "Keep labeling: finish the labels and approve the version."
+        assert notice["next_steps"][-1] == "Use 'Re-approve against corrected masks'."
+        assert "ROI 1." in notice["message"] and "hand-placed points (fins included)" in notice["message"]
+        assert notice["reapproval_available"] is False and notice["rows_to_view"] == [1]
+        status, nav = _http(base, kp + "/nav", {"position": 1})
+        status, current = _http(base, kp + "/roi/current")
+        assert current["mask_reapproval_row"]["served"] is True
+        assert any(o["changed"] and o["points"] for o in current["mask_reapproval_row"]["outlines"])
+        status, refused = _http(base, kp + "/mask-reapproval", {"target_token": current["state"]["target_token"]})
+        assert status == 409 and refused["error"] == "review_state_not_approved"
+        assert "review state is unset. Keep labeling: finish the labels and approve the version, then re-approve" in refused["details"]
+        assert "Rows you have already viewed with the corrected outline still count" in refused["details"]
+        assert "hand-placed points (fins included) and hand corrections are lost" in refused["details"]
+
+        # 4. Approve as usual in this whole-run session: the refreshed state
+        # offers re-approval at once, with nothing left to view.
+        status, approved = _http(base, kp + "/review-status", {
+            "state": "approved", "target_token": current["state"]["target_token"],
+        })
+        assert status == 200, approved
+        after = approved["state"]["mask_derivation"]
+        assert after["review_state"] == "approved" and after["reapproval_available"] is True
+        assert after["rows_to_view"] == [] and after["rows_changed_since_viewed"] == []
+        assert after["next_steps"][0].startswith("View each outdated row")
+        with pytest.raises(OutdatedMaskDerivationError):
+            require_current_mask_derivation(_root(path), run)
+
+        # 5. Re-approve: export accepts, and the hand-placed points are untouched.
+        status, done = _http(base, kp + "/mask-reapproval", {"target_token": approved["state"]["target_token"]})
+        assert status == 200, done
+        assert [r["roi_idx"] for r in done["result"]["reapproved_rows"]] == [1]
+    assert require_current_mask_derivation(_root(path), run).status == CURRENT
+    pose = _root(path)[pose_path]
+    assert np.asarray(pose["keypoints_roi"][:, fins]).tobytes() == hand_points.tobytes()
+    assert np.asarray(pose["keypoint_origin"][:]).tobytes() == hand_origins.tobytes()
     store.close()

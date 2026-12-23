@@ -28,6 +28,7 @@ function getNode(id) {
 }
 const notice = {status:"outdated", message:"These labels were derived from masks that have since been corrected.",
   outdated_rows:[{roi_idx:0}, {roi_idx:2}], reapproval_available:true, review_state:"approved",
+  rows_to_view:[0, 2], rows_changed_since_viewed:[],
   ordinary_approve_warning: mode === "outdated" ? "Setting the review state in this task records it for this task's 2 row(s) only." : null};
 const recordNotice = {status:"current", message:"These labels are current with their masks.", outdated_rows:[],
   reapproval_available:false, review_state:"approved", reapproval_record_row_count:2,
@@ -104,7 +105,9 @@ const run = (code) => vm.runInContext(code, context);
   assert(singles.length >= 2, "a one-pixel outline is a dot at the same place as the point (3.5, 4.5)");
   assert.strictEqual(controls.hidden, false);
   const text = getNode("mask-reapproval-notice").textContent;
-  assert(text.includes("since been corrected") && text.includes("Outdated rows (ROI): 0, 2"));
+  assert(text.includes("since been corrected"));
+  // Row 0 is on screen and recorded as shown, so only row 2 is still to view.
+  assert(text.includes("Rows still to view (ROI): 2."), text);
   assert(text.includes("This row is outdated (eye_left)"));
   assert(text.includes("corrected mask empty (erased) for swim_bladder"));
   assert(text.includes("records that you were shown these masks"));

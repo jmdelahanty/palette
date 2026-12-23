@@ -779,10 +779,10 @@
             escapeSupportText(tailOffer.tail_refresh_detail) +
             (tailTasks.length ? " The tail labels are outdated against the corrected masks; re-approve them in " +
               tailTasks.map((task) => escapeSupportText(task.task_id)).join(", ") +
-              " (<a href=\"/my-work\">your task queue</a>) or regenerate them." : "") +
-            (tailUnapproved.length ? " " + tailUnapproved.length + " version(s) that are not approved (" +
+              " (<a href=\"/my-work\">your task queue</a>). Regenerating them instead starts fresh: hand-placed points and hand corrections are lost." : "") +
+            (tailUnapproved.length ? " " + tailUnapproved.length + " version(s) not approved yet (" +
               tailUnapproved.map((item) => escapeSupportText(item.refined_run)).join(", ") +
-              ") are outdated against the corrected masks and must be regenerated from them; they cannot be re-approved." : "") +
+              ") are outdated against the corrected masks. Keep labeling: finish and approve each version, then re-approve its outdated rows against the corrected masks in the keypoint editor, which lists them and draws the corrected outlines. Regenerating instead starts fresh: hand-placed points and hand corrections are lost." : "") +
             (tailOffer.tail_refresh_reapproval_task_error ? " The tail labels are outdated against the corrected masks, and the re-approval task could not be created (" +
               escapeSupportText(tailOffer.tail_refresh_reapproval_task_error) + "). Tell the administrator." : "") + "</p>"
           : "");

@@ -881,9 +881,12 @@ Three ways out:
   `native_mask_tail_review` or `recover_merged_subject_masks` with
   `--refined-mask-run <the corrected mask edit run>` and a new `--version`.
   Remaking re-derives the labels, so hand-placed labels on mask-derived points
-  are lost.
+  are lost; a masks-head version starts fresh, losing hand-placed points (fins
+  included) and hand corrections too.
 - Approve the labels again against the corrected masks (re-approval), which
-  keeps the existing labels. This is done in the labeling web app.
+  keeps the existing labels. This is done in the labeling web app, on an
+  approved version; a version still being labeled is finished and approved
+  first, then re-approved.
 - Give the outdated run another review state, so it is not the approved run.
 
 **Re-approval record.** A re-approval adds a `mask_reapproval` entry to the
@@ -964,9 +967,14 @@ again until it is re-approved.
   scoped to its outdated rows (`target_roi_indices`, scope key
   `mask_reapproval`), and offers it in the mask editor's notice. A retried
   Apply finds the same task; a later Apply that changes the outdated rows
-  supersedes it with a new one. An outdated version that is not approved gets
-  no task (re-approval keeps an existing approval); the notice names it for
-  regeneration from the corrected masks. Opening the tasks never fails the
+  supersedes it with a new one. An outdated version that is not approved yet
+  gets no task, because re-approval keeps an existing approval. Labeling goes
+  on: finish the labels and approve the version, then re-approve its outdated
+  rows against the corrected masks. The keypoint editor lists those rows and
+  draws the corrected outlines before the approval too, and rows viewed then
+  still count. Regenerating the version from the corrected masks is the
+  alternative, at a cost: a masks-head version starts fresh, so hand-placed
+  points (fins included) and hand corrections are lost. Opening the tasks never fails the
   mask Apply: an error is recorded once per Apply
   (`mask_reapproval_task_error`), the Apply's effects still complete, and the
   notice says the re-approval task could not be created. That Apply's effects

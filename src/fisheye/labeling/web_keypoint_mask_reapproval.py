@@ -154,10 +154,69 @@ def runtime_mask_derivation_check(runtime: Any, *, refresh: bool = False):
         return cached[1]
     check = check_mask_derivation(root, run)
     try:
-        runtime.mask_derivation_cache = (key, check)
+        # The third slot holds the outdated rows' digests once read.
+        runtime.mask_derivation_cache = (key, check, {})
     except AttributeError:  # pragma: no cover - a runtime without attributes
         pass
     return check
+
+
+def _runtime_outdated_digests(runtime: Any, check) -> dict[int, dict[str, str]] | None:
+    """Current digests of the cached check's outdated rows (read once per cache key)."""
+    cached = getattr(runtime, "mask_derivation_cache", None)
+    memo = cached[2] if isinstance(cached, tuple) and len(cached) > 2 and cached[1] is check else None
+    if memo is not None and "digests" in memo:
+        return memo["digests"]
+    session = runtime.review_session
+    root = open_zarr_root(str(session.zarr_path), mode="r", use_consolidated=False)
+    try:
+        digests = mask_derivation_row_digests(
+            root, str(session.refined_run), [row.roi_idx for row in check.outdated_rows]
+        )
+    except MaskReapprovalError:
+        digests = None
+    if memo is not None:
+        memo["digests"] = digests
+    return digests
+
+
+def regeneration_cost(head_source: str | None) -> str:
+    """What regenerating a mask-derived version from the corrected masks loses."""
+    if head_source == "masks":
+        return (
+            "for a masks-head version it starts fresh, so hand-placed points (fins included) "
+            "and hand corrections are lost"
+        )
+    return "it re-derives the labels, so hand corrections of mask-derived points are lost"
+
+
+def _outdated_message(check, state, rows) -> tuple[str, list[str]]:
+    """The notice for an outdated version, and its next steps in order."""
+    listed = ", ".join(str(row["roi_idx"]) for row in rows)
+    head = (
+        f"These labels were derived from masks that have since been corrected "
+        f"({', '.join(check.changed_channels)}) in {len(rows)} row(s): ROI {listed}. "
+        "Training export refuses them until those rows are re-approved against the "
+        "corrected masks; approving the version as usual does not change that."
+    )
+    alternative = (
+        "Regenerating the labels from the corrected masks is the alternative, but "
+        + regeneration_cost(check.head_source) + "."
+    )
+    if state == APPROVED:
+        steps = [
+            "View each outdated row; its corrected mask outline is drawn over the image.",
+            "Use 'Re-approve against corrected masks'.",
+        ]
+    else:
+        steps = [
+            "Keep labeling: finish the labels and approve the version.",
+            "View each outdated row; its corrected mask outline is drawn over the image "
+            "already, and rows you view now still count after the approval.",
+            "Use 'Re-approve against corrected masks'.",
+        ]
+    numbered = " ".join(f"{index}. {step}" for index, step in enumerate(steps, 1))
+    return f"{head} {numbered} {alternative}", steps
 
 
 def _review_state(attrs: Mapping[str, Any]) -> str | None:
@@ -236,20 +295,25 @@ def keypoint_mask_derivation_notice(runtime: Any, store: Any = None) -> dict[str
         return None
     state = _review_state(attrs)
     outdated = [_row_summary(row) for row in check.outdated_rows]
+    steps: list[str] = []
+    to_view = changed_since = None
     if check.status == OUTDATED:
-        message = (
-            f"These labels were derived from masks that have since been corrected "
-            f"({', '.join(check.changed_channels)}) in {len(outdated)} row(s). Training "
-            "export refuses them, whatever the review state. Approving them as usual does "
-            "not change that: view each outdated row with the corrected mask outline, then "
-            "re-approve against the corrected masks, or regenerate the labels from the "
-            "corrected masks."
-        )
+        message, steps = _outdated_message(check, state, outdated)
+        digests = _runtime_outdated_digests(runtime, check) if store is not None else None
+        if digests is not None:
+            _served, not_viewed, changed = reapproval_readiness(
+                store, recording_id=runtime.recording_id, archive=_archive(session.zarr_path),
+                run=str(session.refined_run), reviewer=runtime.user, check=check,
+                current_digests=digests,
+            )
+            to_view = [row["roi_idx"] for row in not_viewed]
+            changed_since = [row["roi_idx"] for row in changed]
     elif check.status == UNVERIFIABLE:
         message = (
             "These labels were derived from masks, and whether they are still current "
-            f"with them cannot be checked ({check.reason}). Training export refuses them; "
-            "regenerate the labels from the current masks."
+            f"with them cannot be checked ({check.reason}). Training export refuses them, "
+            "and they cannot be re-approved; regenerate the labels from the current masks ("
+            + regeneration_cost(check.head_source) + ")."
         )
     else:
         message = (
@@ -274,6 +338,12 @@ def keypoint_mask_derivation_notice(runtime: Any, store: Any = None) -> dict[str
         "review_state": state,
         "reapproval_available": check.status == OUTDATED and state == APPROVED,
         "reapproval_task": reapproval_task,
+        # In order; for an outdated version that is not approved: finish and
+        # approve, view the rows, re-approve.
+        "next_steps": steps,
+        # For this reviewer, from the served-row events (None when unknown).
+        "rows_to_view": to_view,
+        "rows_changed_since_viewed": changed_since,
         "ordinary_approve_warning": _ordinary_approve_warning(
             scoped_rows=scoped_rows, record_rows=record_rows,
             reapproval_task=reapproval_task, status=check.status,
@@ -558,9 +628,12 @@ def mask_reapproval_request(
             if state != APPROVED:
                 return _refuse(
                     "review_state_not_approved",
-                    f"Re-approval keeps an existing approval; this version's review state is "
-                    f"{state or 'unset'}. Approve the version first, then re-approve its "
-                    "outdated rows against the corrected masks.",
+                    f"Re-approval keeps an existing approval, and this version's review state "
+                    f"is {state or 'unset'}. Keep labeling: finish the labels and approve the "
+                    "version, then re-approve its outdated rows against the corrected masks. "
+                    "Rows you have already viewed with the corrected outline still count. "
+                    "Regenerating the labels from the corrected masks is the alternative, but "
+                    + regeneration_cost(check.head_source) + ".",
                     review_state=state,
                     mask_derivation=summary,
                 )
@@ -768,7 +841,7 @@ def _ensure_reapproval_task(store, runtime, *, archive, zarr_path, run, check, a
     return _task_summary(created)
 
 
-NO_TASK_NOT_APPROVED = "not_approved_regenerate_from_corrected_masks"
+NO_TASK_NOT_APPROVED = "not_approved_yet_reapprove_after_approval"
 
 
 def mask_reapproval_tasks_after_refused_refresh(
@@ -780,8 +853,10 @@ def mask_reapproval_tasks_after_refused_refresh(
     run that is outdated now. Re-approval keeps an existing approval, so only
     an approved version gets a task; an outdated version in any other review
     state gets none and is listed in the event's ``versions`` with
-    ``task_opened: false`` and ``no_task_reason``: it has to be regenerated
-    from the corrected masks. The answer is recorded as a
+    ``task_opened: false`` and ``no_task_reason``: labeling goes on, the
+    version is approved, and its outdated rows are then re-approved in the
+    keypoint editor (regenerating it instead loses hand-placed points on a
+    masks-head version). No task is opened at approval time. The answer is recorded as a
     ``TASK_OFFER_EVENT`` keyed by the Apply, so a retried effect returns it
     without creating anything. A runtime without an archive path has nothing
     to check. Returns the tasks opened.
@@ -812,6 +887,7 @@ def mask_reapproval_tasks_after_refused_refresh(
             "status": check.status,
             "outdated_row_count": len(check.outdated_rows),
             "review_state": state,
+            "head_source": check.head_source,
             "task_opened": False,
         }
         if check.status == OUTDATED and state != APPROVED:
@@ -919,7 +995,10 @@ def recorded_reapproval_offer(store: Any, *, task_id: str, apply_id: str) -> dic
     if tasks:
         out["tail_refresh_tasks"] = tasks
     unapproved = [
-        {key: version.get(key) for key in ("refined_run", "review_state", "outdated_row_count")}
+        {
+            key: version.get(key)
+            for key in ("refined_run", "review_state", "outdated_row_count", "head_source")
+        }
         for version in after.get("versions") or ()
         if isinstance(version, Mapping) and version.get("no_task_reason") == NO_TASK_NOT_APPROVED
     ]

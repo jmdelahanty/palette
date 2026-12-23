@@ -27,7 +27,7 @@ TAIL_OFFER_KEYS = (
 # tasks opened for versions the Apply left outdated are recorded in their own
 # event (web_keypoint_mask_reapproval.TASK_OFFER_EVENT); the offer returned to
 # the editor adds them as ``tail_refresh_tasks``, and outdated versions that
-# are not approved (no task: regenerate them) as
+# are not approved yet (no task: approve, then re-approve them) as
 # ``tail_refresh_outdated_unapproved``.
 TAIL_REFRESH_MASK_HEAD_REFUSED = "not_supported_mask_head_source"
 TAIL_REFUSAL_OFFER_KEYS = (

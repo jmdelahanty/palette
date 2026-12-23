@@ -508,10 +508,6 @@
       if (!notice) return;
       const row = payload?.mask_reapproval_row;
       const emptyChannels = Array.isArray(row?.empty_channels) ? row.empty_channels : [];
-      const rows = Array.isArray(notice.outdated_rows) ? notice.outdated_rows : [];
-      const rowList = rows.length
-        ? " Outdated rows (ROI): " + rows.map((item) => item.roi_idx).join(", ") + "."
-        : "";
       const rowLine = !row ? ""
         : row.error
           ? " This row could not be compared with its corrected masks: " + String(row.error)
@@ -523,8 +519,17 @@
                 + "), so this row is not counted as viewed"
               : "")
             + (row.served ? ". Viewing it records that you were shown these masks." : ".");
+      // The state is built before this row is recorded as shown.
+      const shownNow = row?.served ? Number(row.roi_idx) : null;
+      const toView = Array.isArray(notice.rows_to_view)
+        ? notice.rows_to_view.filter((item) => Number(item) !== shownNow) : null;
+      const changedSince = Array.isArray(notice.rows_changed_since_viewed)
+        ? notice.rows_changed_since_viewed.filter((item) => Number(item) !== shownNow) : [];
+      const viewLine = !toView || notice.status !== "outdated" ? ""
+        : (toView.length ? " Rows still to view (ROI): " + toView.join(", ") + "." : " You have viewed every outdated row.")
+          + (changedSince.length ? " Masks changed since you viewed (ROI): " + changedSince.join(", ") + "; view them again." : "");
       const text = document.getElementById("mask-reapproval-notice");
-      if (text) text.textContent = String(notice.message || "") + rowList + rowLine;
+      if (text) text.textContent = String(notice.message || "") + viewLine + rowLine;
       const button = document.getElementById("mask-reapproval-button");
       if (button) button.hidden = notice.status !== "outdated";
       const help = document.getElementById("mask-reapproval-help");
@@ -532,7 +537,7 @@
         help.textContent = notice.status !== "outdated" ? ""
           : notice.reapproval_available
             ? "Re-approve after viewing every outdated row; the server refuses until you have seen each at its current masks."
-            : "Re-approval keeps an existing approval: approve the version first (state " + String(notice.review_state || "unset") + ").";
+            : "Available once the version is approved (now " + String(notice.review_state || "unset") + "): keep labeling, approve the version, then re-approve here.";
       }
     }
 

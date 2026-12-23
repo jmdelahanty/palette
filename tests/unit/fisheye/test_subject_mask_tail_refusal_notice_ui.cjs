@@ -87,7 +87,8 @@ async function summaryFor(tailRefresh, editRevision) {
   const unapproved = await summaryFor({...refusal, tail_refresh_outdated_unapproved: [
     {refined_run: "pose_m1", review_state: "pending", outdated_row_count: 2},
   ]}, 3);
-  assert(unapproved.includes("1 version(s) that are not approved ([pose_m1]) are outdated against the corrected masks and must be regenerated from them; they cannot be re-approved."));
+  assert(unapproved.includes("1 version(s) not approved yet ([pose_m1]) are outdated against the corrected masks. Keep labeling: finish and approve each version, then re-approve its outdated rows against the corrected masks in the keypoint editor, which lists them and draws the corrected outlines. Regenerating instead starts fresh: hand-placed points and hand corrections are lost."));
+  assert(!unapproved.includes("cannot be re-approved") && !unapproved.includes("must be regenerated"));
   assert(!unapproved.includes("re-approve them in"));
   const failed = await summaryFor({...refusal, tail_refresh_reapproval_task_error: "ValueError: no <b>"}, 3);
   assert(failed.includes("the re-approval task could not be created ([ValueError: no &lt;b&gt;]). Tell the administrator."));
