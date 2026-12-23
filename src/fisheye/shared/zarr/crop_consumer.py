@@ -33,6 +33,9 @@ from fisheye.shared.zarr.crop_pixel_authority import (
     CROP_SOURCE_VIDEO_DECODE_PROFILE,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_bytes
+from fisheye.shared.zarr.training_crop_materialization import (
+    sampled_acquisition_crop_roi_pixel_contract,
+)
 
 
 CROP_RUN_REFERENCE_SCHEMA_ID = "palette.crop_geometry.run_reference"
@@ -318,8 +321,12 @@ def authoritative_crop_roi_pixel_contract(
 
     Strict crop-v2 geometry currently binds the full-frame camera video.
     Acquisition crop-video runs are an independent current source profile and
-    bind their already-cropped video frames.  Older or otherwise ambiguous
-    sources return ``None`` instead of having a pixel contract inferred.
+    bind their already-cropped video frames.  A reviewed training crop run of
+    the acquisition-hybrid provider binds that same contract only when its
+    persisted evidence shows every stored row is lossless crop-video PyNvVC
+    luma (``sampled_acquisition_crop_roi_pixel_contract``).  Older or otherwise
+    ambiguous sources return ``None`` instead of having a pixel contract
+    inferred.
     """
 
     strict_contract = strict_crop_required_roi_pixel_contract(
@@ -342,7 +349,15 @@ def authoritative_crop_roi_pixel_contract(
             )
         return expected
     if source_pixels != SOURCE_PIXELS_ACQUISITION_CROP_VIDEO:
-        return None
+        # A reviewed training crop run written by the acquisition-hybrid
+        # provider (sampled_acquisition_crop_video_hybrid) is named the
+        # canonical acquisition crop-video contract only when its evidence says
+        # every stored row is lossless crop-video PyNvVC luma.  A run with any
+        # full-frame fallback row stays unnamed: the hybrid contract above
+        # routes rows through ``source_pixel_kind_codes`` with another kind
+        # map, so it does not describe that run.  A constant-QP (lossy) source
+        # stays unnamed too.  Every other run returns None, as before.
+        return sampled_acquisition_crop_roi_pixel_contract(crop_group)
     expected = orange_mono_pynvvc_luma_pixel_contract(
         source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
     )

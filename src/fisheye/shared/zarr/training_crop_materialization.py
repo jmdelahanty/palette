@@ -18,6 +18,12 @@ from typing import Any, Mapping
 import numpy as np
 import zarr
 
+from fisheye.shared.roi_pixel_contract import (
+    ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
+    SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
+    normalize_pixel_contract,
+    orange_mono_pynvvc_luma_pixel_contract,
+)
 from fisheye.shared.zarr.benchmark_runtime import sha256_array
 from fisheye.shared.zarr.crop_schema import (
     CROP_GEOMETRY_SCHEMA_V1,
@@ -58,6 +64,24 @@ ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP = {
     "4": "invalid_crop_geometry",
     "5": "reviewed_bbox_outside_recorded_crop",
 }
+ACQUISITION_HYBRID_CROP_VIDEO_PIXEL_SOURCE_CODE = 0
+# ``source_pixels`` values the acquisition-hybrid writer stamps: the frozen
+# lossless crop encoder, or palette.orange_crop_cqp_gop1.v1 (constant QP).
+SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS = (
+    "lossless_acquisition_crop_or_explicit_full_frame_fallback"
+)
+SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS = (
+    "cqp_acquisition_crop_or_explicit_full_frame_fallback"
+)
+# The only ``decode_backend`` values decode_acquisition_crop_frames_exact
+# records when it decoded crop-video rows: the PyNvVideoCodec NV12 Y plane,
+# copied to the host through torch or CuPy (the same bytes either way).
+SAMPLED_ACQUISITION_CROP_HYBRID_PYNVVC_LUMA_DECODE_BACKENDS = frozenset(
+    {
+        "pynvvc_luma_exact_gop1_seek_torch",
+        "pynvvc_luma_exact_gop1_seek_cupy",
+    }
+)
 TRAINING_CROP_MATERIALIZATION_PROVIDERS = (
     "source_video_pynvvc_luma",
     "verified_flat_roi_cache",
@@ -589,6 +613,351 @@ def validate_sampled_acquisition_crop_hybrid_materialization(
         )
 
 
+ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_ID = (
+    "palette.acquisition_crop_pixel_contract_evidence"
+)
+ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_VERSION = 1
+# Verdicts, in the order a run's reasons are listed.  ``named`` is the only
+# verdict that names the run's pixels.
+EVIDENCE_VERDICT_NAMED = "named"
+EVIDENCE_VERDICT_NOT_THIS_PROVIDER = "not_this_provider"
+EVIDENCE_VERDICT_LOSSY_SOURCE = "lossy_source"
+EVIDENCE_VERDICT_EVIDENCE_MISSING = "evidence_missing"
+EVIDENCE_VERDICT_EVIDENCE_CONFLICTING = "evidence_conflicting"
+EVIDENCE_VERDICT_FALLBACK_ROW = "fallback_row"
+EVIDENCE_STATUS_PRESENT = "present"
+EVIDENCE_STATUS_MISSING = "missing"
+EVIDENCE_STATUS_CONFLICTING = "conflicting"
+SOURCE_COMPRESSION_LOSSLESS = "lossless"
+SOURCE_COMPRESSION_CONSTANT_QP = "constant_qp"
+SOURCE_COMPRESSION_UNKNOWN = "unknown"
+
+_ABSENT = object()
+
+# Encoder fields that make the crop video the frozen lossless GOP-1 stream.
+_LOSSLESS_CROP_ENCODER_EVIDENCE = {
+    "codec": "hevc",
+    "tuning": "lossless",
+    "rate_control_strategy": "lossless",
+    "profile_name": "external_crop_hevc_lossless_gop1",
+    "qp": 0,
+    "resolved_gop_length": 1,
+    "source_format": "mono8",
+    "resize_enabled": False,
+}
+_CROP_SOURCE_PIXEL_CONTRACT_EVIDENCE = {
+    "id": "orange.crop.mono8.v1",
+    "dtype": "uint8",
+    "value_range": "0_255",
+    "pixel_format": "mono8",
+}
+
+
+def _exactly(observed: object, expected: object) -> bool:
+    """Equality that does not let ``True``/``False`` stand in for 1/0."""
+
+    return type(observed) is type(expected) and observed == expected
+
+
+def _jsonable(value: object) -> object:
+    if value is _ABSENT:
+        return None
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _piece(observed: object, *, ok: bool, expected: object) -> dict[str, Any]:
+    if observed is _ABSENT or observed is None:
+        status = EVIDENCE_STATUS_MISSING
+    else:
+        status = EVIDENCE_STATUS_PRESENT if ok else EVIDENCE_STATUS_CONFLICTING
+    return {"status": status, "observed": _jsonable(observed), "expected": _jsonable(expected)}
+
+
+def _get(mapping: object, key: str) -> object:
+    return mapping.get(key, _ABSENT) if isinstance(mapping, Mapping) else _ABSENT
+
+
+def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
+    """Report, piece by piece, whether an acquisition-hybrid run's pixels are named.
+
+    Every piece of evidence the pixel-contract rule relies on is listed as
+    ``present`` (as required), ``missing`` or ``conflicting``, with the value
+    read and the value required.  ``unnamed_reasons`` lists every reason the
+    run is unnamed, in a fixed order (``lossy_source``, ``evidence_missing``,
+    ``evidence_conflicting``, ``fallback_row``), and ``verdict`` is the first
+    of them, or ``named``.  ``source_compression`` keeps lossless and
+    constant-QP sources apart whatever the verdict.  The run is only read.
+    """
+
+    attrs = run.attrs
+    provider = attrs.get("training_materialization_provider", _ABSENT)
+    report: dict[str, Any] = {
+        "schema_id": ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_ID,
+        "schema_version": ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_VERSION,
+        "provider": _jsonable(provider),
+    }
+    if provider != SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER:
+        report.update(
+            {
+                "verdict": EVIDENCE_VERDICT_NOT_THIS_PROVIDER,
+                "unnamed_reasons": [EVIDENCE_VERDICT_NOT_THIS_PROVIDER],
+                "pieces": {},
+                "source_compression": SOURCE_COMPRESSION_UNKNOWN,
+                "row_count": None,
+                "fallback_row_count": None,
+                "contract_name": None,
+            }
+        )
+        return report
+
+    pieces: dict[str, dict[str, Any]] = {}
+
+    def add(name: str, observed: object, expected: object, ok: bool | None = None) -> None:
+        pieces[name] = _piece(
+            observed,
+            ok=_exactly(observed, expected) if ok is None else ok,
+            expected=expected,
+        )
+
+    add("training_materialization_provider", provider, provider)
+    add(
+        "training_materialization_schema",
+        attrs.get("training_materialization_schema", _ABSENT),
+        TRAINING_CROP_MATERIALIZATION_SCHEMA_ID,
+    )
+    add(
+        "artifact_class",
+        attrs.get("artifact_class", _ABSENT),
+        "sampled_training_materialized_crops",
+    )
+    add("crop_storage_mode", attrs.get("crop_storage_mode", _ABSENT), "materialized")
+    pieces["roi_images"] = {
+        "status": EVIDENCE_STATUS_PRESENT if "roi_images" in run else EVIDENCE_STATUS_MISSING,
+        "observed": "roi_images" in run,
+        "expected": True,
+    }
+    source_pixels = attrs.get("source_pixels", _ABSENT)
+    add("source_pixels", source_pixels, SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS)
+    add("source_pixel_range", attrs.get("source_pixel_range", _ABSENT), "0_255")
+    backend = attrs.get("decode_backend", _ABSENT)
+    add(
+        "decode_backend",
+        backend,
+        sorted(SAMPLED_ACQUISITION_CROP_HYBRID_PYNVVC_LUMA_DECODE_BACKENDS),
+        ok=backend in SAMPLED_ACQUISITION_CROP_HYBRID_PYNVVC_LUMA_DECODE_BACKENDS,
+    )
+    evidence_backend = _get(attrs.get("decode_evidence"), "backend")
+    add(
+        "decode_evidence.backend",
+        evidence_backend,
+        "equal to decode_backend",
+        # Judged against decode_backend only when that is recorded; a missing
+        # decode_backend is reported under its own name.
+        ok=backend is _ABSENT or evidence_backend == backend,
+    )
+    encoder_contract = attrs.get("acquisition_encoder_contract", _ABSENT)
+    add(
+        "acquisition_encoder_contract.schema_id",
+        _get(encoder_contract, "schema_id"),
+        "palette.orange_acquisition_crop_encoder_binding",
+    )
+    add(
+        "acquisition_encoder_contract.schema_version",
+        _get(encoder_contract, "schema_version"),
+        1,
+    )
+    crop_compression = _get(encoder_contract, "crop_compression")
+    # Absent is what a lossless source requires; any value conflicts.
+    pieces["acquisition_encoder_contract.crop_compression"] = {
+        "status": (
+            EVIDENCE_STATUS_PRESENT
+            if crop_compression is _ABSENT
+            else EVIDENCE_STATUS_CONFLICTING
+        ),
+        "observed": _jsonable(crop_compression),
+        "expected": None,
+    }
+    encoder = _get(encoder_contract, "encoder")
+    for key, expected in _LOSSLESS_CROP_ENCODER_EVIDENCE.items():
+        add(f"acquisition_encoder_contract.encoder.{key}", _get(encoder, key), expected)
+    pixel = _get(encoder_contract, "source_pixel_contract")
+    for key, expected in _CROP_SOURCE_PIXEL_CONTRACT_EVIDENCE.items():
+        add(
+            f"acquisition_encoder_contract.source_pixel_contract.{key}",
+            _get(pixel, key),
+            expected,
+        )
+    add(
+        "pixel_verification",
+        attrs.get("pixel_verification", _ABSENT),
+        "all_rows_byte_equal_to_declared_provider_v1",
+    )
+    code_map = attrs.get("pixel_source_code_map", _ABSENT)
+    add(
+        "pixel_source_code_map",
+        code_map,
+        ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
+        ok=code_map == ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
+    )
+
+    row_count: int | None = None
+    fallback_rows: int | None = None
+    if "pixel_source_codes" not in run:
+        add("pixel_source_codes", _ABSENT, "uint8, one code per roi_images row")
+    else:
+        codes_array = run["pixel_source_codes"]
+        shape = [int(value) for value in codes_array.shape]
+        expected_rows = int(run["roi_images"].shape[0]) if "roi_images" in run else None
+        well_formed = (
+            np.dtype(codes_array.dtype) == np.dtype(np.uint8)
+            and expected_rows is not None
+            and expected_rows >= 1
+            and shape == [expected_rows]
+        )
+        pieces["pixel_source_codes"] = {
+            "status": EVIDENCE_STATUS_PRESENT if well_formed else EVIDENCE_STATUS_CONFLICTING,
+            "observed": {"dtype": str(np.dtype(codes_array.dtype)), "shape": shape},
+            "expected": {"dtype": "uint8", "shape": [expected_rows]},
+        }
+        if well_formed:
+            codes = np.asarray(codes_array[:], dtype=np.uint8)
+            known = np.asarray([int(code) for code in ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP])
+            if not np.isin(codes, known).all():
+                pieces["pixel_source_codes"]["status"] = EVIDENCE_STATUS_CONFLICTING
+                pieces["pixel_source_codes"]["observed"]["unknown_codes"] = sorted(
+                    int(code) for code in np.unique(codes[~np.isin(codes, known)])
+                )
+            else:
+                row_count = int(codes.shape[0])
+                fallback_rows = int(
+                    np.count_nonzero(
+                        codes != ACQUISITION_HYBRID_CROP_VIDEO_PIXEL_SOURCE_CODE
+                    )
+                )
+
+    lossy = (
+        source_pixels == SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS
+        or crop_compression is not _ABSENT
+    )
+    if lossy:
+        source_compression = SOURCE_COMPRESSION_CONSTANT_QP
+    elif (
+        source_pixels == SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS
+        and all(
+            pieces[f"acquisition_encoder_contract.encoder.{key}"]["status"]
+            == EVIDENCE_STATUS_PRESENT
+            for key in ("tuning", "rate_control_strategy", "qp")
+        )
+    ):
+        source_compression = SOURCE_COMPRESSION_LOSSLESS
+    else:
+        source_compression = SOURCE_COMPRESSION_UNKNOWN
+
+    statuses = {name: piece["status"] for name, piece in pieces.items()}
+    reasons: list[str] = []
+    if lossy:
+        reasons.append(EVIDENCE_VERDICT_LOSSY_SOURCE)
+    if any(status == EVIDENCE_STATUS_MISSING for status in statuses.values()):
+        reasons.append(EVIDENCE_VERDICT_EVIDENCE_MISSING)
+    if any(status == EVIDENCE_STATUS_CONFLICTING for status in statuses.values()):
+        reasons.append(EVIDENCE_VERDICT_EVIDENCE_CONFLICTING)
+    if fallback_rows:
+        # A mixed crop-video / full-frame run.  The hybrid contract
+        # (orange_mono_pynvvc_luma_hybrid_uint8_v1) routes rows through
+        # ``source_pixel_kind_codes`` with another kind map, so it does not
+        # describe this run either; it stays unnamed.
+        reasons.append(EVIDENCE_VERDICT_FALLBACK_ROW)
+    named = not reasons
+    if named and source_compression != SOURCE_COMPRESSION_LOSSLESS:  # pragma: no cover
+        raise AssertionError("A named acquisition crop run must be lossless.")
+    report.update(
+        {
+            "verdict": EVIDENCE_VERDICT_NAMED if named else reasons[0],
+            "unnamed_reasons": reasons,
+            "missing": sorted(n for n, s in statuses.items() if s == EVIDENCE_STATUS_MISSING),
+            "conflicting": sorted(
+                n for n, s in statuses.items() if s == EVIDENCE_STATUS_CONFLICTING
+            ),
+            "pieces": pieces,
+            "source_compression": source_compression,
+            "constant_qp": _jsonable(_get(crop_compression, "qp")),
+            "row_count": row_count,
+            "fallback_row_count": fallback_rows,
+            # Recorded by the writer from the recorder summary's
+            # encoded_color_range; reported only, not part of the rule.
+            "declared_container_color_range": _jsonable(
+                _get(encoder_contract, "container_color_range")
+            ),
+            "contract_name": ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME if named else None,
+        }
+    )
+    return report
+
+
+def _describe_unnamed(report: Mapping[str, Any]) -> str:
+    detail = [f"verdict {report['verdict']}"]
+    if report.get("missing"):
+        detail.append("missing " + ", ".join(report["missing"]))
+    if report.get("conflicting"):
+        detail.append("conflicting " + ", ".join(report["conflicting"]))
+    if report.get("fallback_row_count"):
+        detail.append(f"{report['fallback_row_count']} full-frame fallback row(s)")
+    return "; ".join(detail)
+
+
+def sampled_acquisition_crop_roi_pixel_contract(run: Any) -> dict[str, Any] | None:
+    """Return the pixel contract of an acquisition-hybrid training crop run.
+
+    A run of this provider is named the canonical acquisition crop-video
+    contract (``orange_mono_pynvvc_luma_uint8_v1``) only when
+    :func:`acquisition_crop_pixel_contract_evidence` returns the ``named``
+    verdict: lossless source, every piece of evidence present, and no
+    full-frame fallback row.  Otherwise it is unnamed (``None``); the evidence
+    report says why.  A declared ``roi_pixel_contract`` or
+    ``roi_pixel_contract_name`` must equal what the evidence establishes, and a
+    declaration the evidence does not support is refused with the reason.  Runs
+    of any other provider return ``None``.
+    """
+
+    report = acquisition_crop_pixel_contract_evidence(run)
+    if report["verdict"] == EVIDENCE_VERDICT_NOT_THIS_PROVIDER:
+        return None
+    attrs = run.attrs
+    expected = (
+        orange_mono_pynvvc_luma_pixel_contract(
+            source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
+        )
+        if report["verdict"] == EVIDENCE_VERDICT_NAMED
+        else None
+    )
+    raw_contract = attrs.get("roi_pixel_contract")
+    raw_name = attrs.get("roi_pixel_contract_name")
+    if expected is None:
+        if raw_contract is not None or raw_name is not None:
+            raise ValueError(
+                "Acquisition-hybrid training crop run declares a pixel contract "
+                f"its evidence does not establish ({_describe_unnamed(report)})."
+            )
+        return None
+    if raw_contract is not None and normalize_pixel_contract(raw_contract) != expected:
+        raise ValueError(
+            "Acquisition-hybrid training crop run declares roi_pixel_contract "
+            "that differs from the lossless crop-video PyNvVC luma contract its "
+            "evidence establishes."
+        )
+    if raw_name is not None and raw_name != expected["name"]:
+        raise ValueError(
+            "Acquisition-hybrid training crop run declares roi_pixel_contract_name "
+            f"{raw_name!r}, which differs from the lossless crop-video PyNvVC luma "
+            "contract its evidence establishes."
+        )
+    return expected
+
+
 def build_training_crop_materialization_binding(
     run: zarr.Group,
 ) -> dict[str, Any]:
@@ -868,8 +1237,28 @@ def bind_training_crop_materialization(
 
 
 __all__ = [
+    "ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_ID",
+    "ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_VERSION",
+    "ACQUISITION_HYBRID_CROP_VIDEO_PIXEL_SOURCE_CODE",
+    "EVIDENCE_STATUS_CONFLICTING",
+    "EVIDENCE_STATUS_MISSING",
+    "EVIDENCE_STATUS_PRESENT",
+    "EVIDENCE_VERDICT_EVIDENCE_CONFLICTING",
+    "EVIDENCE_VERDICT_EVIDENCE_MISSING",
+    "EVIDENCE_VERDICT_FALLBACK_ROW",
+    "EVIDENCE_VERDICT_LOSSY_SOURCE",
+    "EVIDENCE_VERDICT_NAMED",
+    "EVIDENCE_VERDICT_NOT_THIS_PROVIDER",
+    "SOURCE_COMPRESSION_CONSTANT_QP",
+    "SOURCE_COMPRESSION_LOSSLESS",
+    "SOURCE_COMPRESSION_UNKNOWN",
     "ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP",
     "ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP",
+    "SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS",
+    "SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS",
+    "SAMPLED_ACQUISITION_CROP_HYBRID_PYNVVC_LUMA_DECODE_BACKENDS",
+    "acquisition_crop_pixel_contract_evidence",
+    "sampled_acquisition_crop_roi_pixel_contract",
     "TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE",
     "TRAINING_CROP_MATERIALIZATION_BINDING_SCHEMA_ID",
     "TRAINING_CROP_MATERIALIZATION_BINDING_SCHEMA_VERSION",
