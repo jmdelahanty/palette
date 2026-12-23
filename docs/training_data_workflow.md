@@ -93,6 +93,13 @@ one chain on the Snakemake runner, `training_store`
 person: a recording whose review is not accepted is listed as awaiting review
 and picked up by a later run.
 
+The crop run's pixels are named `orange_mono_pynvvc_luma_uint8_v1` only when
+the crop video is lossless and every reviewed row came from it (no full-frame
+fallback row). New runs then carry `roi_pixel_contract_name`; runs made before
+2026-12-23 resolve to the same name from their recorded evidence. A run with a
+fallback row, or from a constant-QP crop video, has no pixel contract name. See
+`docs/training_crop_materialization_providers_20260805.md`.
+
 Operator steps, all on the workstation:
 
 ```bash
@@ -760,17 +767,89 @@ Both are dry runs unless `--apply` is given.
 - The version records its head source: the source binding carries
   `head_source: masks` and `head_point_method`, and names no keypoint run; the
   recipe's `orientation` is
-  `approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi`.
-  Keypoint-sourced versions are written exactly as before, without these keys.
+  `approved_mask_head3_pixel_centroids_minus_half_pixel_raster_camera_y_down_axes_in_roi`
+  (versions made before 2026-12-23:
+  `approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi`).
+  Keypoint-sourced versions carry none of these binding keys.
 - A mask Apply in the labeling web app does not refresh the tail of a
   mask-sourced version (`tail_refresh_status:
   not_supported_mask_head_source`, shown in the mask editor as a notice and
   recorded so it is still shown after a reload); the mask edits are still
-  applied. Nothing marks the existing keypoint version stale. Derive a
+  applied. Training export then refuses the existing version (see "Training
+  export refuses tail labels whose masks were corrected"). Derive a
   new version from the corrected masks with `--head-source masks
   --refined-mask-run <mask edit run>`. Its head points are recomputed from the
   corrected masks. A version's corrected masks seed only a version with the
   same head source.
+
+### Native tail review on chain-built stores and seeded masks
+
+The generator also runs on stores built by the training-store chain
+(`workflows/chains/training_store.json`) and on mask runs made from a
+promptable mask seed:
+
+- Crop runs written by the chain's crop providers have no
+  `detection_source`. The generator then derives each row's legacy code from
+  the refined detection review row the crop binds (`source_refined_detect_run`,
+  `source_refined_row_ids`): 1 for a row whose review source kind is
+  `interpolated`, 0 for any other kind, as the detection review backend
+  derives it. The rule and the review run are recorded in the version's
+  binding as `detection_source_derivation`. A crop run with neither is
+  refused. Crop runs that store `detection_source` are read as before.
+- A mask run made from a mask seed carries `seed_valid` and the
+  `seed_validity` record. A row and component counts as supervised only where
+  the seed was valid or a person drew and applied it (`seed_valid |
+  edit_applied`). Any row the model left empty and nobody drew is refused
+  ("Partially supervised mask rows are not accepted", with the components and
+  first rows). The rule and the digests are recorded in the binding as
+  `mask_supervision`. A mask run that came from a seed but carries no
+  validity is refused.
+- Every mask component must still be approved with method `manual` for
+  training; the labeling web app records `manual` by default.
+
+### Pixel convention of mask-derived tail points
+
+Stored keypoints are `continuous` ROI points: pixel `i` is centred at
+`i + 0.5` (coordinate-spaces contract, section 2). The subject-shape geometry
+that derives the tail works on mask rasters, where pixel `i` is centred at
+`i`. Versions made before 2026-12-23 stored that geometry's output unshifted,
+so their untouched mask-derived points (tail stations, snout tip; origin
+`mask_derived`) are half a pixel up and to the left of where the same point
+would be stored by a person. Points a person placed (origin `manual`) and
+head points carried from keypoints (`existing_keypoint`) are where they were
+put.
+
+New versions use recipes that convert at the boundary, and say so in their
+`derivation_recipe`: `stored_point_convention: continuous_pixel_edge`, with
+`geometry_input` (head points minus 0.5 px into the raster geometry) and
+`geometry_output` (mask-derived points plus 0.5 px out of it). Each
+historical recipe id has a named successor:
+
+| Historical recipe id | New recipe id |
+|---|---|
+| `recovered_head_oriented_subject_shape_tail11_arclength_v1` | `recovered_head_oriented_subject_shape_tail11_arclength_continuous_px_v1` |
+| `recovered_head_oriented_subject_shape_snout_tail11_arclength_v2` | `recovered_head_oriented_subject_shape_snout_tail11_arclength_continuous_px_v2` |
+| `recovered_head_oriented_subject_shape_visible_endpoint_tail11_v3` | `recovered_head_oriented_subject_shape_visible_endpoint_tail11_continuous_px_v3` |
+| `recovered_head_anchored_subject_shape_tail11_v4` | `recovered_head_anchored_subject_shape_tail11_continuous_px_v4` |
+
+The orientation names change with them
+(`existing_head3_minus_half_pixel_raster_camera_y_down_axes_in_roi`, and the
+mask-sourced one above). `tail_base_polyline_xy` and `swim_caudal_anchor_xy`
+are shifted the same way; lengths and spline parameters do not change. The
+inside-body and inside-crop tests run on the raster values, so they test the
+same pixels as before.
+
+- `native_mask_tail_review` and `recover_merged_subject_masks` make new
+  versions with the new recipes. A `--resume` of a recovered version whose seed
+  was already published keeps that version's recipes.
+- A mask-Apply successor (and a geometry upgrade) keeps its source version's
+  convention, so no version mixes conventions among its mask-derived points
+  and existing successors resume and validate unchanged. An older lineage
+  therefore stays in the older convention. To move it, generate a fresh
+  version from its latest corrected masks (`--refined-mask-run`); keypoint
+  edits made in the older lineage are not carried into it.
+- Existing versions are not rewritten, and export does not shift them. Their
+  recipe id says which convention their mask-derived points are in.
 
 ### Training export refuses tail labels whose masks were corrected
 

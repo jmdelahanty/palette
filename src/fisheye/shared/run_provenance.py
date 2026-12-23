@@ -29,6 +29,11 @@ CODE_IDENTITY_SOURCE_IMAGE = "image_identity"
 IMAGE_IDENTITY_SHORT_SHA_LENGTH = 9
 # Default bound on each git call made by ``git_identity``.
 DEFAULT_GIT_TIMEOUT_SECONDS = 2.0
+# Bound on each git call for a caller that refuses to run, or seals a
+# producing-code identity, without a known commit and dirty state. The default
+# 2 s is too short for a first ``git status`` on a cold network-filesystem
+# worktree (measured 2.0-2.3 s on /groups).
+PRODUCING_CODE_GIT_TIMEOUT_SECONDS = 60.0
 # Set by the launcher outside the container. Recorded verbatim; this process
 # cannot verify them.
 CONTAINER_DECLARED_ENV_VARS = (
@@ -196,6 +201,37 @@ def git_identity(
     elif dirty_error:
         out["git_dirty_unavailable_reason"] = dirty_error
     return out
+
+
+def known_commit_and_dirty(identity: Mapping[str, Any]) -> tuple[str, bool] | None:
+    """The identity's full commit and exact dirty flag, or ``None`` if unknown."""
+
+    sha = identity.get("git_sha")
+    dirty = identity.get("git_dirty")
+    if isinstance(sha, str) and len(sha) == 40 and type(dirty) is bool:
+        return sha, dirty
+    return None
+
+
+def describe_unknown_git_identity(
+    identity: Mapping[str, Any], *, git_timeout_seconds: float
+) -> str:
+    """Why ``identity`` has no known commit and dirty state, for a refusal.
+
+    Names the commit and dirty values read, the reason git reported (a
+    failure or a timeout) and the bound each git call ran under.
+    """
+
+    reasons = [
+        f"{key}: {identity[key]}"
+        for key in ("git_unavailable_reason", "git_dirty_unavailable_reason")
+        if identity.get(key)
+    ]
+    return (
+        f"commit {identity.get('git_sha')!r}, dirty {identity.get('git_dirty')!r}; "
+        + ("; ".join(reasons) if reasons else "git reported no reason")
+        + f"; each git call is bounded by {git_timeout_seconds:g} s"
+    )
 
 
 def fisheye_version() -> str | None:
@@ -453,8 +489,13 @@ def build_run_provenance_from_stage_record(
     fallback_command: str | None = None,
     cwd: Path | None = None,
     include_system_context: bool = False,
+    git_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Derive finalization provenance from a stage-provenance payload."""
+    """Derive finalization provenance from a stage-provenance payload.
+
+    ``git_timeout_seconds`` is forwarded to ``build_writer_run_provenance``
+    (``None`` keeps ``git_identity``'s default bound).
+    """
 
     command = stage_record.get("command") or fallback_command or stage_record.get("stage") or "unknown"
     raw_params = stage_record.get("parameters")
@@ -467,6 +508,7 @@ def build_run_provenance_from_stage_record(
         input_run_ids=input_run_ids,
         cwd=cwd,
         include_system_context=include_system_context,
+        git_timeout_seconds=git_timeout_seconds,
     )
     # Reuse the accelerator snapshot already captured for stage provenance.
     # This avoids a second hardware probe and ensures short-lived inference

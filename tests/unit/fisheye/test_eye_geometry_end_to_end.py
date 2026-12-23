@@ -155,7 +155,7 @@ def _producer_identity(monkeypatch, *, dirty: bool) -> None:
     monkeypatch.setattr(
         producer,
         "git_identity",
-        lambda: {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": dirty},
+        lambda **_kwargs: {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": dirty},
     )
 
 
@@ -1207,3 +1207,313 @@ def test_pre_release_descriptor_run_is_refused_at_validate_import_and_v7(
         )
     parent = zarr.open_group(str(source), mode="r", use_consolidated=False).get("analysis/eye_angle_runs")
     assert parent is None or "eye_v7_old" not in parent and "eye_v7_new" not in parent
+
+
+# ---------------------------------------------------------------------------
+# Producing-code identity: the git bound and the reason an unknown one is refused
+# ---------------------------------------------------------------------------
+
+
+def test_producer_reads_the_producing_code_identity_with_the_long_git_bound(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The sealed commit and the completion run_provenance both ask git with 60 s."""
+
+    from fisheye.shared import run_provenance
+
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    bounds: dict[str, list[Any]] = {"producer": [], "run_provenance": []}
+
+    def recorder(name: str) -> Any:
+        def identity(**kwargs: Any) -> dict[str, Any]:
+            bounds[name].append(kwargs.get("git_timeout_seconds"))
+            return {"git_sha": PRODUCING_COMMIT, "git_short_sha": "cccccccc", "git_dirty": False}
+
+        return identity
+
+    monkeypatch.setattr(producer, "git_identity", recorder("producer"))
+    monkeypatch.setattr(run_provenance, "git_identity", recorder("run_provenance"))
+    assert producer.PRODUCING_CODE_GIT_TIMEOUT_SECONDS == 60.0
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    summary = _produce(source, out_root, source_root)
+    assert summary["status"] == "complete"
+    assert bounds == {"producer": [60.0], "run_provenance": [60.0]}
+    execution = dict(out_root[eye_geometry_run_path(RUN_NAME)].attrs)["eye_geometry_execution"]
+    assert execution["producing_commit"] == PRODUCING_COMMIT
+    assert execution["producing_commit_dirty"] is False
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+
+
+@pytest.mark.parametrize("failing_call", ["rev-parse", "status"])
+def test_producer_refuses_an_unknown_producing_code_identity_with_its_reason(
+    tmp_path: Path, monkeypatch, failing_call: str
+) -> None:
+    """Real ``git_identity`` with git simulated: a timed-out call is refused by
+    name, with the bound, before any run group is created."""
+
+    import subprocess
+
+    from fisheye.shared import run_provenance
+
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    timeouts: list[Any] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        timeouts.append(kwargs.get("timeout"))
+        if command[1] == failing_call:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        stdout = "" if command[1] == "status" else PRODUCING_COMMIT
+        if "--short" in command:
+            stdout = PRODUCING_COMMIT[:9]
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    # The real ``git_identity`` (not the autouse pin), with git simulated.
+    monkeypatch.setattr(producer, "git_identity", run_provenance.git_identity)
+    monkeypatch.setattr(run_provenance.system_metadata, "image_identity_for", lambda _cwd: None)
+    monkeypatch.setattr(run_provenance.subprocess, "run", fake_run)
+    if failing_call == "status":
+        reason = (
+            rf"commit '{PRODUCING_COMMIT}', dirty None; git_dirty_unavailable_reason: "
+            r"Command .*status.* timed out after 60\.0 seconds"
+        )
+    else:
+        reason = (
+            r"commit None, dirty False; git_unavailable_reason: "
+            r"Command .*rev-parse.* timed out after 60\.0 seconds"
+        )
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    with pytest.raises(
+        producer.EyeGeometryProducerError,
+        match=(
+            r"^The producing commit and its dirty state must be known to seal an "
+            rf"eye-geometry run \({reason}; each git call is bounded by 60 s\)\.$"
+        ),
+    ):
+        _produce(source, out_root, source_root)
+    assert timeouts == [60.0, 60.0, 60.0]
+    assert eye_geometry_run_path(RUN_NAME) not in out_root
+
+
+# ---------------------------------------------------------------------------
+# Runtime verification of a finished v7 run against the live eye-geometry run
+# ---------------------------------------------------------------------------
+
+
+def _v7_from_imported_run(tmp_path: Path, monkeypatch) -> Path:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    _produce(source, out_root, source_root)
+    assert _import(source, output)["status"] == "imported"
+    assert _apply_v7(source, tmp_path)["status"] == "complete"
+    return source
+
+
+def _remove_imported_run(source: Path) -> None:
+    import shutil
+
+    shutil.rmtree(_run_dir(source))
+    zarr.consolidate_metadata(str(source))
+
+
+def _sealed_ellipse_source(source: Path) -> dict[str, Any]:
+    run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    return dict(run.attrs)["eye_angle_source_contracts"]["ellipse_source"]
+
+
+def test_runtime_verification_accepts_a_current_v7_eye_geometry_source(tmp_path: Path, monkeypatch) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    attrs = dict(zarr.open_group(str(source), mode="r")["analysis/eye_angle_runs/eye_v7"].attrs)
+    authority = tv7.eye_writer.v7_ellipse_source_authority_from_attrs(attrs)
+    assert authority == _sealed_ellipse_source(source)["source_authority"]
+    verified = tv7._verify_v7(source)
+    assert verified.available is True, verified.reason
+
+
+def test_runtime_verification_refuses_v7_after_its_eye_geometry_run_is_replaced(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """v7 made from run R; R removed and a different run imported under the
+    same name: the old v7 run is refused as not current."""
+
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    sealed_owner = _sealed_ellipse_source(source)["source_authority"]["source_contract_attrs"][
+        contract.EYE_GEOMETRY_OWNER_ATTR
+    ]
+    _remove_imported_run(source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    replacement, replacement_root = _standalone(tmp_path, "replacement.zarr")
+    _produce(source, replacement_root, source_root)
+    assert _import(source, replacement)["status"] == "imported"
+    live = zarr.open_group(str(source), mode="r")
+    assert validate_eye_geometry_run(live, RUN_NAME) == ()
+    assert dict(live[eye_geometry_run_path(RUN_NAME)].attrs)[contract.EYE_GEOMETRY_OWNER_ATTR] != sealed_owner
+
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert (
+        f"eye_angle_analysis.v7 sealed eye-geometry source analysis/eye_geometry_runs/{RUN_NAME} "
+        "is not current against the archive: Sealed eye-geometry run authority is not current: "
+        "authority_stale"
+    ) in (refused.reason or "")
+
+
+def test_runtime_verification_refuses_v7_whose_eye_geometry_run_is_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    _remove_imported_run(source)
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert (
+        f"eye_angle_analysis.v7 sealed eye-geometry source analysis/eye_geometry_runs/{RUN_NAME} "
+        "is missing from the archive."
+    ) in (refused.reason or "")
+
+
+def _rewrite_v7_consistently(source: Path, ellipse_source: dict[str, Any]) -> None:
+    """Rewrite ellipse_source and the algorithm contract rebuilt from it, so the
+    run's own manifest checks still pass."""
+
+    run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    attrs = dict(run.attrs)
+    attrs["eye_angle_source_contracts"] = {**attrs["eye_angle_source_contracts"], "ellipse_source": ellipse_source}
+    attrs["eye_angle_algorithm_contract"] = tv7.eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs)
+    assert tv7.eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    tv7._rewrite_run_attrs(
+        source,
+        "eye_v7",
+        {name: attrs[name] for name in ("eye_angle_source_contracts", "eye_angle_algorithm_contract")},
+    )
+
+
+def test_runtime_verification_refuses_a_consistently_rewritten_v7_ellipse_source(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    original = _sealed_ellipse_source(source)
+    custom = {"kind": "custom", "factory": CUSTOM_SPEC}
+    custom_admission = {
+        **original["admission"],
+        "pixel_provider_standard_required": False,
+        "allow_custom_eye_geometry_pixel_provider": True,
+    }
+
+    # (a) ellipse_source and the algorithm contract say "custom provider"; the
+    # sealed authority still says the verified reader.
+    _rewrite_v7_consistently(source, {**original, "pixel_provider": custom, "admission": custom_admission})
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert "differs from its sealed eye-geometry run authority in ['pixel_provider']" in (refused.reason or "")
+
+    # (b) The sealed authority rewritten too (self-digest re-signed): it no
+    # longer matches the live eye-geometry run.
+    authority = {k: v for k, v in original["source_authority"].items() if k != "record_sha256"}
+    authority["pixel_provider"] = custom
+    authority["record_sha256"] = canonical_json_sha256(authority)
+    _rewrite_v7_consistently(
+        source,
+        {**original, "pixel_provider": custom, "admission": custom_admission, "source_authority": authority},
+    )
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert "is not current against the archive" in (refused.reason or "")
+    assert "authority_stale" in (refused.reason or "")
+
+    # (c) The pixel-verification status rewritten in ellipse_source alone.
+    _rewrite_v7_consistently(
+        source,
+        {
+            **original,
+            "pixels_verified": False,
+            "candidate_status": "pixels_unverified_candidate",
+            "admission": {
+                **original["admission"],
+                "pixels_verified_required": False,
+                "allow_unverified_eye_geometry_pixels": True,
+            },
+        },
+    )
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert "['candidate_status', 'pixels_verified']" in (refused.reason or "")
+
+    # Restored, it verifies again.
+    _rewrite_v7_consistently(source, original)
+    assert tv7._verify_v7(source).available is True
+
+
+def test_runtime_verification_of_v7_reads_no_eye_geometry_array_data(tmp_path: Path, monkeypatch) -> None:
+    """Every chunk/shard file of the imported eye-geometry run is emptied, so
+    any array read fails (checked for every array); runtime verification of
+    the v7 run still passes, and no content hash or scope trace is run."""
+
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    emptied = 0
+    for path in sorted(_run_dir(source).rglob("*")):
+        if path.is_file() and path.name != "zarr.json":
+            path.write_bytes(b"")
+            emptied += 1
+    assert emptied > 0
+    live = zarr.open_group(str(source), mode="r")
+    run = live[eye_geometry_run_path(RUN_NAME)]
+    array_paths = contract.EYE_GEOMETRY_ARRAY_PATHS
+    for relative in array_paths:
+        with pytest.raises(Exception):
+            np.asarray(run[relative][...])
+    counts = _counting(monkeypatch)
+    verified = tv7._verify_v7(source)
+    assert verified.available is True, verified.reason
+    assert counts == {"validate_eye_geometry_run": 1, "trace_pixel_digest_scopes": 0, "array_payload_sha256": 0}
+
+
+def test_runtime_verification_does_not_catch_corrupted_eye_geometry_bytes_but_validate_does(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The pinned limit of the metadata-level check: array bytes changed after
+    sealing pass v7 runtime verification; the full eye-geometry validate
+    refuses them."""
+
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    params = writable[f"{eye_geometry_run_path(RUN_NAME)}/components/eye_left/weight_sum"]
+    values = np.asarray(params[...])
+    values[0] = values[0] + 1.0 if np.isfinite(values[0]) else 1.0
+    params[...] = values
+
+    assert tv7._verify_v7(source).available is True
+    live = zarr.open_group(str(source), mode="r")
+    assert validate_eye_geometry_run(live, RUN_NAME, verify_payload=False) == ()
+    assert "manifest_stale" in {issue.code for issue in validate_eye_geometry_run(live, RUN_NAME)}
+    assert producer.main(["validate", str(source), "--run-name", RUN_NAME, "--json"]) == 1
+
+
+def test_runtime_verification_refuses_a_manifest_attr_tampered_without_its_digest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    writable = zarr.open_group(str(source), mode="a", use_consolidated=False)
+    run = writable[eye_geometry_run_path(RUN_NAME)]
+    manifest = dict(run.attrs[contract.EYE_GEOMETRY_MANIFEST_ATTR])
+    manifest["owner_uuid"] = "f" * 32
+    run.attrs[contract.EYE_GEOMETRY_MANIFEST_ATTR] = manifest
+    zarr.consolidate_metadata(str(source))
+
+    live = zarr.open_group(str(source), mode="r")
+    assert "manifest_digest_mismatch" in {
+        issue.code for issue in validate_eye_geometry_run(live, RUN_NAME, verify_payload=False)
+    }
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert (
+        f"sealed eye-geometry source analysis/eye_geometry_runs/{RUN_NAME} is not current against "
+        "the archive: Sealed eye-geometry run authority is not current: authority_source_invalid."
+    ) in (refused.reason or "")

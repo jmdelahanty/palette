@@ -967,3 +967,163 @@ def test_bundle_published_refined_run_end_to_end(tmp_path: Path, monkeypatch: py
     with pytest.raises(producer.EyeGeometryProducerError, match="Pixel binding refused"):
         producer.apply_eye_geometry_run(analysis, pixel_provider_factory=factory_for(traced), command="pytest bundle", **second)
     assert "analysis" not in published or "eye_geometry_runs" not in published["analysis"]
+
+
+def test_bundle_v5_published_refined_run_resolves_plans_and_traces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The producer from a raw-bound-quality bundle (manifest schema 5, the
+    recording publisher's raw-agreement recipe): resolution, plan and the
+    digest-scope trace work; apply is refused at the same point as from a
+    v4 bundle (the fixture's recorded pixel digests are placeholders), and
+    nothing is sealed.  The bundle is the v5 publisher test's fixture."""
+
+    from fisheye.cluster.subject_masks.publish_recording_bundle import (
+        publish_recording_subject_mask_bundle,
+    )
+    from fisheye.shared.roi_pixel_contract import orange_mono_pynvvc_luma_pixel_contract
+    from fisheye.shared.zarr.subject_mask_bundle_publication import (
+        SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION,
+    )
+    from fisheye.shared.zarr.subject_mask_core_publication import SubjectMaskCoreValidationMode
+    from tests.unit.fisheye import test_subject_mask_quality_raw_binding as raw_binding
+    from tests.unit.fisheye import test_subject_mask_recording_bundle_publication as rec
+
+    raw_runs = ("raw_clip_a", "raw_clip_b")
+    refined_runs = ("refined_clip_a", "refined_clip_b")
+    draft = rec._draft(  # noqa: SLF001
+        tmp_path,
+        raw_parent="subject_mask_shard_runs",
+        raw_slices={"raw_clip_a": slice(0, 2), "raw_clip_b": slice(2, 4)},
+        refined_slices={"refined_clip_a": slice(0, 2), "refined_clip_b": slice(2, 4)},
+        split_eye_registry=True,
+    )
+    raw_binding._rewrite_draft_surfaces(draft)  # noqa: SLF001
+    rec._install_crop_v2(draft)  # noqa: SLF001
+    rec._upgrade_workers_to_coordinate_science_v2(draft)  # noqa: SLF001
+    contour_receipts = rec._install_worker_sampled_contours(draft, refined_runs=refined_runs)  # noqa: SLF001
+    partitions = raw_binding._install_raw_bound_partitions(draft)  # noqa: SLF001
+    raw_packages, refined_packages = rec._install_composable_final_layout_packages(  # noqa: SLF001
+        draft, raw_runs=raw_runs, refined_runs=refined_runs
+    )
+    analysis = tmp_path / "analysis.zarr"
+    root = zarr.open_group(str(analysis), mode="w", zarr_format=3)
+    root.attrs["recording_id"] = "crop_manifest_test"
+    rec._install_source_camera_authorities(root, archive_path=analysis)  # noqa: SLF001
+    rec._install_crop_v2(analysis)  # noqa: SLF001
+    result = publish_recording_subject_mask_bundle(
+        analysis_zarr=analysis,
+        draft_zarr=draft,
+        crop_run="crop_001",
+        raw_draft_parent="subject_mask_shard_runs",
+        raw_draft_run=raw_runs[0],
+        raw_draft_runs=raw_runs,
+        refined_draft_run=refined_runs[0],
+        refined_draft_runs=refined_runs,
+        expected_work_units=tuple(
+            {
+                "work_unit_id": f"pytest_collection:clip_{2 * index}",
+                "work_unit_index": index,
+                "source_clip_id": f"clip_{2 * index}",
+                "source_clip_index": index,
+                "frame_start": 2 * index,
+                "frame_stop": 2 * index + 2,
+                "row_start": 2 * index,
+                "row_stop": 2 * index + 2,
+            }
+            for index in range(2)
+        ),
+        core_validation_mode=SubjectMaskCoreValidationMode.PRODUCTION_COMPOSABLE,
+        raw_final_layout_unit_packages=raw_packages,
+        refined_final_layout_unit_packages=refined_packages,
+        require_complete_final_layout_units=True,
+        sampled_contour_worker_receipts=contour_receipts,
+        require_worker_sampled_contours=True,
+        sampled_contour_producer_commit="a" * 40,
+        quality_partition_roots=partitions,
+        require_worker_quality=True,
+        quality_partition_producer_commit="b" * 40,
+        raw_run="raw_v5",
+        refined_run="refined_v5",
+        quality_run="quality_v5",
+        cache_run="cache_v5",
+        bundle_id="bundle_v5",
+        local_output_root=tmp_path / "outputs",
+        quality_scratch_root=tmp_path / "scratch",
+        quality_recipe=raw_binding.RAW_ID,
+    )
+    assert result["status"] == "complete"
+    published = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
+    bundle_manifest = published["subject_mask_bundle_runs/bundle_v5"].attrs["run_manifest"]
+    assert bundle_manifest["schema_version"] == SUBJECT_MASK_BUNDLE_RAW_BOUND_QUALITY_MANIFEST_SCHEMA_VERSION == 5
+
+    # Same fixture limitation as the v4 test: the strict crop declares a
+    # pytest decode profile with no admitted pixel contract.
+    original_authority = contract.authoritative_crop_roi_pixel_contract
+
+    def crop_authority(group: Any, *, run_id: str) -> Any:
+        if run_id == "crop_001":
+            return orange_mono_pynvvc_luma_pixel_contract()
+        return original_authority(group, run_id=run_id)
+
+    monkeypatch.setattr(contract, "authoritative_crop_roi_pixel_contract", crop_authority)
+
+    resolved = producer.resolve_eye_geometry_producer_source(
+        published,
+        source_zarr_path=analysis,
+        subject_mask_bundle_id="bundle_v5",
+        allow_inactive_subject_mask_bundle=True,
+    )
+    assert resolved.refined_run_path == "refined_subject_masks_runs/refined_v5"
+    assert resolved.subject_mask_bundle_id == "bundle_v5"
+    assert resolved.row_count == 4
+    raw_path = "subject_mask_runs/raw_v5"
+    trace = contract.trace_pixel_digest_scopes(published, "refined_v5")
+    assert [(s.row_start, s.row_stop, s.mask_run_path) for s in trace.scopes] == [
+        (0, 2, raw_path),
+        (2, 4, raw_path),
+    ]
+    assert all(s.traced for s in trace.scopes), [s.trace_detail for s in trace.scopes]
+
+    output = tmp_path / "eye_geometry_out.zarr"
+    selection = dict(
+        run_name=RUN_NAME,
+        recipe_id=RECIPE_ID,
+        subject_mask_bundle_id="bundle_v5",
+        allow_inactive_subject_mask_bundle=True,
+        output_zarr_path=output,
+    )
+    plan = producer.plan_eye_geometry_run(analysis, custom_pixel_provider=True, **selection)
+    assert plan["refined_run_path"] == "refined_subject_masks_runs/refined_v5"
+    assert plan["row_count"] == 4 and plan["roi_shape_hw"] == [8, 8]
+    assert not output.exists()
+
+    pixels = np.random.default_rng(0).integers(0, 256, size=(4, 8, 8), dtype=np.uint8)
+    traced = [
+        {
+            "row_start": s.row_start,
+            "row_stop": s.row_stop,
+            "mask_run_path": s.mask_run_path,
+            "mask_run_recorded_pixels_sha256": s.recorded_pixels_sha256,
+        }
+        for s in trace.scopes
+    ]
+
+    def factory(context: Any) -> InMemoryEyeGeometryPixelProvider:
+        assert context.refined_run_path == "refined_subject_masks_runs/refined_v5"
+        return InMemoryEyeGeometryPixelProvider(
+            pixels=pixels,
+            comparisons=traced,
+            pixel_contract_name=trace.pixel_contract_name,
+            crop_run_reference=trace.crop_run_reference(),
+            unverified_reason=UNVERIFIED_MASK_RUN_HAS_NO_PIXEL_DIGEST,
+        )
+
+    with pytest.raises(
+        producer.EyeGeometryProducerError,
+        match=r"^Pixel binding refused: Consumed pixels differ from the mask run's recorded digest; refusing\.$",
+    ):
+        producer.apply_eye_geometry_run(analysis, pixel_provider_factory=factory, command="pytest bundle v5", **selection)
+    _assert_unsealed(zarr.open_group(str(output), mode="r", use_consolidated=False))
+    after = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
+    assert "analysis" not in after or "eye_geometry_runs" not in after["analysis"]
