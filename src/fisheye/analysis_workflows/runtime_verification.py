@@ -15,6 +15,7 @@ from typing import Any
 from fisheye.analysis.eye_angle_analysis import (
     EYE_ANGLE_METHOD_VERSION_V7,
     v7_ellipse_eye_geometry_run_from_attrs,
+    v7_ellipse_source_authority_from_attrs,
     validate_eye_angle_persisted_contract_manifests,
 )
 from fisheye.analysis.eye_angle_io import (
@@ -54,8 +55,10 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     load_completed_ineligible_subject_shape_coordinate_publication,
     validate_sealed_subject_shape_publication_metadata,
 )
+from fisheye.shared.eye_geometry_run_contract import eye_geometry_run_path
 from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
+    validate_live_eye_geometry_run_authority,
     validate_staged_subject_shape_eye_geometry_authority,
 )
 from fisheye.shared.zarr_io import open_zarr_root
@@ -270,6 +273,34 @@ def _verify_subject_shape(
     )
 
 
+def _verify_v7_eye_geometry_source(root: Any, attrs: Mapping[str, Any]) -> None:
+    """Require a v7 run's sealed eye-geometry source to be current in ``root``.
+
+    The ``ellipse_source`` fields copied from its sealed eye-geometry authority
+    must equal that authority (attributes only), and the authority must equal
+    the one rebuilt from the live eye-geometry run.  The rebuild runs the
+    eye-geometry run's full validator: every array of the run is read and
+    content-hashed and its pixel digest scopes are re-traced (no pixels are
+    decoded).  A missing eye-geometry run is refused, as a missing
+    subject-shape publication is.
+    """
+
+    authority = v7_ellipse_source_authority_from_attrs(attrs)
+    run_path = eye_geometry_run_path(str(authority["source_eye_geometry_run"]))
+    if root.get(run_path) is None:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} sealed eye-geometry source {run_path} is "
+            "missing from the archive."
+        )
+    try:
+        validate_live_eye_geometry_run_authority(root, authority)
+    except ValueError as exc:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} sealed eye-geometry source {run_path} is "
+            f"not current against the archive: {exc}"
+        ) from exc
+
+
 def _verify_eye_angles(
     zarr_path: Path,
     availability: StageAvailability,
@@ -371,6 +402,8 @@ def _verify_eye_angles(
                 else None
             ),
         )
+        if attrs.get("method_version") == EYE_ANGLE_METHOD_VERSION_V7:
+            _verify_v7_eye_geometry_source(root, attrs)
     except Exception as exc:
         return StageAvailability(
             stage_id=availability.stage_id,

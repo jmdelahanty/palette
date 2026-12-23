@@ -601,6 +601,141 @@ def v7_ellipse_eye_geometry_run_from_attrs(attrs: Mapping[str, Any]) -> str:
     return sealed_run
 
 
+# Component group attrs copied from the eye-geometry authority into each v7
+# ellipse_source component's ellipse_source_contract (when present).
+_V7_COMPONENT_ELLIPSE_SOURCE_CONTRACT_KEYS = (
+    "ellipse_method",
+    "ellipse_recipe_sha256",
+    "geometry_schema_id",
+    "geometry_method",
+    "source_mask_component",
+    "ellipse_descriptor",
+)
+
+
+def v7_ellipse_source_authority_from_attrs(attrs: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the eye-geometry authority sealed in a v7 run's ellipse_source.
+
+    Requires every ``ellipse_source`` field that :func:`_admit_v7_ellipse_source`
+    copies from that authority to equal it: run name and path, recipe,
+    pixel-verification status, candidate status, pixel provider, ellipse
+    descriptor, producer, per-component source contracts, and the admission's
+    rows, row identity and refined source; and the recorded admission
+    requirements (verified pixels, standard provider) to hold for it.  Reads
+    attributes only; whether the authority is current against the archive is
+    :func:`validate_live_eye_geometry_run_authority`'s check.
+    """
+
+    run_name = v7_ellipse_eye_geometry_run_from_attrs(attrs)
+    ellipse_source = attrs["eye_angle_source_contracts"]["ellipse_source"]
+    authority = ellipse_source.get("source_authority")
+    if not isinstance(authority, Mapping):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse_source for {run_name!r} lacks its "
+            "sealed eye-geometry run authority."
+        )
+    recipe = authority.get("recipe") if isinstance(authority.get("recipe"), Mapping) else {}
+    refined = (
+        authority.get("refined_source")
+        if isinstance(authority.get("refined_source"), Mapping)
+        else {}
+    )
+    row_identity = (
+        authority.get("row_identity")
+        if isinstance(authority.get("row_identity"), Mapping)
+        else {}
+    )
+    source_attrs = authority.get("source_contract_attrs")
+    execution = (
+        source_attrs.get("eye_geometry_execution")
+        if isinstance(source_attrs, Mapping)
+        else None
+    )
+    execution = execution if isinstance(execution, Mapping) else {}
+    component_attrs = authority.get("component_attrs")
+    component_attrs = component_attrs if isinstance(component_attrs, Mapping) else {}
+    provider = authority.get("pixel_provider")
+    expected = {
+        "run_name": authority.get("source_eye_geometry_run"),
+        "path": str(authority.get("source_eye_geometry_run_ref") or "").removeprefix("/"),
+        "recipe_id": recipe.get("recipe_id"),
+        "recipe_sha256": recipe.get("recipe_sha256"),
+        "pixels_verified": authority.get("pixels_verified"),
+        "candidate_status": authority.get("candidate_status"),
+        "pixel_provider": dict(provider) if isinstance(provider, Mapping) else provider,
+        "ellipse_descriptor": authority.get("ellipse_descriptor"),
+        "producer": {
+            "producing_commit": execution.get("producing_commit"),
+            "producing_commit_dirty": execution.get("producing_commit_dirty"),
+            "fisheye_version": execution.get("fisheye_version"),
+        },
+    }
+    differing = [
+        field
+        for field, value in expected.items()
+        if _canonical_json_copy(ellipse_source.get(field)) != _canonical_json_copy(value)
+    ]
+    components = ellipse_source.get("components")
+    expected_components = [
+        {
+            key: component_attrs[component][key]
+            for key in _V7_COMPONENT_ELLIPSE_SOURCE_CONTRACT_KEYS
+            if isinstance(component_attrs.get(component), Mapping)
+            and key in component_attrs[component]
+        }
+        for component in ("eye_left", "eye_right")
+    ]
+    if (
+        not isinstance(components, list)
+        or [
+            item.get("component") if isinstance(item, Mapping) else None
+            for item in components
+        ]
+        != ["eye_left", "eye_right"]
+        or [
+            _canonical_json_copy(item.get("ellipse_source_contract")) for item in components
+        ]
+        != _canonical_json_copy(expected_components)
+    ):
+        differing.append("components")
+    admission = ellipse_source.get("admission")
+    admission = admission if isinstance(admission, Mapping) else {}
+    expected_admission = {
+        "row_count": authority.get("row_count"),
+        "row_identity_sha256": row_identity.get("record_sha256"),
+        "refined_run_path": refined.get("run_path"),
+        "refined_run_manifest_payload_digest": refined.get("run_manifest_payload_digest"),
+    }
+    differing.extend(
+        f"admission.{field}"
+        for field, value in expected_admission.items()
+        if admission.get(field) != value
+    )
+    if differing:
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse_source for {run_name!r} differs from "
+            f"its sealed eye-geometry run authority in {sorted(differing)}."
+        )
+    if admission.get("pixels_verified_required") is not False and (
+        authority.get("pixels_verified") is not True
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse_source for {run_name!r} records that "
+            "verified pixels were required, but its sealed eye-geometry authority is "
+            f"{authority.get('candidate_status')!r}."
+        )
+    if admission.get("pixel_provider_standard_required") is not False and (
+        not isinstance(provider, Mapping)
+        or provider.get("kind") != PIXEL_PROVIDER_KIND_VERIFIED_READER
+    ):
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} ellipse_source for {run_name!r} records that "
+            "the standard pixel provider was required, but its sealed eye-geometry "
+            f"authority records {provider!r}."
+        )
+    return dict(authority)
+
+
 def _eye_angle_variant_schema() -> Dict[str, object]:
     """Return a UI-friendly registry of eye-angle representations.
 
@@ -4451,14 +4586,7 @@ def _admit_v7_ellipse_source(
                 "ellipse_success_path": f"{group_path}/ellipse_success",
                 "ellipse_source_contract": {
                     key: _canonical_json_copy(attrs[key])
-                    for key in (
-                        "ellipse_method",
-                        "ellipse_recipe_sha256",
-                        "geometry_schema_id",
-                        "geometry_method",
-                        "source_mask_component",
-                        "ellipse_descriptor",
-                    )
+                    for key in _V7_COMPONENT_ELLIPSE_SOURCE_CONTRACT_KEYS
                     if key in attrs
                 },
             }

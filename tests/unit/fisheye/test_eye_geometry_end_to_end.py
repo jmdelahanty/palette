@@ -1298,3 +1298,154 @@ def test_producer_refuses_an_unknown_producing_code_identity_with_its_reason(
         _produce(source, out_root, source_root)
     assert timeouts == [60.0, 60.0, 60.0]
     assert eye_geometry_run_path(RUN_NAME) not in out_root
+
+
+# ---------------------------------------------------------------------------
+# Runtime verification of a finished v7 run against the live eye-geometry run
+# ---------------------------------------------------------------------------
+
+
+def _v7_from_imported_run(tmp_path: Path, monkeypatch) -> Path:
+    source = tmp_path / "rec" / "analysis.zarr"
+    source.parent.mkdir()
+    build_recording(monkeypatch, source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path)
+    _produce(source, out_root, source_root)
+    assert _import(source, output)["status"] == "imported"
+    assert _apply_v7(source, tmp_path)["status"] == "complete"
+    return source
+
+
+def _remove_imported_run(source: Path) -> None:
+    import shutil
+
+    shutil.rmtree(_run_dir(source))
+    zarr.consolidate_metadata(str(source))
+
+
+def _sealed_ellipse_source(source: Path) -> dict[str, Any]:
+    run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    return dict(run.attrs)["eye_angle_source_contracts"]["ellipse_source"]
+
+
+def test_runtime_verification_accepts_a_current_v7_eye_geometry_source(tmp_path: Path, monkeypatch) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    attrs = dict(zarr.open_group(str(source), mode="r")["analysis/eye_angle_runs/eye_v7"].attrs)
+    authority = tv7.eye_writer.v7_ellipse_source_authority_from_attrs(attrs)
+    assert authority == _sealed_ellipse_source(source)["source_authority"]
+    verified = tv7._verify_v7(source)
+    assert verified.available is True, verified.reason
+
+
+def test_runtime_verification_refuses_v7_after_its_eye_geometry_run_is_replaced(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """v7 made from run R; R removed and a different run imported under the
+    same name: the old v7 run is refused as not current."""
+
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    sealed_owner = _sealed_ellipse_source(source)["source_authority"]["source_contract_attrs"][
+        contract.EYE_GEOMETRY_OWNER_ATTR
+    ]
+    _remove_imported_run(source)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    replacement, replacement_root = _standalone(tmp_path, "replacement.zarr")
+    _produce(source, replacement_root, source_root)
+    assert _import(source, replacement)["status"] == "imported"
+    live = zarr.open_group(str(source), mode="r")
+    assert validate_eye_geometry_run(live, RUN_NAME) == ()
+    assert dict(live[eye_geometry_run_path(RUN_NAME)].attrs)[contract.EYE_GEOMETRY_OWNER_ATTR] != sealed_owner
+
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert (
+        f"eye_angle_analysis.v7 sealed eye-geometry source analysis/eye_geometry_runs/{RUN_NAME} "
+        "is not current against the archive: Sealed eye-geometry run authority is not current: "
+        "authority_stale"
+    ) in (refused.reason or "")
+
+
+def test_runtime_verification_refuses_v7_whose_eye_geometry_run_is_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    _remove_imported_run(source)
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert (
+        f"eye_angle_analysis.v7 sealed eye-geometry source analysis/eye_geometry_runs/{RUN_NAME} "
+        "is missing from the archive."
+    ) in (refused.reason or "")
+
+
+def _rewrite_v7_consistently(source: Path, ellipse_source: dict[str, Any]) -> None:
+    """Rewrite ellipse_source and the algorithm contract rebuilt from it, so the
+    run's own manifest checks still pass."""
+
+    run = zarr.open_group(str(source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    attrs = dict(run.attrs)
+    attrs["eye_angle_source_contracts"] = {**attrs["eye_angle_source_contracts"], "ellipse_source": ellipse_source}
+    attrs["eye_angle_algorithm_contract"] = tv7.eye_writer.expected_eye_angle_algorithm_contract_from_run_attrs(attrs)
+    assert tv7.eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
+    tv7._rewrite_run_attrs(
+        source,
+        "eye_v7",
+        {name: attrs[name] for name in ("eye_angle_source_contracts", "eye_angle_algorithm_contract")},
+    )
+
+
+def test_runtime_verification_refuses_a_consistently_rewritten_v7_ellipse_source(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = _v7_from_imported_run(tmp_path, monkeypatch)
+    original = _sealed_ellipse_source(source)
+    custom = {"kind": "custom", "factory": CUSTOM_SPEC}
+    custom_admission = {
+        **original["admission"],
+        "pixel_provider_standard_required": False,
+        "allow_custom_eye_geometry_pixel_provider": True,
+    }
+
+    # (a) ellipse_source and the algorithm contract say "custom provider"; the
+    # sealed authority still says the verified reader.
+    _rewrite_v7_consistently(source, {**original, "pixel_provider": custom, "admission": custom_admission})
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert "differs from its sealed eye-geometry run authority in ['pixel_provider']" in (refused.reason or "")
+
+    # (b) The sealed authority rewritten too (self-digest re-signed): it no
+    # longer matches the live eye-geometry run.
+    authority = {k: v for k, v in original["source_authority"].items() if k != "record_sha256"}
+    authority["pixel_provider"] = custom
+    authority["record_sha256"] = canonical_json_sha256(authority)
+    _rewrite_v7_consistently(
+        source,
+        {**original, "pixel_provider": custom, "admission": custom_admission, "source_authority": authority},
+    )
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert "is not current against the archive" in (refused.reason or "")
+    assert "authority_stale" in (refused.reason or "")
+
+    # (c) The pixel-verification status rewritten in ellipse_source alone.
+    _rewrite_v7_consistently(
+        source,
+        {
+            **original,
+            "pixels_verified": False,
+            "candidate_status": "pixels_unverified_candidate",
+            "admission": {
+                **original["admission"],
+                "pixels_verified_required": False,
+                "allow_unverified_eye_geometry_pixels": True,
+            },
+        },
+    )
+    refused = tv7._verify_v7(source)
+    assert refused.available is False
+    assert "['candidate_status', 'pixels_verified']" in (refused.reason or "")
+
+    # Restored, it verifies again.
+    _rewrite_v7_consistently(source, original)
+    assert tv7._verify_v7(source).available is True
