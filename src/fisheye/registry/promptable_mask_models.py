@@ -13,17 +13,22 @@ never written by the generic training paths:
   ``Registry.record_training_run`` and ``Registry.record_training_model``
   refuse it (:func:`refuse_generic_write`) and
   ``maintenance._backfill_model_tables`` skips it.
-- A registered model does not change. The only change is
-  :func:`promote_promptable_mask_model`: status ``awaiting_promotion`` to
-  ``success``, refused unless every trained input is a present, registered
-  per-recording store with a training-time digest
-  (``palette.training_selection_sha256.v1``, recorded at export), either as a
-  ``training_store`` input or as a recorded source of a ``merged_training_zarr``
-  input whose export recorded one such digest per source.
+- Registration only ever creates ``awaiting_promotion``. A registered model
+  does not change. The only change is :func:`promote_promptable_mask_model`,
+  a separate explicit step: status ``awaiting_promotion`` to ``success``,
+  refused unless every trained input is a present, registered per-recording
+  store with a training-time digest
+  (``palette.training_selection_sha256.v2``, recorded at export) that the
+  export itself recorded, as a recorded source of a ``merged_training_zarr``
+  input whose export recorded one such digest per source (the export's bytes
+  are re-hashed at registration). A ``training_store`` input whose digest was
+  checked only against an operator-named receipt file is not promotable
+  (``STORE_RECEIPT_NOT_EXPORT_BOUND``) until an export writes its receipt
+  where registration can find it from the registered export.
 - A per-recording training store is never tree-hashed at registration: it
   keeps changing after an export. Its row carries the digest recorded at
   export, checked against the export receipt it was recorded in
-  (``palette.training_export_selection_receipt.v1``, re-hashed by path and
+  (``palette.training_export_selection_receipt.v2``, re-hashed by path and
   sha256), with ``selection_unchanged_since_export`` from recomputing the
   selection on the store now; or,
   when the manifest states ``"training_time_digest": "not_recorded"``, a
@@ -63,7 +68,20 @@ from . import training_run_inputs as inputs
 TASK_TYPE = "subject_masks_promptable"
 STATUS_AWAITING_PROMOTION = "awaiting_promotion"
 STATUS_SUCCESS = "success"
-REGISTRATION_STATUSES = (STATUS_AWAITING_PROMOTION, STATUS_SUCCESS)
+# Registration only ever creates an awaiting_promotion model; success is reached
+# only through promote_promptable_mask_model, which re-checks promotability.
+REGISTRATION_STATUSES = (STATUS_AWAITING_PROMOTION,)
+MODEL_STATUSES = (STATUS_AWAITING_PROMOTION, STATUS_SUCCESS)
+# Why a training_store input cannot be promoted today (review finding S5): its
+# training-time digest was checked only against a receipt file the operator
+# named, so an invented digest with a matching invented receipt would pass.
+# Promotion needs the receipt recorded by the export itself (inside a
+# registered export, or at a location derived from one); no export writes
+# such a receipt yet.
+STORE_RECEIPT_NOT_EXPORT_BOUND = (
+    "its training-time digest was verified only against an operator-named receipt file; promotion "
+    "needs the receipt recorded by a registered export, which no export writes yet"
+)
 MANIFEST_SCHEMA = "palette.promptable_mask_model_registration.v1"
 METADATA_SCHEMA = "palette.promptable_mask_model.v1"
 ARCHITECTURE = "sam3"
@@ -394,7 +412,8 @@ def parse_registration_manifest(document: Any) -> RegistrationManifest:
             _fail(f"manifest '{name}' {value!r} must match {_RUN_ID.pattern}")
     status = document["status"]
     if status not in REGISTRATION_STATUSES:
-        _fail(f"manifest 'status' must be one of {REGISTRATION_STATUSES}")
+        _fail(f"manifest 'status' must be {STATUS_AWAITING_PROMOTION!r}: registration never creates a "
+              f"{STATUS_SUCCESS!r} model; promote a registered model with promote_promptable_mask_model")
     final_metrics = document.get("final_metrics", {})
     if not isinstance(final_metrics, Mapping):
         _fail("manifest 'final_metrics' must be an object")
@@ -535,7 +554,7 @@ def merged_export_lineage(path: Path) -> dict[str, Any]:
     (``source_index/source_dataset_id``), path, refined run and crop run, but
     no digest of what it read from each source. A promotable merged input
     needs ``training_export.source_training_selection_digests``: one
-    ``palette.training_selection_sha256.v1`` record per source, computed at
+    ``palette.training_selection_sha256.v2`` record per source, computed at
     export time with
     ``fisheye.shared.training_selection_digest.training_selection_digest``.
     """
@@ -616,8 +635,17 @@ def _verify_store_digest(item: InputDecl) -> dict[str, Any]:
         "export_receipt_verified": True,
         "receipt_coverage": dict(selection["coverage"]),
     }
+    coverage = selection["coverage"]
+    recorded = [
+        {"refined_run": run.get("refined_run"), "rows": list(run.get("rows") or []),
+         **({"splits": run["splits"]} if "splits" in run else {})}
+        for run in coverage.get("runs") or []
+    ]
     try:
-        now = training_selection_digest(item.current_path, dataset_id=item.input_key, runs=declared_runs)
+        now = training_selection_digest(
+            item.current_path, dataset_id=item.input_key, runs=recorded,
+            target_label_schema_id=str(coverage.get("target_label_schema_id") or ""),
+        )
         result["selection_unchanged_since_export"] = now["tree_sha256"] == claimed["tree_sha256"]
         result["selection_digest_now"] = now["tree_sha256"]
     except (TrainingSelectionDigestError, OSError, KeyError) as exc:
@@ -728,6 +756,8 @@ def _promotability(
                     or evidence.get("export_receipt_verified") is not True):
                 reasons.append(f"dataset {item.input_key!r} has no training-time digest "
                                f"({TRAINING_SELECTION_DIGEST_SCHEMA_ID} verified against its export receipt)")
+            elif evidence.get("export_receipt_bound_to_registered_export") is not True:
+                reasons.append(f"dataset {item.input_key!r}: {STORE_RECEIPT_NOT_EXPORT_BOUND}")
             continue
         # merged_training_zarr: the export is the trained input, its sources are lineage.
         merged = conn.execute("SELECT artifact_kind, zarr_path FROM datasets WHERE dataset_id = ?",
@@ -903,10 +933,6 @@ def plan_registration(
         _fail("held_out_recordings names the recording behind a training dataset: " + "; ".join(conflicts))
 
     promotable, reasons = _promotability(conn, rows)
-    if manifest.status == STATUS_SUCCESS and not promotable:
-        _fail("a model with any trained input that is not a present, registered per-recording store "
-              "with a training-time digest (directly or as a merged export's recorded source) "
-              f"can only be {STATUS_AWAITING_PROMOTION!r}: " + "; ".join(reasons))
 
     from fisheye.segmentation.promptable_mask_prompt_recipes import prompt_recipe
 
@@ -1222,7 +1248,7 @@ def get_promptable_mask_model(conn: sqlite3.Connection, run_id: str) -> Promptab
         _fail(f"registered run {run_id!r} is not a {TASK_TYPE!r} model")
     if tuple(run) != tuple(model[:5]):
         _fail(f"registered model {run_id!r}: training_runs and training_models disagree")
-    if run[2] not in REGISTRATION_STATUSES:
+    if run[2] not in MODEL_STATUSES:
         _fail(f"registered model {run_id!r} has status {run[2]!r}")
     metadata = json.loads(model[5] or "{}")
     if not isinstance(metadata, Mapping) or metadata.get("schema") != METADATA_SCHEMA:
@@ -1264,6 +1290,7 @@ __all__ = [
     "PER_RECORDING_STORE_KINDS",
     "PromptableMaskModel",
     "PromptableMaskModelError",
+    "MODEL_STATUSES",
     "REGISTRATION_STATUSES",
     "RegistrationManifest",
     "RegistrationPlan",

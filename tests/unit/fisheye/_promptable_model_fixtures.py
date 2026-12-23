@@ -73,6 +73,7 @@ def write_receipt(path: Path, stores: dict[str, Path], *, rows=(0, 1, 2)) -> dic
     selections = [
         {"dataset_id": dataset_id, "store_path": str(store), **selection_digest(dataset_id),
          "coverage": {"schema": TRAINING_SELECTION_DIGEST_SCHEMA_ID, "dataset_id": dataset_id,
+                      "target_label_schema_id": "subject_v1_lr",
                       "runs": [{"refined_run": "refined_reviewed", "rows": list(rows)}]}}
         for dataset_id, store in stores.items()
     ]

@@ -82,7 +82,9 @@ def test_registration_writes_runs_inputs_and_model_with_the_required_provenance(
     assert metadata["trained_on_crops"] == world["manifest"]["trained_on_crops"]
     assert [seg["job_id"] for seg in metadata["training_lineage"]] == ["lsf:100", "lsf:101"]
     assert metadata["training_set"] == {"set_id": fx.SET_ID, "dataset_ids": ["ds_a", "ds_b"]}
-    assert metadata["promotable_inputs"] is True
+    # The receipt is one the operator named: evidence, not grounds for promotion.
+    assert metadata["promotable_inputs"] is False
+    assert all("operator-named receipt" in reason for reason in metadata["not_promotable_because"])
     assert models.UNET_SUMMARY_KEY not in json.loads(model["final_metrics_json"])
     assert models.UNET_SUMMARY_KEY not in metadata
 
@@ -106,8 +108,7 @@ def test_registration_writes_runs_inputs_and_model_with_the_required_provenance(
 
 
 def test_a_registered_model_is_absent_from_the_unet_view_and_every_generic_resolver(world) -> None:
-    document = fx.manifest_copy(world, status="success")
-    _register(world, document)
+    _register(world)
     registry = Registry(world["registry"])
     try:
         assert registry.conn.execute(
@@ -124,16 +125,22 @@ def test_a_registered_model_is_absent_from_the_unet_view_and_every_generic_resol
         registry.close()
 
 
-def test_status_success_is_refused_when_an_input_is_not_a_registered_per_recording_store(world) -> None:
-    export = _coco(world)
+def test_registration_never_creates_a_success_model(world) -> None:
+    """Review finding S3: success is reached only through the separate promotion step."""
+
     document = fx.manifest_copy(world, status="success")
+    with pytest.raises(models.PromptableMaskModelError, match="must be 'awaiting_promotion'"):
+        _register(world, document)
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+    assert models.REGISTRATION_STATUSES == ("awaiting_promotion",)
+
+
+def test_promotion_is_refused_when_an_input_is_not_a_registered_per_recording_store(world) -> None:
+    export = _coco(world)
+    document = fx.manifest_copy(world)
     document["inputs"].append({"role": inputs.ROLE_TRAINING_DATA_EXPORT, "input_key": "coco_scratch",
                                "presence": "present", "current_path": str(export),
                                "evidence": {"exporter_commit": "abc"}})
-    with pytest.raises(models.PromptableMaskModelError, match="can only be 'awaiting_promotion'"):
-        _register(world, document)
-    assert fx.counts(world["registry"]) == (0, 0, 0)
-    document["status"] = "awaiting_promotion"
     _register(world, document)
     metadata = json.loads(_row(world["registry"], "training_models")["metadata_json"])
     assert metadata["promotable_inputs"] is False
@@ -197,11 +204,8 @@ def test_a_training_store_is_never_hashed_at_registration(world, monkeypatch) ->
 
 
 def test_a_store_without_a_training_time_digest_says_so_and_is_never_promotable(world) -> None:
-    document = fx.manifest_copy(world, status="success")
+    document = fx.manifest_copy(world)
     document["inputs"][2] = fx.store_input("ds_b", world["store_b"], recorded=False)
-    with pytest.raises(models.PromptableMaskModelError, match="no training-time digest"):
-        _register(world, document)
-    document["status"] = "awaiting_promotion"
     _register(world, document)
     conn = sqlite3.connect(str(world["registry"]))
     row = conn.execute(
@@ -233,12 +237,13 @@ def test_promotion_re_checks_registration_and_says_what_it_did_not_re_verify(wor
             models.promote_promptable_mask_model(conn, fx.RUN_ID)
         conn.execute("UPDATE datasets SET zarr_path = ? WHERE dataset_id = 'ds_a'", (str(world["store_a"]),))
         conn.commit()
-        result = models.promote_promptable_mask_model(conn, fx.RUN_ID)
+        # Review finding S5: the fixture's digests are invented and its receipt is a file the
+        # operator named; that is evidence at registration, never grounds for promotion.
+        with pytest.raises(models.PromptableMaskModelError, match="operator-named receipt"):
+            models.promote_promptable_mask_model(conn, fx.RUN_ID)
     finally:
         conn.close()
-    assert result["status"] == "success"
-    assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
-    assert result["re_verified"]
+    assert _row(world["registry"], "training_models")["status"] == "awaiting_promotion"
 
 
 def _input_row(world: dict, key: str) -> dict:
@@ -280,7 +285,8 @@ def test_an_altered_receipt_file_is_refused(world) -> None:
 def test_the_selection_is_recomputed_and_a_change_since_export_is_recorded_not_refused(world, monkeypatch) -> None:
     calls = []
 
-    def recompute(store, *, dataset_id, runs):
+    def recompute(store, *, dataset_id, runs, target_label_schema_id):
+        assert target_label_schema_id == "subject_v1_lr"
         calls.append((Path(store), dataset_id, runs))
         same = fx.selection_digest(dataset_id)["tree_sha256"]
         return {"tree_sha256": same if dataset_id == "ds_a" else "f" * 64}
@@ -501,25 +507,18 @@ def test_the_historical_input_backfill_skips_the_task_type(world) -> None:
 # --- promotion and lookups -----------------------------------------------------------
 
 
-def test_promotion_changes_only_the_status_and_lookups_follow_it(world) -> None:
+def test_an_awaiting_model_is_never_resolved_for_unattended_use(world) -> None:
+    """Promotion of a promotable model and the lookups after it: see
+    test_training_selection_digest_and_merged_inputs.py (the only promotable inputs today)."""
+
     _register(world)
-    before = (_row(world["registry"], "training_runs"), _row(world["registry"], "training_models"))
     conn = sqlite3.connect(str(world["registry"]))
     try:
-        model = models.get_promptable_mask_model(conn, fx.RUN_ID)
-        assert model.status == "awaiting_promotion"
+        assert models.get_promptable_mask_model(conn, fx.RUN_ID).status == "awaiting_promotion"
         with pytest.raises(models.PromptableMaskModelError, match="unattended use takes only 'success'"):
             models.resolve_unattended_promptable_mask_model(conn, fx.RUN_ID)
-        assert models.promote_promptable_mask_model(conn, fx.RUN_ID)["status"] == "success"
-        assert models.resolve_unattended_promptable_mask_model(conn, fx.RUN_ID).status == "success"
-        with pytest.raises(models.PromptableMaskModelError, match="only 'awaiting_promotion'"):
-            models.promote_promptable_mask_model(conn, fx.RUN_ID)
     finally:
         conn.close()
-    after = (_row(world["registry"], "training_runs"), _row(world["registry"], "training_models"))
-    for old, new in zip(before, after):
-        assert old["status"] == "awaiting_promotion" and new["status"] == "success"
-        assert {k: v for k, v in old.items() if k != "status"} == {k: v for k, v in new.items() if k != "status"}
 
 
 def test_lookup_refuses_other_task_types_and_verification_rehashes_the_files(world) -> None:
@@ -585,10 +584,35 @@ def test_the_command_writes_through_the_shadow_gateway_with_a_receipt(world, mon
     assert cli.main(["--registry", str(world["registry"]), "--manifest", str(path),
                      "--backup", str(world["tmp"] / "backup.sqlite"), "--receipt-dir", str(receipts)]) == 0
     assert (world["tmp"] / "backup.sqlite").exists()
-    receipt = json.loads(next(receipts.glob("register_*.json")).read_text())
+    (receipt_path,) = [p for p in receipts.glob("register_*.json") if not p.name.endswith(".intent.json")]
+    receipt = json.loads(receipt_path.read_text())
     assert receipt["schema_id"] == cli.RECEIPT_SCHEMA
     assert receipt["publication"]["mutation_result"]["registered"] == fx.RUN_ID
     assert fx.counts(world["registry"]) == (1, 3, 1)
+    (intent_path,) = receipts.glob("register_*.intent.json")
+    assert json.loads(intent_path.read_text())["schema_id"] == cli.INTENT_SCHEMA
+
+
+def test_a_crash_between_publication_and_receipt_leaves_the_intent_record(world, monkeypatch) -> None:
+    monkeypatch.delenv("LSB_JOBID", raising=False)
+    path = fx.write_manifest(world, world["manifest"])
+    receipts = world["tmp"] / "receipts"
+    real_write = cli._write_json
+
+    def crash_on_receipt(target, payload):
+        if not str(target).endswith(".intent.json"):
+            raise KeyboardInterrupt("killed after the registry publication")
+        return real_write(target, payload)
+
+    monkeypatch.setattr(cli, "_write_json", crash_on_receipt)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["--registry", str(world["registry"]), "--manifest", str(path),
+                  "--backup", str(world["tmp"] / "backup.sqlite"), "--receipt-dir", str(receipts)])
+    assert fx.counts(world["registry"]) == (1, 3, 1)  # published
+    (intent_path,) = receipts.glob("register_*.intent.json")
+    intent = json.loads(intent_path.read_text())
+    assert intent["schema_id"] == cli.INTENT_SCHEMA
+    assert intent["would_insert"]["run_id"] == fx.RUN_ID
 
 
 def test_the_command_refuses_to_write_inside_an_lsf_job(world, monkeypatch) -> None:

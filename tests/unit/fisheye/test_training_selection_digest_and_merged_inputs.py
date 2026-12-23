@@ -1,6 +1,6 @@
 """The training-selection digest, and a merged export as a promptable model's trained input.
 
-``palette.training_selection_sha256.v1`` covers what an export read from one
+``palette.training_selection_sha256.v2`` covers what an export read from one
 per-recording store. A merged export (``merged_training_zarr``) is promotable
 only when its own record names registered per-recording sources with such a
 digest each; ``export_subject_mask_training_zarr`` does not record them today.
@@ -45,8 +45,9 @@ def store(tmp_path: Path) -> Path:
     return path
 
 
-def _digest(store: Path, rows=(0, 1, 2), dataset_id="rec_seed") -> dict:
-    return training_selection_digest(store, dataset_id=dataset_id, runs=[{"refined_run": RUN, "rows": list(rows)}])
+def _digest(store: Path, rows=(0, 1, 2), dataset_id="rec_seed", target="subject_v1_lr", splits=None) -> dict:
+    run = {"refined_run": RUN, "rows": list(rows), **({"splits": splits} if splits is not None else {})}
+    return training_selection_digest(store, dataset_id=dataset_id, runs=[run], target_label_schema_id=target)
 
 
 # --- the digest ---------------------------------------------------------------
@@ -56,8 +57,8 @@ def test_the_digest_covers_the_selection_and_not_the_path(store, tmp_path) -> No
     first = _digest(store)
     assert first["digest_schema_id"] == TRAINING_SELECTION_DIGEST_SCHEMA_ID
     assert len(first["tree_sha256"]) == 64
-    # masks_roi, frame_indices, source_crop_row_ids, edit_applied, seed_valid, roi_images
-    assert first["file_count"] == 6 and first["byte_count"] > 0
+    # available_channels, masks_roi, frame_indices, source_crop_row_ids, edit_applied, seed_valid, roi_images
+    assert first["file_count"] == 7 and first["byte_count"] > 0
     assert first["coverage"]["runs"][0]["rows"] == [0, 1, 2]
     assert first["coverage"]["runs"][0]["source_crop_run"] == "crop_001"
     copy = tmp_path / "elsewhere" / "copy.zarr"
@@ -99,7 +100,47 @@ def test_the_digest_changes_with_the_selected_pixels_only(store) -> None:
 )
 def test_the_digest_refuses_a_bad_selection(store, runs, message) -> None:
     with pytest.raises(TrainingSelectionDigestError, match=message):
-        training_selection_digest(store, dataset_id="rec_seed", runs=runs)
+        training_selection_digest(store, dataset_id="rec_seed", runs=runs, target_label_schema_id="subject_v1_lr")
+
+
+def test_v2_digests_what_decides_supervision(store) -> None:
+    """Review finding S5: each of these changes supervision, so each changes the digest."""
+
+    before = _digest(store)["tree_sha256"]
+    assert _digest(store, target="subject_v1_union")["tree_sha256"] != before
+    assert _digest(store, splits={"train": [0, 1], "val": [2]})["tree_sha256"] != before
+    assert (_digest(store, splits={"train": [0, 1], "val": [2]})["tree_sha256"]
+            != _digest(store, splits={"train": [0], "val": [1, 2]})["tree_sha256"])
+    group = zarr.open_group(str(store), mode="r+", use_consolidated=False)[f"refined_subject_masks_runs/{RUN}"]
+    channels = group["available_channels"]
+    channels[1] = False
+    assert _digest(store)["tree_sha256"] != before
+    channels[1] = True
+    assert _digest(store)["tree_sha256"] == before
+    reviews = dict(group.attrs["component_review_statuses"])
+    reviews["eye_left"] = {**reviews["eye_left"], "state": "approved"}
+    group.attrs["component_review_statuses"] = reviews
+    assert _digest(store)["tree_sha256"] != before
+    assert _digest(store)["coverage"]["runs"][0]["review_states"]["eye_left"] == "approved"
+
+
+@pytest.mark.parametrize(
+    ("splits", "message"),
+    [({"train": [0, 1]}, "do not cover"), ({"train": [0, 1, 2], "val": [2]}, "two splits"),
+     ({"train": [0, 1, 2, 3]}, "outside the selection")],
+)
+def test_v2_splits_must_partition_the_selection(store, splits, message) -> None:
+    with pytest.raises(TrainingSelectionDigestError, match=message):
+        _digest(store, splits=splits)
+
+
+def test_no_producer_outside_tests_writes_the_v1_schemas() -> None:
+    src = Path(__file__).resolve().parents[3] / "src"
+    hits = [str(path) for path in src.rglob("*.py")
+            if "training_selection_sha256.v1" in path.read_text(encoding="utf-8")
+            or "training_export_selection_receipt.v1" in path.read_text(encoding="utf-8")]
+    assert hits == []
+    assert TRAINING_SELECTION_DIGEST_SCHEMA_ID == "palette.training_selection_sha256.v2"
 
 
 # --- a merged export as the trained input ------------------------------------------
@@ -146,16 +187,30 @@ def _register(world: dict, document: dict, *, digest_now: bool = True) -> dict:
         registry.close()
 
 
+def _promote(world: dict) -> dict:
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        return models.promote_promptable_mask_model(conn, mfx.RUN_ID)
+    finally:
+        conn.close()
+
+
+def _register_and_promote(world: dict, document: dict, **options) -> dict:
+    """Registration creates awaiting_promotion; promotion is the separate step that checks promotability."""
+
+    assert _register(world, document, **options)["status"] == "awaiting_promotion"
+    return _promote(world)
+
+
 def test_the_export_records_its_sources_but_no_per_source_digest_so_promotion_is_refused(merged_world) -> None:
     lineage = models.merged_export_lineage(merged_world["merged"])
     assert lineage["source_dataset_ids"] == ["rec_seed"]
     assert lineage["source_subject_mask_runs"] == [RUN]
     assert lineage[models.MERGED_SOURCE_DIGESTS_KEY] is None
-    document = dict(merged_world["document"], status="success")
+    _register(merged_world, merged_world["document"])
     with pytest.raises(models.PromptableMaskModelError,
                        match="records no per-source training-time digests .training_export.source_training_selection_digests"):
-        _register(merged_world, document)
-    _register(merged_world, merged_world["document"])
+        _promote(merged_world)
     conn = sqlite3.connect(str(merged_world["registry"]))
     try:
         row = conn.execute(f"SELECT role, digest_schema_id, evidence_json FROM {inputs.TABLE} "
@@ -175,7 +230,44 @@ def test_a_merged_export_with_per_source_digests_of_registered_stores_is_promota
     export[models.MERGED_SOURCE_DIGESTS_KEY] = [{"dataset_id": "rec_seed", **{
         key: record[key] for key in ("digest_schema_id", "tree_sha256", "file_count", "byte_count")}}]
     root.attrs["training_export"] = export
-    assert _register(merged_world, dict(merged_world["document"], status="success"))["status"] == "success"
+    result = _register_and_promote(merged_world, merged_world["document"])
+    assert result["status"] == "success"
+    assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
+    assert result["re_verified"]
+
+
+def _row(registry_path: Path, table: str) -> dict:
+    conn = sqlite3.connect(str(registry_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        return dict(conn.execute(f"SELECT * FROM {table} WHERE run_id = ?", (mfx.RUN_ID,)).fetchone())
+    finally:
+        conn.close()
+
+
+def test_promotion_changes_only_the_status_and_lookups_follow_it(merged_world) -> None:
+    root = zarr.open_group(str(merged_world["merged"]), mode="r+", use_consolidated=False)
+    export = dict(root.attrs["training_export"])
+    record = _digest(merged_world["store_seed"], rows=range(5))
+    export[models.MERGED_SOURCE_DIGESTS_KEY] = [{"dataset_id": "rec_seed", **{
+        key: record[key] for key in ("digest_schema_id", "tree_sha256", "file_count", "byte_count")}}]
+    root.attrs["training_export"] = export
+    _register(merged_world, merged_world["document"])
+    before = (_row(merged_world["registry"], "training_runs"), _row(merged_world["registry"], "training_models"))
+    conn = sqlite3.connect(str(merged_world["registry"]))
+    try:
+        with pytest.raises(models.PromptableMaskModelError, match="unattended use takes only 'success'"):
+            models.resolve_unattended_promptable_mask_model(conn, mfx.RUN_ID)
+        assert models.promote_promptable_mask_model(conn, mfx.RUN_ID)["status"] == "success"
+        assert models.resolve_unattended_promptable_mask_model(conn, mfx.RUN_ID).status == "success"
+        with pytest.raises(models.PromptableMaskModelError, match="only 'awaiting_promotion'"):
+            models.promote_promptable_mask_model(conn, mfx.RUN_ID)
+    finally:
+        conn.close()
+    after = (_row(merged_world["registry"], "training_runs"), _row(merged_world["registry"], "training_models"))
+    for old, new in zip(before, after):
+        assert old["status"] == "awaiting_promotion" and new["status"] == "success"
+        assert {k: v for k, v in old.items() if k != "status"} == {k: v for k, v in new.items() if k != "status"}
 
 
 def test_a_merged_export_whose_source_is_not_a_registered_store_is_not_promotable(merged_world) -> None:
@@ -184,7 +276,7 @@ def test_a_merged_export_whose_source_is_not_a_registered_store_is_not_promotabl
     conn.commit()
     conn.close()
     with pytest.raises(models.PromptableMaskModelError, match="source 'rec_seed' is not a registered"):
-        _register(merged_world, dict(merged_world["document"], status="success"))
+        _register_and_promote(merged_world, merged_world["document"])
 
 
 def test_the_set_must_name_the_merged_export_and_its_sources(merged_world) -> None:
@@ -224,8 +316,7 @@ def test_lineage_and_per_source_digests_come_from_the_export_never_the_manifest(
         models.MERGED_SOURCE_DIGESTS_KEY: claimed, "lineage": {"source_dataset_ids": ["rec_seed"],
                                                              models.MERGED_SOURCE_DIGESTS_KEY: claimed}}
     with pytest.raises(models.PromptableMaskModelError, match="per-source training-time digests"):
-        _register(merged_world, dict(document, status="success"))
-    _register(merged_world, document)
+        _register_and_promote(merged_world, document)
     conn = sqlite3.connect(str(merged_world["registry"]))
     evidence = json.loads(conn.execute(
         f"SELECT evidence_json FROM {inputs.TABLE} WHERE role = 'merged_training_zarr'").fetchone()[0])
@@ -247,7 +338,7 @@ def _real_store_world(tmp_path: Path, store: Path) -> dict:
     receipt = build_selection_receipt([{"dataset_id": "rec_seed", "store_path": str(store), **digest}],
                                       export_tool="test", created_at_utc="2026-12-22T00:00:00Z")
     receipt_path.write_text(json.dumps(receipt))
-    document = mfx.manifest_copy(world, status="success")
+    document = mfx.manifest_copy(world)
     document["inputs"] = [document["inputs"][0], {
         "role": inputs.ROLE_TRAINING_STORE, "input_key": "rec_seed", "presence": "present",
         "current_path": str(store),
@@ -269,10 +360,13 @@ def _store_evidence(world: dict) -> dict:
 
 def test_a_real_receipt_registers_and_the_store_is_unchanged_since_export(tmp_path, store) -> None:
     world = _real_store_world(tmp_path, store)
-    assert _register(world, world["document"])["status"] == "success"
+    assert _register(world, world["document"])["status"] == "awaiting_promotion"
     evidence = _store_evidence(world)
     assert evidence["export_receipt_verified"] is True
     assert evidence["selection_unchanged_since_export"] is True
+    # A receipt the operator named is evidence, not proof the export wrote it.
+    with pytest.raises(models.PromptableMaskModelError, match="operator-named receipt"):
+        _promote(world)
 
 
 def test_a_store_edited_since_export_still_registers_with_its_export_digest(tmp_path, store) -> None:
