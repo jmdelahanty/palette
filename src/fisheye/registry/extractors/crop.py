@@ -234,7 +234,7 @@ def _resolve_crop_pixel_contract(
     separate registry decision.
     """
 
-    provider = crop_group.attrs.get("training_materialization_provider")
+    provider = _decode_attr(crop_group.attrs.get("training_materialization_provider"))
     is_hybrid_provider = provider == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
     if is_hybrid_provider and not _hybrid_run_is_lossless(crop_group, crop_run, zarr_path):
         # Lossless and admitted constant-QP runs of this provider share one
