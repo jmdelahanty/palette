@@ -21,6 +21,11 @@ attached to again, and the next run starts a new numbered attempt. Because a
 second job follows, absence from the listing counts only when two separate
 complete listings (exit 0) both lack the job; an ended state counts at once.
 
+A job reaches LSF by ``bsub`` over ssh (the default) or through csub's broker
+(``lsf.backend: "csub"``, :mod:`fisheye.flow.csub_backend`). The backend
+changes only how a job is submitted, where LSF's own output is read, and
+which status call fills the shared cache; waiting and attaching are the same.
+
 A step may run inside the Palette cluster image (``ContainerSpec``): the job
 hashes the ``.sif`` on the node, records the digest beside the attempt, and
 refuses (exit ``EXIT_IMAGE_MISMATCH``) before running anything when it differs
@@ -30,7 +35,7 @@ pinned checkout, exactly as before.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import json
 import os
@@ -50,6 +55,9 @@ from fisheye.flow.config import LsfSettings
 ATTEMPT_SCHEMA = "palette.flow.lsf_attempt.v1"
 LOST_SCHEMA = "palette.flow.lsf_attempt_lost.v1"
 LOST_FILE = "lost.json"
+# A csub submission whose outcome ws1 never learned, and how it was settled.
+SUBMISSION_UNKNOWN_FILE = "submission_unknown.json"
+SUBMISSION_ABSENT_FILE = "submission_absent.json"
 ATTEMPT_PLACEHOLDER = "{ATTEMPT}"
 LSF_FOOTER = "Resource usage summary"
 ENDED_STATES = frozenset({"DONE", "EXIT"})
@@ -102,13 +110,36 @@ def parse_bjobs(stdout: str) -> dict[str, str]:
     return jobs
 
 
+@dataclass(frozen=True)
+class Listing:
+    """One scheduler status answer, as the cache stores it."""
+
+    ok: bool
+    # False when the answer may be cut short: its rows are real, a job it lacks proves nothing.
+    complete: bool
+    jobs: dict[str, str]
+    error: str | None
+    # Other per-job facts a backend caches with the states.
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def interpret_bjobs(completed: Any) -> Listing:
+    jobs = parse_bjobs(completed.stdout)
+    ok = completed.returncode == 0 or bool(jobs)
+    # A listing that came with a non-zero exit may be cut short (ssh dropped
+    # part-way). The rows it has are real; a job it lacks proves nothing.
+    return Listing(ok=ok, complete=completed.returncode == 0, jobs=jobs if ok else {},
+                   error=None if ok else (completed.stderr or "").strip()[-500:])
+
+
 class BjobsCache:
-    """``<state_dir>/bjobs_cache.json``, refreshed at most once per interval.
+    """``<state_dir>/<name>_cache.json``, refreshed at most once per interval.
 
     The interval is enforced across processes: refresh happens under an
     exclusive flock and only when the cached ``fetched_at`` is older than the
     interval, so any number of waiting steps or status readers share one
-    ``bjobs`` call per interval.
+    status call per interval. Each backend has its own cache file (``bjobs``
+    by default), so two backends in one state directory never mix answers.
     """
 
     def __init__(
@@ -118,12 +149,18 @@ class BjobsCache:
         min_interval_s: int,
         query: Runner,
         clock: Clock = time.time,
+        name: str = "bjobs",
+        interpret: Callable[[Any], Listing] = interpret_bjobs,
+        carry: Sequence[str] = (),
     ) -> None:
         self.state_dir = Path(state_dir)
         self.min_interval_s = min_interval_s
         self.query = query
         self.clock = clock
-        self.path = self.state_dir / "bjobs_cache.json"
+        self.name = name
+        self.interpret = interpret
+        self.carry = tuple(carry)
+        self.path = self.state_dir / f"{name}_cache.json"
 
     def read(self) -> dict[str, Any] | None:
         try:
@@ -137,32 +174,28 @@ class BjobsCache:
         if not refresh or not self._stale(cached):
             return cached
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.state_dir / "bjobs.lock", "a+") as handle:
+        with open(self.state_dir / f"{self.name}.lock", "a+") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             cached = self.read()  # another process may have refreshed meanwhile
             if not self._stale(cached):
                 return cached
             attempted_at = self.clock()
             try:
-                completed = self.query()
-                ok = completed.returncode == 0 or bool(parse_bjobs(completed.stdout))
-                error = None if ok else (completed.stderr or "").strip()[-500:]
-                jobs = parse_bjobs(completed.stdout) if ok else {}
-                # A listing that came with a non-zero exit may be cut short (ssh
-                # dropped part-way). The rows it has are real; a job it lacks
-                # proves nothing.
-                complete = completed.returncode == 0
+                listing = self.interpret(self.query())
             except (OSError, subprocess.SubprocessError) as exc:
-                ok, error, jobs, complete = False, str(exc), {}, False
+                listing = Listing(ok=False, complete=False, jobs={}, error=str(exc))
+            ok = listing.ok
             # A failed query still consumes the interval: never retry-spam.
             document = {
                 "fetched_at": attempted_at,
                 "ok": ok,
-                "error": error,
-                "jobs": jobs if ok else (cached or {}).get("jobs", {}),
+                "error": listing.error,
+                "jobs": listing.jobs if ok else (cached or {}).get("jobs", {}),
                 "jobs_fetched_at": attempted_at if ok else (cached or {}).get("jobs_fetched_at"),
-                "jobs_complete": complete if ok else bool((cached or {}).get("jobs_complete")),
+                "jobs_complete": listing.complete if ok else bool((cached or {}).get("jobs_complete")),
             }
+            for key in self.carry:
+                document[key] = listing.extra.get(key, {}) if ok else (cached or {}).get(key, {})
             write_json_atomic(self.path, document)
             return document
 
@@ -328,9 +361,28 @@ def read_exit(attempt_dir: Path) -> tuple[int | None, dict | None]:
     return code, document if isinstance(document, dict) else None
 
 
-def footer_present(attempt_dir: Path) -> bool:
+def lsf_out_path(attempt_dir: Path) -> Path:
+    """Where LSF wrote its own output for this attempt.
+
+    ``bsub`` writes it into the attempt folder. csub's broker keeps it in its
+    own state directory, and the submission record names that file.
+    """
+
     try:
-        return LSF_FOOTER in (attempt_dir / "lsf.out").read_text(errors="replace")
+        recorded = json.loads((attempt_dir / "submission.json").read_text()).get("lsf_out")
+    except (OSError, ValueError, AttributeError):
+        recorded = None
+    if isinstance(recorded, str) and recorded.startswith("/"):
+        return Path(recorded)
+    return attempt_dir / "lsf.out"
+
+
+def footer_present(attempt_dir: Path) -> bool:
+    path = lsf_out_path(attempt_dir)
+    if path.parent != attempt_dir:
+        _revalidate(path.parent)
+    try:
+        return LSF_FOOTER in path.read_text(errors="replace")
     except OSError:
         return False
 
@@ -381,6 +433,12 @@ def submit(
     clock: Clock = time.time,
     container: ContainerSpec | None = None,
 ) -> str:
+    if settings.backend == "csub":
+        from fisheye.flow import csub_backend
+
+        return csub_backend.submit(
+            attempt_dir=attempt_dir, job_name=job_name, remote_repo=remote_repo, argv=argv,
+            settings=settings, csub_runner=bsub_runner, clock=clock, container=container)
     attempt_dir.mkdir(parents=True, exist_ok=False)
     # ``{ATTEMPT}`` in argv names this attempt's directory (e.g. a fresh run dir).
     argv = [str(arg).replace(ATTEMPT_PLACEHOLDER, str(attempt_dir)) for arg in argv]
@@ -462,7 +520,7 @@ def wait(
             elif (
                 (snapshot or {}).get("jobs_complete") is True
                 and isinstance(jobs_at, (int, float))
-                and jobs_at - submitted_at > settings.bjobs_min_interval_s
+                and jobs_at - submitted_at > settings.scheduler_min_interval_s
             ):
                 # Absence is weaker evidence than an ended state, and a loss
                 # leads to a second job: it takes two separate complete
@@ -476,7 +534,7 @@ def wait(
             # Waiting for the second listing is bounded: two refresh intervals
             # cover one failed query.
             if missing_seen_at is not None and (
-                now - missing_seen_at <= 2 * settings.bjobs_min_interval_s + settings.poll_s
+                now - missing_seen_at <= 2 * settings.scheduler_min_interval_s + settings.poll_s
             ):
                 in_grace = True
         else:
@@ -516,7 +574,46 @@ def unfinished_reason(attempt_dir: Path) -> str:
     lost = read_lost(attempt_dir)
     if lost is not None:
         return str(lost.get("reason") or "attempt was recorded as lost")
+    if submission_unresolved(attempt_dir):
+        return "csub submission outcome is unknown; not resubmitted until the listing settles it"
     return "attempt was never submitted"
+
+
+def submission_unresolved(attempt_dir: Path | None) -> bool:
+    """A csub submission that may or may not have reached LSF, not yet settled."""
+
+    return (
+        attempt_dir is not None
+        and (attempt_dir / SUBMISSION_UNKNOWN_FILE).is_file()
+        and not (attempt_dir / "submission.json").is_file()
+        and not (attempt_dir / SUBMISSION_ABSENT_FILE).is_file()
+    )
+
+
+def settle_unknown_submission(
+    attempt_dir: Path | None, *, settings: LsfSettings, cache: BjobsCache, clock: Clock = time.time,
+) -> None:
+    """Adopt the job of an unknown submission, or record that there is none.
+
+    Raises ``RuntimeError`` while the listing cannot settle it: a second job
+    must never be submitted for an attempt that may already have one.
+    """
+
+    if submission_unresolved(attempt_dir):
+        from fisheye.flow import csub_backend
+
+        csub_backend.settle_unknown(attempt_dir, settings=settings, cache=cache, clock=clock)
+
+
+def scheduler_cache(state_dir: Path, settings: LsfSettings, *, clock: Clock = time.time) -> BjobsCache:
+    """The shared status cache for these settings' backend."""
+
+    if settings.backend == "csub":
+        from fisheye.flow import csub_backend
+
+        return csub_backend.status_cache(state_dir, settings, clock=clock)
+    return BjobsCache(state_dir, min_interval_s=settings.bjobs_min_interval_s,
+                      query=build_ssh_bjobs_runner(settings.submit_host), clock=clock)
 
 
 def run_attempt(
@@ -536,12 +633,16 @@ def run_attempt(
 
     step_dir.mkdir(parents=True, exist_ok=True)
     latest = latest_attempt_dir(step_dir)
+    settle_unknown_submission(latest, settings=settings, cache=cache, clock=clock)
     if attachable(latest):
         print(f"attaching to {latest}", file=sys.stderr)
         attempt_dir = latest
     else:
         attempt_dir = next_attempt_dir(step_dir)
-        runner = bsub_runner or build_ssh_bsub_runner(settings.submit_host)
+        # With csub, ``bsub_runner`` stands in for the csub client call (tests).
+        runner = bsub_runner
+        if runner is None and settings.backend != "csub":
+            runner = build_ssh_bsub_runner(settings.submit_host)
         job_id = submit(attempt_dir=attempt_dir, job_name=job_name, remote_repo=remote_repo,
                         argv=argv, settings=settings, bsub_runner=runner, clock=clock,
                         container=container)
@@ -558,13 +659,21 @@ __all__ = [
     "IMAGE_SHA256_FILE",
     "LOST_FILE",
     "LOST_SCHEMA",
+    "Listing",
+    "SUBMISSION_ABSENT_FILE",
+    "SUBMISSION_UNKNOWN_FILE",
     "attachable",
     "build_ssh_bjobs_runner",
+    "interpret_bjobs",
     "job_script",
     "latest_attempt_dir",
+    "lsf_out_path",
     "parse_bjobs",
     "read_lost",
     "run_attempt",
+    "scheduler_cache",
+    "settle_unknown_submission",
+    "submission_unresolved",
     "submit",
     "unfinished_reason",
     "wait",

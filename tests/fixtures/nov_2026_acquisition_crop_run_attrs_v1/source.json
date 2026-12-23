@@ -1,0 +1,8 @@
+{
+ "copied_on": "2026-12-23",
+ "description": "Attributes of one real Nov 2026 acquisition-hybrid training crop run, copied read-only. All 16 Nov 2026 stores carry the same attribute keys and the same lossless/no-fallback evidence.",
+ "pixel_source_codes": "all 0 (200 rows)",
+ "row_count": 200,
+ "source_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_11_05_17_00_17_Cam2010093/zarr/2026_11_05_17_00_17_Cam2010093_training.zarr/crop_runs/crop_acquisition_384_nov_20261220_v1/zarr.json",
+ "source_zarr_json_sha256": "fc4ab7251310351729b36391a600428ea8499b86dec7d199279b93232d1fe839"
+}
