@@ -20,8 +20,10 @@ from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
 from fisheye.shared.recovered_training_review_contract import (
+    NATIVE_HEAD_SOURCE_MASKS,
     NATIVE_REVIEW_SCHEMA,
     REVIEW_SCHEMA,
+    native_head_source,
 )
 from fisheye.labeling.web_subject_mask_apply_state import (
     TAIL_SUCCESSOR_EVENT,
@@ -46,6 +48,18 @@ def refresh_training_tail_after_mask_apply(
     mask = runtime.refined.group
     if mask.attrs.get("schema_id") not in (REVIEW_SCHEMA, NATIVE_REVIEW_SCHEMA):
         return {"tail_refresh_status": "not_applicable"}
+    if native_head_source(mask.attrs.get("source_bindings") or {}) == (
+        NATIVE_HEAD_SOURCE_MASKS
+    ):
+        # Any component, eyes included: the head points are mask centroids.
+        # The mask edit itself stays applied; no successor is published, and
+        # the training-layer publisher refuses one by the same name.
+        from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
+
+        return {
+            "tail_refresh_status": "not_supported_mask_head_source",
+            "tail_refresh_detail": MASK_HEAD_SOURCE_REFUSAL,
+        }
     if runtime.component_name not in {"subject_body", "swim_bladder"}:
         return {"tail_refresh_status": "not_applicable"}
     from fisheye.training.mask_tail_apply_refresh import (

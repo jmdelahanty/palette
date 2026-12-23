@@ -9,6 +9,37 @@ COORDINATE_SYSTEM = "recovered_training_roi_xy"
 # Explicit native ROI snapshot contract; historical recovery identities stay fixed.
 NATIVE_REVIEW_SCHEMA = "palette.training.native_mask_tail_review.v1"
 NATIVE_COORDINATE_SYSTEM = "native_training_roi_xy"
+# Where a native payload's three head points (swim_bladder, eye_left,
+# eye_right) came from. ``keypoints``: a manually approved named keypoint run.
+# ``masks``: centroids of the approved mask run's own head channels; no
+# keypoint run is read. Bindings written before this choice existed carry no
+# ``head_source`` key and are keypoint-sourced; keypoint-sourced bindings still
+# omit the key, so their bytes and digests are unchanged.
+NATIVE_HEAD_SOURCE_KEYPOINTS = "keypoints"
+NATIVE_HEAD_SOURCE_MASKS = "masks"
+NATIVE_HEAD_SOURCES = (NATIVE_HEAD_SOURCE_KEYPOINTS, NATIVE_HEAD_SOURCE_MASKS)
+_HEAD_SOURCE_KEY = "head_source"
+
+
+def checked_native_head_source(value):
+    """``value`` if it names a native head source; refuse anything else."""
+    if value not in NATIVE_HEAD_SOURCES:
+        raise ValueError(
+            f"Unknown native head source {value!r}; expected one of "
+            + ", ".join(repr(name) for name in NATIVE_HEAD_SOURCES)
+        )
+    return value
+
+
+def native_head_source(binding):
+    """Head source a native payload's source binding declares.
+
+    A binding without ``head_source`` is keypoint-sourced. A present but
+    unknown value is refused rather than read as either source.
+    """
+    if not isinstance(binding, Mapping) or _HEAD_SOURCE_KEY not in binding:
+        return NATIVE_HEAD_SOURCE_KEYPOINTS
+    return checked_native_head_source(binding[_HEAD_SOURCE_KEY])
 
 
 def initial_contract_digest(group):

@@ -31,6 +31,7 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     derive_canonical_subject_shape_body_frame,
 )
 from fisheye.shared.detect_reason_codec import encode_reason_bytes
+from fisheye.shared.mask_geometry import mask_pixel_centroid
 from fisheye.shared.keypoint_origin import (
     MANUAL,
     MASK_DERIVED,
@@ -77,6 +78,56 @@ HEAD_ANCHORED_RECIPE = {
     "snout_bridge_max_length_ratio": CENTERLINE_SNOUT_EXTENSION_MAX_LENGTH_RATIO,
     "snout_bridge_max_extra_px": CENTERLINE_SNOUT_EXTENSION_MAX_EXTRA_PX,
 }
+
+
+# Head points taken from approved masks instead of a keypoint run. The tail
+# geometry (recipe ``id``) is unchanged; only the orientation's input differs,
+# so a mask-sourced recipe names this orientation and the head-point method.
+HEAD_POINT_LABELS = ("swim_bladder", "eye_left", "eye_right")
+MASK_CENTROID_HEAD_ORIENTATION = (
+    "approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi"
+)
+MASK_HEAD_POINT_METHOD = "mask_pixel_centroid_plus_half_pixel_continuous_edge_v1"
+# ``mask_pixel_centroid`` reports raster indices (pixel_center: pixel i is
+# centred at i). Stored ``keypoints_roi`` are ``continuous`` ROI points
+# (shared/coordinate_surface_contract.py ROI_POINT_PIXEL_CONVENTION), which the
+# coordinate-spaces contract defines as pixel-edge continuous: pixel i is
+# centred at i + 0.5 (docs/design/2026-10-12-coordinate-spaces-contract).
+PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX = 0.5
+
+
+def mask_centroid_head_points(masks, mask_labels) -> np.ndarray:
+    """Head points (N, 3, 2) from each row's swim_bladder/eye_left/eye_right masks.
+
+    Each point is ``fisheye.shared.mask_geometry.mask_pixel_centroid`` of that
+    row's channel, the unweighted mean of its foreground pixel indices
+    (pixel_center convention), plus 0.5 px in x and y. The result is in the
+    stored keypoint convention: continuous ROI pixels whose origin is the
+    top-left corner of pixel (0, 0), so pixel (i, j) is centred at
+    (i + 0.5, j + 0.5). An empty channel yields NaN for that point: nothing
+    is invented. Left and right are the mask run's own channel names.
+
+    The tail stations and snout tip that ``derive_tail_seed`` writes are not
+    shifted: they keep that function's raster-index coordinates unchanged.
+    """
+    masks = np.asarray(masks)
+    labels = tuple(mask_labels)
+    if masks.ndim != 4 or masks.dtype != np.uint8 or len(labels) != masks.shape[1]:
+        raise ValueError("Expected uint8 (N,C,H,W) masks with one label per channel")
+    missing = [name for name in HEAD_POINT_LABELS if name not in labels]
+    if missing:
+        raise ValueError(
+            "Mask-derived head points need the mask channels "
+            + ", ".join(HEAD_POINT_LABELS)
+            + "; missing: "
+            + ", ".join(missing)
+        )
+    channels = [labels.index(name) for name in HEAD_POINT_LABELS]
+    points = np.full((len(masks), len(HEAD_POINT_LABELS), 2), np.nan, np.float32)
+    for row in range(len(masks)):
+        for point, channel in enumerate(channels):
+            points[row, point] = mask_pixel_centroid(masks[row, channel])
+    return points + np.float32(PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX)
 
 
 def recipe_with_visible_endpoint(schema_name):
