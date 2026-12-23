@@ -208,7 +208,7 @@ def _resolve_crop_pixel_contract(
 
     if _declares_pixel_contract(crop_group):
         return _declared_crop_pixel_contract(crop_group)
-    provider = crop_group.attrs.get("training_materialization_provider")
+    provider = _decode_attr(crop_group.attrs.get("training_materialization_provider"))
     if provider != SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER:
         return None, None
     try:
