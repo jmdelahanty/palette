@@ -54,7 +54,9 @@ from fisheye.shared.zarr.storage_planner import plan_storage
 from fisheye.shared.zarr.storage_profiles import TRAINING_IMMUTABLE_V1
 from fisheye.shared.zarr.training_crop_materialization import (
     ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP,
-    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2,
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION,
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR,
     SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS,
     SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS,
     SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
@@ -80,7 +82,10 @@ ACQUISITION_HYBRID_CROP_WRITER_SCHEMA_ID = (
 )
 ACQUISITION_HYBRID_CROP_WRITER_SCHEMA_VERSION = 1
 
-PIXEL_SOURCE_CODE_MAP = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP
+# New runs write the version 2 map, whose labels say only where a row's pixels
+# came from; the compression is recorded in source_crop_compression.
+PIXEL_SOURCE_CODE_MAP = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2
+PIXEL_SOURCE_CODE_MAP_VERSION = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION
 FALLBACK_REASON_CODE_MAP = ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP
 
 _AUXILIARY_CONTRACTS = {
@@ -506,6 +511,7 @@ def build_sampled_acquisition_crop_hybrid_plan(
             "source_crop_video_stat": dict(source.video_stat),
             "roi_size_wh": [roi_width, roi_height],
             "pixel_source_code_map": PIXEL_SOURCE_CODE_MAP,
+            "pixel_source_code_map_version": PIXEL_SOURCE_CODE_MAP_VERSION,
             "fallback_reason_code_map": FALLBACK_REASON_CODE_MAP,
         },
     )
@@ -729,6 +735,7 @@ def write_sampled_acquisition_crop_hybrid(
             "acquisition_encoder_contract": dict(source.encoder_contract),
             "acquisition_crop_shape": [roi_height, roi_width],
             "pixel_source_code_map": PIXEL_SOURCE_CODE_MAP,
+            ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR: PIXEL_SOURCE_CODE_MAP_VERSION,
             "fallback_reason_code_map": FALLBACK_REASON_CODE_MAP,
             "fallback_policy": "sampled_images_full_zero_padded_v1",
             "source_pixels": (
@@ -931,6 +938,7 @@ __all__ = [
     "AcquisitionHybridCropPlan",
     "FALLBACK_REASON_CODE_MAP",
     "PIXEL_SOURCE_CODE_MAP",
+    "PIXEL_SOURCE_CODE_MAP_VERSION",
     "build_sampled_acquisition_crop_hybrid_plan",
     "decode_acquisition_crop_frames_exact",
     "resolve_acquisition_crop_source",

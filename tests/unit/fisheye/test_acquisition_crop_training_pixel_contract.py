@@ -49,6 +49,8 @@ from fisheye.shared.zarr.training_crop_materialization import (
     acquisition_crop_pixel_contract_evidence,
     sampled_acquisition_crop_roi_pixel_contract,
     validate_sampled_acquisition_crop_hybrid_materialization,
+    PixelSourceCodeMapError,
+    declared_pixel_source_code_map,
 )
 from fisheye.shared.zarr.training_dataset_composition import (
     bind_training_dataset_composition,
@@ -239,8 +241,9 @@ def test_an_old_shape_run_resolves_to_the_contract_and_still_validates(
     _strip_stamped_attrs(built)
     run = _run(built)
 
-    # Exactly the attribute keys the 16 real November runs carry.
-    assert set(run.attrs) == set(_real_attrs())
+    # The attribute keys the 16 real November runs carry, plus the code-map
+    # version every run written since 2026-12-23 declares (v2).
+    assert set(run.attrs) == set(_real_attrs()) | {"pixel_source_code_map_version"}
     assert authoritative_crop_roi_pixel_contract(run, run_id=built.crop_run) == CANONICAL
     # Same binding bytes with or without the stamp.
     assert build_training_crop_materialization_binding(run) == stamped_binding
@@ -786,3 +789,108 @@ def test_keypoint_export_resolution_is_unchanged_for_every_other_run() -> None:
     contract, name = _resolve_roi_pixel_contract(_memory_run(full_frame, codes=[0]))
     assert name == "palette_training_crop_materialization_gray_uint8_v1"
     assert contract["source_binding_digest"] == "d" * 64
+
+
+# --- version 2 of the per-row pixel source code map ---------------------------------
+
+V1_MAP = {"0": "acquisition_crop_video_lossless", "1": "sampled_images_full_fallback"}
+V2_MAP = {"0": "acquisition_crop_video", "1": "sampled_images_full_fallback"}
+
+
+@pytest.mark.parametrize("lossy_qp", [None, 29])
+def test_new_runs_carry_the_v2_code_map_whatever_their_compression(
+    tmp_path: Path, monkeypatch, lossy_qp
+) -> None:
+    built = build_acquisition_crop_training_store(tmp_path, monkeypatch, lossy_qp=lossy_qp)
+    run = _run(built)
+
+    assert dict(run.attrs["pixel_source_code_map"]) == V2_MAP
+    assert run.attrs["pixel_source_code_map_version"] == 2
+    assert declared_pixel_source_code_map(run.attrs) == (2, V2_MAP)
+    # The row signatures bind the v2 map and its version.
+    context = run.attrs["source_row_signature_spec"]["compatibility_context"]
+    assert context["pixel_source_code_map"] == V2_MAP
+    assert context["pixel_source_code_map_version"] == 2
+    report = acquisition_crop_pixel_contract_evidence(run)
+    assert report["verdict"] == "named" and report["pixel_source_code_map_version"] == 2
+    _assert_store_validates(built)
+
+
+def test_a_v1_run_resolves_and_reads_exactly_as_before() -> None:
+    attrs = _real_attrs()
+    assert attrs["pixel_source_code_map"] == V1_MAP
+    assert "pixel_source_code_map_version" not in attrs
+    run = _memory_run(attrs, codes=[0] * 4)
+
+    assert declared_pixel_source_code_map(run.attrs) == (1, V1_MAP)
+    report = acquisition_crop_pixel_contract_evidence(run)
+    assert report["verdict"] == "named" and report["pixel_source_code_map_version"] == 1
+    assert "pixel_source_code_map_version" not in report["pieces"]
+    assert authoritative_crop_roi_pixel_contract(run, run_id="run") == CANONICAL
+    # The v1 label says "lossless"; the compression is read from the encoder
+    # contract, never from that label.
+    assert crop_run_source_compression(run)["kind"] == "lossless"
+    v1_cqp = copy.deepcopy(attrs)
+    v1_cqp["source_pixels"] = "cqp_acquisition_crop_or_explicit_full_frame_fallback"
+    v1_cqp["acquisition_encoder_contract"]["crop_compression"] = {
+        "rule": "palette.orange_crop_cqp_gop1.v1", "profile_name": "external_crop_hevc_cqp_gop1",
+        "tuning": "hq", "qp": 29}
+    v1_cqp["acquisition_encoder_contract"]["encoder"].update(
+        tuning="hq", rate_control_strategy="cqp", profile_name="external_crop_hevc_cqp_gop1", qp=29)
+    assert crop_run_source_compression(_memory_run(v1_cqp, codes=[0]))["kind"] == "constant_qp"
+
+
+def test_the_materialization_validator_takes_either_version_by_its_declaration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fisheye.shared.zarr.training_crop_materialization import (
+        TrainingCropMaterializationError,
+    )
+
+    built = build_acquisition_crop_training_store(tmp_path, monkeypatch)
+    root = zarr.open_group(str(built.store), mode="r+", use_consolidated=False)
+    run = root[f"crop_runs/{built.crop_run}"]
+    validate_sampled_acquisition_crop_hybrid_materialization(run)  # v2, declared
+
+    # A run as main wrote it: the v1 map and no version attr.
+    del run.attrs["pixel_source_code_map_version"]
+    run.attrs["pixel_source_code_map"] = V1_MAP
+    validate_sampled_acquisition_crop_hybrid_materialization(run)
+
+    for version, code_map in ((3, V2_MAP), ("2", V2_MAP), (True, V1_MAP), (2, V1_MAP), (None, V2_MAP)):
+        if version is None:
+            run.attrs.pop("pixel_source_code_map_version", None)
+        else:
+            run.attrs["pixel_source_code_map_version"] = version
+        run.attrs["pixel_source_code_map"] = code_map
+        with pytest.raises(TrainingCropMaterializationError, match="pixel_source_code_map"):
+            validate_sampled_acquisition_crop_hybrid_materialization(run)
+
+
+@pytest.mark.parametrize(
+    "version, code_map",
+    [(3, V2_MAP), ("2", V2_MAP), (True, V1_MAP), (1.0, V1_MAP), (2, V1_MAP), (None, V2_MAP)],
+)
+def test_an_unknown_or_mismatched_code_map_version_is_refused_by_name(version, code_map) -> None:
+    attrs = {**_real_attrs(), "pixel_source_code_map": code_map}
+    if version is not None:
+        attrs["pixel_source_code_map_version"] = version
+    run = _memory_run(attrs, codes=[0, 0])
+
+    with pytest.raises(PixelSourceCodeMapError, match="pixel_source_code_map"):
+        declared_pixel_source_code_map(run.attrs)
+    report = acquisition_crop_pixel_contract_evidence(run)
+    assert "pixel_source_code_map" in report["conflicting"]
+    assert report["pixel_source_code_map_version"] is None
+    assert authoritative_crop_roi_pixel_contract(run, run_id="run") is None
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_fallback_rows_count_the_same_under_both_versions(version: int) -> None:
+    attrs = _real_attrs()
+    if version == 2:
+        attrs.update(pixel_source_code_map=V2_MAP, pixel_source_code_map_version=2)
+    report = acquisition_crop_pixel_contract_evidence(_memory_run(attrs, codes=[0, 1, 1, 0]))
+
+    assert (report["row_count"], report["fallback_row_count"]) == (4, 2)
+    assert report["verdict"] == "fallback_row"

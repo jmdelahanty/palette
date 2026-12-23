@@ -111,9 +111,26 @@ listed as present, missing or conflicting, and the verdict is one of `named`,
 `compression_not_admitted`, `evidence_missing`, `evidence_conflicting` or
 `fallback_row`, with `source_compression` and `constant_qp` kept separately.
 
-The frozen v1 per-row code map labels code 0 `acquisition_crop_video_lossless`
-for constant-QP runs as well. That label is not the compression: read
-`source_crop_compression`.
+#### Per-row pixel source code map, version 2 (2026-12-23)
+
+`pixel_source_codes` says, per row, where the pixels came from: code 0 the
+acquisition crop video, code 1 the full-frame fallback. The codes mean the same
+in every version. Their labels are in `pixel_source_code_map`:
+
+| Version | How a run declares it | Code 0 | Code 1 |
+|---|---|---|---|
+| 1 | no `pixel_source_code_map_version` attr | `acquisition_crop_video_lossless` | `sampled_images_full_fallback` |
+| 2 | `pixel_source_code_map_version = 2` | `acquisition_crop_video` | `sampled_images_full_fallback` |
+
+Version 1's code-0 label is historical. It claims a compression, and on a
+constant-QP run it would be wrong (no constant-QP crop run with the v1 map
+exists on disk). That is why version 2 exists (maintainer decision 2026-12-23:
+"We need the new version."). Runs written since then carry version 2, lossless
+and constant QP alike; runs written before keep version 1 and are not rewritten.
+Neither label states compression: read `source_crop_compression` (or
+`crop_run_source_compression`). Readers take each run's map by its declared
+version (`declared_pixel_source_code_map`) and refuse an unknown version, a
+version that is not an integer, or a map that differs from its version's map.
 
 The cache provider additionally records the cache manifest and payload
 digests. Cache bytes are copied into the destination Zarr; deleting the

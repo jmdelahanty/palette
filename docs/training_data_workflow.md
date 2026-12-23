@@ -103,7 +103,12 @@ pixels; the compression is recorded beside it in `source_crop_compression` and
 read with `crop_run_source_compression`. Runs made before 2026-12-23 resolve to
 the same name and compression from their recorded encoder contract. A run with a
 fallback row, or with a compression outside both rules, has no pixel contract
-name. See `docs/training_crop_materialization_providers_20260805.md`.
+name. Each row's `pixel_source_codes` entry says whether its pixels came from
+the crop video or the full-frame fallback; since 2026-12-23 the labels are
+version 2 of the code map (`pixel_source_code_map_version = 2`), which make no
+compression claim. Older runs keep the version 1 labels, whose
+`acquisition_crop_video_lossless` is historical. See
+`docs/training_crop_materialization_providers_20260805.md`.
 
 Operator steps, all on the workstation:
 

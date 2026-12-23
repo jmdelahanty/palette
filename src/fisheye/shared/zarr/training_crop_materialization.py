@@ -60,10 +60,32 @@ SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER = (
 )
 SAMPLED_TRAINING_CROP_GEOMETRY_SCHEMA_ID = "palette.sampled_training_crop_geometry"
 SAMPLED_TRAINING_CROP_GEOMETRY_SCHEMA_VERSION = 1
-ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP = {
+# Per-row pixel source code maps of the acquisition-hybrid provider.  The
+# codes mean the same in every version: 0 = the row's pixels came from the
+# acquisition crop video, 1 = from the full-frame fallback.  Version 1 labels
+# code 0 "acquisition_crop_video_lossless"; that label is historical and says
+# nothing reliable about compression (it would be wrong on a constant-QP run).
+# Version 2 (2026-12-23) names only where the pixels came from; the
+# compression is stated by ``source_crop_compression``.  Runs written before
+# version 2 carry the v1 map and no version attr; they are not rewritten.
+ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V1 = {
     "0": "acquisition_crop_video_lossless",
     "1": "sampled_images_full_fallback",
 }
+ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2 = {
+    "0": "acquisition_crop_video",
+    "1": "sampled_images_full_fallback",
+}
+ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS = {
+    1: ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V1,
+    2: ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2,
+}
+ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR = "pixel_source_code_map_version"
+# The version new runs write.
+ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION = 2
+# The historical name, kept for importers: the v1 map.
+ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V1
+ACQUISITION_HYBRID_FALLBACK_PIXEL_SOURCE_CODE = 1
 ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP = {
     "0": "none",
     "1": "missing_crop_metadata",
@@ -119,6 +141,42 @@ _ACQUISITION_HYBRID_IDENTITY_ARRAYS = (
 
 class TrainingCropMaterializationError(RuntimeError):
     """Raised when training pixels are not exactly bound to crop geometry."""
+
+
+class PixelSourceCodeMapError(ValueError):
+    """A run's per-row pixel source code map is not a known version."""
+
+
+def declared_pixel_source_code_map(attrs: Mapping[str, Any]) -> tuple[int, dict[str, str]]:
+    """Return ``(version, map)`` of an acquisition-hybrid run's code map.
+
+    A run without ``pixel_source_code_map_version`` was written before version
+    2 and must carry exactly the v1 map.  A run that declares a version must
+    carry exactly that version's map.  An unknown version, a version that is
+    not an integer, or a map that differs from its version's map is refused by
+    name.  The labels are returned as declared; the compression is never read
+    from them (use ``source_crop_compression``).
+    """
+
+    declared = attrs.get(ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR)
+    if declared is None:
+        version = 1
+    elif type(declared) is int and declared in ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS:
+        version = declared
+    else:
+        raise PixelSourceCodeMapError(
+            f"{ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR} {declared!r} is not a "
+            f"known pixel source code map version "
+            f"({sorted(ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS)})."
+        )
+    observed = attrs.get("pixel_source_code_map")
+    expected = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS[version]
+    if not isinstance(observed, Mapping) or dict(observed) != expected:
+        raise PixelSourceCodeMapError(
+            f"pixel_source_code_map differs from the version {version} map "
+            f"({'declared' if declared is not None else 'implied by no version attr'})."
+        )
+    return version, dict(expected)
 
 
 @dataclass(frozen=True)
@@ -611,9 +669,13 @@ def validate_sampled_acquisition_crop_hybrid_materialization(
         raise TrainingCropMaterializationError(
             "Acquisition hybrid fallback policy is missing or ambiguous."
         )
-    if run.attrs.get("pixel_source_code_map") != (
-        ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP
-    ) or run.attrs.get("fallback_reason_code_map") != (
+    try:
+        declared_pixel_source_code_map(run.attrs)
+    except PixelSourceCodeMapError as exc:
+        raise TrainingCropMaterializationError(
+            f"Acquisition hybrid code registries differ from the frozen maps: {exc}"
+        ) from exc
+    if run.attrs.get("fallback_reason_code_map") != (
         ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP
     ):
         raise TrainingCropMaterializationError(
@@ -858,12 +920,27 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
         "all_rows_byte_equal_to_declared_provider_v1",
     )
     code_map = attrs.get("pixel_source_code_map", _ABSENT)
+    code_map_version: int | None = None
+    code_map_refusal: str | None = None
+    try:
+        code_map_version, _ = declared_pixel_source_code_map(attrs)
+    except PixelSourceCodeMapError as exc:
+        code_map_refusal = str(exc)
     add(
         "pixel_source_code_map",
         code_map,
-        ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
-        ok=code_map == ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
+        "the map of its declared version (v1 when no version is declared)",
+        ok=code_map_version is not None,
     )
+    if ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR in attrs:
+        declared_version = attrs.get(ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR)
+        add(
+            ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR,
+            declared_version,
+            sorted(ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS),
+            ok=type(declared_version) is int
+            and declared_version in ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS,
+        )
 
     row_count: int | None = None
     fallback_rows: int | None = None
@@ -886,7 +963,8 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
         }
         if well_formed:
             codes = np.asarray(codes_array[:], dtype=np.uint8)
-            known = np.asarray([int(code) for code in ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP])
+            # The code numbers are the same in every map version.
+            known = np.asarray([int(code) for code in ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2])
             if not np.isin(codes, known).all():
                 pieces["pixel_source_codes"]["status"] = EVIDENCE_STATUS_CONFLICTING
                 pieces["pixel_source_codes"]["observed"]["unknown_codes"] = sorted(
@@ -937,6 +1015,8 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
             "compression": compression,
             "compression_refusal": compression_refusal,
             "constant_qp": compression["qp"] if constant_qp else None,
+            "pixel_source_code_map_version": code_map_version,
+            "pixel_source_code_map_refusal": code_map_refusal,
             "row_count": row_count,
             "fallback_row_count": fallback_rows,
             # Recorded by the writer from the recorder summary's
@@ -1294,6 +1374,14 @@ def bind_training_crop_materialization(
 
 
 __all__ = [
+    "ACQUISITION_HYBRID_FALLBACK_PIXEL_SOURCE_CODE",
+    "ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAPS",
+    "ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V1",
+    "ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2",
+    "ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION",
+    "ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR",
+    "PixelSourceCodeMapError",
+    "declared_pixel_source_code_map",
     "ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_ID",
     "ACQUISITION_CROP_PIXEL_CONTRACT_EVIDENCE_SCHEMA_VERSION",
     "ACQUISITION_HYBRID_CROP_VIDEO_PIXEL_SOURCE_CODE",
