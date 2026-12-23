@@ -228,7 +228,7 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
     }
 
 
-def _partial_supervision(supervised, labels, mask_ids, crop_frames, *, head_source):
+def _partial_supervision(supervised, labels, row_crop_ids, row_frames, *, head_source):
     """The ``partial_supervision`` record: per affected row, what is unsupervised
     and which points are therefore not derived from the masks.
 
@@ -259,8 +259,8 @@ def _partial_supervision(supervised, labels, mask_ids, crop_frames, *, head_sour
         rows.append(
             {
                 "mask_row": int(row),
-                "source_crop_row_id": int(mask_ids[row]),
-                "frame_index": int(crop_frames[mask_ids[row]]),
+                "source_crop_row_id": int(row_crop_ids[row]),
+                "frame_index": int(row_frames[row]),
                 "unsupervised_components": sorted(missing, key=list(labels).index),
                 "points_not_derived": points,
             }
@@ -393,7 +393,8 @@ def read_native_source(
     )
     partial = (
         _partial_supervision(
-            target_valid, labels, mask_ids, frames, head_source=NATIVE_HEAD_SOURCE_KEYPOINTS
+            target_valid, labels, mask_ids, frames[mask_ids],
+            head_source=NATIVE_HEAD_SOURCE_KEYPOINTS,
         )
         if keep_partially_supervised_rows
         else None
@@ -523,7 +524,8 @@ def _read_native_mask_head_source(archive, *, mask_run, keep_partial=False):
     target_valid, supervision = _mask_supervision(mask, labels, n, keep_partial=keep_partial)
     partial = (
         _partial_supervision(
-            target_valid, labels, mask_ids, frames, head_source=NATIVE_HEAD_SOURCE_MASKS
+            target_valid, labels, mask_ids, frames[mask_ids],
+            head_source=NATIVE_HEAD_SOURCE_MASKS,
         )
         if keep_partial
         else None
@@ -658,6 +660,13 @@ def generate_native_mask_review(
 
     check_source()
     partial = binding.get("partial_supervision")
+    if partial is not None and "supervision_from_edits" in binding:
+        # Counts after later edits supervised some of the recorded parts.
+        partial = _partial_supervision(
+            arrays["target_valid_channels"], labels,
+            arrays["source_training_crop_row_ids"], arrays["frame_indices"],
+            head_source=head_source,
+        )
     counts = (
         {
             "partially_supervised_row_count": partial["affected_row_count"],

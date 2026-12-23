@@ -820,12 +820,20 @@ promptable mask seed:
     the mask run, source crop row id, frame index, the unsupervised components
     and the points not derived. The plan reports
     `partially_supervised_row_count` and `points_not_derived_count`.
-  - Drawing the part later in the version's editable mask run makes the
-    version outdated on that row (export refuses it), but does not make the
-    part supervised: a keypoint-head successor keeps the snapshot's
-    `target_valid_channels`, and `--refined-mask-run` takes supervision from
-    the source mask run. Draw it in the source mask run (so `edit_applied` is
-    set) and generate a fresh version.
+  - Drawing the part later in the version's editable mask run and applying
+    it is a mask correction of that row: the version becomes outdated on it
+    (export refuses it). A version derived from that editable run counts the
+    part as supervised, by the rule
+    `supervised_where_snapshot_target_valid_or_editable_run_edit_applied_v1`
+    (supervised in the snapshot, or `edit_applied` in the editable run):
+    a mask-Apply successor (keypoint heads) and a version made with
+    `--refined-mask-run` (mask heads) then derive the points for that row.
+    The successor's refresh proof, or the new version's binding, lists each
+    such row and component as `supervision_from_edits` (with `by` and
+    `pixels_present`). An edit that only erases a part supervises an empty
+    part: nothing is derived from it, and the points that need it stay
+    missing with the ordinary derivation reason. Points a person already
+    placed by hand are kept over the newly derived ones.
 
 ### Training export refuses tail labels whose masks were corrected
 
