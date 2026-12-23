@@ -65,10 +65,10 @@ from fisheye.flow.lsf import (
     _revalidate,
     attachable,
     build_ssh_bjobs_runner,
-    footer_present,
     latest_attempt_dir,
     read_exit,
     run_attempt,
+    unfinished_reason,
     write_json_atomic,
 )
 
@@ -565,8 +565,7 @@ def status_rows(config: ProviderBehaviorFlowConfig) -> list[dict[str, Any]]:
                 code, document = read_exit(attempt)
                 reason = (document or {}).get("error")
                 if code is None:
-                    reason = "LSF job ended without an exit record" if footer_present(attempt) \
-                        else "attempt was never submitted"
+                    reason = unfinished_reason(attempt)
                 elif code == EXIT_DONE:
                     reason = reason or "job exited 0 but ws1 wrote no sentinel (receipt not accepted)"
                 row["state"] = "failed"

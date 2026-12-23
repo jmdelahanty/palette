@@ -39,6 +39,10 @@ from fisheye.shared.keypoint_review_state import (
     require_keypoint_review_state,
 )
 from fisheye.shared.type_conversions import normalize_attr as _decode_attr
+from fisheye.training.mask_derivation_currency import (
+    OutdatedMaskDerivationError,
+    require_current_mask_derivation,
+)
 from fisheye.utils.prepare_keypoint_training_from_registry import (
     _resolve_dataset_skeleton_identity,
     _resolve_keypoint_labels,
@@ -248,6 +252,12 @@ def build_reviewed_run_selection(
     parent = _resolve_refined_parent(root)
     parent_name = _resolve_refined_parent_name(root)
     group = parent[run.run_name]
+    try:
+        # A mask-derived tail version is refused when its masks were since
+        # corrected; every other run is not applicable and passes unchanged.
+        require_current_mask_derivation(root, group, run_name=run.run_name)
+    except OutdatedMaskDerivationError as exc:
+        raise ReviewedKeypointSelectionError(str(exc)) from exc
     points = np.asarray(group["keypoints_roi"][:], dtype=np.float64)
     rows, point_count = int(points.shape[0]), int(points.shape[1])
     usable = _row_array(group, "usable_keypoints", rows)

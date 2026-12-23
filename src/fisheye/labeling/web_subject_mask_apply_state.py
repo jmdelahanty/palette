@@ -19,6 +19,17 @@ TAIL_OFFER_KEYS = (
     "tail_refresh_manual_point_count",
     "tail_refresh_mask_revision",
 )
+# A mask Apply on a native payload whose head points came from masks publishes
+# no successor (see fisheye.training.mask_tail_apply_refresh). Its refusal is
+# recorded as a TAIL_SUCCESSOR_EVENT so the editor shows it after a reload:
+# ``after`` holds ``source_mask_run`` and a ``tail_refresh`` offer with exactly
+# these keys, and no version, paths, source bindings or tasks.
+TAIL_REFRESH_MASK_HEAD_REFUSED = "not_supported_mask_head_source"
+TAIL_REFUSAL_OFFER_KEYS = (
+    "tail_refresh_status",
+    "tail_refresh_detail",
+    "tail_refresh_mask_revision",
+)
 
 
 def component_row_sha256(mask) -> str:
@@ -226,6 +237,11 @@ def tail_successor_event(store, runtime, *, apply_id=None, expected_mask_revisio
     if event is None:
         return None
     after = event.get("after") or {}
+    refusal = _mask_head_refusal_event(
+        event, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision
+    )
+    if refusal is not False:
+        return refusal
     binding = after.get("source_bindings") or {}
     proof = binding.get("mask_apply_refresh") or {}
     offer = after.get("tail_refresh")
@@ -250,6 +266,46 @@ def tail_successor_event(store, runtime, *, apply_id=None, expected_mask_revisio
     return event
 
 
+def _mask_head_refusal_event(event, runtime, *, apply_id, expected_mask_revision):
+    """Validate a recorded mask-head refusal; ``False`` if ``event`` is not one.
+
+    Returns the event, ``None`` for an older refusal that must not represent
+    the current edit, or raises like the successor checks do.
+    """
+    after = event.get("after") or {}
+    offer = after.get("tail_refresh")
+    if not (
+        isinstance(offer, Mapping)
+        and offer.get("tail_refresh_status") == TAIL_REFRESH_MASK_HEAD_REFUSED
+    ):
+        return False
+    from fisheye.shared.recovered_training_review_contract import (
+        NATIVE_HEAD_SOURCE_MASKS,
+        native_head_source,
+    )
+
+    revision = expected_mask_revision
+    if revision is None:
+        revision = int(runtime.refined.group.attrs.get("edit_revision", 0))
+    if offer.get("tail_refresh_mask_revision") != revision:
+        if apply_id is None:
+            return None  # An older refusal must not represent the current edit.
+        raise RuntimeError("Tail successor receipt has a different mask revision")
+    target_apply_id = (event.get("target") or {}).get("apply_id")
+    if (
+        set(offer) != set(TAIL_REFUSAL_OFFER_KEYS)
+        or not offer.get("tail_refresh_detail")
+        or after.get("source_mask_run")
+        != f"refined_subject_masks_runs/{runtime.refined.run_name}"
+        or not target_apply_id
+        or (apply_id is not None and target_apply_id != str(apply_id))
+        or native_head_source(runtime.refined.group.attrs.get("source_bindings") or {})
+        != NATIVE_HEAD_SOURCE_MASKS
+    ):
+        raise RuntimeError("Tail successor receipt has a conflicting source binding")
+    return event
+
+
 def tail_successor_offer(store, runtime, *, apply_id=None, expected_mask_revision=None):
     event = tail_successor_event(
         store,
@@ -260,6 +316,8 @@ def tail_successor_offer(store, runtime, *, apply_id=None, expected_mask_revisio
     if event is None:
         return {}
     offer = event["after"]["tail_refresh"]
+    if offer.get("tail_refresh_status") == TAIL_REFRESH_MASK_HEAD_REFUSED:
+        return {key: offer[key] for key in TAIL_REFUSAL_OFFER_KEYS}
     result = {key: offer[key] for key in TAIL_OFFER_KEYS}
     if "tail_refresh_visible_endpoint_rows" in offer:
         result["tail_refresh_visible_endpoint_rows"] = offer["tail_refresh_visible_endpoint_rows"]

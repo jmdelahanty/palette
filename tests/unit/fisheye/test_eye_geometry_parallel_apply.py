@@ -82,7 +82,7 @@ COMMIT = "d" * 40
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        producer, "git_identity", lambda: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
+        producer, "git_identity", lambda **_kwargs: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
     )
     monkeypatch.setattr(contract, "EYE_GEOMETRY_ROWS_PER_SHARD", WRITE_ROWS)
 
@@ -600,6 +600,70 @@ def test_a_verified_reader_record_needs_the_verified_reader_provider(tmp_path: P
     assert "analysis" not in zarr.open_group(str(tmp_path / "never.zarr"), mode="r", use_consolidated=False)
 
 
+def test_a_verified_reader_record_needs_exactly_the_verified_reader_types(tmp_path: Path) -> None:
+    """A provider subclass, and the real provider class around a duck-typed
+    reader, are refused for a verified_pixel_reader record before any output."""
+
+    from fisheye.shared.eye_geometry_pixel_source import (
+        EyeGeometryPixelReader,
+        EyeGeometryPixelReaderProvider,
+    )
+
+    recording = build_clipped_recording(tmp_path)
+    resolved = _resolved(recording)
+    context = EyeGeometryPixelSourceContext(
+        source_zarr_path=resolved.source_zarr_path,
+        refined_run_name=REFINED,
+        refined_run_path=resolved.refined_run_path,
+        subject_mask_bundle_id=None,
+        row_count=resolved.row_count,
+        roi_shape_hw=resolved.roi_shape_hw,
+    )
+    real = eye_geometry_pixel_reader_provider_factory(
+        acquisition_crop_reader_factory=SyntheticLumaFrameReader, max_block_rows=64
+    )(context)
+    assert type(real) is EyeGeometryPixelReaderProvider and type(real.reader) is EyeGeometryPixelReader
+
+    class SubclassedProvider(EyeGeometryPixelReaderProvider):
+        pass
+
+    class DuckReader:
+        """Delegates to the real reader: it would serve the same pixels."""
+
+        def __init__(self, reader: Any) -> None:
+            self._reader = reader
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._reader, name)
+
+    output_path = tmp_path / "never.zarr"
+    output_root = zarr.open_group(str(output_path), mode="a", use_consolidated=False)
+    try:
+        subclassed = SubclassedProvider(
+            real.reader, row_count=resolved.row_count, roi_shape_hw=resolved.roi_shape_hw
+        )
+        wrapped_duck = EyeGeometryPixelReaderProvider(
+            DuckReader(real.reader), row_count=resolved.row_count, roi_shape_hw=resolved.roi_shape_hw
+        )
+        for provider in (subclassed, wrapped_duck):
+            with pytest.raises(
+                producer.EyeGeometryProducerError,
+                match=r"needs the verified pixel reader provider \(exactly EyeGeometryPixelReaderProvider "
+                r"over an EyeGeometryPixelReader\)",
+            ):
+                producer.write_eye_geometry_run(
+                    resolved,
+                    output_root=output_root,
+                    pixel_provider=provider,
+                    pixel_provider_record=contract.build_pixel_provider_record("verified_pixel_reader"),
+                    recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+                    run_name=RUN_NAME,
+                )
+    finally:
+        real.close()
+    assert "analysis" not in zarr.open_group(str(output_path), mode="r", use_consolidated=False)
+
+
 def test_an_unverified_scope_gives_the_same_unverified_candidate_in_parallel(tmp_path: Path) -> None:
     recording = build_clipped_recording(tmp_path, unrecorded_clips=(1,))
     results = [_produce(recording, tmp_path, f"out_{w}.zarr", workers=w) for w in (1, 3)]
@@ -1052,7 +1116,7 @@ def test_real_pynvvc_reader_reproduces_every_clip_digest(tmp_path: Path, monkeyp
 
     monkeypatch.undo()  # restore the real PynvvcLumaRgbReader (and the git identity seam below)
     monkeypatch.setattr(
-        producer, "git_identity", lambda: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
+        producer, "git_identity", lambda **_kwargs: {"git_sha": COMMIT, "git_short_sha": "dddddddd", "git_dirty": False}
     )
     monkeypatch.setattr(contract, "EYE_GEOMETRY_ROWS_PER_SHARD", WRITE_ROWS)
 
