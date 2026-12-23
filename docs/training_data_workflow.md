@@ -752,6 +752,33 @@ scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
 
 Steps 1, 2 and 4 are dry runs unless `--apply` is given.
 
+For more than one store, run the same five steps as one campaign of the
+generic chain runner (`workflows/chains/recovered_training_store.json`), so
+every store is made by the same pinned code and checked by the same validators:
+
+```bash
+# 1. Seal one task per store. The notes are recorded with each acceptance, so
+#    they say who decided, when, and on what ground.
+scripts/py -m fisheye.utils.seal_recovered_training_store_tasks \
+  --campaign-dir "$CAMPAIGN_DIR" --run-tag jan_YYYYMMDD_v1 \
+  --camera-frame-hw 4512 4512 --reviewer <who decided> \
+  --boxes-acceptance-note "<who decided, when, and why>" \
+  --anchor-acceptance-note "<who decided, when, and why>" \
+  --store "$RECOVERED_ZARR_1" --store "$RECOVERED_ZARR_2"
+
+# 2. Look, then run.
+scripts/palette_flow.sh dry-run chain --config "$CAMPAIGN_DIR/campaign.json"
+scripts/palette_flow.sh run chain --config "$CAMPAIGN_DIR/campaign.json"
+```
+
+The chain's steps are `publish_frame_base`, `recovered_boxes`,
+`accept_recovered_boxes`, `anchor_boxes` and `accept_anchor_boxes`. A store
+with a frame that has no reviewed pose row stops at the `anchor_boxes` gate
+(`recovered_pose_rows_cover_every_frame`) and is reported as waiting; its
+first three steps still complete. The two acceptance steps record the sealed
+reviewer and note, and their validators refuse an acceptance by anyone else
+or with another note.
+
 What the base is, and is not:
 
 - It holds `raw_video/images_ds` only. There is no `images_full`, no resize
