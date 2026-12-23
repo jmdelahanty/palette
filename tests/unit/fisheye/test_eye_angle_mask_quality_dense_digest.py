@@ -5,8 +5,9 @@ A quality run binds its refined member by the full run_manifest digest and
 carries the dense pixel digest it was computed over
 (``source.dense_array_values_sha256``, or a composable logical identity).
 Admission must refuse a run whose dense digest contradicts the refined
-manifest's ``masks_roi`` declaration when both use the same digest rule, and
-record plainly when the two rules differ (the pixels are not re-hashed).
+manifest's ``masks_roi`` declaration, and refuse a run whose digest uses
+another rule than the declaration (its pixels cannot be shown to be the
+refined member's without re-hashing them, which admission does not do).
 
 Fixtures are the gate test module's real refined, raw and quality members.
 """
@@ -46,7 +47,6 @@ from fisheye.shared.zarr.subject_mask_quality_schema import (
 from fisheye.shared.zarr import subject_mask_quality_verdicts as verdicts_mod
 from fisheye.shared.zarr.subject_mask_quality_verdicts import (
     REFINED_DENSE_DIGEST_EQUAL,
-    REFINED_DENSE_DIGEST_NOT_COMPARED,
     build_subject_mask_quality_eye_verdict_record,
     validate_live_subject_mask_quality_eye_verdict_record,
     validate_subject_mask_quality_eye_verdict_record,
@@ -287,26 +287,20 @@ def test_same_rule_digests_are_compared() -> None:
         compare(_composable_source(other), _manifest(_composable_declaration(masks)))
 
 
-def test_different_rules_are_recorded_as_not_compared() -> None:
+def test_different_rules_are_refused() -> None:
     masks, other = _masks(1), _masks(2)
     compare = verdicts_mod._refined_dense_digest_comparison
+    rule = "cannot be shown to be the refined member's without re-hashing"
     # A whole-array quality source over a composable refined manifest (what
-    # the library publisher records for an inline composable expectation).
-    # Even pixels that differ cannot be told apart without re-hashing them.
+    # the library publisher records for an inline composable expectation:
+    # the refined-member driver, and bundle publication without worker
+    # quality partitions).  Refused even when the pixels are the same ones.
     for quality_masks in (masks, other):
-        result = compare(_whole_source(quality_masks), _manifest(_composable_declaration(masks)))
-        assert result == {
-            "quality_source_digest_algorithm": SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
-            "quality_source_digest": sha256_array(quality_masks),
-            "refined_manifest_digest_algorithm": (
-                SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM
-            ),
-            "refined_manifest_digest": canonical_json_sha256(_composable_declaration(masks)),
-            "outcome": REFINED_DENSE_DIGEST_NOT_COMPARED,
-            "masks_roi_rehashed": False,
-        }
-    reverse = compare(_composable_source(masks), _manifest(_whole_declaration(masks)))
-    assert reverse["outcome"] == REFINED_DENSE_DIGEST_NOT_COMPARED
+        with pytest.raises(ValueError, match=rule):
+            compare(_whole_source(quality_masks), _manifest(_composable_declaration(masks)))
+    # The reverse pairing is refused too.
+    with pytest.raises(ValueError, match=rule):
+        compare(_composable_source(masks), _manifest(_whole_declaration(masks)))
 
 
 def test_missing_or_unknown_refined_masks_digest_is_refused() -> None:
@@ -342,8 +336,12 @@ def test_record_grammar_requires_a_consistent_comparison(tmp_path, monkeypatch) 
         lambda c: c.update(
             refined_manifest_digest_algorithm=SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM
         ),
-        # "not compared" under one rule.
-        lambda c: c.update(outcome=REFINED_DENSE_DIGEST_NOT_COMPARED),
+        # The former "not compared" outcome, under either rule pairing.
+        lambda c: c.update(outcome="not_compared_digest_rules_differ"),
+        lambda c: c.update(
+            outcome="not_compared_digest_rules_differ",
+            refined_manifest_digest_algorithm=SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
+        ),
         lambda c: c.update(masks_roi_rehashed=True),
         lambda c: c.update(outcome="skipped"),
         lambda c: c.pop("outcome"),
@@ -373,10 +371,10 @@ def test_live_recheck_recomputes_the_comparison_from_metadata(tmp_path, monkeypa
     assert validate_live_subject_mask_quality_eye_verdict_record(root, record) == record
 
     forged = copy.deepcopy(record)
+    # Grammar-valid "equal" over digests the live manifests do not carry.
     forged["refined_dense_digest_comparison"].update(
-        refined_manifest_digest_algorithm=SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
+        quality_source_digest="c" * 64,
         refined_manifest_digest="c" * 64,
-        outcome=REFINED_DENSE_DIGEST_NOT_COMPARED,
     )
     body = {key: item for key, item in forged.items() if key != "record_sha256"}
     forged = {**body, "record_sha256": canonical_json_sha256(body)}
