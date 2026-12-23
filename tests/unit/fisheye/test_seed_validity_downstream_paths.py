@@ -97,7 +97,7 @@ def test_the_native_tail_snapshot_refuses_unsupervised_seed_rows(tmp_path):
         "schema": validity.EDITABLE_SEED_VALIDITY_SCHEMA, "array": "seed_valid", "components": labels,
         "seed_valid_sha256": validity._array_sha256(valid),
     }
-    with pytest.raises(ValueError, match="seed validity"):
+    with pytest.raises(ValueError, match="nobody drew and applied them"):
         native.read_native_source(store, mask_run="masks", head_source="masks")
 
 

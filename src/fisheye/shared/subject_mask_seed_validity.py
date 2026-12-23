@@ -349,7 +349,7 @@ def training_row_validity(
 
 def refined_run_row_validity(
     store_or_root: Any,
-    refined_run: str,
+    refined_run: str | None = None,
     component_names: Sequence[str] | None = None,
 ) -> Optional[np.ndarray]:
     """Per row and component, whether ``refined_subject_masks_runs/<refined_run>`` may be supervised.
@@ -363,7 +363,8 @@ def refined_run_row_validity(
     validity or with validity that does not match its record). Returns
     ``(N, len(component_names))`` in ``component_names`` order, every run label
     when ``component_names`` is ``None``. A store path is opened read-only with
-    unconsolidated metadata (a training store is a mutable archive).
+    unconsolidated metadata (a training store is a mutable archive). With
+    ``refined_run=None``, ``store_or_root`` is the refined run's own group.
     """
 
     if isinstance(store_or_root, (str, bytes)) or hasattr(store_or_root, "__fspath__"):
@@ -373,11 +374,15 @@ def refined_run_row_validity(
         root = open_zarr_group_direct(Path(store_or_root), mode="r")
     else:
         root = store_or_root
-    label = f"refined_subject_masks_runs/{refined_run}"
-    try:
-        group = root["refined_subject_masks_runs"][str(refined_run)]
-    except KeyError as exc:
-        raise SeedValidityError(f"{label} is absent") from exc
+    if refined_run is None:
+        group = root
+        label = str(getattr(group, "path", "") or "refined subject-mask run")
+    else:
+        label = f"refined_subject_masks_runs/{refined_run}"
+        try:
+            group = root["refined_subject_masks_runs"][str(refined_run)]
+        except KeyError as exc:
+            raise SeedValidityError(f"{label} is absent") from exc
     labels = [str(name) for name in group.attrs.get("mask_labels") or []]
     if "masks_roi" in group:
         rows = int(group["masks_roi"].shape[0])
