@@ -799,62 +799,33 @@ promptable mask seed:
   validity is refused.
 - Every mask component must still be approved with method `manual` for
   training; the labeling web app records `manual` by default.
-- `--leave-out-unsupervised-rows` (off by default) publishes the rows whose
-  every mask component is supervised and leaves the others out, instead of
-  refusing. It applies to both head sources and to `target_valid_channels`
-  as well as seed validity. The version's runs hold only the included rows,
-  in source order, each with its `source_training_crop_row_ids` and
-  `frame_indices`. The binding's `row_selection` records the rule, the
-  option, the counts and, for every left-out row, its row in the mask run,
-  source crop row id, frame index and unsupervised components; the plan
-  (dry run) reports `row_count` and `left_out_row_count`. It refuses when no
-  row would remain. A left-out row is not added to that version later: once
-  its part has been drawn and applied in the mask run, generate a fresh
-  version (keypoint edits made in the earlier version are not carried).
-
-### Pixel convention of mask-derived tail points
-
-Stored keypoints are `continuous` ROI points: pixel `i` is centred at
-`i + 0.5` (coordinate-spaces contract, section 2). The subject-shape geometry
-that derives the tail works on mask rasters, where pixel `i` is centred at
-`i`. Versions made before 2026-12-23 stored that geometry's output unshifted,
-so their untouched mask-derived points (tail stations, snout tip; origin
-`mask_derived`) are half a pixel up and to the left of where the same point
-would be stored by a person. Points a person placed (origin `manual`) and
-head points carried from keypoints (`existing_keypoint`) are where they were
-put.
-
-New versions use recipes that convert at the boundary, and say so in their
-`derivation_recipe`: `stored_point_convention: continuous_pixel_edge`, with
-`geometry_input` (head points minus 0.5 px into the raster geometry) and
-`geometry_output` (mask-derived points plus 0.5 px out of it). Each
-historical recipe id has a named successor:
-
-| Historical recipe id | New recipe id |
-|---|---|
-| `recovered_head_oriented_subject_shape_tail11_arclength_v1` | `recovered_head_oriented_subject_shape_tail11_arclength_continuous_px_v1` |
-| `recovered_head_oriented_subject_shape_snout_tail11_arclength_v2` | `recovered_head_oriented_subject_shape_snout_tail11_arclength_continuous_px_v2` |
-| `recovered_head_oriented_subject_shape_visible_endpoint_tail11_v3` | `recovered_head_oriented_subject_shape_visible_endpoint_tail11_continuous_px_v3` |
-| `recovered_head_anchored_subject_shape_tail11_v4` | `recovered_head_anchored_subject_shape_tail11_continuous_px_v4` |
-
-The orientation names change with them
-(`existing_head3_minus_half_pixel_raster_camera_y_down_axes_in_roi`, and the
-mask-sourced one above). `tail_base_polyline_xy` and `swim_caudal_anchor_xy`
-are shifted the same way; lengths and spline parameters do not change. The
-inside-body and inside-crop tests run on the raster values, so they test the
-same pixels as before.
-
-- `native_mask_tail_review` and `recover_merged_subject_masks` make new
-  versions with the new recipes. A `--resume` of a recovered version whose seed
-  was already published keeps that version's recipes.
-- A mask-Apply successor (and a geometry upgrade) keeps its source version's
-  convention, so no version mixes conventions among its mask-derived points
-  and existing successors resume and validate unchanged. An older lineage
-  therefore stays in the older convention. To move it, generate a fresh
-  version from its latest corrected masks (`--refined-mask-run`); keypoint
-  edits made in the older lineage are not carried into it.
-- Existing versions are not rewritten, and export does not shift them. Their
-  recipe id says which convention their mask-derived points are in.
+- `--keep-partially-supervised-rows` (off by default) keeps every row of the
+  mask run instead of refusing when a row has an unsupervised component (a
+  seed row nobody drew, or `target_valid_channels` false). It works like the
+  pectoral fins and failed tails: the crop stays labelable and the points that
+  need the unsupervised part start missing (NaN, origin `missing`) for the
+  labeler to place.
+  - The snapshot's `target_valid_channels` is false exactly there. The
+    snapshot keeps the source pixels, but no point is ever computed from an
+    unsupervised channel, even stray pixels.
+  - Mask-sourced heads: a head point needs its own component; the tail and
+    snout need all three head components plus `subject_body` (and
+    `swim_bladder` for the tail). Keypoint heads: the tail needs
+    `subject_body` and `swim_bladder`, the snout `subject_body`; an
+    unsupervised eye changes nothing.
+  - The tail and snout reasons read
+    `mask_component_unsupervised:<components>`, so the editor and the mask
+    task list the row like any failed tail.
+  - The binding's `partial_supervision` lists, per affected row, its row in
+    the mask run, source crop row id, frame index, the unsupervised components
+    and the points not derived. The plan reports
+    `partially_supervised_row_count` and `points_not_derived_count`.
+  - Drawing the part later in the version's editable mask run makes the
+    version outdated on that row (export refuses it), but does not make the
+    part supervised: a keypoint-head successor keeps the snapshot's
+    `target_valid_channels`, and `--refined-mask-run` takes supervision from
+    the source mask run. Draw it in the source mask run (so `edit_applied` is
+    set) and generate a fresh version.
 
 ### Training export refuses tail labels whose masks were corrected
 

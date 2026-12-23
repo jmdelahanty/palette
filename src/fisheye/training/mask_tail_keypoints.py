@@ -96,6 +96,45 @@ MASK_HEAD_POINT_METHOD = "mask_pixel_centroid_plus_half_pixel_continuous_edge_v1
 PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX = 0.5
 
 
+# Partial supervision (2026-12-23). A row's mask component can be unsupervised
+# (``target_valid_channels`` false: a seed row nobody drew). Its pixels, even
+# stray ones, are never read for a point, and the points that need it start
+# missing with this reason, as failed tails do.
+UNSUPERVISED_COMPONENT_REASON = "mask_component_unsupervised"
+
+
+def supervised_mask_pixels(masks, target_valid):
+    """``masks`` with every unsupervised row/channel zeroed; the input when all are supervised."""
+    valid = np.asarray(target_valid, dtype=bool)
+    if valid.all():
+        return masks
+    cleared = np.array(masks, copy=True)
+    cleared[~valid] = 0
+    return cleared
+
+
+def unsupervised_derivation_blocks(unsupervised_components, *, head_source):
+    """Which derivations an unsupervised set blocks: (head labels, tail, snout).
+
+    ``head_source`` ``"masks"``: a head point needs its own component; the
+    body frame needs all three, so the tail (also ``subject_body`` and
+    ``swim_bladder``) and the snout (also ``subject_body``) need them too.
+    Otherwise head points come from keypoints: the tail needs ``subject_body``
+    and ``swim_bladder``, the snout ``subject_body``; eye masks are not read.
+    """
+    missing = set(unsupervised_components)
+    body = "subject_body" in missing
+    if head_source == "masks":
+        heads = {label for label in HEAD_POINT_LABELS if label in missing}
+        frame = bool(heads)
+        return heads, frame or body or "swim_bladder" in missing, frame or body
+    return set(), body or "swim_bladder" in missing, body
+
+
+def unsupervised_reason(unsupervised_components):
+    return UNSUPERVISED_COMPONENT_REASON + ":" + "+".join(unsupervised_components)
+
+
 def mask_centroid_head_points(masks, mask_labels) -> np.ndarray:
     """Head points (N, 3, 2) from each row's swim_bladder/eye_left/eye_right masks.
 
