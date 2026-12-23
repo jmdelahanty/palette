@@ -26,6 +26,8 @@ from fisheye.training.mask_tail_apply_refresh import (
     upgrade_training_tail_geometry_version,
 )
 from fisheye.training.mask_tail_keypoints import (
+    CONTINUOUS_MASK_CENTROID_HEAD_ORIENTATION,
+    CONTINUOUS_RECIPE_IDS,
     MASK_CENTROID_HEAD_ORIENTATION,
     MASK_HEAD_POINT_METHOD,
     RECIPE,
@@ -131,8 +133,10 @@ def test_masks_source_plans_and_publishes_without_a_keypoint_run(mask_only_store
     assert result["tail_valid_count"] == 3 and not result["failures"]
     assert seed.attrs["keypoint_origin_codes"] == {"missing": 0, "mask_derived": 2, "manual": 3}
     recipe = seed.attrs["derivation_recipe"]
-    assert recipe["id"] == RECIPE["id"]
-    assert recipe["orientation"] == MASK_CENTROID_HEAD_ORIENTATION
+    # New versions use the continuous-pixel successor of the tail recipe.
+    assert recipe["id"] == CONTINUOUS_RECIPE_IDS[RECIPE["id"]]
+    assert recipe["orientation"] == CONTINUOUS_MASK_CENTROID_HEAD_ORIENTATION
+    assert recipe["stored_point_convention"] == "continuous_pixel_edge"
     assert recipe["head_point_method"] == MASK_HEAD_POINT_METHOD
     assert recipe["existing_keypoint_policy"] == "none_no_keypoint_run_read_v1"
     for key, path in result["paths"].items():
@@ -162,7 +166,12 @@ def test_keypoints_source_on_a_store_without_keypoints_is_refused(mask_only_stor
 @pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
 def test_keypoints_source_matches_main_exactly(tmp_path, scratch, layout, explicit):
     path = build_native_store(tmp_path / "native_training.zarr", layout=layout)
-    kwargs = dict(keypoint_run="pose", **({"head_source": "keypoints"} if explicit else {}))
+    # Since 2026-12-23 new versions use the continuous-pixel recipes; the
+    # historical recipes are reproduced exactly with point_convention.
+    kwargs = dict(
+        keypoint_run="pose", point_convention="raster_index",
+        **({"head_source": "keypoints"} if explicit else {}),
+    )
     plan = generate(path, "v1", scratch=scratch, **kwargs)
     result = generate(path, "v1", apply=True, scratch=scratch, **kwargs)
     assert (payload_fingerprint(path, plan), payload_fingerprint(path, result)) == (
@@ -561,3 +570,32 @@ def test_editor_script_shows_the_refusal_notice_for_the_current_revision():
         cwd=repo, capture_output=True, text=True, timeout=30, check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+# Mask-sourced fingerprints captured from unmodified main (34ba0b6a5) with
+# ``payload_fingerprint``: (empty eye row, planned, published).
+MAIN_MASK_HEAD_FINGERPRINTS = {
+    None: (
+        "1e13170ba572c602dfb570f18d6e86781b893bdaeb7fde7fb144917adbb23f70",
+        "ae1490407f1aec8f997121c3146c5711ee9dc9130bbdcfa4fe2ddd578bde0aeb",
+    ),
+    0: (
+        "d9acf4d42eb3a3879653549a8e1c09d9c796166bb22d6d3300f40970f9c0c9a7",
+        "b50273900ed6adfcccf46002ffd33eda3bc036991b4ca40c1e361d72f2b6e779",
+    ),
+}
+
+
+@pytest.mark.parametrize("empty_eye_row", [None, 0])
+def test_masks_source_historical_recipe_matches_main_exactly(tmp_path, scratch, empty_eye_row):
+    path = build_native_store(
+        tmp_path / "native_training.zarr", with_pose=False, empty_eye_row=empty_eye_row
+    )
+    kwargs = dict(head_source="masks", point_convention="raster_index")
+    plan = generate(path, "m1", scratch=scratch, **kwargs)
+    result = generate(path, "m1", apply=True, scratch=scratch, **kwargs)
+    assert (payload_fingerprint(path, plan), payload_fingerprint(path, result)) == (
+        MAIN_MASK_HEAD_FINGERPRINTS[empty_eye_row]
+    )
+    seed = _published(path, result, "seed")
+    assert seed.attrs["derivation_recipe"]["orientation"] == MASK_CENTROID_HEAD_ORIENTATION
