@@ -345,8 +345,9 @@ def _accepted_on_basis(values: Mapping[str, str], *, run_key: str, note_key: str
         )
     root = _open(store)
     try:
-        # The record must still support the basis, and every frame a box.
-        review_basis_evidence(group, basis)
+        # The record must still support the basis, the boxes must still be the
+        # ones the tool wrote, and every frame must have a box.
+        review_basis_evidence(group, basis, root=root)
         frames = read_training_base_frames(root)
         plan = build_detection_frame_supervision_plan(
             root,
