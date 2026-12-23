@@ -103,6 +103,16 @@ def _parser() -> argparse.ArgumentParser:
         default=CORE_METADATA_PROFILE_ID,
         help="Closed installed table/source profile (default: core metadata only).",
     )
+    plan.add_argument(
+        "--allow-mixed-eye-angle-method-versions",
+        action="store_true",
+        help=(
+            "Explicit override: export a cohort whose members bind different "
+            "eye-angle method versions (refused by default). The override and "
+            "every member's method version are recorded in the plan and "
+            "manifest parameters."
+        ),
+    )
 
     shard = subparsers.add_parser("shard", help="materialize one recording shard")
     shard.add_argument("--plan", type=Path, required=True)
@@ -141,6 +151,9 @@ def _plan_command(args: argparse.Namespace) -> dict[str, Any]:
         palette_repo=repository,
         table_specs=profile.table_specs,
         export_profile_id=profile.profile_id,
+        allow_mixed_eye_angle_method_versions=bool(
+            args.allow_mixed_eye_angle_method_versions
+        ),
     )
     target = write_validated_behavior_export_plan(args.plan_output, value)
     return {
