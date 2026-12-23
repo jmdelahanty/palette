@@ -961,9 +961,22 @@ component approves every row, including empty seed rows nobody drew. The
 training export (`fisheye.utils.export_subject_mask_training_zarr`)
 therefore supervises a row and component only where
 `seed_valid | edit_applied`; elsewhere `target_valid_channels` is false.
-Runs without `seed_valid` export as before. A run whose provenance names a
-mask seed but that carries no `seed_valid` is refused by the export. The
-owner of these rules is `fisheye.shared.subject_mask_seed_validity`.
+Runs without `seed_valid` export as before. A run whose component provenance
+names a mask seed (directly as `source_method`, or in any nested
+`upstream_component_provenance`) but that carries no `seed_valid` is refused
+by the export. The owner of these rules is
+`fisheye.shared.subject_mask_seed_validity`.
+
+Assembly (`fisheye.refinement.assemble_refined_subject_masks`) carries the
+validity of every source component that came from a seed: the assembled
+run's `seed_valid[:, c]` is the source's export validity for that component
+(a seed's `seed_valid`; an editable seed run's `seed_valid | edit_applied`,
+so edits applied in the source stay supervised although assembly resets
+`edit_applied`), and every row for a component whose source is not from a
+seed. `attrs["seed_validity"]` then has `source_stage = "assembly"` and
+`component_sources` naming each component's source run and carried rule.
+Assembly refuses a source made from a seed that carries no validity. An
+assembly with no seed-derived source writes no `seed_valid`, as before.
 
 ## Current Consumer Status
 

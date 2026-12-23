@@ -39,6 +39,7 @@ from ..shared.row_lineage import (
     resolve_source_crop_row_ids,
 )
 from ..shared.subject_mask_registry_status import emit_refined_subject_mask_stage_completion
+from ..shared.subject_mask_seed_validity import SeedValidityError, assembled_run_seed_validity
 from ..shared.zarr_run_completion import require_runs_parent
 from ..shared.zarr.refined_keypoint_manifest import (
     refined_keypoint_source_bindings_from_manifest,
@@ -986,6 +987,45 @@ def _apply_component_review_overrides(
     )
 
 
+def _carried_seed_validity(
+    *,
+    component_names: Sequence[str],
+    component_seeds: Mapping[str, RefinedSubjectComponentSeed],
+    raw_sources: Sequence[Optional[SourceSubjectMaskRun]],
+    refined_sources: Sequence[Optional[SourceSubjectMaskRun]],
+    rows: int,
+) -> Optional[tuple[np.ndarray, dict[str, object]]]:
+    """Per-row validity the assembled run must carry for components that came from a mask seed.
+
+    Each component's source is the run its seed payload names. The source's
+    export validity is carried (``assembled_run_seed_validity``): a seed's
+    ``seed_valid``, or an editable seed run's ``seed_valid | edit_applied``.
+    A source made from a seed that carries no validity is refused, so an
+    empty seed row can never reach the assembled run as a reviewed absent.
+    """
+
+    by_key: dict[tuple[str, str], SourceSubjectMaskRun] = {}
+    for stage, sources in (("subject_mask_runs", raw_sources), ("refined_subject_masks_runs", refined_sources)):
+        for source in sources:
+            if source is not None:
+                by_key[(stage, source.run_name)] = source
+    entries = []
+    for name in component_names:
+        payload = component_seeds[name].source_payload
+        key = (str(payload.get("source_stage") or ""), str(payload.get("source_run") or ""))
+        source = by_key.get(key)
+        if source is None:
+            raise ValueError(f"component {name!r} names source {key[0]}/{key[1]}, which assembly did not load")
+        entries.append({
+            "component": str(name), "source_stage": key[0], "source_run": key[1],
+            "group": source.group, "mask_labels": list(source.mask_labels),
+        })
+    try:
+        return assembled_run_seed_validity(entries, rows=int(rows))
+    except SeedValidityError as exc:
+        raise ValueError(f"cannot assemble: {exc}") from exc
+
+
 def _parse_refined_component_runs(values: Optional[Sequence[str]]) -> dict[str, str]:
     result: dict[str, str] = {}
     for raw in values or ():
@@ -1178,6 +1218,18 @@ def assemble_refined_subject_run(
             eyes_union_assignment_summary["keypoint_success_dataset"]
         )
         summary.update(assignment_keypoint_attrs)
+    seed_validity = _carried_seed_validity(
+        component_names=component_names,
+        component_seeds=component_seeds,
+        raw_sources=(subject_source, body_source, eye_source, swim_source),
+        refined_sources=(
+            body_refined_source, eye_refined_source, swim_refined_source,
+            *refined_component_sources.values(),
+        ),
+        rows=int(reference_source.masks_roi.shape[0]),
+    )
+    if seed_validity is not None:
+        summary["seed_validity_carried"] = dict(seed_validity[1]["component_sources"])
     if dry_run:
         return summary
 
@@ -1274,6 +1326,7 @@ def assemble_refined_subject_run(
         stage_command=" ".join(sys.argv) if sys.argv else "unknown",
         extra_attrs=extra_attrs,
         provenance_inputs=provenance_inputs,
+        seed_validity=seed_validity,
     )
     _apply_component_review_overrides(
         refined.group,

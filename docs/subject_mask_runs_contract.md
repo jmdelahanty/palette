@@ -451,7 +451,9 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   `docs/refined_subject_masks_runs_contract.md`), and the training export
   sets `target_valid_channels` false where the seed was invalid and no edit
   was applied. A seed run exported directly is supervised only where
-  `seed_valid` is true.
+  `seed_valid` is true. Assembly carries the validity of seed-derived source
+  components into the assembled run (same section of the refined contract)
+  and refuses a seed-derived source that carries none.
 
 ### U-Net subject-mask inference attrs
 

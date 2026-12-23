@@ -19,8 +19,11 @@ travels:
   supervise it. For a seed run that is ``seed_valid``; for an editable run it
   is ``seed_valid | edit_applied`` (a person who drew and applied a row makes
   it supervised). A run that carries no seed validity returns ``None`` and is
-  exported exactly as before, unless its provenance says it came from a seed,
-  which is refused: its empty rows cannot be told from reviewed absents.
+  exported exactly as before, unless its provenance says it came from a seed
+  (including through ``upstream_component_provenance``), which is refused: its
+  empty rows cannot be told from reviewed absents;
+- ``assembled_run_seed_validity``: what ``assemble_refined_subject_masks``
+  carries for components it copies from seed-derived sources.
 """
 
 from __future__ import annotations
@@ -162,6 +165,22 @@ def check_editable_run_seed_validity(
     return dict(attr)
 
 
+def _provenance_names_a_seed(payload: Any, *, depth: int = 0) -> bool:
+    """True when a component provenance record, or any upstream record it carries, names a seed method.
+
+    Assembly records the method of the run it copied from as ``source_method``
+    and that run's own component provenance as ``upstream_component_provenance``,
+    so a component assembled from an editable run of a seed names the seed one
+    level down (and further down after repeated assembly).
+    """
+
+    if not isinstance(payload, Mapping) or depth > 16:
+        return False
+    if str(payload.get("source_method") or "").startswith(SEED_METHOD_PREFIX):
+        return True
+    return _provenance_names_a_seed(payload.get("upstream_component_provenance"), depth=depth + 1)
+
+
 def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str]:
     if str(group.attrs.get("source_subject_mask_method") or "").startswith(SEED_METHOD_PREFIX):
         return [str(name) for name in mask_labels]
@@ -172,11 +191,72 @@ def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str
             provenance = components[str(name)]["provenance"] if components is not None else None
         except KeyError:
             provenance = None
-        if provenance is not None and str(provenance.attrs.get("source_method") or "").startswith(
-            SEED_METHOD_PREFIX
-        ):
+        if provenance is not None and _provenance_names_a_seed(dict(provenance.attrs)):
             derived.append(str(name))
     return derived
+
+
+ASSEMBLED_SOURCE_STAGE = "assembly"
+
+
+def assembled_run_seed_validity(
+    component_sources: Sequence[Mapping[str, Any]], *, rows: int
+) -> tuple[np.ndarray, dict[str, Any]] | None:
+    """The ``seed_valid`` columns, and the attr, an assembled refined run carries.
+
+    ``component_sources`` holds, per assembled component in run order,
+    ``{"component", "source_stage", "source_run", "group", "mask_labels"}``.
+    Each source's export validity (:func:`training_row_validity`) is read as
+    the export would read it: a seed run gives ``seed_valid``, an editable run
+    of a seed gives ``seed_valid | edit_applied``, a source that is not from a
+    seed gives every row. So the assembled run's ``seed_valid`` already holds
+    the source's applied edits, and the assembled run's own ``edit_applied``
+    (reset by assembly) adds rows edited after assembly. A source made from a
+    seed that carries no validity is refused by :func:`training_row_validity`.
+
+    ``None`` when no source restricts any row: such an assembly writes no
+    ``seed_valid`` and is exported exactly as before.
+    """
+
+    cache: dict[tuple[str, str], np.ndarray | None] = {}
+    columns: list[np.ndarray] = []
+    records: dict[str, dict[str, Any]] = {}
+    restricted = False
+    for item in component_sources:
+        component = str(item["component"])
+        stage, run = str(item["source_stage"]), str(item["source_run"])
+        labels = [str(name) for name in item["mask_labels"]]
+        key = (stage, run)
+        if key not in cache:
+            cache[key] = training_row_validity(
+                item["group"], stage_group=stage, mask_labels=labels, rows=int(rows),
+                label=f"{stage}/{run}",
+            )
+        valid = cache[key]
+        if valid is None:
+            columns.append(np.ones((int(rows),), dtype=bool))
+            rule = "unrestricted_source_not_from_a_seed"
+        else:
+            if component not in labels:
+                raise SeedValidityError(f"{stage}/{run} has no seed validity for component {component!r}")
+            columns.append(np.asarray(valid[:, labels.index(component)], dtype=bool))
+            rule = "seed_valid" if stage == "subject_mask_runs" else "seed_valid_or_edit_applied"
+            restricted = True
+        records[component] = {"source_stage": stage, "source_run": run, "carried_rule": rule}
+    if not restricted:
+        return None
+    carried = np.stack(columns, axis=1) if columns else np.zeros((int(rows), 0), dtype=bool)
+    attr = {
+        "schema": EDITABLE_SEED_VALIDITY_SCHEMA,
+        "array": SEED_VALID_ARRAY,
+        "components": [str(item["component"]) for item in component_sources],
+        "source_stage": ASSEMBLED_SOURCE_STAGE,
+        "source_run": None,
+        "component_sources": records,
+        "seed_valid_sha256": _array_sha256(carried),
+        "export_rule": EXPORT_RULE,
+    }
+    return carried, attr
 
 
 def training_row_validity(
@@ -212,6 +292,8 @@ def training_row_validity(
 
 
 __all__ = [
+    "ASSEMBLED_SOURCE_STAGE",
+    "assembled_run_seed_validity",
     "EDITABLE_SEED_VALIDITY_ATTR",
     "EDITABLE_SEED_VALIDITY_SCHEMA",
     "EXPORT_RULE",
