@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from typing import Any, Callable, Mapping, Sequence
@@ -29,7 +29,23 @@ EYE_ANGLE_ARRAY_SCHEMA_VERSION = 1
 # Version 2 is the version-1 inventory plus the stored median-filtered angle
 # arrays.  It is written by, and required for, the method versions below.
 EYE_ANGLE_MEDIAN_FILTERED_ARRAY_SCHEMA_VERSION = 2
-EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS = frozenset({"eye_angle_analysis.v6"})
+# eye_angle_analysis.v7 is v6 with eye-geometry-run ellipses: same outputs.
+EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS = frozenset(
+    {"eye_angle_analysis.v6", "eye_angle_analysis.v7"}
+)
+# eye_angle_analysis.v7 reads moment-equivalent ellipses from an
+# analysis/eye_geometry_runs run (weighted second moments, not fitted), so its
+# array schema states that for the derived axis-length support arrays.  Every
+# other declaration, and the whole v5/v6 schema, is unchanged.
+EYE_ANGLE_MOMENT_EQUIVALENT_ELLIPSE_METHOD_VERSIONS = frozenset({"eye_angle_analysis.v7"})
+EYE_ANGLE_PRE_RELEASE_V7_ARRAY_SCHEMA_ISSUE = "pre_release_v7_array_schema"
+EYE_ANGLE_PRE_RELEASE_V7_ARRAY_SCHEMA_MESSAGE = (
+    "This eye_angle_analysis.v7 run was written with the pre-release eye-angle "
+    "array schema, which declares support/ellipse_major and support/ellipse_minor "
+    "as fitted axis lengths although v7 reads moment-equivalent ellipses from an "
+    "eye-geometry run; it is refused and must be re-made with the current writer "
+    "(there is no compatibility reading of pre-release v7 runs)."
+)
 EYE_ANGLE_MEDIAN_SUFFIX = "_median"
 EYE_ANGLE_RUN_PARENT = "analysis/eye_angle_runs"
 EYE_ANGLE_RUN_SCHEMA_ID = "analysis.eye_angle_runs"
@@ -339,6 +355,13 @@ def is_median_filtered_method_version(method_version: Any) -> bool:
     return (
         type(method_version) is str
         and method_version in EYE_ANGLE_MEDIAN_FILTERED_METHOD_VERSIONS
+    )
+
+
+def is_moment_equivalent_ellipse_method_version(method_version: Any) -> bool:
+    return (
+        type(method_version) is str
+        and method_version in EYE_ANGLE_MOMENT_EQUIVALENT_ELLIPSE_METHOD_VERSIONS
     )
 
 
@@ -678,6 +701,10 @@ class EyeAngleDimensions:
     n_frames: int
     angle_block_width: int = 16
     median_filtered: bool = False
+    # eye_angle_analysis.v7 only: the ellipse support arrays hold
+    # moment-equivalent axis lengths.  Changes declaration text only; it is
+    # not part of ``contract_dimensions``.
+    moment_equivalent_ellipses: bool = False
 
     def __post_init__(self) -> None:
         if type(self.n_roi_rows) is not int or self.n_roi_rows < 0:
@@ -692,6 +719,13 @@ class EyeAngleDimensions:
             )
         if type(self.median_filtered) is not bool:
             raise ValueError("median_filtered must be an exact bool.")
+        if type(self.moment_equivalent_ellipses) is not bool:
+            raise ValueError("moment_equivalent_ellipses must be an exact bool.")
+        if self.moment_equivalent_ellipses and not self.median_filtered:
+            raise ValueError(
+                "moment_equivalent_ellipses (eye_angle_analysis.v7) requires the "
+                "median-filtered layout."
+            )
 
     @property
     def contract_dimensions(self) -> dict[str, int]:
@@ -727,6 +761,9 @@ def eye_angle_dimensions_from_run_attrs(
         n_frames=n_frames,
         angle_block_width=order_contract.get("semantic_bundle_width"),
         median_filtered=is_median_filtered_method_version(attrs.get("method_version")),
+        moment_equivalent_ellipses=is_moment_equivalent_ellipse_method_version(
+            attrs.get("method_version")
+        ),
     )
 
 
@@ -809,7 +846,10 @@ def _declaration(
 
 
 def build_eye_angle_array_declarations(
-    *, byte_planner_adopted: bool = False, median_filtered: bool = False
+    *,
+    byte_planner_adopted: bool = False,
+    median_filtered: bool = False,
+    moment_equivalent_ellipses: bool = False,
 ) -> tuple[AnalysisArrayDeclaration, ...]:
     """Return the exact 41-array inventory for one physical-policy mode.
 
@@ -826,6 +866,42 @@ def build_eye_angle_array_declarations(
         raise TypeError("byte_planner_adopted must be an exact bool.")
     if type(median_filtered) is not bool:
         raise TypeError("median_filtered must be an exact bool.")
+    if type(moment_equivalent_ellipses) is not bool:
+        raise TypeError("moment_equivalent_ellipses must be an exact bool.")
+    if moment_equivalent_ellipses and not median_filtered:
+        raise ValueError("moment_equivalent_ellipses requires median_filtered.")
+    if moment_equivalent_ellipses:
+        # eye_angle_analysis.v7: same arrays, dtypes and shapes; the text says
+        # what the eye-geometry run's values are.
+        ellipse_major_fill = (
+            "finite positive moment-equivalent major-axis length when available: "
+            "4 * sqrt(largest eigenvalue) of the weighted position covariance of the "
+            "eye-geometry run (a spread of the weighted pixels, not the eye's extent; "
+            "not fitted); NaN is the only unavailable or invalid sentinel"
+        )
+        ellipse_minor_fill = (
+            "finite positive moment-equivalent minor-axis length when available: "
+            "4 * sqrt(smallest eigenvalue) of the weighted position covariance of the "
+            "eye-geometry run (a spread of the weighted pixels, not the eye's extent; "
+            "not fitted); NaN is the only unavailable or invalid sentinel"
+        )
+        ellipse_ratio_fill = (
+            "finite moment-equivalent minor divided by moment-equivalent major when "
+            "available; NaN is the only unavailable or invalid sentinel"
+        )
+    else:
+        ellipse_major_fill = (
+            "finite positive fitted major-axis length when available; NaN is the only "
+            "unavailable or invalid sentinel"
+        )
+        ellipse_minor_fill = (
+            "finite positive fitted minor-axis length when available; NaN is the only "
+            "unavailable or invalid sentinel"
+        )
+        ellipse_ratio_fill = (
+            "finite minor divided by major when available; NaN is the only "
+            "unavailable or invalid sentinel"
+        )
 
     def declared(*args: Any, **kwargs: Any) -> AnalysisArrayDeclaration:
         kwargs["byte_planner_adopted"] = byte_planner_adopted
@@ -982,7 +1058,7 @@ def build_eye_angle_array_declarations(
             FLOAT32,
             "px",
             "derived_geometry_support",
-            "finite positive fitted major-axis length when available; NaN is the only unavailable or invalid sentinel",
+            ellipse_major_fill,
             "no separate null bitmap",
         ),
         (
@@ -990,7 +1066,7 @@ def build_eye_angle_array_declarations(
             FLOAT32,
             "px",
             "derived_geometry_support",
-            "finite positive fitted minor-axis length when available; NaN is the only unavailable or invalid sentinel",
+            ellipse_minor_fill,
             "no separate null bitmap",
         ),
         (
@@ -998,7 +1074,7 @@ def build_eye_angle_array_declarations(
             FLOAT32,
             "ratio",
             "derived_geometry_support",
-            "finite minor divided by major when available; NaN is the only unavailable or invalid sentinel",
+            ellipse_ratio_fill,
             "no separate null bitmap",
         ),
     )
@@ -1151,6 +1227,7 @@ def eye_angle_array_schema_manifest(
     declarations = build_eye_angle_array_declarations(
         byte_planner_adopted=byte_planner_adopted,
         median_filtered=dimensions.median_filtered,
+        moment_equivalent_ellipses=dimensions.moment_equivalent_ellipses,
     )
     return {
         "schema_id": EYE_ANGLE_ARRAY_SCHEMA_ID,
@@ -1253,7 +1330,8 @@ def validate_eye_angle_compact_arrays(
     expected = {
         item.path: item
         for item in build_eye_angle_array_declarations(
-            median_filtered=dimensions.median_filtered
+            median_filtered=dimensions.median_filtered,
+            moment_equivalent_ellipses=dimensions.moment_equivalent_ellipses,
         )
     }
     for path in sorted(set(arrays) - set(expected)):
@@ -1294,6 +1372,28 @@ def validate_eye_angle_compact_arrays(
         ) == canonical_exact_json_bytes(expected_manifest)
     except (TypeError, ValueError):
         manifest_matches = False
+    if not manifest_matches and dimensions.moment_equivalent_ellipses:
+        # A v7 run carrying the v6 (fitted) text: the pre-release v7 form.
+        pre_release_manifest = eye_angle_array_schema_manifest(
+            replace(dimensions, moment_equivalent_ellipses=False),
+            byte_planner_adopted=adopted,
+        )
+        try:
+            pre_release = canonical_exact_json_bytes(
+                persisted_manifest,
+                path=f"$.{EYE_ANGLE_ARRAY_SCHEMA_ATTR}",
+            ) == canonical_exact_json_bytes(pre_release_manifest)
+        except (TypeError, ValueError):
+            pre_release = False
+        if pre_release:
+            issues.append(
+                EyeAngleSchemaIssue(
+                    EYE_ANGLE_PRE_RELEASE_V7_ARRAY_SCHEMA_ISSUE,
+                    EYE_ANGLE_ARRAY_SCHEMA_ATTR,
+                    EYE_ANGLE_PRE_RELEASE_V7_ARRAY_SCHEMA_MESSAGE,
+                )
+            )
+            manifest_matches = True  # reported once, under its own name
     if not manifest_matches:
         issues.append(
             EyeAngleSchemaIssue(

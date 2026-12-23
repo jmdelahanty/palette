@@ -429,8 +429,13 @@ def test_v6_materializer_plans_applies_and_verifies_published_evidence(
     from fisheye.analysis_workflows.materializers import eye_angles as mod
     from tests.unit.fisheye import test_eye_angle_materializer_v6 as tmv6
 
+    # v6 is selector-eligible: the production apply activates it and emits
+    # one registry completion, exactly like v5.
+    registry_runs: list[str] = []
     monkeypatch.setattr(
-        mod, "emit_eye_angle_stage_completion", lambda *a, **k: pytest.fail("registry")
+        mod,
+        "emit_eye_angle_stage_completion",
+        lambda *a, **k: registry_runs.append(k["run_name"]) or True,
     )
     monkeypatch.setattr(
         tmv6.eye_writer, "emit_eye_angle_stage_completion", lambda *a, **k: False
@@ -466,6 +471,7 @@ def test_v6_materializer_plans_applies_and_verifies_published_evidence(
         receipt, copy_backend="python", check_capacity=False
     )
     assert result["status"] == "complete"
+    assert registry_runs == ["eye_v6"]
     apply_reads = len(reads)
     root = _root(source)
     published = root["analysis/eye_angle_runs/eye_v6"]

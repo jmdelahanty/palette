@@ -69,6 +69,15 @@ from .zarr.subject_mask_validation_receipt import (
     validate_subject_mask_source_run_manifest,
 )
 from .zarr_run_completion import resolve_authoritative_run_name
+from .eye_geometry_run_contract import (
+    EYE_GEOMETRY_RUNS_PARENT,
+    EyeGeometryRunContractError,
+    build_eye_geometry_run_authority,
+    is_valid_eye_geometry_run_name,
+    pre_release_descriptor_refusal,
+    validate_eye_geometry_run_authority,
+    validate_eye_geometry_run_authority_against_subset,
+)
 
 EYE_GEOMETRY_STAGE_REFINED_SUBJECT = "refined_subject_masks_runs"
 EYE_GEOMETRY_STAGE_SUBJECT_SHAPE = "analysis/subject_shape_runs"
@@ -2509,6 +2518,182 @@ def resolve_source_keypoints_run_for_eye_geometry(
     return resolve_source_keypoints_run(source.lineage_attrs)
 
 
+# ---------------------------------------------------------------------------
+# analysis/eye_geometry_runs as the per-eye ellipse source (eye_angle_analysis.v7)
+#
+# The subject-shape authorities above (versions 1-4) are unchanged.  An
+# eye-geometry run is bound only through its own detached authority record,
+# owned by ``fisheye.shared.eye_geometry_run_contract``; this section resolves
+# that record either from a live, fully validated run or from a digest-bound
+# staged subset holding exactly the record's closed array inventory.
+# ---------------------------------------------------------------------------
+
+EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN = EYE_GEOMETRY_RUNS_PARENT
+EYE_GEOMETRY_RUN_AUTHORITY_MODE_LIVE = "completed_selector_ineligible_eye_geometry_run"
+EYE_GEOMETRY_RUN_AUTHORITY_MODE_STAGED = "digest_bound_staged_subset"
+_EYE_GEOMETRY_RUN_ELLIPSE_COMPONENTS = ("eye_left", "eye_right")
+
+
+@dataclass
+class EyeGeometryRunEllipseSource:
+    """Per-eye ellipse arrays read from one ``analysis/eye_geometry_runs/<run>``."""
+
+    run_name: str
+    group_path: str
+    group: zarr.Group
+    ellipse_params: Any
+    ellipse_success: Any
+    source_authority: Mapping[str, Any] = field(repr=False)
+    source_authority_mode: str = EYE_GEOMETRY_RUN_AUTHORITY_MODE_LIVE
+
+
+def _exact_eye_geometry_run_name(value: Optional[str]) -> str:
+    requested = _normalize_text(value)
+    if requested is None:
+        raise ValueError(
+            "An eye-geometry ellipse source requires one explicit "
+            "analysis/eye_geometry_runs/<run> name; there is no latest selector."
+        )
+    normalized = requested.strip("/")
+    prefix = f"{EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/"
+    run_name = normalized[len(prefix):] if normalized.startswith(prefix) else normalized
+    if not is_valid_eye_geometry_run_name(run_name):
+        raise ValueError(f"Eye-geometry run name {value!r} is not one exact canonical run.")
+    return run_name
+
+
+def _issue_codes(issues: Sequence[Any]) -> str:
+    return ", ".join(sorted({str(getattr(issue, "code", issue)) for issue in issues}))
+
+
+def _validated_staged_eye_geometry_run_authority(
+    group: Any,
+    *,
+    run_name: str,
+    authority: Mapping[str, Any],
+    verify_payload: bool,
+) -> dict[str, Any]:
+    """Validate a sealed eye-geometry authority against an exact staged subset.
+
+    The checks belong to the record's owner
+    (``validate_eye_geometry_run_authority_against_subset``); this wrapper
+    only raises with the owner's first issue.
+    """
+
+    if type(verify_payload) is not bool:
+        raise ValueError("Staged payload verification flag must be an exact bool.")
+    if not isinstance(authority, Mapping):
+        raise ValueError("Staged eye-geometry run authority must be a mapping.")
+    canonical = _canonical_json_copy(dict(authority))
+    issues = validate_eye_geometry_run_authority_against_subset(
+        canonical, group, run_name=run_name, verify_payload=verify_payload
+    )
+    if issues:
+        refusal = pre_release_descriptor_refusal(issues)
+        if refusal is not None:
+            raise ValueError(f"Staged eye-geometry run {run_name!r} refused: {refusal}")
+        if any(issue.code.startswith("authority_") for issue in issues):
+            raise ValueError(
+                "Staged eye-geometry run authority is invalid or tampered: "
+                f"{_issue_codes(issues)}."
+            )
+        raise ValueError(issues[0].message)
+    return canonical
+
+
+def resolve_eye_geometry_run_ellipse_source(
+    root: zarr.Group,
+    *,
+    eye_geometry_run: Optional[str],
+    _staged_eye_geometry_run_authority: Optional[Mapping[str, Any]] = None,
+    _verify_staged_payload: bool = True,
+) -> EyeGeometryRunEllipseSource:
+    """Resolve the per-eye ellipse arrays of one eye-geometry run.
+
+    Live mode builds the contract's detached authority, which refuses any run
+    that is incomplete or fails the contract validator (identity, recipe,
+    refined and pixel bindings, row identity, manifest and value checks).
+    Staged mode (materializer only) accepts the sealed authority record from
+    the staged-input receipt and requires the staged subset to hold exactly
+    its closed array inventory with matching metadata and, when requested,
+    matching content digests.  Neither mode grants selector or normal-reader
+    authority: an eye-geometry run is always a selector-ineligible candidate.
+    """
+
+    run_name = _exact_eye_geometry_run_name(eye_geometry_run)
+    run_path = f"{EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN}/{run_name}"
+    group = _group_get(root, run_path)
+    if group is None:
+        raise ValueError(f"Eye-geometry run {run_path!r} is absent.")
+    if _staged_eye_geometry_run_authority is not None:
+        authority = _validated_staged_eye_geometry_run_authority(
+            group,
+            run_name=run_name,
+            authority=_staged_eye_geometry_run_authority,
+            verify_payload=_verify_staged_payload,
+        )
+        mode = EYE_GEOMETRY_RUN_AUTHORITY_MODE_STAGED
+    else:
+        if _verify_staged_payload is not True:
+            raise ValueError(
+                "_verify_staged_payload is private to digest-bound staged resolution."
+            )
+        try:
+            authority = _canonical_json_copy(
+                build_eye_geometry_run_authority(root, run_name)
+            )
+        except EyeGeometryRunContractError as exc:
+            refusal = pre_release_descriptor_refusal(exc.issues)
+            if refusal is not None:
+                raise ValueError(f"Eye-geometry run {run_path!r} refused: {refusal}") from exc
+            raise ValueError(
+                f"Eye-geometry run {run_path!r} is not a complete, valid eye-geometry "
+                f"run: {_issue_codes(exc.issues)}."
+            ) from exc
+        issues = validate_eye_geometry_run_authority(authority)
+        if issues:
+            raise ValueError(
+                "Eye-geometry run authority is invalid or tampered: "
+                f"{_issue_codes(issues)}."
+            )
+        mode = EYE_GEOMETRY_RUN_AUTHORITY_MODE_LIVE
+    params = [group[f"components/{name}/ellipse_params"] for name in _EYE_GEOMETRY_RUN_ELLIPSE_COMPONENTS]
+    success = [group[f"components/{name}/ellipse_success"] for name in _EYE_GEOMETRY_RUN_ELLIPSE_COMPONENTS]
+    return EyeGeometryRunEllipseSource(
+        run_name=run_name,
+        group_path=run_path,
+        group=group,
+        ellipse_params=StackedComponentArray(params),
+        ellipse_success=StackedComponentArray(success),
+        source_authority=authority,
+        source_authority_mode=mode,
+    )
+
+
+def validate_live_eye_geometry_run_authority(
+    root: zarr.Group,
+    authority: Mapping[str, Any],
+) -> None:
+    """Require a sealed eye-geometry authority to be current against ``root``.
+
+    Raises ``ValueError`` naming the contract's issue codes, for example
+    ``authority_stale`` when the run (or its refined source) changed after
+    the authority was sealed.
+    """
+
+    issues = validate_eye_geometry_run_authority(
+        _canonical_json_copy(dict(authority)), root=root
+    )
+    if issues:
+        refusal = pre_release_descriptor_refusal(issues)
+        if refusal is not None:
+            raise ValueError(f"Sealed eye-geometry run authority refused: {refusal}")
+        raise ValueError(
+            "Sealed eye-geometry run authority is not current: "
+            f"{_issue_codes(issues)}."
+        )
+
+
 __all__ = [
     "ChannelSelectionArray",
     "EYE_GEOMETRY_STAGE_REFINED_SUBJECT",
@@ -2522,6 +2707,10 @@ __all__ = [
     "EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_ADMISSION_SCHEMA_VERSION",
     "EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_ADMISSION_SCOPE",
     "EYE_GEOMETRY_SUBJECT_SHAPE_CANDIDATE_AUTHORITY_MODE",
+    "EYE_GEOMETRY_RUN_AUTHORITY_MODE_LIVE",
+    "EYE_GEOMETRY_RUN_AUTHORITY_MODE_STAGED",
+    "EYE_GEOMETRY_STAGE_EYE_GEOMETRY_RUN",
+    "EyeGeometryRunEllipseSource",
     "EyeGeometrySource",
     "MaskStoreChannelSelectionArray",
     "StackedComponentArray",
@@ -2534,8 +2723,10 @@ __all__ = [
     "REFINED_EYE_ASSIGNMENT_EVIDENCE_SCHEMA_VERSIONS",
     "build_completed_ineligible_subject_shape_candidate_admission",
     "build_refined_eye_assignment_evidence",
+    "resolve_eye_geometry_run_ellipse_source",
     "resolve_eye_geometry_source",
     "resolve_source_keypoints_run_for_eye_geometry",
     "resolve_subject_shape_assignment_keypoint_authority_pointer",
+    "validate_live_eye_geometry_run_authority",
     "validate_staged_subject_shape_eye_geometry_authority",
 ]

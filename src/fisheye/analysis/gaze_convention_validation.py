@@ -28,6 +28,10 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import zarr  # noqa: E402
 
+from fisheye.analysis.eye_angle_analysis import (  # noqa: E402
+    EYE_ANGLE_METHOD_VERSION_V7,
+    v7_ellipse_eye_geometry_run_from_attrs,
+)
 from fisheye.analysis.eye_angle_io import (  # noqa: E402
     read_compact_axis_columns,
     resolve_eye_angle_run,
@@ -705,6 +709,15 @@ def _resolve_review_geometry(
 ):
     if type(allow_ineligible_candidate) is not bool:
         raise ValueError("Review candidate admission flag must be an exact bool.")
+    if run_attrs.get("method_version") == EYE_ANGLE_METHOD_VERSION_V7:
+        # Refuses the pre-release v7 attribute form with its own message.
+        geometry_run = v7_ellipse_eye_geometry_run_from_attrs(run_attrs)
+        raise ValueError(
+            f"{EYE_ANGLE_METHOD_VERSION_V7} review overlays are not supported: the "
+            f"ellipses come from analysis/eye_geometry_runs/{geometry_run} "
+            "(source-camera centres, no review masks or placement here); the review "
+            "will not substitute subject-shape or refined-subject geometry."
+        )
     stage = str(run_attrs.get("source_eye_geometry_stage") or "")
     run = str(run_attrs.get("source_eye_geometry_run") or "")
     if stage == EYE_GEOMETRY_STAGE_SUBJECT_SHAPE:

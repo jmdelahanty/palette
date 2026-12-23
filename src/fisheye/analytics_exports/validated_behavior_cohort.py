@@ -128,6 +128,31 @@ DEFAULT_EXPORT_PARAMETERS = {
     "part_policy": "one_independently_validated_part_per_recording_and_table_v1",
 }
 
+# Export parameter recording every member's eye-angle method version.  The
+# planner derives it from the sealed bundle-set capability bindings (an eye
+# source binding names stage ``eye_angles``); callers cannot supply it.  It is
+# added only when the bundle set binds at least one eye-angle source, so plans
+# for cohorts without eye angles keep DEFAULT_EXPORT_PARAMETERS unchanged.
+# The manifest copies the plan's parameters, so the record (and any override)
+# is part of the published export manifest.
+EYE_ANGLE_METHOD_VERSIONS_PARAMETER = "eye_angle_method_versions"
+EYE_ANGLE_METHOD_VERSION_POLICY_REFUSE_MIXED = (
+    "refuse_mixed_eye_angle_method_versions_v1"
+)
+EYE_ANGLE_METHOD_VERSION_POLICY_ALLOW_MIXED_OVERRIDE = (
+    "explicit_override_allow_mixed_eye_angle_method_versions_v1"
+)
+EYE_ANGLE_MIXED_OVERRIDE_ARGUMENT = "allow_mixed_eye_angle_method_versions"
+EYE_ANGLE_MIXED_OVERRIDE_CLI_FLAG = "--allow-mixed-eye-angle-method-versions"
+_EYE_ANGLE_SOURCE_STAGE_ID = "eye_angles"
+_EYE_ANGLE_METHOD_VERSION_RECORD_FIELDS = {
+    "policy_id",
+    "mixed_method_versions_override",
+    "mixed",
+    "method_versions",
+    "members",
+}
+
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _PLAN_FIELDS_V1 = {
@@ -641,6 +666,157 @@ def _require_declared_bundle_export_profile(
     return requested
 
 
+def _member_eye_angle_sources(bundle_set: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return each member's bound eye-angle run and method version.
+
+    Reads only the sealed bundle-set capability bindings: a capability whose
+    ``binding.source_binding.stage_id`` is ``eye_angles`` names the member's
+    eye-angle source.  Members without such a binding are omitted.
+    """
+
+    records: list[dict[str, Any]] = []
+    raw_members = bundle_set.get("members")
+    if not isinstance(raw_members, (list, tuple)):
+        _fail("Bundle-set members must be one array.")
+    for member in raw_members:
+        item = _mapping(member, field="bundle-set member")
+        capabilities = _mapping(
+            item.get("capabilities"), field="bundle-set member capabilities"
+        )
+        sources: set[tuple[Any, Any]] = set()
+        for key in sorted(capabilities):
+            capability = capabilities[key]
+            binding = (
+                capability.get("binding") if isinstance(capability, Mapping) else None
+            )
+            source = (
+                binding.get("source_binding") if isinstance(binding, Mapping) else None
+            )
+            if (
+                not isinstance(source, Mapping)
+                or source.get("stage_id") != _EYE_ANGLE_SOURCE_STAGE_ID
+            ):
+                continue
+            version = source.get("source_method_version")
+            run_name = source.get("run_name")
+            if not isinstance(version, str) or not version:
+                _fail(
+                    f"Member {item.get('recording_id')!r} binds an eye-angle source "
+                    "without a method version."
+                )
+            sources.add((run_name, version))
+        if not sources:
+            continue
+        if len(sources) != 1:
+            _fail(
+                f"Member {item.get('recording_id')!r} binds more than one eye-angle "
+                f"source: {sorted(sources, key=repr)!r}."
+            )
+        ((run_name, version),) = sources
+        records.append(
+            {
+                "member_ordinal": int(item["ordinal"]),
+                "recording_id": str(item["recording_id"]),
+                "eye_angle_run": run_name,
+                "eye_angle_method_version": version,
+            }
+        )
+    return records
+
+
+def eye_angle_method_version_record(
+    bundle_set: Mapping[str, Any],
+    *,
+    allow_mixed_eye_angle_method_versions: bool = False,
+) -> dict[str, Any] | None:
+    """Build the export parameter recording members' eye-angle method versions.
+
+    Returns None when the bundle set binds no eye-angle source.  A cohort
+    whose members bind more than one method version is refused unless the
+    explicit override is set; the override is then part of the record.
+    """
+
+    if type(allow_mixed_eye_angle_method_versions) is not bool:
+        _fail(f"{EYE_ANGLE_MIXED_OVERRIDE_ARGUMENT} must be an exact bool.")
+    members = _member_eye_angle_sources(bundle_set)
+    if not members:
+        if allow_mixed_eye_angle_method_versions:
+            _fail(
+                f"{EYE_ANGLE_MIXED_OVERRIDE_ARGUMENT} was requested but the cohort "
+                "binds no eye-angle source."
+            )
+        return None
+    versions = sorted({str(item["eye_angle_method_version"]) for item in members})
+    mixed = len(versions) > 1
+    if mixed and not allow_mixed_eye_angle_method_versions:
+        listing = "; ".join(
+            f"member {item['member_ordinal']} {item['recording_id']} "
+            f"(eye-angle run {item['eye_angle_run']}): "
+            f"{item['eye_angle_method_version']}"
+            for item in members
+        )
+        _fail(
+            "Cohort members mix eye-angle method versions "
+            f"{versions!r}: {listing}. Exporting them together requires the "
+            f"explicit override {EYE_ANGLE_MIXED_OVERRIDE_ARGUMENT}=True (CLI "
+            f"{EYE_ANGLE_MIXED_OVERRIDE_CLI_FLAG}); the override is recorded in "
+            f"the export manifest parameters.{EYE_ANGLE_METHOD_VERSIONS_PARAMETER}."
+        )
+    return {
+        "policy_id": (
+            EYE_ANGLE_METHOD_VERSION_POLICY_ALLOW_MIXED_OVERRIDE
+            if allow_mixed_eye_angle_method_versions
+            else EYE_ANGLE_METHOD_VERSION_POLICY_REFUSE_MIXED
+        ),
+        "mixed_method_versions_override": allow_mixed_eye_angle_method_versions,
+        "mixed": mixed,
+        "method_versions": versions,
+        "members": members,
+    }
+
+
+def _validate_eye_angle_method_version_parameter(
+    parameters: Mapping[str, Any], *, bundle_set: Mapping[str, Any]
+) -> None:
+    """Require the recorded eye-angle method versions to match the bundle set.
+
+    Plans written before the record existed carry no such parameter; they stay
+    valid unless their members mix method versions, which is never admitted
+    without a recorded override.
+    """
+
+    if EYE_ANGLE_METHOD_VERSIONS_PARAMETER not in parameters:
+        versions = {
+            item["eye_angle_method_version"]
+            for item in _member_eye_angle_sources(bundle_set)
+        }
+        if len(versions) > 1:
+            _fail(
+                "Export plan binds members with mixed eye-angle method versions "
+                f"{sorted(versions)!r} but records no "
+                f"{EYE_ANGLE_METHOD_VERSIONS_PARAMETER} override."
+            )
+        return
+    recorded = _mapping(
+        parameters[EYE_ANGLE_METHOD_VERSIONS_PARAMETER],
+        field=f"parameters.{EYE_ANGLE_METHOD_VERSIONS_PARAMETER}",
+    )
+    override = recorded.get("mixed_method_versions_override")
+    if (
+        set(recorded) != _EYE_ANGLE_METHOD_VERSION_RECORD_FIELDS
+        or type(override) is not bool
+    ):
+        _fail("Export-plan eye-angle method-version record is malformed.")
+    expected = eye_angle_method_version_record(
+        bundle_set, allow_mixed_eye_angle_method_versions=override
+    )
+    if _plain(recorded) != expected:
+        _fail(
+            "Export-plan eye-angle method-version record differs from the "
+            "bundle-set eye-angle sources."
+        )
+
+
 def build_validated_behavior_export_plan(
     *,
     membership_path: str | Path,
@@ -654,8 +830,15 @@ def build_validated_behavior_export_plan(
     export_profile_id: str = CORE_METADATA_PROFILE_ID,
     parameters: Mapping[str, Any] = DEFAULT_EXPORT_PARAMETERS,
     created_at_utc: str | None = None,
+    allow_mixed_eye_angle_method_versions: bool = False,
 ) -> dict[str, Any]:
-    """Build one deterministic, closed fanout plan from exact manifests."""
+    """Build one deterministic, closed fanout plan from exact manifests.
+
+    When the bundle set binds eye-angle sources, the plan parameters record
+    every member's eye-angle method version.  Members mixing method versions
+    are refused unless ``allow_mixed_eye_angle_method_versions`` is set; that
+    explicit override is then recorded with the versions.
+    """
 
     membership_file = Path(membership_path).expanduser().resolve()
     bundle_file = Path(bundle_set_path).expanduser().resolve()
@@ -681,6 +864,18 @@ def build_validated_behavior_export_plan(
             membership["members"], bundle_set["members"], strict=True
         )
     ]
+    plan_parameters = _plain(_mapping(parameters, field="parameters"))
+    if EYE_ANGLE_METHOD_VERSIONS_PARAMETER in plan_parameters:
+        _fail(
+            f"parameters.{EYE_ANGLE_METHOD_VERSIONS_PARAMETER} is derived from the "
+            "bundle set and cannot be supplied by the caller."
+        )
+    eye_angle_methods = eye_angle_method_version_record(
+        bundle_set,
+        allow_mixed_eye_angle_method_versions=allow_mixed_eye_angle_method_versions,
+    )
+    if eye_angle_methods is not None:
+        plan_parameters[EYE_ANGLE_METHOD_VERSIONS_PARAMETER] = eye_angle_methods
     body = {
         "schema_id": EXPORT_PLAN_SCHEMA_ID,
         "schema_version": EXPORT_PLAN_SCHEMA_VERSION,
@@ -697,7 +892,7 @@ def build_validated_behavior_export_plan(
         "table_specs": table_records,
         "table_coverage": coverage,
         "arrow_schema_contracts": table_contract_envelope(table_specs),
-        "parameters": _plain(_mapping(parameters, field="parameters")),
+        "parameters": plan_parameters,
         "shard_root": str(_absolute_path(shard_root, field="shard_root")),
         "publication_root": str(
             _absolute_path(publication_root, field="publication_root")
@@ -814,6 +1009,7 @@ def validate_validated_behavior_export_plan(
     row_group = parameters.get("effective_row_group_rows")
     if type(row_group) is not int or row_group <= 0:
         _fail("Export-plan effective row-group size must be positive.")
+    _validate_eye_angle_method_version_parameter(parameters, bundle_set=bundle_set)
     _absolute_path(plan.get("shard_root"), field="shard_root")
     _absolute_path(plan.get("publication_root"), field="publication_root")
     _validate_software(plan.get("software_authority"))
@@ -3304,9 +3500,13 @@ __all__ = [
     "DEFAULT_EXPORT_PARAMETERS",
     "EXPORT_PLAN_SCHEMA_ID",
     "EXPORT_SCHEMA_ID",
+    "EYE_ANGLE_METHOD_VERSIONS_PARAMETER",
+    "EYE_ANGLE_METHOD_VERSION_POLICY_ALLOW_MIXED_OVERRIDE",
+    "EYE_ANGLE_METHOD_VERSION_POLICY_REFUSE_MIXED",
     "SHARD_SCHEMA_ID",
     "ValidatedBehaviorExportError",
     "build_validated_behavior_export_plan",
+    "eye_angle_method_version_record",
     "planned_shard_receipt_path",
     "publish_validated_behavior_cohort",
     "read_validated_behavior_export_manifest",
