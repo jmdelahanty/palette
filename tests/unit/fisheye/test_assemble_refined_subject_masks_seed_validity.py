@@ -145,3 +145,32 @@ def test_an_assembly_with_no_seed_source_writes_no_seed_validity(tmp_path):
     root = zarr.open_group(str(store), mode="r", use_consolidated=False)
     run = root["refined_subject_masks_runs/assembled_plain"]
     assert "seed_valid" not in run and "seed_validity" not in run.attrs
+
+
+def test_an_assembled_run_carries_seed_validity_in_exactly_the_editable_run_form(tmp_path):
+    """Any reader that recognises a seeded run by the seed_valid array or the seed_validity
+    attr (as the editable run's) sees an assembled run as seeded, consistently."""
+
+    from fisheye.shared import subject_mask_seed_validity as validity
+
+    store = _seeded_store(tmp_path)
+    _editable(store)
+    _approve_all(store)
+    _older_reviewed_body_run(store)
+    _assemble(store)
+    root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    run = root["refined_subject_masks_runs/assembled_001"]
+    labels = list(run.attrs["mask_labels"])
+    carried = np.asarray(run["seed_valid"][:])
+    record = run.attrs["seed_validity"]
+    assert record["schema"] == validity.EDITABLE_SEED_VALIDITY_SCHEMA
+    assert record["array"] == "seed_valid"
+    assert record["components"] == labels
+    assert record["seed_valid_sha256"] == validity._array_sha256(carried)
+    assert carried.dtype == bool and carried.shape == (int(run["masks_roi"].shape[0]), len(labels))
+    assert carried[:, labels.index("subject_body")].all()  # not from a seed: every row
+    # The shared function a generator calls with only a store path, a run name and components.
+    by_path = validity.refined_run_row_validity(store, "assembled_001", ["eye_left", "subject_body"])
+    assert np.array_equal(by_path, carried[:, [labels.index("eye_left"), labels.index("subject_body")]])
+    assert np.array_equal(validity.refined_run_row_validity(root, "assembled_001"), carried)
+    assert validity.refined_run_row_validity(store, "refined_older") is None

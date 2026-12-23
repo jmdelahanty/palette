@@ -347,8 +347,58 @@ def training_row_validity(
     return valid | edited
 
 
+def refined_run_row_validity(
+    store_or_root: Any,
+    refined_run: str,
+    component_names: Sequence[str] | None = None,
+) -> Optional[np.ndarray]:
+    """Per row and component, whether ``refined_subject_masks_runs/<refined_run>`` may be supervised.
+
+    For a generator that has only a store path (or an open root group), a
+    refined run name and the component names it wants. The rule is
+    :func:`training_row_validity`'s (``seed_valid | edit_applied`` for a run
+    that carries seed validity, whether made by ``prepare_refined_subject_run``
+    or by assembly; ``None`` for a run with no seed validity and no seed in its
+    provenance; refused, ``SeedValidityError``, for a seed-derived run without
+    validity or with validity that does not match its record). Returns
+    ``(N, len(component_names))`` in ``component_names`` order, every run label
+    when ``component_names`` is ``None``. A store path is opened read-only with
+    unconsolidated metadata (a training store is a mutable archive).
+    """
+
+    if isinstance(store_or_root, (str, bytes)) or hasattr(store_or_root, "__fspath__"):
+        from fisheye.shared.zarr_helpers import open_zarr_group_direct
+        from pathlib import Path
+
+        root = open_zarr_group_direct(Path(store_or_root), mode="r")
+    else:
+        root = store_or_root
+    label = f"refined_subject_masks_runs/{refined_run}"
+    try:
+        group = root["refined_subject_masks_runs"][str(refined_run)]
+    except KeyError as exc:
+        raise SeedValidityError(f"{label} is absent") from exc
+    labels = [str(name) for name in group.attrs.get("mask_labels") or []]
+    if "masks_roi" in group:
+        rows = int(group["masks_roi"].shape[0])
+    elif "source_crop_row_ids" in group:
+        rows = int(group["source_crop_row_ids"].shape[0])
+    else:
+        raise SeedValidityError(f"{label} has neither masks_roi nor source_crop_row_ids to count rows")
+    valid = training_row_validity(
+        group, stage_group="refined_subject_masks_runs", mask_labels=labels, rows=rows, label=label,
+    )
+    if valid is None or component_names is None:
+        return valid
+    missing = [name for name in component_names if str(name) not in labels]
+    if missing:
+        raise SeedValidityError(f"{label} has no components {missing}")
+    return np.asarray(valid, dtype=bool)[:, [labels.index(str(name)) for name in component_names]]
+
+
 __all__ = [
     "ASSEMBLED_SOURCE_STAGE",
+    "refined_run_row_validity",
     "assembled_run_seed_validity",
     "EDITABLE_SEED_VALIDITY_ATTR",
     "EDITABLE_SEED_VALIDITY_SCHEMA",
