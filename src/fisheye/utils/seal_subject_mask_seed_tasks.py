@@ -27,6 +27,20 @@ task under ``<campaign-dir>/tasks/``:
   byte for byte what this command would write).
 - The prompt recipe is the model's; the score threshold and the outside-body
   fraction are the recipe's defaults unless given.
+- Human edits are never re-seeded without a decision (design, "Re-seeding
+  masks that have not been reviewed"). Every existing
+  ``refined_subject_masks_runs/<run>`` of the store, except the editable run
+  this task creates, is listed per component as ``approved``,
+  ``pending_untouched`` or ``pending_with_edits`` (``edit_applied`` true on
+  any row); a store with any ``pending_with_edits`` component is refused and
+  the list is in the refusal. Every run is checked, not only ``latest``: a
+  person who drew in any pending component has drawn there.
+
+**Not done: unapplied saves in the labeling store.** The design also refuses
+a store whose pending components have unapplied saves in the labeling store.
+That check needs a read-only query agreed with the labeling owner
+(``palette-labeling``); it is not built, so a store whose only human work is
+unapplied saves is not refused here.
 
 The sealed task holds exactly the chain definition's task keys. This command
 writes only inside ``--campaign-dir``.
@@ -41,6 +55,8 @@ import re
 import sqlite3
 import sys
 from typing import Any, Mapping, Optional, Sequence
+
+import numpy as np
 
 from fisheye.flow.chain import (
     ENVIRONMENT_KIND_PINNED_ENV_DIR,
@@ -128,6 +144,45 @@ def crop_run_facts(store: Path, crop_run: str) -> dict[str, Any]:
             "pixel_contract": str(name), "pixel_contract_source": source}
 
 
+def refined_component_inventory(store: Path, *, exclude_run: str | None = None) -> list[dict[str, Any]]:
+    """Per existing refined subject-mask run and component: approved, pending untouched, or pending with edits.
+
+    Reads only. ``exclude_run`` (the editable run this task creates) is left out.
+    """
+
+    root = open_zarr_group_direct(store, mode="r")
+    parent = root.get("refined_subject_masks_runs")
+    inventory: list[dict[str, Any]] = []
+    if parent is None:
+        return inventory
+    for run_name in sorted(parent.group_keys()):
+        if exclude_run is not None and run_name == exclude_run:
+            continue
+        group = parent[run_name]
+        labels = [str(item) for item in group.attrs.get("mask_labels") or []]
+        reviews = group.attrs.get("component_review_statuses")
+        reviews = reviews if isinstance(reviews, Mapping) else {}
+        edits = None
+        if "edit_applied" in group:
+            edits = np.asarray(group["edit_applied"][:], dtype=bool)
+            if edits.ndim != 2 or edits.shape[1] != len(labels):
+                raise SealRefused(f"{store}: refined_subject_masks_runs/{run_name}/edit_applied has shape "
+                                  f"{tuple(edits.shape)}, not (N, {len(labels)})")
+        for index, component in enumerate(labels):
+            payload = reviews.get(component)
+            state = str(payload.get("state") or "").strip().lower() if isinstance(payload, Mapping) else ""
+            edited_rows = int(edits[:, index].sum()) if edits is not None else 0
+            if state == "approved":
+                status = "approved"
+            elif edited_rows:
+                status = "pending_with_edits"
+            else:
+                status = "pending_untouched"
+            inventory.append({"refined_run": run_name, "component": component, "review_state": state or None,
+                              "status": status, "edited_rows": edited_rows})
+    return inventory
+
+
 def _require_trained_on(model: models.PromptableMaskModel, facts: Mapping[str, Any], *, label: str) -> None:
     wanted = {"roi_height": facts["roi_height"], "roi_width": facts["roi_width"],
               "pixel_contract": facts["pixel_contract"]}
@@ -188,6 +243,13 @@ def seal_store(
         raise SealRefused(f"training store is absent: {store}")
     facts = crop_run_facts(store, crop_run)
     _require_trained_on(model, facts, label=str(store))
+    inventory = refined_component_inventory(store, exclude_run=editable_run)
+    edited = [item for item in inventory if item["status"] == "pending_with_edits"]
+    if edited:
+        listed = "; ".join(f"refined_subject_masks_runs/{item['refined_run']} {item['component']} "
+                           f"({item['edited_rows']} edited rows)" for item in edited)
+        raise SealRefused(f"{store}: pending components with human edits; a person has drawn there, so this "
+                          f"store is not seeded without a decision: {listed}")
     task_path = campaign_dir / "tasks" / f"{task_id}.json"
     seed_run_path = store / "subject_mask_runs" / seed_run
     editable_run_path = store / "refined_subject_masks_runs" / editable_run
@@ -228,7 +290,9 @@ def seal_store(
     return {"task_id": task_id, "task": str(task_path), "task_sha256": task["task_sha256"],
             "training_zarr": str(store), "dataset_id": dataset_id, "crop_rows": facts["rows"],
             "pixel_contract": facts["pixel_contract"],
-            "pixel_contract_source": facts["pixel_contract_source"]}
+            "pixel_contract_source": facts["pixel_contract_source"],
+            "refined_component_inventory": inventory,
+            "labeling_store_unapplied_saves": "not_checked_query_not_agreed_with_labeling_owner"}
 
 
 def seal(

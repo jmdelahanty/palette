@@ -231,3 +231,44 @@ def test_the_command_line(world, capsys, monkeypatch) -> None:
         sealer.main(argv[2:])  # no --registry
     monkeypatch.setenv("LSB_JOBID", "9")
     assert sealer.main([*argv[:-2], "--editable-run", "refined_seed_001"]) == 65
+
+
+# --- human edits in pending components (review finding S7) ----------------------------
+
+
+def _seed_and_edit(store: Path, tmp_path: Path, *, seed_run: str, refined_run: str, edit: bool) -> None:
+    from fisheye.tune import refined_subject_mask_review as review
+
+    intermediate = tmp_path / f"{seed_run}.npz"
+    sfx.write_intermediate(store, intermediate)
+    seed_mod.seed_subject_masks_promptable(store, **sfx.seed_kwargs(store, intermediate, run_name=seed_run))
+    prepare_mod.prepare_refined_subject_mask_run(store, subject_run=seed_run, refined_run=refined_run)
+    if edit:
+        summary = review.write_refined_subject_mask_edit(
+            store, refined_run=refined_run, component_name="swim_bladder", roi_index=2,
+            mask=sfx.disk(sfx.BLADDER_XY, 4).astype("uint8"), expected_row_revision=0,
+        )
+        assert summary["ok"] is True
+
+
+def test_a_store_with_edits_in_a_pending_component_is_refused_and_listed(world, tmp_path) -> None:
+    _seed_and_edit(world["store_a"], tmp_path, seed_run="seed_old", refined_run="refined_old", edit=True)
+    with pytest.raises(sealer.SealRefused, match=r"refined_subject_masks_runs/refined_old swim_bladder \(1 edited rows\)"):
+        _seal(world)
+    assert not (world["campaign"] / "tasks").exists()
+
+
+def test_untouched_pending_components_are_listed_and_sealed(world, tmp_path) -> None:
+    _seed_and_edit(world["store_a"], tmp_path, seed_run="seed_old", refined_run="refined_old", edit=False)
+    result = _seal(world)
+    inventory = result["sealed"][0]["refined_component_inventory"]
+    assert {(item["refined_run"], item["component"], item["status"]) for item in inventory} == {
+        ("refined_old", name, "pending_untouched")
+        for name in ("subject_body", "eye_left", "eye_right", "swim_bladder")}
+    assert result["sealed"][0]["labeling_store_unapplied_saves"].startswith("not_checked")
+
+
+def test_edits_in_the_run_this_task_creates_do_not_block_resealing(world, tmp_path) -> None:
+    _seal(world)
+    _seed_and_edit(world["store_a"], tmp_path, seed_run="seed_001", refined_run="refined_seed_001", edit=True)
+    _seal(world)  # the same task again: its own editable run is not a reason to refuse
