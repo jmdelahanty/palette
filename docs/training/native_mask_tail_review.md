@@ -16,6 +16,12 @@ scripts/py -m fisheye.training.native_mask_tail_review RECORDING_training.zarr \
 # Add --apply after checking the plan; use a fresh receipt path.
 ```
 
+`--head-source masks` takes the three head points from the approved mask run
+instead (no `--keypoint-run`; the run needs `eye_left` and `eye_right`
+channels). See "Tail keypoints from reviewed masks: where the head points come
+from" in `docs/training_data_workflow.md`. The rest of this page describes the
+default `--head-source keypoints`.
+
 This is an explicit scientific/identity extension:
 
 - The existing recovered v1 contract, digest grammar, coordinate labels, and

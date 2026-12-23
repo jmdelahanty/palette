@@ -45,6 +45,7 @@ from fisheye.shared.zarr.detection_schema import (
     derive_canonical_detection_geometry,
 )
 from fisheye.shared.zarr.storage_intent import AccessPattern, WriteMode
+from fisheye.shared.zarr.training_base_frames import require_camera_frames
 from fisheye.shared.zarr.storage_planner import plan_storage
 from fisheye.shared.zarr.storage_profiles import TRAINING_IMMUTABLE_V1
 from fisheye.shared.zarr.training_crop_materialization import (
@@ -128,6 +129,7 @@ def build_sampled_training_crop_plan(
     run_id = _safe_run_id(refined_run_id, label="refined_run_id")
     if str(root.attrs.get("zarr_purpose") or "").strip().lower() != "training":
         raise ValueError("Sampled images_full crops require a training-purpose Zarr.")
+    require_camera_frames(root, consumer="Crop publication")
     if (
         not isinstance(roi_size_wh, tuple)
         or len(roi_size_wh) != 2

@@ -39,6 +39,11 @@ import numpy as np
 from fisheye.shared.instance_keys import resolve_recording_identity
 from fisheye.shared.refined_detect_curation import write_curated_refined_detect_surfaces
 from fisheye.shared.run_provenance import build_writer_run_provenance
+from fisheye.shared.zarr.training_base_frames import (
+    RECOVERED_BASE_PUBLICATION_ATTR,
+    read_training_base_frames,
+    training_base_kind,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
@@ -213,50 +218,27 @@ def require_candidate_training_base(root: Any, *, boxes_are: str = "imported") -
     Shared by the tools that add a candidate ``refined_detect_runs`` entry to a
     base. Returns the recording identity, the stored frame count, the camera
     frame size (height, width) and the source frame of every stored frame.
+
+    Either kind of base is accepted (``fisheye.shared.zarr.training_base_frames``):
+    these tools need no camera pixels. ``base_kind``, ``frame_index_domain``
+    and ``camera_frames_available`` say which kind the store holds.
     """
 
-    publication = root.attrs.get("sampled_training_base_publication")
-    if (
-        str(root.attrs.get("zarr_purpose") or "") != "training"
-        or not isinstance(publication, dict)
-        or publication.get("publication_status") != "complete"
-    ):
-        raise ValueError(
-            "The archive is not a published sampled training base; publish one "
-            "with fisheye.utils.publish_sampled_training_base first."
-        )
+    kind = training_base_kind(root)
     if root.attrs.get("stage_selector_eligible") is not False:
         raise ValueError(
             "The archive is not a selector-ineligible training candidate; boxes "
             f"are {boxes_are} only before review is accepted."
         )
-    raw = root.get("raw_video")
-    if raw is None or any(
-        name not in raw for name in ("images_full", "images_ds", "original_frame_indices")
-    ):
-        raise ValueError(
-            "The archive is missing raw_video/images_full, images_ds or "
-            "original_frame_indices."
-        )
-    frame_count = int(raw["images_full"].shape[0])
-    frame_hw = [int(value) for value in raw["images_full"].shape[1:3]]
-    declared = raw.attrs.get("original_resolution")
-    if declared is not None and [int(value) for value in list(declared)[:2]] != frame_hw:
-        raise ValueError(
-            "raw_video/images_full and raw_video original_resolution disagree on "
-            "the camera frame size."
-        )
-    source_frames = np.asarray(raw["original_frame_indices"][:], dtype=np.int64)
-    if source_frames.shape[0] != frame_count or np.any(np.diff(source_frames) <= 0):
-        raise ValueError(
-            "raw_video/original_frame_indices is not one increasing source frame "
-            "per stored frame."
-        )
+    frames = read_training_base_frames(root, kind=kind)
     return {
         "recording_id": resolve_recording_identity(root.attrs),
-        "frames": frame_count,
-        "source_frame_shape_hw": frame_hw,
-        "source_frames": source_frames,
+        "frames": frames.frame_count,
+        "source_frame_shape_hw": [int(value) for value in frames.source_frame_shape_hw],
+        "source_frames": frames.source_frames,
+        "base_kind": frames.kind,
+        "frame_index_domain": frames.frame_index_domain,
+        "camera_frames_available": frames.camera_frames_available,
     }
 
 
@@ -429,6 +411,13 @@ def import_refined_detect_boxes(
         if family_is_new:
             del root[REFINED_FAMILY]
         raise
+    if RECOVERED_BASE_PUBLICATION_ATTR in root.attrs:
+        # Recovered stores are read through consolidated metadata.
+        from fisheye.training.recovered_training_frame_base import (
+            refresh_recovered_store_metadata,
+        )
+
+        refresh_recovered_store_metadata(zarr_path.expanduser().resolve())
     return {**report, "status": "written"}
 
 

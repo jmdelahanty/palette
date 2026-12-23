@@ -71,6 +71,7 @@ from fisheye.shared.zarr.materialized_pose_training_source import (
 from fisheye.utils import prepare_keypoint_training_from_registry as prepare_pose
 from fisheye.shared.system_metadata import build_invocation_record
 from fisheye.training.config import PoseConfig
+from fisheye.training.mask_derivation_currency import require_current_mask_derivation
 
 try:
     from rich.console import Console
@@ -1885,6 +1886,13 @@ def _discover_merge_sources(
                     f"{annotation_zarr}: annotation group '{group_path}' not found."
                 )
             annotation_group = annotation_root[group_path]
+        # A mask-derived tail version is refused when its masks were since
+        # corrected; every other run is not applicable and passes unchanged.
+        require_current_mask_derivation(
+            root if kp_group is not None else annotation_root,
+            annotation_group,
+            run_name=annotation_run,
+        )
         dataset_id = (
             _as_text(dataset.get("dataset_id"))
             or _as_text(dataset.get("session_uuid"))

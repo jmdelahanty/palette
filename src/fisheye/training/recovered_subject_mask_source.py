@@ -11,6 +11,7 @@ import zarr
 from fisheye.shared.recovered_training_review_contract import (
     NATIVE_REVIEW_SCHEMA,
     initial_contract_digest,
+    native_head_source,
 )
 from fisheye.training.recover_merged_training_recording import (
     _sha256_array,
@@ -215,6 +216,12 @@ def use_refined_mask_snapshot(archive, run_name, arrays, labels, binding):
         # do not demand fresh reviews of unchanged eye/swim channels. Bind the
         # exact original source, row identities, and editable snapshot contract.
         source_binding = group.attrs.get("source_bindings", {})
+        if native_head_source(source_binding) != native_head_source(binding):
+            raise ValueError(
+                "Refined masks come from a version whose head source is "
+                f"{native_head_source(source_binding)!r}; this version's head "
+                f"source is {native_head_source(binding)!r}"
+            )
         source_matches = all(source_binding.get(k) == v for k, v in binding.items())
         identity_valid = (
             source_matches
