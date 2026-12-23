@@ -878,7 +878,9 @@ _SINGLE_CROP_META_HEADER = (
 )
 
 
-def _single_video_recording(tmp_path: Path, *, frames: int = 400) -> Path:
+def _single_video_recording(
+    tmp_path: Path, *, frames: int = 400, declare_frame_domain: bool = True
+) -> Path:
     """A recording shaped like the 2026-08-10 goodbatbadbat recordings, read from one of them.
 
     One full video under cams/, the external crop recorder's files under
@@ -937,6 +939,13 @@ def _single_video_recording(tmp_path: Path, *, frames: int = 400) -> Path:
             "schema_id": "palette.source_video_metadata.v2",
             "layout": "single_video",
             "locator": {"kind": "recording_relative", "relative_path": relative},
+            "file_fingerprint": {
+                "strategy": "stat_v1",
+                "value": hashlib.sha256(b"full").hexdigest(),
+                "size_bytes": (recording / relative).stat().st_size,
+                "mtime_ns": (recording / relative).stat().st_mtime_ns,
+                "relocation_stable": False,
+            },
         },
     })
     stream = root.require_group(seal.CROP_STREAM_PATH)
@@ -964,7 +973,81 @@ def _single_video_recording(tmp_path: Path, *, frames: int = 400) -> Path:
     publish_acquisition_crop_stream_ledger(
         stream, recording, manifest, imported_at_utc="2026-08-16T01:36:13+00:00"
     )
+    if declare_frame_domain:
+        _declare_sequential_frame_domain(root, frames=frames)
     return analysis
+
+
+SINGLE_RAW_DETECT = "detect_goodbatbadbat_raw_detection_20260813_v1"
+SINGLE_CANONICAL_DETECT = f"{SINGLE_RAW_DETECT}_canonical_v3_eligible"
+
+
+def _declare_sequential_frame_domain(root: zarr.Group, *, frames: int) -> None:
+    """The frame domain and its full-decode proof, as the 2026-08 analysis stores hold them.
+
+    The acquisition frame record is stamped by Palette's own writers. The
+    detection runs reproduce the attrs of the example recording's raw detector
+    run and of the canonical successor ``detect_runs`` selects, which names the
+    raw run as its source; the mapping record is stamped with its digest.
+    """
+
+    from fisheye.shared.coordinate_record import stamp_and_bind_persisted_coordinate_record
+    from fisheye.shared.pixel_frame_authority import (
+        stamp_acquisition_camera_frame,
+        stamp_acquisition_import_ownership,
+    )
+
+    node = root.require_group("analysis").require_group("acquisition_camera_frames").create_group("2010093")
+    frame = stamp_acquisition_camera_frame(
+        root, node, import_ownership=stamp_acquisition_import_ownership(root, node)
+    )
+    runs = root.create_group("detect_runs")
+    runs.attrs.update({"palette_completion_epoch": 2, "latest": SINGLE_CANONICAL_DETECT,
+                       "latest_complete": SINGLE_CANONICAL_DETECT})
+    complete = {"palette_run_completion_status": "complete",
+                "palette_run_completion_contract": "palette.zarr_run_completion.v1",
+                "stage_selector_eligible": True}
+    canonical = runs.create_group(SINGLE_CANONICAL_DETECT)
+    canonical.attrs.update({**complete, "source_evidence": {
+        "schema_id": "palette.canonical_detection.legacy_source_evidence",
+        "schema_version": 1,
+        "source_run_id": SINGLE_RAW_DETECT,
+        "recording_identity": SINGLE,
+    }})
+    raw = runs.create_group(SINGLE_RAW_DETECT)
+    raw.attrs.update({**complete,
+                      "decode_backend_effective": "pynvvc_nv12_rgb",
+                      "decode_domain_proof": "pynvvc_exact_count_and_eof_probe_v1",
+                      "timing_summary": {"decode_backend_effective": "pynvvc_nv12_rgb",
+                                         "decode_domain_proof": "pynvvc_exact_count_and_eof_probe_v1",
+                                         "frames_processed": frames}})
+    indices = np.arange(frames, dtype=np.int64)
+    raw.create_array("frame_indices", data=indices.astype(np.int32))
+    raw.create_array("source_acquisition_frame_index", data=indices)
+    metadata = root.attrs["source_video_metadata"]
+    stamp_and_bind_persisted_coordinate_record(raw, _decode_identity_mapping(
+        frame_ref=frame.record_ref, frame_sha256=frame.record_sha256, metadata=metadata, frames=frames,
+    ), attr_name="detection_acquisition_frame_mapping")
+
+
+def _decode_identity_mapping(*, frame_ref: str, frame_sha256: str, metadata: dict, frames: int) -> dict:
+    base = f"/detect_runs/{SINGLE_RAW_DETECT}"
+    return {
+        "schema_id": "palette.detection_acquisition_frame_mapping",
+        "schema_version": 1,
+        "operation": "full_untrimmed_video_decode_identity_to_acquisition_v1",
+        "direction": "decode_frame_index_to_source_acquisition_frame_index",
+        "decode_frame_index": {"array_ref": f"{base}/frame_indices", "dtype": "<i4",
+                               "shape": [frames], "content_sha256": "1" * 64},
+        "source_acquisition_frame_index": {"array_ref": f"{base}/source_acquisition_frame_index",
+                                           "dtype": "<i8", "shape": [frames],
+                                           "content_sha256": "2" * 64},
+        "acquisition_camera_frame": {"record_ref": frame_ref, "record_sha256": frame_sha256},
+        "source_video_locator": metadata["locator"],
+        "source_video_fingerprint": metadata["file_fingerprint"],
+        "source_total_frames": frames,
+        "proof": "exact_locator_and_stat_fingerprint_revalidated_after_full_decode",
+    }
 
 
 def _seal_single(analysis: Path, tmp_path: Path, **chosen):
@@ -1057,7 +1140,8 @@ def _ledger(analysis: Path) -> zarr.Group:
         (lambda a: _root(a).attrs.update({"source_video_path": "/elsewhere/v.mp4"}),
          ValueError, "disagree with the canonical locator"),
         (lambda a: _set_video(a, camera_id="2010094"), ValueError, "names another camera"),
-        (lambda a: _set_video(a, total_frames=401), ValueError, "disagree on the frame count"),
+        (lambda a: _set_video(a, total_frames=401), ValueError,
+         "declares frame_count = 400, but source_video_metadata.total_frames is 401"),
         (lambda a: _ledger(a).attrs.update({"source_media_members": []}), ValueError,
          "also lists video members"),
         (lambda a: _ledger(a).attrs.update({"source_video_path": "/elsewhere/crop.mp4"}),
@@ -1098,4 +1182,110 @@ def test_a_single_video_recording_without_a_complete_crop_ledger_is_refused(tmp_
     analysis = _single_video_recording(tmp_path)
     _root(analysis)[seal.CROP_STREAM_PATH].attrs["canonical_ledger_status"] = "missing"
     with pytest.raises(ValueError, match="no complete canonical ledger"):
+        seal.stream_facts(analysis)
+
+
+
+# --- the frame domain a single-video recording must declare --------------------
+
+def _frame_record(analysis: Path) -> zarr.Group:
+    return _root(analysis)["analysis/acquisition_camera_frames/2010093"]
+
+
+def _set_frame_record(analysis: Path, **changes) -> None:
+    node = _frame_record(analysis)
+    record = dict(node.attrs["acquisition_camera_frame"])
+    domain = dict(record["frame_domain"])
+    for key, value in changes.items():
+        (domain if key in domain else record)[key] = value
+    record["frame_domain"] = domain
+    node.attrs["acquisition_camera_frame"] = record
+
+
+def _raw_run(analysis: Path) -> zarr.Group:
+    return _root(analysis)["detect_runs"][SINGLE_RAW_DETECT]
+
+
+def _restamp_mapping(analysis: Path, **changes) -> None:
+    from fisheye.shared.coordinate_record import stamp_and_bind_persisted_coordinate_record
+
+    run = _raw_run(analysis)
+    record = {**dict(run.attrs["detection_acquisition_frame_mapping"]), **changes}
+    stamp_and_bind_persisted_coordinate_record(run, record, attr_name="detection_acquisition_frame_mapping")
+
+
+def test_a_single_video_recording_that_declares_its_frame_domain_is_sealed(tmp_path: Path) -> None:
+    analysis = _single_video_recording(tmp_path)
+    result = _seal_single(analysis, tmp_path, frame_lists=[_frame_list(tmp_path / "f.json", [65, 66])])
+    assert result["video_layout"] == seal.VIDEO_LAYOUT_SINGLE and result["frames"] == 2
+
+
+def _drop_detect_selection(analysis: Path) -> None:
+    runs = _root(analysis)["detect_runs"]
+    attrs = dict(runs.attrs)
+    attrs.pop("latest_complete")
+    runs.attrs.clear()
+    runs.attrs.update(attrs)
+
+
+def _drop_mapping(analysis: Path) -> None:
+    run = _raw_run(analysis)
+    attrs = dict(run.attrs)
+    attrs.pop("detection_acquisition_frame_mapping")
+    run.attrs.clear()
+    run.attrs.update(attrs)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        # The declared domain.
+        (lambda a: _root(a)["analysis"].__delitem__("acquisition_camera_frames"),
+         "declares no acquisition frame domain .*has no acquisition_camera_frame.*"
+         "needs external_video_sequential_frame_index_v1"),
+        (lambda a: _set_frame_record(a, mode="external_clipped_recording_frame_index_v1"),
+         "declares the acquisition frame domain 'external_clipped_recording_frame_index_v1', "
+         "not 'external_video_sequential_frame_index_v1'"),
+        (lambda a: _set_frame_record(a, frame_count=399),
+         "declares frame_count = 399, but source_video_metadata.total_frames is 400"),
+        (lambda a: _set_frame_record(a, last_frame_index_inclusive=398),
+         r"declares last_frame_index_inclusive \+ 1 = 399, but source_video_metadata.total_frames is 400"),
+        (lambda a: (_set_video(a, total_frames=401),
+                    _set_frame_record(a, frame_count=401, source_total_frames=401,
+                                      last_frame_index_inclusive=400)),
+         "declares frame_count = 401, but the crop ledger's row count is 400"),
+        (lambda a: _frame_record(a).attrs.update({"acquisition_camera_frame_sha256": "0" * 64}),
+         "acquisition frame domain record does not verify"),
+        # The exact-count proof.
+        (_drop_detect_selection, "no exact-count proof .*detect_runs selects no complete detection run"),
+        (_drop_mapping, "no exact-count proof .*has no detection_acquisition_frame_mapping"),
+        (lambda a: _raw_run(a).attrs.update({"decode_domain_proof": "nominal_frame_count"}),
+         "decode_domain_proof is 'nominal_frame_count', not an exact-count proof"),
+        (lambda a: _raw_run(a).attrs.update({"timing_summary": {"frames_processed": 399}}),
+         "decoded 399 frames, but source_video_metadata.total_frames is 400"),
+        (lambda a: _raw_run(a).attrs.update({"detection_acquisition_frame_mapping_sha256": "0" * 64}),
+         "detection_acquisition_frame_mapping does not verify"),
+        (lambda a: _restamp_mapping(a, source_total_frames=399),
+         r"detection_acquisition_frame_mapping.source_total_frames is 399, expected 400"),
+        (lambda a: _restamp_mapping(a, operation="trimmed_clip_decode"),
+         "detection_acquisition_frame_mapping.operation is 'trimmed_clip_decode'"),
+        (lambda a: _restamp_mapping(a, acquisition_camera_frame={
+            "record_ref": "/analysis/acquisition_camera_frames/2010093@acquisition_camera_frame",
+            "record_sha256": "f" * 64}),
+         "detection_acquisition_frame_mapping.acquisition_camera_frame is"),
+    ],
+)
+def test_a_single_video_recording_without_its_frame_domain_and_proof_is_refused(
+    tmp_path: Path, change, message: str
+) -> None:
+    analysis = _single_video_recording(tmp_path)
+    change(analysis)
+    with pytest.raises(ValueError, match=message):
+        _seal_single(analysis, tmp_path, parameters=SELECTOR)
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_a_single_video_recording_with_no_frame_record_at_all_is_refused(tmp_path: Path) -> None:
+    analysis = _single_video_recording(tmp_path, declare_frame_domain=False)
+    with pytest.raises(ValueError, match="declares no acquisition frame domain"):
         seal.stream_facts(analysis)

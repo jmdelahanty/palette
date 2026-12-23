@@ -30,9 +30,24 @@ Two layouts of the analysis Zarr are recognised, and anything else is refused:
 
 In both, the chain takes frame ``i`` of the full video to be acquisition frame
 ``i`` (``recording_frame_id - 1``), the numbering of the crop metadata and the
-swim-bout runs. For a single-video recording that is its acquisition frame
-domain ``external_video_sequential_frame_index_v1``; this command does not
-check it.
+swim-bout runs. A ``single_video`` recording is sealed only when its analysis
+Zarr declares exactly that, with the proof that the video decodes to exactly
+that many frames:
+
+- the acquisition frame domain
+  ``analysis/acquisition_camera_frames/<camera>@acquisition_camera_frame``
+  (verified by ``load_persisted_acquisition_camera_authority``) is
+  ``external_video_sequential_frame_index_v1`` from frame 0, and its frame
+  count equals ``source_video_metadata.total_frames`` and the crop ledger's
+  row count;
+- the detection run that ``detect_runs`` selects (or, for a canonical
+  successor, the legacy run it names as its source) carries a digest-verified
+  ``detection_acquisition_frame_mapping``: the decode-index-to-acquisition
+  identity over the full video, bound to that frame-domain record, to this
+  video's locator and fingerprint and to the same frame count, with an
+  exact-count ``decode_domain_proof`` and that many frames processed.
+
+The clipped-collection layout is sealed without this check, as before.
 
 Frames chosen some other way are given with ``--frame-list`` (repeatable), for
 one stream at a time. The lists are ``palette.sampled_training_frame_list``
@@ -60,10 +75,21 @@ import sys
 from typing import Any, Optional, Sequence
 
 from fisheye.flow.chain import seal_task
+from fisheye.shared.coordinate_record import bind_persisted_coordinate_record
 from fisheye.shared.acquisition_crop_stream_ledger import (
     ACQUISITION_CROP_LEDGER_RUNS_GROUP,
     ACQUISITION_CROP_SOURCE_PROFILE_SINGLE,
     validate_current_acquisition_crop_stream_ledger,
+)
+from fisheye.shared.observation_coordinate_publication import (
+    DETECTION_ACQUISITION_MAPPING_ATTR,
+    DETECTION_ACQUISITION_MAPPING_SCHEMA_ID,
+    DETECTION_ACQUISITION_MAPPING_SCHEMA_VERSION,
+    SUPPORTED_DETECTION_DECODE_DOMAIN_PROOFS,
+)
+from fisheye.shared.pixel_frame_authority import (
+    ACQUISITION_CAMERA_FRAME_ATTR,
+    load_persisted_acquisition_camera_authority,
 )
 from fisheye.shared.sampled_training_frame_list import (
     read_sampled_training_frame_list_document,
@@ -76,7 +102,15 @@ from fisheye.shared.source_video_metadata import (
     SOURCE_VIDEO_METADATA_SCHEMA_ID,
     resolve_source_video,
 )
+from fisheye.shared.zarr.canonical_detection_manifest import (
+    CANONICAL_DETECTION_LEGACY_SOURCE_SCHEMA_ID,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
+from fisheye.shared.zarr_run_completion import (
+    RUN_COMPLETION_STATUS_ATTR,
+    RUN_STATUS_COMPLETE,
+    resolve_latest_complete_run_name,
+)
 from fisheye.training.motion_weighted_frame_selection import (
     MotionWeightedSelectionParameters,
 )
@@ -94,6 +128,13 @@ SUPPLIED_FRAME_LISTS_METHOD_VERSION = 1
 _RUN_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]{0,47}")
 VIDEO_LAYOUT_COLLECTION = "clipped_video_collection"
 VIDEO_LAYOUT_SINGLE = "single_video"
+# The acquisition frame domain a single-video recording must declare, and the
+# full-decode identity mapping that proves it (written by detect_yolo; checked
+# by fisheye.shared.pixel_frame_authority and observation_coordinate_publication).
+SEQUENTIAL_FRAME_DOMAIN = "external_video_sequential_frame_index_v1"
+DECODE_IDENTITY_OPERATION = "full_untrimmed_video_decode_identity_to_acquisition_v1"
+DECODE_IDENTITY_DIRECTION = "decode_frame_index_to_source_acquisition_frame_index"
+DECODE_IDENTITY_PROOF = "exact_locator_and_stat_fingerprint_revalidated_after_full_decode"
 
 
 def _one_member(members: Any, *, what: str) -> dict[str, Any]:
@@ -168,6 +209,125 @@ def _single_video_crop_member(
     }
 
 
+def _declared_frame_domain(
+    root: Any, analysis_zarr: Path, *, camera_id: str, total_frames: int, ledger_rows: int
+) -> Any:
+    """The verified acquisition frame record, or a refusal naming what differs."""
+
+    path = f"analysis/acquisition_camera_frames/{camera_id}"
+    try:
+        node = root[path]
+    except KeyError:
+        node = None
+    raw = dict(node.attrs).get(ACQUISITION_CAMERA_FRAME_ATTR) if node is not None else None
+    domain = raw.get("frame_domain") if isinstance(raw, dict) else None
+    if not isinstance(domain, dict):
+        raise ValueError(
+            f"{analysis_zarr} declares no acquisition frame domain ({path} has no "
+            f"{ACQUISITION_CAMERA_FRAME_ATTR}); a single-video recording needs "
+            f"{SEQUENTIAL_FRAME_DOMAIN}."
+        )
+    if domain.get("mode") != SEQUENTIAL_FRAME_DOMAIN:
+        raise ValueError(
+            f"{analysis_zarr} declares the acquisition frame domain {domain.get('mode')!r}, "
+            f"not {SEQUENTIAL_FRAME_DOMAIN!r}."
+        )
+    if domain.get("first_frame_index") != 0:
+        raise ValueError(
+            f"{analysis_zarr}: its frame domain starts at frame "
+            f"{domain.get('first_frame_index')!r}, not 0."
+        )
+    last = domain.get("last_frame_index_inclusive")
+    declared = {
+        "frame_count": raw.get("frame_count"),
+        "source_total_frames": raw.get("source_total_frames"),
+        "last_frame_index_inclusive + 1": last + 1 if type(last) is int else last,
+    }
+    for name, value in declared.items():
+        for other, count in (("source_video_metadata.total_frames", total_frames),
+                             ("the crop ledger's row count", ledger_rows)):
+            if value != count:
+                raise ValueError(
+                    f"{analysis_zarr}: its frame domain declares {name} = {value}, "
+                    f"but {other} is {count}."
+                )
+    try:
+        _, frame = load_persisted_acquisition_camera_authority(root, expected_camera_id=camera_id)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{analysis_zarr}: its acquisition frame domain record does not verify: {exc}"
+        ) from exc
+    return frame
+
+
+def _exact_count_proof(
+    root: Any, analysis_zarr: Path, *, frame: Any, video: dict[str, Any], total_frames: int
+) -> None:
+    """Refuse unless the selected detection run proves the full decode is that domain."""
+
+    missing = f"{analysis_zarr} has no exact-count proof of its frame domain"
+    runs = root.get("detect_runs")
+    selected = resolve_latest_complete_run_name(runs) if runs is not None else None
+    if selected is None:
+        raise ValueError(f"{missing}: detect_runs selects no complete detection run.")
+    attrs = dict(runs[selected].attrs)
+    evidence = attrs.get("source_evidence")
+    if (
+        DETECTION_ACQUISITION_MAPPING_ATTR not in attrs
+        and isinstance(evidence, dict)
+        and evidence.get("schema_id") == CANONICAL_DETECTION_LEGACY_SOURCE_SCHEMA_ID
+    ):
+        # A canonical successor carries its legacy source run's proof by reference.
+        selected = str(evidence.get("source_run_id") or "")
+        if selected not in runs:
+            raise ValueError(f"{missing}: the selected run's source run {selected!r} is absent.")
+        attrs = dict(runs[selected].attrs)
+    where = f"detect_runs/{selected}"
+    if str(attrs.get(RUN_COMPLETION_STATUS_ATTR) or "").lower() != RUN_STATUS_COMPLETE:
+        raise ValueError(f"{missing}: {where} is not complete.")
+    if DETECTION_ACQUISITION_MAPPING_ATTR not in attrs:
+        raise ValueError(f"{missing}: {where} has no {DETECTION_ACQUISITION_MAPPING_ATTR}.")
+    try:
+        mapping = bind_persisted_coordinate_record(
+            runs[selected], attr_name=DETECTION_ACQUISITION_MAPPING_ATTR
+        ).record
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{missing}: {where} {DETECTION_ACQUISITION_MAPPING_ATTR} does not verify: {exc}") from exc
+    proof = attrs.get("decode_domain_proof")
+    if proof not in SUPPORTED_DETECTION_DECODE_DOMAIN_PROOFS:
+        raise ValueError(
+            f"{analysis_zarr}: {where} decode_domain_proof is {proof!r}, not an exact-count "
+            f"proof ({', '.join(sorted(SUPPORTED_DETECTION_DECODE_DOMAIN_PROOFS))})."
+        )
+    timing = attrs.get("timing_summary")
+    processed = timing.get("frames_processed") if isinstance(timing, dict) else None
+    if processed != total_frames:
+        raise ValueError(
+            f"{analysis_zarr}: {where} decoded {processed} frames, but "
+            f"source_video_metadata.total_frames is {total_frames}."
+        )
+    expected = {
+        "schema_id": DETECTION_ACQUISITION_MAPPING_SCHEMA_ID,
+        "schema_version": DETECTION_ACQUISITION_MAPPING_SCHEMA_VERSION,
+        "operation": DECODE_IDENTITY_OPERATION,
+        "direction": DECODE_IDENTITY_DIRECTION,
+        "proof": DECODE_IDENTITY_PROOF,
+        "source_total_frames": total_frames,
+        "acquisition_camera_frame": {
+            "record_ref": frame.record_ref,
+            "record_sha256": frame.record_sha256,
+        },
+        "source_video_locator": video.get("locator"),
+        "source_video_fingerprint": video.get("file_fingerprint"),
+    }
+    for name, value in expected.items():
+        if mapping.get(name) != value:
+            raise ValueError(
+                f"{analysis_zarr}: {where} {DETECTION_ACQUISITION_MAPPING_ATTR}.{name} is "
+                f"{mapping.get(name)!r}, expected {value!r}."
+            )
+
+
 def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
     """What the recording's own Zarr says about one camera stream. Reads only."""
 
@@ -203,6 +363,13 @@ def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
         crop = _one_member(ledger.attrs.get("source_media_members"), what="The crop video")
     else:
         crop = _single_video_crop_member(ledger, publication, recording_dir)
+        frame = _declared_frame_domain(
+            root, analysis_zarr, camera_id=camera_id,
+            total_frames=int(video["total_frames"]), ledger_rows=int(crop["frame_count"]),
+        )
+        _exact_count_proof(
+            root, analysis_zarr, frame=frame, video=video, total_frames=int(video["total_frames"])
+        )
     if int(crop.get("frame_count", -1)) != int(video["total_frames"]):
         raise ValueError("The crop video and the full-frame video disagree on the frame count.")
     crop_video = _existing_file(Path(crop["crop_video"]["resolved_path"]), what="Crop video")

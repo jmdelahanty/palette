@@ -109,10 +109,30 @@ and refuses anything else; it reports the one it found as `video_layout`:
 
 In both, the chain takes frame `i` of the full video to be acquisition frame
 `i` (`recording_frame_id - 1`): the base's `original_frame_indices` are joined
-to the crop metadata on it, and swim-bout runs count frames the same way. For
-a single-video recording that is its acquisition frame domain
-`external_video_sequential_frame_index_v1`; sealing does not check it. The
+to the crop metadata on it, and swim-bout runs count frames the same way. The
 crop summary is `<crop video stem>_summary.json` beside the crop video.
+
+A `single_video` recording is sealed only when its analysis Zarr declares that
+numbering and proves it; each refusal names what is missing or differs:
+
+- The acquisition frame domain,
+  `analysis/acquisition_camera_frames/<camera>@acquisition_camera_frame`
+  (digest and live source metadata verified by
+  `load_persisted_acquisition_camera_authority`), is
+  `external_video_sequential_frame_index_v1` from frame 0, and its
+  `frame_count`, `source_total_frames` and last frame + 1 all equal
+  `source_video_metadata.total_frames` and the crop ledger's row count.
+- The detection run `detect_runs` selects (`latest`/`latest_complete`) or,
+  for a canonical successor, the legacy run its `source_evidence` names, is
+  complete and carries a digest-verified `detection_acquisition_frame_mapping`:
+  operation `full_untrimmed_video_decode_identity_to_acquisition_v1`, bound to
+  that frame-domain record and to this video's locator and fingerprint, with
+  `source_total_frames` equal to the video's frame count. Its
+  `decode_domain_proof` is an exact-count proof (for these recordings
+  `pynvvc_exact_count_and_eof_probe_v1`) and `timing_summary.frames_processed`
+  equals the frame count.
+
+The clipped-collection layout is sealed without this check.
 
 Operator steps, all on the workstation:
 
