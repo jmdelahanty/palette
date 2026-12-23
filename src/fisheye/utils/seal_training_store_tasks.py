@@ -14,6 +14,26 @@ run from ``--run-tag``. The store is always
 ``<recording>/zarr/<recording name>_training.zarr``: one store per recording,
 beside the recording.
 
+Two layouts of the analysis Zarr are recognised, and anything else is refused:
+
+- ``clipped_video_collection`` (unified recordings, 2026-11-05 onward):
+  ``source_video_metadata.collection`` lists the full video, and the crop
+  ledger's ``source_media_members`` the crop video and its metadata. Each must
+  be exactly one file.
+- ``single_video`` (earlier recordings, for example 2026-08): no collection;
+  ``source_video_metadata`` is ``palette.source_video_metadata.v2`` with
+  layout ``single_video`` and a recording-relative locator, resolved by
+  ``fisheye.shared.source_video_metadata``; the current crop ledger is a
+  ``single_video_v1`` ledger, with no member table, naming its crop video and
+  metadata inside the recording. Its row count is the crop video's frame
+  count.
+
+In both, the chain takes frame ``i`` of the full video to be acquisition frame
+``i`` (``recording_frame_id - 1``), the numbering of the crop metadata and the
+swim-bout runs. For a single-video recording that is its acquisition frame
+domain ``external_video_sequential_frame_index_v1``; this command does not
+check it.
+
 Frames chosen some other way are given with ``--frame-list`` (repeatable), for
 one stream at a time. The lists are ``palette.sampled_training_frame_list``
 documents of that camera's video. The store's frames are every frame named by
@@ -42,12 +62,19 @@ from typing import Any, Optional, Sequence
 from fisheye.flow.chain import seal_task
 from fisheye.shared.acquisition_crop_stream_ledger import (
     ACQUISITION_CROP_LEDGER_RUNS_GROUP,
+    ACQUISITION_CROP_SOURCE_PROFILE_SINGLE,
     validate_current_acquisition_crop_stream_ledger,
 )
 from fisheye.shared.sampled_training_frame_list import (
     read_sampled_training_frame_list_document,
     sampled_training_frame_list_document,
     validate_sampled_training_frame_list,
+)
+from fisheye.shared.source_video_metadata import (
+    SOURCE_VIDEO_LAYOUT_SINGLE,
+    SOURCE_VIDEO_LOCATOR_RECORDING_RELATIVE,
+    SOURCE_VIDEO_METADATA_SCHEMA_ID,
+    resolve_source_video,
 )
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.training.motion_weighted_frame_selection import (
@@ -65,6 +92,8 @@ CROP_STREAM_PATH = "analysis/acquisition_video_streams/streams/crop"
 SUPPLIED_FRAME_LISTS_METHOD_ID = "palette.supplied_frame_lists"
 SUPPLIED_FRAME_LISTS_METHOD_VERSION = 1
 _RUN_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]{0,47}")
+VIDEO_LAYOUT_COLLECTION = "clipped_video_collection"
+VIDEO_LAYOUT_SINGLE = "single_video"
 
 
 def _one_member(members: Any, *, what: str) -> dict[str, Any]:
@@ -83,6 +112,62 @@ def _existing_file(path: Path, *, what: str) -> Path:
     return path
 
 
+def is_single_video_layout(video: Any) -> bool:
+    """True when ``source_video_metadata`` is the earlier single-video layout.
+
+    The stated criteria: no ``collection``; schema
+    ``palette.source_video_metadata.v2``; layout ``single_video``; and a
+    recording-relative locator. The crop ledger is checked separately.
+    """
+
+    if not isinstance(video, dict) or "collection" in video:
+        return False
+    locator = video.get("locator")
+    return (
+        video.get("schema_id") == SOURCE_VIDEO_METADATA_SCHEMA_ID
+        and video.get("layout") == SOURCE_VIDEO_LAYOUT_SINGLE
+        and isinstance(locator, dict)
+        and locator.get("kind") == SOURCE_VIDEO_LOCATOR_RECORDING_RELATIVE
+    )
+
+
+def _inside(path: Any, recording_dir: Path, *, what: str) -> str:
+    text = str(path or "")
+    if not text or not Path(text).is_absolute():
+        raise ValueError(f"The crop ledger names no absolute {what} path.")
+    if not Path(text).resolve().is_relative_to(recording_dir.resolve()):
+        raise ValueError(f"The crop ledger's {what} is outside the recording: {text}")
+    return text
+
+
+def _single_video_crop_member(
+    ledger: Any, publication: Any, recording_dir: Path
+) -> dict[str, Any]:
+    """The crop video of a single-video recording, in a collection member's shape."""
+
+    if publication.source_profile != ACQUISITION_CROP_SOURCE_PROFILE_SINGLE:
+        raise ValueError(
+            "The recording's full video is a single file, but its crop ledger is a "
+            f"{publication.source_profile!r} ledger, not {ACQUISITION_CROP_SOURCE_PROFILE_SINGLE!r}."
+        )
+    attrs = dict(ledger.attrs)
+    if "source_media_members" in attrs:
+        raise ValueError(
+            "The single-video crop ledger also lists video members; refusing to choose."
+        )
+    return {
+        # The ledger has one row per crop-video frame (its publisher checks
+        # the rows against the stream's frame count).
+        "frame_count": int(publication.row_count),
+        "crop_video": {
+            "resolved_path": _inside(attrs.get("source_video_path"), recording_dir, what="crop video"),
+        },
+        "crop_metadata_path": _inside(
+            attrs.get("source_metadata_path"), recording_dir, what="crop metadata"
+        ),
+    }
+
+
 def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
     """What the recording's own Zarr says about one camera stream. Reads only."""
 
@@ -95,12 +180,29 @@ def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
     if analysis_zarr.resolve().parent != (recording_dir / "zarr").resolve():
         raise ValueError(f"{analysis_zarr} is not in its recording's zarr folder.")
     video = attrs.get("source_video_metadata")
-    if not isinstance(video, dict) or not isinstance(video.get("collection"), dict):
-        raise ValueError(f"{analysis_zarr} records no full-frame video collection.")
-    full = _one_member(video["collection"].get("members"), what="The full-frame video")
+    if isinstance(video, dict) and isinstance(video.get("collection"), dict):
+        layout = VIDEO_LAYOUT_COLLECTION
+        full = _one_member(video["collection"].get("members"), what="The full-frame video")
+    elif is_single_video_layout(video):
+        layout = VIDEO_LAYOUT_SINGLE
+        if str(video.get("camera_id") or camera_id) != camera_id:
+            raise ValueError(f"{analysis_zarr}: its video metadata names another camera.")
+        # The owning resolver refuses a locator that leaves the recording and
+        # compatibility path attrs that name another file.
+        resolve_source_video(root, zarr_path=analysis_zarr)
+        full = {"relative_path": video["locator"]["relative_path"]}
+    else:
+        raise ValueError(
+            f"{analysis_zarr} records no full-frame video collection, and is not a "
+            f"{SOURCE_VIDEO_LAYOUT_SINGLE} recording ({SOURCE_VIDEO_METADATA_SCHEMA_ID} "
+            "with a recording-relative locator)."
+        )
     publication = validate_current_acquisition_crop_stream_ledger(root)
     ledger = root[CROP_STREAM_PATH][ACQUISITION_CROP_LEDGER_RUNS_GROUP][publication.run_name]
-    crop = _one_member(ledger.attrs.get("source_media_members"), what="The crop video")
+    if layout == VIDEO_LAYOUT_COLLECTION:
+        crop = _one_member(ledger.attrs.get("source_media_members"), what="The crop video")
+    else:
+        crop = _single_video_crop_member(ledger, publication, recording_dir)
     if int(crop.get("frame_count", -1)) != int(video["total_frames"]):
         raise ValueError("The crop video and the full-frame video disagree on the frame count.")
     crop_video = _existing_file(Path(crop["crop_video"]["resolved_path"]), what="Crop video")
@@ -117,6 +219,7 @@ def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
             crop_video.with_name(f"{crop_video.stem}_summary.json"), what="Crop video summary"
         ),
         "ledger_record_sha256": publication.record_sha256,
+        "video_layout": layout,
     }
 
 
@@ -262,6 +365,7 @@ def seal_stream(
         "task_sha256": task["task_sha256"],
         "training_zarr": str(store),
         "frames": len(document["source_frame_indices"]),
+        "video_layout": facts["video_layout"],
     }
     if frame_lists is not None:
         result["supplied_frame_lists"] = len(frame_lists)

@@ -76,8 +76,8 @@ second observation may need to be added.
 
 ### Building a recording's training store on the cluster
 
-For a unified recording (one video per camera), the whole store is built by
-one chain on the Snakemake runner, `training_store`
+For a recording with one video per camera (in either layout below), the
+whole store is built by one chain on the Snakemake runner, `training_store`
 (`workflows/chains/training_store.json`). There is one store per recording,
 `<recording>/zarr/<recording>_training.zarr`, and every step writes into it:
 
@@ -92,6 +92,27 @@ one chain on the Snakemake runner, `training_store`
 `publish_crops` is gated on the accepted review. The runner never waits on a
 person: a recording whose review is not accepted is listed as awaiting review
 and picked up by a later run.
+
+The sealing command recognises two layouts of the recording's analysis Zarr
+and refuses anything else; it reports the one it found as `video_layout`:
+
+- `clipped_video_collection`, unified recordings (2026-11-05 onward): the full
+  video is the one member of `source_video_metadata.collection`, and the crop
+  video and metadata are the one member of the crop ledger's
+  `source_media_members`.
+- `single_video`, earlier recordings such as the 2026-08 goodbatbadbat ones:
+  `source_video_metadata` is `palette.source_video_metadata.v2` with layout
+  `single_video`, a recording-relative locator (resolved by
+  `fisheye.shared.source_video_metadata`) and no collection. The crop ledger is
+  a `single_video_v1` ledger naming its crop video and metadata inside the
+  recording, and its row count must equal the video's frame count.
+
+In both, the chain takes frame `i` of the full video to be acquisition frame
+`i` (`recording_frame_id - 1`): the base's `original_frame_indices` are joined
+to the crop metadata on it, and swim-bout runs count frames the same way. For
+a single-video recording that is its acquisition frame domain
+`external_video_sequential_frame_index_v1`; sealing does not check it. The
+crop summary is `<crop video stem>_summary.json` beside the crop video.
 
 Operator steps, all on the workstation:
 
