@@ -62,7 +62,9 @@ from fisheye.shared.zarr_run_completion import is_run_complete, require_runs_par
 from fisheye.training.mask_tail_keypoints import (
     LEGACY_SCHEMA_NAME,
     SCHEMA_NAME,
+    RASTER_INDEX_POINTS,
     recipe_for_schema,
+    recipe_point_convention,
     recipe_with_visible_endpoint,
     registered_recipe,
     derive_tail_seed,
@@ -254,14 +256,20 @@ def _capture(
     _, schema = _schema_to_attr_payload(schema_name)
     if list(pose.attrs["keypoint_labels"]) != schema["keypoint_labels"]:
         raise ValueError("Unsupported tail landmark schema")
-    recipe = dict(recipe_for_schema(schema_name))
+    existing_recipe = pose.attrs.get("derivation_recipe")
+    # A successor keeps its source's pixel convention: no version mixes
+    # conventions among its mask-derived points, and a source recorded under
+    # a historical recipe is refreshed exactly as before.
+    point_convention = recipe_point_convention(existing_recipe)
+    recipe = dict(recipe_for_schema(schema_name, point_convention=point_convention))
     if pose.attrs["schema_id"] == NATIVE_REVIEW_SCHEMA:
         recipe.update(
             existing_keypoint_policy="preserve_head_snout_fins_by_name_v1",
             tail_policy="derive_all_11_stations_from_mask",
         )
-    existing_recipe = pose.attrs.get("derivation_recipe")
-    variant_recipe = recipe_with_visible_endpoint(schema_name)
+    variant_recipe = recipe_with_visible_endpoint(
+        schema_name, point_convention=point_convention
+    )
     if pose.attrs["schema_id"] == NATIVE_REVIEW_SCHEMA:
         variant_recipe.update(
             existing_keypoint_policy="preserve_head_snout_fins_by_name_v1",
@@ -270,6 +278,7 @@ def _capture(
     upgraded_recipe = registered_recipe(
         schema_name, method=HEAD_ANCHORED_CENTERLINE_METHOD,
         visible_endpoint=bool("crop_border_policy" in (existing_recipe or {})),
+        point_convention=point_convention,
     ) if schema_name == SCHEMA_NAME else None
     if upgraded_recipe is not None and pose.attrs["schema_id"] == NATIVE_REVIEW_SCHEMA:
         upgraded_recipe.update(
@@ -382,6 +391,7 @@ def _capture(
         legacy_now = derive_tail_seed(
             masks, labels, points[:, :3], schema_name=schema_name,
             accepted_crop_border_rows=accepted_rows if accepted else None,
+            point_convention=point_convention,
         )
         row_method_codes = np.zeros(n, dtype=np.uint8)
         for row in selected_rows:
@@ -465,7 +475,8 @@ def _capture(
     )
     if fallback:
         row_method_codes = _fallback_method_codes(
-            masks, labels, points, schema_name=schema_name, accepted=accepted
+            masks, labels, points, schema_name=schema_name, accepted=accepted,
+            point_convention=point_convention,
         )
         proof["tail_method_selection"] = {
             "policy": TAIL_METHOD_SELECTION_POLICY,
@@ -517,7 +528,9 @@ def _capture(
     )
 
 
-def _fallback_method_codes(masks, labels, points, *, schema_name, accepted):
+def _fallback_method_codes(
+    masks, labels, points, *, schema_name, accepted, point_convention=RASTER_INDEX_POINTS
+):
     """Per-row tail method under legacy-first, head-anchored fallback.
 
     ``1`` only where legacy fails with a ``FALLBACK_FAILURE_REASONS`` reason
@@ -529,7 +542,10 @@ def _fallback_method_codes(masks, labels, points, *, schema_name, accepted):
     for key in accepted:
         accepted_rows[int(key)] = True
     border = {"accepted_crop_border_rows": accepted_rows} if accepted else {}
-    legacy = derive_tail_seed(masks, labels, points[:, :3], schema_name=schema_name, **border)
+    legacy = derive_tail_seed(
+        masks, labels, points[:, :3], schema_name=schema_name,
+        point_convention=point_convention, **border,
+    )
     reasons = [str(value) for value in legacy["tail_failure_reason"]]
     valid = np.asarray(legacy["tail_valid"], dtype=bool)
     candidates = np.flatnonzero(
@@ -540,6 +556,7 @@ def _fallback_method_codes(masks, labels, points, *, schema_name, accepted):
         retry = derive_tail_seed(
             masks[candidates], labels, points[candidates][:, :3],
             schema_name=schema_name, method=HEAD_ANCHORED_CENTERLINE_METHOD,
+            point_convention=point_convention,
             **({"accepted_crop_border_rows": accepted_rows[candidates]} if accepted else {}),
         )
         codes[candidates[np.asarray(retry["tail_valid"], dtype=bool)]] = 1
@@ -856,6 +873,11 @@ def regenerate_training_tail_version(
             root[f"refined_keypoints_runs/{pose_name}"].attrs["schema_id"]
             == NATIVE_REVIEW_SCHEMA
         )
+        # The successor keeps the source version's pixel convention (the
+        # proof binds the source's contract digest, which covers its recipe).
+        point_convention = recipe_point_convention(
+            root[f"refined_keypoints_runs/{pose_name}"].attrs.get("derivation_recipe")
+        )
         paths = run_paths(version, native=native, reference_crop=reference_crop)
         crop_name = proof["source_crop_run"].split("/")[-1]
         reused = _reuse_completed(archive, paths, binding)
@@ -914,6 +936,7 @@ def regenerate_training_tail_version(
                     derivation_method=derivation_method,
                     row_method_codes=row_method_codes,
                     reference_crop_run=crop_name if reference_crop else None,
+                    point_convention=point_convention,
                 )
                 _carry_labels(
                     local,
