@@ -86,6 +86,9 @@ def world(tmp_path, monkeypatch):
     python.write_text("#!/bin/sh\n")
     python.chmod(0o755)
     (tmp_path / "env" / "IDENTITY.json").write_text(IDENTITY)
+    (tmp_path / "home" / ".config" / "csub").mkdir(parents=True)
+    (tmp_path / "home" / ".config" / "csub" / "client.toml").write_text('ssh_host = "login1"\n')
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     state = {"commit": COMMIT, "dirty": ""}
 
     def git(checkout, *args):
@@ -176,6 +179,7 @@ def test_csub_settings_parse_and_convert_the_shared_resources(tmp_path, settings
     ({"mounts": [{"path": "/a:b", "mode": "ro"}]}, "must not contain ':' or ','"),
     ({"mounts": [{"path": "/a/../b", "mode": "ro"}]}, "plain absolute path"),
     ({"status_min_interval_s": 10}, "must be an integer >= 30"),
+    ({"settle_after_s": 60}, "must be an integer >= 300"),
     ({"env_identity_sha256": "0" * 63}, "64 lowercase hex"),
     ({"extra": 1}, "unknown keys"),
 ])
@@ -260,7 +264,20 @@ def test_submit_sends_a_structured_request_and_records_what_was_asked(tmp_path, 
     assert csub["mounts"][0] == {"path": str(tmp_path / "flow"), "mode": "rw"}
     assert csub["resolved"]["queue"] == "gpu_l4" and csub["resolved"]["slots"] == 4
     assert csub["resolved"]["sandbox"] == "bwrap"
+    assert csub["client_config_sha256"] == hashlib.sha256(b'ssh_host = "login1"\n').hexdigest()
     assert "bsub" not in record
+
+
+def test_the_end_of_a_long_job_name_is_what_csub_gets(tmp_path, settings):
+    # The broker cuts a name to 64 characters from the left: the recording and step would go.
+    name = "palette_flow_training_store_nov_20261220_v1_2026_11_05_17_58_18_Cam2010094_crops"
+    sent = csub_backend.csub_job_name(name)
+    assert sent == name[-64:] and sent.endswith("_2026_11_05_17_58_18_Cam2010094_crops")
+    assert len(name) > 64 and len(sent) == 64
+    assert csub_backend.csub_job_name("palette_flow_toy") == "palette_flow_toy"
+    argv = csub_backend.submit_argv(attempt_dir=tmp_path / "flow" / "a", job_name=name,
+                                    script=tmp_path / "flow" / "a" / "job.sh", settings=settings)
+    assert argv[argv.index("--name") + 1] == sent
 
 
 def test_the_client_runs_from_the_pinned_checkout_with_our_mounts_and_session(
@@ -422,9 +439,26 @@ def test_a_job_the_broker_refused_was_not_submitted_and_the_next_attempt_may_sta
     assert len(served) == 1  # one look while the new job had no evidence yet
 
 
+def test_a_full_session_does_not_use_up_an_attempt(tmp_path, settings):
+    clock = Clock()
+    step = tmp_path / "flow" / "step"
+    runner, calls = _client([
+        _completed(returncode=3, stderr="csub: policy_violation: session already has 100 "
+                                        "pending jobs (limit 100); wait for some to start"),
+        _completed(stdout=_answer("4243")),
+    ])
+    cache, _ = _status(tmp_path, clock, settings, [_listing()])
+    with pytest.raises(RuntimeError, match="no room for another pending job"):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    assert not (step / "attempt-1").exists()
+    result = _attempt(tmp_path, settings, runner, cache, clock, _finish(step / "attempt-1", clock))
+    assert result.exit_code == 0 and result.attempt_dir == step / "attempt-1"
+
+
 @pytest.mark.parametrize("response, why", [
     (_completed(returncode=4, stderr="csub: transport_error: ssh died"), "csub exit 4 with no job id"),
     (_completed(returncode=5, stderr="csub: lsf_error: bsub timed out"), "csub exit 5 with no job id"),
+    (_completed(returncode=8, stderr="csub: internal_error: finalize"), "csub exit 8 with no job id"),
     (_completed(returncode=0, stdout="not json"), "csub exit 0 with no job id"),
     (subprocess.TimeoutExpired(["csub"], 300), "no answer within 300s"),
 ])
@@ -441,6 +475,7 @@ def test_an_unknown_outcome_is_recorded_and_nothing_is_resubmitted_until_settled
     unknown = json.loads((step / "attempt-1" / SUBMISSION_UNKNOWN_FILE).read_text())
     assert unknown["why"] == why and unknown["session"] == "palette-toy"
     assert unknown["job_name"] == "palette_flow_toy" and unknown["argv"] == ["-m", "toy"]
+    assert unknown["returned_at"] == unknown["attempted_at"] == 1_000_000.0
     assert submission_unresolved(step / "attempt-1") and not attachable(step / "attempt-1")
     assert "outcome is unknown" in unfinished_reason(step / "attempt-1")
 
@@ -459,10 +494,31 @@ def test_a_listing_taken_too_soon_does_not_settle_an_unknown_submission(tmp_path
     cache, _ = _status(tmp_path, clock, settings, [_listing()])
     with pytest.raises(RuntimeError, match="outcome is unknown"):
         _attempt(tmp_path, settings, runner, cache, clock)
-    clock.sleep(30)  # the broker may not have written the job's record yet
-    with pytest.raises(RuntimeError, match="still unknown"):
-        _attempt(tmp_path, settings, runner, cache, clock)
+    # The broker may still be running bjobs and then bsub, 120 s each, after our call died.
+    for _ in range(4):
+        clock.sleep(60)
+        with pytest.raises(RuntimeError, match="still unknown"):
+            _attempt(tmp_path, settings, runner, cache, clock)
     assert len(calls) == 1 and submission_unresolved(step / "attempt-1")
+
+
+def test_settling_counts_from_when_the_client_call_returned(tmp_path, settings):
+    clock = Clock()
+    step = tmp_path / "flow" / "step"
+
+    def slow(argv, cwd=None):
+        clock.sleep(300)  # the call hung for five minutes before it failed
+        return _completed(returncode=4, stderr="ssh died")
+
+    cache, _ = _status(tmp_path, clock, settings, [_listing()])
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        _attempt(tmp_path, settings, slow, cache, clock)
+    unknown = json.loads((step / "attempt-1" / SUBMISSION_UNKNOWN_FILE).read_text())
+    assert unknown["returned_at"] - unknown["attempted_at"] == 300
+    clock.sleep(200)  # 500 s after the attempt, but only 200 s after the call returned
+    with pytest.raises(RuntimeError, match="still unknown"):
+        _attempt(tmp_path, settings, slow, cache, clock)
+    assert submission_unresolved(step / "attempt-1")
 
 
 def test_an_unknown_submission_that_did_reach_lsf_is_adopted_not_resubmitted(tmp_path, settings):
@@ -475,15 +531,78 @@ def test_an_unknown_submission_that_did_reach_lsf_is_adopted_not_resubmitted(tmp
                  ("4242", "RUN", str(attempt), "palette_flow_toy"))])
     with pytest.raises(RuntimeError, match="outcome is unknown"):
         _attempt(tmp_path, settings, runner, cache, clock)
-    clock.sleep(120)
+    clock.sleep(600)
 
     result = _attempt(tmp_path, settings, runner, cache, clock, _finish(attempt, clock))
     assert result.exit_code == 0 and result.job_id == "4242" and result.attempt_dir == attempt
     assert len(calls) == 1  # one submission in all
     record = json.loads((attempt / "submission.json").read_text())
     assert record["csub"]["adopted"] is True and record["argv"] == ["-m", "toy"]
+    assert record["adopted_from"] == {"listing_fetched_at": clock() - 60}
     assert record["lsf_out"] == str(tmp_path / "broker" / "jobs" / "4242" / "lsf.out")
     assert not submission_unresolved(attempt)
+
+
+def test_the_broker_records_the_resolved_folder_and_that_still_matches(tmp_path, settings):
+    clock = Clock()
+    real = tmp_path / "flow" / "real-step"
+    real.mkdir()
+    (tmp_path / "flow" / "step").symlink_to(real)
+    attempt = tmp_path / "flow" / "step" / "attempt-1"
+    runner, calls = _client([_completed(returncode=4)])
+    cache, _ = _status(tmp_path, clock, settings, [
+        _listing(("4242", "RUN", str(real / "attempt-1"), "csub-palette_flow_toy"))])
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    clock.sleep(600)
+    result = _attempt(tmp_path, settings, runner, cache, clock, _finish(attempt, clock))
+    assert result.job_id == "4242" and len(calls) == 1
+
+
+def test_a_job_that_started_is_adopted_from_its_own_folder_when_nobody_remembers_it(
+    tmp_path, settings
+):
+    # bsub accepted the job, but the broker reported an error and kept no record. The
+    # status call is failing too, so nothing but the job's own folder names it.
+    clock = Clock()
+    step = tmp_path / "flow" / "step"
+    attempt = step / "attempt-1"
+    runner, calls = _client([_completed(returncode=5, stderr="csub: lsf_error: bsub timed out")])
+    cache, served = _status(tmp_path, clock, settings, [_completed(returncode=4)])
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    (attempt / ".csub" / "jobs" / "4242").mkdir(parents=True)  # csub's wrapper, when the job starts
+    (attempt / ".csub" / "home").mkdir()
+    (attempt / "heartbeat").touch()
+    clock.sleep(30)
+
+    result = _attempt(tmp_path, settings, runner, cache, clock, _finish(attempt, clock))
+    assert result.exit_code == 0 and result.job_id == "4242" and result.attempt_dir == attempt
+    assert len(calls) == 1 and served == []  # no second job, and no listing was needed
+    record = json.loads((attempt / "submission.json").read_text())
+    assert record["adopted_from"] == {"job_folder": str(attempt / ".csub" / "jobs" / "4242")}
+    assert not (attempt / SUBMISSION_ABSENT_FILE).exists()
+
+
+@pytest.mark.parametrize("leave, message", [
+    (lambda attempt: (attempt / "heartbeat").touch(), "from a job but no csub job folder"),
+    (lambda attempt: [(attempt / ".csub" / "jobs" / job).mkdir(parents=True) for job in ("7", "8")],
+     "all ran in"),
+])
+def test_a_trace_of_a_job_that_cannot_be_named_is_never_settled_as_absent(
+    tmp_path, settings, leave, message
+):
+    clock = Clock()
+    attempt = tmp_path / "flow" / "step" / "attempt-1"
+    runner, calls = _client([_completed(returncode=4)])
+    cache, _ = _status(tmp_path, clock, settings, [_listing()])
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    leave(attempt)
+    clock.sleep(7200)
+    with pytest.raises(RuntimeError, match=message):
+        _attempt(tmp_path, settings, runner, cache, clock)
+    assert len(calls) == 1 and submission_unresolved(attempt)
 
 
 def test_an_unknown_submission_that_never_reached_lsf_lets_a_new_attempt_start(tmp_path, settings):
@@ -494,7 +613,7 @@ def test_an_unknown_submission_that_never_reached_lsf_lets_a_new_attempt_start(t
         _listing(("4100", "DONE", "/another/cwd", "palette_flow_toy"))])
     with pytest.raises(RuntimeError, match="outcome is unknown"):
         _attempt(tmp_path, settings, runner, cache, clock)
-    clock.sleep(120)
+    clock.sleep(600)
 
     result = _attempt(tmp_path, settings, runner, cache, clock, _finish(step / "attempt-2", clock))
     assert result.exit_code == 0 and result.attempt_dir == step / "attempt-2" and len(calls) == 2
@@ -504,9 +623,11 @@ def test_an_unknown_submission_that_never_reached_lsf_lets_a_new_attempt_start(t
 
 
 @pytest.mark.parametrize("entries, message", [
-    # LSF has a job of this session that the broker has no record of.
-    ([("4242", "RUN", None, "palette_flow_toy")], "with no record that could be this attempt's"),
-    ([("4242", "PEND", None, None)], "with no record that could be this attempt's"),
+    # LSF has a job of this session that the broker has no record of. Its name is
+    # LSF's ("csub-" and the broker's cut of ours), so the name cannot clear it.
+    ([("4242", "RUN", None, "csub-palette_flow_toy")], "with no broker record"),
+    ([("4242", "PEND", None, "csub-something_else")], "with no broker record"),
+    ([("4242", "PEND", None, None)], "with no broker record"),
     ([("4242", "RUN", "ATTEMPT", "a"), ("4243", "RUN", "ATTEMPT", "b")], "all run in"),
 ])
 def test_a_listing_that_cannot_tell_refuses_to_settle(tmp_path, settings, entries, message):
@@ -518,7 +639,7 @@ def test_a_listing_that_cannot_tell_refuses_to_settle(tmp_path, settings, entrie
     cache, _ = _status(tmp_path, clock, settings, [_listing(*entries)])
     with pytest.raises(RuntimeError, match="outcome is unknown"):
         _attempt(tmp_path, settings, runner, cache, clock)
-    clock.sleep(120)
+    clock.sleep(600)
     with pytest.raises(RuntimeError, match=message):
         _attempt(tmp_path, settings, runner, cache, clock)
     assert len(calls) == 1 and submission_unresolved(step / "attempt-1")
@@ -767,7 +888,7 @@ def test_a_chain_settles_an_unknown_submission_before_it_counts_attempts(
     assert run(clock.sleep) == 1 and "still unknown" in capsys.readouterr().err
     row = flow_chain.status_rows(config)[0]
     assert row["state"] == "failed" and "outcome is unknown" in row["detail"]
-    clock.sleep(120)
+    clock.sleep(600)
 
     def finish(seconds):
         clock.sleep(seconds)

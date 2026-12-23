@@ -18,10 +18,14 @@ home directory. This module is the whole of Palette's contact with it:
 
 The csub client is run from a checkout pinned by commit; nothing is installed.
 A csub submission can fail after the broker has already submitted the job (the
-ssh call died, or timed out). Then nobody knows whether a job exists, and
-``submit`` writes ``submission_unknown.json``. No new attempt is submitted
-until a complete session listing settles it: a job whose working directory is
-that attempt folder is adopted, and none means the attempt was never submitted.
+ssh call died, or timed out, or the broker reported an error after ``bsub`` had
+accepted the job). Then nobody knows whether a job exists, and ``submit``
+writes ``submission_unknown.json``. No new attempt is submitted until that is
+settled. A job that started leaves its own folder in the attempt folder and
+is adopted from it. Otherwise a session listing, fetched after the broker can
+no longer be working, decides: a job whose working directory is that attempt
+folder is adopted; none, with no job the broker lacks a record of and no trace
+of a job in the attempt folder, means the attempt was never submitted.
 
 Design: docs/design/2026-10-07-workflow-runner/addendum_2026-12-23_csub_backend.md.
 """
@@ -47,6 +51,7 @@ from fisheye.flow.lsf import (
     BjobsCache,
     ContainerSpec,
     Listing,
+    _revalidate,
     write_json_atomic,
 )
 
@@ -55,11 +60,18 @@ ABSENT_SCHEMA = "palette.flow.csub_submission_absent.v1"
 EXIT_ENV_MISMATCH = 78
 SUBMIT_TIMEOUT_S = 300
 STATUS_TIMEOUT_S = 120
-# A listing settles an unknown submission only if it was fetched this long
-# after the attempt: the broker writes a job's record just after ``bsub``.
-SETTLE_AFTER_S = 60
-# csub client exit codes that mean the broker answered and submitted nothing.
+# csub client exit codes that mean the broker answered and submitted nothing:
+# all three are raised before ``bsub``. Every other failure may have left a job
+# (5, lsf_error, also covers a ``bsub`` that was accepted and then timed out or
+# printed something the broker could not read; 8 a failure after ``bsub``).
 REFUSED_CODES = {2: "invalid request", 3: "policy violation", 7: "broker misconfigured"}
+# The broker's refusal when the session has too many pending jobs: not an
+# error in the request, so it does not use up an attempt.
+PENDING_LIMIT_TEXT = "pending jobs (limit"
+# The broker cuts a job name to this length; the end of ours tells jobs apart.
+MAX_JOB_NAME = 64
+# What a job that started leaves in its attempt folder.
+JOB_TRACES = ("heartbeat", "exit_code", "result.json", ".result.json.tmp", "payload.err")
 # csub states for a job LSF still has. UNKNOWN (LSF forgot it and it recorded no
 # exit code) is left out of the cache, so it is treated as "not listed".
 LISTED_STATES = frozenset({"PEND", "RUN", "SUSP", "DONE", "EXIT"})
@@ -225,11 +237,30 @@ publish_exit "$rc"
 """
 
 
+def csub_job_name(job_name: str) -> str:
+    """The name sent to csub: the end of ours, which names the recording and the step.
+
+    The broker cuts a name to 64 characters from the left, which would keep
+    the shared prefix and lose what tells one job from another.
+    """
+
+    return job_name[-MAX_JOB_NAME:].lstrip("_.-") or "job"
+
+
+def client_config_sha256() -> str | None:
+    """The csub client's own settings (submit host, user, key path), for the record."""
+
+    try:
+        return hashlib.sha256((Path.home() / ".config" / "csub" / "client.toml").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def submit_argv(*, attempt_dir: Path, job_name: str, script: Path, settings: LsfSettings) -> list[str]:
     """The ``csub submit`` arguments for these settings (resources only; no raw bsub flags)."""
 
     assert settings.csub is not None
-    argv = ["submit", "--name", job_name, "--cpus", str(settings.ncores),
+    argv = ["submit", "--name", csub_job_name(job_name), "--cpus", str(settings.ncores),
             "--mem", str(settings.mem_gb * 1024), "--walltime", str(settings.walltime_min),
             # Always: the job script puts its config directories on node scratch.
             "--scratch", "--cwd", str(attempt_dir), "--session", settings.csub.session]
@@ -276,6 +307,8 @@ def submit(
             "schema": UNKNOWN_SCHEMA,
             "job_name": job_name,
             "attempted_at": submitted_at,
+            # The broker may go on working after the call returns; settling counts from here.
+            "returned_at": clock(),
             "session": csub.session,
             "remote_repo": str(remote_repo),
             "argv": list(argv),
@@ -295,6 +328,13 @@ def submit(
     returncode = getattr(completed, "returncode", 1)
     stdout, stderr = getattr(completed, "stdout", ""), getattr(completed, "stderr", "")
     if returncode in REFUSED_CODES:
+        if returncode == 3 and PENDING_LIMIT_TEXT in str(stderr):
+            # Nothing was submitted and nothing is wrong with the request: the
+            # attempt is taken back, so waiting for room does not use one up.
+            script.unlink()
+            attempt_dir.rmdir()
+            raise RuntimeError(f"csub session {csub.session} has no room for another pending "
+                               f"job; try again later: {_tail(stderr)}")
         raise RuntimeError(f"csub refused the job ({REFUSED_CODES[returncode]}): {_tail(stderr)}")
     try:
         answer = json.loads(stdout)
@@ -336,6 +376,7 @@ def _record(
             "python": str(csub.python),
             "env_identity": str(csub.env_identity),
             "env_identity_sha256": csub.env_identity_sha256,
+            "client_config_sha256": client_config_sha256(),
             "broker_job_dir": str(broker_job_dir),
             # What the broker resolved the request to (None for an adopted job).
             "resolved": resolved,
@@ -353,8 +394,11 @@ def _record(
 def interpret_status(completed: Any) -> Listing:
     """``csub --json status`` for the session, as a cache listing.
 
-    The broker answers with every job of the session or with an error, so a
-    listing is complete whenever it parses.
+    The broker answers with the session's jobs or with an error, so an answer
+    that parses is treated as complete. It can still be wrong about one job:
+    the broker skips a ``bjobs`` row it cannot read, and a job with a record
+    then shows as UNKNOWN. That is why an unlisted job is lost only after two
+    listings.
     """
 
     if getattr(completed, "returncode", 1) != 0:
@@ -365,7 +409,6 @@ def interpret_status(completed: Any) -> Listing:
         return Listing(ok=False, complete=False, jobs={}, error=f"unreadable csub status: {exc}")
     jobs: dict[str, str] = {}
     cwds: dict[str, str | None] = {}
-    names: dict[str, str | None] = {}
     if not isinstance(entries, list):
         return Listing(ok=False, complete=False, jobs={}, error="csub status is not a list")
     for entry in entries:
@@ -376,9 +419,7 @@ def interpret_status(completed: Any) -> Listing:
         if state in LISTED_STATES:
             jobs[job_id] = state
         cwds[job_id] = entry.get("cwd") if isinstance(entry.get("cwd"), str) else None
-        names[job_id] = entry.get("name") if isinstance(entry.get("name"), str) else None
-    return Listing(ok=True, complete=True, jobs=jobs, error=None,
-                   extra={"cwds": cwds, "names": names})
+    return Listing(ok=True, complete=True, jobs=jobs, error=None, extra={"cwds": cwds})
 
 
 def status_cache(
@@ -395,21 +436,39 @@ def status_cache(
 
     return BjobsCache(state_dir, min_interval_s=csub.status_min_interval_s, query=query,
                       clock=clock, name=f"csub_{csub.session}", interpret=interpret_status,
-                      carry=("cwds", "names"))
+                      carry=("cwds",))
 
 
 # --------------------------------------------------------------------------
 # A submission whose outcome is unknown.
 
 
+def job_folders(attempt_dir: Path) -> list[str]:
+    """The ids of the csub jobs that started in this attempt folder.
+
+    csub's wrapper makes ``<cwd>/.csub/jobs/<job id>/`` when a job starts, so
+    this is proof of a job that needs neither the broker nor LSF to remember it.
+    """
+
+    jobs_dir = attempt_dir / ".csub" / "jobs"
+    _revalidate(attempt_dir)
+    _revalidate(jobs_dir)
+    try:
+        return sorted(entry.name for entry in jobs_dir.iterdir()
+                      if entry.is_dir() and entry.name.isdigit())
+    except OSError:
+        return []
+
+
 def settle_unknown(
     attempt_dir: Path, *, settings: LsfSettings, cache: BjobsCache, clock: Clock = time.time,
 ) -> None:
-    """Adopt the job that has this attempt folder as its working directory, or record none.
+    """Adopt the job that ran or runs in this attempt folder, or record that there is none.
 
-    Raises ``RuntimeError`` while a complete listing, fetched long enough
-    after the attempt, is not available, and when the listing has a job that
-    cannot be told apart from this attempt's.
+    Raises ``RuntimeError`` while that cannot be told. "None" needs all of: a
+    complete session listing fetched after the broker can no longer be
+    working, in which no job has this folder as its working directory and
+    every job has a broker record; and no trace of a job in the folder.
     """
 
     csub = settings.csub
@@ -419,31 +478,8 @@ def settle_unknown(
             f"{attempt_dir} has a csub submission of unknown outcome in session "
             f"{unknown.get('session')!r}; these settings cannot settle it, so nothing is submitted")
     attempted_at = float(unknown["attempted_at"])
-    snapshot = cache.get() or {}
-    jobs_at = snapshot.get("jobs_fetched_at")
-    if (
-        snapshot.get("jobs_complete") is not True
-        or not isinstance(jobs_at, (int, float))
-        or jobs_at - attempted_at < SETTLE_AFTER_S
-    ):
-        raise RuntimeError(
-            f"csub submission outcome of {attempt_dir} is still unknown (no complete session "
-            f"listing from at least {SETTLE_AFTER_S}s after it: {snapshot.get('error')}); "
-            "nothing is submitted")
-    cwds = snapshot.get("cwds") or {}
-    names = snapshot.get("names") or {}
-    # A job LSF has but the broker has no record of carries no working directory.
-    strays = sorted(job_id for job_id, cwd in cwds.items()
-                    if cwd is None and names.get(job_id) in (None, unknown.get("job_name")))
-    if strays:
-        raise RuntimeError(
-            f"csub session {csub.session} lists job(s) {strays} with no record that could be "
-            f"this attempt's; nothing is submitted until an operator looks: {attempt_dir}")
-    matches = sorted(job_id for job_id, cwd in cwds.items() if cwd == str(attempt_dir))
-    if len(matches) > 1:
-        raise RuntimeError(f"csub jobs {matches} all run in {attempt_dir}; nothing is submitted")
-    if matches:
-        job_id = matches[0]
+
+    def adopt(job_id: str, source: dict[str, Any]) -> None:
         write_json_atomic(attempt_dir / "submission.json",
                           _record(attempt_dir=attempt_dir, job_id=job_id,
                                   job_name=str(unknown.get("job_name")),
@@ -452,9 +488,53 @@ def settle_unknown(
                                   argv=list(unknown.get("argv") or []),
                                   command=unknown.get("command"), csub=csub, answer=None,
                                   adopted=True)
-                          | {"adopted_from": {"listing_fetched_at": jobs_at}})
+                          | {"adopted_from": source})
         print(f"adopted csub job {job_id} for {attempt_dir}", file=sys.stderr)
+
+    # A job that started is adopted from its own folder, whatever anyone remembers.
+    started = job_folders(attempt_dir)
+    if len(started) > 1:
+        raise RuntimeError(f"csub jobs {started} all ran in {attempt_dir}; nothing is submitted")
+    if started:
+        adopt(started[0], {"job_folder": str(attempt_dir / ".csub" / "jobs" / started[0])})
         return
+    traces = [name for name in JOB_TRACES if (attempt_dir / name).exists()]
+    if traces:
+        raise RuntimeError(
+            f"{attempt_dir} has {traces} from a job but no csub job folder to name it; "
+            "nothing is submitted until an operator looks")
+
+    snapshot = cache.get() or {}
+    jobs_at = snapshot.get("jobs_fetched_at")
+    returned_at = float(unknown.get("returned_at") or attempted_at)
+    if (
+        snapshot.get("jobs_complete") is not True
+        or not isinstance(jobs_at, (int, float))
+        or jobs_at - returned_at < csub.settle_after_s
+    ):
+        raise RuntimeError(
+            f"csub submission outcome of {attempt_dir} is still unknown (no complete session "
+            f"listing from at least {csub.settle_after_s}s after the call returned: "
+            f"{snapshot.get('error')}); nothing is submitted")
+    cwds = snapshot.get("cwds") or {}
+    # The broker records the working directory with symbolic links resolved.
+    here = {str(attempt_dir), os.path.realpath(attempt_dir)}
+    matches = sorted(job_id for job_id, cwd in cwds.items() if cwd in here)
+    if len(matches) > 1:
+        raise RuntimeError(f"csub jobs {matches} all run in {attempt_dir}; nothing is submitted")
+    if matches:
+        adopt(matches[0], {"listing_fetched_at": jobs_at})
+        return
+    # A job LSF has but the broker has no record of carries no working
+    # directory, so it cannot be told from this attempt's. (The broker loses
+    # the record when it is killed after ``bsub``, or reports an accepted
+    # ``bsub`` as failed.) Its name is no help: LSF's is the broker's own form.
+    strays = sorted(job_id for job_id, cwd in cwds.items() if cwd is None)
+    if strays:
+        raise RuntimeError(
+            f"csub session {csub.session} lists job(s) {strays} with no broker record; one "
+            f"could be this attempt's, so nothing is submitted until it starts (it is then "
+            f"adopted from its job folder) or an operator looks: {attempt_dir}")
     write_json_atomic(attempt_dir / SUBMISSION_ABSENT_FILE, {
         "schema": ABSENT_SCHEMA,
         "session": csub.session,
@@ -471,9 +551,12 @@ __all__ = [
     "UNKNOWN_SCHEMA",
     "build_csub_runner",
     "checkout_problem",
+    "client_config_sha256",
     "client_environment",
+    "csub_job_name",
     "git_dir_problem",
     "interpret_status",
+    "job_folders",
     "job_script",
     "preflight",
     "settle_unknown",

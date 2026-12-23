@@ -40,7 +40,8 @@
     "python": "<the environment>/bin/python",
     "env_identity": "<the environment>/IDENTITY.json",
     "env_identity_sha256": "<64 hex>",
-    "status_min_interval_s": 30
+    "status_min_interval_s": 30,
+    "settle_after_s": 300
   }
 }
 ```
@@ -48,6 +49,9 @@
 - `queue`, `ncores`, `mem_gb`, `walltime` and `gpu` keep their meaning and are converted: cores, memory in MB, walltime in minutes, and `gpu: "num=N"` to N GPUs. Any other `gpu` form is refused, and a GPU job needs a queue. The broker turns cores and memory into slots by its own rule; what it resolved is recorded.
 - `submit_host` is not needed: csub's client has its own.
 - The client is run from `checkout` with the runner's interpreter. Nothing is installed. A job is submitted only when the checkout is at `commit` with no changes under `src`.
+- The client reads its own settings (submit host, user, key path) from `~/.config/csub/client.toml`. That file is not pinned; its SHA-256 is recorded in each submission record.
+- Every mount must also be under the broker policy's allowed roots, or the broker refuses the job.
+- The broker cuts a job name to 64 characters from the left. The runner's names share a long prefix, so csub is sent the last 64 characters, which name the recording and the step. The broker also refuses a name that contains the user's name or one of a few reserved words.
 
 ## Mounts
 
@@ -73,14 +77,18 @@
 
 ## A submission nobody knows the outcome of
 
-A csub submission can fail after the broker has already submitted the job: the ssh call dies or times out. The same risk exists for `bsub` over ssh, where today the next run simply submits again.
+A csub submission can fail after the job is already in LSF. The ssh call can die or time out. The broker can also report an error for a `bsub` that LSF accepted, or fail just after `bsub`; in both cases it keeps no record of the job, and the job still runs. The same risk exists for `bsub` over ssh, where today the next run simply submits again.
 
-- When the client's answer does not say what happened (any exit other than "invalid request", "policy violation" or "broker misconfigured", or no job id), `submit` writes `submission_unknown.json` in the attempt folder.
-- No new attempt is submitted while that is unsettled. A later run settles it from a complete session listing fetched at least 60 s after the attempt:
-  - one job whose working directory is the attempt folder: it is adopted (`submission.json` is written with `adopted: true`) and waited on;
-  - no such job: `submission_absent.json` is written, and a new attempt may start;
-  - a job the broker has no record of, or two jobs in one attempt folder: nothing is submitted until an operator looks.
+- The client's exit codes 2, 3 and 7 (invalid request, policy violation, broker misconfigured) are raised before `bsub`: nothing was submitted. For any other failure, or an answer with no job id, `submit` writes `submission_unknown.json` in the attempt folder.
+- No new attempt is submitted while that is unsettled. A later run settles it in this order:
+  1. **The job's own folder.** csub's wrapper makes `<attempt>/.csub/jobs/<job id>/` when a job starts. One such folder: that job is adopted (`submission.json` with `adopted: true`) and waited on. This needs neither the broker nor LSF to remember the job. Two folders, or a heartbeat or result with no folder: nothing is submitted until an operator looks.
+  2. **A session listing**, complete, and fetched at least `settle_after_s` (300 s) after the client call returned. The broker may run `bjobs` and then `bsub`, each for up to 120 s, after our call has already failed, so an earlier listing proves nothing.
+     - One job whose working directory is the attempt folder (compared with symbolic links resolved, as the broker records it): adopted.
+     - Any job in the session that the broker has no record of: nothing is submitted. It could be this attempt's, and its name cannot tell, because LSF's name is the broker's own form. Once it starts, step 1 adopts it.
+     - Otherwise `submission_absent.json` is written, and a new attempt may start.
 - Settings for another backend or session cannot settle it, and refuse.
+- What is left: a job with no broker record that is killed while still pending leaves no trace anywhere once LSF forgets it. Settling then says "never submitted", which is true in effect: it never ran.
+- A refusal because the session already has its limit of pending jobs is not a fault in the request. The attempt folder is taken back, so waiting for room does not use up an attempt.
 
 ## What stays on bsub
 

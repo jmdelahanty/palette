@@ -20,6 +20,10 @@ BACKENDS = ("bsub", "csub")
 CSUB_MOUNT_MODES = ("ro", "rw")
 # csub's status call reaches a login node: this is its floor.
 CSUB_STATUS_MIN_INTERVAL_S = 30
+# How long after a csub client call returned its broker may still be working:
+# the broker runs ``bjobs`` and then ``bsub``, each for up to its LSF timeout
+# (120 s unless the broker's policy sets another), so 2 x 120 s plus a margin.
+CSUB_SETTLE_AFTER_S = 300
 
 
 class FlowConfigError(ValueError):
@@ -52,6 +56,10 @@ class CsubSettings:
     env_identity: Path
     env_identity_sha256: str
     status_min_interval_s: int = CSUB_STATUS_MIN_INTERVAL_S
+    # A session listing settles a submission of unknown outcome only if it was
+    # fetched this long after the client call returned. Raise it if the
+    # broker's policy raises ``lsf.timeout_s`` above 120 s.
+    settle_after_s: int = CSUB_SETTLE_AFTER_S
 
     def mount_of(self, path: Path | str) -> tuple[str, str] | None:
         """The mount that holds ``path`` (paths compared as written)."""
@@ -217,7 +225,7 @@ def _sha_hex(raw: Mapping[str, Any], key: str, length: int, *, label: str) -> st
 
 _CSUB_KEYS = frozenset({
     "checkout", "commit", "session", "broker_jobs_dir", "mounts", "python",
-    "env_identity", "env_identity_sha256", "status_min_interval_s",
+    "env_identity", "env_identity_sha256", "status_min_interval_s", "settle_after_s",
 })
 
 
@@ -265,6 +273,7 @@ def parse_csub_settings(raw: Any) -> CsubSettings:
         env_identity_sha256=_sha_hex(raw, "env_identity_sha256", 64, label=label),
         status_min_interval_s=_int(raw, "status_min_interval_s", CSUB_STATUS_MIN_INTERVAL_S,
                                    CSUB_STATUS_MIN_INTERVAL_S),
+        settle_after_s=_int(raw, "settle_after_s", CSUB_SETTLE_AFTER_S, CSUB_SETTLE_AFTER_S),
     )
     for name, path in (("python", settings.python), ("env_identity", settings.env_identity)):
         problem = settings.mount_problem(f"{label}.{name}", path, "ro")
