@@ -799,6 +799,18 @@ promptable mask seed:
   validity is refused.
 - Every mask component must still be approved with method `manual` for
   training; the labeling web app records `manual` by default.
+- `--leave-out-unsupervised-rows` (off by default) publishes the rows whose
+  every mask component is supervised and leaves the others out, instead of
+  refusing. It applies to both head sources and to `target_valid_channels`
+  as well as seed validity. The version's runs hold only the included rows,
+  in source order, each with its `source_training_crop_row_ids` and
+  `frame_indices`. The binding's `row_selection` records the rule, the
+  option, the counts and, for every left-out row, its row in the mask run,
+  source crop row id, frame index and unsupervised components; the plan
+  (dry run) reports `row_count` and `left_out_row_count`. It refuses when no
+  row would remain. A left-out row is not added to that version later: once
+  its part has been drawn and applied in the mask run, generate a fresh
+  version (keypoint edits made in the earlier version are not carried).
 
 ### Pixel convention of mask-derived tail points
 

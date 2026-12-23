@@ -345,3 +345,189 @@ def test_keypoint_head_source_works_on_a_chain_store_too(chain_store, scratch):
     result = _generate(chain_store, scratch, head_source="keypoints", keypoint_run="pose", apply=True)
     assert result["source_bindings"]["detection_source_derivation"]["rule"]
     assert result["tail_valid_count"] == n
+
+
+# --- leaving out unsupervised rows (--leave-out-unsupervised-rows) -----------
+
+
+def test_without_the_option_an_unsupervised_row_still_refuses_and_names_the_option(chain_store, scratch):
+    _seeded_and_approved(chain_store, empty=((1, "eye_left"),))
+    with pytest.raises(ValueError, match=r"'eye_left': \[1\].*--leave-out-unsupervised-rows"):
+        _generate(chain_store, scratch)
+    assert not (chain_store / "crop_runs" / "mask_tail_full_roi_v1").exists()
+
+
+def test_the_option_publishes_the_supervised_rows_with_their_identities(chain_store, scratch):
+    from fisheye.training.mask_derivation_currency import check_mask_derivation
+    from fisheye.training.native_mask_tail_review import LEAVE_OUT_RULE
+    from fisheye.training.recover_merged_subject_masks import validate_initial_payload
+    from fisheye.tune.keypoint_review_backend import resolve_review_session, save_roi_correction
+
+    _seeded_and_approved(chain_store, empty=((1, "eye_left"), (1, "swim_bladder")))
+    source = zarr.open_group(str(chain_store), mode="r", use_consolidated=False)
+    crop_frames = np.asarray(source[f"crop_runs/{chain_fx.CROP_RUN}/frame_indices"][:])
+    edit = source[f"refined_subject_masks_runs/{EDIT_RUN}"]
+    crop_rows = np.asarray(edit["source_crop_row_ids"][:])
+    source_masks = np.asarray(edit["masks_roi"][:])
+
+    plan = _generate(chain_store, scratch, leave_out_unsupervised_rows=True)
+    assert (plan["row_count"], plan["left_out_row_count"], plan["source_row_count"]) == (2, 1, 3)
+    selection = plan["source_bindings"]["row_selection"]
+    assert selection == {
+        "rule": LEAVE_OUT_RULE,
+        "option": "leave_out_unsupervised_rows",
+        "source_row_count": 3,
+        "included_row_count": 2,
+        "left_out_row_count": 1,
+        "left_out_rows": [{
+            "mask_row": 1,
+            "source_crop_row_id": int(crop_rows[1]),
+            "frame_index": int(crop_frames[crop_rows[1]]),
+            "unsupervised_components": ["eye_left", "swim_bladder"],
+        }],
+    }
+
+    result = _generate(chain_store, scratch, apply=True, leave_out_unsupervised_rows=True)
+    assert result["row_count"] == 2 and result["left_out_row_count"] == 1
+    root = zarr.open_group(str(chain_store), mode="r", use_consolidated=False)
+    kept = [0, 2]
+    for key, path in result["paths"].items():
+        assert validate_initial_payload(chain_store / path)["valid"], key
+        run = root[path]
+        assert run.attrs["source_bindings"]["row_selection"] == selection
+        np.testing.assert_array_equal(run["source_training_crop_row_ids"][:], crop_rows[kept])
+        np.testing.assert_array_equal(run["frame_indices"][:], crop_frames[crop_rows[kept]])
+        for name, array in run.arrays():
+            if array.shape and name not in ("available_channels",):
+                assert array.shape[0] == 2, (key, name)
+    np.testing.assert_array_equal(root[result["paths"]["mask"]]["masks_roi"][:], source_masks[kept])
+    np.testing.assert_array_equal(root[result["paths"]["mask_edit"]]["masks_roi"][:], source_masks[kept])
+    task = next(t for t in result["tasks"] if t["workflow_kind"] == "keypoints")
+    assert "1 of 3 source rows were left out" in task["notes"]
+
+    session = resolve_review_session(
+        str(chain_store), refined_run=result["paths"]["pose_edit"].split("/")[1],
+        crop_run=result["paths"]["crop"].split("/")[1], include_all=True,
+    )
+    assert session.kp_roi_arr.shape[0] == 2
+    points = np.asarray(session.kp_roi_arr[1]).copy()
+    points[~np.isfinite(points).all(axis=1)] = [64, 60]
+    save_roi_correction(session, position=1, points=points)
+    assert session.refined["training_eligible"][1]
+
+    run = result["paths"]["pose_edit"].split("/")[1]
+    assert check_mask_derivation(root, run).status == "current"
+    # A correction on the version's second row (source crop row 2) names that row.
+    mask_edit = zarr.open_group(str(chain_store), mode="r+", use_consolidated=False)[
+        result["paths"]["mask_edit"]
+    ]
+    body = np.asarray(mask_edit["masks_roi"][1, 0])
+    body[0, 0] = 1 - body[0, 0]
+    mask_edit["masks_roi"][1, 0] = body
+    check = check_mask_derivation(zarr.open_group(str(chain_store), mode="r", use_consolidated=False), run)
+    assert check.status == "outdated"
+    (row,) = check.outdated_rows
+    assert row.roi_idx == 1 and row.channels == ("subject_body",)
+    assert row.identity["source_training_crop_row_ids"] == int(crop_rows[2])
+    assert row.identity["frame_indices"] == int(crop_frames[crop_rows[2]])
+
+
+def test_the_option_refuses_when_no_row_would_remain(chain_store, scratch):
+    _seeded_and_approved(chain_store, empty=tuple((row, "eye_right") for row in range(3)))
+    with pytest.raises(ValueError, match="would leave no row in the version"):
+        _generate(chain_store, scratch, leave_out_unsupervised_rows=True)
+
+
+def test_the_option_with_every_row_supervised_leaves_nothing_out(chain_store, scratch):
+    _seeded_and_approved(chain_store)
+    plan = _generate(chain_store, scratch, leave_out_unsupervised_rows=True)
+    assert plan["row_count"] == 3 and plan["left_out_row_count"] == 0
+    assert plan["source_bindings"]["row_selection"]["left_out_rows"] == []
+    assert "row_selection" not in _generate(chain_store, scratch)["source_bindings"]
+
+
+def test_the_option_behaves_the_same_with_keypoint_head_points(chain_store, scratch):
+    _seeded_and_approved(chain_store, empty=((2, "subject_body"),))
+    root = zarr.open_group(str(chain_store), mode="r+", use_consolidated=False)
+    crop = root[f"crop_runs/{chain_fx.CROP_RUN}"]
+    n = int(crop["roi_images"].shape[0])
+    pose = require_runs_parent(root, "refined_keypoints_runs").create_group("pose")
+    pose.attrs.update(
+        source_crop_run=chain_fx.CROP_RUN,
+        keypoint_labels=["swim_bladder", "eye_left", "eye_right"],
+        keypoint_review_status={"state": "approved", "method": "manual", "intended_use": "training"},
+        palette_run_completion_status="complete",
+    )
+    pose.create_array("keypoints_roi", data=np.array([[[64.5, 43.5], [58.5, 26.5], [70.5, 26.5]]] * n, np.float32))
+    pose.create_array("source_crop_row_ids", data=np.arange(n, dtype=np.int64))
+    pose.create_array("frame_indices", data=np.asarray(crop["frame_indices"][:]))
+    kwargs = dict(head_source="keypoints", keypoint_run="pose")
+    with pytest.raises(ValueError, match="--leave-out-unsupervised-rows"):
+        _generate(chain_store, scratch, **kwargs)
+    result = _generate(chain_store, scratch, apply=True, leave_out_unsupervised_rows=True, **kwargs)
+    assert result["row_count"] == 2
+    left = result["source_bindings"]["row_selection"]["left_out_rows"]
+    assert [(r["mask_row"], r["unsupervised_components"]) for r in left] == [(2, ["subject_body"])]
+    seed = zarr.open_group(str(chain_store), mode="r", use_consolidated=False)[result["paths"]["seed"]]
+    np.testing.assert_array_equal(seed["source_pose_local_row"][:], [0, 1])
+    assert seed["source_keypoints_roi"].shape[0] == 2
+
+
+def test_the_command_line_option(chain_store, scratch, tmp_path):
+    from fisheye.training import native_mask_tail_review as native
+
+    _seeded_and_approved(chain_store, empty=((0, "eye_left"),))
+    report = tmp_path / "plan.json"
+    native.main([
+        str(chain_store), "--mask-run", EDIT_RUN, "--head-source", "masks", "--version", "v1",
+        "--scratch-root", str(scratch), "--report", str(report), "--leave-out-unsupervised-rows",
+    ])
+    import json
+
+    plan = json.loads(report.read_text())
+    assert plan["left_out_row_count"] == 1 and plan["row_count"] == 2
+
+
+def test_a_mask_apply_successor_of_a_subset_version_keeps_the_subset(chain_store, scratch):
+    from fisheye.training.mask_derivation_currency import check_mask_derivation
+    from fisheye.training.mask_tail_apply_refresh import regenerate_training_tail_version
+
+    _seeded_and_approved(chain_store, empty=((0, "swim_bladder"),))
+    root = zarr.open_group(str(chain_store), mode="r+", use_consolidated=False)
+    crop = root[f"crop_runs/{chain_fx.CROP_RUN}"]
+    n = int(crop["roi_images"].shape[0])
+    pose = require_runs_parent(root, "refined_keypoints_runs").create_group("pose")
+    pose.attrs.update(
+        source_crop_run=chain_fx.CROP_RUN,
+        keypoint_labels=["swim_bladder", "eye_left", "eye_right"],
+        keypoint_review_status={"state": "approved", "method": "manual", "intended_use": "training"},
+        palette_run_completion_status="complete",
+    )
+    pose.create_array("keypoints_roi", data=np.array([[[64.5, 43.5], [58.5, 26.5], [70.5, 26.5]]] * n, np.float32))
+    pose.create_array("source_crop_row_ids", data=np.arange(n, dtype=np.int64))
+    pose.create_array("frame_indices", data=np.asarray(crop["frame_indices"][:]))
+    result = _generate(
+        chain_store, scratch, apply=True, leave_out_unsupervised_rows=True,
+        head_source="keypoints", keypoint_run="pose",
+    )
+    mask = zarr.open_group(str(chain_store), mode="r+", use_consolidated=False)[result["paths"]["mask_edit"]]
+    mask.attrs["edit_revision"] = 1
+    body = np.asarray(mask["masks_roi"][0, 0])
+    body[100:104, 62:66] = 0
+    mask["masks_roi"][0, 0] = body
+    successor = regenerate_training_tail_version(
+        archive=chain_store,
+        refined_mask_run=result["paths"]["mask_edit"].split("/")[1],
+        refined_keypoint_run=result["paths"]["pose_edit"].split("/")[1],
+        apply_id="apply-one", expected_mask_revision=1, scratch_root=scratch,
+    )
+    current = zarr.open_group(str(chain_store), mode="r", use_consolidated=False)
+    seed = current[successor["paths"]["seed"]]
+    np.testing.assert_array_equal(
+        seed["source_training_crop_row_ids"][:],
+        current[result["paths"]["seed"]]["source_training_crop_row_ids"][:],
+    )
+    assert seed["keypoints_roi"].shape[0] == 2
+    assert successor["source_bindings"]["row_selection"] == result["source_bindings"]["row_selection"]
+    assert check_mask_derivation(current, successor["paths"]["pose_edit"].split("/")[1]).status == "current"
+    assert check_mask_derivation(current, result["paths"]["pose_edit"].split("/")[1]).status == "outdated"

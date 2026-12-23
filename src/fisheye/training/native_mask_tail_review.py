@@ -146,13 +146,26 @@ def _crop_detection_source(root, crop, mask_ids):
     return codes, record
 
 
-def _mask_supervision(mask, labels, n):
+# Explicit option (``--leave-out-unsupervised-rows``): rows with any
+# unsupervised mask component are left out of the version, and recorded in
+# its binding as ``row_selection``; without it such rows refuse the version.
+LEAVE_OUT_RULE = "leave_out_rows_with_any_unsupervised_mask_component_v1"
+LEAVE_OUT_OPTION = "leave_out_unsupervised_rows"
+_LEAVE_OUT_HINT = (
+    " (pass --leave-out-unsupervised-rows to publish the other rows and record "
+    "these as left out)"
+)
+
+
+def _mask_supervision(mask, labels, n, *, leave_out=False):
     """Per-row, per-channel supervision of the mask snapshot, and its record.
 
     A run without seed validity keeps today's rule: ``target_valid_channels``
     when present, else every row supervised, with no record. A run made from
     a promptable mask seed is supervised where ``seed_valid | edit_applied``;
-    one that came from a seed but carries no validity is refused.
+    one that came from a seed but carries no validity is refused. With
+    ``leave_out`` an incompletely supervised run is returned, not refused;
+    the caller then leaves those rows out.
     """
     attrs = mask.attrs
     seed_derived = (
@@ -165,8 +178,12 @@ def _mask_supervision(mask, labels, n):
         target_valid = np.ones((n, len(labels)), bool)
         if "target_valid_channels" in mask:
             target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
-            if target_valid.shape != (n, len(labels)) or not target_valid.all():
+            if target_valid.shape != (n, len(labels)):
                 raise ValueError("Partially supervised mask rows are not accepted")
+            if not target_valid.all() and not leave_out:
+                raise ValueError(
+                    "Partially supervised mask rows are not accepted" + _LEAVE_OUT_HINT
+                )
         return target_valid, None
     record = attrs.get(SEED_VALIDITY_ATTR)
     if (
@@ -187,7 +204,7 @@ def _mask_supervision(mask, labels, n):
     if record.get("seed_valid_sha256") != _bool_matrix_sha256(seed_valid):
         raise ValueError("seed_valid changed after the editable mask run was made")
     supervised = seed_valid | edited
-    if not supervised.all():
+    if not supervised.all() and not leave_out:
         missing = {
             str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c])][:10]
             for c in range(len(labels))
@@ -196,13 +213,46 @@ def _mask_supervision(mask, labels, n):
         raise ValueError(
             "Partially supervised mask rows are not accepted: these seed rows were "
             "left empty by the model and nobody drew and applied them "
-            f"(component: first rows) {missing}"
+            f"(component: first rows) {missing}" + _LEAVE_OUT_HINT
         )
     return supervised, {
         "rule": SEED_SUPERVISION_RULE,
         "seed_validity": dict(record),
         "seed_valid_sha256": _bool_matrix_sha256(seed_valid),
         "edit_applied_sha256": _bool_matrix_sha256(edited),
+    }
+
+
+def _row_selection(supervised, labels, mask_ids, crop_frames):
+    """Rows to keep (every component supervised), and the ``row_selection`` record.
+
+    Left-out rows are named by their row in the source mask run, their
+    source crop row id and frame index, and the unsupervised components.
+    """
+    include = np.asarray(supervised, dtype=bool).all(axis=1)
+    if not include.any():
+        raise ValueError(
+            "No mask row has every component supervised; leaving out the "
+            "unsupervised rows would leave no row in the version"
+        )
+    left_out = [
+        {
+            "mask_row": int(row),
+            "source_crop_row_id": int(mask_ids[row]),
+            "frame_index": int(crop_frames[mask_ids[row]]),
+            "unsupervised_components": [
+                str(labels[c]) for c in np.flatnonzero(~supervised[row])
+            ],
+        }
+        for row in np.flatnonzero(~include)
+    ]
+    return include, {
+        "rule": LEAVE_OUT_RULE,
+        "option": LEAVE_OUT_OPTION,
+        "source_row_count": int(len(include)),
+        "included_row_count": int(include.sum()),
+        "left_out_row_count": len(left_out),
+        "left_out_rows": left_out,
     }
 
 
@@ -222,12 +272,15 @@ def _row_ids(group, crop_frames):
 
 
 def read_native_source(
-    archive, *, mask_run, keypoint_run=None, head_source=NATIVE_HEAD_SOURCE_KEYPOINTS
+    archive, *, mask_run, keypoint_run=None, head_source=NATIVE_HEAD_SOURCE_KEYPOINTS,
+    leave_out_unsupervised_rows=False,
 ):
     """Snapshot one native source; ``head_source`` names where head points come from.
 
     ``keypoints`` requires ``keypoint_run`` and reads it exactly as before this
     option existed. ``masks`` refuses a ``keypoint_run`` and reads none.
+    ``leave_out_unsupervised_rows`` keeps only the rows whose every mask
+    component is supervised, in source order, and records the others.
     """
     checked_native_head_source(head_source)
     if head_source == NATIVE_HEAD_SOURCE_MASKS:
@@ -235,7 +288,9 @@ def read_native_source(
             raise ValueError(
                 "Head source 'masks' reads no keypoint run; do not name one"
             )
-        return _read_native_mask_head_source(archive, mask_run=mask_run)
+        return _read_native_mask_head_source(
+            archive, mask_run=mask_run, leave_out=leave_out_unsupervised_rows
+        )
     # The native archive contains mutable reviewed labels; consolidated metadata
     # must not hide new groups or current review attrs while taking the snapshot.
     root = zarr.open_group(str(archive), mode="r", use_consolidated=False)
@@ -314,7 +369,15 @@ def read_native_source(
     available = np.asarray(mask["available_channels"][:], dtype=bool)
     if available.shape != (len(labels),) or not available.all():
         raise ValueError("Every declared mask channel must be available")
-    target_valid, supervision = _mask_supervision(mask, labels, n)
+    target_valid, supervision = _mask_supervision(
+        mask, labels, n, leave_out=leave_out_unsupervised_rows
+    )
+    selection = None
+    if leave_out_unsupervised_rows:
+        include, selection = _row_selection(target_valid, labels, mask_ids, frames)
+        mask_ids, pose_rows = mask_ids[include], pose_rows[include]
+        mask_values, target_valid = mask_values[include], target_valid[include]
+        n = len(mask_ids)
     detection_source, detection_derivation = _crop_detection_source(root, crop, mask_ids)
     source_points = np.asarray(points.oindex[pose_rows])
     arrays = {
@@ -367,10 +430,12 @@ def read_native_source(
         binding["detection_source_derivation"] = detection_derivation
     if supervision is not None:
         binding["mask_supervision"] = supervision
+    if selection is not None:
+        binding["row_selection"] = selection
     return arrays, labels, binding
 
 
-def _read_native_mask_head_source(archive, *, mask_run):
+def _read_native_mask_head_source(archive, *, mask_run, leave_out=False):
     """Snapshot approved masks; head points are their head-channel centroids.
 
     Every requirement of the keypoint-sourced reader that concerns the masks
@@ -435,7 +500,13 @@ def _read_native_mask_head_source(archive, *, mask_run):
     available = np.asarray(mask["available_channels"][:], dtype=bool)
     if available.shape != (len(labels),) or not available.all():
         raise ValueError("Every declared mask channel must be available")
-    target_valid, supervision = _mask_supervision(mask, labels, n)
+    target_valid, supervision = _mask_supervision(mask, labels, n, leave_out=leave_out)
+    selection = None
+    if leave_out:
+        include, selection = _row_selection(target_valid, labels, mask_ids, frames)
+        mask_ids = mask_ids[include]
+        mask_values, target_valid = mask_values[include], target_valid[include]
+        n = len(mask_ids)
     detection_source, detection_derivation = _crop_detection_source(root, crop, mask_ids)
     arrays = {
         "roi_images": np.asarray(images.oindex[mask_ids]),
@@ -484,6 +555,8 @@ def _read_native_mask_head_source(archive, *, mask_run):
         binding["detection_source_derivation"] = detection_derivation
     if supervision is not None:
         binding["mask_supervision"] = supervision
+    if selection is not None:
+        binding["row_selection"] = selection
     return arrays, labels, binding
 
 
@@ -498,8 +571,15 @@ def generate_native_mask_review(
     scratch_root=Path("/tmp"),
     refined_mask_run=None,
     point_convention=CONTINUOUS_PIXEL_EDGE_POINTS,
+    leave_out_unsupervised_rows=False,
 ):
     """Plan, or with ``apply`` publish, one native annotation version.
+
+    By default a mask row with any unsupervised component refuses the
+    version. With ``leave_out_unsupervised_rows`` those rows are left out:
+    the version holds the other rows in source order, each with its source
+    crop row id and frame index, and its binding's ``row_selection`` lists
+    every left-out row and why. The plan reports the counts.
 
     Mask-derived points are stored in the stored keypoint convention
     (``continuous_pixel_edge`` recipes). ``point_convention="raster_index"``
@@ -523,6 +603,7 @@ def generate_native_mask_review(
         arrays, labels, binding = read_native_source(
             archive, mask_run=mask_run, keypoint_run=keypoint_run,
             head_source=head_source,
+            leave_out_unsupervised_rows=leave_out_unsupervised_rows,
         )
         if refined_mask_run is not None:
             arrays, binding = use_refined_mask_snapshot(
@@ -548,6 +629,15 @@ def generate_native_mask_review(
             )
 
     check_source()
+    selection = binding.get("row_selection")
+    counts = (
+        {
+            "source_row_count": selection["source_row_count"],
+            "left_out_row_count": selection["left_out_row_count"],
+        }
+        if selection is not None
+        else {}
+    )
     if not apply:
         return {
             "status": "planned",
@@ -555,6 +645,7 @@ def generate_native_mask_review(
             "version": version,
             "source_bindings": binding,
             "row_count": len(arrays["roi_images"]),
+            **counts,
             "paths": paths,
         }
     with tempfile.TemporaryDirectory(
@@ -598,6 +689,12 @@ def generate_native_mask_review(
             task["notes"] = (
                 "Existing head, snout, and fin landmarks retained by name where finite. Tail11 re-derived as one arc-length sequence. Complete missing labels and review every crop."
             )
+        if task["workflow_kind"] == "keypoints" and counts.get("left_out_row_count"):
+            task["notes"] += (
+                f" {counts['left_out_row_count']} of {counts['source_row_count']} source "
+                "rows were left out because a mask component was not supervised; "
+                "they are listed in the version's row_selection."
+            )
     return {
         "status": "generated",
         "archive": str(archive),
@@ -605,6 +702,7 @@ def generate_native_mask_review(
         "version": version,
         "source_bindings": binding,
         **result,
+        **counts,
         "publications": publications,
         "tasks": tasks,
     }
@@ -635,6 +733,13 @@ def main(argv=None):
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"))
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--leave-out-unsupervised-rows",
+        action="store_true",
+        help="Leave out mask rows with any unsupervised component (for example a "
+        "seed row nobody drew) instead of refusing; the version records each "
+        "left-out row and why in its binding (row_selection)",
+    )
     args = vars(parser.parse_args(argv))
     if args["head_source"] == NATIVE_HEAD_SOURCE_KEYPOINTS and not args["keypoint_run"]:
         parser.error("--keypoint-run is required with --head-source keypoints")
@@ -646,7 +751,13 @@ def main(argv=None):
     result = generate_native_mask_review(**args)
     report.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(
-        json.dumps({k: result.get(k) for k in ("status", "recording_id", "row_count")})
+        json.dumps(
+            {
+                k: result.get(k)
+                for k in ("status", "recording_id", "row_count", "left_out_row_count")
+                if k != "left_out_row_count" or k in result
+            }
+        )
     )
 
 
