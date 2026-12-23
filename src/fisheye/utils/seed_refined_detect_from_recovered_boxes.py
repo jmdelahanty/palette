@@ -165,9 +165,13 @@ def seed_refined_detect_from_recovered_boxes(
             refined_run_name=run_name,
             instance_frame_indices=np.arange(rows, dtype=np.int32),
             instance_bbox_norm_coords=boxes,
-            # As for imported box tables, the codebook has no kind for a box
-            # carried from a merged set; the reason and the record say so.
-            instance_source_kind_labels=["raw_detect"] * rows,
+            # The merged set these boxes came from was the reviewed manual
+            # detection export (the recovery refused any other), and no
+            # detector row exists in this store for them to point at. A
+            # raw_detect row without its detector row would break the run's
+            # identity rules. Whether a person moved each box is not known, so
+            # no row is flagged as edited.
+            instance_source_kind_labels=["manual"] * rows,
             instance_reason_labels=[SEED_REASON] * rows,
             # No bound detect run: -1 makes the writer mint a stable key per box.
             instance_source_detect_row_index=np.full(rows, -1, dtype=np.int32),

@@ -684,7 +684,9 @@ the anchor placed, so no frame loses its box: a frame without a box would be
 read as a frame without a fish.
 
 The result is a new `refined_detect_runs/<run>` written by the curation
-writer, with reason `keypoint_anchor_box_unreviewed` and a
+writer. Its rows are curated rows with no detector row behind them (source
+kind `manual`, none flagged as edited), with reason
+`keypoint_anchor_box_unreviewed` and a
 `source_keypoint_anchor` record (the keypoint run and its review status, the
 crop run, the accepted box review, the size and edge rules). As for an
 imported box table, **the boxes are unreviewed candidates**: the run is

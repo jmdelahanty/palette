@@ -19,6 +19,7 @@ from fisheye.shared.detect_review_basis import (
     SOURCE_KEYPOINT_ANCHOR_ATTR,
     SOURCE_RECOVERED_BOXES_ATTR,
 )
+from fisheye.shared.refined_detect_curation import REFINED_SOURCE_KIND_CODE_MAP
 from fisheye.shared.zarr.detect_frame_decisions import (
     DETECT_FRAME_DECISION_FAMILY,
     FRAME_REVIEW_CONTRACT_ATTR,
@@ -57,6 +58,7 @@ from fisheye.utils import accept_detect_review
 from fisheye.utils import seed_refined_detect_from_keypoint_anchor as anchor_seed
 from fisheye.utils import seed_refined_detect_from_recovered_boxes as box_seed
 from fisheye.utils.import_refined_detect_boxes import require_candidate_training_base
+from fisheye.utils.validate_refined_detect_run import validate_refined_detect_run
 
 # A small stand-in for the January geometry: 960 px camera frames stored at
 # 240 px (the real ones are 4512 and 640), pose crops of 128 camera px.
@@ -216,6 +218,15 @@ def _store_with_accepted_boxes(tmp_path: Path, capsys, **store_overrides) -> Pat
     )
     assert code == 0
     return store
+
+
+def _identity_ok(store: Path, run: str) -> bool:
+    # No detector run exists in a recovered store for the validator to resolve.
+    result = validate_refined_detect_run(
+        store, refined_family_path="refined_detect_runs", run_name=run,
+        require_source_detect_exists=False,
+    )
+    return result["status"] == "ok" and result["identity_validation"]["ok"] is True
 
 
 def _tree_bytes(folder: Path) -> dict[str, bytes]:
@@ -401,6 +412,13 @@ def test_the_recovered_boxes_become_a_candidate_run_unchanged(tmp_path: Path) ->
     np.testing.assert_array_equal(np.asarray(run["instances/frame_indices"][:]), np.arange(4))
     assert run.attrs["stage_selector_eligible"] is False
     assert "detect_review_status" not in run.attrs
+    # Curated rows with no detector row behind them, none flagged as edited;
+    # the run passes Palette's own identity rules.
+    assert set(np.asarray(run["instances/source_kind_codes"][:]).tolist()) == {
+        REFINED_SOURCE_KIND_CODE_MAP["manual"]
+    }
+    assert not np.asarray(run["instances/manual_edit_flags"][:]).any()
+    assert _identity_ok(store, BOXES_RUN)
     record = run.attrs[SOURCE_RECOVERED_BOXES_ATTR]
     assert record["review_gate"].startswith("require_approved/")
     assert record["boxes_changed"] is False
@@ -553,6 +571,7 @@ def test_anchor_boxes_are_centred_on_the_reviewed_swim_bladder(tmp_path: Path, c
     assert record["crop_origin_rule"] == LEGACY_CROP_ORIGIN_RULE
     assert record["placement_check"]["rows_checked"] == 4
     assert "detect_review_status" not in run.attrs
+    assert _identity_ok(store, ANCHOR_RUN)
 
     code, out = _accept(
         store, ANCHOR_RUN, basis=REVIEW_BASIS_DERIVED_FROM_KEYPOINTS, method="algorithmic",

@@ -629,9 +629,12 @@ def seed_refined_detect_from_keypoint_anchor(
             instance_frame_indices=frame_indices,
             instance_bbox_norm_coords=boxes,
             # The curation codebook has no kind for a box derived from a label.
-            # As for imported box tables, the reason and the run's record say
-            # what made the box.
-            instance_source_kind_labels=["raw_detect"] * rows,
+            # It is not a detector row: a raw_detect row with no detector row
+            # to point at breaks the run's identity rules
+            # (fisheye.shared.refined_detect_identity). "manual" is the kind
+            # for a curated row without detector lineage; no row is flagged as
+            # edited, and the reason and the run's record say what made it.
+            instance_source_kind_labels=["manual"] * rows,
             instance_reason_labels=[SEED_REASON] * rows,
             # No bound detect run: -1 makes the writer mint a stable key per box.
             instance_source_detect_row_index=np.full(rows, -1, dtype=np.int32),

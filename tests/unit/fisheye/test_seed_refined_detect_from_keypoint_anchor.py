@@ -12,6 +12,7 @@ import zarr
 from fisheye.tune import detect_review_backend as backend
 from fisheye.utils import accept_detect_review
 from fisheye.utils import seed_refined_detect_from_keypoint_anchor as seed
+from fisheye.utils.validate_refined_detect_run import validate_refined_detect_run
 
 from tests.unit.fisheye import test_reviewed_keypoint_selection as keypoint_fixtures
 from tests.unit.fisheye import test_training_store_chain as chain_fixtures
@@ -93,6 +94,13 @@ def test_apply_writes_one_candidate_box_per_accepted_box_centred_on_the_keypoint
     report = _seed(store, apply=True)
 
     assert report["status"] == "written"
+    # The new rows have no detector row behind them, and the run still passes
+    # Palette's identity rules for a refined detect run.
+    identity = validate_refined_detect_run(
+        store, refined_family_path="refined_detect_runs", run_name=NEW_RUN,
+        require_source_detect_exists=False,
+    )
+    assert identity["status"] == "ok" and identity["identity_validation"]["ok"] is True
     root = _open(store)
     run = root["refined_detect_runs"][NEW_RUN]
     instances = run["instances"]
