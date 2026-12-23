@@ -156,6 +156,46 @@ points; add 0.5 to x and y of those points to bring them into the usual
 convention. The reader shifts nothing itself. On 2026-12-23 all 52 versions
 were `raster_index`.
 
+## Mask labels in a recording's training zarr
+
+Mask labelling is ongoing, and from 2026-12 new mask runs can be started from a
+promptable model (SAM 3) and then corrected by a person. The merged mask set
+is the finished product; these per-recording runs are work in progress. If you
+read one, three things decide whether a mask is a label.
+
+```python
+from palette_zarr_reader import read_masks
+
+m = read_masks(zarr_path, "refined_subject_masks_runs/<run>", slice(0, 100))
+m["channel_names"], m["component_review_states"]   # review is per component, for the whole run
+m["label_valid"]   # (n, C) bool, or None: see below
+```
+
+1. **The component is approved.** Review state is recorded per component for
+   the whole run (`component_review_states` here and in `runs.csv`), never per
+   row. Use only components whose state is `approved`.
+2. **The row is a label.** A model-started run records, per row and component,
+   whether the model produced a mask (`seed_valid`) and whether a person drew
+   and applied one (`edit_applied`). Approving a component also covers rows
+   where the model found nothing and nobody drew anything. On those rows the
+   mask is empty and means **unknown**, never "nothing there". `label_valid` is
+   true exactly where the mask is a label; skip every row and component where
+   it is false. Nothing stored today records "a person confirmed nothing is
+   here" for an untouched empty row.
+3. **The run kept its record.** `mask_seed_validity_status` in `runs.csv`:
+
+| `mask_seed_validity_status` | Meaning |
+| --- | --- |
+| `not_from_a_seed` | not model-started; `label_valid` is `None` and the seed rule excludes no row |
+| `from_a_seed` | use `label_valid`; `mask_seed_label_rows` counts the label rows per component |
+| `refused` | a model-started run that lost its record; Palette's export refuses it. Use none of its rows |
+| `error`, empty | not checked; do not assume |
+
+These are the checks that concern empty masks. Palette's training export
+applies further admission checks to a mask run, so ask before training on
+masks read this way. On 2026-12-23 no real store held a model-started mask
+run yet.
+
 ## Reading a training set
 
 ```python
@@ -323,12 +363,11 @@ Useful tables: `training_runs`, `training_models`, `onnx_models`,
   are different: they also hold seeds and unfinished labelling (see "Reading
   labels that are not in a merged set yet"). No registry record yet ties a model
   to a content hash of its training data.
-- **Mask labels in per-recording training zarrs.** This guide gives no rule
-  for reading `refined_subject_masks_runs` inside a `*_training.zarr` as
-  labels, and the catalogue does not mark which rows are labels. An approved
-  component does not make every row a label: a row nobody drew can hold an
-  empty mask that means "unknown", not "nothing there". Use the merged mask
-  set, or ask.
+- **Mask labels in per-recording training zarrs.** Prefer the merged mask
+  set. If you read `refined_subject_masks_runs` in a `*_training.zarr`
+  directly, follow [Mask labels in a recording's training
+  zarr](#mask-labels-in-a-recordings-training-zarr): an approved component
+  does not make every row a label.
 - **Never write.** Open everything read-only (`mode="r"`). Do not run Palette's
   trainers, exporters, review tools or `Registry()`; they write to the shared
   stores and the registry.

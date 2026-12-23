@@ -351,7 +351,23 @@ def read_keypoints(zarr_path: str, read_path: str) -> dict[str, Any]:
 
 def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
     """Dense masks for the given row indices (a slice or an index array).
-    Masks are large: always read a subset."""
+    Masks are large: always read a subset.
+
+    ``component_review_states`` maps each channel to its review state when the
+    run records one (review is per component for the whole run, not per row).
+
+    ``label_valid`` matters for label runs in a ``*_training.zarr``. A run
+    made from a promptable-model seed (SAM 3) stores ``seed_valid``: False
+    where the model found nothing. Approving a component does not turn those
+    rows into labels, so there an empty mask means "unknown", never "nothing
+    there". ``label_valid`` is (n, C) bool, True where the mask is a label:
+    ``seed_valid`` on the seed run itself (``subject_mask_runs``), and
+    ``seed_valid | edit_applied`` on an editable run (a person who drew and
+    applied a row makes it a label). It is ``None`` when the run stores no
+    seed validity; ``mask_seed_validity_status`` in the catalogue's
+    ``runs.csv`` then says whether that is because the run is not from a seed
+    or because a seed-derived run lost it (``refused``: use none of its rows).
+    """
 
     root = open_root(zarr_path)
     group = root[read_path]
@@ -369,6 +385,13 @@ def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
     for name in ("frame_indices", "source_acquisition_frame_index", "instance_key", "source_crop_row_ids"):
         if name in group:
             out[name] = np.asarray(group[name].get_orthogonal_selection((sel,)))
+    statuses = group.attrs.get("component_review_statuses")
+    out["component_review_states"] = (
+        {str(k): (v.get("state") if isinstance(v, dict) else None) for k, v in statuses.items()}
+        if isinstance(statuses, dict)
+        else None
+    )
+    out["label_valid"] = _seed_label_validity(group, read_path, sel, out["channel_names"], out)
     if "source_crop_xywh" in group:
         out["crop_xywh"] = np.asarray(group["source_crop_xywh"].get_orthogonal_selection((sel,)))
     elif "source_crop_row_ids" in out and group.attrs.get("source_crop_run"):
@@ -381,6 +404,32 @@ def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
             wh = np.tile(out["masks"].shape[-1:-3:-1], (len(sel), 1))
         out["crop_xywh"] = np.concatenate([xy, wh], axis=1)
     return out
+
+
+def _seed_label_validity(group: zarr.Group, read_path: str, sel: np.ndarray, channels: list, out: dict) -> Any:
+    """``label_valid`` for ``read_masks``; also stores the arrays it was made from in ``out``."""
+
+    if "seed_valid" not in group:
+        return None
+    seed_run = read_path.strip("/").split("/")[0] == "subject_mask_runs"
+    record = group.attrs.get("seed_validity_contract" if seed_run else "seed_validity")
+    if not isinstance(record, dict):
+        raise ValueError(f"{read_path} stores seed_valid without its record; do not read it as labels")
+    if not seed_run and list(record.get("components") or []) != list(channels):
+        raise ValueError(f"{read_path}: seed validity components differ from the mask channels")
+    seed_valid = np.asarray(group["seed_valid"].get_orthogonal_selection((sel,))).astype(bool)
+    if seed_valid.ndim != 2 or seed_valid.shape[1] != len(channels):
+        raise ValueError(f"{read_path}: seed_valid has shape {seed_valid.shape}, not (rows, {len(channels)})")
+    out["seed_valid"] = seed_valid
+    if seed_run:
+        return seed_valid
+    if "edit_applied" not in group:
+        raise ValueError(f"{read_path} stores seed_valid but no edit_applied; do not read it as labels")
+    edited = np.asarray(group["edit_applied"].get_orthogonal_selection((sel,))).astype(bool)
+    if edited.shape != seed_valid.shape:
+        raise ValueError(f"{read_path}: edit_applied has shape {edited.shape}, not {seed_valid.shape}")
+    out["edit_applied"] = edited
+    return seed_valid | edited
 
 
 SHAPE_FIELDS = (
