@@ -84,6 +84,32 @@ def _row_ids(group, crop_frames):
     return ids.astype(np.int64)
 
 
+def _refuse_unsupervised_seed_rows(mask, labels, n):
+    """Refuse a mask run whose seed validity leaves any row unsupervised.
+
+    An approved component of an editable seed run approves every row, also
+    empty seed rows nobody drew; this snapshot marks every row valid, so such a
+    run is refused rather than turning an empty seed into a supervised row.
+    """
+    from fisheye.shared.subject_mask_seed_validity import (
+        SeedValidityError,
+        training_row_validity,
+    )
+
+    try:
+        valid = training_row_validity(
+            mask, stage_group="refined_subject_masks_runs", mask_labels=list(labels),
+            rows=int(n), label=str(mask.path),
+        )
+    except SeedValidityError as exc:
+        raise ValueError(str(exc)) from exc
+    if valid is not None and not np.asarray(valid, dtype=bool).all():
+        raise ValueError(
+            "Partially supervised mask rows are not accepted: the run's seed validity "
+            "leaves empty, unedited seed rows unsupervised"
+        )
+
+
 def read_native_source(
     archive, *, mask_run, keypoint_run=None, head_source=NATIVE_HEAD_SOURCE_KEYPOINTS
 ):
@@ -182,6 +208,7 @@ def read_native_source(
         target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
         if target_valid.shape != (n, len(labels)) or not target_valid.all():
             raise ValueError("Partially supervised mask rows are not accepted")
+    _refuse_unsupervised_seed_rows(mask, labels, n)
     source_points = np.asarray(points.oindex[pose_rows])
     arrays = {
         "roi_images": np.asarray(images.oindex[mask_ids]),
@@ -300,6 +327,7 @@ def _read_native_mask_head_source(archive, *, mask_run):
         target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
         if target_valid.shape != (n, len(labels)) or not target_valid.all():
             raise ValueError("Partially supervised mask rows are not accepted")
+    _refuse_unsupervised_seed_rows(mask, labels, n)
     arrays = {
         "roi_images": np.asarray(images.oindex[mask_ids]),
         "masks_roi": mask_values,

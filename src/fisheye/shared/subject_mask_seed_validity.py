@@ -196,6 +196,54 @@ def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str
     return derived
 
 
+seed_derived_components = _seed_derived_components
+
+
+def copy_seed_validity(
+    source_group: Any,
+    *,
+    source_stage: str,
+    source_labels: Sequence[str],
+    rows: Sequence[int],
+    components: Sequence[str],
+    dest_group: Any,
+    label: str,
+) -> np.ndarray | None:
+    """Give a raw copy of selected rows and components the source's export validity.
+
+    For writers that copy masks of a source run into a new
+    ``subject_mask_runs/<run>`` (review datasets). The copy becomes a seed run
+    for :func:`seed_run_validity`: ``seed_valid`` holds the source's export
+    validity at the copied rows and components, and the copy's
+    ``seed_validity_contract`` says where it came from. A source that restricts
+    no row writes nothing and returns ``None``; a source made from a seed that
+    carries no validity is refused by :func:`training_row_validity`.
+    """
+
+    labels = [str(name) for name in source_labels]
+    total = int(source_group["masks_roi"].shape[0]) if "masks_roi" in source_group else None
+    valid = training_row_validity(
+        source_group, stage_group=str(source_stage), mask_labels=labels,
+        rows=total if total is not None else len(np.asarray(source_group["source_crop_row_ids"])),
+        label=label,
+    )
+    if valid is None:
+        return None
+    missing = [name for name in components if str(name) not in labels]
+    if missing:
+        raise SeedValidityError(f"{label} has no seed validity for components {missing}")
+    selected = np.asarray(rows, dtype=np.int64)
+    carried = np.asarray(valid, dtype=bool)[selected][:, [labels.index(str(name)) for name in components]]
+    dest_group.create_array(SEED_VALID_ARRAY, data=np.ascontiguousarray(carried), overwrite=False)
+    dest_group.attrs[SEED_VALIDITY_CONTRACT_ATTR] = {
+        "array": SEED_VALID_ARRAY,
+        "carried_from": {"source": str(label), "source_stage": str(source_stage),
+                         "components": [str(name) for name in components]},
+        "carried_rule": "source_export_validity_at_copied_rows",
+        "empty_seed": "seed_valid_false_never_a_trained_absent",
+    }
+    return carried
+
 ASSEMBLED_SOURCE_STAGE = "assembly"
 
 
@@ -266,7 +314,15 @@ def training_row_validity(
 
     if stage_group == "subject_mask_runs":
         valid = seed_run_validity(group, mask_labels, label=label)
-        if valid is not None and int(valid.shape[0]) != int(rows):
+        if valid is None:
+            derived = _seed_derived_components(group, mask_labels)
+            if derived:
+                raise SeedValidityError(
+                    f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
+                    "so its empty seed rows cannot be told from reviewed absents"
+                )
+            return None
+        if int(valid.shape[0]) != int(rows):
             raise SeedValidityError(f"{label}/{SEED_VALID_ARRAY} has {valid.shape[0]} rows, not {rows}")
         return valid
     if stage_group != "refined_subject_masks_runs":
@@ -300,8 +356,10 @@ __all__ = [
     "SEED_VALID_ARRAY",
     "SeedValidityError",
     "check_editable_run_seed_validity",
+    "copy_seed_validity",
     "editable_run_seed_validity",
     "is_seed_run",
+    "seed_derived_components",
     "seed_run_validity",
     "training_row_validity",
 ]

@@ -309,6 +309,25 @@ def _compute_metrics(masks_roi: np.ndarray, probs_roi: np.ndarray) -> dict[str, 
     }
 
 
+def _refuse_seed_sources(*sources: ResolvedSubjectRun) -> None:
+    """Refuse a promptable mask seed (or a run made from one) as a merge source.
+
+    A merged run carries no per-row seed validity, so its empty seed rows would
+    reach a raw export as supervised absents. Carrying validity through a merge
+    is not built; the merge refuses instead.
+    """
+
+    from fisheye.shared.subject_mask_seed_validity import is_seed_run, seed_derived_components
+
+    for source in sources:
+        labels = [str(name) for name in source.run_group.attrs.get("mask_labels") or []]
+        if is_seed_run(source.run_group) or seed_derived_components(source.run_group, labels):
+            raise ValueError(
+                f"subject_mask_runs/{source.run_name} is a mask seed or was made from one; "
+                "merge_subject_mask_runs does not carry per-row seed validity, so it refuses it"
+            )
+
+
 def merge_subject_mask_runs(
     zarr_path: Path | str,
     *,
@@ -325,6 +344,7 @@ def merge_subject_mask_runs(
     root = open_zarr_root(zarr_path, mode="r+" if apply else "r")
     body_source = _resolve_subject_run(root, body_run)
     eye_source = _resolve_subject_run(root, eye_run)
+    _refuse_seed_sources(body_source, eye_source)
 
     body_idx = _component_index(body_source, "subject_body")
     eye_left_idx = _component_index(eye_source, "eye_left")
