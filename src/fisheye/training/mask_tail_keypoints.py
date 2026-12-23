@@ -31,6 +31,7 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     derive_canonical_subject_shape_body_frame,
 )
 from fisheye.shared.detect_reason_codec import encode_reason_bytes
+from fisheye.shared.mask_geometry import mask_pixel_centroid
 from fisheye.shared.keypoint_origin import (
     MANUAL,
     MASK_DERIVED,
@@ -79,30 +80,169 @@ HEAD_ANCHORED_RECIPE = {
 }
 
 
-def recipe_with_visible_endpoint(schema_name):
+# Head points taken from approved masks instead of a keypoint run. The tail
+# geometry (recipe ``id``) is unchanged; only the orientation's input differs,
+# so a mask-sourced recipe names this orientation and the head-point method.
+HEAD_POINT_LABELS = ("swim_bladder", "eye_left", "eye_right")
+MASK_CENTROID_HEAD_ORIENTATION = (
+    "approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi"
+)
+MASK_HEAD_POINT_METHOD = "mask_pixel_centroid_plus_half_pixel_continuous_edge_v1"
+# ``mask_pixel_centroid`` reports raster indices (pixel_center: pixel i is
+# centred at i). Stored ``keypoints_roi`` are ``continuous`` ROI points
+# (shared/coordinate_surface_contract.py ROI_POINT_PIXEL_CONVENTION), which the
+# coordinate-spaces contract defines as pixel-edge continuous: pixel i is
+# centred at i + 0.5 (docs/design/2026-10-12-coordinate-spaces-contract).
+PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX = 0.5
+
+
+def mask_centroid_head_points(masks, mask_labels) -> np.ndarray:
+    """Head points (N, 3, 2) from each row's swim_bladder/eye_left/eye_right masks.
+
+    Each point is ``fisheye.shared.mask_geometry.mask_pixel_centroid`` of that
+    row's channel, the unweighted mean of its foreground pixel indices
+    (pixel_center convention), plus 0.5 px in x and y. The result is in the
+    stored keypoint convention: continuous ROI pixels whose origin is the
+    top-left corner of pixel (0, 0), so pixel (i, j) is centred at
+    (i + 0.5, j + 0.5). An empty channel yields NaN for that point: nothing
+    is invented. Left and right are the mask run's own channel names.
+
+    The historical recipes store ``derive_tail_seed``'s tail stations and
+    snout tip in raster-index coordinates; the ``continuous_pixel_edge``
+    recipes store them in this same convention (see ``CONTINUOUS_RECIPE_IDS``).
+    """
+    masks = np.asarray(masks)
+    labels = tuple(mask_labels)
+    if masks.ndim != 4 or masks.dtype != np.uint8 or len(labels) != masks.shape[1]:
+        raise ValueError("Expected uint8 (N,C,H,W) masks with one label per channel")
+    missing = [name for name in HEAD_POINT_LABELS if name not in labels]
+    if missing:
+        raise ValueError(
+            "Mask-derived head points need the mask channels "
+            + ", ".join(HEAD_POINT_LABELS)
+            + "; missing: "
+            + ", ".join(missing)
+        )
+    channels = [labels.index(name) for name in HEAD_POINT_LABELS]
+    points = np.full((len(masks), len(HEAD_POINT_LABELS), 2), np.nan, np.float32)
+    for row in range(len(masks)):
+        for point, channel in enumerate(channels):
+            points[row, point] = mask_pixel_centroid(masks[row, channel])
+    return points + np.float32(PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX)
+
+
+# Pixel convention of a recipe's mask-derived points (2026-12-23).
+#
+# Stored ``keypoints_roi`` are ``continuous`` ROI points: pixel i is centred at
+# i + 0.5 (coordinate-spaces contract, section 2). The subject-shape geometry
+# works on rasters, where pixel i is centred at i. Recipes without
+# ``stored_point_convention`` (every id above) feed head points into that
+# geometry unshifted and store its outputs unshifted: their mask-derived
+# points are raster-index coordinates, 0.5 px up and left of the stored
+# convention. They keep that exact meaning and output.
+#
+# The ``continuous_pixel_edge`` recipes convert at the boundary, both ways:
+# head points (stored convention) enter the geometry minus 0.5 px, and every
+# mask-derived coordinate the payload stores (tail stations, snout tip,
+# ``tail_base_polyline_xy``, ``swim_caudal_anchor_xy``) leaves it plus 0.5 px.
+# Head points are stored unchanged. Pixel tests (the inside-body ``np.rint``
+# lookup, the snout inside-crop test) run on the raster values, so they test
+# exactly the pixels they test under the old recipes. Lengths and spline
+# parameters do not depend on the convention.
+RASTER_INDEX_POINTS = "raster_index"
+CONTINUOUS_PIXEL_EDGE_POINTS = "continuous_pixel_edge"
+POINT_CONVENTIONS = (RASTER_INDEX_POINTS, CONTINUOUS_PIXEL_EDGE_POINTS)
+POINT_CONVENTION_KEY = "stored_point_convention"
+CONTINUOUS_RECIPE_IDS = {
+    LEGACY_RECIPE["id"]: "recovered_head_oriented_subject_shape_tail11_arclength_continuous_px_v1",
+    RECIPE["id"]: "recovered_head_oriented_subject_shape_snout_tail11_arclength_continuous_px_v2",
+    VISIBLE_ENDPOINT_RECIPE_ID: "recovered_head_oriented_subject_shape_visible_endpoint_tail11_continuous_px_v3",
+    HEAD_ANCHORED_RECIPE_ID: "recovered_head_anchored_subject_shape_tail11_continuous_px_v4",
+}
+CONTINUOUS_KEYPOINT_HEAD_ORIENTATION = (
+    "existing_head3_minus_half_pixel_raster_camera_y_down_axes_in_roi"
+)
+CONTINUOUS_MASK_CENTROID_HEAD_ORIENTATION = (
+    "approved_mask_head3_pixel_centroids_minus_half_pixel_raster_camera_y_down_axes_in_roi"
+)
+_CONTINUOUS_RECIPE_FIELDS = {
+    POINT_CONVENTION_KEY: CONTINUOUS_PIXEL_EDGE_POINTS,
+    "geometry_input": "stored_head_points_minus_0.5px_to_raster_index",
+    "geometry_output": "mask_derived_points_plus_0.5px_to_continuous_pixel_edge",
+}
+
+
+def checked_point_convention(value):
+    if value not in POINT_CONVENTIONS:
+        raise ValueError(
+            f"Unknown mask-derived point convention {value!r}; expected one of "
+            + ", ".join(POINT_CONVENTIONS)
+        )
+    return value
+
+
+def recipe_point_convention(recipe) -> str:
+    """Convention a recorded recipe declares; raster index when it declares none."""
+    if not isinstance(recipe, dict) or POINT_CONVENTION_KEY not in recipe:
+        return RASTER_INDEX_POINTS
+    return checked_point_convention(recipe[POINT_CONVENTION_KEY])
+
+
+def _in_convention(recipe, point_convention):
+    if checked_point_convention(point_convention) == RASTER_INDEX_POINTS:
+        return recipe
     return {
-        **recipe_for_schema(schema_name),
-        "id": VISIBLE_ENDPOINT_RECIPE_ID,
-        "crop_border_policy": "accepted_roi_visible_centerline_endpoint_no_extrapolation_v1",
+        **recipe,
+        "id": CONTINUOUS_RECIPE_IDS[recipe["id"]],
+        "orientation": CONTINUOUS_KEYPOINT_HEAD_ORIENTATION,
+        **_CONTINUOUS_RECIPE_FIELDS,
     }
 
 
-def registered_recipe(schema_name: str, *, method: str = "legacy", visible_endpoint: bool = False):
+def mask_head_orientation(point_convention=RASTER_INDEX_POINTS) -> str:
+    """Orientation id of a recipe whose head points are approved-mask centroids."""
+    if checked_point_convention(point_convention) == RASTER_INDEX_POINTS:
+        return MASK_CENTROID_HEAD_ORIENTATION
+    return CONTINUOUS_MASK_CENTROID_HEAD_ORIENTATION
+
+
+def recipe_with_visible_endpoint(schema_name, *, point_convention=RASTER_INDEX_POINTS):
+    return _in_convention(
+        {
+            **recipe_for_schema(schema_name),
+            "id": VISIBLE_ENDPOINT_RECIPE_ID,
+            "crop_border_policy": "accepted_roi_visible_centerline_endpoint_no_extrapolation_v1",
+        },
+        point_convention,
+    )
+
+
+def registered_recipe(
+    schema_name: str,
+    *,
+    method: str = "legacy",
+    visible_endpoint: bool = False,
+    point_convention: str = RASTER_INDEX_POINTS,
+):
     if method == "legacy":
-        return recipe_with_visible_endpoint(schema_name) if visible_endpoint else recipe_for_schema(schema_name)
+        return (
+            recipe_with_visible_endpoint(schema_name, point_convention=point_convention)
+            if visible_endpoint
+            else recipe_for_schema(schema_name, point_convention=point_convention)
+        )
     if method != HEAD_ANCHORED_CENTERLINE_METHOD or schema_name != SCHEMA_NAME:
         raise ValueError("Unsupported training centerline method or pose schema")
     recipe = dict(HEAD_ANCHORED_RECIPE)
     if visible_endpoint:
         recipe["crop_border_policy"] = "accepted_roi_visible_centerline_endpoint_no_extrapolation_v1"
-    return recipe
+    return _in_convention(recipe, point_convention)
 
 
-def recipe_for_schema(schema_name):
+def recipe_for_schema(schema_name, *, point_convention=RASTER_INDEX_POINTS):
     if schema_name == LEGACY_SCHEMA_NAME:
-        return LEGACY_RECIPE
+        return _in_convention(LEGACY_RECIPE, point_convention)
     if schema_name == SCHEMA_NAME:
-        return RECIPE
+        return _in_convention(RECIPE, point_convention)
     raise ValueError(f"Unsupported recovered pose schema: {schema_name}")
 
 
@@ -114,9 +254,22 @@ def derive_tail_seed(
     schema_name: str = SCHEMA_NAME,
     accepted_crop_border_rows: np.ndarray | None = None,
     method: str = "legacy",
+    point_convention: str = RASTER_INDEX_POINTS,
 ) -> dict[str, np.ndarray]:
-    """Keep every row, preserve head coordinates, leave fins/failures as NaNs."""
-    recipe = registered_recipe(schema_name, method=method)
+    """Keep every row, preserve head coordinates, leave fins/failures as NaNs.
+
+    ``point_convention`` is the recipe's (see ``CONTINUOUS_RECIPE_IDS``). The
+    default, ``raster_index``, is the historical behaviour, byte for byte.
+    """
+    recipe = registered_recipe(
+        schema_name, method=method, point_convention=point_convention
+    )
+    # Raster-to-stored offset: 0 for the historical recipes.
+    offset = (
+        PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX
+        if point_convention == CONTINUOUS_PIXEL_EDGE_POINTS
+        else 0.0
+    )
     include_snout = schema_name == SCHEMA_NAME
     masks, head = np.asarray(masks), np.asarray(head_points)
     if (
@@ -133,11 +286,12 @@ def derive_tail_seed(
     body, swim = (
         masks[:, mask_labels.index(name)] for name in ("subject_body", "swim_bladder")
     )
+    geometry_head = head - head.dtype.type(offset) if offset else head
     frame = BodyFrameBatch(
         **derive_canonical_subject_shape_body_frame(
             ("swim_bladder", "eye_left", "eye_right"),
-            head,
-            np.isfinite(head).all(axis=2),
+            geometry_head,
+            np.isfinite(geometry_head).all(axis=2),
         )
     )
     snout = _compute_snout_tip_batch(
@@ -216,6 +370,8 @@ def derive_tail_seed(
             reasons[row] = "tail_station_outside_body"
             continue
         points[row, 3:14] = xy
+        if offset:
+            points[row, 3:14] += points.dtype.type(offset)
         origins[row, 3:14] = ORIGIN_CODES["mask_derived"]
         valid[row], reasons[row], length[row], parameters[row] = True, "ok", arc, u
     result = {
@@ -225,8 +381,14 @@ def derive_tail_seed(
         "tail_failure_reason": reasons,
         "tail_arc_length_px": length,
         "tail_spline_u": parameters,
-        "tail_base_polyline_xy": center.tail_base_xy,
-        "swim_caudal_anchor_xy": anchor.point_xy,
+        "tail_base_polyline_xy": (
+            center.tail_base_xy + center.tail_base_xy.dtype.type(offset)
+            if offset else center.tail_base_xy
+        ),
+        "swim_caudal_anchor_xy": (
+            anchor.point_xy + anchor.point_xy.dtype.type(offset)
+            if offset else anchor.point_xy
+        ),
         "training_eligible": np.zeros(n, dtype=bool),
     }
     if accepted is not None:
@@ -245,6 +407,8 @@ def derive_tail_seed(
         snout_reasons[snout_valid & ~inside] = "snout_outside_crop"
         snout_valid &= inside
         points[snout_valid, 18] = snout.point_xy[snout_valid]
+        if offset:
+            points[snout_valid, 18] += points.dtype.type(offset)
         origins[snout_valid, 18] = ORIGIN_CODES["mask_derived"]
         result.update(
             {

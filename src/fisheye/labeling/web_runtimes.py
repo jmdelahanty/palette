@@ -1209,7 +1209,11 @@ def _subject_mask_tail_border_status(runtime, *, store, roi_idx: int, mask: np.n
                     seed_reason = str(decode_reason_bytes(seed["reason_bytes"][roi_idx:roi_idx + 1])[0])
             break
     offer = tail_successor_offer(store, runtime)
-    if offer and int(offer.get("tail_refresh_mask_revision") or -1) == _subject_mask_edit_revision(runtime):
+    if (
+        offer
+        and offer.get("tail_refresh_status") == "complete"
+        and int(offer.get("tail_refresh_mask_revision") or -1) == _subject_mask_edit_revision(runtime)
+    ):
         failure = next((item for item in offer.get("tail_refresh_failures", []) if int(item.get("roi_idx", -1)) == roi_idx), None)
         visible = roi_idx in offer.get("tail_refresh_visible_endpoint_rows", [])
         outcome = {

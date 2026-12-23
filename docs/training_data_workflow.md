@@ -684,7 +684,9 @@ the anchor placed, so no frame loses its box: a frame without a box would be
 read as a frame without a fish.
 
 The result is a new `refined_detect_runs/<run>` written by the curation
-writer, with reason `keypoint_anchor_box_unreviewed` and a
+writer. Its rows are curated rows with no detector row behind them (source
+kind `manual`, none flagged as edited), with reason
+`keypoint_anchor_box_unreviewed` and a
 `source_keypoint_anchor` record (the keypoint run and its review status, the
 crop run, the accepted box review, the size and edge rules). As for an
 imported box table, **the boxes are unreviewed candidates**: the run is
@@ -692,6 +694,257 @@ selector-ineligible, has no review status, and changes nothing about the
 accepted review or the crops cut from it. Training export still needs the new
 run reviewed in the labeling web app and accepted with
 `accept_detect_review --selector-ineligible-candidate`.
+
+Acceptance without a review session is possible on a stated basis, when the
+person responsible decides the rule and the reviewed keypoints are enough:
+
+```bash
+scripts/py -m fisheye.utils.accept_detect_review "$TRAINING_ZARR" \
+  --refined-run refined_swim_bladder_boxes_YYYYMMDD \
+  --state approved --method algorithmic --intended-use training \
+  --reviewer <who decided> --notes "<who decided, when, and why>" \
+  --selector-ineligible-candidate --review-basis derived_from_reviewed_keypoints
+```
+
+The review status then records `review_basis` and the evidence copied from the
+run's own record (the keypoint source and its review). It does not say a
+person looked at the frames. The command refuses a run whose record does not
+carry that evidence, and a run that leaves any frame without a box.
+
+The basis covers only the boxes the tool wrote. At acceptance the run's boxes
+are read and compared with them: with the digest the anchor tool recorded when
+it wrote the run (`written_boxes`), or, for `recovered_historical_review`, with
+the store's recovered boxes. A run with a changed, added, removed or reordered
+row is refused, and so is an anchor run made before that digest was recorded
+(seed it again). A run a person edited is accepted the usual way, after a
+review session in the box app.
+
+### Tail keypoints from reviewed masks: where the head points come from
+
+`fisheye.training.native_mask_tail_review` seeds a 19-point annotation version
+(`head_tail11_fins_v2`) from a store's approved dense masks; the full
+description is in `docs/training/native_mask_tail_review.md`. The tail is
+oriented by three head points, `swim_bladder`, `eye_left` and `eye_right`.
+`--head-source` names where they come from, and there is no fallback between
+the two:
+
+```bash
+# Head points from an approved keypoint run (the default).
+scripts/py -m fisheye.training.native_mask_tail_review "$TRAINING_ZARR" \
+  --mask-run <approved mask run> --head-source keypoints \
+  --keypoint-run <approved refined keypoint run> \
+  --version tail19_v001 --report receipt.json
+
+# Head points from the approved masks themselves; no keypoint run is read.
+scripts/py -m fisheye.training.native_mask_tail_review "$TRAINING_ZARR" \
+  --mask-run <approved mask run> --head-source masks \
+  --version tail19_v002 --report receipt.json
+```
+
+Both are dry runs unless `--apply` is given.
+
+- `keypoints` behaves exactly as before the option existed. `--keypoint-run`
+  is required, and the run's head, snout and fin landmarks are carried by name
+  (origin `existing_keypoint`).
+- `masks` refuses `--keypoint-run`. The mask run must also carry `eye_left`
+  and `eye_right` channels, with every component approved as before. Each head
+  point is the pixel centroid of that row's channel
+  (`fisheye.shared.mask_geometry.mask_pixel_centroid`) plus half a pixel, which
+  puts it in the stored keypoint convention (pixel `i` is centred at
+  `i + 0.5`). Left and right are the mask run's own channel names. The snout
+  tip is derived from the body mask and the fins start missing. Head points
+  are recorded with origin `mask_derived`.
+- With `masks`, a row whose swim-bladder or eye channel is empty keeps that
+  head point missing. The row stays in the version, no tail is derived, and
+  the reason is recorded (`tail_derivation_failed:...`).
+- The version records its head source: the source binding carries
+  `head_source: masks` and `head_point_method`, and names no keypoint run; the
+  recipe's `orientation` is
+  `approved_mask_head3_pixel_centroids_minus_half_pixel_raster_camera_y_down_axes_in_roi`
+  (versions made before 2026-12-23:
+  `approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi`).
+  Keypoint-sourced versions carry none of these binding keys.
+- A mask Apply in the labeling web app does not refresh the tail of a
+  mask-sourced version (`tail_refresh_status:
+  not_supported_mask_head_source`, shown in the mask editor as a notice and
+  recorded so it is still shown after a reload); the mask edits are still
+  applied. Training export then refuses the existing version (see "Training
+  export refuses tail labels whose masks were corrected"). Derive a
+  new version from the corrected masks with `--head-source masks
+  --refined-mask-run <mask edit run>`. Its head points are recomputed from the
+  corrected masks. A version's corrected masks seed only a version with the
+  same head source.
+
+### Pixel convention of mask-derived tail points
+
+Stored keypoints are `continuous` ROI points: pixel `i` is centred at
+`i + 0.5` (coordinate-spaces contract, section 2). The subject-shape geometry
+that derives the tail works on mask rasters, where pixel `i` is centred at
+`i`. Versions made before 2026-12-23 stored that geometry's output unshifted,
+so their untouched mask-derived points (tail stations, snout tip; origin
+`mask_derived`) are half a pixel up and to the left of where the same point
+would be stored by a person. Points a person placed (origin `manual`) and
+head points carried from keypoints (`existing_keypoint`) are where they were
+put.
+
+New versions use recipes that convert at the boundary, and say so in their
+`derivation_recipe`: `stored_point_convention: continuous_pixel_edge`, with
+`geometry_input` (head points minus 0.5 px into the raster geometry) and
+`geometry_output` (mask-derived points plus 0.5 px out of it). Each
+historical recipe id has a named successor:
+
+| Historical recipe id | New recipe id |
+|---|---|
+| `recovered_head_oriented_subject_shape_tail11_arclength_v1` | `recovered_head_oriented_subject_shape_tail11_arclength_continuous_px_v1` |
+| `recovered_head_oriented_subject_shape_snout_tail11_arclength_v2` | `recovered_head_oriented_subject_shape_snout_tail11_arclength_continuous_px_v2` |
+| `recovered_head_oriented_subject_shape_visible_endpoint_tail11_v3` | `recovered_head_oriented_subject_shape_visible_endpoint_tail11_continuous_px_v3` |
+| `recovered_head_anchored_subject_shape_tail11_v4` | `recovered_head_anchored_subject_shape_tail11_continuous_px_v4` |
+
+The orientation names change with them
+(`existing_head3_minus_half_pixel_raster_camera_y_down_axes_in_roi`, and the
+mask-sourced one above). `tail_base_polyline_xy` and `swim_caudal_anchor_xy`
+are shifted the same way; lengths and spline parameters do not change. The
+inside-body and inside-crop tests run on the raster values, so they test the
+same pixels as before.
+
+- `native_mask_tail_review` and `recover_merged_subject_masks` make new
+  versions with the new recipes. A `--resume` of a recovered version whose seed
+  was already published keeps that version's recipes.
+- A mask-Apply successor (and a geometry upgrade) keeps its source version's
+  convention, so no version mixes conventions among its mask-derived points
+  and existing successors resume and validate unchanged. An older lineage
+  therefore stays in the older convention. To move it, generate a fresh
+  version from its latest corrected masks (`--refined-mask-run`); keypoint
+  edits made in the older lineage are not carried into it.
+- Existing versions are not rewritten, and export does not shift them. Their
+  recipe id says which convention their mask-derived points are in.
+
+
+A 19-point tail version (`refined_keypoints_runs/head_tail11_fins_edit_<version>`,
+from `native_mask_tail_review`, `recover_merged_subject_masks` or a mask-Apply
+successor) was derived from masks. The version keeps a sealed copy of those
+pixels in `subject_mask_runs/<source_subject_mask_run>`. Corrections land in its
+editable mask run, `refined_subject_masks_runs/mask_tail_edit_<version>` (or
+`recovered_masks_edit_<version>`), and, for a successor or a version made with
+`--refined-mask-run`, in the editable run it was taken from.
+
+Training export compares, row by row, the sealed pixels with the current pixels
+of those editable runs, in the channels the labels were derived from:
+`subject_body` and `swim_bladder` for a keypoint-sourced head, plus `eye_left`
+and `eye_right` for a mask-sourced head (`--head-source masks`). Other channels
+are ignored, so an eye correction does not affect a keypoint-sourced version.
+If any row differs, the version is outdated and export refuses the whole run.
+The message names the run, the number of rows, the first rows (row index,
+frame index and channels) and the runs compared. There is no override, and
+outdated rows are never dropped silently. A version whose sealed pixels or
+editable run cannot be found (or that matches more than one editable run) is
+refused as unverifiable.
+
+Two ways out:
+
+- Remake the version from the corrected masks. A mask Apply in the labeling
+  web app publishes a successor for a keypoint-sourced version
+  (`fisheye.training.mask_tail_apply_refresh`); otherwise run
+  `native_mask_tail_review` or `recover_merged_subject_masks` with
+  `--refined-mask-run <the corrected mask edit run>` and a new `--version`.
+- Give the outdated run another review state, so it is not the approved run.
+
+A remade version is current until its own masks, or the run it was taken
+from, are corrected again. The check is
+`fisheye.training.mask_derivation_currency.check_mask_derivation`; export
+calls it from `reviewed_keypoint_selection.build_reviewed_run_selection` and
+`export_keypoint_training_zarr` (merged pose export). Runs that are not
+mask-derived tail versions are not affected.
+
+### Recordings whose video no longer exists (recovered stores)
+
+Some recordings survive only as `<recording>_recovered_training.zarr`: the
+downsampled frames, reviewed boxes and reviewed pose crops that a merged
+training set kept (`recovered_sources`). The video and the camera frames are
+gone. Such a store takes a second, declared kind of base, the **recovered
+training frame base**, inside the same store:
+
+```bash
+# 1. The base: the recovered 640 px frames, pixel for pixel.
+scripts/py -m fisheye.utils.publish_recovered_training_frame_base \
+  "$RECOVERED_ZARR" --camera-frame-hw 4512 4512
+
+# 2. The reviewed boxes the store already holds, as a refined run.
+scripts/py -m fisheye.utils.seed_refined_detect_from_recovered_boxes \
+  "$RECOVERED_ZARR" --run-name refined_recovered_boxes_YYYYMMDD
+
+# 3. Accept them on the review that happened before the recovery.
+scripts/py -m fisheye.utils.accept_detect_review "$RECOVERED_ZARR" \
+  --refined-run refined_recovered_boxes_YYYYMMDD \
+  --state approved --method manual --intended-use training \
+  --reviewer <who decided> --notes "<who decided, when, and why>" \
+  --selector-ineligible-candidate --review-basis recovered_historical_review
+
+# 4. Boxes centred on the reviewed swim bladder, from the recovered pose rows.
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$RECOVERED_ZARR" --anchor swim_bladder \
+  --source-refined-run refined_recovered_boxes_YYYYMMDD \
+  --run-name refined_swim_bladder_boxes_YYYYMMDD
+```
+
+Steps 1, 2 and 4 are dry runs unless `--apply` is given.
+
+For more than one store, run the same five steps as one campaign of the
+generic chain runner (`workflows/chains/recovered_training_store.json`), so
+every store is made by the same pinned code and checked by the same validators:
+
+```bash
+# 1. Seal one task per store. The notes are recorded with each acceptance, so
+#    they say who decided, when, and on what ground.
+scripts/py -m fisheye.utils.seal_recovered_training_store_tasks \
+  --campaign-dir "$CAMPAIGN_DIR" --run-tag jan_YYYYMMDD_v1 \
+  --camera-frame-hw 4512 4512 --reviewer <who decided> \
+  --boxes-acceptance-note "<who decided, when, and why>" \
+  --anchor-acceptance-note "<who decided, when, and why>" \
+  --store "$RECOVERED_ZARR_1" --store "$RECOVERED_ZARR_2"
+
+# 2. Look, then run.
+scripts/palette_flow.sh dry-run chain --config "$CAMPAIGN_DIR/campaign.json"
+scripts/palette_flow.sh run chain --config "$CAMPAIGN_DIR/campaign.json"
+```
+
+The chain's steps are `publish_frame_base`, `recovered_boxes`,
+`accept_recovered_boxes`, `anchor_boxes` and `accept_anchor_boxes`. A store
+with a frame that has no reviewed pose row stops at the `anchor_boxes` gate
+(`recovered_pose_rows_cover_every_frame`) and is reported as waiting; its
+first three steps still complete. The two acceptance steps record the sealed
+reviewer and note, and their validators refuse an acceptance by anyone else
+or with another note.
+
+What the base is, and is not:
+
+- It holds `raw_video/images_ds` only. There is no `images_full`, no resize
+  method and no pixel contract, and its publication record
+  (`recovered_training_frame_base_publication`) says so:
+  `camera_frames_available: false`, `pixel_contract: null`.
+- `raw_video/original_frame_indices` is each frame's row in the deleted
+  training store (`frame_index_domain: legacy_training_sample_row`), not a
+  camera frame number. The camera frame number is not known.
+- The camera frame size is not recorded in recovered data. It is stated on the
+  command line and checked against the store's pose crops, which are at camera
+  scale: they only land where the crop rule puts them if the size is right.
+- Nothing the recovery wrote is changed. Its array digests are recomputed
+  before and after, and the store's consolidated metadata is refreshed after
+  every write.
+
+Box import, the two seeding tools, box review in the labeling web app and box
+acceptance work on it. The crop publisher and the publication of a registered
+detector run refuse it, saying that the base has no camera frames.
+
+For step 4 the keypoints are the recovered pose rows, and each crop's corner
+on the camera frame comes from the crop rule of the time
+(`fisheye.training.recovered_pose_placement`; known to within one camera
+pixel). Every row is checked against its own stored frame before a box is
+written: the crop must be found within 2.5 px (of the stored frame) of the
+rule's place, and a window around the anchor must match there. A store gets a
+run only if every frame has a reviewed row that passes, because acceptance
+needs a box on every frame; otherwise the command writes nothing and names the
+frames.
 
 The archive must be a published sampled training base that is still a
 selector-ineligible candidate, as for `import_refined_detect_boxes`.

@@ -772,7 +772,10 @@
           tailFailures.length + " failure(s). " +
           (tailTasks.length ? "Find " + tailTasks.map((task) => escapeSupportText(task.task_id)).join(", ") +
             " in <a href=\"/my-work\">your task queue</a>." : "") + "</p>"
-        : "";
+        : (tailOffer?.tail_refresh_detail
+          ? "<p class=\"status error\"><b>Tail review not refreshed</b> Mask revision " + Number(tailOffer.tail_refresh_mask_revision) + ". " +
+            escapeSupportText(tailOffer.tail_refresh_detail) + "</p>"
+          : "");
       document.getElementById("summary").innerHTML =
         "<p><b>ROI</b> " + payload.roi_idx + " / <b>" + (payload.frame_index_domain === "legacy_training_sample_row" ? "source training row" : "frame") + "</b> " + (payload.frame_idx ?? "") + "</p>" +
         "<p><b>Position</b> " + (state.position + 1) + " of " + state.total + "</p>" +

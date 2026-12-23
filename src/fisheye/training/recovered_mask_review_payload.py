@@ -12,13 +12,18 @@ from fisheye.shared.run_provenance import build_writer_run_provenance
 from fisheye.shared.recovered_training_review_contract import (
     COORDINATE_SYSTEM,
     REVIEW_SCHEMA,
+    NATIVE_HEAD_SOURCE_MASKS,
     NATIVE_REVIEW_SCHEMA,
     NATIVE_COORDINATE_SYSTEM,
     initial_contract_digest,
+    native_head_source,
 )
 from fisheye.shared.keypoint_origin import (
     EXISTING_KEYPOINT,
     EXISTING_KEYPOINT_CODE,
+    MANUAL,
+    MASK_DERIVED,
+    MISSING,
     keypoint_origin_codebook,
 )
 from fisheye.shared.zarr_run_completion import (
@@ -27,6 +32,10 @@ from fisheye.shared.zarr_run_completion import (
     require_runs_parent,
 )
 from fisheye.training.mask_tail_keypoints import (
+    HEAD_POINT_LABELS,
+    RASTER_INDEX_POINTS,
+    mask_head_orientation,
+    MASK_HEAD_POINT_METHOD,
     ORIGIN_CODES,
     SCHEMA_NAME,
     derive_tail_seed,
@@ -120,8 +129,14 @@ def build_review_payload(
     derivation_method="legacy",
     row_method_codes=None,
     reference_crop_run=None,
+    point_convention=RASTER_INDEX_POINTS,
 ):
     """Build one payload version in a private local root.
+
+    ``point_convention`` selects the recipe family (``mask_tail_keypoints``):
+    ``raster_index`` reproduces the historical recipes byte for byte and is
+    the default for that reason; new initial versions pass
+    ``continuous_pixel_edge``, and successors pass their source's convention.
 
     With ``reference_crop_run`` (tail-successor format v2) no crop run is
     written; every run records that existing crop run as ``source_crop_run``
@@ -158,8 +173,25 @@ def build_review_payload(
     recipe = registered_recipe(
         pose_schema, method=derivation_method,
         visible_endpoint=accepted_rows is not None,
+        point_convention=point_convention,
     )
-    if native:
+    mask_head = native and native_head_source(binding) == NATIVE_HEAD_SOURCE_MASKS
+    if mask_head:
+        # Head points are approved-mask centroids; no keypoint run was read.
+        if (
+            binding.get("head_point_method") != MASK_HEAD_POINT_METHOD
+            or binding.get("head_point_labels") != list(HEAD_POINT_LABELS)
+            or "keypoint_run" in binding
+        ):
+            raise ValueError("Invalid mask-sourced native head-point binding")
+        recipe = {
+            **recipe,
+            "orientation": mask_head_orientation(point_convention),
+            "head_point_method": MASK_HEAD_POINT_METHOD,
+            "existing_keypoint_policy": "none_no_keypoint_run_read_v1",
+            "tail_policy": "derive_all_11_stations_from_mask",
+        }
+    elif native:
         recipe = {
             **recipe,
             "existing_keypoint_policy": "preserve_head_snout_fins_by_name_v1",
@@ -210,7 +242,9 @@ def build_review_payload(
         ),
         params={"recipe": recipe, "version": version, "pose_schema": pose_schema},
         input_run_ids=(
-            {
+            {"native_masks": binding["mask_run"]}
+            if mask_head
+            else {
                 "native_masks": binding["mask_run"],
                 "native_keypoints": binding["keypoint_run"],
             }
@@ -275,7 +309,7 @@ def build_review_payload(
             raise ValueError("Legacy recipe cannot accept per-row method codes")
         derived = derive_tail_seed(
             arrays["masks_roi"], labels, arrays["head_keypoints_roi"],
-            schema_name=pose_schema,
+            schema_name=pose_schema, point_convention=point_convention,
             **({"accepted_crop_border_rows": accepted_rows} if accepted_rows is not None else {}),
         )
     else:
@@ -292,7 +326,7 @@ def build_review_payload(
         if np.any(codes == 0):
             derived = derive_tail_seed(
                 arrays["masks_roi"], labels, arrays["head_keypoints_roi"],
-                schema_name=pose_schema,
+                schema_name=pose_schema, point_convention=point_convention,
                 **({"accepted_crop_border_rows": accepted_rows} if accepted_rows is not None else {}),
             )
         else:
@@ -303,6 +337,7 @@ def build_review_payload(
                 arrays["masks_roi"][selected], labels,
                 arrays["head_keypoints_roi"][selected],
                 schema_name=pose_schema, method=derivation_method,
+                point_convention=point_convention,
                 **({"accepted_crop_border_rows": accepted_rows[selected]} if accepted_rows is not None else {}),
             )
             if derived is None:
@@ -312,7 +347,15 @@ def build_review_payload(
                     derived[name][selected] = values
         derived["tail_derivation_method_code"] = codes.copy()
     origins = ORIGIN_CODES
-    if native:
+    if mask_head:
+        # derive_tail_seed marks finite head points recovered_head; these came
+        # from the masks. Snout and tail are already mask_derived; fins missing.
+        origins = keypoint_origin_codebook(MISSING, MASK_DERIVED, MANUAL)
+        head_finite = np.isfinite(derived["keypoints_roi"][:, :3]).all(axis=2)
+        derived["keypoint_origin"][:, :3] = np.where(
+            head_finite, origins[MASK_DERIVED], origins[MISSING]
+        )
+    elif native:
         # Native source labels are mapped by name. Tail stations, including the
         # tip, are one new mask-derived arc-length sequence. Historical points
         # remain available in source_keypoints_roi and its bound label list.
@@ -405,7 +448,7 @@ def build_review_payload(
             )
         }
     )
-    if native:
+    if native and not mask_head:
         values["source_keypoints_roi"] = arrays["source_keypoints_roi"]
     seed = create(
         paths["seed"],
