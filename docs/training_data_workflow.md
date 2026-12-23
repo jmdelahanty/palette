@@ -772,6 +772,44 @@ Both are dry runs unless `--apply` is given.
   corrected masks. A version's corrected masks seed only a version with the
   same head source.
 
+### Training export refuses tail labels whose masks were corrected
+
+A 19-point tail version (`refined_keypoints_runs/head_tail11_fins_edit_<version>`,
+from `native_mask_tail_review`, `recover_merged_subject_masks` or a mask-Apply
+successor) was derived from masks. The version keeps a sealed copy of those
+pixels in `subject_mask_runs/<source_subject_mask_run>`. Corrections land in its
+editable mask run, `refined_subject_masks_runs/mask_tail_edit_<version>` (or
+`recovered_masks_edit_<version>`), and, for a successor or a version made with
+`--refined-mask-run`, in the editable run it was taken from.
+
+Training export compares, row by row, the sealed pixels with the current pixels
+of those editable runs, in the channels the labels were derived from:
+`subject_body` and `swim_bladder` for a keypoint-sourced head, plus `eye_left`
+and `eye_right` for a mask-sourced head (`--head-source masks`). Other channels
+are ignored, so an eye correction does not affect a keypoint-sourced version.
+If any row differs, the version is outdated and export refuses the whole run.
+The message names the run, the number of rows, the first rows (row index,
+frame index and channels) and the runs compared. There is no override, and
+outdated rows are never dropped silently. A version whose sealed pixels or
+editable run cannot be found (or that matches more than one editable run) is
+refused as unverifiable.
+
+Two ways out:
+
+- Remake the version from the corrected masks. A mask Apply in the labeling
+  web app publishes a successor for a keypoint-sourced version
+  (`fisheye.training.mask_tail_apply_refresh`); otherwise run
+  `native_mask_tail_review` or `recover_merged_subject_masks` with
+  `--refined-mask-run <the corrected mask edit run>` and a new `--version`.
+- Give the outdated run another review state, so it is not the approved run.
+
+A remade version is current until its own masks, or the run it was taken
+from, are corrected again. The check is
+`fisheye.training.mask_derivation_currency.check_mask_derivation`; export
+calls it from `reviewed_keypoint_selection.build_reviewed_run_selection` and
+`export_keypoint_training_zarr` (merged pose export). Runs that are not
+mask-derived tail versions are not affected.
+
 ### Recordings whose video no longer exists (recovered stores)
 
 Some recordings survive only as `<recording>_recovered_training.zarr`: the
