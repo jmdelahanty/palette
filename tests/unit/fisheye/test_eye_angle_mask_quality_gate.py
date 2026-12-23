@@ -1268,7 +1268,7 @@ def test_selector_and_empty_names_and_v5_are_refused(tmp_path, monkeypatch) -> N
             mask_quality_run=QUALITY_RUN,
             **tmv6._MATERIALIZE_ARGS,
         )
-    with pytest.raises(ValueError, match="needs its named quality run"):
+    with pytest.raises(ValueError, match="without --mask-quality-run"):
         _resolve(source, V6, mask_quality_store=members.store)
 
 
@@ -1746,6 +1746,44 @@ def test_plan_reuse_refuses_another_store_or_run(tmp_path, monkeypatch) -> None:
             )
 
 
+def test_quality_store_without_a_quality_run_is_refused_plainly(tmp_path, monkeypatch) -> None:
+    source, members = build_gated_v6_source(tmp_path, monkeypatch)
+    message = "--mask-quality-store was given without --mask-quality-run"
+    # Direct writer CLI.
+    with pytest.raises(ValueError, match=message):
+        run_writer(source, "eye_store_only", V6, "--mask-quality-store", members.store)
+    root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    assert "analysis/eye_angle_runs/eye_store_only" not in root
+    # Materializer plan (the materializer CLI's path) and its CLI entry point.
+    with pytest.raises(ValueError, match=message):
+        mod.build_eye_angle_materialization_plan(
+            source,
+            scratch_root=tmp_path / "scratch",
+            run_name="eye_store_only",
+            eye_angle_method_version=V6,
+            mask_quality_store=members.store,
+            **tmv6._MATERIALIZE_ARGS,
+        )
+    with pytest.raises(ValueError, match=message):
+        mod.main(
+            [
+                str(source),
+                "--scratch-root",
+                str(tmp_path / "scratch_cli"),
+                "--run-name",
+                "eye_store_only",
+                "--subject-shape-run",
+                "shape_1",
+                "--keypoint-run",
+                "kp_raw_1",
+                "--eye-angle-method-version",
+                V6,
+                "--mask-quality-store",
+                members.store,
+            ]
+        )
+
+
 def test_store_missing_run_missing_and_store_inside_recording(tmp_path, monkeypatch) -> None:
     source, members = build_gated_v6_source(tmp_path, monkeypatch)
     zarr.consolidate_metadata(str(source))
@@ -1771,7 +1809,7 @@ def test_store_missing_run_missing_and_store_inside_recording(tmp_path, monkeypa
         with pytest.raises(ValueError, match=message):
             run_writer(source, "eye_x", V6, *argv)
     shutil.rmtree(inside)
-    with pytest.raises(ValueError, match="needs --mask-quality-run"):
+    with pytest.raises(ValueError, match="without --mask-quality-run"):
         mod.build_eye_angle_materialization_plan(
             source,
             scratch_root=tmp_path / "scratch",

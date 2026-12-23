@@ -412,6 +412,13 @@ EYE_ANGLE_MASK_QUALITY_ROW_IDENTITY_RULE = (
     "rows' arrays row for row, and source_mask_row_ids equal arange(row_count)"
 )
 EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_ID = "palette.eye_angle_mask_quality_source"
+# One refusal for a quality store named without a quality run (direct writer,
+# resolver and materializer alike).
+EYE_ANGLE_MASK_QUALITY_STORE_WITHOUT_RUN_MESSAGE = (
+    "--mask-quality-store was given without --mask-quality-run: a quality store "
+    "only says where a quality run lives, so name the quality run with "
+    "--mask-quality-run (or drop --mask-quality-store for an ungated run)."
+)
 EYE_ANGLE_MASK_QUALITY_SOURCE_SCHEMA_VERSION = 1
 EYE_ANGLE_MASK_QUALITY_GATE_ID = "per_eye_proposed_component_usable_gate_v1"
 EYE_ANGLE_WORKER_INPUT_ATTESTATION_SCHEMA_ID = (
@@ -5592,7 +5599,9 @@ def _resolve_eye_angle_inputs(
             f"{EYE_ANGLE_METHOD_VERSION_V7}."
         )
     if mask_quality_run is None:
-        if _staged_mask_quality_record is not None or mask_quality_store is not None:
+        if mask_quality_store is not None:
+            raise ValueError(EYE_ANGLE_MASK_QUALITY_STORE_WITHOUT_RUN_MESSAGE)
+        if _staged_mask_quality_record is not None:
             raise ValueError(
                 "A staged eye-mask quality record needs its named quality run."
             )
@@ -8322,6 +8331,8 @@ def run(
     )
     mask_quality_run = getattr(args, "mask_quality_run", None)
     mask_quality_store = getattr(args, "mask_quality_store", None)
+    if mask_quality_store is not None and mask_quality_run is None:
+        raise ValueError(EYE_ANGLE_MASK_QUALITY_STORE_WITHOUT_RUN_MESSAGE)
     staged_mask_quality_record = (
         _staged_mask_quality_record_from_input_receipt(_staged_input_integrity_receipt)
         if _staged_input_integrity_receipt is not None

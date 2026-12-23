@@ -519,7 +519,10 @@ class EyeAngleMaterializationPlan:
         mask_quality_metadata = None
         if "mask_quality_store" in payload:
             if mask_quality_run is None:
-                raise ValueError("Eye-angle plan names a quality store without its run.")
+                raise ValueError(
+                    "Eye-angle plan names a quality store but no quality run; a "
+                    "quality store needs its mask_quality_run named in the plan."
+                )
             (
                 mask_quality_store,
                 mask_quality_files,
@@ -1776,7 +1779,7 @@ def build_eye_angle_materialization_plan(
             mask_quality_run
         )
     elif mask_quality_store is not None:
-        raise ValueError("--mask-quality-store needs --mask-quality-run.")
+        raise ValueError(eye_writer.EYE_ANGLE_MASK_QUALITY_STORE_WITHOUT_RUN_MESSAGE)
     if mask_quality_store is not None:
         mask_quality_store = eye_writer.resolve_subject_mask_quality_store_path(
             mask_quality_store
