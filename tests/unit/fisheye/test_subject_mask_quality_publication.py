@@ -34,6 +34,7 @@ from fisheye.shared.zarr.subject_mask_validation_receipt import (
 )
 from fisheye.shared.zarr.subject_mask_quality_schema import (
     SUBJECT_MASK_QUALITY_SCHEMA_V1,
+    SubjectMaskQualityComposableSourceReference,
     SubjectMaskQualitySourceReference,
 )
 from fisheye.shared.zarr.subject_mask_schema import SubjectMaskComponentRegistry
@@ -252,33 +253,11 @@ def test_receipt_bound_publication_validation_reads_metadata_only(
 def test_composable_source_is_verified_during_required_quality_compute(
     tmp_path: Path,
 ) -> None:
-    arrays, source_manifest, _source = _fixture()
+    arrays, _manifest, _source = _fixture()
     masks = arrays["masks_roi"]
-    mask_units = [
-        {
-            "start_row": 0,
-            "stop_row": int(masks.shape[0]),
-            "decoded_bytes": int(masks.nbytes),
-            "sha256": sha256_array(masks),
-        }
-    ]
-    identities: dict[str, dict[str, object]] = {}
-    for path, values in arrays.items():
-        identities[path] = {
-            "shape": list(values.shape),
-            "dtype": str(values.dtype),
-            "digest_algorithm": SUBJECT_MASK_ARRAY_DIGEST_ALGORITHM,
-            "sha256": sha256_array(values),
-        }
-    identities["masks_roi"] = {
-        "shape": list(masks.shape),
-        "dtype": str(masks.dtype),
-        "digest_algorithm": SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
-        "identity_unit_rows": SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_UNIT_ROWS,
-        "unit_count": 1,
-        "units_digest": canonical_json_sha256(mask_units),
-        "units": mask_units,
-    }
+    identities = _composable_identities(arrays)
+    # The expectation must be the named refined manifest's own declarations.
+    source_manifest = _composable_manifest(identities)
     expectation = SubjectMaskQualityComposableSourceExpectation(
         run_name="refined_subject_masks_001",
         manifest_digest=canonical_json_sha256(source_manifest),
@@ -299,26 +278,134 @@ def test_composable_source_is_verified_during_required_quality_compute(
         created_by="pytest",
     )
 
+    # Default: the whole-array form the recording bundle's inline quality
+    # and presentation cache bind.
     assert publication.source.dense_array_values_sha256 == sha256_array(masks)
     assert publication.source.source_array_values_sha256 == {
         path: sha256_array(values) for path, values in arrays.items()
     }
 
-    tampered = {path: values.copy() for path, values in arrays.items()}
-    tampered["masks_roi"][0, 0, 0, 0] ^= np.uint8(1)
-    with pytest.raises(ValueError, match="composable core identity"):
+    for seal in (False, True):
+        tampered = {path: values.copy() for path, values in arrays.items()}
+        tampered["masks_roi"][0, 0, 0, 0] ^= np.uint8(1)
+        with pytest.raises(ValueError, match="composable core identity"):
+            publish_selector_ineligible_subject_mask_quality_snapshot(
+                tampered,
+                n_frames=4,
+                components=_components(),
+                source=expectation,
+                source_manifest=source_manifest,
+                destination=root / f"tampered_{seal}.zarr",
+                run_id="quality_composable_tampered",
+                shadow_root=root,
+                source_compute_block_bytes=512,
+                created_by="pytest",
+                seal_verified_composable_source=seal,
+            )
+        assert not (root / f"tampered_{seal}.zarr").exists()
+    # A tampered narrow array is refused in the sealed form as well.
+    narrow = {path: values.copy() for path, values in arrays.items()}
+    narrow["instance_key"][0] = np.uint64(999)
+    with pytest.raises(ValueError, match="composable source-array mismatch"):
         publish_selector_ineligible_subject_mask_quality_snapshot(
-            tampered,
+            narrow,
             n_frames=4,
             components=_components(),
             source=expectation,
             source_manifest=source_manifest,
-            destination=root / "tampered.zarr",
-            run_id="quality_composable_tampered",
+            destination=root / "narrow.zarr",
+            run_id="quality_composable_narrow",
             shadow_root=root,
             source_compute_block_bytes=512,
             created_by="pytest",
+            seal_verified_composable_source=True,
         )
+
+
+def test_verified_inline_composable_source_can_be_sealed_as_composable(
+    tmp_path: Path,
+) -> None:
+    arrays, _manifest, whole_source = _fixture()
+    identities = _composable_identities(arrays)
+    source_manifest = _composable_manifest(identities)
+    expectation = SubjectMaskQualityComposableSourceExpectation(
+        run_name="refined_subject_masks_001",
+        manifest_digest=canonical_json_sha256(source_manifest),
+        component_registry_digest=canonical_json_sha256(_components().as_manifest()),
+        source_array_logical_identities=identities,
+    )
+    root = tmp_path / "quality"
+    kwargs = dict(
+        n_frames=4,
+        components=_components(),
+        source_manifest=source_manifest,
+        shadow_root=root,
+        source_compute_block_bytes=512,
+        compute_workers=2,
+        created_by="pytest",
+    )
+    sealed = publish_selector_ineligible_subject_mask_quality_snapshot(
+        arrays,
+        source=expectation,
+        destination=root / "sealed.zarr",
+        run_id="quality_sealed_001",
+        seal_verified_composable_source=True,
+        **kwargs,
+    )
+    default = publish_selector_ineligible_subject_mask_quality_snapshot(
+        arrays,
+        source=expectation,
+        destination=root / "default.zarr",
+        run_id="quality_default_001",
+        **kwargs,
+    )
+
+    assert isinstance(sealed.source, SubjectMaskQualityComposableSourceReference)
+    snapshot = sealed.manifest["payload"]["source_refined_subject_mask_snapshot"]
+    assert snapshot["source_identity_kind"] == "composable_logical_arrays_v1"
+    assert snapshot["dense_array_logical_identity_digest"] == canonical_json_sha256(
+        source_manifest["payload"]["logical_content"]["document"]["arrays"][
+            "masks_roi"
+        ]
+    )
+    assert snapshot["source_array_logical_identities"] == identities
+    assert "dense_array_values_sha256" not in snapshot
+    # Existing composable grammar: run manifest v3, logical content v2; the
+    # inline write receipt is unchanged.
+    assert sealed.manifest["schema_version"] == 3
+    assert sealed.manifest["payload"]["logical_content"]["document"][
+        "schema_version"
+    ] == 2
+    assert sealed.write_receipt == default.write_receipt
+    assert validate_subject_mask_quality_shadow_publication(sealed) == ()
+    assert validate_subject_mask_quality_run_manifest(sealed.manifest) == ()
+    # Same quality arrays as the default form.
+    for path in SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths:
+        left = np.asarray(
+            zarr.open_group(str(sealed.output_path), mode="r")[
+                f"subject_mask_quality_runs/quality_sealed_001/{path}"
+            ][...]
+        )
+        right = np.asarray(
+            zarr.open_group(str(default.output_path), mode="r")[
+                f"subject_mask_quality_runs/quality_default_001/{path}"
+            ][...]
+        )
+        np.testing.assert_array_equal(left, right, err_msg=path)
+    assert default.manifest["schema_version"] == 2
+
+    # The option changes nothing for a whole-array source.
+    whole_manifest = _fixture()[1]
+    plain = publish_selector_ineligible_subject_mask_quality_snapshot(
+        arrays,
+        source=whole_source,
+        destination=root / "whole.zarr",
+        run_id="quality_whole_001",
+        seal_verified_composable_source=True,
+        **{**kwargs, "source_manifest": whole_manifest},
+    )
+    assert plain.source == whole_source
+    assert plain.manifest["schema_version"] == 2
 
 
 def test_manifest_rejects_recomputed_nested_tampering(tmp_path: object) -> None:
@@ -417,6 +504,89 @@ def test_publication_rejects_caller_substituted_identity_column(
             created_by="pytest",
         )
 
+    assert not destination.exists()
+
+
+def _composable_identities(
+    arrays: dict[str, np.ndarray],
+) -> dict[str, dict[str, object]]:
+    """The refined-manifest declarations of ``arrays`` (per-row-unit masks)."""
+
+    masks = arrays["masks_roi"]
+    mask_units = [
+        {
+            "start_row": 0,
+            "stop_row": int(masks.shape[0]),
+            "decoded_bytes": int(masks.nbytes),
+            "sha256": sha256_array(masks),
+        }
+    ]
+    identities: dict[str, dict[str, object]] = {
+        path: {
+            "shape": list(values.shape),
+            "dtype": str(values.dtype),
+            "digest_algorithm": SUBJECT_MASK_ARRAY_DIGEST_ALGORITHM,
+            "sha256": sha256_array(values),
+        }
+        for path, values in arrays.items()
+    }
+    identities["masks_roi"] = {
+        "shape": list(masks.shape),
+        "dtype": str(masks.dtype),
+        "digest_algorithm": SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
+        "identity_unit_rows": SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_UNIT_ROWS,
+        "unit_count": 1,
+        "units_digest": canonical_json_sha256(mask_units),
+        "units": mask_units,
+    }
+    return identities
+
+
+def _composable_manifest(
+    identities: dict[str, dict[str, object]],
+) -> dict[str, object]:
+    """A refined manifest declaring ``identities`` where real members do."""
+
+    return {
+        "schema_id": "palette.refined_subject_mask.test_manifest",
+        "schema_version": 1,
+        "payload": {
+            "run_id": "refined_subject_masks_001",
+            "logical_content": {"document": {"arrays": copy.deepcopy(identities)}},
+        },
+    }
+
+
+def test_inline_composable_expectation_must_be_the_named_manifests_identity(
+    tmp_path: Path,
+) -> None:
+    """Identities that match other pixels cannot name the real refined member."""
+
+    arrays, _manifest, _source = _fixture()
+    real_manifest = _composable_manifest(_composable_identities(arrays))
+    other = {path: values.copy() for path, values in arrays.items()}
+    other["masks_roi"][0, 1, 0, 0] ^= np.uint8(1)
+    forged = SubjectMaskQualityComposableSourceExpectation(
+        run_name="refined_subject_masks_001",
+        manifest_digest=canonical_json_sha256(real_manifest),
+        component_registry_digest=canonical_json_sha256(_components().as_manifest()),
+        source_array_logical_identities=_composable_identities(other),
+    )
+    root = tmp_path / "quality"
+    destination = root / "forged.zarr"
+    with pytest.raises(ValueError, match="do not bind the published refined"):
+        publish_selector_ineligible_subject_mask_quality_snapshot(
+            other,
+            n_frames=4,
+            components=_components(),
+            source=forged,
+            source_manifest=real_manifest,
+            destination=destination,
+            run_id="quality_forged_001",
+            shadow_root=root,
+            source_compute_block_bytes=512,
+            created_by="pytest",
+        )
     assert not destination.exists()
 
 
