@@ -2673,16 +2673,20 @@ def resolve_eye_geometry_run_ellipse_source(
 def validate_live_eye_geometry_run_authority(
     root: zarr.Group,
     authority: Mapping[str, Any],
+    *,
+    verify_payload: bool = True,
 ) -> None:
     """Require a sealed eye-geometry authority to be current against ``root``.
 
     Raises ``ValueError`` naming the contract's issue codes, for example
     ``authority_stale`` when the run (or its refined source) changed after
-    the authority was sealed.
+    the authority was sealed.  ``verify_payload=False`` checks currency from
+    attributes and array metadata only (no array contents are read; see
+    ``validate_eye_geometry_run``).
     """
 
     issues = validate_eye_geometry_run_authority(
-        _canonical_json_copy(dict(authority)), root=root
+        _canonical_json_copy(dict(authority)), root=root, verify_payload=verify_payload
     )
     if issues:
         refusal = pre_release_descriptor_refusal(issues)
