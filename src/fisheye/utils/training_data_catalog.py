@@ -20,6 +20,12 @@ this module: ``resolve_detection_read_source`` for detections and
 envelopes). Per-recording stores are opened unconsolidated because analysis
 archives are mutable; the chosen metadata mode is recorded in ``catalog.json``.
 
+Whether a mask-derived keypoint version is still current with its masks is
+likewise Palette's own answer (``check_mask_derivation``, the check training
+export applies). Nothing in a store marks a row whose mask was corrected
+later, so a reader without Palette can only learn it from ``runs.csv``; the
+answer holds for the day the catalogue was built.
+
 Usage::
 
     scripts/py -m fisheye.utils.training_data_catalog --out-dir DIR [--limit N]
@@ -44,7 +50,8 @@ from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
 
-CATALOG_SCHEMA = "palette.training_data_catalog.v1"
+# v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; nothing else changed.
+CATALOG_SCHEMA = "palette.training_data_catalog.v2"
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
 DEFAULT_TRAINING_ROOTS = (
@@ -296,6 +303,7 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                     "keypoint_labels": labels,
                     "mask_labels": attrs.get("mask_labels"),
                     "label_schema_id": attrs.get("label_schema_id"),
+                    "run_schema_id": attrs.get("schema_id"),
                     "artifact_mutability": attrs.get("artifact_mutability"),
                     "review_status": review,
                     "review_state": review.get("state") if isinstance(review, Mapping) else None,
@@ -349,6 +357,53 @@ def resolve_read_paths(zarr_path: Path) -> dict[str, Any]:
             out[f"{prefix}_reason"] = status.reason
         except Exception as exc:
             out[f"{prefix}_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return out
+
+
+def resolve_mask_derivation(zarr_path: Path, runs: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Per mask-derived keypoint version: is it still current with its masks?
+
+    The tail and snout points of such a version were computed from masks.
+    When a mask is corrected afterwards the store keeps the old points, keeps
+    ``usable_keypoints``/``training_eligible`` true and marks nothing, so only
+    a pixel comparison can tell. That comparison is
+    ``fisheye.training.mask_derivation_currency.check_mask_derivation``, the
+    one training export refuses on; this function records its answer and
+    never recomputes or repairs it. ``stored_point_convention`` is what the
+    version's own ``derivation_recipe`` declares (``raster_index`` when it
+    declares none: mask-derived points 0.5 px up and left of the stored
+    keypoint convention).
+    """
+
+    def failed(exc: Exception) -> dict[str, Any]:
+        return {"mask_derivation_status": "error", "mask_derivation_reason": f"{type(exc).__name__}: {exc}"[:300]}
+
+    try:
+        import zarr
+
+        from fisheye.training.mask_derivation_currency import check_mask_derivation
+        from fisheye.training.mask_tail_keypoints import recipe_point_convention
+
+        root = zarr.open_group(str(zarr_path), mode="r", use_consolidated=False)
+    except Exception as exc:  # recorded per run, never repaired
+        return {run: failed(exc) for run in runs}
+    out: dict[str, dict[str, Any]] = {}
+    for run in runs:
+        try:
+            check = check_mask_derivation(root, run)
+            row: dict[str, Any] = {
+                "mask_derivation_status": check.status,
+                "mask_derivation_outdated_rows": len(check.outdated_rows),
+                "mask_derivation_reason": check.reason,
+            }
+        except Exception as exc:
+            row = failed(exc)
+        try:
+            recipe = root[f"refined_keypoints_runs/{run}"].attrs.get("derivation_recipe")
+            row["stored_point_convention"] = recipe_point_convention(recipe)
+        except Exception as exc:
+            row["stored_point_convention"] = f"error: {type(exc).__name__}: {exc}"[:300]
+        out[run] = row
     return out
 
 
@@ -616,6 +671,12 @@ def _git_commit() -> str | None:
         return None
 
 
+# Filled only for mask-derived keypoint versions (see resolve_mask_derivation);
+# run_schema_id is the run's own schema_id attr and is filled for every run.
+MASK_DERIVATION_COLUMNS = (
+    "run_schema_id", "stored_point_convention", "mask_derivation_status",
+    "mask_derivation_outdated_rows", "mask_derivation_reason",
+)
 RUN_COLUMNS = (
     "recording_dir", "recording_id", "dataset_id", "zarr_kind", "zarr_path", "family", "run",
     "run_path", "legacy_family", "primary_array", "n_rows", "array_shape", "completion_status",
@@ -623,6 +684,7 @@ RUN_COLUMNS = (
     "in_root_authority_bundle", "skeleton_id", "n_keypoints", "keypoint_labels", "mask_labels",
     "label_schema_id", "artifact_mutability", "review_state", "review_reviewer", "review_status",
     "edit_revision", "method", "source_run", "point_coordinate_space",
+    *MASK_DERIVATION_COLUMNS,
 )
 READ_COLUMNS = (
     "recording_dir", "recording_id", "dataset_id", "zarr_kind", "zarr_path",
@@ -695,6 +757,11 @@ def build_catalog(
         recording_zarrs = recording_zarrs[:limit]
     merged = discover_merged_training_zarrs(training_roots)
 
+    mask_derived_schemas: tuple[str, ...] = ()
+    if resolve:
+        from fisheye.training.mask_derivation_currency import MASK_DERIVED_SCHEMAS
+
+        mask_derived_schemas = tuple(MASK_DERIVED_SCHEMAS)
     run_rows: list[dict[str, Any]] = []
     read_rows: list[dict[str, Any]] = []
     for zarr_path in _progress(recording_zarrs, "recordings"):
@@ -709,6 +776,16 @@ def build_catalog(
             "zarr_path": str(zarr_path),
         }
         runs = scan_runs(zarr_path)
+        if resolve:
+            derived = [
+                row["run"]
+                for row in runs
+                if row["family"] == "refined_keypoints_runs" and row["run_schema_id"] in mask_derived_schemas
+            ]
+            answers = resolve_mask_derivation(zarr_path, derived) if derived else {}
+            for row in runs:
+                if row["family"] == "refined_keypoints_runs" and row["run"] in answers:
+                    row.update(answers[row["run"]])
         run_rows.extend({**base, **row} for row in runs)
         if not runs:
             continue
@@ -772,6 +849,7 @@ def build_catalog(
             "detections": "fisheye.shared.refined_detect_resolution.resolve_detection_read_source",
             "keypoints": "fisheye.analysis_workflows.availability.discover_stage_availability('refined_keypoints')",
             "masks": "fisheye.analysis_workflows.availability.discover_stage_availability('refined_subject_masks')",
+            "mask_derivation": "fisheye.training.mask_derivation_currency.check_mask_derivation",
         }
         if resolve
         else None,
@@ -779,6 +857,12 @@ def build_catalog(
             "recording_zarrs_scanned": len(recording_zarrs),
             "recording_zarrs_with_runs": len(read_rows),
             "runs": len(run_rows) + len(merged_run_rows),
+            "mask_derived_keypoint_versions": dict(
+                sorted(
+                    (status, sum(1 for row in run_rows if row.get("mask_derivation_status") == status))
+                    for status in {row.get("mask_derivation_status") for row in run_rows} - {None}
+                )
+            ),
             "training_sets": len(set_rows),
             "models": len(models),
             "skeletons": len(skeletons),
