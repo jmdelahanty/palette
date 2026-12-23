@@ -969,8 +969,10 @@ again until it is re-approved.
   regeneration from the corrected masks. Opening the tasks never fails the
   mask Apply: an error is recorded once per Apply
   (`mask_reapproval_task_error`), the Apply's effects still complete, and the
-  notice says the re-approval task could not be created. Running the same
-  Apply's effect again opens the tasks and clears the notice.
+  notice says the re-approval task could not be created. That Apply's effects
+  are complete and are not run again, so no retry follows: the tasks are
+  opened by the next mask Apply on the run (its task covers every row
+  outdated then), or by an administrator importing the task.
 - `scripts/make_outdated_mask_derived_smoke_fixture.py` builds such a version
   in a scratch copy of a training store, for walking this path on a spare
   server; it approves the new version first unless `--leave-unapproved`. It

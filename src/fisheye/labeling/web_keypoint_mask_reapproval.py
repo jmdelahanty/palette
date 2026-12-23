@@ -857,9 +857,15 @@ def open_reapproval_tasks_after_refused_refresh(
     under the refined-run write lock, before the registry refresh and the
     effects receipt). Any ``Exception`` from the task work is recorded once
     per Apply as a ``TASK_ERROR_EVENT`` instead of propagating, so the Apply
-    still completes. No offer event is recorded then, so a later run of the
-    same Apply's effect can still open the tasks. If recording the error
-    fails too, it is logged. ``BaseException`` is not caught.
+    still completes. If recording the error fails too, it is logged.
+    ``BaseException`` is not caught.
+
+    Do not wait for a retry: because the error is swallowed, this Apply's
+    effects are marked complete and are not run again. The tasks are opened by
+    the next mask Apply on the run (a new Apply ID; its task covers every row
+    outdated then), or by an administrator importing the task. No offer event
+    is recorded on failure, so if this Apply's effect is ever run again it can
+    still open them.
     """
     try:
         mask_reapproval_tasks_after_refused_refresh(
