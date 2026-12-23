@@ -147,6 +147,7 @@ from fisheye.analysis.eye_angle_kernel import (
     REASON_CODE_MAP_V6_MASK_QUALITY_GATED,
     REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE,
     REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE,
+    _mask_quality_body_frame_row_counts,
     _merge_supplied_body_frame,
     _process_chunk_v6,
     _process_chunk_with_body_frame,
@@ -1596,6 +1597,7 @@ def _build_eye_angle_algorithm_contract(
     median_window_ms_source: str = EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
     ellipse_source_contract: Optional[Mapping[str, Any]] = None,
     mask_quality: Optional[Mapping[str, Any]] = None,
+    mask_quality_body_frame_row_counts: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, object]:
     """Describe the exact scientific transformations used for eye-angle outputs.
 
@@ -1603,8 +1605,17 @@ def _build_eye_angle_algorithm_contract(
     is byte-identical to before.  ``ellipse_source_contract`` (v7 only) states
     the eye-geometry pixel admission in ``ellipse_input.eye_geometry_pixels``.
     ``mask_quality`` (the gated run's ``eye_angle_source_contracts.mask_quality``
-    block) adds the ``mask_quality_gate`` block; ungated contracts are unchanged.
+    block) adds the ``mask_quality_gate`` block, with the run's
+    ``mask_quality_body_frame_row_counts`` (required with it, refused
+    without it), and states the gate's body-frame rule in the
+    ``body_frame.fallback`` block; ungated contracts are unchanged.
     """
+
+    if (mask_quality is None) != (mask_quality_body_frame_row_counts is None):
+        raise ValueError(
+            "The eye-mask quality gate contract needs its body-frame row counts, "
+            "and the counts need the gate."
+        )
 
     contract = _build_eye_angle_algorithm_contract_v5_body(
         component_sources=component_sources,
@@ -1701,7 +1712,22 @@ def _build_eye_angle_algorithm_contract(
     elif ellipse_source_contract is not None:
         raise ValueError(f"An ellipse source contract applies only to {EYE_ANGLE_METHOD_VERSION_V7}.")
     if mask_quality is not None:
-        contract["mask_quality_gate"] = _mask_quality_gate_contract(mask_quality)
+        gate = _mask_quality_gate_contract(
+            mask_quality,
+            body_frame_row_counts=mask_quality_body_frame_row_counts,
+        )
+        contract["body_frame"]["fallback"] = {
+            **dict(contract["body_frame"]["fallback"]),
+            "applies_when": (
+                "supplied axes are not usable for the row, or either eye of the row "
+                "is gated by the eye-mask quality gate (mask_quality_gate.body_frame)"
+            ),
+            "reason_bit_set_when": (
+                "supplied axes are not usable or either eye of the row is gated, "
+                "whatever the fallback validity"
+            ),
+        }
+        contract["mask_quality_gate"] = gate
     return contract
 
 
@@ -1886,11 +1912,55 @@ def validate_eye_angle_mask_quality_source_contract(
     return value
 
 
-def _mask_quality_gate_contract(mask_quality: Mapping[str, Any]) -> Dict[str, object]:
-    """The ``mask_quality_gate`` algorithm block, rebuilt from the source block."""
+_MASK_QUALITY_BODY_FRAME_ROW_COUNT_KEYS = (
+    "switched_from_supplied_frame",
+    "supplied_frame_already_unusable",
+)
+
+
+def validate_eye_angle_mask_quality_body_frame_row_counts(
+    value: Any, *, gated_row_count: Any
+) -> Dict[str, int]:
+    """The gate block's body-frame row counts, checked against the run's facts.
+
+    Every gated row (either eye gated) is exactly one of: switched from a
+    usable supplied frame to the keypoint frame by the gate, or a row whose
+    supplied frame was unusable anyway.  The two counts must therefore be exact
+    non-negative integers summing to the sealed quality record's
+    ``either_eye`` count.
+    """
+
+    if (
+        type(value) is not dict
+        or set(value) != set(_MASK_QUALITY_BODY_FRAME_ROW_COUNT_KEYS)
+        or any(type(count) is not int or count < 0 for count in value.values())
+    ):
+        raise ValueError(
+            "mask_quality_gate.body_frame_row_counts must be exactly "
+            f"{list(_MASK_QUALITY_BODY_FRAME_ROW_COUNT_KEYS)!r} as non-negative integers."
+        )
+    if type(gated_row_count) is not int or sum(value.values()) != gated_row_count:
+        raise ValueError(
+            "mask_quality_gate.body_frame_row_counts must sum to the sealed quality "
+            f"record's either_eye count {gated_row_count!r}; got {dict(value)!r}."
+        )
+    return {key: int(value[key]) for key in _MASK_QUALITY_BODY_FRAME_ROW_COUNT_KEYS}
+
+
+def _mask_quality_gate_contract(
+    mask_quality: Mapping[str, Any],
+    *,
+    body_frame_row_counts: Mapping[str, Any],
+) -> Dict[str, object]:
+    """The ``mask_quality_gate`` algorithm block, rebuilt from the source block
+    and the run's body-frame row counts."""
 
     source = _canonical_json_copy(dict(mask_quality))
     record = validate_subject_mask_quality_eye_verdict_record(source["quality_run"])
+    frame_counts = validate_eye_angle_mask_quality_body_frame_row_counts(
+        body_frame_row_counts,
+        gated_row_count=record["eye_unusable_row_counts"]["either_eye"],
+    )
     left_bit = int(REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE)
     right_bit = int(REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE)
     return {
@@ -1939,6 +2009,40 @@ def _mask_quality_gate_contract(mask_quality: Mapping[str, Any]) -> Dict[str, ob
                 "valid eye of the row (eye_right, else eye_left), so a gated eye's "
                 "ellipse never appears there"
             ),
+            "body_frame": (
+                "a row where either eye is gated takes the keypoint body frame "
+                "(mask_quality_gate.body_frame)"
+            ),
+        },
+        "body_frame": {
+            "rule": (
+                "a row where either eye is gated does not use the supplied "
+                "subject-shape body frame: the row goes through the supplied-versus-"
+                "keypoint merge as a row whose supplied axes are unusable, so it takes "
+                "the keypoint body frame and carries reason bit "
+                f"{int(REASON_BODY_FRAME_KEYPOINT_FALLBACK)} "
+                f"({REASON_CODE_MAP_V6[int(REASON_BODY_FRAME_KEYPOINT_FALLBACK)]})"
+            ),
+            "reason": (
+                "the supplied forward axis is unit(midpoint(eye_left_mask_centroid, "
+                "eye_right_mask_centroid) - swim_bladder_mask_centroid), so it depends "
+                "on the gated eye's mask"
+            ),
+            "no_keypoint_frame": (
+                "when the keypoint body frame is invalid on a gated row, the row has no "
+                "body frame: heading_deg, the body-frame axes and origin and every "
+                "angle (including the head-centroid angles) are NaN and "
+                "body_frame/valid is false; the supplied frame is never used"
+            ),
+            "surviving_eye": (
+                "on a row where one eye is gated, the other eye's angles are measured "
+                "on the keypoint body frame"
+            ),
+            "consumers": (
+                "heading_deg, the body_frame group and every angle are written per "
+                "row with that frame before any temporal operator, so smoothed, "
+                "delta, derivative and median variants and video-frame rows all use it"
+            ),
         },
         "gated_eye_channels": {
             eye: list(channels)
@@ -1953,11 +2057,15 @@ def _mask_quality_gate_contract(mask_quality: Mapping[str, Any]) -> Dict[str, ob
         "ungated_channels": {
             "keypoint_centroid_channels": list(_MASK_QUALITY_UNGATED_KEYPOINT_CHANNELS),
             "keypoint_centroid_statement": (
-                "head-centroid angles are computed from keypoints, not masks, and are "
-                "not gated"
+                "head-centroid angles use keypoint positions and are not made NaN by "
+                "the gate; on a row where either eye is gated they are projected on "
+                "the keypoint body frame (mask_quality_gate.body_frame), and they are "
+                "NaN when that row has no body frame"
             ),
             "body_frame_statement": (
-                "the body frame and heading_deg are not gated by this rule"
+                "the body frame and heading_deg are not made NaN by the gate itself; a "
+                "row where either eye is gated takes the keypoint body frame instead "
+                "of the supplied subject-shape frame (mask_quality_gate.body_frame)"
             ),
         },
         "filtered_channels": {
@@ -1987,6 +2095,14 @@ def _mask_quality_gate_contract(mask_quality: Mapping[str, Any]) -> Dict[str, ob
             ),
         },
         "gated_row_counts": dict(record["eye_unusable_row_counts"]),
+        "body_frame_row_counts": frame_counts,
+        "body_frame_row_counts_rule": (
+            "every row counted in gated_row_counts.either_eye is counted once here: "
+            "switched_from_supplied_frame when its supplied axes were usable (the "
+            "row takes the keypoint frame only because of the gate), "
+            "supplied_frame_already_unusable when its supplied axes were unusable "
+            "anyway (an ordinary keypoint-fallback row)"
+        ),
         "selector_eligibility": (
             "a gated run is never selector eligible: it is published complete as a "
             "named candidate, stage_selector_eligible stays false, latest and "
@@ -2309,8 +2425,13 @@ def _eye_angle_algorithm_contract(
     frame_smoothing_window: int,
     median_window_ms: float = EYE_ANGLE_MEDIAN_WINDOW_MS,
     median_window_ms_source: str = EYE_ANGLE_MEDIAN_WINDOW_MS_SOURCE_DEFAULT,
+    mask_quality_body_frame_row_counts: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, object]:
-    """Describe the exact scientific transformations used for eye-angle outputs."""
+    """Describe the exact scientific transformations used for eye-angle outputs.
+
+    ``mask_quality_body_frame_row_counts`` is required on a gated context (the
+    counts the run's chunks reported) and refused on an ungated one.
+    """
 
     return _build_eye_angle_algorithm_contract(
         component_sources=_ellipse_component_sources(context),
@@ -2332,6 +2453,11 @@ def _eye_angle_algorithm_contract(
         **(
             {"mask_quality": context.mask_quality_contract}
             if context.mask_quality_contract is not None
+            else {}
+        ),
+        **(
+            {"mask_quality_body_frame_row_counts": mask_quality_body_frame_row_counts}
+            if mask_quality_body_frame_row_counts is not None
             else {}
         ),
     )
@@ -2449,8 +2575,31 @@ def expected_eye_angle_algorithm_contract_from_run_attrs(
         ellipse_source_contract=(
             source_contracts.get("ellipse_source") if has_ellipse_source else None
         ),
-        **({"mask_quality": mask_quality} if "mask_quality" in source_contracts else {}),
+        **(
+            {
+                "mask_quality": mask_quality,
+                "mask_quality_body_frame_row_counts": (
+                    _persisted_mask_quality_body_frame_row_counts(attrs)
+                ),
+            }
+            if "mask_quality" in source_contracts
+            else {}
+        ),
     )
+
+
+def _persisted_mask_quality_body_frame_row_counts(attrs: Mapping[str, Any]) -> Any:
+    """The one run-measured value of a gated contract: its body-frame row
+    counts, validated (against the sealed record) when the gate block is rebuilt."""
+
+    algorithm = attrs.get("eye_angle_algorithm_contract")
+    gate = algorithm.get("mask_quality_gate") if isinstance(algorithm, Mapping) else None
+    if not isinstance(gate, Mapping) or "body_frame_row_counts" not in gate:
+        raise ValueError(
+            "a gated run's eye_angle_algorithm_contract.mask_quality_gate must carry "
+            "body_frame_row_counts."
+        )
+    return gate["body_frame_row_counts"]
 
 
 def _median_contract_arguments_from_attrs(
@@ -7840,6 +7989,21 @@ def _process_and_write_eye_angle_chunk_groups(
         "chunk_timing": timing,
         "valid_frame_count": int(chunk_result.valid_frame.sum()),
         "staged_input_chunk_receipt_sha256": chunk_receipt_sha256,
+        # Gated runs only: how this chunk's gated rows lost the supplied frame.
+        **(
+            {
+                "mask_quality_body_frame_row_counts": _mask_quality_body_frame_row_counts(
+                    snapshot.keypoints_roi,
+                    keypoint_indices=context.keypoint_indices,
+                    body_frame_forward_axis_xy=snapshot.body_frame_forward_axis_xy,
+                    body_frame_left_axis_xy=snapshot.body_frame_left_axis_xy,
+                    body_frame_axis_valid=snapshot.body_frame_axis_valid,
+                    eye_mask_usable=snapshot.eye_mask_quality_usable,
+                )
+            }
+            if snapshot.eye_mask_quality_usable is not None
+            else {}
+        ),
     }
 
 
@@ -8029,6 +8193,59 @@ def _remask_mask_quality_gated(
                 )
         for values in filtered[group]:
             values[rows] = np.nan
+
+
+def _checked_mask_quality_body_frame_row_counts(
+    results: Sequence[Mapping[str, Any]],
+    reason_codes: np.ndarray,
+    *,
+    sealed_record: Mapping[str, Any],
+) -> dict[str, int]:
+    """Gated runs only: the summed chunk body-frame row counts, checked
+    against the run's written reason codes and the sealed quality record.
+
+    The gate bits in the written reason codes must give exactly the sealed
+    per-eye counts, every gated row must carry the keypoint-fallback bit, and
+    the summed counts must cover every gated row once.
+    """
+
+    keys = _MASK_QUALITY_BODY_FRAME_ROW_COUNT_KEYS
+    totals = {key: 0 for key in keys}
+    for result in results:
+        counts = result.get("mask_quality_body_frame_row_counts")
+        if (
+            not isinstance(counts, Mapping)
+            or set(counts) != set(keys)
+            or any(type(counts[key]) is not int or counts[key] < 0 for key in keys)
+        ):
+            raise RuntimeError(
+                "A gated eye-angle chunk result lacks exact body-frame row counts."
+            )
+        for key in keys:
+            totals[key] += int(counts[key])
+    codes = np.asarray(reason_codes, dtype=np.uint16)
+    left = (codes & REASON_LEFT_EYE_MASK_QUALITY_UNUSABLE) != 0
+    right = (codes & REASON_RIGHT_EYE_MASK_QUALITY_UNUSABLE) != 0
+    either = left | right
+    observed = {
+        "eye_left": int(np.count_nonzero(left)),
+        "eye_right": int(np.count_nonzero(right)),
+        "either_eye": int(np.count_nonzero(either)),
+        "both_eyes": int(np.count_nonzero(left & right)),
+    }
+    if observed != dict(sealed_record["eye_unusable_row_counts"]):
+        raise RuntimeError(
+            f"Written eye-mask gate bits count {observed!r}, not the sealed quality "
+            f"record's {dict(sealed_record['eye_unusable_row_counts'])!r}."
+        )
+    if np.any(either & ((codes & REASON_BODY_FRAME_KEYPOINT_FALLBACK) == 0)):
+        raise RuntimeError(
+            "A mask-quality-gated row does not carry the keypoint-fallback bit; "
+            "its body frame may still come from the gated eye's mask."
+        )
+    return validate_eye_angle_mask_quality_body_frame_row_counts(
+        totals, gated_row_count=observed["either_eye"]
+    )
 
 
 def _is_selector_eligible_eye_angle_output(
@@ -8576,6 +8793,15 @@ def run(
     ellipse_major = support_group["ellipse_major"][:]
     ellipse_minor = support_group["ellipse_minor"][:]
     ellipse_ratio = support_group["ellipse_ratio"][:]
+    mask_quality_body_frame_row_counts = (
+        _checked_mask_quality_body_frame_row_counts(
+            results,
+            reason_codes,
+            sealed_record=context.mask_quality.record,
+        )
+        if mask_quality_gated
+        else None
+    )
 
     left_speed = (
         _compute_derivative(left_angles, time_seconds, valid_left, max_dt=DERIVATIVE_MAX_DT)
@@ -9743,6 +9969,15 @@ def run(
                         ),
                     }
                     if median_contract is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "mask_quality_body_frame_row_counts": (
+                            mask_quality_body_frame_row_counts
+                        )
+                    }
+                    if mask_quality_body_frame_row_counts is not None
                     else {}
                 ),
             ),

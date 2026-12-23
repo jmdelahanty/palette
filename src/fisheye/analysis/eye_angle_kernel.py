@@ -27,7 +27,9 @@ REASON_RIGHT_ELLIPSE_INVALID = np.uint16(1 << 3)
 REASON_MULTI_DETECTION = np.uint16(1 << 4)
 REASON_NO_DETECTION = np.uint16(1 << 5)
 # eye_angle_analysis.v6 only: the subject-shape body frame was unusable for
-# the row, so the keypoint body frame (if valid) was used instead.
+# the row, so the keypoint body frame (if valid) was used instead.  On a
+# mask-quality-gated run a row where either eye is gated is such a row too
+# (the supplied forward axis is built from the eye mask centroids).
 REASON_BODY_FRAME_KEYPOINT_FALLBACK = np.uint16(1 << 6)
 
 REASON_CODE_MAP = {
@@ -263,6 +265,59 @@ def _supplied_body_frame_usable(
     )
 
 
+def _v6_supplied_origin_xy(
+    keypoints_roi: np.ndarray, *, keypoint_indices: Dict[str, int]
+) -> np.ndarray:
+    """The v6 reported origin: the keypoint eye midpoint in ROI pixels."""
+
+    keypoints = np.asarray(keypoints_roi)
+    return (
+        0.5
+        * (
+            keypoints[:, int(keypoint_indices["eye_left"]), :2].astype(np.float64)
+            + keypoints[:, int(keypoint_indices["eye_right"]), :2].astype(np.float64)
+        )
+    ).astype(np.float32)
+
+
+def _eye_mask_gated_rows(eye_mask_usable: np.ndarray, rows: int) -> np.ndarray:
+    """Rows where the opt-in eye-mask quality gate rejects either eye's mask."""
+
+    return ~_require_eye_mask_usable(eye_mask_usable, int(rows)).all(axis=1)
+
+
+def _mask_quality_body_frame_row_counts(
+    keypoints_roi: np.ndarray,
+    *,
+    keypoint_indices: Dict[str, int],
+    body_frame_forward_axis_xy: np.ndarray,
+    body_frame_left_axis_xy: np.ndarray,
+    body_frame_axis_valid: np.ndarray,
+    eye_mask_usable: np.ndarray,
+) -> Dict[str, int]:
+    """Gated runs only: how the gated rows of a chunk lost the supplied frame.
+
+    ``switched_from_supplied_frame`` counts rows where either eye is gated and
+    the supplied (subject-shape) axes were usable under the v6 rule, so the
+    row takes the keypoint frame only because of the gate.
+    ``supplied_frame_already_unusable`` counts the other gated rows: their
+    supplied axes were unusable anyway (ordinary keypoint-fallback rows).
+    """
+
+    rows = int(np.asarray(keypoints_roi).shape[0])
+    gated = _eye_mask_gated_rows(eye_mask_usable, rows)
+    usable = _supplied_body_frame_usable(
+        origin_xy=_v6_supplied_origin_xy(keypoints_roi, keypoint_indices=keypoint_indices),
+        forward_axis_xy=np.asarray(body_frame_forward_axis_xy, dtype=np.float32),
+        left_axis_xy=np.asarray(body_frame_left_axis_xy, dtype=np.float32),
+        valid=body_frame_axis_valid,
+    )
+    return {
+        "switched_from_supplied_frame": int(np.count_nonzero(gated & usable)),
+        "supplied_frame_already_unusable": int(np.count_nonzero(gated & ~usable)),
+    }
+
+
 def _process_chunk_v6(
     ellipse_params: np.ndarray,
     ellipse_success: np.ndarray,
@@ -286,17 +341,22 @@ def _process_chunk_v6(
 
     ``eye_mask_usable`` (rows x 2 bool, eye_left then eye_right) applies the
     opt-in eye-mask quality gate; ``None`` (every ungated run) leaves the
-    arithmetic exactly as before.
+    arithmetic exactly as before.  The supplied forward axis is built from
+    both eye mask centroids, so on a row where either eye is gated the
+    supplied frame is treated as unusable: the row goes through the same
+    supplied-vs-keypoint merge as any fallback row (keypoint frame, source
+    ``EYE_ANGLE_BODY_FRAME_SOURCE_KEYPOINT_FALLBACK``, reason bit 64), and has
+    no body frame at all when the keypoint frame is invalid there.  The
+    surviving eye of a one-eye-gated row is measured on that keypoint frame.
     """
 
-    keypoints = np.asarray(keypoints_roi)
-    origin = (
-        0.5
-        * (
-            keypoints[:, int(keypoint_indices["eye_left"]), :2].astype(np.float64)
-            + keypoints[:, int(keypoint_indices["eye_right"]), :2].astype(np.float64)
+    origin = _v6_supplied_origin_xy(keypoints_roi, keypoint_indices=keypoint_indices)
+    supplied_valid = body_frame_axis_valid
+    if eye_mask_usable is not None:
+        rows = int(np.asarray(keypoints_roi).shape[0])
+        supplied_valid = np.asarray(body_frame_axis_valid, dtype=bool).reshape(-1) & ~(
+            _eye_mask_gated_rows(eye_mask_usable, rows)
         )
-    ).astype(np.float32)
     result, source = _process_chunk_with_supplied_body_frame(
         ellipse_params,
         ellipse_success,
@@ -306,14 +366,14 @@ def _process_chunk_v6(
         supplied_origin_xy=origin,
         supplied_forward_axis_xy=body_frame_forward_axis_xy,
         supplied_left_axis_xy=body_frame_left_axis_xy,
-        supplied_valid=body_frame_axis_valid,
+        supplied_valid=supplied_valid,
         eye_mask_usable=eye_mask_usable,
     )
     unusable = ~_supplied_body_frame_usable(
         origin_xy=origin,
         forward_axis_xy=np.asarray(body_frame_forward_axis_xy, dtype=np.float32),
         left_axis_xy=np.asarray(body_frame_left_axis_xy, dtype=np.float32),
-        valid=body_frame_axis_valid,
+        valid=supplied_valid,
     )
     result.reason_codes[unusable] |= REASON_BODY_FRAME_KEYPOINT_FALLBACK
     return result, source
@@ -416,7 +476,10 @@ def _process_chunk_with_supplied_body_frame(
     coordinate space the caller intends to publish).  Returns the standard
     ``EyeAngleResults`` plus an int8 per-row body-frame source indicator.
     Head-centroid angles (``*_centroid_deg``) still use keypoint positions,
-    projected on whichever axes the row uses.
+    projected on whichever axes the row uses.  ``eye_mask_usable`` gates eye
+    angles only; a caller whose supplied axes are built from eye masks must
+    mark gated rows unusable in ``supplied_valid`` (``_process_chunk_v6``
+    does).
     """
 
     keypoint_frame = compute_keypoint_body_frame(
@@ -471,7 +534,11 @@ def _process_chunk_with_body_frame(
     eye is NaN, every two-eye quantity of the row is NaN, ``valid_frame`` is
     False and the eye's ``*_EYE_MASK_QUALITY_UNUSABLE`` bit is set.  Its
     ellipse-invalid bit is set only when the ellipse itself is invalid.  The
-    head-centroid (keypoint) angles do not read masks and are not gated.
+    head-centroid angles use keypoint positions and are not made NaN here, but
+    they (like every other angle) are projected on ``body_frame``: this
+    function does not choose the frame.  The v6/v7 caller
+    (``_process_chunk_v6``) gives gated rows the keypoint frame, because the
+    supplied subject-shape frame is built from the eye mask centroids.
     """
     chunk_len = ellipse_params.shape[0]
     gate = (

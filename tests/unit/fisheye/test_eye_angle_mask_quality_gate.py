@@ -16,6 +16,7 @@ fallback) and stay valid.
 from __future__ import annotations
 
 import copy
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -517,6 +518,10 @@ def _resolve(source: Path, method: str, **kwargs):
 # ---------------------------------------------------------------------------
 
 
+def window_of(run) -> int:
+    return int(run.attrs["angle_smoothing_window_detections"])
+
+
 def _decoded(run) -> dict[str, np.ndarray]:
     from fisheye.shared.detect_reason_codec import decode_reason_bytes
 
@@ -529,7 +534,113 @@ def _decoded(run) -> dict[str, np.ndarray]:
     return out
 
 
-def _assert_gated_against_ungated(gated, plain, *, distinct_eye_ellipses: bool = True) -> None:
+FALLBACK_BIT = int(eye_writer.REASON_BODY_FRAME_KEYPOINT_FALLBACK)
+_BODY_FRAME_KEYS = ("origin_xy", "forward_axis_xy", "left_axis_xy", "heading_deg", "valid")
+
+
+def _assert_gated_rows_use_keypoint_frame(
+    source: Path,
+    method: str,
+    gated,
+    plain,
+    gated_rows: list[int],
+    resolve_kwargs: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """Every gated row's frame, heading, centroid angles and surviving-eye
+    angles equal the keypoint-frame arithmetic on the run's own inputs; every
+    other row's frame is the ungated run's.  Returns the expected body-frame
+    row counts, which must equal the persisted gate block's."""
+
+    from fisheye.analysis.eye_angle_kernel import (
+        _process_chunk_with_body_frame,
+        _supplied_body_frame_usable,
+        _v6_supplied_origin_xy,
+    )
+    from fisheye.pose.body_frame import compute_keypoint_body_frame
+
+    g, p = _decoded(gated), _decoded(plain)
+    reasons = g["roi_qa/reason_codes"].astype(np.uint16)
+    plain_reasons = p["roi_qa/reason_codes"].astype(np.uint16)
+    rows = np.zeros(reasons.shape[0], dtype=bool)
+    rows[gated_rows] = True
+    assert np.array_equal(rows, (reasons & (LEFT_BIT | RIGHT_BIT)) != 0)
+    context = _resolve(source, method, **(resolve_kwargs or {}))
+    snap = eye_writer._load_eye_angle_chunk_input_snapshot(
+        context, start_row=0, stop_row=int(reasons.shape[0])
+    )
+    usable = np.stack([(reasons & LEFT_BIT) == 0, (reasons & RIGHT_BIT) == 0], axis=1)
+    keypoint_frame = compute_keypoint_body_frame(
+        snap.keypoints_roi,
+        keypoint_indices=context.keypoint_indices,
+        detection_success=snap.detection_success,
+    )
+    expected = _process_chunk_with_body_frame(
+        snap.ellipse_params,
+        snap.ellipse_success,
+        snap.keypoints_roi,
+        snap.detection_success,
+        keypoint_indices=context.keypoint_indices,
+        body_frame=keypoint_frame,
+        eye_mask_usable=usable,
+    )
+    supplied_usable = _supplied_body_frame_usable(
+        origin_xy=_v6_supplied_origin_xy(
+            snap.keypoints_roi, keypoint_indices=context.keypoint_indices
+        ),
+        forward_axis_xy=snap.body_frame_forward_axis_xy,
+        left_axis_xy=snap.body_frame_left_axis_xy,
+        valid=snap.body_frame_axis_valid,
+    )
+    for key in _BODY_FRAME_KEYS:
+        observed = g[f"support/body_frame/{key}"]
+        np.testing.assert_array_equal(
+            observed[rows],
+            np.asarray(getattr(keypoint_frame, key))[rows],
+            err_msg=key,
+        )
+        np.testing.assert_array_equal(
+            observed[~rows], p[f"support/body_frame/{key}"][~rows], err_msg=key
+        )
+    for name in CENTROID_CHANNELS:
+        np.testing.assert_array_equal(
+            g[f"roi_angles/{name}"][rows], getattr(expected, name)[rows], err_msg=name
+        )
+        np.testing.assert_array_equal(
+            g[f"roi_angles/{name}"][~rows], p[f"roi_angles/{name}"][~rows], err_msg=name
+        )
+    for eye, channels in ((0, LEFT_CHANNELS), (1, RIGHT_CHANNELS)):
+        for name in channels:
+            np.testing.assert_array_equal(
+                g[f"roi_angles/{name}"][rows], getattr(expected, name)[rows], err_msg=name
+            )
+    # Every gated row carries the fallback bit; the reason codes otherwise
+    # differ from the ungated run only by the gate bits.
+    assert ((reasons[rows] & FALLBACK_BIT) != 0).all()
+    np.testing.assert_array_equal(
+        reasons[~rows] & ~np.uint16(LEFT_BIT | RIGHT_BIT), plain_reasons[~rows]
+    )
+    np.testing.assert_array_equal(
+        reasons[rows] & ~np.uint16(LEFT_BIT | RIGHT_BIT | FALLBACK_BIT),
+        plain_reasons[rows] & ~np.uint16(FALLBACK_BIT),
+    )
+    counts = {
+        "switched_from_supplied_frame": int(np.count_nonzero(rows & supplied_usable)),
+        "supplied_frame_already_unusable": int(np.count_nonzero(rows & ~supplied_usable)),
+    }
+    gate = dict(gated.attrs)["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    assert gate["body_frame_row_counts"] == counts
+    return counts
+
+
+def _assert_gated_against_ungated(
+    gated,
+    plain,
+    *,
+    source: Path,
+    method: str,
+    distinct_eye_ellipses: bool = True,
+    resolve_kwargs: dict[str, Any] | None = None,
+) -> None:
     g = _decoded(gated)
     p = _decoded(plain)
     reasons = g["roi_qa/reason_codes"].astype(np.uint16)
@@ -545,8 +656,9 @@ def _assert_gated_against_ungated(gated, plain, *, distinct_eye_ellipses: bool =
         assert not g[f"roi_qa/{name}"][CUT]
     for name in (*LEFT_CHANNELS, *RIGHT_CHANNELS, *TWO_EYE_CHANNELS):
         assert np.isnan(g[f"roi_angles/{name}"][CUT]), name
-    # One eye unusable (chunk start: left; chunk end: right): the other eye's
-    # own angles kept, two-eye quantities NaN.
+    # One eye unusable (chunk start: left; chunk end: right): the other eye
+    # is kept but measured on the keypoint frame (checked below), two-eye
+    # quantities NaN.
     for row, gated_eye, kept_eye, bit, other_bit in (
         (SHAVED, LEFT_CHANNELS, RIGHT_CHANNELS, LEFT_BIT, RIGHT_BIT),
         (SHAVED_RIGHT, RIGHT_CHANNELS, LEFT_CHANNELS, RIGHT_BIT, LEFT_BIT),
@@ -556,13 +668,21 @@ def _assert_gated_against_ungated(gated, plain, *, distinct_eye_ellipses: bool =
         for name in gated_eye + TWO_EYE_CHANNELS:
             assert np.isnan(g[f"roi_angles/{name}"][row]), name
         for name in kept_eye:
-            np.testing.assert_array_equal(
-                g[f"roi_angles/{name}"][row], p[f"roi_angles/{name}"][row], err_msg=name
-            )
+            assert np.isfinite(g[f"roi_angles/{name}"][row]), name
     assert not g["roi_qa/valid_left"][SHAVED] and g["roi_qa/valid_right"][SHAVED]
     assert g["roi_qa/valid_left"][SHAVED_RIGHT] and not g["roi_qa/valid_right"][SHAVED_RIGHT]
-    # Reason codes differ only by the gate bits.
-    np.testing.assert_array_equal(reasons & ~np.uint16(LEFT_BIT | RIGHT_BIT), plain_reasons)
+    # Gated rows take the keypoint frame (SHAVED and SHAVED_RIGHT switch from a
+    # usable supplied frame; the fixture's supplied frame is invalid on CUT).
+    counts = _assert_gated_rows_use_keypoint_frame(
+        source, method, gated, plain, gated_rows, resolve_kwargs
+    )
+    assert counts == {"switched_from_supplied_frame": 2, "supplied_frame_already_unusable": 1}
+    # The fixture's supplied heading differs from the keypoint heading, so the
+    # switch is observable on the switched rows.
+    for row in (SHAVED, SHAVED_RIGHT):
+        assert (
+            g["support/body_frame/heading_deg"][row] != p["support/body_frame/heading_deg"][row]
+        )
 
     # support/ellipse_* hold the last valid eye of the row (right, else left).
     support = {
@@ -593,11 +713,15 @@ def _assert_gated_against_ungated(gated, plain, *, distinct_eye_ellipses: bool =
     for name in ("ellipse_major", "ellipse_minor", "ellipse_ratio"):
         gv, pv = support[name]
         np.testing.assert_array_equal(gv[keep], pv[keep], err_msg=name)
+    # Centroid variants are re-derived from the (switched) base channels.
     for name in CENTROID_CHANNELS:
-        for variant in ("", "_smoothed", "_median"):
-            key = f"roi_angles/{name}{variant}"
-            if key in p:
-                np.testing.assert_array_equal(g[key], p[key], err_msg=key)
+        smoothed_key = f"roi_angles/{name}_smoothed"
+        np.testing.assert_allclose(
+            g[smoothed_key],
+            _smooth_signal(g[f"roi_angles/{name}"].astype(np.float32), window_of(gated)),
+            equal_nan=True,
+            err_msg=smoothed_key,
+        )
 
     # The variants checked below are really stored (no vacuous skips).
     for key in (
@@ -642,7 +766,7 @@ def test_gated_v6_direct_run(tmp_path, monkeypatch, backend) -> None:
     source, members = build_gated_v6_source(tmp_path, monkeypatch)
     plain = run_writer(source, "eye_plain", V6)
     gated = run_writer(source, "eye_gated", V6, *gate_args(members), backend=backend)
-    _assert_gated_against_ungated(gated, plain)
+    _assert_gated_against_ungated(gated, plain, source=source, method=V6)
     attrs = dict(gated.attrs)
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
     assert attrs["method_version"] == V6
@@ -686,7 +810,7 @@ def test_gated_v7_direct_run(tmp_path, monkeypatch, backend) -> None:
     plain = run_writer(source, "eye_plain", V7)
     gated = run_writer(source, "eye_gated", V7, *gate_args(members), backend=backend)
     # v7 ellipses come from the eye-geometry run (same axis lengths per eye).
-    _assert_gated_against_ungated(gated, plain, distinct_eye_ellipses=False)
+    _assert_gated_against_ungated(gated, plain, source=source, method=V7, distinct_eye_ellipses=False)
     attrs = dict(gated.attrs)
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
     assert attrs["method_version"] == V7
@@ -851,7 +975,14 @@ def test_gated_v7_pixel_admission_refused_by_default_and_admitted_by_opt_in(
     gated_dask = run_writer(
         source, "eye_gated_dask", V7, *gate_args(members), flag, backend="dask_worker_chunks"
     )
-    _assert_gated_against_ungated(gated, plain, distinct_eye_ellipses=False)
+    _assert_gated_against_ungated(
+        gated,
+        plain,
+        source=source,
+        method=V7,
+        distinct_eye_ellipses=False,
+        resolve_kwargs={keyword: True},
+    )
     attrs = dict(gated.attrs)
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(attrs) == ()
     assert attrs["stage_selector_eligible"] is False
@@ -1304,6 +1435,46 @@ def test_gate_grammar_must_match_its_reason_map(tmp_path, monkeypatch) -> None:
         "eye_left"
     ] = 0
     assert eye_writer.validate_eye_angle_persisted_contract_manifests(tampered)
+    # Body-frame row counts: present, exact, and covering the sealed
+    # either_eye count exactly once.
+    gate = gated["eye_angle_algorithm_contract"]["mask_quality_gate"]
+    assert gate["body_frame_row_counts"] == {
+        "switched_from_supplied_frame": 2,
+        "supplied_frame_already_unusable": 1,
+    }
+    for edit in (
+        lambda counts: counts.update(switched_from_supplied_frame=3),
+        lambda counts: counts.update(supplied_frame_already_unusable=-1),
+        lambda counts: counts.pop("switched_from_supplied_frame"),
+        lambda counts: counts.update(extra=0),
+        lambda counts: counts.update(switched_from_supplied_frame=True),
+    ):
+        drifted = copy.deepcopy(gated)
+        edit(drifted["eye_angle_algorithm_contract"]["mask_quality_gate"]["body_frame_row_counts"])
+        errors = eye_writer.validate_eye_angle_persisted_contract_manifests(drifted)
+        assert any("body_frame_row_counts" in error for error in errors), errors
+    missing = copy.deepcopy(gated)
+    del missing["eye_angle_algorithm_contract"]["mask_quality_gate"]["body_frame_row_counts"]
+    assert any(
+        "body_frame_row_counts" in error
+        for error in eye_writer.validate_eye_angle_persisted_contract_manifests(missing)
+    )
+    # The corrected body-frame text is rebuilt, not free text.
+    edited = copy.deepcopy(gated)
+    edited["eye_angle_algorithm_contract"]["mask_quality_gate"]["ungated_channels"][
+        "body_frame_statement"
+    ] = "the body frame and heading_deg are not gated by this rule"
+    assert eye_writer.validate_eye_angle_persisted_contract_manifests(edited)
+    # Only the gated contract changes: the ungated body-frame block is the
+    # gated one except for the two fallback sentences that name the gate.
+    gated_frame = copy.deepcopy(gated["eye_angle_algorithm_contract"]["body_frame"])
+    plain_frame = plain["eye_angle_algorithm_contract"]["body_frame"]
+    assert "eye-mask quality gate" in gated_frame["fallback"]["applies_when"]
+    assert plain_frame["fallback"]["applies_when"] == "supplied axes are not usable for the row"
+    for key in ("applies_when", "reason_bit_set_when"):
+        gated_frame["fallback"][key] = plain_frame["fallback"][key]
+    assert gated_frame == plain_frame
+    assert "body_frame_row_counts" not in json.dumps(plain)
 
 
 def test_verdict_record_round_trip_and_tamper(tmp_path, monkeypatch) -> None:
@@ -2077,14 +2248,15 @@ def test_end_to_end_connectivity_quality_from_the_real_driver(
                 key = f"{table}/{base}{variant}"
                 if key in g:
                     assert np.isnan(g[key][E2E_FUSED]), key
-    for name in CENTROID_CHANNELS:
-        np.testing.assert_array_equal(g[f"roi_angles/{name}"], p[f"roi_angles/{name}"])
     # One-eye-empty row: only the base-flagged left eye is gated.
     assert reasons[E2E_EMPTY_LEFT] & LEFT_BIT and not reasons[E2E_EMPTY_LEFT] & RIGHT_BIT
     for name in RIGHT_CHANNELS:
-        np.testing.assert_array_equal(
-            g[f"roi_angles/{name}"][E2E_EMPTY_LEFT], p[f"roi_angles/{name}"][E2E_EMPTY_LEFT]
-        )
+        assert np.isfinite(g[f"roi_angles/{name}"][E2E_EMPTY_LEFT]), name
+    # Both gated rows take the keypoint frame; the surviving right eye of the
+    # one-eye-empty row is measured on it.
+    _assert_gated_rows_use_keypoint_frame(
+        source, method, gated, plain, sorted([E2E_FUSED, E2E_EMPTY_LEFT])
+    )
     for name in LEFT_CHANNELS + TWO_EYE_CHANNELS:
         assert np.isnan(g[f"roi_angles/{name}"][E2E_EMPTY_LEFT]), name
     # Every other row: base channels identical to the ungated run.
