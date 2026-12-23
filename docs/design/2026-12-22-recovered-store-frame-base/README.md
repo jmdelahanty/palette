@@ -1,6 +1,6 @@
 # A standard frame base inside the recovered January training stores
 
-- **Status:** questions 1 to 3 decided by the user on 2026-12-23 (see "Decision log"); questions 4 and 5 are open and do not block the code. Implementation follows in a separate code PR.
+- **Status:** questions 1 to 3 and 5 decided by the user on 2026-12-23 (see "Decision log"); question 4 is open and does not block the code. Implementation follows in a separate code PR.
 - **Owner:** the user. Drafted by the `palette-training-data` session. Last reviewed 2026-12-23, against `main` at `01d76aef0`.
 - **Requested by:** the user, 2026-12-22: "The January recentered boxes should live as a detection run in those training zarrs", "We're not making bespoke datasets are we??", then "We need these frames then, let's make the design".
 - **Builds on:**
@@ -138,7 +138,7 @@ The keypoints' review covers the boxes the rule placed and nothing else. When th
 
 **Every frame needs a box.** Acceptance on a training store requires each frame to have a box or a reviewed "no fish" decision. A frame with a fish and no swim-bladder point is neither, and marking it "no fish" would teach the detector something false. So the tool writes a store's swim-bladder run only when every frame of the store has a point that passes both checks, the same rule the tool already applies to standard stores. Where that fails it writes nothing and reports the frames.
 
-Three stores are affected today (section 6): one has no pose rows at all, and two lack a point on 10 and 23 frames. Question 5 asks what to do about the two.
+Three stores are affected today (section 6): one has no pose rows at all, and two lack a point on 10 and 23 frames. The user decided on 2026-12-23 to leave all three out (question 5).
 
 ### 6. Checks made for this design (read-only)
 
@@ -197,15 +197,11 @@ Decided on 2026-12-23:
 1. **One store or two.** One: the base goes inside the existing `<recording>_recovered_training.zarr`.
 2. **The historical box review.** It carries over, marked as a recovered historical review.
 3. **Review of the new swim-bladder boxes.** Accepted directly, because they are placed by rule on keypoints the user labelled by hand.
+5. **The stores with frames that have no point.** Left out (2026-12-23): `2026-01-28T19-22-28Z_arena_2`, `2026-01-28T21-27-20Z_arena_2` and `2026-01-28T22-22-57Z_arena_3` get no swim-bladder run. They still get the frame base and their reviewed boxes as a run. 49 stores and 10,339 swim-bladder boxes go ahead; the 382 reviewed points in the two partly labelled stores are not used.
 
 Open:
 
 4. **Pixels without a contract in a deployment detector.** The current detector (v004) is already trained on these same frames. Is it acceptable for the new set to include them, marked as having no pixel contract, or should January be weighted or held out at export? This is decided when the merged set is built; it does not block the base or the boxes.
-5. **The two partly labelled stores** (33 frames with a reviewed box and no point; 382 reviewed points beside them). Until decided they get no swim-bladder run. Options:
-   - leave them out;
-   - give the 33 frames a point from a model, reviewed by the user (the user agreed to this in principle for unlabelled frames on 2026-12-22), which also makes the 188-frame store usable;
-   - add a third frame decision, "left out of training", beside "has a box" and "no fish". That changes the frame-review record's grammar and is the user's decision.
-
 Closed by measurement:
 
 6. **Failing rows.** No row fails the checks. The rule is the stricter one: a store with a failing row gets no run and the rows are reported, because acceptance needs every frame to have a box (section 5).
@@ -218,3 +214,4 @@ Closed by measurement:
 - 2026-12-23: implemented (tools, shared base reader, review basis, tests). Dry run of that code on all 52 stores: no error, 10,721 of 10,721 rows pass, 49 stores ready for 10,339 swim-bladder boxes. Run end to end on a scratch copy of one store: the recovery's arrays byte-identical afterwards.
 - 2026-12-23: every row checked (section 6). Found that acceptance needs a box on every frame, which changes question 5 and closes question 6. Review method vocabulary kept; the basis of a carried-over or rule-derived acceptance is recorded separately (sections 4 and 5).
 - 2026-12-23: the user chose, in the merge queue's session, "Add the box check first". Acceptance on a review basis now reads the run's boxes and compares them with what the tool wrote (sections 4 and 5); before, it read only the run's record, so a run edited after seeding would have been recorded as unchanged. The basis `derived_from_reviewed_keypoints` stays available on any training store with an approved keypoint run (the user's choice, same session).
+- 2026-12-23: why those frames have no point, from the manifest of the pose set the recovery read (exported 2026-03-04): it took a row only if the reviewed keypoint run marked it usable (10 of 231 and 23 of 184 rows were not), and it dropped a recording whose usable rate was below 70 % (`2026-01-28T22-22-57Z_arena_3`, 36.7 %). No crop survives for those frames, only the 640 px frame and the reviewed box. The user decided question 5: "Lets just not use these boxes, I think its okay since we have so many more already."
