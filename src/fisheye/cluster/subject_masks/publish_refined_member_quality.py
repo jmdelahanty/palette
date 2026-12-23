@@ -1,0 +1,1245 @@
+"""Publish a standalone quality run for one named, already-published refined member.
+
+An existing recording's analysis Zarr already holds published refined
+subject-mask members.  This driver computes a mask-quality run for exactly one
+of them, named by the operator, under a named registered quality recipe.  It
+re-finalizes nothing and never writes into the recording: the recording is
+opened read-only, and the run is written by the existing inline publisher
+(:func:`publish_selector_ineligible_subject_mask_quality_snapshot`) as a sealed,
+manifest-validated, selector-ineligible standalone store below an explicit
+output root that must pass the existing shadow-destination guard::
+
+    <output-root>/<output-run>.zarr/subject_mask_quality_runs/<output-run>
+
+Verbs:
+
+``plan``
+    Read-only; creates nothing.  Resolves and validates the named refined
+    member and its run manifest, builds the source expectation, and reports
+    the rows, shapes, decoded read volume, recipe, policy digest and
+    destination.  It refuses every condition ``apply`` would refuse.
+``apply``
+    Runs ``plan``, then the existing publisher in inline mode with the
+    recipe's default policy, then reads the sealed run back for summary counts.
+    The store is created exclusively, so a failed or interrupted apply cannot
+    be retried under the same ``--output-run``: the partial store stays (it
+    never validates) and ``plan``/``apply`` refuse the existing destination.
+    Retry with a new ``--output-run``, or remove the failed store by hand
+    after inspecting it.
+``validate``
+    Opens the sealed run read-only, validates it with the existing quality
+    publication validator against the refined member's manifest in the
+    recording, checks its producing-code binding, and reports the same
+    summary counts.
+
+Every run records its producing code and environment as the run group's
+``run_provenance`` attribute (``palette.run_provenance.v1``: commit, dirty
+flag, code-identity source, the environment summary and identity, inputs and
+parameters).  It is written in the same write that declares the run, so the
+sealed manifest's ``metadata_declarations_digest`` binds it; ``validate``
+refuses a run without it.  ``plan`` and ``apply`` refuse a dirty tree unless
+``--allow-dirty-producer`` is given (tests and development only; recorded).
+
+The refined member is named explicitly and is never resolved through a
+selector or authority: it may be any validated published refined member,
+including one that is not the recording's active subject-mask authority.
+Recipes that need inputs beyond the stored refined masks (the raw-agreement
+recipe needs the raw member's probabilities) are refused; they need the
+raw-bound publication path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import zarr
+
+from fisheye.shared import system_metadata
+from fisheye.shared.run_provenance import (
+    RUN_PROVENANCE_ATTR,
+    build_writer_run_provenance,
+    git_identity,
+    validate_run_provenance,
+)
+from fisheye.shared.subject_mask_worker_pool import (
+    cap_subject_mask_driver_opencv_threads,
+)
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.subject_mask_core_publication import (
+    SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE,
+    validate_persisted_subject_mask_core_publication,
+)
+from fisheye.shared.zarr.subject_mask_final_layout_units import (
+    SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
+)
+from fisheye.shared.zarr.subject_mask_quality_manifest import (
+    SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE,
+    validate_subject_mask_quality_publication,
+)
+from fisheye.shared.zarr.subject_mask_quality_publication import (
+    DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+    DEFAULT_SUBJECT_MASK_QUALITY_SHADOW_ROOT,
+    SubjectMaskQualityComposableSourceExpectation,
+    publish_selector_ineligible_subject_mask_quality_snapshot,
+    require_local_subject_mask_quality_scratch_root,
+    require_safe_subject_mask_quality_shadow_destination,
+    subject_mask_quality_metadata_declaration_maps,
+)
+from fisheye.shared.zarr.subject_mask_quality_recipes import (
+    SubjectMaskQualityRecipe,
+    resolve_subject_mask_quality_recipe,
+    subject_mask_quality_recipe_by_name,
+    subject_mask_quality_recipe_names,
+)
+from fisheye.shared.zarr.subject_mask_quality_schema import (
+    SUBJECT_MASK_QUALITY_SCHEMA_V1,
+    SubjectMaskQualityDimensions,
+    SubjectMaskQualitySourceReference,
+)
+from fisheye.shared.zarr.subject_mask_quality_storage import (
+    plan_subject_mask_quality_storage,
+)
+from fisheye.shared.zarr.subject_mask_schema import (
+    SubjectMaskComponentRegistry,
+    SubjectMaskDimensions,
+)
+from fisheye.shared.zarr_run_completion import (
+    RUN_COMPLETION_CONTRACT,
+    RUN_COMPLETION_CONTRACT_ATTR,
+    RUN_COMPLETION_STATUS_ATTR,
+    RUN_STATUS_COMPLETE,
+)
+
+REPORT_SCHEMA_ID = "palette.subject_mask_quality.refined_member_driver_report"
+REPORT_SCHEMA_VERSION = 1
+CREATED_BY = "publish_refined_member_quality"
+# Bound on each git call that reads the producing-code identity. The default
+# 2 s is too short for a first ``git status`` on a cold /groups worktree
+# (measured 2.0-2.3 s), and the driver refuses without a known identity.
+PRODUCING_CODE_GIT_TIMEOUT_SECONDS = 60.0
+REFINED_FAMILY = "refined_subject_masks_runs"
+QUALITY_FAMILY = "subject_mask_quality_runs"
+QUALITY_SOURCE_PATHS = (
+    "masks_roi",
+    "instance_key",
+    "source_crop_row_ids",
+    "source_acquisition_frame_index",
+    "frame_row_offsets",
+    "available_channels",
+)
+EYE_COMPONENTS = ("eye_left", "eye_right")
+# Words that select or resolve a run instead of naming one.  The operator must
+# name the exact member (and the exact output run), never a selector.
+SELECTOR_WORDS = frozenset(
+    {
+        "active",
+        "auto",
+        "authoritative",
+        "authoritative_run",
+        "authority",
+        "current",
+        "default",
+        "latest",
+        "latest_complete",
+        "latest_pending",
+        "none",
+        "null",
+        "selected",
+    }
+)
+_SELECTOR_ATTRIBUTES = (
+    "latest",
+    "latest_complete",
+    "latest_pending",
+    "authoritative_run",
+)
+_SUMMARY_BLOCK_ROWS = 1 << 20
+# Store-name suffixes recording discovery treats as recording stores
+# (``*_analysis.zarr``, ``*_training.zarr``).
+RESERVED_STORE_SUFFIXES = ("_analysis", "_training")
+
+
+class RefinedMemberQualityRefusal(ValueError):
+    """A condition under which the driver refuses before creating anything."""
+
+
+@dataclass(frozen=True)
+class RefinedMemberQualityPlan:
+    recording: Path
+    refined_run: str
+    source_manifest: Mapping[str, Any]
+    source: (
+        SubjectMaskQualitySourceReference
+        | SubjectMaskQualityComposableSourceExpectation
+    )
+    components: SubjectMaskComponentRegistry
+    dimensions: SubjectMaskDimensions
+    source_shapes: Mapping[str, Mapping[str, Any]]
+    recipe: SubjectMaskQualityRecipe
+    policy: Any
+    output_root: Path
+    destination: Path
+    output_run: str
+    scratch_root: Path
+    compute_workers: int
+    source_compute_block_bytes: int
+    scratch_bytes_estimate: int
+    member_bounded_validation_rows: Mapping[str, list[list[int]]]
+    active_authority_refined_run: str | None
+    producing_commit: str
+    producing_commit_dirty: bool
+    code_identity_source: str | None
+    allow_dirty_producer: bool
+
+    @property
+    def refined_run_path(self) -> str:
+        return f"{REFINED_FAMILY}/{self.refined_run}"
+
+    def as_report(self) -> dict[str, Any]:
+        profile = self.recipe.profile(self.policy)
+        dims = self.dimensions
+        row_bytes = dims.n_channels * dims.roi_height * dims.roi_width
+        masks_bytes = dims.n_rois * row_bytes
+        identity_bytes = sum(
+            int(np.prod(record["shape"], dtype=np.int64))
+            * np.dtype(record["dtype"]).itemsize
+            for path, record in self.source_shapes.items()
+            if path != "masks_roi"
+        )
+        block_rows = max(1, self.source_compute_block_bytes // max(1, row_bytes))
+        return {
+            "recording": str(self.recording),
+            "refined_run": self.refined_run,
+            "refined_run_path": self.refined_run_path,
+            "refined_manifest_schema_version": self.source_manifest.get(
+                "schema_version"
+            ),
+            "refined_manifest_payload_digest": self.source_manifest.get(
+                "payload_digest"
+            ),
+            "refined_manifest_digest": canonical_json_sha256(self.source_manifest),
+            "source_identity_kind": (
+                "composable_logical_units"
+                if isinstance(
+                    self.source, SubjectMaskQualityComposableSourceExpectation
+                )
+                else "whole_array_sha256"
+            ),
+            "active_authority_refined_run_informational": (
+                self.active_authority_refined_run
+            ),
+            "refined_member_is_active_authority": (
+                self.active_authority_refined_run == self.refined_run
+            ),
+            "component_labels": list(self.components.labels),
+            "n_frames": dims.n_frames,
+            "n_rows": dims.n_rois,
+            "source_arrays": {
+                path: dict(record) for path, record in self.source_shapes.items()
+            },
+            "decoded_read_bytes": {
+                "masks_roi": int(masks_bytes),
+                "identity_arrays": int(identity_bytes),
+                "total": int(masks_bytes + identity_bytes),
+                "formula": "n_rows * n_channels * roi_height * roi_width (uint8) "
+                "+ 8 * (3 * n_rows + n_frames + 1) + n_channels",
+            },
+            "member_validation_bounded_sample_rows": {
+                path: [list(item) for item in rows]
+                for path, rows in self.member_bounded_validation_rows.items()
+            },
+            "compute": {
+                "source_compute_block_bytes": int(self.source_compute_block_bytes),
+                "source_compute_block_rows": int(block_rows),
+                "source_compute_block_count": int(
+                    max(1, math.ceil(dims.n_rois / block_rows))
+                ),
+                "compute_workers_requested": int(self.compute_workers),
+                "execution": "one process, bounded thread pool, ordered single writer",
+            },
+            "recipe": {
+                "profile_id": self.recipe.profile_id,
+                "profile_version": self.recipe.profile_version,
+                "policy_digest": profile.policy_digest,
+                "profile_digest": profile.profile_digest,
+                "policy": "registered default policy of the recipe",
+            },
+            "destination": {
+                "output_root": str(self.output_root),
+                "store": str(self.destination),
+                "run_name": self.output_run,
+                "run_path": f"{QUALITY_FAMILY}/{self.output_run}",
+                "selector_eligible": False,
+            },
+            "scratch": {
+                "root": str(self.scratch_root),
+                "bytes_estimate": int(self.scratch_bytes_estimate),
+            },
+            "producer": {
+                "producing_commit": self.producing_commit,
+                "producing_commit_dirty": self.producing_commit_dirty,
+                "code_identity_source": self.code_identity_source,
+                "allow_dirty_producer": self.allow_dirty_producer,
+            },
+        }
+
+
+def _refuse(message: str) -> RefinedMemberQualityRefusal:
+    return RefinedMemberQualityRefusal(message)
+
+
+def require_explicit_run_name(value: object, *, role: str) -> str:
+    """Return one exact run name; refuse empty names and selector words."""
+
+    if not isinstance(value, str):
+        raise _refuse(f"{role} must be an explicit run name.")
+    name = value
+    if not name or name != name.strip():
+        raise _refuse(f"{role} must be a nonempty run name without surrounding space.")
+    if name.lower() in SELECTOR_WORDS:
+        raise _refuse(
+            f"{role} {name!r} is a selector word; name the exact run instead."
+        )
+    if (
+        "/" in name
+        or "\\" in name
+        or name.startswith(".")
+        or any(character.isspace() for character in name)
+    ):
+        raise _refuse(f"{role} {name!r} must be one plain archive group name.")
+    return name
+
+
+def resolve_driver_recipe(
+    name: object, version: object | None = None
+) -> SubjectMaskQualityRecipe:
+    """Resolve a registered recipe this driver can run from stored masks alone."""
+
+    try:
+        recipe = subject_mask_quality_recipe_by_name(name)
+        if version is not None:
+            recipe = resolve_subject_mask_quality_recipe(recipe.profile_id, version)
+    except ValueError as exc:
+        raise _refuse(str(exc)) from exc
+    if recipe.required_extra_inputs:
+        raise _refuse(
+            f"Quality recipe {recipe.profile_id!r} version {recipe.profile_version} "
+            f"needs extra inputs {list(recipe.required_extra_inputs)!r} beyond the "
+            "stored refined masks; it must be published through the raw-bound "
+            "path (raw member probabilities, quality manifest v4), which this "
+            "driver does not provide."
+        )
+    return recipe
+
+
+def _require_recording(path: Path) -> Path:
+    recording = Path(path).expanduser().resolve()
+    if not recording.is_dir() or not (recording / "zarr.json").is_file():
+        raise _refuse(f"Recording analysis Zarr is not a Zarr v3 store: {recording}")
+    return recording
+
+
+def _within(child: Path, parent: Path) -> bool:
+    return child == parent or parent in child.parents
+
+
+def _require_output(
+    recording: Path, output_root: Path, output_run: str
+) -> tuple[Path, Path]:
+    root = Path(output_root).expanduser().resolve()
+    destination = root / f"{output_run}.zarr"
+    if _within(root, recording) or _within(recording, root / f"{output_run}.zarr"):
+        raise _refuse("The output root must not be inside the recording.")
+    # The shared shadow-destination guard only requires the store to be below
+    # the root it is given (here the output root itself) and not to exist, so
+    # it places no limit on where that root is.  Keep the store out of the
+    # live recording layout <recordings>/<session>/zarr/<session>_analysis.zarr
+    # and away from the purpose suffixes recording discovery globs for.
+    if recording.parent.name == "zarr" and _within(root, recording.parent.parent):
+        raise _refuse(
+            "The output root must not be inside the recording's session directory "
+            f"{recording.parent.parent}."
+        )
+    if output_run.endswith(RESERVED_STORE_SUFFIXES):
+        raise _refuse(
+            f"Output run {output_run!r} ends with a recording-store purpose suffix "
+            f"{list(RESERVED_STORE_SUFFIXES)!r}; choose another name."
+        )
+    inside_store = [
+        str(item) for item in (root, *root.parents) if item.suffix == ".zarr"
+    ]
+    if inside_store:
+        raise _refuse(
+            f"The output root must not be inside a Zarr store: {inside_store[0]}"
+        )
+    if root.exists() and not root.is_dir():
+        raise _refuse(f"The output root is not a directory: {root}")
+    try:
+        destination = require_safe_subject_mask_quality_shadow_destination(
+            destination, shadow_root=root
+        )
+    except FileExistsError as exc:
+        raise _refuse(
+            f"The destination run already exists: {destination} ({exc})"
+        ) from exc
+    except ValueError as exc:
+        raise _refuse(str(exc)) from exc
+    return root, destination
+
+
+def _require_scratch(
+    scratch_root: Path, *, recording: Path, destination: Path, required_bytes: int
+) -> Path:
+    candidate = Path(scratch_root).expanduser()
+    if not candidate.is_dir():
+        raise _refuse(
+            f"Scratch root must be an existing directory (it is not created): "
+            f"{candidate}"
+        )
+    if not os.access(candidate, os.W_OK | os.X_OK):
+        raise _refuse(f"Scratch root is not writable: {candidate}")
+    try:
+        # The directory exists, so the guard's mkdir(exist_ok=True) creates nothing.
+        resolved = require_local_subject_mask_quality_scratch_root(candidate)
+    except ValueError as exc:
+        raise _refuse(str(exc)) from exc
+    if _within(resolved, recording) or _within(resolved, destination):
+        raise _refuse("Scratch root must not be inside the recording or destination.")
+    free = shutil.disk_usage(resolved).free
+    if free < required_bytes:
+        raise _refuse(
+            f"Scratch root has {free} free bytes; the run needs about {required_bytes}."
+        )
+    return resolved
+
+
+def _member_dimensions(
+    payload: Mapping[str, Any],
+) -> tuple[SubjectMaskDimensions, SubjectMaskComponentRegistry]:
+    logical = payload.get("logical_schema")
+    if not isinstance(logical, Mapping):
+        raise _refuse("Refined member manifest lacks its logical schema.")
+    raw_dims = logical.get("dimensions")
+    raw_components = logical.get("components")
+    if not isinstance(raw_dims, Mapping) or not isinstance(raw_components, Mapping):
+        raise _refuse("Refined member manifest lacks dimensions or components.")
+    try:
+        dimensions = SubjectMaskDimensions(
+            n_frames=raw_dims.get("n_frames"),
+            n_rois=raw_dims.get("n_rois"),
+            n_channels=raw_dims.get("n_channels"),
+            roi_height=raw_dims.get("roi_height"),
+            roi_width=raw_dims.get("roi_width"),
+        )
+        components = SubjectMaskComponentRegistry(tuple(raw_components["labels"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _refuse(f"Refined member manifest dimensions are invalid: {exc}") from exc
+    if (
+        dict(raw_dims) != dimensions.as_manifest()
+        or dict(raw_components) != components.as_manifest()
+    ):
+        raise _refuse("Refined member manifest dimensions are not canonical.")
+    return dimensions, components
+
+
+def _open_refined_member(
+    recording: Path, refined_run: str
+) -> tuple[Any, dict[str, Any], SubjectMaskDimensions, SubjectMaskComponentRegistry]:
+    member_path = recording / REFINED_FAMILY / refined_run
+    if not (member_path / "zarr.json").is_file():
+        raise _refuse(
+            f"Refined subject-mask run is missing: {REFINED_FAMILY}/{refined_run}"
+        )
+    errors = validate_persisted_subject_mask_core_publication(
+        recording, family=REFINED_FAMILY, run_id=refined_run
+    )
+    if errors:
+        raise _refuse(
+            f"Refined subject-mask run {refined_run!r} is incomplete or lacks a "
+            "valid run manifest: " + "; ".join(errors)
+        )
+    run = zarr.open_group(str(member_path), mode="r", use_consolidated=False)
+    manifest = run.attrs.get(SUBJECT_MASK_CORE_RUN_MANIFEST_ATTRIBUTE)
+    if not isinstance(manifest, Mapping):
+        raise _refuse("Refined subject-mask run lacks its run manifest.")
+    manifest = dict(manifest)
+    payload = manifest["payload"]
+    if payload.get("kind") != "refined_dense_core":
+        raise _refuse(
+            f"Run {refined_run!r} is not a refined dense member "
+            f"(kind {payload.get('kind')!r})."
+        )
+    if run.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+        raise _refuse(f"Refined subject-mask run {refined_run!r} is not complete.")
+    dimensions, components = _member_dimensions(payload)
+    return run, manifest, dimensions, components
+
+
+def _quality_source(
+    refined_run: str,
+    manifest: Mapping[str, Any],
+    components: SubjectMaskComponentRegistry,
+) -> SubjectMaskQualitySourceReference | SubjectMaskQualityComposableSourceExpectation:
+    """Build the source binding exactly as the recording bundle publisher does."""
+
+    documents = manifest["payload"]["logical_content"]["document"]["arrays"]
+    missing = [path for path in QUALITY_SOURCE_PATHS if path not in documents]
+    if missing:
+        raise _refuse(f"Refined member manifest does not declare arrays {missing!r}.")
+    identity = {path: dict(documents[path]) for path in QUALITY_SOURCE_PATHS}
+    manifest_digest = canonical_json_sha256(manifest)
+    registry_digest = canonical_json_sha256(components.as_manifest())
+    try:
+        if (
+            identity["masks_roi"].get("digest_algorithm")
+            == SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM
+        ):
+            return SubjectMaskQualityComposableSourceExpectation(
+                run_name=refined_run,
+                manifest_digest=manifest_digest,
+                component_registry_digest=registry_digest,
+                source_array_logical_identities=identity,
+            )
+        return SubjectMaskQualitySourceReference(
+            run_name=refined_run,
+            manifest_digest=manifest_digest,
+            dense_array_values_sha256=str(identity["masks_roi"]["sha256"]),
+            component_registry_digest=registry_digest,
+            source_array_values_sha256={
+                path: str(identity[path]["sha256"]) for path in QUALITY_SOURCE_PATHS
+            },
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _refuse(f"Refined member source identity is invalid: {exc}") from exc
+
+
+def _source_shapes(
+    run: Any, manifest: Mapping[str, Any], dimensions: SubjectMaskDimensions
+) -> dict[str, dict[str, Any]]:
+    documents = manifest["payload"]["logical_content"]["document"]["arrays"]
+    shapes: dict[str, dict[str, Any]] = {}
+    for path in QUALITY_SOURCE_PATHS:
+        if path not in run:
+            raise _refuse(f"Refined member lacks array {path!r}.")
+        array = run[path]
+        record = {
+            "shape": [int(value) for value in array.shape],
+            "dtype": str(np.dtype(array.dtype)),
+        }
+        declared = documents[path]
+        if record["shape"] != declared.get("shape") or record["dtype"] != declared.get(
+            "dtype"
+        ):
+            raise _refuse(f"Refined member array {path!r} differs from its manifest.")
+        shapes[path] = record
+    if shapes["frame_row_offsets"]["shape"] != [dimensions.n_frames + 1]:
+        raise _refuse("Refined member frame_row_offsets do not match n_frames.")
+    return shapes
+
+
+def _bounded_validation_rows(manifest: Mapping[str, Any]) -> dict[str, list[list[int]]]:
+    samples = (
+        manifest["payload"].get("write_receipt", {}).get("bounded_reopen_samples", {})
+    )
+    return {
+        str(path): [[int(item["start_row"]), int(item["stop_row"])] for item in rows]
+        for path, rows in samples.items()
+        if path in QUALITY_SOURCE_PATHS
+    }
+
+
+def _active_authority_refined_run(recording: Path) -> str | None:
+    """Informational only: the active bundle's refined member, if any."""
+
+    try:
+        attributes = json.loads((recording / "zarr.json").read_text("utf-8")).get(
+            "attributes", {}
+        )
+        authority = attributes.get("subject_mask_authority")
+        members = authority.get("members") if isinstance(authority, Mapping) else None
+        refined = members.get("refined") if isinstance(members, Mapping) else None
+        run_id = refined.get("run_id") if isinstance(refined, Mapping) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(run_id) if run_id else None
+
+
+def _require_known_producing_code(identity: Mapping[str, Any]) -> tuple[str, bool]:
+    """The identity's commit and dirty flag, or a refusal that says why not."""
+
+    sha = identity.get("git_sha")
+    dirty = identity.get("git_dirty")
+    if isinstance(sha, str) and len(sha) == 40 and type(dirty) is bool:
+        return sha, dirty
+    reasons = [
+        f"{key}: {identity[key]}"
+        for key in ("git_unavailable_reason", "git_dirty_unavailable_reason")
+        if identity.get(key)
+    ]
+    raise _refuse(
+        "The producing commit and its dirty state must be known to publish a "
+        f"quality run (commit {sha!r}, dirty {dirty!r}; "
+        + ("; ".join(reasons) if reasons else "git reported no reason")
+        + f"; each git call is bounded by {PRODUCING_CODE_GIT_TIMEOUT_SECONDS:g} s)."
+    )
+
+
+def _producing_code_identity() -> tuple[str, bool, str | None]:
+    """The commit and dirty state of the code running this driver."""
+
+    identity = git_identity(git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS)
+    sha, dirty = _require_known_producing_code(identity)
+    source = identity.get("code_identity_source")
+    return sha, dirty, (str(source) if source is not None else None)
+
+
+def require_clean_quality_producer(
+    producing_commit: str,
+    producing_commit_dirty: bool,
+    *,
+    allow_dirty_producer: bool = False,
+) -> None:
+    """Refuse to publish from a dirty tree, unless explicitly overridden.
+
+    The run records its producing commit and dirty flag either way; a run made
+    from uncommitted code is refused by default, and ``allow_dirty_producer``
+    (tests and development only) admits it, recorded in the run provenance.
+    """
+
+    if type(allow_dirty_producer) is not bool:
+        raise _refuse("allow_dirty_producer must be an exact bool.")
+    if producing_commit_dirty and not allow_dirty_producer:
+        raise _refuse(
+            f"{CREATED_BY} refuses to publish a quality run from a dirty tree at "
+            f"commit {producing_commit!r}. Re-run the producer from a clean commit, "
+            "or pass --allow-dirty-producer (tests and development only; recorded "
+            "in the run provenance)."
+        )
+
+
+def _environment_record() -> dict[str, Any]:
+    """The repository's environment record, captured and never blocking.
+
+    The same ``environment`` summary ``run_provenance.system_context`` records,
+    plus the environment identity; the GPU probe is skipped (CPU-only driver).
+    """
+
+    record: dict[str, Any] = {}
+    try:
+        record["environment_identity"] = system_metadata.get_environment_identity()
+    except Exception as exc:  # noqa: BLE001 - captured, never blocks
+        record["environment_identity_unavailable_reason"] = str(exc)
+    try:
+        record["environment"] = system_metadata.get_environment_summary()
+    except Exception as exc:  # noqa: BLE001 - captured, never blocks
+        record["environment_unavailable_reason"] = str(exc)
+    return record
+
+
+def build_quality_run_provenance(
+    plan: "RefinedMemberQualityPlan", *, command: str | None = None
+) -> dict[str, Any]:
+    """The ``run_provenance`` record sealed into the driver's quality run.
+
+    The record reads the producing-code identity again (same git bound as the
+    plan) and refuses unless its commit and dirty flag equal those the plan
+    recorded. ``apply`` builds its plan in the same process immediately before
+    this call, so both reads happen at the start of ``apply``, before any
+    quality is computed: the check guards against the two reads disagreeing.
+    It does not compare against a separate earlier ``plan`` invocation, and it
+    does not detect a change to the checkout while the run is being computed.
+    """
+
+    profile = plan.recipe.profile(plan.policy)
+    provenance = build_writer_run_provenance(
+        command=command or (" ".join(sys.argv) if sys.argv else CREATED_BY),
+        params={
+            "driver": CREATED_BY,
+            "quality_recipe": {
+                "profile_id": plan.recipe.profile_id,
+                "profile_version": plan.recipe.profile_version,
+                "policy_digest": profile.policy_digest,
+                "profile_digest": profile.profile_digest,
+            },
+            "output_run": plan.output_run,
+            "compute_workers": plan.compute_workers,
+            "source_compute_block_bytes": plan.source_compute_block_bytes,
+            "allow_dirty_producer": plan.allow_dirty_producer,
+        },
+        input_run_ids={REFINED_FAMILY: plan.refined_run},
+        input_artifacts=[
+            {
+                "role": "refined_subject_mask_member",
+                "path": str(plan.recording / plan.refined_run_path),
+                "manifest_digest": canonical_json_sha256(plan.source_manifest),
+                "manifest_payload_digest": plan.source_manifest.get("payload_digest"),
+            }
+        ],
+        git_timeout_seconds=PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
+    )
+    _require_known_producing_code(provenance)
+    # The plan's commit and dirty flag against the identity just read (both
+    # at apply start; see the docstring), not against an earlier plan run.
+    if (
+        provenance.get("git_sha") != plan.producing_commit
+        or provenance.get("git_dirty") is not plan.producing_commit_dirty
+    ):
+        raise _refuse(
+            "The producing code changed between plan and apply "
+            f"({plan.producing_commit!r} dirty={plan.producing_commit_dirty} -> "
+            f"{provenance.get('git_sha')!r} dirty={provenance.get('git_dirty')})."
+        )
+    provenance["system"] = _environment_record()
+    return provenance
+
+
+def quality_run_producer(run: Any) -> dict[str, Any]:
+    """Read and check the producing-code binding of a driver-made quality run."""
+
+    provenance = run.attrs.get(RUN_PROVENANCE_ATTR)
+    check = validate_run_provenance(
+        provenance if isinstance(provenance, Mapping) else None
+    )
+    sha = provenance.get("git_sha") if isinstance(provenance, Mapping) else None
+    dirty = provenance.get("git_dirty") if isinstance(provenance, Mapping) else None
+    if (
+        not check.valid
+        or not isinstance(sha, str)
+        or len(sha) != 40
+        or type(dirty) is not bool
+    ):
+        raise _refuse(
+            "Quality run records no valid producing-code provenance "
+            f"({RUN_PROVENANCE_ATTR}: commit and dirty flag); it was not published "
+            "by this driver with the producing-code binding."
+        )
+    system = provenance.get("system") if isinstance(provenance, Mapping) else None
+    system = system if isinstance(system, Mapping) else {}
+    environment = system.get("environment")
+    environment = environment if isinstance(environment, Mapping) else {}
+    params = provenance.get("params")
+    params = params if isinstance(params, Mapping) else {}
+    return {
+        "producing_commit": sha,
+        "producing_commit_dirty": dirty,
+        "code_identity_source": provenance.get("code_identity_source"),
+        "allow_dirty_producer": params.get("allow_dirty_producer"),
+        "fisheye_version": provenance.get("fisheye_version"),
+        "environment_identity": system.get("environment_identity"),
+        "python_executable": environment.get("python_executable"),
+        "python_version": environment.get("python_version"),
+        "binding": (
+            f"group attribute {RUN_PROVENANCE_ATTR!r}, bound by the sealed "
+            "manifest's metadata_declarations_digest"
+        ),
+    }
+
+
+def _quality_dimensions(
+    dimensions: SubjectMaskDimensions, recipe: SubjectMaskQualityRecipe, policy: Any
+) -> SubjectMaskQualityDimensions:
+    profile = recipe.profile(policy)
+    return SubjectMaskQualityDimensions(
+        n_frames=dimensions.n_frames,
+        n_rois=dimensions.n_rois,
+        n_channels=dimensions.n_channels,
+        roi_height=dimensions.roi_height,
+        roi_width=dimensions.roi_width,
+        n_component_metrics=len(profile.component_metrics),
+        n_observation_metrics=len(profile.observation_metrics),
+    )
+
+
+def plan_refined_member_quality(
+    *,
+    analysis_zarr: Path,
+    refined_run: str,
+    quality_recipe: str,
+    quality_recipe_version: int | None,
+    output_run: str,
+    output_root: Path,
+    scratch_root: Path,
+    compute_workers: int = 1,
+    source_compute_block_bytes: int = DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+    allow_dirty_producer: bool = False,
+) -> RefinedMemberQualityPlan:
+    """Resolve and validate everything ``apply`` needs; create nothing."""
+
+    refined_name = require_explicit_run_name(refined_run, role="Refined run")
+    output_name = require_explicit_run_name(output_run, role="Output run")
+    recipe = resolve_driver_recipe(quality_recipe, quality_recipe_version)
+    if type(compute_workers) is not int or compute_workers <= 0:
+        raise _refuse("compute_workers must be a positive integer.")
+    if type(source_compute_block_bytes) is not int or source_compute_block_bytes <= 0:
+        raise _refuse("source_compute_block_bytes must be a positive integer.")
+    recording = _require_recording(analysis_zarr)
+    root, destination = _require_output(recording, output_root, output_name)
+    run, manifest, dimensions, components = _open_refined_member(
+        recording, refined_name
+    )
+    source = _quality_source(refined_name, manifest, components)
+    shapes = _source_shapes(run, manifest, dimensions)
+    policy = recipe.default_policy()
+    plans = plan_subject_mask_quality_storage(
+        _quality_dimensions(dimensions, recipe, policy)
+    )
+    scratch_bytes = sum(
+        int(np.prod(entry.plan.logical_shape, dtype=np.int64))
+        * np.dtype(entry.plan.logical_dtype).itemsize
+        for entry in plans.entries
+    )
+    scratch = _require_scratch(
+        scratch_root,
+        recording=recording,
+        destination=destination,
+        required_bytes=scratch_bytes,
+    )
+    # Last, so every input refusal is reported first.
+    producing_commit, producing_dirty, code_source = _producing_code_identity()
+    require_clean_quality_producer(
+        producing_commit, producing_dirty, allow_dirty_producer=allow_dirty_producer
+    )
+    return RefinedMemberQualityPlan(
+        recording=recording,
+        refined_run=refined_name,
+        source_manifest=manifest,
+        source=source,
+        components=components,
+        dimensions=dimensions,
+        source_shapes=shapes,
+        recipe=recipe,
+        policy=policy,
+        output_root=root,
+        destination=destination,
+        output_run=output_name,
+        scratch_root=scratch,
+        compute_workers=int(compute_workers),
+        source_compute_block_bytes=int(source_compute_block_bytes),
+        scratch_bytes_estimate=int(scratch_bytes),
+        member_bounded_validation_rows=_bounded_validation_rows(manifest),
+        active_authority_refined_run=_active_authority_refined_run(recording),
+        producing_commit=producing_commit,
+        producing_commit_dirty=producing_dirty,
+        code_identity_source=code_source,
+        allow_dirty_producer=allow_dirty_producer,
+    )
+
+
+def summarize_quality_run(
+    run: Any, manifest: Mapping[str, Any], components: Sequence[str]
+) -> dict[str, Any]:
+    """Count proposed-unusable rows and set observation flag bits, by block."""
+
+    labels = list(components)
+    profile = manifest["payload"]["logical_schema"]["profile"]
+    flag_map = {
+        int(bit): str(label) for bit, label in profile["observation_flag_map"].items()
+    }
+    component_usable = run["proposed_component_usable"]
+    observation_usable = run["proposed_observation_usable"]
+    flags = run["observation_quality_flags"]
+    n_rows = int(observation_usable.shape[0])
+    component_unusable = np.zeros((len(labels),), dtype=np.int64)
+    observation_unusable = 0
+    flag_counts = {bit: 0 for bit in flag_map}
+    undeclared_rows = 0
+    declared_mask = np.uint64(sum(flag_map))
+    for start in range(0, n_rows, _SUMMARY_BLOCK_ROWS):
+        stop = min(start + _SUMMARY_BLOCK_ROWS, n_rows)
+        usable = np.asarray(component_usable[start:stop], dtype=bool)
+        component_unusable += np.sum(~usable, axis=0, dtype=np.int64)
+        observation_unusable += int(
+            np.count_nonzero(~np.asarray(observation_usable[start:stop], dtype=bool))
+        )
+        block = np.asarray(flags[start:stop]).astype(np.uint64)
+        for bit in flag_counts:
+            flag_counts[bit] += int(np.count_nonzero(block & np.uint64(bit)))
+        undeclared_rows += int(np.count_nonzero(block & ~declared_mask))
+    per_component = {
+        label: int(component_unusable[index]) for index, label in enumerate(labels)
+    }
+    return {
+        "n_rows": n_rows,
+        "rows_proposed_unusable_by_component": {
+            label: per_component[label]
+            for label in EYE_COMPONENTS
+            if label in per_component
+        },
+        "rows_proposed_unusable_all_components": per_component,
+        "rows_observation_unusable": int(observation_unusable),
+        "observation_flag_counts": [
+            {"bit": bit, "name": flag_map[bit], "rows": flag_counts[bit]}
+            for bit in sorted(flag_map)
+        ],
+        "observation_flag_rows_with_undeclared_bits": int(undeclared_rows),
+    }
+
+
+class _PathOnlyPlans:
+    """The array paths of a persisted plan, enough for declaration-map loading."""
+
+    def __init__(self, paths: Sequence[str]) -> None:
+        self.entries = tuple(
+            type("_Entry", (), {"rule": type("_Rule", (), {"path": path})()})()
+            for path in paths
+        )
+
+
+def _sealed_quality_run_errors(
+    store: Path, run_name: str, *, source_manifest: Mapping[str, Any]
+) -> tuple[tuple[str, ...], Any, Mapping[str, Any] | None]:
+    run_path = store / QUALITY_FAMILY / run_name
+    if not (run_path / "zarr.json").is_file():
+        return (f"quality run is missing: {run_path}",), None, None
+    try:
+        run = zarr.open_group(str(run_path), mode="r", use_consolidated=False)
+        manifest = run.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
+        if not isinstance(manifest, Mapping):
+            return ("quality run_manifest is absent",), run, None
+        manifest = dict(manifest)
+        paths = [
+            str(item["path"]) for item in manifest["payload"]["storage_plan"]["arrays"]
+        ]
+        direct, consolidated = subject_mask_quality_metadata_declaration_maps(
+            store, run_id=run_name, plans=_PathOnlyPlans(paths)
+        )
+        arrays = {
+            path: run[path] for path in SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths
+        }
+        errors = list(
+            validate_subject_mask_quality_publication(
+                manifest,
+                direct_metadata_declarations=direct,
+                consolidated_metadata_declarations=consolidated,
+                arrays=arrays,
+                source_manifest=source_manifest,
+            )
+        )
+        if run.attrs.get("status") != "complete":
+            errors.append("quality run status is not complete")
+        if run.attrs.get(RUN_COMPLETION_CONTRACT_ATTR) != RUN_COMPLETION_CONTRACT:
+            errors.append("quality run completion contract is absent")
+        if run.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
+            errors.append("quality run completion marker is not complete")
+        if run.attrs.get("stage_selector_eligible") is not False:
+            errors.append("quality run is selector eligible")
+        family = zarr.open_group(
+            str(store / QUALITY_FAMILY), mode="r", use_consolidated=False
+        )
+        selected = [
+            name for name in _SELECTOR_ATTRIBUTES if family.attrs.get(name) == run_name
+        ]
+        if selected:
+            errors.append(f"quality run is selected by {selected!r}")
+    except Exception as exc:  # noqa: BLE001 - every reopen failure is a refusal
+        return (f"{type(exc).__name__}: {exc}",), None, None
+    return tuple(errors), run, manifest
+
+
+def _bindings_report(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    payload = manifest["payload"]
+    profile = payload["logical_schema"]["profile"]
+    return {
+        "manifest": {
+            "schema_id": manifest.get("schema_id"),
+            "schema_version": manifest.get("schema_version"),
+            "payload_digest": manifest.get("payload_digest"),
+            "manifest_digest": canonical_json_sha256(manifest),
+        },
+        "recipe": {
+            "profile_id": profile["profile_id"],
+            "profile_version": profile["profile_version"],
+            "policy_digest": profile["policy_digest"],
+            "profile_digest": profile["profile_digest"],
+        },
+        "source_bindings": dict(payload["source_refined_subject_mask_snapshot"]),
+    }
+
+
+def _report(command: str, status: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "schema_id": REPORT_SCHEMA_ID,
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "command": command,
+        "status": status,
+        **fields,
+    }
+
+
+def apply_refined_member_quality(**kwargs: Any) -> dict[str, Any]:
+    """Plan, publish through the existing inline publisher, and read back."""
+
+    started = time.perf_counter()
+    plan = plan_refined_member_quality(**kwargs)
+    planned = time.perf_counter()
+    member = zarr.open_group(
+        str(plan.recording / plan.refined_run_path), mode="r", use_consolidated=False
+    )
+    publication = publish_selector_ineligible_subject_mask_quality_snapshot(
+        {path: member[path] for path in QUALITY_SOURCE_PATHS},
+        n_frames=plan.dimensions.n_frames,
+        components=plan.components,
+        source=plan.source,
+        source_manifest=plan.source_manifest,
+        destination=plan.destination,
+        run_id=plan.output_run,
+        shadow_root=plan.output_root,
+        scratch_root=plan.scratch_root,
+        policy=plan.policy,
+        source_compute_block_bytes=plan.source_compute_block_bytes,
+        compute_workers=plan.compute_workers,
+        created_by=CREATED_BY,
+        run_provenance=build_quality_run_provenance(plan),
+    )
+    published = time.perf_counter()
+    errors, run, manifest = _sealed_quality_run_errors(
+        plan.destination, plan.output_run, source_manifest=plan.source_manifest
+    )
+    if errors or manifest is None:
+        raise RuntimeError(
+            "Sealed quality run failed read-back validation: " + "; ".join(errors)
+        )
+    if manifest != dict(publication.manifest):
+        raise RuntimeError("Sealed quality run manifest differs from the publication.")
+    producer = quality_run_producer(run)
+    summary = summarize_quality_run(run, manifest, plan.components.labels)
+    finished = time.perf_counter()
+    return _report(
+        "apply",
+        "sealed",
+        recording=str(plan.recording),
+        refined_run=plan.refined_run,
+        refined_run_path=plan.refined_run_path,
+        destination={
+            "output_root": str(plan.output_root),
+            "store": str(plan.destination),
+            "run_name": plan.output_run,
+            "run_path": f"{QUALITY_FAMILY}/{plan.output_run}",
+            "selector_eligible": False,
+        },
+        **_bindings_report(manifest),
+        producer=producer,
+        durations_seconds={
+            "plan": planned - started,
+            "publish": published - planned,
+            "readback_validation_and_summary": finished - published,
+            "total": finished - started,
+            "publisher_phases": dict(publication.phase_seconds),
+        },
+        summary=summary,
+        plan=plan.as_report(),
+    )
+
+
+def validate_refined_member_quality(
+    *,
+    analysis_zarr: Path,
+    refined_run: str,
+    output_run: str,
+    output_root: Path,
+    quality_recipe: str | None = None,
+    quality_recipe_version: int | None = None,
+) -> dict[str, Any]:
+    """Validate a sealed run against the named member's manifest; read-only."""
+
+    started = time.perf_counter()
+    refined_name = require_explicit_run_name(refined_run, role="Refined run")
+    output_name = require_explicit_run_name(output_run, role="Output run")
+    recording = _require_recording(analysis_zarr)
+    _run, source_manifest, _dimensions, components = _open_refined_member(
+        recording, refined_name
+    )
+    store = Path(output_root).expanduser().resolve() / f"{output_name}.zarr"
+    errors, run, manifest = _sealed_quality_run_errors(
+        store, output_name, source_manifest=source_manifest
+    )
+    if errors or manifest is None:
+        raise _refuse(
+            f"Quality run {output_name!r} in {store} does not validate: "
+            + "; ".join(errors)
+        )
+    source = manifest["payload"]["source_refined_subject_mask_snapshot"]
+    if source.get("run_name") != refined_name:
+        raise _refuse(
+            f"Quality run binds refined run {source.get('run_name')!r}, not "
+            f"{refined_name!r}."
+        )
+    profile = manifest["payload"]["logical_schema"]["profile"]
+    if quality_recipe is not None:
+        recipe = resolve_driver_recipe(quality_recipe, quality_recipe_version)
+        if (profile["profile_id"], profile["profile_version"]) != recipe.key:
+            raise _refuse(
+                f"Quality run was made with recipe {profile['profile_id']!r} "
+                f"version {profile['profile_version']}, not {recipe.profile_id!r} "
+                f"version {recipe.profile_version}."
+            )
+    producer = quality_run_producer(run)
+    summary = summarize_quality_run(run, manifest, components.labels)
+    return _report(
+        "validate",
+        "valid",
+        recording=str(recording),
+        refined_run=refined_name,
+        refined_run_path=f"{REFINED_FAMILY}/{refined_name}",
+        destination={
+            "output_root": str(Path(output_root).expanduser().resolve()),
+            "store": str(store),
+            "run_name": output_name,
+            "run_path": f"{QUALITY_FAMILY}/{output_name}",
+            "selector_eligible": False,
+        },
+        **_bindings_report(manifest),
+        producer=producer,
+        durations_seconds={"total": time.perf_counter() - started},
+        summary=summary,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    recipe_help = (
+        "Registered quality recipe (profile id): "
+        + ", ".join(subject_mask_quality_recipe_names())
+        + ". Recipes needing extra inputs are refused."
+    )
+
+    def common(sub: argparse.ArgumentParser, *, recipe_required: bool) -> None:
+        sub.add_argument("--analysis-zarr", required=True, type=Path)
+        sub.add_argument(
+            "--refined-run",
+            required=True,
+            help="Exact refined_subject_masks_runs member name (never a selector).",
+        )
+        sub.add_argument("--quality-recipe", required=recipe_required, help=recipe_help)
+        sub.add_argument("--quality-recipe-version", type=int, default=None)
+        sub.add_argument("--output-run", required=True)
+        sub.add_argument(
+            "--output-root",
+            required=True,
+            type=Path,
+            help=(
+                "Shadow root; the run is written to <output-root>/<output-run>.zarr. "
+                f"Conventional root: {DEFAULT_SUBJECT_MASK_QUALITY_SHADOW_ROOT}"
+            ),
+        )
+        sub.add_argument("--json", action="store_true", help="One-line JSON output.")
+
+    apply_help = (
+        "Publish the run. The store is created exclusively: a failed or "
+        "interrupted apply cannot be retried under the same --output-run; use a "
+        "new --output-run (or remove the failed store by hand after inspection)."
+    )
+    for name in ("plan", "apply"):
+        sub = commands.add_parser(
+            name,
+            help=apply_help if name == "apply" else "Read-only plan; creates nothing.",
+            description=apply_help if name == "apply" else None,
+        )
+        common(sub, recipe_required=True)
+        sub.add_argument(
+            "--scratch-root",
+            required=True,
+            type=Path,
+            help="Existing node-local scratch directory (/tmp, $TMPDIR, /scratch...).",
+        )
+        sub.add_argument("--compute-workers", type=int, default=1)
+        sub.add_argument(
+            "--source-compute-block-bytes",
+            type=int,
+            default=DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+        )
+        sub.add_argument(
+            "--allow-dirty-producer",
+            action="store_true",
+            help=(
+                "Publish from a dirty tree (tests and development only). Refused by "
+                "default; the producing commit and dirty flag are always recorded "
+                "in the run provenance."
+            ),
+        )
+    common(commands.add_parser("validate"), recipe_required=False)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    indent = None if args.json else 2
+    common = dict(
+        analysis_zarr=args.analysis_zarr,
+        refined_run=args.refined_run,
+        quality_recipe=args.quality_recipe,
+        quality_recipe_version=args.quality_recipe_version,
+        output_run=args.output_run,
+        output_root=args.output_root,
+    )
+    try:
+        if args.command == "validate":
+            result = validate_refined_member_quality(**common)
+        else:
+            options = dict(
+                common,
+                scratch_root=args.scratch_root,
+                compute_workers=args.compute_workers,
+                source_compute_block_bytes=args.source_compute_block_bytes,
+                allow_dirty_producer=args.allow_dirty_producer,
+            )
+            if args.command == "plan":
+                result = _report(
+                    "plan",
+                    "planned",
+                    plan=plan_refined_member_quality(**options).as_report(),
+                )
+            else:
+                cap_subject_mask_driver_opencv_threads()
+                result = apply_refined_member_quality(**options)
+    except RefinedMemberQualityRefusal as exc:
+        print(
+            json.dumps(_report(args.command, "refused", error=str(exc)), indent=indent),
+            file=sys.stderr,
+        )
+        return 2
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            json.dumps(
+                _report(args.command, "failed", error=f"{type(exc).__name__}: {exc}"),
+                indent=indent,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(result, indent=indent, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
+
+
+__all__ = [
+    "RefinedMemberQualityPlan",
+    "RefinedMemberQualityRefusal",
+    "apply_refined_member_quality",
+    "build_parser",
+    "build_quality_run_provenance",
+    "main",
+    "plan_refined_member_quality",
+    "quality_run_producer",
+    "require_clean_quality_producer",
+    "require_explicit_run_name",
+    "resolve_driver_recipe",
+    "summarize_quality_run",
+    "validate_refined_member_quality",
+]
