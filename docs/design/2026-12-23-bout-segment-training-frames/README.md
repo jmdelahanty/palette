@@ -1,6 +1,6 @@
 # Contiguous swim-bout segments as training frames
 
-- **Status:** draft. Nothing is built. Questions 1 to 7 are for the user.
+- **Status:** draft. The user answered questions 1 to 6 on 2026-12-23 (see "Decision log"); question 7 is open. Nothing is built.
 - **Owner:** the user. Drafted by the `palette-training-data` session. Last reviewed 2026-12-23, against `main` at `34ba0b6a5`.
 - **Requested by:** the user, 2026-12-23:
   - "I need training data for entire swimbouts, contiguous, that we will seed with SAM3."
@@ -46,7 +46,7 @@ The 153 recordings with bouts, with the run to use for each cohort:
 - Per-bout kinematics exist on RedScare (28), one GoodCopBadCop recording and sleepyfish (8). No goodbatbadbat recording has them.
 - Nothing dated after 2026-08-12 has bouts. No recording from the current rig (2026-11-05 onward, 206 on disk) has bout segmentation, track kinematics or a tail product.
 - The registry records no non-pigmented fish at all. The user's rule is to confirm pigmentation by looking at a frame, not from a label.
-- Megabouts: the one batch that ran (45 January recordings, May) lived on `/nvme1`, which is gone, and those recordings' videos are lost. One classified recording survives in a share folder outside the live store. Megabouts is not installed in any Palette environment.
+- Megabouts: the one batch that ran (45 January recordings, May) lived on `/nvme1`, which is gone, and those recordings' videos are lost. One classified recording survives in a share folder outside the live store. Palette's classifier imports Megabouts from a checkout on the workstation (`~/gitrepos/megabouts`, version 0.1.2), which imports cleanly in Palette's environment there; it is not an installed package and there is no checkout on the cluster side.
 - Bout durations: at 100 frames per second the median is 24 frames (5th to 95th percentile 12 to 33). At 30 it is 10 frames (7 to 16).
 
 ### The training-store framework
@@ -146,7 +146,7 @@ No recording has Megabouts classes today, so nothing can be selected by them. Th
 - Two separate reasons argue against driving selection by these classes.
   - **Reliability on our data.** In the `bout-segmentation` session's by-hand runs of Megabouts in trajectory-only mode, outside Palette's adapter: 18 to 22% of labels change when the input trajectory is mirrored left for right; capture swims are assigned to fish with no prey; at 30 frames per second the median probability is about 0.6.
   - **Circularity in Palette's adapter.** The adapter feeds the classifier tail angles built from the subject-shape tail samples, which come from the masks, and it drops windows with too few valid tail samples. Choosing by its classes would favour frames where masks already work.
-- Producing Megabouts labels at all needs the package installed in a Palette environment (a dependency change that needs the user's approval) and a run on the cluster. That is a separate piece of work.
+- Producing Megabouts labels needs a classification run on the recordings (on the workstation, where the checkout is, or on the cluster after the checkout is made available there), and tail angles from masks for each recording. The user decided on 2026-12-23 to do that later; the label table is the place it will fill.
 
 ### 7. Storage: a declared kind of base without camera frames (a pixel-contract decision)
 
@@ -199,15 +199,23 @@ Each step is its own PR and needs the user's merge word. Steps 1 to 3 change for
 
 ## Questions for the user
 
-1. **Format.** Frame list version 3 with validated per-frame kind, segments and labels (sections 2 and 3), or a new method inside version 2's free-form block, which nothing validates? Recommended: version 3.
-2. **Which recordings first:** A (bouts on the November non-pigmented recordings, depends on another session's chain and a rebuild of those stores), B (goodbatbadbat, pigmented, no dependency), or C (sleepyfish 08-06 camera 93, 30 frames per second, needs clip support)? Recommended: B to prove the design, with A started in parallel if non-pigmented bouts are the priority.
-3. **Budget.** How many bouts for the first cohort, given that each is about 44 frames to review at 100 frames per second (16 at 30)?
-4. **Storage.** A crop-sourced base without camera frames (section 7), or full camera frames as today at about 20 MB each? If crop-sourced: what should happen to a frame whose reviewed box does not fit the recorder's crop window?
-5. **Splits.** Should a merged set that contains segments refuse a row-level split outright (section 4)? Recommended: yes.
-6. **Megabouts.** Leave it as an attached label that is filled in when a run exists (section 6), or make installing and running it part of this work?
-7. **Tracking-gap bouts.** Include them as a small flagged stratum (section 5), or exclude them?
+Decided on 2026-12-23:
+
+1. **Format.** Frame list version 3 with validated per-frame kind, segments and labels: "I agree new version".
+2. **Which recordings first.** B to prove the design, and A started in the background: "lets start with b to prove it ... and start A in the background too". B is the goodbatbadbat recordings; A is bout segmentation on the November non-pigmented recordings, which runs through another session's pipeline chain.
+3. **Budget.** Ten bouts for the first cohort: "just 10 bouts to just see if it works at all".
+4. **Storage.** Full camera frames are kept for now: "I think we should keep the full frames for now". Section 7 is not built.
+5. **Splits.** A merged set that contains segments keeps each segment whole and refuses a row-level split: "Yes please".
+6. **Megabouts.** Later. Each segment has a place for the class, filled in when a classification run exists.
+
+Open:
+
+7. **Tracking-gap bouts.** Include a small flagged group of bouts in which the tracker lost the fish for some frames (section 5), or use only clean bouts? Recommended for the ten-bout proof: two of the ten.
+
+Found after the answers, and being scoped: the store builder refuses the goodbatbadbat recordings at sealing ("records no full-frame video collection"). It was written for the current rig's recording layout; the August recordings describe their video and crop files differently. Option B needs the builder to read that older layout first.
 
 ## Decision log
 
+- 2026-12-23: the user answered questions 1 to 6 (quoted under "Questions for the user"). Corrected: Palette's classifier does import Megabouts, from a workstation checkout, as the user said; the earlier draft said it was not installed. Found: the store builder refuses the goodbatbadbat recordings' older layout.
 - 2026-12-23: corrected after the `bout-segmentation` session read the draft: the reason for the margin (late by one frame at 30 frames per second, late in a minority of bouts at 100); the tracking-gap stratum (not reliably the fast bouts; boundaries not trusted, cut around the peak); heading change is not available for goodbatbadbat; the two Megabouts arguments separated by source; four goodbatbadbat recordings with only an unusable run excluded; peak frame optional in the source record.
 - 2026-12-23: drafted after the user asked for a spec. Inputs: the `bout-segmentation` session's answer, a reading of the training-store framework, and a census of bout products and videos on disk. No code written.
