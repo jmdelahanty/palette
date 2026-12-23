@@ -53,6 +53,8 @@ from fisheye.shared.zarr.storage_profiles import TRAINING_IMMUTABLE_V1
 from fisheye.shared.zarr.training_crop_materialization import (
     ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP,
     ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
+    SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS,
+    SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS,
     SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
     SAMPLED_TRAINING_CROP_GEOMETRY_SCHEMA_ID,
     SAMPLED_TRAINING_CROP_GEOMETRY_SCHEMA_VERSION,
@@ -60,6 +62,7 @@ from fisheye.shared.zarr.training_crop_materialization import (
     TRAINING_CROP_MATERIALIZATION_PROVIDERS,
     TRAINING_CROP_MATERIALIZATION_SCHEMA_ID,
     build_training_crop_materialization_binding,
+    sampled_acquisition_crop_roi_pixel_contract,
 )
 from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
@@ -727,9 +730,9 @@ def write_sampled_acquisition_crop_hybrid(
             "fallback_reason_code_map": FALLBACK_REASON_CODE_MAP,
             "fallback_policy": "sampled_images_full_zero_padded_v1",
             "source_pixels": (
-                "lossless_acquisition_crop_or_explicit_full_frame_fallback"
+                SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS
                 if "crop_compression" not in source.encoder_contract
-                else "cqp_acquisition_crop_or_explicit_full_frame_fallback"
+                else SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS
             ),
             "source_pixel_range": "0_255",
             "crop_storage_mode": "materialized",
@@ -834,6 +837,15 @@ def write_sampled_acquisition_crop_hybrid(
             raise RuntimeError(
                 f"Persisted crop row {row} differs from its declared pixel provider."
             )
+
+    # Name the stored pixels only under the rule the resolver applies to every
+    # run of this provider (crop_consumer.authoritative_crop_roi_pixel_contract):
+    # lossless crop video and no full-frame fallback row.  Otherwise neither
+    # attr is written and the run stays unnamed.
+    pixel_contract = sampled_acquisition_crop_roi_pixel_contract(run)
+    if pixel_contract is not None:
+        run.attrs["roi_pixel_contract"] = pixel_contract
+        run.attrs["roi_pixel_contract_name"] = pixel_contract["name"]
 
     run.attrs["summary_statistics"] = {
         "total_rois_cropped": plan.row_count,

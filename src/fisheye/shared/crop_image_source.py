@@ -56,6 +56,9 @@ from fisheye.shared.zarr.crop_manifest import (
     CROP_RUN_MANIFEST_ATTRIBUTE,
     validate_crop_run_manifest,
 )
+from fisheye.shared.zarr.training_crop_materialization import (
+    sampled_acquisition_crop_roi_pixel_contract,
+)
 from fisheye.shared.zarr_run_completion import (
     is_run_complete_in_parent,
     is_run_selector_eligible,
@@ -473,6 +476,15 @@ def _resolve_crop_group_pixel_contract(
     frame_source_kind: str,
     roi_live_acceleration_effective: str | None,
 ) -> dict[str, Any]:
+    if crop_storage_mode == "materialized":
+        # A reviewed acquisition-hybrid training crop run reads its stored
+        # roi_images.  When its evidence names them (lossless crop video, no
+        # fallback row), report that contract whether or not the run predates
+        # the writer stamping it, so the reader agrees with
+        # authoritative_crop_roi_pixel_contract.  Any other run gets None here.
+        training_contract = sampled_acquisition_crop_roi_pixel_contract(crop_group)
+        if training_contract is not None:
+            return training_contract
     stored = normalize_pixel_contract(
         crop_group.attrs.get("roi_pixel_contract")
     ) or normalize_pixel_contract(crop_group.attrs.get("crop_pixel_contract"))
