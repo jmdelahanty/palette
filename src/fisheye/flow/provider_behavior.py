@@ -64,10 +64,10 @@ from fisheye.flow.lsf import (
     BjobsCache,
     _revalidate,
     attachable,
-    build_ssh_bjobs_runner,
     latest_attempt_dir,
     read_exit,
     run_attempt,
+    scheduler_cache,
     unfinished_reason,
     write_json_atomic,
 )
@@ -350,10 +350,7 @@ def chain_step(
     argv = ["-m", "fisheye.flow.provider_behavior", "node-run",
             "--task-json", str(config.task_path(recording_id)),
             "--receipt-json", f"{ATTEMPT_PLACEHOLDER}/receipt.json"]
-    cache = cache or BjobsCache(config.lsf_state_dir,
-                                min_interval_s=config.lsf.bjobs_min_interval_s,
-                                query=build_ssh_bjobs_runner(config.lsf.submit_host),
-                                clock=clock)
+    cache = cache or scheduler_cache(config.lsf_state_dir, config.lsf, clock=clock)
     try:
         result = run_attempt(
             step_dir,
@@ -544,8 +541,7 @@ def node_run(
 
 
 def status_rows(config: ProviderBehaviorFlowConfig) -> list[dict[str, Any]]:
-    cache = BjobsCache(config.lsf_state_dir, min_interval_s=config.lsf.bjobs_min_interval_s,
-                       query=lambda: None).read() or {}
+    cache = scheduler_cache(config.lsf_state_dir, config.lsf).read() or {}
     jobs = cache.get("jobs") or {}
     rows: list[dict[str, Any]] = []
     for recording_id in selected_recordings(config):
@@ -577,8 +573,7 @@ def status_rows(config: ProviderBehaviorFlowConfig) -> list[dict[str, Any]]:
 
 def _print_status(config: ProviderBehaviorFlowConfig) -> None:
     rows = status_rows(config)
-    cache = BjobsCache(config.lsf_state_dir, min_interval_s=config.lsf.bjobs_min_interval_s,
-                       query=lambda: None).read()
+    cache = scheduler_cache(config.lsf_state_dir, config.lsf).read()
     if cache:
         age = int(time.time() - cache.get("fetched_at", 0))
         print(f"LSF state cache: {age}s old, ok={cache.get('ok')}")
