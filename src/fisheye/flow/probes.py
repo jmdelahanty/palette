@@ -315,6 +315,217 @@ def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
     })
 
 
+# --------------------------------------------------------------------------
+# the recovered-training-store chain (workflows/chains/recovered_training_store.json)
+
+
+def recovered_training_frame_base(values: Mapping[str, str]) -> str:
+    """The store holds a valid recovered frame base of the sealed camera frame size."""
+
+    from fisheye.shared.zarr.training_base_frames import RECOVERED_BASE_PUBLICATION_ATTR
+    from fisheye.training.recovered_training_frame_base import (
+        validate_recovered_training_frame_base,
+    )
+
+    store = _store(values)
+    try:
+        report = validate_recovered_training_frame_base(store)
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        raise ProbeNotSatisfied(f"not a valid recovered training frame base: {exc}") from exc
+    sealed = [int(values["camera_frame_height"]), int(values["camera_frame_width"])]
+    if list(report["camera_frame_shape_hw"]) != sealed:
+        raise ProbeNotSatisfied(
+            f"the base declares a {report['camera_frame_shape_hw']} camera frame, not the sealed {sealed}"
+        )
+    record = _open(store).attrs[RECOVERED_BASE_PUBLICATION_ATTR]
+    return _digest({"validation": report, "publication": dict(record)})
+
+
+def _valid_refined_run(store: Path, run: str) -> Any:
+    from fisheye.utils.validate_refined_detect_run import validate_refined_detect_run
+
+    run_path = store / "refined_detect_runs" / run
+    if not (run_path / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"box run is absent: {run_path}")
+    # These runs are seeded from the store's own recovered data, so there is
+    # no detector run for the validator to resolve; everything else is checked.
+    result = validate_refined_detect_run(
+        store, refined_family_path="refined_detect_runs", run_name=run,
+        require_source_detect_exists=False,
+    )
+    if result.get("status") != "ok":
+        raise ProbeNotSatisfied("; ".join(result.get("errors") or ["box run is not valid"]))
+    return _open(run_path)
+
+
+def recovered_boxes_run(values: Mapping[str, str]) -> str:
+    """The run holds the store's recovered reviewed boxes, unchanged."""
+
+    import numpy as np
+
+    from fisheye.shared.detect_review_basis import (
+        RECOVERED_BOXES_SCHEMA_ID,
+        SOURCE_RECOVERED_BOXES_ATTR,
+    )
+
+    store = _store(values)
+    group = _valid_refined_run(store, values["boxes_run"])
+    record = group.attrs.get(SOURCE_RECOVERED_BOXES_ATTR)
+    if not isinstance(record, Mapping) or record.get("schema_id") != RECOVERED_BOXES_SCHEMA_ID:
+        raise ProbeNotSatisfied("the run was not made from the store's recovered boxes")
+    root = _open(store)
+    recovered = np.asarray(root[str(record["boxes"])][:], dtype=np.float32)
+    written = np.asarray(group["instances/bbox_norm_coords"][:], dtype=np.float32)
+    if (
+        root.attrs.get("array_sha256", {}).get(str(record["boxes"])) != record.get("boxes_sha256")
+        or written.shape != recovered.shape
+        or not np.array_equal(written, recovered)
+    ):
+        raise ProbeNotSatisfied("the run's boxes are not the store's recovered boxes")
+    return _digest({"record": dict(record), "boxes": int(written.shape[0])})
+
+
+def recovered_anchor_boxes_run(values: Mapping[str, str]) -> str:
+    """The run was seeded from recovered pose rows that all passed the placement check."""
+
+    from fisheye.shared.detect_review_basis import (
+        ANCHOR_BOXES_SCHEMA_ID,
+        ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE,
+        SOURCE_KEYPOINT_ANCHOR_ATTR,
+    )
+
+    store = _store(values)
+    group = _valid_refined_run(store, values["anchor_run"])
+    record = group.attrs.get(SOURCE_KEYPOINT_ANCHOR_ATTR)
+    if (
+        not isinstance(record, Mapping)
+        or record.get("schema_id") != ANCHOR_BOXES_SCHEMA_ID
+        or record.get("keypoint_source_kind") != ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE
+    ):
+        raise ProbeNotSatisfied("the run was not seeded from the store's recovered pose rows")
+    check = record.get("placement_check")
+    rows = int(group["instances/frame_indices"].shape[0])
+    if (
+        record.get("anchor") != values["anchor"]
+        or record.get("source_refined_run") != f"refined_detect_runs/{values['boxes_run']}"
+        or not isinstance(check, Mapping)
+        or check.get("rows_failed") != 0
+        or check.get("rows_checked") != rows
+        or record.get("box_count") != rows
+    ):
+        raise ProbeNotSatisfied(
+            "the run is not the sealed anchor on the sealed box run with every row "
+            "passing the placement check"
+        )
+    return _digest({"record": dict(record), "boxes": rows})
+
+
+def _accepted_on_basis(values: Mapping[str, str], *, run_key: str, note_key: str,
+                       basis: str, method: str) -> str:
+    from fisheye.shared.detect_review_basis import (
+        REVIEW_BASIS_EVIDENCE_KEY,
+        REVIEW_BASIS_KEY,
+        ReviewBasisError,
+        review_basis_evidence,
+    )
+    from fisheye.shared.zarr.detection_frame_supervision import (
+        DetectionFrameSupervisionError,
+        build_detection_frame_supervision_plan,
+    )
+    from fisheye.shared.zarr.training_base_frames import read_training_base_frames
+
+    store = _store(values)
+    run = values[run_key]
+    group = _valid_refined_run(store, run)
+    status = group.attrs.get("detect_review_status")
+    if not isinstance(status, Mapping):
+        raise ProbeNotSatisfied(f"box run {run!r} is not accepted")
+    wanted = {
+        "state": "approved",
+        "intended_use": "training",
+        "method": method,
+        REVIEW_BASIS_KEY: basis,
+        "reviewer": values["reviewer"],
+        "notes": values[note_key],
+        "authority_scope": "selector_ineligible_training_candidate",
+    }
+    differing = sorted(key for key, value in wanted.items() if status.get(key) != value)
+    if differing:
+        raise ProbeNotSatisfied(
+            f"box run {run!r} is not accepted as the task sealed it (differs in {differing})"
+        )
+    root = _open(store)
+    try:
+        # The record must still support the basis, the boxes must still be the
+        # ones the tool wrote, and every frame must have a box.
+        review_basis_evidence(group, basis, root=root)
+        frames = read_training_base_frames(root)
+        plan = build_detection_frame_supervision_plan(
+            root,
+            bbox_path=f"refined_detect_runs/{run}/instances/bbox_norm_coords",
+            frame_indices_path=f"refined_detect_runs/{run}/instances/frame_indices",
+            n_frames=frames.frame_count,
+        )
+    except (ReviewBasisError, DetectionFrameSupervisionError, ValueError, KeyError) as exc:
+        raise ProbeNotSatisfied(f"the acceptance of {run!r} does not hold: {exc}") from exc
+    receipt = status.get("selector_ineligible_candidate_receipt")
+    if (
+        not isinstance(receipt, Mapping)
+        or receipt.get("status") != "complete"
+        or plan.source_decision_digest is None
+        or receipt.get("frame_decision_digest") != plan.source_decision_digest
+        or plan.positive_frame_count != frames.frame_count
+    ):
+        raise ProbeNotSatisfied(
+            f"the acceptance receipt of {run!r} does not match the store's frame decisions"
+        )
+    return _digest({"status": dict(status), REVIEW_BASIS_EVIDENCE_KEY: status.get(REVIEW_BASIS_EVIDENCE_KEY)})
+
+
+def recovered_boxes_accepted(values: Mapping[str, str]) -> str:
+    """The recovered boxes are accepted on their historical review, as sealed."""
+
+    return _accepted_on_basis(
+        values, run_key="boxes_run", note_key="boxes_acceptance_note",
+        basis="recovered_historical_review", method="manual",
+    )
+
+
+def recovered_anchor_boxes_accepted(values: Mapping[str, str]) -> str:
+    """The anchor boxes are accepted as derived from reviewed keypoints, as sealed."""
+
+    return _accepted_on_basis(
+        values, run_key="anchor_run", note_key="anchor_acceptance_note",
+        basis="derived_from_reviewed_keypoints", method="algorithmic",
+    )
+
+
+def recovered_pose_rows_cover_every_frame(values: Mapping[str, str]) -> str:
+    """Gate: every frame of the store has a reviewed pose row.
+
+    Acceptance needs a box on every frame, so a store with a frame that has
+    no reviewed point takes no anchor run. Such a store waits here.
+    """
+
+    import numpy as np
+
+    root = _open(_store(values))
+    frames = int(root["recovered_sources/detect/images_ds"].shape[0])
+    if "recovered_sources/pose" not in root:
+        raise ProbeNotSatisfied(f"the store holds no reviewed pose rows ({frames} frames)")
+    rows = np.unique(np.asarray(root["recovered_sources/pose/detect_local_row"][:], dtype=np.int64))
+    if not np.array_equal(rows, np.arange(frames, dtype=np.int64)):
+        raise ProbeNotSatisfied(
+            f"{frames - int(rows.size)} of {frames} frames have no reviewed pose row"
+        )
+    return _digest({
+        "frames": frames,
+        "detect_local_row_sha256": root.attrs.get("array_sha256", {}).get(
+            "recovered_sources/pose/detect_local_row"
+        ),
+    })
+
+
 # Step validators: "this step's destination is published and valid".
 VALIDATORS: dict[str, Probe] = {
     "sampled_training_base": sampled_training_base,
@@ -324,6 +535,11 @@ VALIDATORS: dict[str, Probe] = {
     "promptable_mask_seed_intermediate": promptable_mask_seed_intermediate,
     "subject_mask_seed_run": subject_mask_seed_run,
     "refined_subject_mask_editable_run": refined_subject_mask_editable_run,
+    "recovered_training_frame_base": recovered_training_frame_base,
+    "recovered_boxes_run": recovered_boxes_run,
+    "recovered_boxes_accepted": recovered_boxes_accepted,
+    "recovered_anchor_boxes_run": recovered_anchor_boxes_run,
+    "recovered_anchor_boxes_accepted": recovered_anchor_boxes_accepted,
 }
 
 # Gates: "this recording may proceed", decided from validated evidence in the
@@ -331,6 +547,7 @@ VALIDATORS: dict[str, Probe] = {
 # written by the runner.
 GATES: dict[str, Probe] = {
     "detection_review_approved": detection_review_approved,
+    "recovered_pose_rows_cover_every_frame": recovered_pose_rows_cover_every_frame,
 }
 
 

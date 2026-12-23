@@ -15,6 +15,10 @@ from fisheye.shared.zarr.training_crop_materialization import (
     BoundTrainingCropMaterialization,
     bind_training_crop_materialization,
 )
+from fisheye.shared.zarr.training_base_frames import (
+    TrainingBaseFramesError,
+    require_camera_frames,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.shared.zarr.detection_frame_supervision import (
@@ -245,6 +249,10 @@ def validate_training_detection_review_base(
         raise TrainingDatasetCompositionError(
             "Detection review composition requires a training-purpose Zarr."
         )
+    try:
+        require_camera_frames(root, consumer="Crop publication")
+    except TrainingBaseFramesError as exc:
+        raise TrainingDatasetCompositionError(str(exc)) from exc
     raw = root.get("raw_video")
     if raw is None:
         raise TrainingDatasetCompositionError("Training Zarr lacks raw_video.")

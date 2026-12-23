@@ -8,15 +8,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import zarr
 
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.shared.detect_review_basis import (
+    REVIEW_BASES,
+    REVIEW_BASIS_EVIDENCE_KEY,
+    REVIEW_BASIS_KEY,
+    REVIEW_BASIS_METHOD,
+    review_basis_evidence,
+)
 from fisheye.shared.refined_detect_resolution import resolve_detect_review_target
 from fisheye.shared.zarr.detect_frame_decisions import (
     DETECT_FRAME_DECISION_FAMILY,
     FRAME_REVIEW_CONTRACT_ATTR,
     FRAME_REVIEW_CONTRACT_ID,
     materialize_detect_frame_decision_run,
+)
+from fisheye.shared.zarr.training_base_frames import (
+    RECOVERED_BASE_PUBLICATION_ATTR,
+    read_training_base_frames,
 )
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.shared.zarr_run_completion import is_run_complete_in_parent
@@ -102,6 +114,8 @@ def _emit(result: dict[str, object], *, as_json: bool) -> None:
     print(f"method: {result['method']}")
     print(f"intended_use: {result['intended_use']}")
     print(f"reviewer: {result.get('reviewer') or '—'}")
+    if result.get("review_basis"):
+        print(f"review_basis: {result['review_basis']}")
     profile_result = result.get("detection_profile")
     if isinstance(profile_result, dict):
         print(f"detection_profile: {profile_result.get('status')}")
@@ -134,8 +148,16 @@ def _selector_ineligible_candidate_receipt(
     refined_run: zarr.Group,
     resolved_group: Optional[str],
     dry_run: bool,
+    review_basis: Optional[str] = None,
 ) -> dict[str, object]:
-    """Finalize review evidence without creating a normal stage authority."""
+    """Finalize review evidence without creating a normal stage authority.
+
+    ``review_basis`` is for a run that was never opened in a review session
+    (``fisheye.shared.detect_review_basis``). Such a run carries no frame-review
+    contract, so the contract is declared here, and only when every frame has
+    a box: a frame without one would otherwise need a reviewed decision that
+    nobody made.
+    """
 
     if str(root.attrs.get("zarr_purpose") or "").strip().lower() != "training":
         raise RuntimeError(
@@ -164,18 +186,41 @@ def _selector_ineligible_candidate_receipt(
             "Selector-ineligible candidate approval requires the canonical "
             "refined instances surface."
         )
-    if refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR) != FRAME_REVIEW_CONTRACT_ID:
+    contract_declared = (
+        refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR) == FRAME_REVIEW_CONTRACT_ID
+    )
+    if not contract_declared and review_basis is None:
         raise RuntimeError(
             "Selector-ineligible candidate approval requires the exact frame-review contract."
         )
-    raw_video = root.get("raw_video")
-    if raw_video is None or "images_full" not in raw_video:
-        raise RuntimeError(
-            "Selector-ineligible candidate approval requires raw_video/images_full."
-        )
-    n_frames = int(raw_video["images_full"].shape[0])
+    if RECOVERED_BASE_PUBLICATION_ATTR in root.attrs:
+        # A recovered frame base has no camera frames; its frame axis is the
+        # downsampled frames (fisheye.shared.zarr.training_base_frames).
+        n_frames = int(read_training_base_frames(root).frame_count)
+    else:
+        raw_video = root.get("raw_video")
+        if raw_video is None or "images_full" not in raw_video:
+            raise RuntimeError(
+                "Selector-ineligible candidate approval requires raw_video/images_full."
+            )
+        n_frames = int(raw_video["images_full"].shape[0])
     if n_frames <= 0:
         raise RuntimeError("Training review frame axis must be positive.")
+    declare_contract = not contract_declared
+    if declare_contract:
+        boxed = np.unique(
+            np.asarray(refined_run["instances"]["frame_indices"][:], dtype=np.int64)
+        )
+        if not np.array_equal(boxed, np.arange(n_frames, dtype=np.int64)):
+            missing = np.setdiff1d(np.arange(n_frames, dtype=np.int64), boxed)
+            raise RuntimeError(
+                f"A run accepted on a review basis needs a box on every frame; "
+                f"{missing.size} of {n_frames} frames have none, starting with "
+                f"{missing[:5].tolist()}. A frame without a box needs a reviewed "
+                "decision, which only a review session records."
+            )
+        if not dry_run:
+            refined_run.attrs[FRAME_REVIEW_CONTRACT_ATTR] = FRAME_REVIEW_CONTRACT_ID
     bbox_path = f"refined_detect_runs/{refined_run_name}/instances/bbox_norm_coords"
     frame_indices_path = (
         f"refined_detect_runs/{refined_run_name}/instances/frame_indices"
@@ -416,6 +461,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--review-basis",
+        choices=list(REVIEW_BASES),
+        help=(
+            "Accept a run that was never opened in a review session, on a stated "
+            "ground whose evidence the run's own record carries: "
+            "recovered_historical_review (the unchanged reviewed boxes of a "
+            "recovered store; method manual) or derived_from_reviewed_keypoints "
+            "(boxes placed by rule on reviewed keypoints; method algorithmic). "
+            "Requires --selector-ineligible-candidate, --notes and a box on every frame."
+        ),
+    )
+    parser.add_argument(
         "--registry",
         type=Path,
         help=(
@@ -492,6 +549,31 @@ def main(argv: Optional[list[str]] = None) -> int:
                 raise RuntimeError(
                     "--selector-ineligible-candidate requires --reviewer."
                 )
+        basis_evidence: Optional[dict[str, object]] = None
+        if args.review_basis:
+            if not args.selector_ineligible_candidate:
+                raise RuntimeError(
+                    "--review-basis requires --selector-ineligible-candidate."
+                )
+            required_method = REVIEW_BASIS_METHOD[args.review_basis]
+            if args.method != required_method:
+                raise RuntimeError(
+                    f"--review-basis {args.review_basis} is recorded with "
+                    f"--method {required_method}, not {args.method}."
+                )
+            if not (args.notes or "").strip():
+                raise RuntimeError(
+                    "--review-basis requires --notes saying who decided to accept "
+                    "the run on this basis, and when."
+                )
+            basis_evidence = review_basis_evidence(
+                refined_run, args.review_basis, root=root
+            )
+            # The receipt below is an exact, validated document; what the basis
+            # adds is recorded here and not in it.
+            basis_evidence["frame_review_contract_declared_at_acceptance"] = (
+                refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR) != FRAME_REVIEW_CONTRACT_ID
+            )
 
         timestamp_utc = datetime.now(timezone.utc).isoformat()
         payload: dict[str, object] = {
@@ -508,6 +590,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             payload["reviewer"] = args.reviewer
         if args.notes:
             payload["notes"] = args.notes
+        if args.review_basis:
+            payload[REVIEW_BASIS_KEY] = args.review_basis
+            payload[REVIEW_BASIS_EVIDENCE_KEY] = basis_evidence
         payload = {k: v for k, v in payload.items() if v is not None}
 
         authoritative_approval: Optional[dict[str, object]] = None
@@ -521,6 +606,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     refined_run=refined_run,
                     resolved_group=resolved_group,
                     dry_run=bool(args.dry_run),
+                    review_basis=args.review_basis,
                 )
             )
             payload["authority_scope"] = "selector_ineligible_training_candidate"
@@ -548,8 +634,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                 }
                 payload["authoritative_approval"] = authoritative_approval
             refined_run.attrs["detect_review_status"] = payload
-            if args.selector_ineligible_candidate:
+            recovered_base = RECOVERED_BASE_PUBLICATION_ATTR in root.attrs
+            if args.selector_ineligible_candidate and not recovered_base:
+                # A recovered store keeps the status its recovery published
+                # ("complete"), which that store's own validator requires.
                 root.attrs["training_artifact_status"] = "review_complete"
+            if recovered_base:
+                # Recovered stores are read through consolidated metadata.
+                from fisheye.training.recovered_training_frame_base import (
+                    refresh_recovered_store_metadata,
+                )
+
+                refresh_recovered_store_metadata(args.zarr_path.expanduser().resolve())
 
         detection_profile_result: dict[str, object] = {
             "enabled": False,
@@ -598,6 +694,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             "payload": payload,
             "detection_profile": detection_profile_result,
         }
+        if args.review_basis:
+            result["review_basis"] = args.review_basis
         _emit(result, as_json=bool(args.json))
         return 0
     except Exception as exc:

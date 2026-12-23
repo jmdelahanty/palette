@@ -1,0 +1,122 @@
+{
+  "schema": "palette.flow.chain_definition.v1",
+  "chain_id": "recovered_training_store",
+  "task_keys": [
+    "training_zarr",
+    "camera_frame_height",
+    "camera_frame_width",
+    "base_path",
+    "boxes_run",
+    "boxes_run_path",
+    "boxes_decision_path",
+    "anchor",
+    "anchor_run",
+    "anchor_run_path",
+    "anchor_decision_path",
+    "reviewer",
+    "boxes_acceptance_note",
+    "anchor_acceptance_note"
+  ],
+  "steps": [
+    {
+      "name": "publish_frame_base",
+      "needs": [],
+      "where": "lsf",
+      "destination": "base_path",
+      "argv": [
+        "-m", "fisheye.utils.publish_recovered_training_frame_base",
+        "{task.training_zarr}",
+        "--camera-frame-hw", "{task.camera_frame_height}", "{task.camera_frame_width}",
+        "--apply"
+      ],
+      "validator": {
+        "name": "recovered_training_frame_base",
+        "task_keys": ["training_zarr", "camera_frame_height", "camera_frame_width"]
+      }
+    },
+    {
+      "name": "recovered_boxes",
+      "needs": ["publish_frame_base"],
+      "where": "lsf",
+      "destination": "boxes_run_path",
+      "argv": [
+        "-m", "fisheye.utils.seed_refined_detect_from_recovered_boxes",
+        "{task.training_zarr}",
+        "--run-name", "{task.boxes_run}",
+        "--apply"
+      ],
+      "validator": {
+        "name": "recovered_boxes_run",
+        "task_keys": ["training_zarr", "boxes_run"]
+      }
+    },
+    {
+      "name": "accept_recovered_boxes",
+      "needs": ["recovered_boxes"],
+      "where": "lsf",
+      "destination": "boxes_decision_path",
+      "argv": [
+        "-m", "fisheye.utils.accept_detect_review",
+        "{task.training_zarr}",
+        "--refined-run", "{task.boxes_run}",
+        "--state", "approved",
+        "--method", "manual",
+        "--intended-use", "training",
+        "--reviewer", "{task.reviewer}",
+        "--notes", "{task.boxes_acceptance_note}",
+        "--selector-ineligible-candidate",
+        "--review-basis", "recovered_historical_review",
+        "--json"
+      ],
+      "validator": {
+        "name": "recovered_boxes_accepted",
+        "task_keys": ["training_zarr", "boxes_run", "reviewer", "boxes_acceptance_note"]
+      }
+    },
+    {
+      "name": "anchor_boxes",
+      "needs": ["accept_recovered_boxes"],
+      "where": "lsf",
+      "destination": "anchor_run_path",
+      "argv": [
+        "-m", "fisheye.utils.seed_refined_detect_from_keypoint_anchor",
+        "{task.training_zarr}",
+        "--anchor", "{task.anchor}",
+        "--source-refined-run", "{task.boxes_run}",
+        "--run-name", "{task.anchor_run}",
+        "--apply", "--json"
+      ],
+      "validator": {
+        "name": "recovered_anchor_boxes_run",
+        "task_keys": ["training_zarr", "anchor", "anchor_run", "boxes_run"]
+      },
+      "gate": {
+        "name": "recovered_pose_rows_cover_every_frame",
+        "task_keys": ["training_zarr"]
+      }
+    },
+    {
+      "name": "accept_anchor_boxes",
+      "needs": ["anchor_boxes"],
+      "where": "lsf",
+      "destination": "anchor_decision_path",
+      "argv": [
+        "-m", "fisheye.utils.accept_detect_review",
+        "{task.training_zarr}",
+        "--refined-run", "{task.anchor_run}",
+        "--state", "approved",
+        "--method", "algorithmic",
+        "--intended-use", "training",
+        "--reviewer", "{task.reviewer}",
+        "--notes", "{task.anchor_acceptance_note}",
+        "--selector-ineligible-candidate",
+        "--review-basis", "derived_from_reviewed_keypoints",
+        "--json"
+      ],
+      "validator": {
+        "name": "recovered_anchor_boxes_accepted",
+        "task_keys": ["training_zarr", "anchor_run", "reviewer", "anchor_acceptance_note"]
+      }
+    }
+  ]
+}
