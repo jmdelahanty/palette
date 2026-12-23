@@ -1123,6 +1123,9 @@ def _canonical_keypoint_chain_plan(
         "prior_keypoint_bundle_active": prior is not None,
         "replace_active_keypoint_bundle": bool(replace_active_keypoint_bundle),
         "receipts": {
+            "pose_runtime_check": str(
+                receipts_dir / f"pose_runtime_contract_check_{target_safe}.json"
+            ),
             "admission": str(receipts_dir / f"keypoint_direct_hybrid_admission_{target_safe}.json"),
             "terminal": str(receipts_dir / f"keypoint_direct_hybrid_terminal_{target_safe}.json"),
             "finalize": str(receipts_dir / f"keypoint_v2_finalize_{target_safe}.json"),
@@ -1133,6 +1136,7 @@ def _canonical_keypoint_chain_plan(
             "successor": str(receipts_dir / f"keypoint_coordinate_successor_{target_safe}.json"),
         },
         "job_keys": {
+            "pose_runtime_check": f"pose_runtime_contract_check:{target_safe}",
             "terminal": f"keypoint_direct_hybrid_terminal:{target_safe}",
             "finalize": f"keypoint_v2_finalize:{target_safe}",
             "activation_plan": f"keypoint_bundle_activation_plan:{target_safe}",
@@ -1540,6 +1544,61 @@ def _build_downstream_target_pipeline(
         upstream=(crop_snapshot.outputs.terminal_job_key,),
     )
     jobs.append(keypoint_preflight_job)
+    keypoint_array_upstream: tuple[str, ...] = (keypoint_preflight_key,)
+    pose_runtime_check_job: LsfJob | None = None
+    canonical_chain = target_payload.get("canonical_keypoint_chain")
+    if canonical_chain is not None:
+        # The pose input is planned from the contract, so the worker runtime
+        # must be one the contract approves.  Same check as the whole-
+        # recording terminal, run in the worker environment before any pose.
+        assert keypoint_model_input_runtime is not None
+        check_key = str(canonical_chain["job_keys"]["pose_runtime_check"])
+        check_receipt = Path(str(canonical_chain["receipts"]["pose_runtime_check"]))
+        native = canonical_chain["native_roi_shape_hw"]
+        pose_runtime_check_job = _job(
+            workflow_id=workflow_id,
+            repo=repo,
+            run_root=run_root,
+            job_key=check_key,
+            stage="pose_runtime_contract_check",
+            command=(
+                "scripts/py",
+                "-m",
+                "fisheye.utils.check_pose_runtime_contract",
+                "--contract",
+                str(run_root / "contracts" / "pose_model_input_contract.json"),
+                "--model-path",
+                str(pose_binding.path),
+                "--set-id",
+                pose_binding.set_id,
+                "--run-id",
+                pose_binding.run_id,
+                "--model-sha256",
+                pose_binding.sha256,
+                "--expected-payload-digest",
+                str(keypoint_model_input_runtime.contract_payload_digest),
+                "--native-shape",
+                str(int(native[0])),
+                str(int(native[1])),
+                "--imgsz",
+                str(keypoint_model_input_runtime.network_imgsz),
+                "--model-input-size",
+                str(keypoint_model_input_runtime.transform.model_height),
+                "--expected-model-stride",
+                str(keypoint_model_input_runtime.model_stride),
+                "--input-mode",
+                keypoint_model_input_runtime.input_mode,
+                "--model-input-transform",
+                keypoint_model_input_runtime.transform.name,
+                "--result-json",
+                str(check_receipt),
+            ),
+            resources=cpu,
+            upstream=(crop_snapshot.outputs.terminal_job_key,),
+            expected_outputs=(check_receipt,),
+        )
+        jobs.append(pose_runtime_check_job)
+        keypoint_array_upstream = (keypoint_preflight_key, check_key)
     keypoint_tasks: list[LsfExecutionTask] = []
     mask_tasks: list[LsfExecutionTask] = []
     for clip in clips:
@@ -1720,7 +1779,7 @@ def _build_downstream_target_pipeline(
             gpus=1,
             walltime="4:00",
         ),
-        upstream=(keypoint_preflight_key,),
+        upstream=keypoint_array_upstream,
     )
     mask_array_job = _task_group_job(
         workflow_id=workflow_id,
@@ -1741,7 +1800,6 @@ def _build_downstream_target_pipeline(
         upstream=(crop_snapshot.outputs.terminal_job_key,),
     )
     jobs.extend((keypoint_array_job, mask_array_job))
-    canonical_chain = target_payload.get("canonical_keypoint_chain")
     canonical_chain_jobs: list[LsfJob] = []
     if canonical_chain is not None:
         canonical_chain_jobs = _canonical_keypoint_chain_jobs(
@@ -1797,8 +1855,10 @@ def _build_downstream_target_pipeline(
         # The canonical successor is the assignment keypoint authority; the
         # compatibility aggregate has no reader in this plan.
         keypoint_terminal_key = canonical_chain_jobs[-1].job_key
+        assert pose_runtime_check_job is not None
         keypoint_fragment_jobs = (
             keypoint_preflight_job,
+            pose_runtime_check_job,
             keypoint_array_job,
             *canonical_chain_jobs,
         )
