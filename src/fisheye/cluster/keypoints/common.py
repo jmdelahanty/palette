@@ -7,7 +7,7 @@ import json
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from uuid import NAMESPACE_URL, uuid5
 
 import numpy as np
@@ -394,6 +394,54 @@ def build_keypoint_run_names(run_label: str) -> KeypointRunNames:
     )
 
 
+def _require_registered_recording_dir(
+    registry: Registry,
+    *,
+    recording_id: str,
+    resolved_recording_dir: Path,
+) -> None:
+    recording_row = registry.conn.execute(
+        "SELECT recording_path FROM recordings WHERE recording_id = ?;",
+        (str(recording_id),),
+    ).fetchone()
+    if recording_row is None:
+        raise ValueError(f"Recording id is not registered: {recording_id}")
+    raw_recording_path = str(recording_row["recording_path"] or "").strip()
+    if not raw_recording_path:
+        raise ValueError(
+            f"Recording id {recording_id!r} has no registered recording_path."
+        )
+    registered_path = Path(raw_recording_path).expanduser().resolve()
+    if registered_path != resolved_recording_dir:
+        raise ValueError(
+            f"Recording path mismatch for {recording_id}: registry has "
+            f"{registered_path}, manifest has {resolved_recording_dir}."
+        )
+
+
+def validate_registered_recording_dir(
+    *,
+    registry_path: Path,
+    recording_id: str,
+    recording_dir: Path,
+) -> None:
+    """Refuse a recording directory the registry does not hold for this id.
+
+    ``resolve_pose_model_binding`` makes the same check while it resolves a
+    registered model.  A producer whose model is not registered calls this.
+    """
+
+    registry = Registry(registry_path.expanduser().resolve())
+    try:
+        _require_registered_recording_dir(
+            registry,
+            recording_id=recording_id,
+            resolved_recording_dir=recording_dir.expanduser().resolve(),
+        )
+    finally:
+        registry.close()
+
+
 def resolve_pose_model_binding(
     *,
     registry_path: Path,
@@ -408,23 +456,11 @@ def resolve_pose_model_binding(
     resolved_recording_dir = recording_dir.expanduser().resolve()
     registry = Registry(resolved_registry)
     try:
-        recording_row = registry.conn.execute(
-            "SELECT recording_path FROM recordings WHERE recording_id = ?;",
-            (str(recording_id),),
-        ).fetchone()
-        if recording_row is None:
-            raise ValueError(f"Recording id is not registered: {recording_id}")
-        raw_recording_path = str(recording_row["recording_path"] or "").strip()
-        if not raw_recording_path:
-            raise ValueError(
-                f"Recording id {recording_id!r} has no registered recording_path."
-            )
-        registered_path = Path(raw_recording_path).expanduser().resolve()
-        if registered_path != resolved_recording_dir:
-            raise ValueError(
-                f"Recording path mismatch for {recording_id}: registry has "
-                f"{registered_path}, manifest has {resolved_recording_dir}."
-            )
+        _require_registered_recording_dir(
+            registry,
+            recording_id=recording_id,
+            resolved_recording_dir=resolved_recording_dir,
+        )
         resolved_recording_id = resolve_recording_id(
             registry,
             recording_id=str(recording_id),
@@ -977,6 +1013,95 @@ def validate_registered_geometry_crop_authority(
     }
 
 
+@dataclass(frozen=True)
+class TerminalPredictionJobLayout:
+    """Names and paths every whole-recording terminal producer shares.
+
+    ``build_refinement_job`` derives the same terminal artifact path from the
+    target id, so a producer that uses this layout is one it accepts.
+    """
+
+    safe_target: str
+    job_key: str
+    job_name: str
+    scratch_stage: str
+    terminal_output: Path
+
+
+def terminal_prediction_job_layout(
+    *,
+    workflow_id: str,
+    target_id: str,
+    run_root: Path,
+) -> TerminalPredictionJobLayout:
+    safe_target = safe_component(target_id, default="target", max_length=56)
+    return TerminalPredictionJobLayout(
+        safe_target=safe_target,
+        job_key=f"predict:{target_id}",
+        job_name=safe_component(
+            f"kp_{workflow_id}_{safe_target}",
+            default="keypoint_prediction",
+            max_length=120,
+        ),
+        scratch_stage=(
+            f"/scratch/{RUNTIME_USER_TOKEN}/{RUNTIME_JOB_ID_TOKEN}/"
+            "palette_keypoint_terminal"
+        ),
+        terminal_output=run_root / "terminal" / f"{safe_target}.zarr",
+    )
+
+
+def build_terminal_prediction_lsf_job(
+    *,
+    layout: TerminalPredictionJobLayout,
+    worker: Sequence[str],
+    workflow_id: str,
+    repo: Path,
+    palette_commit: str,
+    run_root: Path,
+    resources: LsfResources,
+    metadata: Mapping[str, Any],
+) -> LsfJob:
+    """Wrap one terminal producer's worker command as the prediction job.
+
+    The status file, registry-write switch, scratch cleanup and the required
+    ``terminal_receipt.json`` are the same for every producer.
+    """
+
+    command = build_runtime_command(
+        worker,
+        status_path_template=(
+            run_root
+            / "status"
+            / f"{layout.safe_target}.prediction.{RUNTIME_JOB_ID_TOKEN}.json"
+        ),
+        workflow_id=workflow_id,
+        family="keypoints.whole_recording",
+        job_key=layout.job_key,
+        stage="keypoint_prediction",
+        cwd=repo,
+        environment_overrides={
+            REGISTRY_WRITES_DISABLED_ENV: "1",
+            "PALETTE_REPO": str(repo),
+            "PALETTE_COMMIT": palette_commit,
+        },
+        cleanup_path_templates=(layout.scratch_stage,),
+        expected_output_templates=(
+            str(layout.terminal_output / "terminal_receipt.json"),
+        ),
+        python_launcher=(str(repo / "scripts" / "py"),),
+    )
+    return LsfJob(
+        job_key=layout.job_key,
+        job_name=layout.job_name,
+        command=command,
+        resources=resources,
+        stdout_path=run_root / "logs" / f"{layout.job_name}.%J.out",
+        stderr_path=run_root / "logs" / f"{layout.job_name}.%J.err",
+        metadata=metadata,
+    )
+
+
 def build_prediction_job(
     *,
     workflow_id: str,
@@ -1011,18 +1136,14 @@ def build_prediction_job(
         raise ValueError(
             "Keypoint model input extent must be divisible by the planned stride."
         )
-    safe_target = safe_component(target_id, default="target", max_length=56)
-    job_key = f"predict:{target_id}"
-    job_name = safe_component(
-        f"kp_{workflow_id}_{safe_target}",
-        default="keypoint_prediction",
-        max_length=120,
+    layout = terminal_prediction_job_layout(
+        workflow_id=workflow_id,
+        target_id=target_id,
+        run_root=run_root,
     )
-    scratch_stage = (
-        f"/scratch/{RUNTIME_USER_TOKEN}/{RUNTIME_JOB_ID_TOKEN}/"
-        "palette_keypoint_terminal"
-    )
-    terminal_output = run_root / "terminal" / f"{safe_target}.zarr"
+    safe_target = layout.safe_target
+    scratch_stage = layout.scratch_stage
+    terminal_output = layout.terminal_output
     worker: list[str] = [
         str(repo / "scripts" / "py"),
         "-m",
@@ -1084,36 +1205,14 @@ def build_prediction_job(
         worker.extend(
             ("--roi-provider-record-sha256", str(roi_provider_record_sha256))
         )
-    command = build_runtime_command(
-        worker,
-        status_path_template=(
-            run_root
-            / "status"
-            / f"{safe_target}.prediction.{RUNTIME_JOB_ID_TOKEN}.json"
-        ),
+    return build_terminal_prediction_lsf_job(
+        layout=layout,
+        worker=worker,
         workflow_id=workflow_id,
-        family="keypoints.whole_recording",
-        job_key=job_key,
-        stage="keypoint_prediction",
-        cwd=repo,
-        environment_overrides={
-            REGISTRY_WRITES_DISABLED_ENV: "1",
-            "PALETTE_REPO": str(repo),
-            "PALETTE_COMMIT": palette_commit,
-        },
-        cleanup_path_templates=(scratch_stage,),
-        expected_output_templates=(
-            str(terminal_output / "terminal_receipt.json"),
-        ),
-        python_launcher=(str(repo / "scripts" / "py"),),
-    )
-    return LsfJob(
-        job_key=job_key,
-        job_name=job_name,
-        command=command,
+        repo=repo,
+        palette_commit=palette_commit,
+        run_root=run_root,
         resources=resources,
-        stdout_path=run_root / "logs" / f"{job_name}.%J.out",
-        stderr_path=run_root / "logs" / f"{job_name}.%J.err",
         metadata={
             "target_id": target_id,
             "recording_id": model.recording_id,
@@ -1273,15 +1372,19 @@ __all__ = [
     "KeypointInputCapability",
     "KeypointRunNames",
     "PoseModelBinding",
+    "TerminalPredictionJobLayout",
     "build_keypoint_run_names",
     "build_prediction_job",
     "build_refinement_job",
+    "build_terminal_prediction_lsf_job",
     "resolve_pose_model_binding",
     "resolve_keypoint_storage",
     "resolve_keypoint_v2_publication_storage",
     "safe_component",
+    "terminal_prediction_job_layout",
     "validate_flat_roi_cache_binding",
     "validate_keypoint_input_dag",
     "validate_registered_geometry_crop_authority",
     "validate_registered_analysis_zarr",
+    "validate_registered_recording_dir",
 ]

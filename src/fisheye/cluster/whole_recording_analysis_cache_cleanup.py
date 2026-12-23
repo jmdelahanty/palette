@@ -46,6 +46,14 @@ def _require_mapping(value: object, *, field: str) -> Mapping[str, Any]:
     return value
 
 
+def resolve_under_allowed_root(
+    value: object, *, allowed_root: Path, field: str
+) -> Path:
+    """Return the resolved path, refusing one outside ``allowed_root`` or equal to it."""
+
+    return _resolve_under_root(value, allowed_root=allowed_root, field=field)
+
+
 def _resolve_under_root(value: object, *, allowed_root: Path, field: str) -> Path:
     text = str(value or "").strip()
     if not text:
@@ -208,7 +216,25 @@ def load_cleanup_artifacts(
         raise ValueError("Analysis plan requires a non-empty targets array.")
     if int(payload.get("target_count") or -1) != len(raw_targets):
         raise ValueError("Analysis plan target_count does not match targets.")
+    return preflight_cache_cleanup_targets(raw_targets, allowed_root=resolved_root)
 
+
+def preflight_cache_cleanup_targets(
+    raw_targets: Sequence[object],
+    *,
+    allowed_root: Path,
+) -> tuple[CacheArtifact, ...]:
+    """Preflight each listed cache against its planned binding; delete nothing.
+
+    Each target is a record in the analysis plan's grammar: ``target_id``,
+    ``roi_cache_manifest``, ``roi_cache_payload``, ``roi_cache_manifest_sha256``
+    (null for a cache the plan built), ``analysis_zarr``, ``crop_run`` and
+    ``roi_cache_contract``.  ``allowed_root`` must already be resolved.  Another
+    planner may pass records it derived from its own plan; it decides which
+    caches are listed.
+    """
+
+    resolved_root = allowed_root
     artifacts: list[CacheArtifact] = []
     seen_manifests: set[Path] = set()
     seen_payloads: set[Path] = set()
@@ -360,6 +386,38 @@ def cleanup_roi_caches(
     artifacts = load_cleanup_artifacts(resolved_plan, allowed_root=resolved_root)
     payload_bytes = sum(item.payload_path.stat().st_size for item in artifacts)
     manifest_bytes = sum(item.manifest_path.stat().st_size for item in artifacts)
+    deleted = delete_cache_artifacts(
+        artifacts, allowed_root=resolved_root, apply=apply
+    )
+
+    return {
+        "schema": CLEANUP_REPORT_SCHEMA,
+        "status": "deleted" if apply else "planned",
+        "completed_at_utc": utc_now(),
+        "analysis_plan": str(resolved_plan),
+        "allowed_root": str(resolved_root),
+        "cache_count": len(artifacts),
+        "payload_bytes": int(payload_bytes),
+        "manifest_bytes": int(manifest_bytes),
+        "total_bytes": int(payload_bytes + manifest_bytes),
+        "artifacts": [item.to_json() for item in artifacts],
+        "deleted_paths": deleted,
+    }
+
+
+def delete_cache_artifacts(
+    artifacts: Sequence[CacheArtifact],
+    *,
+    allowed_root: Path,
+    apply: bool,
+) -> list[str]:
+    """Delete preflighted cache files, each manifest last; return what was deleted.
+
+    ``allowed_root`` must already be resolved.  Without ``apply`` nothing is
+    deleted and the list is empty.
+    """
+
+    resolved_root = allowed_root
     deleted: list[str] = []
     if apply:
         for artifact in artifacts:
@@ -380,20 +438,7 @@ def cleanup_roi_caches(
                 except OSError:
                     break
                 current = current.parent
-
-    return {
-        "schema": CLEANUP_REPORT_SCHEMA,
-        "status": "deleted" if apply else "planned",
-        "completed_at_utc": utc_now(),
-        "analysis_plan": str(resolved_plan),
-        "allowed_root": str(resolved_root),
-        "cache_count": len(artifacts),
-        "payload_bytes": int(payload_bytes),
-        "manifest_bytes": int(manifest_bytes),
-        "total_bytes": int(payload_bytes + manifest_bytes),
-        "artifacts": [item.to_json() for item in artifacts],
-        "deleted_paths": deleted,
-    }
+    return deleted
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -443,7 +488,10 @@ __all__ = [
     "DEFAULT_ALLOWED_ROOT",
     "CacheArtifact",
     "cleanup_roi_caches",
+    "delete_cache_artifacts",
     "load_cleanup_artifacts",
     "main",
+    "preflight_cache_cleanup_targets",
     "repair_cleanup_plan_from_keypoints",
+    "resolve_under_allowed_root",
 ]
