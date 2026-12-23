@@ -23,7 +23,15 @@ from fisheye.utils import seal_subject_mask_seed_tasks as sealer
 from tests.unit.fisheye import _promptable_model_fixtures as mfx
 from tests.unit.fisheye import _promptable_seed_fixtures as sfx
 
-DEFINITION = chain.parse_definition(json.loads(sealer.DEFINITION_PATH.read_text()))
+# The definition lives in the repository, not in the package: found from this
+# file so collection also works against an installed wheel.
+DEFINITION_PATH = Path(__file__).resolve().parents[3] / "workflows" / "chains" / f"{sealer.CHAIN_ID}.json"
+DEFINITION = chain.parse_definition(json.loads(DEFINITION_PATH.read_text()))
+
+
+@pytest.fixture(autouse=True)
+def _repository_definition(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sealer, "DEFINITION_PATH", DEFINITION_PATH)
 
 
 def _seed_store(path: Path, payload: bytes) -> Path:
@@ -91,7 +99,7 @@ def test_the_sealed_task_has_exactly_the_chain_keys_and_the_registered_model(wor
          "ops_deployment": str(world["tmp"] / "ops"), "lsf_repo": str(world["tmp"] / "ops"),
          "lsf": {"submit_host": "login1-citrus-poller"},
          "steps": {name: {"lsf": {}} for name in ("infer", "seed", "editable_run")}},
-        load_definition=lambda ops, name: json.loads(sealer.DEFINITION_PATH.read_text()),
+        load_definition=lambda ops, name: json.loads(DEFINITION_PATH.read_text()),
     )
     assert chain.load_task(config, "recA_training")["task_sha256"] == task["task_sha256"]
     # Re-sealing the same decision is a no-op; a different one is refused.
