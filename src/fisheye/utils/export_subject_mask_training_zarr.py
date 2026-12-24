@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -63,8 +64,33 @@ SUPERVISION_MODE_CODES = {
 }
 TRAINING_MASK_STORAGE_FORMAT = "dense_uint8"
 TRAINING_MASK_STORAGE_SURFACE = "masks_roi"
+EXPORT_TOOL = "fisheye.utils.export_subject_mask_training_zarr"
+
+# Split strategies. ``global_random`` (the default, unchanged) splits rows at
+# random across every source; ``by_recording`` puts every row of a recording in
+# the one split the operator named for it, so a held-out recording never
+# contributes a row to train (design 2026-12-23-sam3-retrain-export).
+SPLIT_STRATEGY_GLOBAL_RANDOM = "global_random"
+SPLIT_STRATEGY_BY_RECORDING = "by_recording"
+SPLIT_STRATEGY_CHOICES = (SPLIT_STRATEGY_GLOBAL_RANDOM, SPLIT_STRATEGY_BY_RECORDING)
+# A source's recording is the folder that holds its ``zarr`` folder:
+# ``<recording>/zarr/<store>.zarr``, the same rule promptable-model
+# registration uses for held-out recordings. Any other layout is refused.
+RECORDING_RULE = "recording_dir_of_zarr_folder_v1"
 
 _utc_now = utc_now
+
+
+def recording_of_store(path: Path) -> str:
+    """The recording a per-recording store belongs to, by ``RECORDING_RULE``."""
+
+    resolved = Path(path)
+    if resolved.parent.name != "zarr" or not resolved.parent.parent.name:
+        raise ValueError(
+            f"{resolved}: a split by recording needs the store at <recording>/zarr/<store>.zarr "
+            f"({RECORDING_RULE}); this path does not name its recording."
+        )
+    return resolved.parent.parent.name
 
 
 def _clean_slug(value: Optional[str], fallback: str) -> str:
@@ -701,6 +727,7 @@ def _register_merged_dataset_in_registry(
     set_id: Optional[str],
     set_name: Optional[str],
     training_summary: Dict[str, Any],
+    registered_source_dataset_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     registry = Registry(registry_path)
     try:
@@ -709,10 +736,14 @@ def _register_merged_dataset_in_registry(
             raise RuntimeError(f"Failed to register merged zarr: {merged_zarr}")
 
         source_dataset_ids: List[str] = []
-        for source_path in source_zarr_paths:
-            source_dataset_id = registry.scan_zarr(source_path)
-            if source_dataset_id:
-                source_dataset_ids.append(str(source_dataset_id))
+        if registered_source_dataset_ids is not None:
+            # --record-source-selection: the sources' registered ids, looked up read-only; no rescan.
+            source_dataset_ids = [str(item) for item in registered_source_dataset_ids]
+        else:
+            for source_path in source_zarr_paths:
+                source_dataset_id = registry.scan_zarr(source_path)
+                if source_dataset_id:
+                    source_dataset_ids.append(str(source_dataset_id))
         source_dataset_ids = sorted(set(source_dataset_ids))
 
         training_set_linked = False
@@ -760,6 +791,235 @@ def _register_merged_dataset_in_registry(
         registry.close()
 
 
+def _split_by_recording(
+    sources: Sequence[SubjectResolvedSource],
+    *,
+    test_recordings: Sequence[str],
+    val_recordings: Sequence[str],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any], List[str]]:
+    """Rows of every source go to the split its recording was named for; train otherwise."""
+
+    test = [str(item) for item in test_recordings]
+    val = [str(item) for item in val_recordings]
+    for label, names in (("test", test), ("val", val)):
+        if len(set(names)) != len(names) or not all(name.strip() for name in names):
+            raise ValueError(f"{label} recordings must be distinct non-empty names: {names!r}.")
+    both = sorted(set(test) & set(val))
+    if both:
+        raise ValueError(f"recordings named for both test and val: {both}.")
+    recordings = [recording_of_store(source.source_zarr) for source in sources]
+    unknown = sorted((set(test) | set(val)) - set(recordings))
+    if unknown:
+        raise ValueError(
+            f"split by recording names recordings that no source belongs to: {unknown}; "
+            f"the sources' recordings are {sorted(set(recordings))}."
+        )
+    names = ["test" if rec in test else "val" if rec in val else "train" for rec in recordings]
+    if "train" not in names:
+        raise ValueError("split by recording leaves no recording in train.")
+    if not test:
+        raise ValueError("split by recording needs at least one test recording (--test-recording).")
+    split_rows: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
+    offset = 0
+    for source, name in zip(sources, names):
+        split_rows[name].extend(range(offset, offset + int(source.row_count)))
+        offset += int(source.row_count)
+    record = {
+        "strategy": SPLIT_STRATEGY_BY_RECORDING,
+        "recording_rule": RECORDING_RULE,
+        "train_recordings": sorted({rec for rec, name in zip(recordings, names) if name == "train"}),
+        "val_recordings": sorted(set(val)),
+        "test_recordings": sorted(set(test)),
+        "source_recordings": recordings,
+        "source_splits": names,
+    }
+    return (
+        np.asarray(split_rows["train"], dtype=np.int64),
+        np.asarray(split_rows["val"], dtype=np.int64),
+        np.asarray(split_rows["test"], dtype=np.int64),
+        record,
+        names,
+    )
+
+
+def _require_selection_rows_align(source: SubjectResolvedSource) -> None:
+    """A recorded selection must describe the rows the export copied, image for image.
+
+    The export pairs mask row ``i`` with crop row ``i``; the selection digest
+    hashes the crop images at the run's ``source_crop_row_ids``. They agree
+    only when those ids are ``0..N-1`` and the frame indices match.
+    """
+
+    root = zarr.open_group(str(source.source_zarr), mode="r", use_consolidated=False)
+    group = root[source.stage_group][source.subject_run]
+    label = f"{source.source_zarr.name}: {source.stage_group}/{source.subject_run}"
+    own_crop_run = _resolve_crop_run(root, requested=None, source_group=group)[0]
+    if source.crop_run != own_crop_run:
+        raise ValueError(f"{label}: the export reads crop run {source.crop_run!r} but the run's own crop run, "
+                         f"which the selection digest covers, is {own_crop_run!r}.")
+    if "source_crop_row_ids" not in group or "frame_indices" not in group:
+        raise ValueError(f"{label} has no source_crop_row_ids/frame_indices; its selection cannot be recorded.")
+    crop_rows = np.asarray(group["source_crop_row_ids"][:], dtype=np.int64).reshape(-1)
+    if not np.array_equal(crop_rows, np.arange(int(source.row_count), dtype=np.int64)):
+        raise ValueError(f"{label}: source_crop_row_ids are not 0..N-1, so exported rows are not the crop rows "
+                         "the selection digest covers.")
+    frames = np.asarray(group["frame_indices"][:], dtype=np.int64).reshape(-1)
+    if not np.array_equal(frames, np.asarray(source.frame_indices, dtype=np.int64).reshape(-1)):
+        raise ValueError(f"{label}: frame_indices differ from its crop run's.")
+
+
+@dataclass(frozen=True)
+class _SelectionSource:
+    """What the selection digest needs of a source, read before any supervision-deciding read."""
+
+    source_zarr: Path
+    dataset_id: str
+    subject_run: str
+    row_count: int
+
+
+def _registered_source_ids(source_specs: Sequence[SubjectMergeSourceSpec], registry_path: Path) -> List[str]:
+    """Each source's registered per-recording dataset id, by a read-only registry lookup.
+
+    Under ``--record-source-selection`` with ``--registry`` the id is the one
+    registry row for the store's path (``registered_per_recording_store``),
+    never a ``Registry.scan_zarr`` rescan; an unregistered store is refused.
+    """
+
+    import sqlite3
+
+    from fisheye.registry.promptable_mask_models import PromptableMaskModelError, registered_per_recording_store
+
+    if not Path(registry_path).is_file():
+        raise ValueError(f"registry does not exist: {registry_path}")
+    conn = sqlite3.connect(f"file:{Path(registry_path)}?mode=ro", uri=True)
+    try:
+        ids = []
+        for spec in source_specs:
+            path = Path(spec.source_zarr).expanduser().resolve()
+            try:
+                ids.append(registered_per_recording_store(conn, path=path, dataset_id=None)["dataset_id"])
+            except PromptableMaskModelError as exc:
+                raise ValueError(
+                    f"record_source_selection takes registered per-recording stores only: {exc}"
+                ) from None
+        return ids
+    finally:
+        conn.close()
+
+
+def _selection_sources_before_reading(
+    source_specs: Sequence[SubjectMergeSourceSpec], *, registry_path: Optional[Path]
+) -> List[_SelectionSource]:
+    """Name, dataset id and row count of each source: the first thing a recorded export reads.
+
+    Only the run name, its dense ``masks_roi`` shape, its ``source_crop_run``
+    and the dataset id are read, so the first digest is taken before
+    approval, channel availability, seed validity or edits are read.
+    """
+
+    registered = _registered_source_ids(source_specs, registry_path) if registry_path is not None else None
+    sources: List[_SelectionSource] = []
+    for position, spec in enumerate(source_specs):
+        path = Path(spec.source_zarr).expanduser().resolve()
+        root = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        stage_group = _normalize_subject_stage_group(spec.stage_group)
+        run, group = _resolve_source_run(root, stage_group=stage_group, run_name=spec.subject_run)
+        if "masks_roi" not in group:
+            raise ValueError(f"{path.name}: {stage_group}/{run} has no dense masks_roi; its selection cannot be recorded.")
+        own_crop_run = _resolve_crop_run(root, requested=None, source_group=group)[0]
+        if _as_text(spec.crop_run) is not None and _as_text(spec.crop_run) != own_crop_run:
+            raise ValueError(f"{path.name}: --crop-run {spec.crop_run!r} is not the run's own crop run "
+                             f"{own_crop_run!r}, which the selection digest covers.")
+        if registered is None and _as_text(root.attrs.get("dataset_id")) is None:
+            # The fallback id (the bare session id) is not the registered one, and the
+            # mismatch would show only at registration, after training.
+            raise ValueError(
+                f"{path.name}: record_source_selection needs --registry for a store with no dataset_id "
+                "attribute, so that its registered dataset id is recorded."
+            )
+        sources.append(_SelectionSource(
+            source_zarr=path,
+            dataset_id=(registered[position] if registered is not None
+                        else _resolve_source_dataset_id(source_root=root, source_path=path, registry_path=None)),
+            subject_run=str(run),
+            row_count=int(group["masks_roi"].shape[0]),
+        ))
+    return sources
+
+
+def _source_selections(
+    sources: Sequence[Any],
+    *,
+    target_schema_id: str,
+    split_indices: Mapping[str, np.ndarray],
+) -> List[Dict[str, Any]]:
+    """One ``palette.training_selection_sha256.v2`` record per source: every row, with its splits."""
+
+    from fisheye.shared.training_selection_digest import training_selection_digest
+
+    selections: List[Dict[str, Any]] = []
+    offset = 0
+    for source in sources:
+        count = int(source.row_count)
+        local: Dict[str, List[int]] = {}
+        for name in ("train", "val", "test"):
+            rows = np.asarray(split_indices[name], dtype=np.int64)
+            members = sorted(int(row) - offset for row in rows if offset <= int(row) < offset + count)
+            if members:
+                local[name] = members
+        digest = training_selection_digest(
+            source.source_zarr,
+            dataset_id=source.dataset_id,
+            runs=[{"refined_run": source.subject_run, "rows": list(range(count)), "splits": local}],
+            target_label_schema_id=target_schema_id,
+        )
+        selections.append({"dataset_id": source.dataset_id, "store_path": str(source.source_zarr), **digest})
+        offset += count
+    return selections
+
+
+def _write_selection_receipt(
+    out_path: Path,
+    *,
+    resolved_sources: Sequence[SubjectResolvedSource],
+    selections_before: Sequence[Mapping[str, Any]],
+    target_schema_id: str,
+    split_indices: Mapping[str, np.ndarray],
+    created_at_utc: str,
+) -> Dict[str, Any]:
+    """Re-take the digests after the copy, write the receipt inside the export, return the attrs to record."""
+
+    from fisheye.shared.training_selection_digest import (
+        EXPORT_SOURCE_DIGESTS_KEY,
+        SELECTION_RECEIPT_FILENAME,
+        SELECTION_RECEIPT_SCHEMA,
+        build_selection_receipt,
+    )
+    after = _source_selections(resolved_sources, target_schema_id=target_schema_id, split_indices=split_indices)
+    changed = [
+        before["dataset_id"] for before, now in zip(selections_before, after)
+        if before["tree_sha256"] != now["tree_sha256"]
+    ]
+    if changed:
+        raise ValueError(
+            f"source selection changed while the export read it ({changed}); the export at {out_path} is "
+            "incomplete (no completion marker, no receipt). Export again when the sources are not being edited."
+        )
+    receipt = build_selection_receipt(selections_before, export_tool=EXPORT_TOOL, created_at_utc=created_at_utc)
+    receipt_path = out_path / SELECTION_RECEIPT_FILENAME
+    with receipt_path.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+    return {
+        EXPORT_SOURCE_DIGESTS_KEY: receipt["selections"],
+        "selection_receipt": {
+            "path": SELECTION_RECEIPT_FILENAME,
+            "schema": SELECTION_RECEIPT_SCHEMA,
+            "sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+        },
+    }
+
+
 def export_merged_subject_mask_training_zarr_from_sources(
     *,
     source_specs: Sequence[SubjectMergeSourceSpec],
@@ -776,7 +1036,30 @@ def export_merged_subject_mask_training_zarr_from_sources(
     training_set_id: Optional[str] = None,
     training_set_name: Optional[str] = None,
     allow_unapproved_refined: bool = False,
+    split_strategy: str = SPLIT_STRATEGY_GLOBAL_RANDOM,
+    test_recordings: Sequence[str] = (),
+    val_recordings: Sequence[str] = (),
+    record_source_selection: bool = False,
 ) -> Dict[str, Any]:
+    """Merge subject-mask source runs into one training export.
+
+    Two explicit options added 2026-12-23 (design
+    ``docs/design/2026-12-23-sam3-retrain-export``); without them the export
+    is byte-for-byte what it was:
+
+    - ``split_strategy="by_recording"`` with ``test_recordings`` and
+      ``val_recordings``: every row of a recording goes to the split named for
+      it, every other recording to train; the ratios and seed are not used.
+    - ``record_source_selection=True``: records, per source, the
+      ``palette.training_selection_sha256.v2`` digest of what the export read
+      (every row of the refined run, with its splits) in
+      ``training_export.source_training_selection_digests`` and in the receipt
+      ``training_export_selection_receipt.json`` inside the export. It needs
+      approved ``refined_subject_masks_runs`` sources, an explicit label
+      schema, and source runs whose rows are their crop rows. The digests are
+      taken before and after the copy and must agree.
+    """
+
     if not source_specs:
         raise ValueError("At least one source spec is required.")
     normalized_schema = _normalize_label_schema(subject_label_schema)
@@ -785,6 +1068,21 @@ def export_merged_subject_mask_training_zarr_from_sources(
             f"Unsupported subject_label_schema '{subject_label_schema}'. "
             f"Expected one of {', '.join(LABEL_SCHEMA_CHOICES)}."
         )
+    if split_strategy not in SPLIT_STRATEGY_CHOICES:
+        raise ValueError(f"Unsupported split_strategy {split_strategy!r}; expected one of {SPLIT_STRATEGY_CHOICES}.")
+    if split_strategy != SPLIT_STRATEGY_BY_RECORDING and (test_recordings or val_recordings):
+        raise ValueError("test_recordings and val_recordings need split_strategy='by_recording'.")
+    if record_source_selection:
+        if normalized_schema == "auto":
+            raise ValueError("record_source_selection needs the label schema named explicitly, not 'auto'.")
+        if allow_unapproved_refined or any(spec.allow_unapproved_refined for spec in source_specs):
+            raise ValueError("record_source_selection does not take unapproved refined components.")
+        stages = sorted({_normalize_subject_stage_group(spec.stage_group) for spec in source_specs})
+        if stages != ["refined_subject_masks_runs"]:
+            raise ValueError(
+                "record_source_selection reads refined_subject_masks_runs sources only; got "
+                f"{stages}."
+            )
 
     out_path = Path(out_zarr).expanduser().resolve()
     registry_path = Path(registry).expanduser().resolve() if registry is not None else None
@@ -793,6 +1091,26 @@ def export_merged_subject_mask_training_zarr_from_sources(
             raise FileExistsError(f"Output already exists: {out_path}")
     else:
         out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # A recorded selection is digested first, before anything that decides
+    # supervision (approval, channels, seed validity, edits, masks) is read.
+    selection_sources: Optional[List[_SelectionSource]] = None
+    selections_before: Optional[List[Dict[str, Any]]] = None
+    if record_source_selection:
+        selection_sources = _selection_sources_before_reading(source_specs, registry_path=registry_path)
+        ids = [source.dataset_id for source in selection_sources]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"record_source_selection needs one source per dataset; dataset ids repeat: {ids}.")
+        if split_strategy == SPLIT_STRATEGY_BY_RECORDING:
+            first_split = _split_by_recording(
+                selection_sources, test_recordings=test_recordings, val_recordings=val_recordings)[:3]
+        else:
+            first_split = _make_split_indices(
+                int(sum(source.row_count for source in selection_sources)), train_ratio=train_ratio,
+                val_ratio=val_ratio, test_ratio=test_ratio, seed=split_seed)
+        selections_before = _source_selections(
+            selection_sources, target_schema_id=str(normalized_schema),
+            split_indices=dict(zip(("train", "val", "test"), first_split)))
 
     source_roots: List[Tuple[Path, zarr.Group, str, List[str], np.ndarray]] = []
     for spec in source_specs:
@@ -820,13 +1138,18 @@ def export_merged_subject_mask_training_zarr_from_sources(
     resolved_sources = [
         _resolve_source_spec(
             spec,
-            registry_path=registry_path,
+            # A recorded selection names its sources by the ids resolved first
+            # (read-only registry lookup), never by a rescan of each store.
+            registry_path=None if selection_sources is not None else registry_path,
             target_schema_id=target_schema_id,
             requested_input_format=input_format,
             allow_unapproved_refined=allow_unapproved_refined,
         )
         for spec in source_specs
     ]
+    if selection_sources is not None:
+        resolved_sources = [replace(source, dataset_id=first.dataset_id)
+                            for source, first in zip(resolved_sources, selection_sources)]
 
     ref_source = resolved_sources[0]
     total_samples = int(sum(item.row_count for item in resolved_sources))
@@ -852,13 +1175,29 @@ def export_merged_subject_mask_training_zarr_from_sources(
     mask_shape = tuple(int(v) for v in ref_source.mask_shape_hw)
     roi_dtype = ref_source.roi_images.dtype
     mask_dtype = np.dtype(np.uint8)
-    train_idx, val_idx, test_idx = _make_split_indices(
-        total_samples,
-        train_ratio=train_ratio,
-        val_ratio=val_ratio,
-        test_ratio=test_ratio,
-        seed=split_seed,
-    )
+    recording_split: Optional[Dict[str, Any]] = None
+    if split_strategy == SPLIT_STRATEGY_BY_RECORDING:
+        train_idx, val_idx, test_idx, recording_split, _names = _split_by_recording(
+            resolved_sources, test_recordings=test_recordings, val_recordings=val_recordings
+        )
+    else:
+        train_idx, val_idx, test_idx = _make_split_indices(
+            total_samples,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=split_seed,
+        )
+    split_indices = {"train": train_idx, "val": val_idx, "test": test_idx}
+    if selection_sources is not None:
+        resolved = [(s.source_zarr, s.dataset_id, s.subject_run, int(s.row_count)) for s in resolved_sources]
+        first = [(s.source_zarr, s.dataset_id, s.subject_run, int(s.row_count)) for s in selection_sources]
+        if resolved != first or target_schema_id != normalized_schema or any(
+                not np.array_equal(split_indices[name], first_split[index])
+                for index, name in enumerate(("train", "val", "test"))):
+            raise ValueError("the sources changed between the first selection digest and reading them; export again.")
+        for source in resolved_sources:
+            _require_selection_rows_align(source)
 
     root = zarr.open_group(str(out_path), mode="w", use_consolidated=False)
     root.attrs.update(
@@ -1192,6 +1531,19 @@ def export_merged_subject_mask_training_zarr_from_sources(
     # Written only when a source carries seed validity, so other exports are unchanged.
     if seeded_sources:
         training_export["seed_validity"] = seeded_sources
+    # The 2026-12-23 options write their records only when asked for.
+    if recording_split is not None:
+        training_export.pop("split_seed", None)
+        training_export["split"] = recording_split
+    if selections_before is not None:
+        training_export.update(_write_selection_receipt(
+            out_path,
+            resolved_sources=resolved_sources,
+            selections_before=selections_before,
+            target_schema_id=target_schema_id,
+            split_indices=split_indices,
+            created_at_utc=str(training_export["created_at_utc"]),
+        ))
     root.attrs["training_export"] = training_export
 
     registry_summary: Optional[Dict[str, Any]] = None
@@ -1203,6 +1555,8 @@ def export_merged_subject_mask_training_zarr_from_sources(
             set_id=_as_text(training_set_id),
             set_name=_as_text(training_set_name),
             training_summary=training_summary,
+            registered_source_dataset_ids=(
+                [source.dataset_id for source in resolved_sources] if selection_sources is not None else None),
         )
         training_export["registry_registration"] = registry_summary
         root.attrs["training_export"] = training_export
@@ -1230,7 +1584,25 @@ def export_merged_subject_mask_training_zarr_from_sources(
         run_provenance=run_provenance,
     )
 
+    extra: Dict[str, Any] = {}
+    if record_source_selection:
+        from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID, inventory_tree
+
+        # The export is complete and does not change from here: its tree digest is
+        # what a model registration records as the merged input's export-time digest
+        # and what the COCO conversion takes as the expected input digest.
+        inventory = inventory_tree(out_path)
+        extra["export_tree_digest"] = {
+            "digest_schema_id": TREE_DIGEST_SCHEMA_ID,
+            "tree_sha256": inventory.tree_sha256,
+            "file_count": inventory.file_count,
+            "byte_count": inventory.apparent_bytes,
+        }
+        extra["source_selection_count"] = len(resolved_sources)
+    if recording_split is not None:
+        extra["split"] = recording_split
     return {
+        **extra,
         "out_zarr": str(out_path),
         "run_name": export_run_name,
         "total_samples": total_samples,
@@ -1267,6 +1639,10 @@ def export_merged_subject_mask_training_zarr(
     training_set_id: Optional[str] = None,
     training_set_name: Optional[str] = None,
     allow_unapproved_refined: bool = False,
+    split_strategy: str = SPLIT_STRATEGY_GLOBAL_RANDOM,
+    test_recordings: Sequence[str] = (),
+    val_recordings: Sequence[str] = (),
+    record_source_selection: bool = False,
 ) -> Dict[str, Any]:
     return export_merged_subject_mask_training_zarr_from_sources(
         source_specs=[
@@ -1290,7 +1666,106 @@ def export_merged_subject_mask_training_zarr(
         training_set_id=training_set_id,
         training_set_name=training_set_name,
         allow_unapproved_refined=allow_unapproved_refined,
+        split_strategy=split_strategy,
+        test_recordings=test_recordings,
+        val_recordings=val_recordings,
+        record_source_selection=record_source_selection,
     )
+
+
+def compare_export_with_sources(export_path: Path | str, source_paths: Sequence[Path | str]) -> Dict[str, Any]:
+    """Whether an export holds exactly what its sources give now, row by row. Reads only.
+
+    For each source (``source_paths`` in the export's source order) the source
+    run is resolved as the export resolved it (same run, crop run, stage,
+    target schema and validity rule, approval required) and its crop images,
+    projected masks and target validity are compared with the export's rows
+    for that source, which must be one contiguous block in source order.
+    Dataset ids are not re-derived here: without the registry a store with
+    no ``dataset_id`` attribute resolves to a different id than the registry
+    gives it, and the caller has already checked source order and
+    registration. ``source_index/source_roi_idx`` must be ``0..N-1`` per
+    source, as the export writes it.
+    Returns ``{"equal", "problems", "sources": [{"dataset_id", "equal"}]}``.
+    """
+
+    root = zarr.open_group(str(Path(export_path)), mode="r", use_consolidated=False)
+    export = root.attrs.get("training_export") or {}
+    run = _as_text(root["subject_mask_runs"].attrs.get("latest"))
+    crop = _as_text(root["crop_runs"].attrs.get("latest"))
+    masks_dest = root["subject_mask_runs"][run]["masks_roi"]
+    valid_dest = root["subject_mask_runs"][run]["target_valid_channels"]
+    images_dest = root["crop_runs"][crop]["roi_images"]
+    index = root["source_index"]
+    owner = np.asarray(index["source_dataset_idx"][:], dtype=np.int64)
+    frames_dest = np.asarray(index["source_frame_idx"][:], dtype=np.int64)
+    roi_idx_dest = np.asarray(index["source_roi_idx"][:], dtype=np.int64)
+    ids = [str(v) for v in np.asarray(index["source_dataset_id"][:]).tolist()]
+    runs = list(export.get("source_subject_mask_runs") or [])
+    crops = list(export.get("source_crop_runs") or [])
+    stages = list(export.get("source_stage_groups") or [])
+    schema = str(export.get("label_schema_id") or "")
+    problems: List[str] = []
+    results: List[Dict[str, Any]] = []
+    if not (len(ids) == len(runs) == len(crops) == len(stages) == len(source_paths)):
+        return {"equal": False, "problems": ["the export's source records and the sources given differ in length"],
+                "sources": []}
+    offset = 0
+    for position, path in enumerate(source_paths):
+        count = int(np.sum(owner == position))
+        label = f"source {ids[position]!r}"
+        equal = True
+        if not np.array_equal(np.nonzero(owner == position)[0], np.arange(offset, offset + count)):
+            problems.append(f"{label}: its rows are not one block in source order")
+            equal = False
+        try:
+            source = _resolve_source_spec(
+                SubjectMergeSourceSpec(Path(path), subject_run=runs[position], crop_run=crops[position],
+                                       stage_group=stages[position]),
+                registry_path=None, target_schema_id=schema,
+                requested_input_format=_as_text(export.get("input_format")),
+            )
+        except (ValueError, KeyError, OSError) as exc:
+            problems.append(f"{label}: cannot be read as the export read it: {exc}")
+            results.append({"dataset_id": ids[position], "equal": False})
+            offset += count
+            continue
+        if source.row_count != count:
+            problems.append(f"{label}: has {source.row_count} rows; the export holds {count} rows for it")
+            equal = False
+        elif not np.array_equal(frames_dest[offset:offset + count], np.asarray(source.frame_indices)):
+            problems.append(f"{label}: frame indices differ")
+            equal = False
+        elif not np.array_equal(roi_idx_dest[offset:offset + count], np.arange(count, dtype=np.int64)):
+            problems.append(f"{label}: source_roi_idx is not 0..N-1 for its rows")
+            equal = False
+        else:
+            for start in range(0, count, 256):
+                stop = min(count, start + 256)
+                dest = slice(offset + start, offset + stop)
+                masks, valid = _project_masks_and_validity(
+                    np.asarray(source.mask_store.read_dense(rows=slice(start, stop)), dtype=np.uint8),
+                    source_schema_id=source.source_schema_id, source_available=source.available_channels,
+                    target_schema_id=schema,
+                    source_row_valid=source.row_valid[start:stop] if source.row_valid is not None else None,
+                )
+                if not np.array_equal(np.asarray(source.roi_images[start:stop]), np.asarray(images_dest[dest])):
+                    problems.append(f"{label}: crop images differ from the export's (rows {start}..{stop - 1})")
+                    equal = False
+                    break
+                if not np.array_equal(masks, np.asarray(masks_dest[dest])):
+                    problems.append(f"{label}: masks differ from the export's (rows {start}..{stop - 1})")
+                    equal = False
+                    break
+                if not np.array_equal(valid, np.asarray(valid_dest[dest], dtype=np.bool_)):
+                    problems.append(f"{label}: target validity differs from the export's (rows {start}..{stop - 1})")
+                    equal = False
+                    break
+        results.append({"dataset_id": ids[position], "equal": equal})
+        offset += count
+    if offset != int(owner.shape[0]):
+        problems.append("the export holds rows that belong to no source")
+    return {"equal": not problems, "problems": problems, "sources": results}
 
 
 def validate_merged_subject_mask_training_zarr(
@@ -1387,12 +1862,23 @@ def validate_merged_subject_mask_training_zarr(
     if errors:
         raise ValueError("Merged subject-mask zarr validation failed:\n- " + "\n- ".join(errors))
 
-    roi = np.asarray(crop["roi_images"][:])
+    # Images and masks are read whole, as before, but in row blocks so memory
+    # stays bounded: every chunk is decoded, so a corrupt chunk is refused.
+    roi = crop["roi_images"]
+    for name, array in (("roi_images", roi), ("masks_roi", masks["masks_roi"])):
+        block = max(1, int(array.chunks[0]) if getattr(array, "chunks", None) else 256)
+        for start in range(0, int(array.shape[0]) if array.ndim else 0, block):
+            try:
+                np.asarray(array[start:start + block])
+            except Exception as exc:  # noqa: BLE001 - any unreadable chunk refuses the export
+                raise ValueError(
+                    f"Merged subject-mask zarr validation failed:\n- {name} rows {start}.. cannot be read: {exc}"
+                ) from exc
     bbox = np.asarray(crop["bbox_norm_coords"][:])
     crop_bbox = np.asarray(crop["crop_bbox_norm_coords"][:])
     frame_indices = np.asarray(crop["frame_indices"][:])
     detection_source = np.asarray(crop["detection_source"][:])
-    masks_roi = np.asarray(masks["masks_roi"][:], dtype=np.uint8)
+    masks_roi = masks["masks_roi"]
     target_valid = np.asarray(masks["target_valid_channels"][:], dtype=np.bool_)
     label_origin = np.asarray(source_index["label_origin_codes"][:], dtype=np.uint8)
     supervision_mode = np.asarray(source_index["supervision_mode_codes"][:], dtype=np.uint8)
@@ -1601,10 +2087,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Target subject-mask label schema for the merged dataset.",
     )
     parser.add_argument("--input-format", choices=["gray", "rgb"], help="Optional explicit input format.")
-    parser.add_argument("--train-ratio", type=float, default=0.8, help="Training split ratio.")
-    parser.add_argument("--val-ratio", type=float, default=0.2, help="Validation split ratio.")
-    parser.add_argument("--test-ratio", type=float, default=0.0, help="Test split ratio.")
-    parser.add_argument("--split-seed", type=int, default=123, help="Random seed for global split assignment.")
+    parser.add_argument("--train-ratio", type=float, default=None, help="Training split ratio (default 0.8).")
+    parser.add_argument("--val-ratio", type=float, default=None, help="Validation split ratio (default 0.2).")
+    parser.add_argument("--test-ratio", type=float, default=None, help="Test split ratio (default 0.0).")
+    parser.add_argument("--split-seed", type=int, default=None,
+                        help="Random seed for global split assignment (default 123).")
+    parser.add_argument(
+        "--split-strategy",
+        choices=list(SPLIT_STRATEGY_CHOICES),
+        default=SPLIT_STRATEGY_GLOBAL_RANDOM,
+        help="global_random (default): rows split at random by the ratios; by_recording: every row of a "
+        "recording goes to the split named for it with --test-recording/--val-recording, others to train.",
+    )
+    parser.add_argument("--test-recording", action="append", default=[],
+                        help="With --split-strategy by_recording: a recording held out whole in test (repeatable).")
+    parser.add_argument("--val-recording", action="append", default=[],
+                        help="With --split-strategy by_recording: a recording put whole in val (repeatable).")
+    parser.add_argument(
+        "--record-source-selection",
+        action="store_true",
+        help="Record each source's palette.training_selection_sha256.v2 digest in the export and its "
+        "receipt inside it (needs approved refined sources, an explicit --subject-label-schema, and "
+        "--registry for stores with no dataset_id attribute, which is every per-recording store).",
+    )
     parser.add_argument("--run-name", type=str, help="Optional merged run name.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing output zarr.")
     parser.add_argument("--registry", type=Path, help="Optional registry SQLite path for merged-export registration.")
@@ -1616,6 +2121,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Allow draft/QA export from refined_subject_masks_runs components without approved review state.",
     )
     args = parser.parse_args(argv)
+    ratio_flags = [name for name in ("train_ratio", "val_ratio", "test_ratio", "split_seed")
+                   if getattr(args, name) is not None]
+    if args.split_strategy == SPLIT_STRATEGY_BY_RECORDING and ratio_flags:
+        parser.error(f"--split-strategy by_recording does not use {ratio_flags}")
 
     source_specs = [
         SubjectMergeSourceSpec(
@@ -1631,16 +2140,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out_zarr=args.out_zarr,
         subject_label_schema=args.subject_label_schema,
         input_format=args.input_format,
-        train_ratio=args.train_ratio,
-        val_ratio=args.val_ratio,
-        test_ratio=args.test_ratio,
-        split_seed=args.split_seed,
+        train_ratio=0.8 if args.train_ratio is None else args.train_ratio,
+        val_ratio=0.2 if args.val_ratio is None else args.val_ratio,
+        test_ratio=0.0 if args.test_ratio is None else args.test_ratio,
+        split_seed=123 if args.split_seed is None else args.split_seed,
         run_name=args.run_name,
         overwrite=bool(args.overwrite),
         registry=args.registry,
         training_set_id=args.training_set_id,
         training_set_name=args.training_set_name,
         allow_unapproved_refined=bool(args.allow_unapproved_refined),
+        split_strategy=args.split_strategy,
+        test_recordings=list(args.test_recording),
+        val_recordings=list(args.val_recording),
+        record_source_selection=bool(args.record_source_selection),
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

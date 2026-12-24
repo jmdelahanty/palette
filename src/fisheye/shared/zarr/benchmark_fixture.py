@@ -59,9 +59,13 @@ def inventory_tree(root: Path) -> TreeInventory:
     file_count = 0
     apparent_bytes = 0
     allocated_bytes = 0
-    for path in sorted(candidate for candidate in resolved.rglob("*") if candidate.is_file()):
+    for path in sorted(resolved.rglob("*")):
+        # A symlinked folder is listed but not descended into, so the files behind
+        # it would be left out of the digest; refuse it as a symlinked file is.
         if path.is_symlink():
             raise ValueError(f"Benchmark fixture trees cannot contain symlinks: {path}")
+        if not path.is_file():
+            continue
         relative = path.relative_to(resolved).as_posix().encode("utf-8")
         stat = path.stat()
         digest.update(len(relative).to_bytes(8, "little"))
