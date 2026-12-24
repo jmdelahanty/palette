@@ -36,4 +36,12 @@ else. Design: `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generi
   run id in the registry opened read-only (models are registered by
   `fisheye.utils.register_promptable_mask_model`), re-hashes the weights, base
   weights and environment identity file, and refuses a crop run whose size or
-  pixel contract the model was not trained on.
+  pixel contract the model was not trained on. It reads the crop run's pixel
+  contract together with the compression of its crops and seals both
+  (`crop_pixel_contract`, `crop_source_compression`); `seed` is given them,
+  refuses a crop run that no longer has them, and records them on the seed
+  run; the `seed` validator checks the run against them (design
+  `docs/design/2026-12-24-seed-crop-compression/README.md`). A task sealed
+  before these two keys existed does not load under this definition: its
+  finished steps stay done (sentinels), `plan` lists it as skipped, and a new
+  store is sealed into a new campaign.

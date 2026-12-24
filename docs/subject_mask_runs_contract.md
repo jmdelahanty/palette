@@ -413,7 +413,8 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
 `workflows/chains/scripts/sam3_mask_seed_infer.py`, and validated by
 `fisheye.segmentation.subject_mask_seed_validation.validate_subject_mask_seed_run`.
 
-- `method = "promptable_subject_mask_seed_v3"`,
+- `method = "promptable_subject_mask_seed_v4"` (v3 runs, written before
+  2026-12-24, are still valid; see the last version note below),
   `run_semantics = "promptable_subject_mask_seed"`,
   `label_schema_id = "subject_v1_lr"`, `available_channels` all true,
   `stage_selector_eligible = false` (a seed is a candidate, never mask
@@ -441,6 +442,29 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   rows, the bladder reference on 0 of about 3,800), and the eye rule refuses
   ambiguous geometry (`eyes_overlap`, `heading_too_short`,
   `eyes_not_across_heading`, `heading_not_away_from_body`).
+- v4 (2026-12-24) changes no seeding rule. A v4 run also records
+  `seed_crop_source`, and the validator requires it. v3 runs exist in the 16
+  November 2026 stores without that record: the validator still accepts them
+  exactly as written (their evidence digest is unchanged), every reader that
+  recognises a seed run does so by the method prefix
+  `promptable_subject_mask_seed_`, and nothing requires them to be rewritten.
+  A v3 run cannot satisfy a task that sealed a crop source.
+- `seed_crop_source` (v4; design
+  `docs/design/2026-12-24-seed-crop-compression/README.md`): `schema`
+  (`palette.subject_mask_seed_crop_source.v1`), `crop_run`, `pixel_contract`
+  (the name), `pixel_contract_source` (`authoritative`,
+  `declared_roi_pixel_contract` or `declared_roi_pixel_contract_name`),
+  `crop_source_compression` (`status`, `kind`, `rule`, `codec`,
+  `profile_name`, `tuning`, `qp`, `resolved_gop_length`, and `summary_sha256`
+  when the crop run records one; from
+  `crop_consumer.crop_run_pixel_source`), `model_trained_on_compression`
+  (`not_recorded_by_model_registration`: a model registration records crop
+  sizes and contract names, no compression), `compression_note` (empty for
+  lossless crops, otherwise one sentence saying what the crops are) and
+  `compared_to_sealed_task`. The writer reads the crop run when it writes
+  and refuses when the contract name or the compression record is not the
+  sealed task's. The validator requires the record to equal what the crop
+  run gives now and, when the task's values are given, the sealed ones.
 - Eyes are named by `subject_eye_instances_mask_heading_assignment_v2`
   (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
   `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`). After
