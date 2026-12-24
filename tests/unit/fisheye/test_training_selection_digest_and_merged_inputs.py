@@ -225,11 +225,14 @@ def test_the_export_records_its_sources_but_no_per_source_digest_so_promotion_is
 
 
 def _export_with_records(world: dict) -> None:
-    """Export the store again, this time recording its selection digest and receipt."""
+    """Export the store again recording its selection digest and receipt; declare its COCO conversion."""
+
+    from tests.unit.fisheye._retrain_export_fixtures import conversion_input
 
     shutil.rmtree(world["merged"])
     _export(world["store_seed"], world["merged"], source_stage_group="refined_subject_masks_runs",
             subject_run=RUN, subject_label_schema="subject_v1_lr", record_source_selection=True)
+    world["document"]["inputs"].append(conversion_input(world["merged"], world["tmp"] / "coco_conversion"))
 
 
 def test_a_merged_export_with_per_source_digests_of_registered_stores_is_promotable(merged_world) -> None:

@@ -23,17 +23,26 @@ never written by the generic training paths:
   input whose export recorded one such digest per source (the export's bytes
   are re-hashed at registration). At registration each recorded source
   digest is checked against the receipt inside the export
-  (``training_export_selection_receipt.json``), against the rows the export
-  holds for that source, and recomputed on the store as it is now; a source
-  whose selection changed since export is recorded and blocks promotion. A
+  (``training_export_selection_receipt.json``, written by the export tool),
+  against the rows, run and crop run the export holds for that source, its
+  recorded approvals and the export's splits, and recomputed at the store's
+  registered path; the export's contents are compared with every source row
+  by row (``_check_merged_source_selections``). A failure, or a source whose
+  selection changed since export or that is no longer registered at the same
+  path at promotion, blocks promotion. Every merged input must also be named,
+  by tree digest, by a declared ``training_data_export`` input that is a
+  verified COCO conversion (``conversion_manifest.json``); a conversion passes
+  only through that link. A
   ``training_store`` input whose digest was checked only against an
   operator-named receipt file is not promotable
   (``STORE_RECEIPT_NOT_EXPORT_BOUND``): register the merged export as the
   trained input instead.
 - A merged export split by recording (``training_export.split.strategy =
-  "by_recording"``) whose content was verified at registration: a source all
-  of whose rows the export holds in ``test`` is not a trained input, so its
-  recording may be named in ``held_out_recordings``.
+  "by_recording"``) whose content was verified at registration and whose
+  splits partition its rows: a dataset all of whose rows the export holds in
+  ``test`` is not a trained input. A held-out name stands for every recording
+  identity (registry ``recording_id`` and folder) of the datasets that go by
+  it, and no trained dataset may share one (:func:`_held_out_conflicts`).
 - A per-recording training store is never tree-hashed at registration: it
   keeps changing after an export. Its row carries the digest recorded at
   export, checked against the export receipt it was recorded in
@@ -542,7 +551,10 @@ def _digest_of(path: Path) -> dict[str, Any]:
         return {"digest_schema_id": inputs.FILE_DIGEST_SCHEMA_ID, "tree_sha256": sha,
                 "file_count": 1, "byte_count": size}
     if path.is_dir():
-        inventory = inventory_tree(path)
+        try:
+            inventory = inventory_tree(path)
+        except ValueError as exc:  # a symlink, whose target the digest would not cover
+            _fail(f"{path} cannot be digested: {exc}")
         return {"digest_schema_id": TREE_DIGEST_SCHEMA_ID, "tree_sha256": inventory.tree_sha256,
                 "file_count": inventory.file_count, "byte_count": inventory.apparent_bytes}
     _fail(f"present input does not exist: {path}")
@@ -589,13 +601,27 @@ def merged_export_lineage(path: Path) -> dict[str, Any]:
 
     index = (np.asarray(root["source_index"]["source_dataset_idx"][:], dtype=np.int64)
              if "source_dataset_idx" in root["source_index"] else np.zeros((0,), dtype=np.int64))
-    test_rows = (set(int(v) for v in np.asarray(root["splits"]["test_indices"][:]).tolist())
-                 if "splits" in root and "test_indices" in root["splits"] else set())
+    split_rows: dict[str, list[int]] = {}
+    for name in ("train", "val", "test"):
+        key = f"{name}_indices"
+        split_rows[name] = ([int(v) for v in np.asarray(root["splits"][key][:]).reshape(-1).tolist()]
+                            if "splits" in root and key in root["splits"] else [])
+    every = [row for rows in split_rows.values() for row in rows]
+    # The splits must partition the rows: a row in test that is also in train is trained on.
+    splits_partition_rows = len(every) == len(set(every)) == int(index.shape[0]) and set(every) == set(
+        range(int(index.shape[0])))
+    test_rows = set(split_rows["test"])
     row_counts = [int(np.sum(index == position)) for position in range(len(ids))]
+    # A dataset is test-only when every source position carrying its id has all its rows in test.
+    positions: dict[str, list[int]] = {}
+    for position, dataset_id in enumerate(ids):
+        positions.setdefault(dataset_id, []).append(position)
     test_only = [
-        dataset_id for position, dataset_id in enumerate(ids)
-        if row_counts[position] > 0
-        and set(int(v) for v in np.nonzero(index == position)[0].tolist()) <= test_rows
+        dataset_id for dataset_id, held in positions.items()
+        if splits_partition_rows and all(
+            row_counts[position] > 0
+            and set(int(v) for v in np.nonzero(index == position)[0].tolist()) <= test_rows
+            for position in held)
     ]
     split = export.get("split") if isinstance(export.get("split"), Mapping) else {}
     return {
@@ -607,6 +633,8 @@ def merged_export_lineage(path: Path) -> dict[str, Any]:
         "source_crop_runs": list(export.get("source_crop_runs") or []),
         "label_schema_id": export.get("label_schema_id"),
         "source_row_counts": row_counts,
+        "source_stage_groups": list(export.get("source_stage_groups") or []),
+        "splits_partition_rows": splits_partition_rows,
         "split_strategy": split.get("strategy"),
         "split_test_recordings": list(split.get("test_recordings") or []),
         # Sources the export holds wholly in test; only meaningful for a by-recording split.
@@ -698,19 +726,46 @@ def _verify_merged_digest(item: InputDecl) -> dict[str, Any]:
 
 
 SOURCE_SELECTION_CHECK_KEY = "source_selection_check"
+COCO_CONVERSION_KEY = "coco_conversion"
+
+
+def _check_coco_conversion(path: Path) -> dict[str, Any]:
+    """Whether a ``training_data_export`` is a COCO conversion whose data still matches its manifest."""
+
+    from fisheye.training.subject_mask_training_zarr_to_coco import (
+        CocoConversionError,
+        verify_subject_mask_coco_conversion,
+    )
+
+    if not path.is_dir():
+        return {"verified": False, "problem": "not a folder"}
+    try:
+        result = verify_subject_mask_coco_conversion(path)
+    except (CocoConversionError, OSError, KeyError, TypeError, ValueError) as exc:
+        return {"verified": False, "problem": str(exc)}
+    return {"verified": True, "export_tree_sha256": result["export_tree_sha256"],
+            "output_tree_digest": result["output_tree_digest"]}
 
 
 def _check_merged_source_selections(conn: sqlite3.Connection, export_path: Path,
                                     lineage: Mapping[str, Any]) -> dict[str, Any]:
-    """Check an export's recorded per-source digests; record, never refuse.
+    """Check an export's recorded per-source digests and contents; record, never refuse.
 
-    The records must equal the receipt inside the export (its sha256 as the
-    export recorded it), name the export's sources in order, and cover exactly
-    the rows the export holds for each source (every row of the source run,
-    for the export's label schema). Each selection is then recomputed on the
-    store (at its registered path when registered, else the recorded path)
-    to record whether it changed since export. ``verified`` and every
-    ``unchanged_since_export`` must hold for promotion.
+    Checked, each a problem when it fails:
+
+    - the records equal the receipt inside the export (its sha256 as the
+      export recorded it), and the receipt's ``export_tool`` is the export;
+    - the records name the export's sources in order, each covering every row
+      the export holds for it, of the run and crop run the export read, for
+      the export's label schema, with every available component approved;
+    - the export's splits partition its rows;
+    - every source is a registered per-recording store now; its selection is
+      recomputed there (``unchanged_since_export``), and the export's crop
+      images, masks and target validity are compared with that store row by
+      row (``content``).
+
+    ``verified`` and every ``unchanged_since_export`` must hold for promotion,
+    and promotion requires each source to be registered at the same path then.
     """
 
     from fisheye.shared.training_selection_digest import (
@@ -719,6 +774,7 @@ def _check_merged_source_selections(conn: sqlite3.Connection, export_path: Path,
         training_selection_digest,
         validate_selection_receipt,
     )
+    from fisheye.shared.zarr_helpers import open_zarr_group_direct
 
     records = lineage.get(MERGED_SOURCE_DIGESTS_KEY)
     if not isinstance(records, list):
@@ -739,11 +795,19 @@ def _check_merged_source_selections(conn: sqlite3.Connection, export_path: Path,
             except (ValueError, TrainingSelectionDigestError) as exc:
                 problems.append(f"{SELECTION_RECEIPT_FILENAME} is not valid: {exc}")
             else:
+                if receipt["export_tool"] != MERGED_EXPORT_TOOL:
+                    problems.append(f"{SELECTION_RECEIPT_FILENAME} was written by {receipt['export_tool']!r}, "
+                                    f"not {MERGED_EXPORT_TOOL}")
                 if _canonical_json(receipt["selections"]) != _canonical_json(records):
                     problems.append(f"training_export.{MERGED_SOURCE_DIGESTS_KEY} differs from the receipt")
+    if lineage.get("splits_partition_rows") is not True:
+        problems.append("the export's train/val/test splits do not partition its rows")
     ids = list(lineage.get("source_dataset_ids") or [])
     runs = list(lineage.get("source_subject_mask_runs") or [])
+    crops = list(lineage.get("source_crop_runs") or [])
     counts = list(lineage.get("source_row_counts") or [])
+    if set(lineage.get("source_stage_groups") or []) != {"refined_subject_masks_runs"}:
+        problems.append("the export's sources are not all refined_subject_masks_runs runs")
     if [entry.get("dataset_id") if isinstance(entry, Mapping) else None for entry in records] != ids:
         problems.append("the per-source digests do not name the export's sources in order")
     sources: list[dict[str, Any]] = []
@@ -751,22 +815,32 @@ def _check_merged_source_selections(conn: sqlite3.Connection, export_path: Path,
         if not isinstance(entry, Mapping) or not isinstance(entry.get("coverage"), Mapping):
             problems.append(f"per-source digest {position} has no coverage")
             continue
+        dataset_id = str(entry.get("dataset_id"))
+        label = f"source {dataset_id!r}"
         coverage = entry["coverage"]
         covered = coverage.get("runs") or []
         expected_run = runs[position] if position < len(runs) else None
         expected_rows = list(range(counts[position])) if position < len(counts) else None
         if (len(covered) != 1 or covered[0].get("refined_run") != expected_run
                 or covered[0].get("rows") != expected_rows):
-            problems.append(f"source {entry.get('dataset_id')!r}: the digest does not cover the export's rows "
-                            f"(every row of {expected_run!r})")
+            problems.append(f"{label}: the digest does not cover the export's rows (every row of {expected_run!r})")
+        elif covered[0].get("source_crop_run") != (crops[position] if position < len(crops) else None):
+            problems.append(f"{label}: the digest covers crop run {covered[0].get('source_crop_run')!r}; the export "
+                            f"read {crops[position] if position < len(crops) else None!r}")
         if coverage.get("target_label_schema_id") != lineage.get("label_schema_id"):
-            problems.append(f"source {entry.get('dataset_id')!r}: the digest is for another label schema")
-        store = per_recording_store(conn, str(entry.get("dataset_id")))
-        path = Path(store["zarr_path"]) if store else Path(str(entry.get("store_path")))
-        result: dict[str, Any] = {"dataset_id": entry.get("dataset_id"), "store_path": str(path)}
+            problems.append(f"{label}: the digest is for another label schema")
+        store = per_recording_store(conn, dataset_id)
+        result: dict[str, Any] = {"dataset_id": dataset_id, "registered_at_registration": store is not None}
+        if store is None:
+            problems.append(f"{label} is not a registered per-recording store at registration")
+            result["unchanged_since_export"] = False
+            sources.append(result)
+            continue
+        path = Path(store["zarr_path"])
+        result["store_path"] = str(path.resolve())
         try:
             now = training_selection_digest(
-                path, dataset_id=str(entry.get("dataset_id")),
+                path, dataset_id=dataset_id,
                 runs=[{key: run[key] for key in ("refined_run", "rows", "splits") if key in run} for run in covered],
                 target_label_schema_id=str(coverage.get("target_label_schema_id") or ""),
             )
@@ -775,16 +849,36 @@ def _check_merged_source_selections(conn: sqlite3.Connection, export_path: Path,
         except (TrainingSelectionDigestError, OSError, KeyError, ValueError) as exc:
             result["unchanged_since_export"] = False
             result["selection_recompute_error"] = str(exc)
+        if len(covered) == 1:
+            try:
+                group = open_zarr_group_direct(path, mode="r")["refined_subject_masks_runs"][str(expected_run)]
+                labels = [str(v) for v in group.attrs.get("mask_labels") or []]
+                available = [bool(v) for v in group["available_channels"][:].tolist()]
+                states = covered[0].get("review_states") or {}
+                unapproved = [name for name, on in zip(labels, available) if on and states.get(name) != "approved"]
+                if unapproved:
+                    problems.append(f"{label}: the receipt records {unapproved} as not approved at export")
+            except (KeyError, OSError, ValueError) as exc:
+                problems.append(f"{label}: its run cannot be read to check review states: {exc}")
         sources.append(result)
-    return {"verified": not problems, "problems": problems, "sources": sources}
+    content: dict[str, Any] = {"compared": False}
+    if not problems and len(sources) == len(ids):
+        from fisheye.utils.export_subject_mask_training_zarr import compare_export_with_sources
+
+        content = {"compared": True, **compare_export_with_sources(
+            export_path, [Path(item["store_path"]) for item in sources])}
+        problems.extend(content["problems"])
+    return {"verified": not problems, "problems": problems, "sources": sources, "content": content}
 
 
 def _trained_dataset_ids(set_ids: Sequence[str], rows: Sequence[inputs.TrainingRunInput]) -> list[str]:
     """The set's dataset ids less the sources that verified merged exports hold only in test.
 
     A source is left out only when every merged input that names it is a
-    content-verified export split by recording that holds all of its rows in
-    ``test``, and it is not also a ``training_store`` input.
+    content-verified export split by recording whose splits partition its
+    rows and that holds every row of every source carrying that dataset id in
+    ``test``, and it is not also a ``training_store`` input. Its recording
+    identity still counts: see :func:`_held_out_conflicts`.
     """
 
     direct = {item.input_key for item in rows if item.role == inputs.ROLE_TRAINING_STORE}
@@ -796,7 +890,8 @@ def _trained_dataset_ids(set_ids: Sequence[str], rows: Sequence[inputs.TrainingR
         lineage = evidence.get("lineage") if isinstance(evidence.get("lineage"), Mapping) else {}
         verified = (evidence.get("digest_basis") == DIGEST_BASIS_TRAINING_TIME
                     and evidence.get("content_verified_at_registration") is True
-                    and lineage.get("split_strategy") == "by_recording")
+                    and lineage.get("split_strategy") == "by_recording"
+                    and lineage.get("splits_partition_rows") is True)
         test_only = set(lineage.get("test_only_source_dataset_ids") or []) if verified else set()
         for source in lineage.get("source_dataset_ids") or []:
             named[source] = named.get(source, True) and source in test_only
@@ -804,19 +899,45 @@ def _trained_dataset_ids(set_ids: Sequence[str], rows: Sequence[inputs.TrainingR
     return [dataset_id for dataset_id in set_ids if dataset_id not in held_out_only]
 
 
-def _held_out_conflicts(conn: sqlite3.Connection, dataset_ids: Sequence[str], held_out: Sequence[str]) -> list[str]:
-    """Held-out recordings that are the recording behind a training dataset."""
+def _recording_names(conn: sqlite3.Connection, dataset_id: str, extra_paths: Sequence[str] = ()) -> set[str]:
+    """Every name a dataset's recording goes by: its registry recording_id and its folder by path rule."""
 
+    names: set[str] = set()
+    paths = list(extra_paths)
+    row = conn.execute("SELECT recording_id, zarr_path FROM datasets WHERE dataset_id = ?", (dataset_id,)).fetchone()
+    if row is not None:
+        if row[0]:
+            names.add(str(row[0]))
+        if row[1]:
+            paths.append(str(row[1]))
+    for path in paths:
+        if Path(path).parent.name == "zarr":
+            names.add(Path(path).parent.parent.name)
+    return names
+
+
+def _held_out_conflicts(conn: sqlite3.Connection, set_ids: Sequence[str], trained_ids: Sequence[str],
+                        held_out: Sequence[str],
+                        export_paths: Optional[Mapping[str, Sequence[str]]] = None) -> list[str]:
+    """Held-out recordings that are the recording behind a trained dataset.
+
+    A held-out name stands for every recording identity of every dataset in
+    the set that goes by that name (registry ``recording_id`` or folder); a
+    trained dataset sharing any of those identities is a conflict. So a
+    recording is held out only if no dataset with its identity is trained.
+    """
+
+    export_paths = export_paths or {}
+    names = {dataset_id: _recording_names(conn, dataset_id, export_paths.get(dataset_id, ()))
+             for dataset_id in set_ids}
+    identities = set(held_out)
+    for dataset_names in names.values():
+        if dataset_names & set(held_out):
+            identities |= dataset_names
     conflicts: list[str] = []
-    for dataset_id in dataset_ids:
-        row = conn.execute("SELECT recording_id, zarr_path FROM datasets WHERE dataset_id = ?",
-                           (dataset_id,)).fetchone()
-        if row is None:
-            continue
-        names = {str(row[0])} if row[0] else set()
-        if row[1] and Path(row[1]).parent.name == "zarr":
-            names.add(Path(row[1]).parent.parent.name)
-        conflicts += [f"{name} (dataset {dataset_id})" for name in sorted(names & set(held_out))]
+    for dataset_id in trained_ids:
+        shared = names.get(dataset_id, set()) & identities
+        conflicts += [f"{name} (dataset {dataset_id})" for name in sorted(shared)]
     return conflicts
 
 
@@ -874,13 +995,35 @@ def _promotability(
     """
 
     reasons: list[str] = []
+    # Export tree digests named by a declared, verified COCO conversion of this registration.
+    converted = {
+        str(_evidence(item)[COCO_CONVERSION_KEY].get("export_tree_sha256"))
+        for item in rows
+        if item.role == inputs.ROLE_TRAINING_DATA_EXPORT and item.presence == inputs.PRESENT
+        and isinstance(_evidence(item).get(COCO_CONVERSION_KEY), Mapping)
+        and _evidence(item)[COCO_CONVERSION_KEY].get("verified") is True
+    }
+    merged_digests = {
+        str(item.tree_sha256) for item in rows
+        if item.role == inputs.ROLE_MERGED_TRAINING_ZARR and item.presence == inputs.PRESENT
+        and _evidence(item).get("content_verified_at_registration") is True
+    }
     for item in rows:
         evidence = _evidence(item)
         training_time = evidence.get("digest_basis") == DIGEST_BASIS_TRAINING_TIME
         if item.role == inputs.ROLE_BASE_WEIGHTS:
             continue
         if item.role == inputs.ROLE_TRAINING_DATA_EXPORT:
-            reasons.append(f"{item.role}/{item.input_key} is not a registered per-recording store")
+            # Only a verified COCO conversion of a merged export input of this
+            # registration passes, and only through that link.
+            conversion = evidence.get(COCO_CONVERSION_KEY)
+            if not isinstance(conversion, Mapping) or conversion.get("verified") is not True:
+                reasons.append(f"{item.role}/{item.input_key} is not a registered per-recording store or a "
+                               "verified COCO conversion of a merged export input")
+            elif str(conversion.get("export_tree_sha256")) not in merged_digests:
+                reasons.append(f"{item.role}/{item.input_key} is a COCO conversion of export digest "
+                               f"{conversion.get('export_tree_sha256')}, which is no verified merged export input "
+                               "of this registration")
             continue
         if item.presence != inputs.PRESENT:
             reasons.append(f"{item.role}/{item.input_key} is recorded absent")
@@ -900,6 +1043,10 @@ def _promotability(
                 reasons.append(f"dataset {item.input_key!r}: {STORE_RECEIPT_NOT_EXPORT_BOUND}")
             continue
         # merged_training_zarr: the export is the trained input, its sources are lineage.
+        if str(item.tree_sha256) not in converted:
+            reasons.append(f"merged export {item.input_key!r}: no declared COCO conversion "
+                           f"({inputs.ROLE_TRAINING_DATA_EXPORT} input) names it by its tree digest; a SAM 3 model "
+                           "is trained from the conversion, which must be recorded")
         merged = conn.execute("SELECT artifact_kind, zarr_path FROM datasets WHERE dataset_id = ?",
                               (item.input_key,)).fetchone()
         if merged is None or merged[0] != "derived_training_merge":
@@ -926,6 +1073,11 @@ def _promotability(
                 if source.get("unchanged_since_export") is not True:
                     reasons.append(f"merged export {item.input_key!r} source {source.get('dataset_id')!r}: its "
                                    "training selection changed since export (digest mismatch)")
+                store = per_recording_store(conn, str(source.get("dataset_id")))
+                if store is None or not source.get("store_path") or (
+                        str(Path(store["zarr_path"]).resolve()) != source.get("store_path")):
+                    reasons.append(f"merged export {item.input_key!r} source {source.get('dataset_id')!r} is not "
+                                   "registered at the path whose selection registration verified")
         digests = lineage.get(MERGED_SOURCE_DIGESTS_KEY)
         if not isinstance(digests, list):
             reasons.append(f"merged export {item.input_key!r} records no per-source training-time digests "
@@ -1039,6 +1191,8 @@ def plan_registration(
                             conn, item.current_path, lineage)
             else:
                 digest = _digest_of(item.current_path)
+                if item.role == inputs.ROLE_TRAINING_DATA_EXPORT:
+                    evidence[COCO_CONVERSION_KEY] = _check_coco_conversion(item.current_path)
                 if item.role == inputs.ROLE_BASE_WEIGHTS:
                     if digest["tree_sha256"] != manifest.base_weights.sha256:
                         _fail("the base_weights input digest differs from the manifest's base_weights sha256")
@@ -1081,7 +1235,14 @@ def plan_registration(
     if keyed | lineage_ids != set(set_ids):
         _fail(f"training_store and merged_training_zarr inputs (with the merged exports' sources) cover "
               f"{sorted(keyed | lineage_ids)}; training set {manifest.set_id!r} names {list(set_ids)}")
-    conflicts = _held_out_conflicts(conn, _trained_dataset_ids(set_ids, rows), manifest.held_out_recordings)
+    export_paths: dict[str, list[str]] = {}
+    for item in rows:
+        lineage = _evidence(item).get("lineage") if item.role == inputs.ROLE_MERGED_TRAINING_ZARR else None
+        if isinstance(lineage, Mapping):
+            for dataset_id, path in zip(lineage.get("source_dataset_ids") or [], lineage.get("source_zarr_paths") or []):
+                export_paths.setdefault(str(dataset_id), []).append(str(path))
+    conflicts = _held_out_conflicts(conn, set_ids, _trained_dataset_ids(set_ids, rows),
+                                    manifest.held_out_recordings, export_paths)
     if conflicts:
         _fail("held_out_recordings names the recording behind a training dataset: " + "; ".join(conflicts))
 

@@ -326,3 +326,350 @@ def test_a_held_out_source_also_given_as_a_training_store_is_refused(tmp_path, s
     document["inputs"].append(mfx.store_input("ds_recC", stores["recC"], recorded=False))
     with pytest.raises(models.PromptableMaskModelError, match="recC .dataset ds_recC."):
         _register(world, document)
+
+
+# --- review of PR #653: each reproduction, now refused --------------------------------
+
+
+def _rw(path: Path) -> zarr.Group:
+    return zarr.open_group(str(path), mode="r+", use_consolidated=False)
+
+
+def _rewrite_records(merged: Path, change) -> None:
+    """Change the export's per-source records and its receipt alike (the receipt sha follows)."""
+
+    import hashlib
+
+    root = _rw(merged)
+    export = dict(root.attrs["training_export"])
+    records = json.loads(json.dumps(export[EXPORT_SOURCE_DIGESTS_KEY]))
+    records = change(records) or records
+    receipt_path = merged / SELECTION_RECEIPT_FILENAME
+    receipt = json.loads(receipt_path.read_text())
+    receipt["selections"] = records
+    text = json.dumps(receipt)
+    receipt_path.write_text(text)
+    export[EXPORT_SOURCE_DIGESTS_KEY] = records
+    export["selection_receipt"] = {**export["selection_receipt"], "sha256": hashlib.sha256(text.encode()).hexdigest()}
+    root.attrs["training_export"] = export
+
+
+def _problems(world: dict) -> list[str]:
+    return _merged_evidence(world)[models.SOURCE_SELECTION_CHECK_KEY]["problems"]
+
+
+def test_a_recorded_export_refuses_a_crop_run_other_than_the_runs_own(tmp_path, stores) -> None:
+    """Must-fix 1: --crop-run X with receipts exported X's pixels under a digest of the run's own crop run."""
+
+    for store in stores.values():
+        crops = _rw(store)["crop_runs"]
+        own = crops[fx.CROP_RUN]
+        other = crops.create_group("crop_other")
+        other.attrs.update(dict(own.attrs))
+        for name, array in own.arrays():
+            values = np.asarray(array[:])
+            other.create_array(name, data=255 - values if name == "roi_images" else values)
+    specs = [export_mod.SubjectMergeSourceSpec(path, subject_run=rx.REFINED_RUN, crop_run="crop_other",
+                                               stage_group="refined_subject_masks_runs") for path in stores.values()]
+    with pytest.raises(ValueError, match="not the run's own crop run"):
+        export_mod.export_merged_subject_mask_training_zarr_from_sources(
+            source_specs=specs, out_zarr=tmp_path / "o.zarr", subject_label_schema="subject_v1_lr",
+            run_name=rx.EXPORT_RUN, split_strategy="by_recording", test_recordings=["recC"],
+            record_source_selection=True)
+
+
+def test_registration_compares_the_crop_run_the_export_read(tmp_path, stores, merged) -> None:
+    root = _rw(merged)
+    export = dict(root.attrs["training_export"])
+    export["source_crop_runs"] = ["crop_other"] * 3
+    root.attrs["training_export"] = export
+    world = rx.registry_world(tmp_path, stores, merged)
+    _register(world)
+    assert any("the digest covers crop run 'crop_001'; the export read 'crop_other'" in item
+               for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_one_recording_under_two_folders_and_ids_cannot_be_held_out_while_trained(tmp_path, stores) -> None:
+    """Must-fix 2a: recC (test) and recC_v2 (train) share a registry recording_id."""
+
+    import shutil
+
+    copy = rx.store_path(tmp_path, "recC_v2")
+    copy.parent.mkdir(parents=True)
+    shutil.copytree(stores["recC"], copy)
+    _rw(copy).attrs.update({"dataset_id": "ds_recC_v2", "session_uuid": "ds_recC_v2"})
+    both = {**stores, "recC_v2": copy}
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    assert rx.export(both, out)["split"]["source_splits"] == ["train", "train", "test", "train"]
+    world = rx.registry_world(tmp_path, both, out)
+    conn = sqlite3.connect(str(world["registry"]))
+    conn.execute("UPDATE datasets SET recording_id = 'recording-uid-C' WHERE dataset_id IN ('ds_recC', 'ds_recC_v2')")
+    conn.commit()
+    conn.close()
+    with pytest.raises(models.PromptableMaskModelError, match="recording-uid-C .dataset ds_recC_v2."):
+        _register(world)
+    assert mfx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_two_stores_under_one_dataset_id_cannot_pass_as_held_out(tmp_path, stores) -> None:
+    """Must-fix 2b: without receipts, a dataset id with train rows elsewhere is not test-only."""
+
+    import shutil
+
+    copy = tmp_path / "recordings" / "recC_v2" / "zarr" / "recC_training.zarr"
+    copy.parent.mkdir(parents=True)
+    shutil.copytree(stores["recC"], copy)
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    rx.export({**stores, "recC_v2": copy}, out, record_source_selection=False)
+    assert models.merged_export_lineage(out)["test_only_source_dataset_ids"] == []
+    world = rx.registry_world(tmp_path, stores, out)
+    with pytest.raises(models.PromptableMaskModelError, match="recC .dataset ds_recC."):
+        _register(world)
+
+
+def test_a_recording_in_val_is_not_held_out(tmp_path, stores) -> None:
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    rx.export(stores, out, val_recordings=["recB"])
+    world = rx.registry_world(tmp_path, stores, out)
+    document = mfx.manifest_copy(world, held_out_recordings=["recB"])
+    document["inputs"] = world["document"]["inputs"]
+    with pytest.raises(models.PromptableMaskModelError, match="recB .dataset ds_recB."):
+        _register(world, document)
+
+
+def test_an_export_whose_masks_were_altered_is_not_promotable(tmp_path, stores, merged) -> None:
+    """Should-fix 3: masks zeroed and every row set valid, then re-hashed."""
+
+    masks = _rw(merged)[f"subject_mask_runs/{rx.EXPORT_RUN}/masks_roi"]
+    masks[0] = np.zeros_like(masks[0])
+    _rw(merged)[f"subject_mask_runs/{rx.EXPORT_RUN}/target_valid_channels"][:] = True
+    # The converter refuses this export too (its counts no longer validate), so none is declared.
+    world = rx.registry_world(tmp_path, stores, merged, convert=False)
+    _register(world)
+    check = _merged_evidence(world)[models.SOURCE_SELECTION_CHECK_KEY]
+    assert check["content"]["compared"] is True and check["content"]["equal"] is False
+    assert any("masks differ" in item for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_a_receipt_written_by_hand_for_an_old_export_is_not_promotable(tmp_path, stores) -> None:
+    import hashlib
+
+    from fisheye.shared.training_selection_digest import build_selection_receipt
+
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    rx.export(stores, out, record_source_selection=False)
+    selections = [{"dataset_id": f"ds_{rec}", "store_path": str(path), **training_selection_digest(
+        path, dataset_id=f"ds_{rec}", target_label_schema_id="subject_v1_lr",
+        runs=[{"refined_run": rx.REFINED_RUN, "rows": list(range(5))}])} for rec, path in stores.items()]
+    receipt = build_selection_receipt(selections, export_tool="by hand", created_at_utc="x")
+    text = json.dumps(receipt)
+    (out / SELECTION_RECEIPT_FILENAME).write_text(text)
+    root = _rw(out)
+    export = dict(root.attrs["training_export"])
+    export[EXPORT_SOURCE_DIGESTS_KEY] = receipt["selections"]
+    export["selection_receipt"] = {"path": SELECTION_RECEIPT_FILENAME, "schema": SELECTION_RECEIPT_SCHEMA,
+                                   "sha256": hashlib.sha256(text.encode()).hexdigest()}
+    root.attrs["training_export"] = export
+    world = rx.registry_world(tmp_path, stores, out)
+    _register(world)
+    assert any("written by 'by hand'" in item for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_splits_that_overlap_are_refused(tmp_path, stores, merged) -> None:
+    """Should-fix 3: train_indices overlapping test; recC is then trained, so it cannot be held out."""
+
+    _rw(merged)["splits"].create_array("train_indices", data=np.arange(15), overwrite=True)
+    assert models.merged_export_lineage(merged)["splits_partition_rows"] is False
+    world = rx.registry_world(tmp_path, stores, merged, convert=False)  # the converter refuses it too
+    with pytest.raises(models.PromptableMaskModelError, match="recC .dataset ds_recC."):
+        _register(world)
+    document = mfx.manifest_copy(world, held_out_recordings=["recZ"])
+    document["inputs"] = world["document"]["inputs"]
+    _register(world, document)
+    assert any("do not partition" in item for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_an_edit_after_the_first_digest_and_before_the_reads_is_refused(tmp_path, stores, monkeypatch) -> None:
+    """Should-fix 4: the first digest is taken before approval, validity or edits are read."""
+
+    real = export_mod._resolve_source_spec
+    done = []
+
+    def edit_first(*args, **kwargs):
+        if not done:
+            done.append(1)
+            assert review.write_refined_subject_mask_edit(
+                stores["recA"], refined_run=rx.REFINED_RUN, component_name="eye_left", roi_index=2,
+                mask=fx.disk(fx.EYE_UPPER_XY, 3).astype(np.uint8), expected_row_revision=0)["ok"]
+            _approve_all_again(stores["recA"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "_resolve_source_spec", edit_first)
+    out = tmp_path / "o.zarr"
+    with pytest.raises(ValueError, match=r"changed while the export read it \(\['ds_recA'\]\)"):
+        rx.export(stores, out)
+
+
+def _approve_all_again(store: Path) -> None:
+    from tests.unit.fisheye.test_export_subject_mask_seed_validity import _approve_all
+
+    _approve_all(store, rx.REFINED_RUN)
+
+
+def test_approval_withdrawn_after_the_first_digest_is_refused(tmp_path, stores, monkeypatch) -> None:
+    real = export_mod._resolve_source_spec
+    done = []
+
+    def unapprove_first(*args, **kwargs):
+        if not done:
+            done.append(1)
+            group = _rw(stores["recA"])[f"refined_subject_masks_runs/{rx.REFINED_RUN}"]
+            reviews = dict(group.attrs["component_review_statuses"])
+            reviews["eye_left"] = {**reviews["eye_left"], "state": "needs_review"}
+            group.attrs["component_review_statuses"] = reviews
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "_resolve_source_spec", unapprove_first)
+    with pytest.raises(ValueError, match="'eye_left' is not approved"):
+        rx.export(stores, tmp_path / "o.zarr")
+
+
+def test_registration_requires_the_receipt_to_record_every_available_component_approved(
+        tmp_path, stores, merged) -> None:
+    def unapprove(records):
+        records[0]["coverage"]["runs"][0]["review_states"]["eye_left"] = "needs_review"
+
+    _rewrite_records(merged, unapprove)
+    world = rx.registry_world(tmp_path, stores, merged)
+    _register(world)
+    assert any("['eye_left'] as not approved at export" in item for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_reordered_records_are_not_promotable(tmp_path, stores, merged) -> None:
+    _rewrite_records(merged, lambda records: [records[1], records[0], records[2]])
+    world = rx.registry_world(tmp_path, stores, merged)
+    _register(world)
+    assert any("do not name the export's sources in order" in item for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_records_for_another_label_schema_are_not_promotable(tmp_path, stores, merged) -> None:
+    def other_schema(records):
+        for record in records:
+            record["coverage"]["target_label_schema_id"] = "subject_v1_union"
+
+    _rewrite_records(merged, other_schema)
+    world = rx.registry_world(tmp_path, stores, merged)
+    _register(world)
+    assert any("for another label schema" in item for item in _problems(world))
+    with pytest.raises(models.PromptableMaskModelError, match="not verified at registration"):
+        _promote(world)
+
+
+def test_a_source_registered_elsewhere_after_registration_is_not_promotable(tmp_path, stores, merged) -> None:
+    """Should-fix 5: missing at registration, then registered at an unrelated empty folder."""
+
+    world = rx.registry_world(tmp_path, stores, merged)
+    conn = sqlite3.connect(str(world["registry"]))
+    conn.execute("DELETE FROM datasets WHERE dataset_id = 'ds_recB'")
+    conn.commit()
+    conn.close()
+    _register(world)
+    other = tmp_path / "recordings" / "recZ" / "zarr" / "z.zarr"
+    other.mkdir(parents=True)
+    mfx.insert_dataset(world["registry"], "ds_recB", other, kind="source_recording", use="training")
+    with pytest.raises(models.PromptableMaskModelError,
+                       match="'ds_recB' is not registered at the path whose selection registration verified"):
+        _promote(world)
+
+
+def test_a_source_moved_in_the_registry_after_registration_is_not_promotable(tmp_path, stores, merged) -> None:
+    world = rx.registry_world(tmp_path, stores, merged)
+    _register(world)
+    conn = sqlite3.connect(str(world["registry"]))
+    conn.execute("UPDATE datasets SET zarr_path = ? WHERE dataset_id = 'ds_recB'", (str(tmp_path / "elsewhere"),))
+    conn.commit()
+    conn.close()
+    with pytest.raises(models.PromptableMaskModelError, match="'ds_recB' is not registered at the path"):
+        _promote(world)
+
+
+def test_a_model_without_its_declared_conversion_is_not_promotable(tmp_path, stores, merged) -> None:
+    """Should-fix 6: the COCO conversion is a recorded step of every promotable model."""
+
+    world = rx.registry_world(tmp_path, stores, merged, convert=False)
+    _register(world)
+    with pytest.raises(models.PromptableMaskModelError, match="no declared COCO conversion"):
+        _promote(world)
+
+
+def test_a_conversion_of_another_export_does_not_link(tmp_path, stores, merged) -> None:
+    other = tmp_path / "datasets" / "other.zarr"
+    rx.export(stores, other, test_recordings=["recB"])
+    world = rx.registry_world(tmp_path, stores, merged, convert=False)
+    world["document"]["inputs"].append(rx.conversion_input(other, tmp_path / "coco_other"))
+    _register(world)
+    with pytest.raises(models.PromptableMaskModelError,
+                       match="which is no verified merged export input of this registration"):
+        _promote(world)
+
+
+def test_a_training_data_export_that_is_not_a_conversion_still_blocks(tmp_path, stores, merged) -> None:
+    world = rx.registry_world(tmp_path, stores, merged)
+    scratch = tmp_path / "scratch_coco"
+    scratch.mkdir()
+    (scratch / "_annotations.coco.json").write_text("{}")
+    world["document"]["inputs"].append({"role": inputs.ROLE_TRAINING_DATA_EXPORT, "input_key": "scratch",
+                                        "presence": "present", "current_path": str(scratch)})
+    _register(world)
+    with pytest.raises(models.PromptableMaskModelError, match="training_data_export/scratch is not a registered"):
+        _promote(world)
+
+
+def test_a_split_by_recording_needs_a_test_recording(tmp_path, stores) -> None:
+    with pytest.raises(ValueError, match="at least one test recording"):
+        rx.export(stores, tmp_path / "o.zarr", test_recordings=[])
+
+
+def test_an_export_holding_a_symlinked_folder_is_refused_at_registration(tmp_path, stores, merged) -> None:
+    import shutil
+
+    world = rx.registry_world(tmp_path, stores, merged, convert=False)
+    chunks = merged / "subject_mask_runs" / rx.EXPORT_RUN / "masks_roi" / "c"
+    moved = tmp_path / "masks_elsewhere"
+    shutil.move(str(chunks), str(moved))
+    chunks.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(models.PromptableMaskModelError, match="cannot contain symlinks"):
+        _register(world)
+    assert mfx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_the_reviewers_window_approval_withdrawn_at_the_first_digest_is_refused(tmp_path, stores, monkeypatch) -> None:
+    """The reviewer's repro: approval withdrawn as the first digest is taken. It used to export and promote."""
+
+    real = export_mod._source_selections
+    calls = []
+
+    def unapprove_at_first(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            group = _rw(stores["recA"])[f"refined_subject_masks_runs/{rx.REFINED_RUN}"]
+            reviews = dict(group.attrs["component_review_statuses"])
+            reviews["eye_left"] = {**reviews["eye_left"], "state": "needs_review"}
+            group.attrs["component_review_statuses"] = reviews
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "_source_selections", unapprove_at_first)
+    with pytest.raises(ValueError, match="'eye_left' is not approved"):
+        rx.export(stores, tmp_path / "o.zarr")

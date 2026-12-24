@@ -83,8 +83,23 @@ def tree_digest(path: Path) -> dict[str, Any]:
             "file_count": inventory.file_count, "byte_count": inventory.apparent_bytes}
 
 
-def registry_world(root: Path, stores: dict[str, Path], merged: Path) -> dict[str, Any]:
-    """A temporary registry naming the stores and the export, and a manifest with the export as input."""
+def conversion_input(merged: Path, out_dir: Path, *, input_key: str = "coco_conversion") -> dict[str, Any]:
+    """Convert ``merged`` to COCO at ``out_dir`` and declare it as the model's ``training_data_export`` input."""
+
+    from fisheye.training.subject_mask_training_zarr_to_coco import convert_subject_mask_training_zarr_to_coco
+
+    convert_subject_mask_training_zarr_to_coco(
+        merged, expected_tree_sha256=tree_digest(merged)["tree_sha256"], out_dir=out_dir)
+    return {"role": inputs.ROLE_TRAINING_DATA_EXPORT, "input_key": input_key, "presence": "present",
+            "current_path": str(out_dir), "recorded_digest": tree_digest(out_dir)}
+
+
+def registry_world(root: Path, stores: dict[str, Path], merged: Path, *, convert: bool = True) -> dict[str, Any]:
+    """A temporary registry naming the stores and the export, and a manifest with the export as input.
+
+    With ``convert`` (the default) the export is also converted to COCO and the
+    conversion declared as an input, as a SAM 3 model trained from it must.
+    """
 
     world = mfx.make_world(root / "w")
     ids = []
@@ -101,5 +116,7 @@ def registry_world(root: Path, stores: dict[str, Path], merged: Path) -> dict[st
     document["inputs"] = [document["inputs"][0], {
         "role": inputs.ROLE_MERGED_TRAINING_ZARR, "input_key": "set_merged", "presence": "present",
         "current_path": str(merged), "recorded_digest": tree_digest(merged)}]
+    if convert:
+        document["inputs"].append(conversion_input(merged, root / "coco_conversion"))
     world.update(merged=merged, stores=stores, document=document)
     return world

@@ -97,7 +97,10 @@ def _categories() -> List[Dict[str, Any]]:
 
 
 def _tree_digest(path: Path) -> Dict[str, Any]:
-    inventory = inventory_tree(path)
+    try:
+        inventory = inventory_tree(path)
+    except ValueError as exc:  # a symlink, whose target the digest would not cover
+        _fail(f"{path} cannot be digested: {exc}")
     return {"digest_schema_id": TREE_DIGEST_SCHEMA_ID, "tree_sha256": inventory.tree_sha256,
             "file_count": inventory.file_count, "byte_count": inventory.apparent_bytes}
 

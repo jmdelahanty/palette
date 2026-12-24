@@ -273,3 +273,91 @@ def test_the_conversion_imports_neither_sam3_nor_pycocotools() -> None:
     source = Path(coco.__file__).read_text(encoding="utf-8")
     assert "import sam3" not in source and "from sam3" not in source
     assert "pycocotools" not in source.replace("no ``pycocotools``", "")
+
+
+# --- review of PR #653 -----------------------------------------------------------------
+
+
+def test_a_failure_part_way_leaves_nothing_behind(tmp_path, exported, monkeypatch) -> None:
+    real = coco._write_png
+    calls = []
+
+    def fail_ninth(*args):
+        calls.append(1)
+        if len(calls) == 9:
+            raise OSError("disk full")
+        return real(*args)
+
+    monkeypatch.setattr(coco, "_write_png", fail_ninth)
+    with pytest.raises(OSError, match="disk full"):
+        coco.convert_subject_mask_training_zarr_to_coco(
+            exported["path"], expected_tree_sha256=exported["digest"], out_dir=tmp_path / "cc")
+    assert not (tmp_path / "cc").exists()
+    assert not list(tmp_path.glob(".cc.partial-*"))
+
+
+def test_an_export_changed_while_converting_is_refused(tmp_path, exported, monkeypatch) -> None:
+    real = coco._convert_split
+
+    def change_after_first_split(export, split, *args, **kwargs):
+        result = real(export, split, *args, **kwargs)
+        if split == "train":
+            root = zarr.open_group(str(exported["path"]), mode="r+", use_consolidated=False)
+            root.attrs["note"] = "changed while converting"
+        return result
+
+    monkeypatch.setattr(coco, "_convert_split", change_after_first_split)
+    with pytest.raises(coco.CocoConversionError, match="changed while it was converted"):
+        coco.convert_subject_mask_training_zarr_to_coco(
+            exported["path"], expected_tree_sha256=exported["digest"], out_dir=tmp_path / "cc")
+    assert not (tmp_path / "cc").exists()
+
+
+def test_an_export_holding_a_symlinked_folder_is_refused(tmp_path, exported) -> None:
+    import shutil
+
+    chunks = exported["path"] / "subject_mask_runs" / rx.EXPORT_RUN / "masks_roi" / "c"
+    moved = tmp_path / "masks_elsewhere"
+    shutil.move(str(chunks), str(moved))
+    chunks.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(coco.CocoConversionError, match="cannot contain symlinks"):
+        coco.convert_subject_mask_training_zarr_to_coco(
+            exported["path"], expected_tree_sha256=exported["digest"], out_dir=tmp_path / "cc")
+
+
+@pytest.mark.parametrize("rgb", [False, True])
+def test_non_square_masks_and_images_convert_exactly(tmp_path, rgb) -> None:
+    rng = np.random.default_rng(0)
+    rows, height, width = 40, 20, 37
+    images = rng.integers(0, 256, (rows, height, width, 3) if rgb else (rows, height, width), dtype=np.uint8)
+    masks = (rng.random((rows, 4, height, width)) > 0.7).astype(np.uint8)
+    masks[5, 3] = 0
+    valid = rng.random((rows, 4)) > 0.2
+    root = zarr.open_group(str(tmp_path / "mem.zarr"), mode="w", use_consolidated=False)
+    root.create_group("crop_runs").create_group("r").create_array("roi_images", data=images)
+    run = root.create_group("subject_mask_runs").create_group("r")
+    run.create_array("masks_roi", data=masks)
+    run.create_array("target_valid_channels", data=valid)
+    root.create_group("source_index").create_array("source_dataset_idx", data=np.zeros(rows, dtype=np.int64))
+    export = coco._Export(tmp_path / "mem.zarr", {}, "r", "r", list(coco.LABEL_PROMPTS), root)
+    lineage = {key: ["a"] for key in ("source_dataset_ids", "source_recordings", "source_zarr_paths",
+                                      "source_runs", "source_crop_runs")}
+    counts = {label: dict.fromkeys(("rows", "target_valid", "supervised", "annotated", "supervised_empty",
+                                    "valid_but_category_unsupervised"), 0) for label in export.labels}
+    selected = np.sort(rng.permutation(rows)[:35])
+    coco._convert_split(export, "train", selected, tmp_path / "train", lineage, counts)
+    document = json.loads((tmp_path / "train" / "_annotations.coco.json").read_text())
+    by_id = {image["id"]: image for image in document["images"]}
+    for item in document["annotations"]:
+        image = by_id[item["image_id"]]
+        channel = list(coco.LABEL_PROMPTS).index(item["palette_label"])
+        assert item["segmentation"]["size"] == [height, width]
+        decoded = decode_binary_mask_rle(item["segmentation"]["counts"], item["segmentation"]["size"])
+        assert np.array_equal(decoded, masks[image["export_row"], channel])
+    for image in document["images"]:
+        assert (image["height"], image["width"]) == (height, width)
+        assert np.array_equal(np.asarray(Image.open(tmp_path / "train" / image["file_name"])),
+                              images[image["export_row"]])
+        flags = valid[image["export_row"]]
+        expected = [1] * bool(flags[0]) + [2] * bool(flags[1] and flags[2]) + [3] * bool(flags[3])
+        assert image["labelled_category_ids"] == expected
