@@ -37,6 +37,7 @@ Read from `rob_minimal` @ `34d00212` (`moments-behavior/orange`):
 | `Cam<serial>.mp4` | one HEVC or H.264 video per camera | `src/gpu_video_encoder.cpp:72-104` |
 | `Cam<serial>_meta.csv` | one row per encoded frame: `frame_id,timestamp,timestamp_sys,ptp_offset` | `src/gpu_video_encoder.cpp:53-69, 197-198` |
 | `Cam<serial>_keyframe.csv` | keyframe positions | `src/gpu_video_encoder.cpp:84-85` |
+| Pixels | a mono camera frame is copied into four channels and handed to the encoder as a colour (ABGR) frame; the encoder makes the luma plane from it. The source sets no colour-range field. | `src/gpu_video_encoder.cpp:31, 189-196` |
 
 Column meanings:
 
@@ -69,6 +70,7 @@ Not written at all: a session or recording id, camera settings (gain, exposure, 
 | `ptp_offset` | -1245 to -50 ns, median -505 ns |
 | `timestamp_sys` | starts at 6,069 s, which is time since start-up, as the source says |
 | Picture | one fish in one round dish that fills the frame |
+| Luma values (measured 2026-12-24) | six frames, two each at 0 h, 7.2 h and 14.4 h, read with no range conversion: lowest 18, highest 227, no pixel below 16 or above 235; 1st / 50th / 99th percentile 25 / 143 / 206 to 212. Chroma is 128 everywhere. |
 
 Palette's frame-clock parser reads this table as it is: `parse_acquisition_frame_clock_csv` accepts `frame_id` as the frame column (`shared/acquisition_frame_clock.py:722-773`) and returned 1,588,695 rows on the real file.
 
@@ -226,9 +228,38 @@ Decided by Jeremy (2026-12-24): the video is moved into the recording store, not
 
 **Not in this design: referencing a video where it lies.** Jeremy wants intake and the registry to be able, later, to point at raw video on a rig or another store without bringing it into the recording store. That is possible but is its own design. Today the video is found by a path relative to the recording folder, the registry recognises a recording by its path under the store (`registry/db.py:635-640`), and more than a dozen tools resolve the video path on their own. Referencing in place needs one shared way to locate a video, a stored reference (where, how large, which checksum, when last verified), a check before each use, and a stated behavior when the file has gone, changed or cannot be reached from a cluster node. Nothing in this design should make that harder: the facts and the class are bound to the video's checksum, not to where it sits.
 
+### 10. What a training store needs from an external recording
+
+Read by palette-training-data's explorer (code only, nothing run; problem-tree `pal-0vct`) and spot-checked by intake-workflow at main `1ab00cfa3`. The training-store chain is owned by palette-training-data; this section records what an external recording's store must offer it, and what the chain cannot take today.
+
+What the task sealer requires (`utils/seal_training_store_tasks.py`), all from the recording's analysis Zarr, which is its only input:
+
+- Root attributes `recording_path` and `camera_id`, and the Zarr inside `<recording>/zarr/` (`:336-341`). The recording folder's name is the recording name. No timestamp-and-camera name form is required.
+- A video layout it knows: a one-member clipped collection, or a single video with a recording-relative locator that stays inside the recording folder (`:342-359`).
+- For a single video: the declared acquisition frame domain and an exact frame-count proof from a complete detection run (`:212-328`, `:366-373`).
+- **An acquisition crop stream.** Every seal validates the crop-stream ledger (`:360`) and needs the crop video, its metadata and its summary file, with the crop frame count equal to the full video's (`:361-387`); a task with an empty value is refused (`flow/chain.py:594-597`). The other Orange records no crop video, so no external recording can be sealed into a training store today. Changing that is a change to the training chain, not to intake.
+- Not required: `recording_manifest.json`, a registry row.
+
+Identity:
+
+- The chain writes no recording id itself. The store's root `recording_id` and `session_uuid` come only from `recording_manifest.json` (`utils/import_sampled_training_pynvvc.py:284-324`).
+- Detector instance keys are minted from the root `recording_id` and checked again at every validation (`shared/zarr/sampled_training_detection_publication.py:680-747, 818`). The id must be on the store's root before the detect step, and an id that changes later invalidates the detector run.
+- With no session id the registry files the store under `path-<hash of its path>` (`registry/db.py:586-591`).
+- So the id minted at external intake (section 4) must be the id a training store sees from its first write. Step 3 has to say how it gets there; a `recording_manifest.json` written by the import is the only route the chain reads today.
+
+Frame clock: the base publisher takes the video's sibling `<stem>_meta.csv` as the frame clock when a camera id is given, with the meanings Palette's own Orange uses. `Cam2002743_meta.csv` has that name. This is the trap of the section above reached by a second path; step 2 has to cover it as well.
+
+Pixels:
+
+- No frame-size limit was found in the publisher, image storage, detection publication or the box editor. At 6400 pixels a full frame is stored uncompressed at 41 MB, the decoder runs from frame 0 (frames spread over the recording mean decoding most of the 794 GB file), and the box editor shows only the 640-pixel image, so the fish is drawn at one tenth scale.
+- The publisher labels every store `source_pixel_contract = orange.camera.mono8.full_frame.v1`, range `0_255`, and records the container's range tag without converting (`utils/import_sampled_training_pynvvc.py:435-447`). That label states the lab Orange's contract: camera values written to the luma plane unchanged, full range.
+- The other Orange does not do that. It hands the encoder a colour frame, and the sample's luma stays inside 16 to 235 in every frame measured, with a `tv` range tag. That is what a compressed-range conversion produces. It is not proven from this recording alone: a scene with no very dark or very bright pixel would look the same. A frame known to be saturated, or a test recording of a covered and an over-exposed lens with that Orange, would settle it.
+- If the range is compressed, the stored values are not camera values (camera 0 is stored near 16, camera 255 near 235), and a store labelled with the lab contract would be wrong. See open question 7.
+
 ## What this does not promise
 
 - **That the models work.** The detector, pose and mask models were trained on larval zebrafish on the lab's rigs. The sample is another species in a 6400-pixel frame. Intake working says nothing about detection working. The sam3-finetune trial (`pal-ileg`) is the first look at that and has no ground truth yet.
+- **A training store.** The training-store chain requires an acquisition crop stream, which this producer does not record (section 10).
 - **Stimulus analyses.** There is no stimulus record to read.
 - **Frame-exact timing against anything outside the camera.** The camera clock's epoch is not established and the host clock is not a date.
 - **Camera settings, rig geometry lineage or a confirmed subject.** They are missing and stay shown as missing.
@@ -281,6 +312,8 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 4. **Which recordings.** Is there a list of the other-Orange recordings people want run, or does each one get asked for as it comes?
 5. **Settled 2026-12-24, for now:** the registry marks, and set builders refuse a mixed set unless a named option admits it (section 7).
 6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
+7. **Pixel contract.** What does a store made from this producer say about its pixels? Proposal: the producer profile names its own pixel contract (luma made by the encoder from a colour frame, range as measured, not converted), and nothing made from an external recording carries the lab Orange's full-range label. Whether values are rescaled before a model sees them is a separate, later choice. Raised by palette-training-data; not decided.
+8. **Training stores without a crop stream.** The chain cannot seal one today (section 10). Whether it should, and how, belongs to the training chain's owner and to Jeremy. It decides whether boxes on the sample can be drawn through the canonical workflow.
 
 ## Decision log
 
