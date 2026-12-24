@@ -222,8 +222,14 @@ def build_duration_baseline(
     recorded_at_utc: str,
     excluded_paths: Sequence[str] = (),
     skip_missing: bool = False,
+    run_ids: Sequence[str] = (),
 ) -> dict[str, object]:
-    """Build a deterministic p50/p75 baseline from shard summary artifacts."""
+    """Build a deterministic p50/p75 baseline from shard summary artifacts.
+
+    ``run_ids`` names the CI runs the summaries were downloaded from; it is
+    recorded so the baseline can be rebuilt. Summaries passed as local files
+    carry no run identity and leave it empty.
+    """
 
     if not summary_paths:
         raise ValueError("At least one duration summary is required")
@@ -275,6 +281,7 @@ def build_duration_baseline(
         "generated_from": {
             "recorded_at_utc": recorded_at_utc,
             "source_ref": source_ref,
+            "ci_run_ids": sorted({int(run_id) for run_id in run_ids}),
             "summary_count": len(summary_paths),
             "minimum_file_sample_count": min(
                 (int(record["sample_count"]) for record in files.values()),
@@ -442,6 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recorded_at_utc=args.recorded_at_utc,
             excluded_paths=args.exclude,
             skip_missing=args.skip_missing,
+            run_ids=run_ids,
         )
     args.output.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",

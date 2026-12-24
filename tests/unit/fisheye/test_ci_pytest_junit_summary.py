@@ -361,6 +361,58 @@ def test_report_exits_zero_on_coverage_and_fails_only_on_a_corrupt_baseline(
         timings.main(["--report", "--output", str(wrong_schema)])
 
 
+def test_refresh_records_the_ci_runs_the_baseline_came_from(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_file = tmp_path / "tests/unit/test_alpha.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_alpha():\n    assert True\n", encoding="utf-8")
+
+    def fake_gh(arguments: list[str]) -> str:
+        artifact = (
+            Path(arguments[arguments.index("--dir") + 1]) / "pytest-duration-shard-0"
+        )
+        artifact.mkdir(parents=True)
+        (artifact / "pytest-shard-0.json").write_text(
+            """{
+              "schema_id": "palette.ci_pytest_file_durations",
+              "schema_version": 1,
+              "files": {
+                "tests/unit/test_alpha.py": {
+                  "duration_seconds": 3.0,
+                  "testcase_count": 1
+                }
+              }
+            }""",
+            encoding="utf-8",
+        )
+        return ""
+
+    monkeypatch.setattr(timings, "_gh", fake_gh)
+    monkeypatch.setattr(timings, "REPOSITORY_ROOT", tmp_path)
+    output = tmp_path / "baseline.json"
+
+    assert (
+        timings.main(
+            [
+                "--run-id", "200", "--run-id", "100", "--output", str(output),
+                "--source-ref", "abc", "--recorded-at-utc", "2026-12-24T00:00:00Z",
+            ]
+        )
+        == 0
+    )
+    baseline = timings.load_duration_baseline(output)
+    assert baseline["generated_from"] == {
+        "ci_run_ids": [100, 200],
+        "minimum_file_sample_count": 2,
+        "recorded_at_utc": "2026-12-24T00:00:00Z",
+        "source_ref": "abc",
+        "summary_count": 2,
+    }
+    assert baseline["files"]["tests/unit/test_alpha.py"]["sample_count"] == 2
+
+
 def test_latest_successful_run_ids_asks_gh_for_successful_ci_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
