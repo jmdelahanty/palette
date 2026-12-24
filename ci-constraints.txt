@@ -16,13 +16,28 @@
 # golden test data that moves with them. To take the newest versions: push the
 # pull request with every pin line removed (pip then resolves freely inside
 # pyproject.toml's ranges), then regenerate from that run's log and push again.
+# That throwaway run shows one expected red test,
+# test_ci_constraints_are_exact_pins_inside_the_declared_ranges, which requires
+# a pin for every pyproject.toml requirement; the install log is still valid.
 #
-# Regenerate everything below the pip line from a job log (keep this header):
+# Regenerate everything below the pip line (keep this header and the pip line):
 #   gh run view --repo jmdelahanty/palette --job <package-and-collection job id> --log \
-#     | grep -m1 -o 'Successfully installed .*' | cut -d' ' -f3- | tr ' ' '\n' \
-#     | sed -E 's/-([^-]+)$/==\1/' | grep -vi '^palette==' | LC_ALL=C sort -f
+#     | grep -o 'Successfully installed .*' \
+#     | awk 'length($0) > n { n = length($0); line = $0 } END { print line }' \
+#     | cut -d' ' -f3- | tr ' ' '\n' | sed -E 's/-([^-]+)$/==\1/' \
+#     | grep -vi -e '^palette==' -e '^pip==' | LC_ALL=C sort -f
+# - The log must be the "package and collection" job's: a test-shard log lacks
+#   build and pyproject_hooks.
+# - gh run view --log works only once the whole run has finished.
+# - The pipeline takes the longest "Successfully installed" line, which is the
+#   full install; shorter ones are pip itself and the rebuilt project wheel.
 #
-# pip is preinstalled by actions/setup-python; this is the version it shipped.
+# Megabouts (pull request #677) is installed in the test shards from its own
+# hash-pinned requirements-megabouts.txt and is deliberately not listed here.
+#
+# The pip line is maintained by hand. pip is preinstalled by
+# actions/setup-python; this is the version it shipped ("Requirement already
+# satisfied: pip ... (26.3.1)" in the install step's log).
 pip==26.3.1
 annotated-types==0.8.0
 arrow==1.4.0

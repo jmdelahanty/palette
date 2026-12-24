@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
+import shlex
 import tomllib
 from typing import Any
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+import pytest
 import yaml
 
 
@@ -189,19 +192,118 @@ def _ci_constraints() -> dict[str, Requirement]:
     return pins
 
 
-def test_every_ci_install_that_resolves_dependencies_is_constrained() -> None:
-    # --no-deps installs resolve nothing: the project itself, its built wheel,
-    # or a file that pins its own versions.
-    for job_name, job in _ci_jobs().items():
-        for line in _run_commands(job).splitlines():
-            if "pip install" not in line or "--no-deps" in line:
-                continue
-            assert f"-c {CI_CONSTRAINTS_NAME}" in line, (
-                f"CI job {job_name!r} installs without {CI_CONSTRAINTS_NAME}: "
-                f"{line.strip()!r}"
-            )
+_INSTALL_COMMAND = re.compile(
+    r"pip[\d.]*\s+install\b|\b(?:conda|mamba|micromamba)\s+install\b"
+)
+_PIP_INSTALL = re.compile(r"pip[\d.]*\s+install\b")
+_HARMLESS_INSTALL_FLAGS = frozenset(
+    {"--no-deps", "--require-hashes", "--no-cache-dir", "-q", "--quiet"}
+)
+_SCRIPT_SUFFIXES = frozenset({"", ".bash", ".py", ".sh"})
 
+
+def _shell_commands(run_text: str) -> list[str]:
+    """Split step text into simple commands, without continuations or comments."""
+
+    joined = re.sub(r"\\\n\s*", " ", run_text)
+    commands: list[str] = []
+    for line in joined.splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", line)
+        commands.extend(
+            part.strip() for part in re.split(r"&&|\|\||;|\|", line) if part.strip()
+        )
+    return commands
+
+
+def _install_is_acceptable(command: str) -> bool:
+    if not _PIP_INSTALL.search(command):
+        return False  # conda-family installs cannot take pip constraints
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if "install" not in tokens:
+        return False
+    arguments = tokens[tokens.index("install") + 1 :]
+    for index, argument in enumerate(arguments):
+        if argument in {"-c", "--constraint"}:
+            if arguments[index + 1 : index + 2] == [CI_CONSTRAINTS_NAME]:
+                return True
+        if argument == f"--constraint={CI_CONSTRAINTS_NAME}":
+            return True
+    # Unconstrained is acceptable only for an install that resolves nothing and
+    # cannot name a version: the project, its built wheel, or a requirements
+    # file, which is expected to pin (and hash) its own contents.
+    if "--no-deps" not in arguments:
+        return False
+    targets = 0
+    position = 0
+    while position < len(arguments):
+        argument = arguments[position]
+        following = arguments[position + 1 : position + 2]
+        if argument in _HARMLESS_INSTALL_FLAGS:
+            position += 1
+        elif argument in {"-e", "--editable"} and following == ["."]:
+            targets += 1
+            position += 2
+        elif argument in {"-r", "--requirement"} and following:
+            targets += 1
+            position += 2
+        elif argument == "dist/*.whl":
+            targets += 1
+            position += 1
+        else:
+            return False
+    return targets > 0
+
+
+def unconstrained_installs(run_text: str) -> list[str]:
+    """Return the install commands in ``run_text`` that escape the CI pins."""
+
+    return [
+        command
+        for command in _shell_commands(run_text)
+        if _INSTALL_COMMAND.search(command) and not _install_is_acceptable(command)
+    ]
+
+
+def scripts_that_install(run_text: str, repository_root: Path) -> list[str]:
+    """Return repository scripts named in ``run_text`` that install packages.
+
+    One level only: a script that calls another script is not followed.
+    """
+
+    found: list[str] = []
+    for token in re.findall(r"[\w./-]+", run_text):
+        relative = token.removeprefix("./")
+        path = repository_root / relative
+        if relative in found or not path.is_file():
+            continue
+        script_like = (
+            relative.startswith(("scripts/", ".github/"))
+            or path.suffix in _SCRIPT_SUFFIXES
+        )
+        if not script_like or relative == CI_CONSTRAINTS_NAME:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        if _INSTALL_COMMAND.search(text):
+            found.append(relative)
+    return found
+
+
+def test_every_ci_install_that_resolves_dependencies_is_constrained() -> None:
     for job_name, job in _ci_jobs().items():
+        commands = _run_commands(job)
+        assert unconstrained_installs(commands) == [], (
+            f"CI job {job_name!r} installs without {CI_CONSTRAINTS_NAME}."
+        )
+        assert scripts_that_install(commands, REPOSITORY_ROOT) == [], (
+            f"CI job {job_name!r} runs a script that installs packages; "
+            "install in ci.yml so the constraints are visible."
+        )
         for step in job["steps"]:
             options = step.get("with") or {}
             if options.get("cache") == "pip":
@@ -209,6 +311,102 @@ def test_every_ci_install_that_resolves_dependencies_is_constrained() -> None:
                     f"CI job {job_name!r} caches pip without keying on "
                     f"{CI_CONSTRAINTS_NAME}."
                 )
+
+
+def test_the_install_check_sees_the_real_ci_installs() -> None:
+    # Guards the parser: a check that finds no installs would pass vacuously.
+    jobs = _ci_jobs()
+    installs = {
+        job_name: [
+            command
+            for command in _shell_commands(_run_commands(jobs[job_name]))
+            if _INSTALL_COMMAND.search(command)
+        ]
+        for job_name in ("import-boundaries", "quality", "tests")
+    }
+    assert any("import-linter" in command for command in installs["import-boundaries"])
+    for job_name in ("quality", "tests"):
+        assert any(".[dev,gpu]" in command for command in installs[job_name])
+        assert any("--upgrade pip" in command for command in installs[job_name])
+    assert "python -m pip install --no-deps dist/*.whl" in installs["quality"]
+
+
+@pytest.mark.parametrize(
+    "run_text",
+    [
+        'python -m pip install -c ci-constraints.txt "import-linter>=2,<3"',
+        "python -m pip install --no-deps -e .",
+        "python -m pip install -c ci-constraints.txt --upgrade pip",
+        'python -m pip install -c ci-constraints.txt -e ".[dev,gpu]" build',
+        "python -m pip install --no-deps dist/*.whl",
+        'python -m pip install --constraint ci-constraints.txt -e ".[dev,gpu]"',
+        'python -m pip install --constraint=ci-constraints.txt -e ".[dev,gpu]"',
+        "python -m pip install \\\n  -c ci-constraints.txt requests",
+        # Megabouts, pull request #677.
+        "python -m pip install --no-deps --require-hashes "
+        "-r requirements-megabouts.txt",
+        "python -m pip uninstall -y palette",
+        "python -m build --wheel  # pip install happens in an isolated build env",
+    ],
+)
+def test_constrained_and_dependency_free_installs_are_accepted(run_text: str) -> None:
+    assert unconstrained_installs(run_text) == []
+
+
+@pytest.mark.parametrize(
+    "run_text",
+    [
+        "python -m pip install requests",
+        "pip3 install requests",
+        "pip3.11 install requests",
+        "python -m pip \\\n  install requests",
+        "python -m pip  install requests",
+        "python -m pip install requests  # -c ci-constraints.txt",
+        "python -m pip install --no-deps -e . && python -m pip install requests numpy",
+        "python -m pip install --no-deps -e .; pip install requests",
+        "python -m pip install --no-deps zarr==3.1.3",
+        "python -m pip install --no-deps -e . zarr==3.1.3",
+        "python -m pip install --no-deps",
+        "python -m pip install -c other-constraints.txt requests",
+        "python -m pip install -c",
+        "uv pip install requests",
+        "uv pip install --no-deps zarr==3.1.3",
+        "conda install -y zarr",
+        "mamba install -y zarr",
+        "python -m pip install 'unbalanced",
+    ],
+)
+def test_unconstrained_installs_are_rejected(run_text: str) -> None:
+    assert unconstrained_installs(run_text) != []
+
+
+def test_installs_hidden_in_a_repository_script_are_reported(tmp_path: Path) -> None:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/ci_install.sh").write_text(
+        "#!/usr/bin/env bash\npython -m pip install requests\n", encoding="utf-8"
+    )
+    (tmp_path / "scripts/ci_check.py").write_text("print('ok')\n", encoding="utf-8")
+    (tmp_path / "requirements-megabouts.txt").write_text(
+        "# python -m pip install --no-deps --require-hashes -r this-file\n",
+        encoding="utf-8",
+    )
+
+    assert unconstrained_installs("bash scripts/ci_install.sh") == []
+    assert scripts_that_install("bash scripts/ci_install.sh", tmp_path) == [
+        "scripts/ci_install.sh"
+    ]
+    assert scripts_that_install("./scripts/ci_install.sh", tmp_path) == [
+        "scripts/ci_install.sh"
+    ]
+    assert scripts_that_install("python scripts/ci_check.py", tmp_path) == []
+    assert (
+        scripts_that_install(
+            "python -m pip install --no-deps --require-hashes "
+            "-r requirements-megabouts.txt",
+            tmp_path,
+        )
+        == []
+    )
 
 
 def test_ci_constraints_are_exact_pins_inside_the_declared_ranges() -> None:
@@ -232,8 +430,10 @@ def test_ci_constraints_are_exact_pins_inside_the_declared_ranges() -> None:
     for text in declared:
         requirement = Requirement(text)
         pin = pins.get(canonicalize_name(requirement.name))
-        if pin is None:
-            continue
+        # Deleting a pin would silently let that package float again.
+        assert pin is not None, (
+            f"{CI_CONSTRAINTS_NAME} has no pin for pyproject.toml's {text!r}."
+        )
         version = next(iter(pin.specifier)).version
         assert requirement.specifier.contains(version, prereleases=True), (
             f"{CI_CONSTRAINTS_NAME} pins {pin}, outside pyproject.toml's {text!r}."
