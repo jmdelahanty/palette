@@ -218,7 +218,6 @@ jobs:
 
   tests:
     name: non-gpu tests (shard ${{ matrix.shard }})
-    needs: generated-artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -358,6 +357,8 @@ jobs:
           path: .pytest_cache/palette-subject-shape-fixture
           key: palette-subject-shape-fixture-v1-${{ runner.os }}-${{ github.sha }}
 
+  # The shards do not wait for generated-artifacts: they use nothing it
+  # produces, and this gate requires that job's own success.
   # Success-only gate: needs.tests.result alone cannot prove every matrix shard
   # existed and succeeded. Inspect the exact run attempt's complete job inventory.
   # On retry, use "Re-run all jobs"; partial attempts deliberately fail closed.
