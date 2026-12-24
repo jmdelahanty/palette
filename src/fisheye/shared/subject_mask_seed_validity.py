@@ -24,14 +24,23 @@ travels:
   empty rows cannot be told from reviewed absents;
 - ``assembled_run_seed_validity``: what ``assemble_refined_subject_masks``
   carries for components it copies from seed-derived sources.
+
+``training_row_validity`` takes ``reads`` (a
+``fisheye.shared.training_export_source_digest.SourceReadLog.view`` of the
+run): the merged export's record of what it read. It is told, as each is
+read, the arrays read, the paths looked for and not found, and the attributes
+that decided the result. Nothing is read twice for it and no result changes.
 """
 
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadView
 
 SEED_VALID_ARRAY = "seed_valid"
 # On the seed run (subject_mask_runs/<run>).
@@ -48,7 +57,20 @@ class SeedValidityError(ValueError):
     """Seed validity is malformed, missing where it is required, or not the seed's."""
 
 
-def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label: str) -> np.ndarray:
+def _note_attrs(reads: Optional["SourceReadView"], path: str, attrs: Any, names: Sequence[str]) -> None:
+    """Tell ``reads`` whether each of ``names`` is in ``attrs`` (already in memory), and its value."""
+
+    if reads is None:
+        return
+    for name in names:
+        present = name in attrs
+        reads.note_attribute(path, name, present, attrs.get(name) if present else None)
+
+
+def _bool_matrix(
+    group: Any, name: str, *, rows: int | None, columns: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+) -> np.ndarray:
     if name not in group:
         raise SeedValidityError(f"{label}/{name} is missing")
     array = group[name]
@@ -58,7 +80,10 @@ def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label
         )
     if rows is not None and int(array.shape[0]) != int(rows):
         raise SeedValidityError(f"{label}/{name} has {array.shape[0]} rows, not {rows}")
-    return np.asarray(array[:], dtype=bool)
+    stored = np.asarray(array[:])
+    if reads is not None:
+        reads.note_array(name, stored)
+    return np.asarray(stored, dtype=bool)
 
 
 def _array_sha256(array: np.ndarray) -> str:
@@ -79,14 +104,23 @@ def is_seed_run(group: Any) -> bool:
     )
 
 
-def seed_run_validity(group: Any, mask_labels: Sequence[str], *, label: str) -> np.ndarray | None:
+def seed_run_validity(
+    group: Any, mask_labels: Sequence[str], *, label: str, reads: Optional["SourceReadView"] = None
+) -> np.ndarray | None:
     """A seed run's ``seed_valid`` ``(N, C)``, or ``None`` for a run that is not a seed."""
 
+    if reads is not None:
+        # What is_seed_run decides on: three attributes, and whether seed_valid is there.
+        _note_attrs(reads, "", group.attrs, ("run_semantics", "method", SEED_VALIDITY_CONTRACT_ATTR))
+        if SEED_VALID_ARRAY not in group:
+            reads.note_absent(SEED_VALID_ARRAY)
     if not is_seed_run(group):
         return None
     if not isinstance(group.attrs.get(SEED_VALIDITY_CONTRACT_ATTR), Mapping):
         raise SeedValidityError(f"{label} is a seed run without {SEED_VALIDITY_CONTRACT_ATTR}")
-    return _bool_matrix(group, SEED_VALID_ARRAY, rows=None, columns=len(mask_labels), label=label)
+    return _bool_matrix(
+        group, SEED_VALID_ARRAY, rows=None, columns=len(mask_labels), label=label, reads=reads
+    )
 
 
 def editable_run_seed_validity(
@@ -181,7 +215,10 @@ def _provenance_names_a_seed(payload: Any, *, depth: int = 0) -> bool:
     return _provenance_names_a_seed(payload.get("upstream_component_provenance"), depth=depth + 1)
 
 
-def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str]:
+def _seed_derived_components(
+    group: Any, mask_labels: Sequence[str], reads: Optional["SourceReadView"] = None
+) -> list[str]:
+    _note_attrs(reads, "", group.attrs, ("source_subject_mask_method",))
     if str(group.attrs.get("source_subject_mask_method") or "").startswith(SEED_METHOD_PREFIX):
         return [str(name) for name in mask_labels]
     components = group.get("components")
@@ -191,7 +228,15 @@ def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str
             provenance = components[str(name)]["provenance"] if components is not None else None
         except KeyError:
             provenance = None
-        if provenance is not None and _provenance_names_a_seed(dict(provenance.attrs)):
+        attrs = dict(provenance.attrs) if provenance is not None else None
+        if reads is not None:
+            if attrs is None:
+                reads.note_absent(f"components/{name}/provenance")
+            else:
+                # What _provenance_names_a_seed reads of a component's provenance.
+                _note_attrs(reads, f"components/{name}/provenance", attrs,
+                            ("source_method", "upstream_component_provenance"))
+        if attrs is not None and _provenance_names_a_seed(attrs):
             derived.append(str(name))
     return derived
 
@@ -308,14 +353,18 @@ def assembled_run_seed_validity(
 
 
 def training_row_validity(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> Optional[np.ndarray]:
-    """Per row and component, whether the export may supervise it; ``None`` when unrestricted."""
+    """Per row and component, whether the export may supervise it; ``None`` when unrestricted.
+
+    ``reads``, when given, is told what was read to decide it (see the module).
+    """
 
     if stage_group == "subject_mask_runs":
-        valid = seed_run_validity(group, mask_labels, label=label)
+        valid = seed_run_validity(group, mask_labels, label=label, reads=reads)
         if valid is None:
-            derived = _seed_derived_components(group, mask_labels)
+            derived = _seed_derived_components(group, mask_labels, reads)
             if derived:
                 raise SeedValidityError(
                     f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
@@ -328,8 +377,12 @@ def training_row_validity(
     if stage_group != "refined_subject_masks_runs":
         return None
     attr = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
-    if attr is None and SEED_VALID_ARRAY not in group:
-        derived = _seed_derived_components(group, mask_labels)
+    _note_attrs(reads, "", group.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+    no_seed_array = (attr is None or reads is not None) and SEED_VALID_ARRAY not in group
+    if reads is not None and no_seed_array:
+        reads.note_absent(SEED_VALID_ARRAY)
+    if attr is None and no_seed_array:
+        derived = _seed_derived_components(group, mask_labels, reads)
         if derived:
             raise SeedValidityError(
                 f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
@@ -340,10 +393,10 @@ def training_row_validity(
         raise SeedValidityError(f"{label} has {SEED_VALID_ARRAY} without a valid {EDITABLE_SEED_VALIDITY_ATTR} record")
     if list(attr.get("components") or []) != [str(name) for name in mask_labels]:
         raise SeedValidityError(f"{label} seed validity components differ from its mask_labels")
-    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label, reads=reads)
     if attr.get("seed_valid_sha256") != _array_sha256(valid):
         raise SeedValidityError(f"{label}/{SEED_VALID_ARRAY} changed after the editable run was made")
-    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label)
+    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label, reads=reads)
     return valid | edited
 
 

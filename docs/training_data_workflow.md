@@ -1592,7 +1592,10 @@ One entry per source store, in source order:
   `frame_decision_digest` when a frame-decision run is bound; for keypoints:
   `source_kind`, `row_gate_policy`, for the legacy kind
   `mask_derivation_status` with `mask_derivation_checked_run`, and
-  `arrays_reread_with_other_values` when it applies).
+  `arrays_reread_with_other_values` when it applies; for masks:
+  `source_stage_group`, `mask_store_encoding`, `mask_storage_surface`,
+  `projection_mode`, `row_validity_rule`, `approval_gate_applied`,
+  `approval_gate_bypassed` and `component_review_states`).
 
 The record is taken at export, from what the exporter read, as it read it;
 the source is not read a second time. Array values are digested in the source
@@ -1617,7 +1620,7 @@ Which exports carry the record:
 | Boxes, merged (`fisheye.utils.export_detect_training_zarr --merge`) | yes |
 | Boxes, legacy copy mode (no `--merge`) | never: it is a per-source copy, not a merged export |
 | Keypoints, merged (`fisheye.utils.export_keypoint_training_zarr --merge`, with or without `--immutable-publication`) | yes |
-| Masks (`export_subject_mask_training_zarr`) | not yet |
+| Masks, merged (`fisheye.utils.export_subject_mask_training_zarr`, with or without `--record-source-selection`) | yes |
 
 An export made before its exporter wrote the record carries none, and none is
 added later: what was read cannot be recovered afterwards.
@@ -1762,6 +1765,102 @@ Keypoint and crop runs carry an `edit_revision` only where their writer sets
 one; a run without one records `null`, and the record above is what shows an
 edit.
 
+### What the mask export records
+
+Every row of a source run is exported: mask row `i` with row `i` of the crop
+run. So every array below is digested whole (`rows: all`) and neither part
+names `selected_rows`.
+
+Labels, per source:
+
+- arrays: the masks first, then every other label array the export read, in
+  path order, each in its stored dtype:
+  - the masks of the source run, as the copy reads them through `MaskStore`
+    (`read: mask_store_dense`): binarised uint8 `(rows, channels, H, W)` in
+    the run's own channels, before the projection to the target schema (the
+    union of the two eyes is not what is digested; the two eyes are). The
+    path names the surface that was read: `<run>/masks_roi`, else
+    `<run>/mask_bitpacked`, else `<run>/mask_rle`;
+  - `available_channels` of the run;
+  - `seed_valid` of a mask seed; `seed_valid` and `edit_applied` of an
+    editable run made from one; `target_valid_channels` of a source that is
+    itself a merged export;
+  - the row-identity arrays used (`source_refined_row_ids`,
+    `source_detect_row_index`: the mask run's, else the crop run's; one that
+    was read and set aside for its length is digested too);
+  - from the crop run: `bbox_norm_coords`, `crop_bbox_norm_coords`,
+    `frame_indices`, `detection_source`;
+  - with `--record-source-selection`, the run's own `source_crop_row_ids`
+    and `frame_indices`, which must be `0..N-1` and the crop run's frames.
+- `absent`: `<run>/masks_roi` when a compact surface was read, and
+  `<run>/mask_bitpacked` (or its `masks_packed`) when `mask_rle` was read:
+  once the earlier surface is there a re-export reads it; `available_channels`
+  (every channel is then available); `target_valid_channels`; `seed_valid`
+  of a run that carries no seed validity, and for such a run
+  `<run>/components/<label>/provenance` of each label that has none; each
+  row-identity array a group does not hold; `crop_bbox_norm_coords` (the
+  crop run's `bbox_norm_coords` are then written for both), `frame_indices`
+  and `detection_source` of the crop run.
+- `attributes`:
+  - the run's `label_schema_id` and `mask_labels`;
+  - the run's `component_review_statuses`, as read, when the approval gate
+    ran (a `refined_subject_masks_runs` source without
+    `--allow-unapproved-refined`). It is not recorded for a source the gate
+    did not run on: there it decides nothing;
+  - what decides row validity: for a `subject_mask_runs` source
+    `run_semantics`, `method` and `seed_validity_contract` (whether it is a
+    mask seed); for a `refined_subject_masks_runs` source `seed_validity`;
+    and, for a run that carries no seed validity, `source_subject_mask_method`
+    and each component provenance's `source_method` and
+    `upstream_component_provenance` (whether it was made from a seed, which
+    is refused);
+  - only where the options leave the choice to the source: the stage group's
+    `latest` and, when it names no run, its `@members` (no run was named);
+    the run's `source_crop_run`, then `crop_runs` `latest` and `@members` (no
+    crop run was named). With `--record-source-selection` the run's
+    `source_crop_run` is recorded even though the run is named: it must name
+    the crop run that is read;
+  - the root attributes the source's dataset id was resolved from, as far as
+    the lookup went: `dataset_id`, else `session_uuid`, then `session_id`,
+    else `analysis_metadata` `session_uuid`;
+  - when `mask_rle` was read although a `mask_bitpacked` surface is there
+    (the store refused it): that surface's `logical_shape` and the shape of
+    its `masks_packed`.
+
+Images, per source:
+
+- arrays: `crop_runs/<crop run>/roi_images`, every row, as read.
+- `attributes`: the ones above that choose the crop run, and those that
+  choose the mask run when the crop run was taken from it. They are recorded
+  in both parts: another crop run means other crops and other boxes. The
+  mask export reads no pixel-contract attribute of the crop run, so none is
+  recorded.
+
+`label_runs` names the mask run first, with its `edit_revision` (set by a
+mask Apply in the labelling web app; `null` for a run that has none), then
+the crop run, which supplies the boxes. `image_runs` names the crop run.
+Which stage a source is read from (`subject_mask_runs` or
+`refined_subject_masks_runs`) is an option of the export, not something it
+looks for in the source; it is recorded as `source_stage_group`.
+
+The other keys say what the export did with what it read:
+`mask_store_encoding` and `mask_storage_surface` (the surface read),
+`projection_mode`, `row_validity_rule` (`null` when every row of an
+available channel is supervised), `approval_gate_applied`,
+`approval_gate_bypassed` (a refined source exported with
+`--allow-unapproved-refined`; both are false for a `subject_mask_runs`
+source, which has no gate), and `component_review_states`: the review state
+of each component of the mask run at export, which is what the gate saw when
+it ran. The check command reports a change of these states beside the status.
+A changed state is itself a change of the source only where the gate ran,
+through the `component_review_statuses` attribute.
+
+`--record-source-selection` still writes
+`training_export.source_training_selection_digests` and the receipt, exactly
+as before; that digest (`palette.training_selection_sha256.v2`) is a separate
+record with its own reader (promptable-model registration), taken before and
+after the copy. `source_run_digests` is written beside it, by every export.
+
 ### Checking the sources of an export
 
 ```bash
@@ -1806,7 +1905,10 @@ cover:
   and its frame plan before and after copying a source and refuses if they
   moved; the other arrays are read once. The keypoint export does not
   refuse; it records `arrays_reread_with_other_values` for an array it read
-  twice with differing values, and reads every other array once;
+  twice with differing values, and reads every other array once. The mask
+  export reads every array once and compares nothing, except that with
+  `--record-source-selection` it takes the selection digest before and after
+  the copy and refuses if they differ;
 - anything that is not in the source: the manifest (its sha256 is in
   `training_export.manifest_sha256`), the options given, the exporter's code
   and its registry of image recipes.
@@ -1838,6 +1940,35 @@ For keypoint exports it also does not cover:
 - the chunking of the source `roi_images`, which only sets the chunking of
   an export in the legacy storage layout.
 
+For mask exports it also does not cover:
+
+- the stored mask value. Masks are digested as `MaskStore` returns them
+  (binarised), so a stored 1 rewritten as 255 is not a change; nor is a
+  compact surface re-encoded to the same masks;
+- other runs of the same store. Every row of the run that was read is
+  covered (there are no rows that were not exported), but a run that was not
+  read is not: another mask run, the raw run a refined run was made from, a
+  seed run that an editable run was made from, another crop run;
+- what `MaskStore` reads to decode a compact surface (its shape attributes,
+  the `mask_rle_stale` flag, the component groups). These are not recorded
+  one by one: the check reads the masks through the same reader, so a change
+  that alters the decoded masks or makes them unreadable shows as a label
+  change, and one that does neither does not show;
+- the pixel contract of the crop run (`roi_pixel_contract` and the like):
+  the mask export does not read it, so a crop run whose pixels are
+  reinterpreted without being rewritten reads `unchanged`;
+- the review state of a source the approval gate did not run on. It is
+  reported beside the status (`component_review_states`) and is not a change;
+- whether a crop run requested with `--crop-run` is still the run's own
+  (`source_crop_run` is then not read), and whether the mask run and the
+  crop run still agree in anything but their row count;
+- for an export with `--record-source-selection`, what only the selection
+  digest reads (the splits, and the run's arrays through its own reader);
+  check that record with promptable-model registration;
+- the registry. A dataset id taken from the registry (`--registry`) is in
+  the record as `dataset_id`, and a source re-registered under another id
+  reads `unchanged`.
+
 The check errs towards `changed`: a path recorded absent that exists now, or
 a recorded attribute that differs, is reported even where a re-export would
 come out the same (RGB images that appear without an image transform, for
@@ -1850,8 +1981,17 @@ reported through `@members` even when it is bound to another raw run and
 would not be a candidate; the keypoints of a box-only row are digested
 although the export writes zeros for them; and an edit to a row-identity
 array that was set aside for its length is reported although only a change
-of its length would matter. A changed edit revision is reported beside the
-status and is not itself a change; an unchanged revision proves nothing.
+of its length would matter. For masks: `component_review_statuses` is
+compared whole, so a review that is re-stamped with the same state (another
+reviewer or time) is reported although a re-export would pass the gate; a
+pixel of one eye that lies under the other eye is reported although a union
+export would come out the same; dense `masks_roi` materialized beside a
+compact surface with the same masks is reported, because a re-export reads
+the dense surface and records it; and for a source without a root
+`dataset_id` whose id came from the registry, a changed root `session_uuid`
+or `session_id` is reported although the registry decides. A changed edit
+revision is reported beside the status and is not itself a change; an
+unchanged revision proves nothing.
 
 Exit codes:
 

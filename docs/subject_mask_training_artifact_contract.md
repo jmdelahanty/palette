@@ -318,6 +318,15 @@ Required root attrs:
   - `source_mask_storage_surface`
   - `source_mask_storage_surfaces`
   - `split_seed`
+  - `source_run_digests`: what the export read from each source store,
+    recorded as it was read: per part a digest of the arrays read, the paths
+    looked for and not found, and the attributes read
+    (`palette.training_export_source_run_digests.v1`; see "What a Merged
+    Export Records About Its Sources" in `docs/training_data_workflow.md`,
+    which also says what the check built on it does and does not cover).
+    Written by every export since 2026-12-24, without a contract version
+    bump; absent on exports made before, and never added to them. The
+    validator does not require it.
 
 Required root groups:
 
@@ -569,8 +578,13 @@ conversion's content is not compared with the export). The full list is in the d
 `docs/design/2026-12-23-sam3-retrain-export/README.md`.
 
 Without these options the export is unchanged, byte for byte apart from
-timestamps and run provenance
+timestamps, run provenance and `training_export.source_run_digests`, which
+every export records since 2026-12-24
 (`tests/unit/fisheye/test_export_subject_mask_training_zarr_golden.py`).
+`source_run_digests` is a separate record from
+`source_training_selection_digests` and is written with or without these
+options; the selection digests, the receipt and the conditions under which
+they are written are as they were.
 
 ## COCO conversion for promptable (SAM 3) training
 

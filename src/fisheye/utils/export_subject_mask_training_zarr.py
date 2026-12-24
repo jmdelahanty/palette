@@ -34,8 +34,27 @@ from fisheye.shared.training_zarr_helpers import (
     resolve_source_dataset_id as _resolve_source_dataset_id,
     write_string_array as _write_string_array,
 )
+from fisheye.shared.training_export_source_digest import (
+    COMPONENT_REVIEW_STATES_KEY,
+    READ_MASK_STORE_DENSE,
+    ROWS_ALL,
+    SOURCE_RUN_DIGESTS_KEY,
+    SourceRowsHasher,
+    build_source_run_digests,
+    component_review_states,
+)
 from fisheye.shared.type_conversions import normalize_attr as _as_text
 from fisheye.shared.run_provenance import build_writer_run_provenance
+from fisheye.utils.export_subject_mask_source_digests import (
+    BOTH_PARTS,
+    CROP_RUN_ATTR,
+    LABELS,
+    REVIEW_STATUSES_ATTR,
+    MaskSourceReads,
+    mask_source_record,
+    note_dataset_id_lookup,
+    note_mask_surface_choice,
+)
 from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
     mark_run_started,
@@ -168,7 +187,15 @@ def _resolve_source_run(
     *,
     stage_group: str,
     run_name: Optional[str],
+    reads: Optional[MaskSourceReads] = None,
+    parts: Sequence[str] = (LABELS,),
 ) -> Tuple[str, zarr.Group]:
+    """The source run: the one named, else the parent's ``latest``, else the last by name.
+
+    ``reads``, when given, is told what chose a run that was not named: the
+    parent's ``latest`` and, when the runs were listed, their names.
+    """
+
     parent = root.get(stage_group)
     if not isinstance(parent, zarr.Group):
         raise ValueError(f"Missing required group '{stage_group}'.")
@@ -177,6 +204,8 @@ def _resolve_source_run(
             raise ValueError(f"Subject-mask run '{run_name}' not found under {stage_group}.")
         return str(run_name), parent[str(run_name)]
     latest = _as_text(parent.attrs.get("latest"))
+    if reads is not None:
+        reads.note_attributes(stage_group, parent.attrs, ("latest",), parts=parts)
     if latest and latest in parent:
         return latest, parent[latest]
     names = (
@@ -184,6 +213,8 @@ def _resolve_source_run(
         if hasattr(parent, "group_keys")
         else sorted(parent.keys())
     )
+    if reads is not None and hasattr(parent, "group_keys"):
+        reads.note_members(stage_group, names, parts=parts)
     if not names:
         raise ValueError(f"No subject-mask runs found under {stage_group}.")
     return str(names[-1]), parent[str(names[-1])]
@@ -194,13 +225,24 @@ def _resolve_crop_run(
     *,
     requested: Optional[str],
     source_group: zarr.Group,
+    reads: Optional[MaskSourceReads] = None,
 ) -> Tuple[str, zarr.Group]:
+    """The crop run: the one requested, else the mask run's own, else ``latest``, else the last by name.
+
+    ``reads``, when given, is told what chose a crop run that was not
+    requested, in both parts: the crop run decides the images and the boxes.
+    """
+
     crop_name = _as_text(requested) or _as_text(source_group.attrs.get("source_crop_run"))
+    if reads is not None and _as_text(requested) is None:
+        reads.note_attributes(source_group.path, source_group.attrs, (CROP_RUN_ATTR,), parts=BOTH_PARTS)
     crop_parent = root.get("crop_runs")
     if not isinstance(crop_parent, zarr.Group):
         raise ValueError("Missing required group 'crop_runs'.")
     if crop_name is None:
         latest = _as_text(crop_parent.attrs.get("latest"))
+        if reads is not None:
+            reads.note_attributes("crop_runs", crop_parent.attrs, ("latest",), parts=BOTH_PARTS)
         if latest and latest in crop_parent:
             crop_name = latest
     if crop_name is None:
@@ -209,6 +251,8 @@ def _resolve_crop_run(
             if hasattr(crop_parent, "group_keys")
             else sorted(crop_parent.keys())
         )
+        if reads is not None and hasattr(crop_parent, "group_keys"):
+            reads.note_members("crop_runs", names, parts=BOTH_PARTS)
         if not names:
             raise ValueError("No crop runs found under crop_runs.")
         crop_name = str(names[-1])
@@ -217,7 +261,17 @@ def _resolve_crop_run(
     return str(crop_name), crop_parent[str(crop_name)]
 
 
-def _resolve_source_schema(source_group: zarr.Group, *, stage_group: str) -> Tuple[str, List[str], np.ndarray]:
+def _resolve_source_schema(
+    source_group: zarr.Group, *, stage_group: str, reads: Optional[MaskSourceReads] = None
+) -> Tuple[str, List[str], np.ndarray]:
+    """The run's schema, labels and channel availability (every channel when it stores none).
+
+    ``reads``, when given, is told the two attributes read and
+    ``available_channels`` as stored, or that it is absent.
+    """
+
+    if reads is not None:
+        reads.note_attributes(source_group.path, source_group.attrs, ("label_schema_id", "mask_labels"))
     label_schema_id = _as_text(source_group.attrs.get("label_schema_id"))
     if label_schema_id not in TARGET_SCHEMAS:
         raise ValueError(
@@ -230,8 +284,15 @@ def _resolve_source_schema(source_group: zarr.Group, *, stage_group: str) -> Tup
             f"{stage_group} mask_labels mismatch for schema {label_schema_id}: "
             f"{mask_labels!r} != {expected!r}."
         )
+    stored_available = source_group.get("available_channels")
+    if reads is not None:
+        if stored_available is None:
+            reads.note_absent(f"{source_group.path}/available_channels")
+        elif isinstance(stored_available, zarr.Array):
+            # Read once: the values noted are the values used.
+            stored_available = reads.take(f"{source_group.path}/available_channels", stored_available[:])
     available = _normalize_bool_array(
-        source_group.get("available_channels"),
+        stored_available,
         expected_len=len(expected),
     )
     return label_schema_id, expected, available
@@ -280,11 +341,24 @@ def _copy_optional_array(
     *,
     fallback_name: Optional[str] = None,
     default: Optional[np.ndarray] = None,
+    reads: Optional[MaskSourceReads] = None,
 ) -> np.ndarray:
+    """``reads``, when given, is told each array read, as stored, and each name looked for and absent."""
+
     if name in src_group:
-        return np.asarray(src_group[name][:])
+        stored = np.asarray(src_group[name][:])
+        if reads is not None:
+            reads.note_array(f"{src_group.path}/{name}", stored)
+        return stored
+    if reads is not None:
+        reads.note_absent(f"{src_group.path}/{name}")
     if fallback_name and fallback_name in src_group:
-        return np.asarray(src_group[fallback_name][:])
+        stored = np.asarray(src_group[fallback_name][:])
+        if reads is not None:
+            reads.note_array(f"{src_group.path}/{fallback_name}", stored)
+        return stored
+    if fallback_name and reads is not None:
+        reads.note_absent(f"{src_group.path}/{fallback_name}")
     if default is not None:
         return default
     raise ValueError(f"Missing required array '{name}'.")
@@ -345,6 +419,13 @@ class SubjectResolvedSource:
     # What ``row_valid`` comes from (seed validity, the source's own
     # target_valid_channels, or both); None when row_valid is None.
     row_valid_rule: Optional[str] = None
+    # What this export read from the source while resolving it; the copy adds
+    # its reads, and the whole goes into training_export.source_run_digests.
+    # None when the source is resolved for another purpose (a comparison).
+    source_reads: Optional[MaskSourceReads] = None
+    # Whether the approval gate ran, and the review states at that time.
+    approval_gate_applied: bool = False
+    component_review_states: Optional[Dict[str, str]] = None
 
 
 def _resolve_source_spec(
@@ -354,16 +435,34 @@ def _resolve_source_spec(
     target_schema_id: str,
     requested_input_format: Optional[str],
     allow_unapproved_refined: bool = False,
+    record_reads: bool = False,
 ) -> SubjectResolvedSource:
+    """Resolve one source as the export reads it.
+
+    ``record_reads`` starts the source's read log
+    (``SubjectResolvedSource.source_reads``) for
+    ``training_export.source_run_digests``: every array read here, as stored;
+    every path looked for and not found; every attribute that decides what is
+    exported. It adds no read of array data and changes no result.
+    """
+
     source_path = Path(spec.source_zarr).expanduser().resolve()
     root = zarr.open_group(str(source_path), mode="r", use_consolidated=False)
+    reads = MaskSourceReads(source_path, root) if record_reads else None
     stage_group = _normalize_subject_stage_group(spec.stage_group)
     subject_run, subject_group = _resolve_source_run(
         root,
         stage_group=stage_group,
         run_name=spec.subject_run,
+        reads=reads,
+        # A mask run that was not named decides the images too, unless the crop run was requested.
+        parts=BOTH_PARTS if _as_text(spec.crop_run) is None else (LABELS,),
     )
-    crop_run, crop_group = _resolve_crop_run(root, requested=spec.crop_run, source_group=subject_group)
+    run_path = f"{stage_group}/{subject_run}"
+    crop_run, crop_group = _resolve_crop_run(
+        root, requested=spec.crop_run, source_group=subject_group, reads=reads
+    )
+    crop_path = f"crop_runs/{crop_run}"
 
     if "roi_images" not in crop_group:
         raise ValueError(f"{source_path.name}: crop_runs/{crop_run} missing roi_images.")
@@ -372,26 +471,31 @@ def _resolve_source_spec(
     source_schema_id, source_labels, available_channels = _resolve_source_schema(
         subject_group,
         stage_group=stage_group,
+        reads=reads,
     )
     mask_store = open_mask_store(
         subject_group,
         source_path=f"{source_path}/{stage_group}/{subject_run}",
         prefer="dense",
     )
+    if reads is not None:
+        note_mask_surface_choice(reads, run_path, subject_group, str(mask_store.storage_surface))
     if tuple(mask_store.mask_labels) != tuple(source_labels):
         raise ValueError(
             f"{source_path.name}: {stage_group}/{subject_run} mask store labels mismatch: "
             f"{list(mask_store.mask_labels)!r} != {source_labels!r}."
         )
-    if stage_group == "refined_subject_masks_runs" and not (
+    approval_gate_applied = stage_group == "refined_subject_masks_runs" and not (
         bool(allow_unapproved_refined) or bool(spec.allow_unapproved_refined)
-    ):
+    )
+    if approval_gate_applied:
         _require_approved_refined_subject_components(
             subject_group,
             source_zarr=source_path,
             run_name=subject_run,
             mask_labels=source_labels,
             available_channels=available_channels,
+            reads=reads,
         )
     projection_mode = _projection_mode(source_schema_id, target_schema_id)
     try:
@@ -401,15 +505,22 @@ def _resolve_source_spec(
             mask_labels=source_labels,
             rows=int(mask_store.n_rows),
             label=f"{source_path.name}: {stage_group}/{subject_run}",
+            reads=reads.view(prefix=run_path) if reads is not None else None,
         )
     except SeedValidityError as exc:
         raise ValueError(str(exc)) from exc
     row_valid_rule = SEED_VALIDITY_EXPORT_RULE if row_valid is not None else None
-    if "target_valid_channels" in subject_group:
+    has_target_valid = "target_valid_channels" in subject_group
+    if reads is not None and not has_target_valid:
+        reads.note_absent(f"{run_path}/target_valid_channels")
+    if has_target_valid:
         # A merged training export used as a source (review finding N2): its rows
         # are supervised only where it said so; its empty unsupervised rows must
         # not become supervised absents in the re-export.
-        source_target_valid = np.asarray(subject_group["target_valid_channels"][:], dtype=np.bool_)
+        stored_target_valid = np.asarray(subject_group["target_valid_channels"][:])
+        if reads is not None:
+            reads.note_array(f"{run_path}/target_valid_channels", stored_target_valid)
+        source_target_valid = np.asarray(stored_target_valid, dtype=np.bool_)
         if source_target_valid.shape != (int(mask_store.n_rows), len(source_labels)):
             raise ValueError(
                 f"{source_path.name}: {stage_group}/{subject_run}/target_valid_channels has shape "
@@ -428,20 +539,26 @@ def _resolve_source_spec(
         )
     bbox_norm = crop_group["bbox_norm_coords"]
     crop_bbox = crop_group["crop_bbox_norm_coords"] if "crop_bbox_norm_coords" in crop_group else bbox_norm
+    if reads is not None and crop_bbox is bbox_norm:
+        reads.note_absent(f"{crop_path}/crop_bbox_norm_coords")
     frame_indices = _copy_optional_array(
         crop_group,
         "frame_indices",
         default=np.arange(int(roi_images.shape[0]), dtype=np.int64),
+        reads=reads,
     ).astype(np.int64, copy=False)
     detection_source = _copy_optional_array(
         crop_group,
         "detection_source",
         default=np.zeros((int(roi_images.shape[0]),), dtype=np.int8),
+        reads=reads,
     ).astype(np.int8, copy=False)
     source_refined_row_ids, source_detect_row_index = resolve_row_identity_arrays(
         subject_group,
         crop_group,
         total_rois=int(roi_images.shape[0]),
+        reads=reads.view(prefix=run_path) if reads is not None else None,
+        fallback_reads=reads.view(prefix=crop_path) if reads is not None else None,
     )
 
     dataset_id = _resolve_source_dataset_id(
@@ -449,6 +566,8 @@ def _resolve_source_spec(
         source_path=source_path,
         registry_path=registry_path,
     )
+    if reads is not None:
+        note_dataset_id_lookup(reads, root)
     input_format = _infer_input_format(roi_images, requested_input_format)
     return SubjectResolvedSource(
         source_zarr=source_path,
@@ -475,6 +594,11 @@ def _resolve_source_spec(
         input_format=input_format,
         row_valid=row_valid,
         row_valid_rule=row_valid_rule,
+        source_reads=reads,
+        approval_gate_applied=bool(approval_gate_applied),
+        component_review_states=(
+            component_review_states(subject_group, source_labels) if reads is not None else None
+        ),
     )
 
 
@@ -495,7 +619,16 @@ def _require_approved_refined_subject_components(
     run_name: str,
     mask_labels: Sequence[str],
     available_channels: np.ndarray,
+    reads: Optional[MaskSourceReads] = None,
 ) -> None:
+    """Refuse unless every available component is approved.
+
+    ``reads``, when given, is told the attribute the gate reads, as read: a
+    review state that changes after the export changes what a re-export does.
+    """
+
+    if reads is not None:
+        reads.note_attributes(subject_group.path, subject_group.attrs, (REVIEW_STATUSES_ATTR,))
     reviews = subject_group.attrs.get("component_review_statuses")
     if not isinstance(reviews, Mapping):
         reviews = {}
@@ -853,17 +986,26 @@ def _require_selection_rows_align(source: SubjectResolvedSource) -> None:
     root = zarr.open_group(str(source.source_zarr), mode="r", use_consolidated=False)
     group = root[source.stage_group][source.subject_run]
     label = f"{source.source_zarr.name}: {source.stage_group}/{source.subject_run}"
-    own_crop_run = _resolve_crop_run(root, requested=None, source_group=group)[0]
+    # The source's read log is told what is read here: each decides whether this export is made.
+    reads = source.source_reads
+    run_path = f"{source.stage_group}/{source.subject_run}"
+    own_crop_run = _resolve_crop_run(root, requested=None, source_group=group, reads=reads)[0]
     if source.crop_run != own_crop_run:
         raise ValueError(f"{label}: the export reads crop run {source.crop_run!r} but the run's own crop run, "
                          f"which the selection digest covers, is {own_crop_run!r}.")
     if "source_crop_row_ids" not in group or "frame_indices" not in group:
         raise ValueError(f"{label} has no source_crop_row_ids/frame_indices; its selection cannot be recorded.")
-    crop_rows = np.asarray(group["source_crop_row_ids"][:], dtype=np.int64).reshape(-1)
+    stored_crop_rows = np.asarray(group["source_crop_row_ids"][:])
+    if reads is not None:
+        reads.note_array(f"{run_path}/source_crop_row_ids", stored_crop_rows)
+    crop_rows = np.asarray(stored_crop_rows, dtype=np.int64).reshape(-1)
     if not np.array_equal(crop_rows, np.arange(int(source.row_count), dtype=np.int64)):
         raise ValueError(f"{label}: source_crop_row_ids are not 0..N-1, so exported rows are not the crop rows "
                          "the selection digest covers.")
-    frames = np.asarray(group["frame_indices"][:], dtype=np.int64).reshape(-1)
+    stored_frames = np.asarray(group["frame_indices"][:])
+    if reads is not None:
+        reads.note_array(f"{run_path}/frame_indices", stored_frames)
+    frames = np.asarray(stored_frames, dtype=np.int64).reshape(-1)
     if not np.array_equal(frames, np.asarray(source.frame_indices, dtype=np.int64).reshape(-1)):
         raise ValueError(f"{label}: frame_indices differ from its crop run's.")
 
@@ -1043,9 +1185,15 @@ def export_merged_subject_mask_training_zarr_from_sources(
 ) -> Dict[str, Any]:
     """Merge subject-mask source runs into one training export.
 
+    Every export records what it read from each source store, digested as it
+    was read, in ``training_export["source_run_digests"]``
+    (``fisheye.shared.training_export_source_digest``; what the mask export
+    records is listed in ``docs/training_data_workflow.md``). Nothing else in
+    the export depends on that record.
+
     Two explicit options added 2026-12-23 (design
     ``docs/design/2026-12-23-sam3-retrain-export``); without them the export
-    is byte-for-byte what it was:
+    is, apart from that record, byte-for-byte what it was:
 
     - ``split_strategy="by_recording"`` with ``test_recordings`` and
       ``val_recordings``: every row of a recording goes to the split named for
@@ -1144,6 +1292,9 @@ def export_merged_subject_mask_training_zarr_from_sources(
             target_schema_id=target_schema_id,
             requested_input_format=input_format,
             allow_unapproved_refined=allow_unapproved_refined,
+            # What is read from each source from here on is noted for
+            # training_export.source_run_digests.
+            record_reads=True,
         )
         for spec in source_specs
     ]
@@ -1338,12 +1489,31 @@ def export_merged_subject_mask_training_zarr_from_sources(
     supervision_counts = _empty_supervision_count_arrays(len(target_labels))
     mask_row_chunk = max(1, int(getattr(masks_dest, "chunks", (min(256, total_samples),))[0]))
 
+    source_digest_records: List[Dict[str, Any]] = []
     for source_idx, source in enumerate(resolved_sources):
         count = int(source.row_count)
         row_slice = slice(offset, offset + count)
-        roi_dest[row_slice] = source.roi_images[:]
-        bbox_dest[row_slice] = source.bbox_norm_coords[:]
-        crop_bbox_dest[row_slice] = source.crop_bbox_norm_coords[:]
+        # What the copy reads is digested as it is read, before any projection,
+        # for training_export.source_run_digests; nothing is read a second time.
+        reads = source.source_reads
+        run_path = f"{source.stage_group}/{source.subject_run}"
+        crop_path = f"crop_runs/{source.crop_run}"
+        images_hasher = SourceRowsHasher("images")
+        labels_hasher = SourceRowsHasher("labels")
+        roi_block = np.asarray(source.roi_images[:])
+        images_hasher.add(f"{crop_path}/roi_images", roi_block, rows=ROWS_ALL)
+        roi_dest[row_slice] = roi_block
+        del roi_block
+        bbox_block = reads.take(f"{crop_path}/bbox_norm_coords", source.bbox_norm_coords[:])
+        bbox_dest[row_slice] = bbox_block
+        # A crop run without crop_bbox_norm_coords gives its bbox_norm_coords
+        # for both; they are then read once.
+        crop_bbox_dest[row_slice] = (
+            bbox_block
+            if source.crop_bbox_norm_coords is source.bbox_norm_coords
+            else reads.take(f"{crop_path}/crop_bbox_norm_coords", source.crop_bbox_norm_coords[:])
+        )
+        del bbox_block
         frame_indices_dest[row_slice] = np.arange(offset, offset + count, dtype=np.int64)
         detection_source_dest[row_slice] = source.detection_source
         source_dataset_idx_dest[row_slice] = int(source_idx)
@@ -1352,6 +1522,13 @@ def export_merged_subject_mask_training_zarr_from_sources(
         source_refined_row_ids_dest[row_slice] = source.source_refined_row_ids
         source_detect_row_index_dest[row_slice] = source.source_detect_row_index
 
+        labels_hasher.begin(
+            f"{run_path}/{source.mask_store_surface}",
+            np.uint8,
+            (count, len(source.source_mask_labels), *source.mask_shape_hw),
+            rows=ROWS_ALL,
+            read=READ_MASK_STORE_DENSE,
+        )
         for start in range(0, count, mask_row_chunk):
             stop = min(count, start + mask_row_chunk)
             source_chunk = slice(start, stop)
@@ -1360,6 +1537,7 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 source.mask_store.read_dense(rows=source_chunk),
                 dtype=np.uint8,
             )
+            labels_hasher.update(source_masks)
             projected_masks, projected_valid = _project_masks_and_validity(
                 source_masks,
                 source_schema_id=source.source_schema_id,
@@ -1393,6 +1571,29 @@ def export_merged_subject_mask_training_zarr_from_sources(
         source_crop_runs.append(str(source.crop_run))
         source_mask_store_encodings.append(str(source.mask_store_encoding))
         source_mask_storage_surfaces.append(str(source.mask_store_surface))
+        labels_hasher.end()
+        source_digest_records.append(
+            mask_source_record(
+                source_index=source_idx,
+                dataset_id=str(source.dataset_id),
+                reads=reads,
+                labels=labels_hasher,
+                images=images_hasher,
+                extra={
+                    "source_stage_group": str(source.stage_group),
+                    "mask_store_encoding": str(source.mask_store_encoding),
+                    "mask_storage_surface": str(source.mask_store_surface),
+                    "projection_mode": str(source.projection_mode),
+                    "row_validity_rule": source.row_valid_rule,
+                    "approval_gate_applied": bool(source.approval_gate_applied),
+                    "approval_gate_bypassed": bool(
+                        source.stage_group == "refined_subject_masks_runs"
+                        and not source.approval_gate_applied
+                    ),
+                    COMPONENT_REVIEW_STATES_KEY: dict(source.component_review_states or {}),
+                },
+            )
+        )
         offset += count
 
     _write_string_array(source_index, "source_dataset_id", source_dataset_ids)
@@ -1544,6 +1745,12 @@ def export_merged_subject_mask_training_zarr_from_sources(
             split_indices=split_indices,
             created_at_utc=str(training_export["created_at_utc"]),
         ))
+    # What was read from each source, digested as it was read; written by every
+    # merged export, no contract version bump
+    # (fisheye.shared.training_export_source_digest).
+    training_export[SOURCE_RUN_DIGESTS_KEY] = build_source_run_digests(
+        source_digest_records, export_tool=EXPORT_TOOL
+    )
     root.attrs["training_export"] = training_export
 
     registry_summary: Optional[Dict[str, Any]] = None

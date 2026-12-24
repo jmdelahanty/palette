@@ -247,7 +247,9 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
             "notes": now["notes"],
         }
     report["status"] = _CHANGED_STATUS[(changed["labels"], changed["images"])]
-    if COMPONENT_REVIEW_STATES_KEY in source and len(source["label_runs"]) == 1:
+    if COMPONENT_REVIEW_STATES_KEY in source:
+        # The states are those of the first label run: the mask run of a mask
+        # export, which names its crop run after it.
         recorded_states = source[COMPONENT_REVIEW_STATES_KEY]
         if isinstance(recorded_states, Mapping):
             group = groups[str(source["label_runs"][0]["path"])]
