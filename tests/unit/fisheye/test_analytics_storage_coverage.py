@@ -49,10 +49,15 @@ def test_live_report_covers_every_maintained_derived_stage_exactly_once() -> Non
         "classified_non_catalog_surface",
         "track_kinematics_visualization",
     )
+    # Candidate-only family: no selection contract or registry projection yet.
+    assert owner_by_stage["eye_geometry"] == (
+        "classified_non_catalog_surface",
+        "eye_geometry",
+    )
     assert all(
         kind == "central_storage_contract"
         for stage_id, (kind, _owner_id) in owner_by_stage.items()
-        if stage_id != "track_kinematics_visualization"
+        if stage_id not in {"track_kinematics_visualization", "eye_geometry"}
     )
 
 
@@ -66,19 +71,19 @@ def test_report_preserves_live_storage_and_classification_statuses() -> None:
 
     assert len(contracts) == len(DERIVED_ANALYSIS_STORAGE_CONTRACTS) == 13
     assert len(candidates) == len(DERIVED_ANALYSIS_STORAGE_CANDIDATES) == 13
-    assert len(surfaces) == len(ANALYTICS_SURFACE_CLASSIFICATIONS) == 18
+    assert len(surfaces) == len(ANALYTICS_SURFACE_CLASSIFICATIONS) == 19
     assert report["summary"] == {
-        "derived_stage_count": 14,
+        "derived_stage_count": 15,
         "central_storage_contract_count": 13,
         "storage_candidate_count": 13,
         "atomic_storage_candidate_count": 13,
         "guarded_direct_storage_candidate_count": 0,
-        "classified_non_catalog_stage_count": 1,
-        "classified_surface_count": 18,
+        "classified_non_catalog_stage_count": 2,
+        "classified_surface_count": 19,
         "additional_classified_surface_count": 17,
         "byte_planner_adopted_count": 0,
         "serialized_registry_publication_count": 13,
-        "exact_contract_required_surface_count": 14,
+        "exact_contract_required_surface_count": 15,
         "central_catalog_adoption_pending_surface_count": 0,
     }
     assert contracts["eye_angles"]["byte_planner_adopted"] is False

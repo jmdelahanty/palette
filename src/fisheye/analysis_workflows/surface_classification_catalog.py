@@ -719,6 +719,25 @@ ANALYTICS_SURFACE_CLASSIFICATIONS: tuple[AnalyticsSurfaceClassification, ...] = 
         ),
         central_storage_catalog_required=False,
     ),
+    # Selector-ineligible candidates only: no selection contract, registry
+    # projection or workflow materializer exists, so this family cannot be a
+    # central storage-catalog entry yet.
+    AnalyticsSurfaceClassification(
+        surface_id="eye_geometry",
+        classification=AnalyticsSurfaceClass.MAINTAINED_SCIENTIFIC_AUTHORITY,
+        lifecycle=AnalyticsSurfaceLifecycle.CURRENT,
+        lifecycle_context=AnalyticsLifecycleContext.TOP_LEVEL_RUN,
+        consumer_scope=AnalyticsConsumerScope.RECORDING_ANALYSIS,
+        stage_binding="eye_geometry",
+        owner_module="fisheye.analysis.eye_geometry_runs",
+        owner_entrypoint="import_eye_geometry_run",
+        owner_path="analysis/eye_geometry_runs",
+        storage_kind=AnalyticsStorageKind.ZARR,
+        mutation_mode=AnalyticsMutationMode.IMMUTABLE_RUN,
+        array_bearing=True,
+        exact_storage_contract_status=ExactStorageContractStatus.REQUIRED,
+        central_storage_catalog_required=False,
+    ),
     AnalyticsSurfaceClassification(
         surface_id="track_kinematics_visualization",
         classification=AnalyticsSurfaceClass.VISUALIZATION_CACHE,

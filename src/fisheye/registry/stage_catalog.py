@@ -274,6 +274,20 @@ STAGE_SPECS: tuple[StageSpec, ...] = (
             "geometry and its sealed canonical base-keypoint authority."
         ),
     ),
+    # Candidate-only family (see fisheye.shared.eye_geometry_run_contract): it
+    # has no selection contract yet, so it declares no invalidation edges and
+    # stays outside RECORDING_STATUS_STAGE_IDS.  eye_angles reads it only for
+    # method v7; a workflow profile that selects v7 declares that edge itself.
+    StageSpec(
+        id="eye_geometry",
+        depends_on=("refined_subject_masks",),
+        artifact_families=("analysis/eye_geometry_runs",),
+        category=DERIVED_ANALYSIS,
+        description=(
+            "Per-eye moment-equivalent ellipses from refined eye masks and "
+            "crop pixels."
+        ),
+    ),
     StageSpec(
         id="subject_shape",
         depends_on=("refined_subject_masks",),
