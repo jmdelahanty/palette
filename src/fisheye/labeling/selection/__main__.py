@@ -68,7 +68,33 @@ def _parser() -> argparse.ArgumentParser:
         help="Comma-separated labelers, one per task (sets --tasks).",
     )
     masks.add_argument("--priority", type=int, default=0)
+    masks.add_argument(
+        "--split-empty-seed",
+        action="store_true",
+        help=(
+            "Put the selected rows whose seed left the component empty, and that "
+            "nobody has drawn, in their own task ahead of the others. Needs "
+            "--refined-run (the editable run made from a mask seed)."
+        ),
+    )
+    masks.add_argument(
+        "--empty-seed-priority",
+        type=int,
+        default=70,
+        help="Priority of the task holding the empty-seed rows.",
+    )
     return parser
+
+
+def _empty_seed_rows(source_path: str, refined_run: str, component: str, rows: list[int]) -> list[int]:
+    """Selected rows the shared seed rule leaves unsupervised for ``component``."""
+
+    from fisheye.shared.subject_mask_seed_validity import refined_run_row_validity
+
+    valid = refined_run_row_validity(source_path, refined_run, [component])
+    if valid is None:  # not made from a seed: nothing was left empty by a model
+        return []
+    return [row for row in rows if not bool(valid[row, 0])]
 
 
 def _plan_masks(args: argparse.Namespace) -> int:
@@ -89,6 +115,16 @@ def _plan_masks(args: argparse.Namespace) -> int:
     )
     source = open_mask_selection_source(args.source, args.subject_run)
     record = plan_mask_selection(source, policy)
+    empty_seed_rows = None
+    if args.split_empty_seed:
+        if tasks_output is None or not args.refined_run:
+            raise ValueError("--split-empty-seed needs --tasks-output and --refined-run.")
+        empty_seed_rows = _empty_seed_rows(
+            str(record["source"]["path"]),
+            args.refined_run,
+            str(record["component"]),
+            [int(row["source_row"]) for row in record["rows"]],
+        )
     manifest = (
         mask_task_manifest(
             record,
@@ -96,6 +132,8 @@ def _plan_masks(args: argparse.Namespace) -> int:
             refined_run=args.refined_run,
             priority=args.priority,
             parts=args.tasks,
+            empty_seed_rows=empty_seed_rows,
+            empty_seed_priority=args.empty_seed_priority,
             assignees=(
                 [name.strip() for name in args.assignees.split(",") if name.strip()]
                 if args.assignees
@@ -118,6 +156,7 @@ def _plan_masks(args: argparse.Namespace) -> int:
                 "selection_digest": record["selection_digest"],
                 "source_editable": source.editable,
                 "row_count": len(record["rows"]),
+                "empty_seed_rows": empty_seed_rows,
                 "counts": record["counts"],
                 "swim_bouts": record["signals"]["swim_bouts"] is not None,
             },
