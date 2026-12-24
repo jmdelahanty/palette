@@ -81,6 +81,23 @@ from fisheye.analysis.track_kinematics_io import (
     TRACK_KINEMATICS_PUBLICATION_PROFILE_SELECTOR_INELIGIBLE_CANARY_V1,
     load_track_kinematics_track,
 )
+from fisheye.analysis.bout_segmentation_recipes import (
+    MEGABOUTS_TRAJECTORY_RECIPE_ID,
+    REGISTERED_BOUT_SEGMENTATION_RECIPES,
+    MegaboutsTrajectoryBoutRecipe,
+    registered_bout_segmentation_recipe,
+)
+from fisheye.analysis.megabouts_bout_segmentation import (
+    DEFAULT_MEGABOUTS_HEADING_SOURCE,
+    MEGABOUTS_HEADING_SOURCES,
+    MEGABOUTS_TRAJECTORY_METHOD,
+    load_megabouts_segmentation_runtime,
+    megabouts_active_detection_contract,
+    megabouts_run_attrs,
+    megabouts_source_record,
+    segment_track,
+    write_megabouts_arrays,
+)
 from fisheye.analysis.swim_bout_frame_axis import (
     FRAME_AXIS_CONTRACT_ATTR,
     FRAME_AXIS_CONTRACT_SHA256_ATTR,
@@ -128,6 +145,10 @@ SPEED_LEVEL_ALIASES = {
 }
 SPEED_LEVEL_CHOICES = tuple(SPEED_LEVEL_ALIASES) + SPEED_LEVELS
 DEFAULT_DETECTION_METHOD = "peak_event"
+# Speed-based methods run once per speed level.  ``megabouts_trajectory`` is one
+# segmentation of the trajectory under a named recipe; every speed level then
+# receives the same intervals and supplies only its speed metrics.
+DETECTION_METHODS = ("threshold", "peak", "peak_event", MEGABOUTS_TRAJECTORY_METHOD)
 DEFAULT_SWIM_BOUT_LEVEL = "speed_exponential"
 DEFAULT_EXPONENTIAL_TAU_S = 0.025
 DEFAULT_EXPONENTIAL_SOURCE_LEVEL = "filtered"
@@ -651,6 +672,7 @@ def _swim_bout_algorithm_contract(
     exponential_source_level: str,
     exponential_tau_s: float,
     source_array_paths: Optional[Mapping[str, Any]] = None,
+    megabouts_active_detection: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Describe the exact scientific transformations used for swim bouts."""
 
@@ -785,6 +807,12 @@ def _swim_bout_algorithm_contract(
             ),
             "gap_merge": "not_applied",
         }
+    elif method == MEGABOUTS_TRAJECTORY_METHOD:
+        if megabouts_active_detection is None:
+            raise ValueError(
+                "The megabouts_trajectory contract needs its recipe and source record."
+            )
+        active_detection = dict(megabouts_active_detection)
     else:
         raise ValueError(f"Unsupported swim-bout detection method: {method!r}.")
 
@@ -812,7 +840,7 @@ def _swim_bout_algorithm_contract(
             "physical_peak_speed_source": movement_speed_path,
         }
 
-    return {
+    contract: Dict[str, Any] = {
         "schema_id": SWIM_BOUT_ALGORITHM_CONTRACT_SCHEMA_ID,
         "schema_version": SWIM_BOUT_ALGORITHM_CONTRACT_SCHEMA_VERSION,
         "method": "multi_level_speed_bout_detection",
@@ -921,6 +949,25 @@ def _swim_bout_algorithm_contract(
             "dependency_versions": "recorded by stage provenance environment metadata",
         },
     }
+    if method == MEGABOUTS_TRAJECTORY_METHOD:
+        # The speed-method contracts above are stored byte for byte as before;
+        # only a Megabouts run restates what the levels mean.
+        contract["method"] = "megabouts_trajectory_segmentation_with_speed_level_metrics"
+        contract["detection_scope"] = (
+            "one segmentation of the trajectory; every signal_contracts entry receives "
+            "the same intervals and supplies only its speed metrics"
+        )
+        contract["implementation_symbols"] = {
+            **contract["implementation_symbols"],
+            "megabouts_trajectory_segmentation": (
+                "fisheye.analysis.megabouts_bout_segmentation.segment_track"
+            ),
+        }
+        contract["dependency_primitives"] = {
+            **contract["dependency_primitives"],
+            "megabouts": "version and commit recorded in megabouts_execution",
+        }
+    return contract
 
 
 def _sum_valid_path_distance(
@@ -2709,6 +2756,10 @@ def _load_track_kinematics_track_speeds(
         ],
         'positions_mm': track.positions_mm,
         'positions_px': track.positions_px,
+        'megabouts_heading_sources': {
+            'heading_radians': track.heading_radians,
+            'smoothed_heading_radians': track.smoothed_heading_radians,
+        },
     }
 
     return speeds, metadata
@@ -3001,6 +3052,10 @@ def detect_and_save_bouts(
     frame_axis_storage: str = FRAME_AXIS_STORAGE_DEFAULT,
     command: Optional[str] = None,
     output_zarr_path: Optional[Path] = None,
+    bout_segmentation_recipe_id: Optional[str] = None,
+    megabouts_heading_source: str = DEFAULT_MEGABOUTS_HEADING_SOURCE,
+    megabouts_repo: Optional[Path] = None,
+    megabouts_runtime: Optional[Any] = None,
 ) -> str:
     """
     Detect bouts from source and derived speed levels and save hierarchically.
@@ -3065,6 +3120,14 @@ def detect_and_save_bouts(
             frame axis. ``embedded`` additionally writes a portable fallback.
             Hierarchical-v1 output retains its historical embedded axis.
         command: Optional command string to record in stage provenance.
+        bout_segmentation_recipe_id: Registered recipe for the
+            ``megabouts_trajectory`` method (default: the Megabouts trajectory
+            recipe).  The speed-based methods take their values from their own
+            arguments and refuse this one.
+        megabouts_heading_source: Track heading array fed to Megabouts.
+        megabouts_repo: Optional Megabouts checkout; ``MEGABOUTS_REPO`` and an
+            installed package are also accepted.
+        megabouts_runtime: Already loaded Megabouts classes (tests).
 
     Returns:
         The run name used (either provided or auto-generated)
@@ -3075,6 +3138,46 @@ def detect_and_save_bouts(
         min_gap_frames=min_gap_frames,
         gap_merge_policy=gap_merge_policy,
     )
+    megabouts_recipe: Optional[MegaboutsTrajectoryBoutRecipe] = None
+    if method == MEGABOUTS_TRAJECTORY_METHOD:
+        supplied_gap = [
+            name
+            for name, value in (
+                ("min_gap_duration_s", min_gap_duration_s),
+                ("min_gap_frames", min_gap_frames),
+                ("gap_merge_policy", gap_merge_policy),
+            )
+            if value is not None
+        ]
+        if supplied_gap:
+            raise ValueError(
+                "megabouts_trajectory never merges bouts across gaps; remove "
+                + ", ".join(supplied_gap)
+                + "."
+            )
+        resolved_recipe = registered_bout_segmentation_recipe(
+            MEGABOUTS_TRAJECTORY_RECIPE_ID
+            if bout_segmentation_recipe_id is None
+            else bout_segmentation_recipe_id
+        )
+        if not isinstance(resolved_recipe, MegaboutsTrajectoryBoutRecipe):
+            raise ValueError(
+                f"Recipe {resolved_recipe.recipe_id!r} is not a Megabouts trajectory "
+                "recipe and cannot be used with method 'megabouts_trajectory'."
+            )
+        megabouts_recipe = resolved_recipe
+        if megabouts_heading_source not in MEGABOUTS_HEADING_SOURCES:
+            raise ValueError(
+                f"Unsupported megabouts_heading_source {megabouts_heading_source!r}; "
+                "expected one of: " + ", ".join(MEGABOUTS_HEADING_SOURCES)
+            )
+        if layout != SWIM_BOUT_LAYOUT_COMPACT_V2:
+            raise ValueError("megabouts_trajectory writes the compact_v2 layout only.")
+    elif bout_segmentation_recipe_id is not None:
+        raise ValueError(
+            "bout_segmentation_recipe_id applies to method 'megabouts_trajectory' "
+            f"only, got method {method!r}."
+        )
     # The recorded gap-merge defaults are unchanged for callers that do not
     # supply them, including peak_event runs, which record them as inactive.
     if min_gap_duration_s is None:
@@ -3112,7 +3215,7 @@ def detect_and_save_bouts(
     if shape_split_policy not in SHAPE_SPLIT_POLICIES:
         expected = ", ".join(SHAPE_SPLIT_POLICIES)
         raise ValueError(f"Unsupported shape_split_policy {shape_split_policy!r}; expected one of: {expected}")
-    gap_merge_policy_active = method != "peak_event"
+    gap_merge_policy_active = method not in {"peak_event", MEGABOUTS_TRAJECTORY_METHOD}
 
     print(f"\n{'='*60}")
     print(f"MULTI-LEVEL SWIM BOUT DETECTION")
@@ -3145,6 +3248,9 @@ def detect_and_save_bouts(
         print(f"Peak-event boundary mode: {peak_event_boundary_mode}")
         print(f"Peak-event width relative height: {peak_width_rel_height}")
         print(f"Shape split policy: {shape_split_policy}")
+    elif megabouts_recipe is not None:
+        print(f"Bout segmentation recipe: {megabouts_recipe.recipe_id}")
+        print(f"Megabouts heading source: {megabouts_heading_source}")
     print(f"Default level: {default_level_key}")
     print()
 
@@ -3223,6 +3329,46 @@ def detect_and_save_bouts(
     else:
         print("  Gap merge: not used by peak_event")
     print()
+
+    megabouts_segments = None
+    megabouts_source: Optional[Dict[str, Any]] = None
+    if megabouts_recipe is not None:
+        heading_values = dict(metadata.get('megabouts_heading_sources') or {}).get(
+            megabouts_heading_source
+        )
+        if heading_values is None or metadata.get('positions_mm') is None:
+            raise ValueError(
+                "megabouts_trajectory needs track positions_mm and the heading array "
+                f"{megabouts_heading_source!r}; track-motion run "
+                f"{metadata['track_kinematics_run']!r} (scope "
+                f"{metadata['track_kinematics_scope']!r}) does not provide them."
+            )
+        if megabouts_runtime is None:
+            megabouts_runtime = load_megabouts_segmentation_runtime(megabouts_repo)
+        phase_started_at = perf_counter()
+        megabouts_segments = segment_track(
+            frames,
+            metadata['positions_mm'],
+            heading_values,
+            speeds.get('sample_valid'),
+            fps=fps,
+            recipe=megabouts_recipe,
+            runtime=megabouts_runtime,
+        )
+        _finish_timed_phase(
+            phase_durations_s,
+            "megabouts_trajectory_segmentation",
+            phase_started_at,
+        )
+        megabouts_source = megabouts_source_record(
+            heading_source=megabouts_heading_source,
+            source_track_path=str(metadata['source_track_path']),
+            source_array_paths=metadata.get('source_array_paths'),
+        )
+        print(
+            f"  Megabouts segments: {megabouts_segments.summary['n_megabouts_segments']} "
+            f"({megabouts_segments.n_segments} with track rows)"
+        )
 
     # Detect bouts for each speed level
     speed_levels = list(SPEED_LEVELS)
@@ -3306,9 +3452,25 @@ def detect_and_save_bouts(
                 min_bout_duration_s=min_bout_duration_s,
                 **metric_inputs,
             )
+        elif megabouts_segments is not None:
+            # The same Megabouts intervals for every level; the level supplies
+            # its speed metrics only.  There are no speed peak events.
+            bouts = _build_bout_array(
+                speed,
+                frames,
+                fps,
+                megabouts_segments.starts,
+                megabouts_segments.ends_exclusive,
+                megabouts_segments.starts,
+                megabouts_segments.ends_exclusive,
+                **metric_inputs,
+            )
+            peak_events = _empty_peak_events()
         else:
             raise ValueError(
-                f"Unknown detection method: {method}. Must be 'threshold', 'peak', or 'peak_event'."
+                f"Unknown detection method: {method}. Must be one of: "
+                + ", ".join(DETECTION_METHODS)
+                + "."
             )
 
         bout_results[level] = bouts
@@ -3436,6 +3598,17 @@ def detect_and_save_bouts(
         run_group.attrs['peak_width_rel_height'] = float(peak_width_rel_height)
         run_group.attrs['peak_event_boundary_mode'] = peak_event_boundary_mode
         run_group.attrs['shape_split_policy'] = shape_split_policy
+    elif megabouts_segments is not None:
+        run_group.attrs.update(
+            _json_safe_attrs(
+                megabouts_run_attrs(
+                    megabouts_recipe,
+                    megabouts_runtime,
+                    megabouts_segments,
+                    source=megabouts_source,
+                )
+            )
+        )
 
     run_group.attrs['source_track_kinematics_run'] = metadata['track_kinematics_run']
     run_group.attrs['source_track_kinematics_scope'] = metadata[
@@ -3550,6 +3723,14 @@ def detect_and_save_bouts(
             'track_kinematics_publication_profile_id'
         ],
     })
+    if megabouts_segments is not None:
+        parameters = _json_safe_attr_value({
+            **parameters,
+            'bout_segmentation_recipe_id': megabouts_recipe.recipe_id,
+            'bout_segmentation_recipe_sha256': megabouts_recipe.digest,
+            'megabouts_heading_source': megabouts_heading_source,
+            'megabouts_resolved_frames': megabouts_segments.summary['resolved_frames'],
+        })
     run_group.attrs['parameters'] = parameters
     run_group.attrs['source_refs'] = _json_safe_attr_value({
         'source_track_kinematics_path': source_track_path,
@@ -3580,6 +3761,13 @@ def detect_and_save_bouts(
             exponential_source_level=exponential_source_key,
             exponential_tau_s=float(exponential_tau_s),
             source_array_paths=metadata.get('source_array_paths'),
+            megabouts_active_detection=(
+                None
+                if megabouts_segments is None
+                else megabouts_active_detection_contract(
+                    megabouts_recipe, source=megabouts_source
+                )
+            ),
         )
     )
     algorithm_contract_sha256 = _sha256_json(algorithm_contract)
@@ -3800,6 +3988,8 @@ def detect_and_save_bouts(
             frame_axis_contract=frame_axis_contract,
             source_array_paths=metadata.get('source_array_paths'),
         )
+        if megabouts_segments is not None:
+            write_megabouts_arrays(run_group, megabouts_segments)
         for level in speed_levels:
             payload = level_payloads[level]
             print(f"  Saved {level}: {len(payload['bouts'])} bouts, {len(payload['intervals'])} intervals")
@@ -4248,12 +4438,39 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--method',
         type=str,
-        choices=['threshold', 'peak', 'peak_event'],
+        choices=list(DETECTION_METHODS),
         default=DEFAULT_DETECTION_METHOD,
         help=(
-            'Detection method: "threshold", "peak", or "peak_event" '
-            f'(default: {DEFAULT_DETECTION_METHOD})'
+            'Detection method: "threshold", "peak", "peak_event" or '
+            f'"{MEGABOUTS_TRAJECTORY_METHOD}" (default: {DEFAULT_DETECTION_METHOD})'
         ),
+    )
+    parser.add_argument(
+        '--bout-segmentation-recipe-id',
+        type=str,
+        default=None,
+        help=(
+            f'Registered recipe for --method {MEGABOUTS_TRAJECTORY_METHOD}: '
+            + ', '.join(
+                recipe_id
+                for recipe_id, recipe in REGISTERED_BOUT_SEGMENTATION_RECIPES.items()
+                if isinstance(recipe, MegaboutsTrajectoryBoutRecipe)
+            )
+            + f' (default: {MEGABOUTS_TRAJECTORY_RECIPE_ID})'
+        ),
+    )
+    parser.add_argument(
+        '--megabouts-heading-source',
+        type=str,
+        choices=list(MEGABOUTS_HEADING_SOURCES),
+        default=DEFAULT_MEGABOUTS_HEADING_SOURCE,
+        help='Track heading array fed to Megabouts (radians).',
+    )
+    parser.add_argument(
+        '--megabouts-repo',
+        type=Path,
+        default=None,
+        help='Optional Megabouts checkout to import from. Also supports MEGABOUTS_REPO.',
     )
 
     # Threshold method parameters
@@ -4483,6 +4700,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         layout=args.layout,
         frame_axis_storage=args.frame_axis_storage,
         command=" ".join(sys.argv),
+        bout_segmentation_recipe_id=args.bout_segmentation_recipe_id,
+        megabouts_heading_source=args.megabouts_heading_source,
+        megabouts_repo=args.megabouts_repo,
     )
 
     return 0
