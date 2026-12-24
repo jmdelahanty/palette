@@ -15,6 +15,15 @@ NATIVE_COORDINATE_SYSTEM = "native_training_roi_xy"
 # keypoint run is read. Bindings written before this choice existed carry no
 # ``head_source`` key and are keypoint-sourced; keypoint-sourced bindings still
 # omit the key, so their bytes and digests are unchanged.
+# What a version's rows must satisfy to be training rows (the
+# ``training_row_policy`` attr, bound by ``initial_contract_digest``). The
+# 15-point layout lets a person mark a point not visible, so its rows need
+# every point either placed inside the crop or marked; every other layout
+# needs every point placed.
+TRAINING_ROW_POLICY = "all_points_finite_inside_crop_and_usable"
+NOT_VISIBLE_TRAINING_ROW_POLICY = (
+    "all_points_finite_inside_crop_or_marked_not_visible_and_usable"
+)
 NATIVE_HEAD_SOURCE_KEYPOINTS = "keypoints"
 NATIVE_HEAD_SOURCE_MASKS = "masks"
 NATIVE_HEAD_SOURCES = (NATIVE_HEAD_SOURCE_KEYPOINTS, NATIVE_HEAD_SOURCE_MASKS)

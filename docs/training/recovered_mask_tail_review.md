@@ -56,6 +56,17 @@ guessed. The marked point is NaN with origin 6; the row can still be a usable
 training row, and every placed point must still be inside the crop. 18- and
 19-point runs did not declare the code and keep refusing the mark.
 
+A crop-only run takes the mark only when its `training_row_policy` is the
+not-visible one above, its codebook declares the code, and both are what its
+`initial_contract_sha256` binds (the digest covers both attributes). The row
+policy ties the mark to the layout: an 18- or 19-point run declares that every
+point of a training row is finite, so it refuses even if its codebook and
+digest were rewritten. The limit of this check: the digest is stored on the
+run beside the attributes it binds, so a run whose codebook, row policy and
+digest were all rewritten by hand is accepted, and its saved rows then agree
+with the policy it declares. Only something outside the run's own attributes
+could tell it from a real one, and nothing checks that today.
+
 Not built for this layout: mask-Apply tail successors (below). Applying a
 body or swim-bladder mask edit therefore never rewrites a 15-point version: no
 successor is published and no point, origin or `usable_keypoints` value of the
@@ -123,9 +134,10 @@ in `keypoint_origin_codes`. Codes are append-only and never renumbered.
 outside the crop): the point is NaN, and it is a label, not a gap. The editor
 offers the mark (key V) only on runs that carry both origin arrays and already
 declare the code, and no run's codebook is extended when the mark is first
-used. A crop-only (recovered or native) run binds its codebook into its
-contract digest, so it takes the mark only if it declared the code when it was
-created: 15-point `head_tail11_v1` runs do, 18- and 19-point runs never do.
+used. A crop-only (recovered or native) run binds its codebook and its
+`training_row_policy` into its contract digest, so it takes the mark only if
+it was created with the code and the not-visible row policy: 15-point
+`head_tail11_v1` runs are, 18- and 19-point runs never are.
 
 Surviving source paths, run attrs, source ROI/detection identifiers, supervision
 codes, array digests, producing-code/environment provenance, and row joins are

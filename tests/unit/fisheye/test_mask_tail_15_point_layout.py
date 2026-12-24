@@ -22,6 +22,7 @@ import zarr
 from fisheye.labeling.assignment_store import LabelingStore
 from fisheye.labeling.web_keypoint_checkpoint_apply import apply_keypoint_checkpoints
 from fisheye.labeling.web_keypoint_checkpoints import (
+    _validate_points,
     keypoint_checkpoint_state,
     stage_keypoint_checkpoint,
 )
@@ -36,9 +37,13 @@ from fisheye.labeling.web_runtimes import (
 )
 from fisheye.registry.db import Registry
 from fisheye.registry.keypoint_quality_skeleton import query_keypoint_quality_by_skeleton
+from fisheye.shared.detect_reason_codec import read_reason_labels
 from fisheye.shared.keypoint_origin import KEYPOINT_ORIGIN_CODES
 from fisheye.shared.pose_schema import schema_from_package
-from fisheye.shared.recovered_training_review_contract import initial_contract_digest
+from fisheye.shared.recovered_training_review_contract import (
+    TRAINING_ROW_POLICY,
+    initial_contract_digest,
+)
 from fisheye.training import native_mask_tail_review as native
 from fisheye.training.mask_derivation_currency import (
     CURRENT,
@@ -51,6 +56,7 @@ from fisheye.training.mask_tail_keypoints import (
     CONTINUOUS_RECIPE_IDS,
     HEAD_ANCHORED_RECIPE_ID,
     LEGACY_RECIPE,
+    LEGACY_SCHEMA_NAME,
     NO_FINS_RECIPE_ID,
     NO_FINS_SCHEMA_NAME,
     RECIPE,
@@ -73,6 +79,7 @@ from fisheye.training.recovered_mask_review_payload import (
 )
 from fisheye.training.reviewed_keypoint_selection import select_reviewed_keypoint_run
 from fisheye.tune import keypoint_review_backend as editor
+from fisheye.tune.recovered_keypoint_review import not_visible_mark_refusal
 from fisheye.utils import list_reviewed_keypoint_training_rows as listing
 from tests.integration.fisheye.test_recover_merged_subject_masks import sources  # noqa: F401
 from tests.unit.fisheye.native_mask_head_fixtures import build_native_store
@@ -408,6 +415,81 @@ def test_recovered_generator_publishes_the_layout(sources, tmp_path):  # noqa: F
     assert resumed["publications"] == []
 
 
+def _recovered_payload(root, version, **kwargs):
+    """The recovered unit fixture: two rows, row 1 with a fragmented body mask."""
+    yy, xx = np.mgrid[:128, :128]
+    body = ((xx - 64) / 13) ** 2 + ((yy - 60) / 48) ** 2 <= 1
+    bladder = ((xx - 64) / 7) ** 2 + ((yy - 43) / 9) ** 2 <= 1
+    eyes = (((xx - 58) ** 2 + (yy - 26) ** 2) <= 9) | (((xx - 70) ** 2 + (yy - 26) ** 2) <= 9)
+    masks = np.repeat(np.stack([body, eyes, bladder])[None], 2, axis=0).astype(np.uint8)
+    masks[1, 0, 1, 1] = 1
+    arrays = {
+        "roi_images": np.repeat((body * 100).astype(np.uint8)[None], 2, axis=0),
+        "masks_roi": masks,
+        "head_keypoints_roi": np.array([[[64, 43], [58, 26], [70, 26]]] * 2, np.float32),
+        "frame_indices": np.array([15, 31]),
+        "source_merged_row": np.array([200, 300]),
+        "source_pose_local_row": np.array([3, 5]),
+        "source_bbox_norm_coords": np.zeros((2, 4)),
+        "detection_source": np.array([0, 0], np.int8),
+        "target_valid_channels": np.ones((2, 3), bool),
+    }
+    binding = {
+        "mask_run": "original",
+        "recording_id": "rec",
+        "mask_run_attrs": {"label_schema_id": "subject_v1_union"},
+    }
+    return build_review_payload(
+        root, arrays, ("subject_body", "eyes_union", "swim_bladder"), binding,
+        version=version, **kwargs,
+    )
+
+
+@pytest.fixture
+def recovered_layouts(tmp_path):
+    """One recovered store holding an 18-, a 19- and a 15-point version."""
+
+    path = tmp_path / "recovered.zarr"
+    root = zarr.open_group(str(path), mode="w", use_consolidated=False)
+    root.attrs.update(
+        {
+            "zarr_purpose": "training",
+            "stage_selector_eligible": False,
+            "schema_id": "palette.training.merged_pose_detect_recovery_source.v1",
+        }
+    )
+    results = {
+        15: _recovered_payload(
+            root, "r15", pose_schema=NO_FINS_SCHEMA_NAME,
+            point_convention=CONTINUOUS_PIXEL_EDGE_POINTS,
+        ),
+        19: _recovered_payload(root, "r19", point_convention=CONTINUOUS_PIXEL_EDGE_POINTS),
+        18: _recovered_payload(root, "r18", pose_schema=LEGACY_SCHEMA_NAME),
+    }
+    return path, results
+
+
+def test_recovered_rows_ask_for_fins_only_in_the_layouts_that_have_them(recovered_layouts):
+    """The queued reason of a recovered row: review for 15 points, fins for 18 and 19."""
+
+    path, results = recovered_layouts
+    root = _root(path)
+    for count, tag, other in (
+        (15, "needs_manual_review", "needs_manual_fins"),
+        (19, "needs_manual_fins", "needs_manual_review"),
+        (18, "needs_manual_fins", "needs_manual_review"),
+    ):
+        assert results[count]["keypoint_count"] == count
+        for key in ("seed", "pose_edit"):
+            reasons = [str(value) for value in read_reason_labels(root[results[count]["paths"][key]])]
+            # Row 0 derives; row 1's fragmented body fails the tail.
+            assert reasons[0] == tag, (count, key)
+            failed = reasons[1].split("|")
+            assert failed[0] == "tail_derivation_failed:fragmented_subject_body_mask"
+            assert failed[1] == tag, (count, key)
+            assert not any(other in reason.split("|") for reason in reasons)
+
+
 def test_payload_builder_refuses_the_layout_in_the_raster_default(tmp_path):
     root = zarr.open_group(str(tmp_path / "t.zarr"), mode="w", use_consolidated=False)
     with pytest.raises(ValueError, match="no raster_index variant"):
@@ -587,6 +669,127 @@ def test_19_point_run_still_refuses_the_mark(reviewable):
     assert dict(session.refined.attrs["keypoint_origin_codes"]) == codes_before == {
         "missing": 0, "mask_derived": 2, "manual": 3,
     }
+
+
+CROP_ONLY_REFUSAL = "crop-only runs cannot record a not-visible point"
+
+
+def _rewrite_contract(path, run, **attrs):
+    """Change contract attrs of ``run`` and rewrite its stored digest to match."""
+    group = _root(path, "a")[f"refined_keypoints_runs/{run}"]
+    group.attrs.update(attrs)
+    group.attrs["initial_contract_sha256"] = initial_contract_digest(group)
+
+
+def _mark_refusal(path, run):
+    """The session's answer to a mark on row 0's tail tip, and what was stored."""
+    session = editor.resolve_review_session(str(path), refined_run=run, include_all=True)
+    payload = editor.load_roi_payload(session, position=0)
+    points = np.asarray(session.kp_roi_arr[0], dtype=np.float64).copy()
+    points[~np.isfinite(points).all(axis=1)] = [64.5, 40.5]
+    before = _run_arrays(path, f"refined_keypoints_runs/{run}")
+    with pytest.raises(ValueError) as caught:
+        editor.save_roi_correction(session, position=0, points=points, not_visible=[13])
+    _assert_run_unchanged(path, f"refined_keypoints_runs/{run}", before)
+    return payload, str(caught.value)
+
+
+def test_19_point_run_with_codebook_and_digest_rewritten_refuses_the_mark(reviewable):
+    """The digest is stored beside the data, so it cannot be the only thing trusted."""
+
+    path, _result, _full, _store, _runtimes = reviewable
+    run = "head_tail11_fins_edit_p19"
+    stored = _root(path)[f"refined_keypoints_runs/{run}"]
+    _rewrite_contract(
+        path, run,
+        keypoint_origin_codes={**stored.attrs["keypoint_origin_codes"], "manual_not_visible": 6},
+    )
+    stored = _root(path)[f"refined_keypoints_runs/{run}"]
+    # The forged run is internally consistent: it opens as a valid crop-only review.
+    assert initial_contract_digest(stored) == stored.attrs["initial_contract_sha256"]
+    assert stored.attrs["keypoint_origin_codes"]["manual_not_visible"] == 6
+    assert stored.attrs["training_row_policy"] == TRAINING_ROW_POLICY
+    assert not_visible_mark_refusal(stored, recovered_roi_only=True) == CROP_ONLY_REFUSAL
+    payload, message = _mark_refusal(path, run)
+    assert payload["not_visible_supported"] is False
+    assert message == f"Cannot mark a point not visible: {CROP_ONLY_REFUSAL}."
+    stored = _root(path)[f"refined_keypoints_runs/{run}"]
+    assert not np.asarray(stored["usable_keypoints"][:]).any()
+    assert not np.asarray(stored["training_eligible"][:]).any()
+
+
+def test_the_mark_follows_the_row_policy_the_run_was_created_with(reviewable):
+    path, _result, _full, _store, _runtimes = reviewable
+    run = "head_tail11_edit_p15"
+    stored = _root(path)[f"refined_keypoints_runs/{run}"]
+    assert stored.attrs["training_row_policy"] == NOT_VISIBLE_TRAINING_ROW_POLICY
+    assert not_visible_mark_refusal(stored, recovered_roi_only=True) is None
+    session = editor.resolve_review_session(str(path), refined_run=run, include_all=True)
+    assert editor.load_roi_payload(session, position=0)["not_visible_supported"] is True
+    # The same run declared under the every-point-finite policy does not take it.
+    _rewrite_contract(path, run, training_row_policy=TRAINING_ROW_POLICY)
+    stored = _root(path)[f"refined_keypoints_runs/{run}"]
+    assert stored.attrs["keypoint_origin_codes"]["manual_not_visible"] == 6
+    assert not_visible_mark_refusal(stored, recovered_roi_only=True) == CROP_ONLY_REFUSAL
+    payload, message = _mark_refusal(path, run)
+    assert payload["not_visible_supported"] is False
+    assert message == f"Cannot mark a point not visible: {CROP_ONLY_REFUSAL}."
+
+
+def test_refusal_text_is_the_same_for_18_and_19_point_runs(recovered_layouts, reviewable):
+    path, results = recovered_layouts
+    native_path = reviewable[0]
+    cases = [
+        (path, results[18]["paths"]["pose_edit"].split("/")[1]),
+        (path, results[19]["paths"]["pose_edit"].split("/")[1]),
+        (native_path, "head_tail11_fins_edit_p19"),
+    ]
+    for archive, run in cases:
+        stored = _root(archive)[f"refined_keypoints_runs/{run}"]
+        assert stored.attrs["training_row_policy"] == "all_points_finite_inside_crop_and_usable"
+        assert "manual_not_visible" not in stored.attrs["keypoint_origin_codes"]
+        assert not_visible_mark_refusal(stored, recovered_roi_only=True) == CROP_ONLY_REFUSAL
+        payload, message = _mark_refusal(archive, run)
+        assert payload["not_visible_supported"] is False
+        assert message == "Cannot mark a point not visible: crop-only runs cannot record a not-visible point."
+    # The recovered 15-point version of the same store takes the mark.
+    run15 = results[15]["paths"]["pose_edit"].split("/")[1]
+    assert not_visible_mark_refusal(_root(path)[f"refined_keypoints_runs/{run15}"], recovered_roi_only=True) is None
+    session = editor.resolve_review_session(str(path), refined_run=run15, include_all=True)
+    points = np.asarray(session.kp_roi_arr[0], dtype=np.float64)
+    editor.save_roi_correction(session, position=0, points=points, not_visible=[13])
+    assert int(session.refined["keypoint_origin"][0, 13]) == NOT_VISIBLE
+
+
+def test_web_validation_checks_placed_points_against_the_crop(reviewable):
+    """The checkpoint validator itself, before any backend save, on crop-only runs."""
+
+    _path, _result, _full, _store, runtimes = reviewable
+    session = runtimes["p15"].review_session
+    assert session.recovered_roi_only
+    points = np.asarray(session.kp_roi_arr[0], dtype=np.float64)
+    np.testing.assert_array_equal(_validate_points(session, points.tolist()), points)
+    for bad in ([64.5, 128.0], [128.0, 64.5], [-0.5, 64.5], [64.5, -0.5]):
+        outside = points.copy()
+        outside[13] = bad
+        with pytest.raises(ValueError, match="Every training keypoint must be visible inside the crop"):
+            _validate_points(session, outside.tolist())
+        # Marked not visible, the same point has no position to check.
+        values = _validate_points(session, outside.tolist(), (13,))
+        assert np.isnan(values[13]).all()
+        np.testing.assert_array_equal(np.delete(values, 13, axis=0), np.delete(points, 13, axis=0))
+        # Another placed point outside the crop is still refused beside a mark.
+        outside[12] = bad
+        with pytest.raises(ValueError, match="Every training keypoint must be visible inside the crop"):
+            _validate_points(session, outside.tolist(), (13,))
+    # A 19-point crop-only run: every point is placed, and checked.
+    session19 = runtimes["p19"].review_session
+    points19 = np.asarray(session19.kp_roi_arr[0], dtype=np.float64).copy()
+    points19[14:18] = [[74.5, 43.5], [80.5, 46.5], [54.5, 43.5], [48.5, 46.5]]
+    np.testing.assert_array_equal(_validate_points(session19, points19.tolist()), points19)
+    points19[16] = [128.0, 46.5]
+    with pytest.raises(ValueError, match="Every training keypoint must be visible inside the crop"):
+        _validate_points(session19, points19.tolist())
 
 
 def test_a_codebook_changed_after_creation_does_not_enable_the_mark(reviewable):

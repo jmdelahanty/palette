@@ -23,6 +23,7 @@ from fisheye.shared.recovered_training_review_contract import (
     REVIEW_SCHEMA,
     NATIVE_REVIEW_SCHEMA,
     NATIVE_COORDINATE_SYSTEM,
+    NOT_VISIBLE_TRAINING_ROW_POLICY,
     initial_contract_digest,
     review_run_crop_binding_matches,
 )
@@ -132,16 +133,30 @@ def not_visible_mark_refusal(refined, *, recovered_roi_only):
     The mark needs both origin arrays and a run that already declares
     ``manual_not_visible`` in ``keypoint_origin_codes``. The codebook is never
     extended on first use. Crop-only (recovered and native) runs bind it into
-    their contract digest, so a crop-only run takes the mark only when the
-    codebook it was created with declares the code: the declaration must be
-    the one its ``initial_contract_sha256`` binds. The 15-point mask-tail
-    layout (``head_tail11_v1``) is created that way; the 18- and 19-point
-    layouts are not and always refuse.
+    their contract digest, so a crop-only run takes the mark only when all
+    three hold:
+
+    - its ``training_row_policy`` is the not-visible one. Only the 15-point
+      mask-tail layout (``head_tail11_v1``) is created with it; the 18- and
+      19-point layouts declare that every point of a training row is finite,
+      and always refuse;
+    - its codebook declares the code;
+    - both are what its ``initial_contract_sha256`` binds (the digest covers
+      ``training_row_policy`` and ``keypoint_origin_codes``), so neither was
+      changed on its own after the run was created.
+
+    Limit: the digest is stored on the run, beside the attributes it binds.
+    Someone who rewrites the codebook, the row policy and the digest together
+    produces a run that every attribute here describes as created for the
+    mark, and it is accepted; its saved rows then agree with the row policy it
+    declares. Nothing in the run's own attributes can tell that from a real
+    one, and this check reads nothing else.
     """
     codes = refined.attrs.get("keypoint_origin_codes")
     declared = codes.get(MANUAL_NOT_VISIBLE) if isinstance(codes, Mapping) else None
     if recovered_roi_only and (
-        declared != MANUAL_NOT_VISIBLE_CODE
+        refined.attrs.get("training_row_policy") != NOT_VISIBLE_TRAINING_ROW_POLICY
+        or declared != MANUAL_NOT_VISIBLE_CODE
         or initial_contract_digest(refined) != refined.attrs.get("initial_contract_sha256")
     ):
         return "crop-only runs cannot record a not-visible point"

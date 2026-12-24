@@ -19,6 +19,8 @@ from fisheye.shared.recovered_training_review_contract import (
     NATIVE_HEAD_SOURCE_MASKS,
     NATIVE_REVIEW_SCHEMA,
     NATIVE_COORDINATE_SYSTEM,
+    NOT_VISIBLE_TRAINING_ROW_POLICY,
+    TRAINING_ROW_POLICY,
     initial_contract_digest,
     native_head_source,
 )
@@ -67,15 +69,6 @@ from fisheye.tune.keypoint_failure_review import (
     _resolve_review_geometry_defaults,
 )
 from fisheye.utils.extend_keypoint_skeleton import _schema_to_attr_payload
-
-
-# What a version's rows must satisfy to be training rows. The 15-point layout
-# lets a person mark a point not visible, so its rows need every point either
-# placed inside the crop or marked.
-TRAINING_ROW_POLICY = "all_points_finite_inside_crop_and_usable"
-NOT_VISIBLE_TRAINING_ROW_POLICY = (
-    "all_points_finite_inside_crop_or_marked_not_visible_and_usable"
-)
 
 
 def run_paths(version, *, native=False, reference_crop=False, pose_schema=SCHEMA_NAME):
