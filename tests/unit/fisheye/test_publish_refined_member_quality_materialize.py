@@ -14,18 +14,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
+import zarr
 
 from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+from fisheye.shared import atomic_run_publisher as publisher
+from fisheye.shared.zarr.subject_mask_bundle_publication import (
+    resolve_active_subject_mask_bundle_from_root,
+    validate_subject_mask_bundle_admission,
+)
+from tests.unit.fisheye import test_publish_refined_member_quality_import as import_tests
 from tests.unit.fisheye import test_subject_mask_quality_raw_binding as rb
 from tests.unit.fisheye.test_publish_refined_member_quality_import import (
     CLEAN_COMMIT,
     CONN_ID,
     _pin_identity,
 )
+
+# The import tests' activated-bundle recording (selectors, bundle quality
+# member, root subject_mask_authority envelope), reused as fixtures.
+bundle_template = import_tests.bundle_template
+bundle = import_tests.bundle
 
 FAMILY = "subject_mask_quality_runs"
 RUN = "quality_conn_materialize"
@@ -333,3 +347,788 @@ def test_pin_import_dry_run_and_refusal_reports(
     )
     assert driver.main(_import_argv(plain, "--apply")) == 2
     assert json.loads(capsys.readouterr().err) == {**refused}
+
+
+# --- materialize ----------------------------------------------------------------
+
+DEFAULT_ID = "subject_v1_lr_observation_local"
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """Every file and directory below ``root`` with its content digest."""
+
+    if not root.exists():
+        return {}
+    result: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        result[relative + ("/" if path.is_dir() else "")] = (
+            "dir" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+    return result
+
+
+def _document(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text("utf-8"))
+
+
+def _materialize_argv(
+    case: dict[str, Any], *extra: str, output_run: str = RUN, recipe: str = CONN_ID
+) -> list[str]:
+    return [
+        "materialize",
+        "--analysis-zarr",
+        str(case["recording"]),
+        "--refined-run",
+        case["refined_run"],
+        "--quality-recipe",
+        recipe,
+        "--output-run",
+        output_run,
+        "--staging-root",
+        str(case["staging"]),
+        "--scratch-root",
+        str(case["scratch"]),
+        "--source-compute-block-bytes",
+        str(case.get("block", SMALL_BLOCK)),
+        "--json",
+        *extra,
+    ]
+
+
+def _run(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
+    code = driver.main(argv)
+    captured = capsys.readouterr()
+    out = json.loads(captured.out) if captured.out.strip() else None
+    err = json.loads(captured.err) if captured.err.strip() else None
+    return code, out, err
+
+
+def _valid_in_both_views(case: dict[str, Any], run: str = RUN) -> None:
+    recording = case["recording"]
+    _member, manifest, _dims, _components = driver._open_refined_member(  # noqa: SLF001
+        recording, case["refined_run"]
+    )
+    for consolidated in (False, True):
+        driver._require_valid_quality_run(  # noqa: SLF001
+            recording,
+            run,
+            refined_name=case["refined_run"],
+            source_manifest=manifest,
+            quality_recipe=CONN_ID,
+            quality_recipe_version=None,
+            use_consolidated=consolidated,
+        )
+
+
+def _assert_failure(
+    err: dict[str, Any] | None, *, status: str, step: str, state: str
+) -> dict[str, Any]:
+    assert err is not None
+    assert err["schema_id"] == driver.REPORT_SCHEMA_ID
+    assert (err["command"], err["status"]) == ("materialize", status)
+    assert err["failed_step"] == step
+    assert err["recording_state"] == state
+    assert isinstance(err["error"], str) and err["error"]
+    return err
+
+
+def test_read_only_form_creates_nothing(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    plain["staging"].mkdir()
+    root_before = (plain["recording"] / "zarr.json").read_bytes()
+    recording_before = _tree(plain["recording"])
+    siblings_before = sorted(p.name for p in plain["recording"].parent.iterdir())
+    staging_before = _tree(plain["staging"])
+
+    code, report, err = _run(_materialize_argv(plain), capsys)
+
+    assert code == 0 and err is None and report is not None
+    assert (plain["recording"] / "zarr.json").read_bytes() == root_before
+    assert _tree(plain["recording"]) == recording_before
+    assert sorted(p.name for p in plain["recording"].parent.iterdir()) == siblings_before
+    assert _tree(plain["staging"]) == staging_before == {}
+    assert (report["command"], report["status"]) == ("materialize", "planned")
+    assert report["mutates_recording"] is False
+    assert report["staging_store"] == str((plain["staging"] / f"{RUN}.zarr").resolve())
+    assert report["target_run_path"] == str(plain["recording"] / FAMILY / RUN)
+    assert report["run_path"] == f"{FAMILY}/{RUN}"
+    assert report["apply_steps"] == list(driver.MATERIALIZE_STEPS)
+    assert report["selectors_touched"] == [] and report["registry_touched"] is False
+    assert report["admission_receipt"] is None
+    # The plan block is the plan verb's own report over the staging root.
+    assert report["plan"]["destination"]["output_root"] == str(
+        plain["staging"].resolve()
+    )
+
+
+def _two_step_product(case: dict[str, Any]) -> dict[str, Any]:
+    """The same run made by hand: ``apply`` then ``import --apply``."""
+
+    applied = driver.apply_refined_member_quality(
+        analysis_zarr=case["recording"],
+        refined_run=case["refined_run"],
+        quality_recipe=CONN_ID,
+        quality_recipe_version=None,
+        output_run=RUN,
+        output_root=case["staging"],
+        scratch_root=case["scratch"],
+        compute_workers=1,
+        source_compute_block_bytes=case.get("block", SMALL_BLOCK),
+    )
+    imported = driver.import_refined_member_quality(
+        analysis_zarr=case["recording"],
+        refined_run=case["refined_run"],
+        output_run=RUN,
+        output_root=case["staging"],
+    )
+    return {"applied": applied, "imported": imported}
+
+
+def _run_files(recording: Path) -> dict[str, str]:
+    """The imported run's files, except the run group's own ``zarr.json``."""
+
+    tree = _tree(recording / FAMILY / RUN)
+    return {name: digest for name, digest in tree.items() if name != "zarr.json"}
+
+
+def _run_attrs(recording: Path) -> dict[str, Any]:
+    return _document(recording / FAMILY / RUN / "zarr.json")["attributes"]
+
+
+def test_materialize_equals_the_two_step_product(
+    plain: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Both products are made at the same paths, one after the other, from
+    # the same pristine inputs, so recorded paths cannot differ.
+    pristine = tmp_path / "pristine"
+    shutil.copytree(plain["base"], pristine, symlinks=True)
+    two_step = _two_step_product(plain)
+    twin_base = tmp_path / "two_step_result"
+    plain["base"].rename(twin_base)
+    shutil.copytree(pristine, plain["base"], symlinks=True)
+    twin = dict(
+        plain,
+        recording=twin_base / plain["recording"].relative_to(plain["base"]),
+        staging=twin_base / "staging",
+    )
+
+    code, report, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 0 and err is None and report is not None
+
+    # Same arrays, byte for byte (every chunk and array declaration).
+    files = _run_files(plain["recording"])
+    assert files and files == _run_files(twin["recording"])
+    for path in driver.SUBJECT_MASK_QUALITY_SCHEMA_V1.binding_paths:
+        left = zarr.open_group(
+            str(plain["recording"] / FAMILY / RUN), mode="r", use_consolidated=False
+        )[path][...]
+        right = zarr.open_group(
+            str(twin["recording"] / FAMILY / RUN), mode="r", use_consolidated=False
+        )[path][...]
+        np.testing.assert_array_equal(left, right, err_msg=path)
+    imported = two_step["imported"]
+    assert report["recipe"] == imported["recipe"]
+    assert report["source_bindings"] == imported["source_bindings"]
+    assert report["summary"] == imported["summary"]
+    assert report["import"]["standalone_content_sha256"] != ""
+
+    # The manifests differ only in the metadata-declarations digest (and so
+    # the payload digest): it binds the run group's attributes, which carry
+    # the run's start/completion times and its run_provenance.
+    left_manifest = _run_attrs(plain["recording"])["run_manifest"]
+    right_manifest = _run_attrs(twin["recording"])["run_manifest"]
+    differing = _differing_leaves(left_manifest, right_manifest)
+    assert set(differing) <= {
+        "payload.publication.metadata_declarations_digest",
+        "payload_digest",
+    }, differing
+    left_attrs = _run_attrs(plain["recording"])
+    right_attrs = _run_attrs(twin["recording"])
+    attr_differences = sorted(
+        name
+        for name in set(left_attrs) | set(right_attrs)
+        if left_attrs.get(name) != right_attrs.get(name)
+    )
+    # The publication owner is a fresh UUID per import; the run times are
+    # wall-clock; run_provenance differs only as allowed below.
+    assert publisher.ATOMIC_PUBLICATION_OWNER_ATTR in attr_differences
+    assert set(attr_differences) <= {
+        publisher.ATOMIC_PUBLICATION_OWNER_ATTR,
+        "palette_run_completed_at_utc",
+        "palette_run_started_at_utc",
+        "run_manifest",
+        "run_provenance",
+    }, attr_differences
+    # Within run_provenance only the process's imported-module snapshot may
+    # differ (torch is imported by the first product in this process); the
+    # command, parameters, inputs and producing code are equal.
+    assert set(
+        _differing_leaves(left_attrs["run_provenance"], right_attrs["run_provenance"])
+    ) <= {"system.environment.imported_versions.torch"}
+    left_provenance = left_attrs["run_provenance"]
+    right_provenance = right_attrs["run_provenance"]
+    assert left_provenance["params"] == right_provenance["params"]
+    assert left_provenance["input_run_ids"] == right_provenance["input_run_ids"]
+    assert left_provenance["git_sha"] == right_provenance["git_sha"]
+
+
+def _differing_leaves(left: Any, right: Any, prefix: str = "") -> list[str]:
+    if isinstance(left, dict) and isinstance(right, dict):
+        found: list[str] = []
+        for key in sorted(set(left) | set(right)):
+            path = f"{prefix}.{key}" if prefix else key
+            if key not in left or key not in right:
+                found.append(path)
+            else:
+                found.extend(_differing_leaves(left[key], right[key], path))
+        return found
+    return [] if left == right else [prefix]
+
+
+def test_happy_path_on_an_activated_bundle_recording(
+    bundle: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = dict(
+        bundle,
+        staging=bundle["base"] / "staging",
+        scratch=bundle["base"] / "scratch",
+        block=4 * 8 * 8,
+    )
+    recording = case["recording"]
+    root_before = _document(recording / "zarr.json")
+    family_before = (recording / FAMILY / "zarr.json").read_bytes()
+    files_before = _tree(recording)
+    admission_before = validate_subject_mask_bundle_admission(
+        analysis_zarr=recording, bundle_id="bundle_member"
+    )
+    active_before = resolve_active_subject_mask_bundle_from_root(
+        zarr.open_group(str(recording), mode="r", use_consolidated=True)
+    )
+
+    code, report, err = _run(_materialize_argv(case, "--apply"), capsys)
+
+    assert code == 0 and err is None and report is not None
+    assert (report["command"], report["status"]) == ("materialize", "imported")
+    assert report["schema_id"] == driver.REPORT_SCHEMA_ID
+    assert report["schema_version"] == 1
+    for block in ("plan", "destination", "manifest", "recipe", "producer",
+                  "source_bindings", "summary", "import"):
+        assert isinstance(report[block], dict), block
+    assert report["validated_in_recording"] == "valid"
+    assert report["mutates_recording"] is True
+    staging_store = (case["staging"] / f"{RUN}.zarr").resolve()
+    assert report["staging_store"] == str(staging_store)
+    assert report["destination"]["store"] == str(staging_store)
+    block = report["import"]
+    assert block["target_run_path"] == str(recording / FAMILY / RUN)
+    assert block["run_path"] == f"{FAMILY}/{RUN}"
+    assert block["selectors_touched"] == [] and block["registry_touched"] is False
+    assert block["selector_eligible"] is False
+    assert len(block["standalone_content_sha256"]) == 64
+    assert block["file_count"] > 0
+    assert block["publication_owner"]["attribute"] == (
+        publisher.ATOMIC_PUBLICATION_OWNER_ATTR
+    )
+    assert block["publication_owner"]["value"] == _run_attrs(recording)[
+        publisher.ATOMIC_PUBLICATION_OWNER_ATTR
+    ]
+    assert block["published_at_utc"]
+    assert report["producer"]["producing_commit"] == CLEAN_COMMIT
+    assert report["source_bindings"]["run_name"] == "refined_member"
+
+    # Present and valid in both metadata views; the staging store is kept.
+    _valid_in_both_views(case)
+    assert (staging_store / FAMILY / RUN / "zarr.json").is_file()
+
+    # Nothing about selectors, authority, bundle or root changed.
+    root_after = _document(recording / "zarr.json")
+    assert root_after["attributes"] == root_before["attributes"]
+    assert (recording / FAMILY / "zarr.json").read_bytes() == family_before
+    files_after = _tree(recording)
+    changed = sorted(
+        name
+        for name in set(files_before) | set(files_after)
+        if files_before.get(name) != files_after.get(name)
+    )
+    assert [n for n in changed if not n.startswith(f"{FAMILY}/{RUN}")] == ["zarr.json"]
+    for consolidated in (False, True):
+        view = zarr.open_group(str(recording), mode="r", use_consolidated=consolidated)
+        assert view[f"{FAMILY}/{RUN}"].attrs["stage_selector_eligible"] is False
+        assert not {
+            "latest", "latest_complete", "latest_pending", "authoritative_run"
+        } & {name for name, value in view[FAMILY].attrs.items() if value == RUN}
+    assert (
+        validate_subject_mask_bundle_admission(
+            analysis_zarr=recording, bundle_id="bundle_member"
+        )
+        == admission_before
+    )
+    active_after = resolve_active_subject_mask_bundle_from_root(
+        zarr.open_group(str(recording), mode="r", use_consolidated=True)
+    )
+    assert active_after == active_before
+
+    # Re-running the same job refuses the spent name before computing.
+    code, _out, err = _run(_materialize_argv(case, "--apply"), capsys)
+    assert code == 2
+    _assert_failure(err, status="refused", step="plan", state="unchanged")
+
+
+# --- refusals -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["disk", "direct", "consolidated"])
+def test_run_name_already_in_the_recording_is_refused_read_only_and_apply(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    from fisheye.shared.zarr_helpers import (
+        consolidate_metadata_capture_expected_warnings,
+    )
+
+    recording = plain["recording"]
+    target = recording / FAMILY / RUN
+    if where == "disk":
+        target.mkdir(parents=True)
+        expected = "directory"
+    else:
+        root = zarr.open_group(str(recording), mode="a", use_consolidated=False)
+        root.require_group(FAMILY).create_group(RUN)
+        expected = "direct metadata"
+        if where == "consolidated":
+            consolidate_metadata_capture_expected_warnings(recording)
+            shutil.rmtree(target)
+            expected = "consolidated metadata"
+    before = _tree(recording)
+    for extra in ((), ("--apply",)):
+        code, out, err = _run(_materialize_argv(plain, *extra), capsys)
+        assert code == 2 and out is None
+        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        assert "already exists" in refused["error"] and expected in refused["error"]
+        assert refused["recording_state_evidence"]
+    assert _tree(recording) == before
+    assert not plain["staging"].exists()
+
+
+@pytest.mark.parametrize(
+    "case_name", ["staging_exists", "dirty", "unknown_recipe", "selector_word"]
+)
+def test_plan_refusals_report_unchanged(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+) -> None:
+    argv_kwargs: dict[str, Any] = {}
+    case = dict(plain)
+    expected = {
+        "staging_exists": "already exists",
+        "dirty": "dirty tree",
+        "unknown_recipe": "Unknown",
+        "selector_word": "selector word",
+    }[case_name]
+    if case_name == "staging_exists":
+        (plain["staging"] / f"{RUN}.zarr").mkdir(parents=True)
+    elif case_name == "dirty":
+        _pin_identity(monkeypatch, dirty=True)
+    elif case_name == "unknown_recipe":
+        argv_kwargs["recipe"] = "no_such_recipe"
+    else:
+        case["refined_run"] = "latest"
+    recording_before = _tree(plain["recording"])
+    staging_before = _tree(plain["staging"])
+    for extra in ((), ("--apply",)):
+        code, out, err = _run(_materialize_argv(case, *extra, **argv_kwargs), capsys)
+        assert code == 2 and out is None
+        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        assert expected in refused["error"]
+    assert _tree(plain["recording"]) == recording_before
+    assert _tree(plain["staging"]) == staging_before
+
+
+def test_dirty_producer_is_allowed_with_the_flag_and_recorded(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_identity(monkeypatch, dirty=True)
+    code, report, err = _run(
+        _materialize_argv(plain, "--apply", "--allow-dirty-producer"), capsys
+    )
+    assert code == 0 and err is None and report is not None
+    assert report["producer"]["producing_commit_dirty"] is True
+    assert report["producer"]["allow_dirty_producer"] is True
+
+
+# --- injected failures ----------------------------------------------------------
+
+
+def test_failure_in_compute(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fisheye.shared.zarr import subject_mask_quality_publication as publication
+
+    before = _tree(plain["recording"])
+    monkeypatch.setattr(
+        publication,
+        "validate_subject_mask_quality_publication",
+        lambda *args, **kwargs: ("forced gate failure",),
+    )
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(err, status="failed", step="compute", state="unchanged")
+    assert "forced gate failure" in failed["error"]
+    assert failed["recording_state_evidence"] == []
+    assert _tree(plain["recording"]) == before
+    # The failed staging store is kept as evidence.
+    assert failed["staging_store"] == str((plain["staging"] / f"{RUN}.zarr").resolve())
+    assert (plain["staging"] / f"{RUN}.zarr").is_dir()
+
+
+def test_failure_in_standalone_validation(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = driver.validate_refined_member_quality
+
+    def failing(**kwargs: Any) -> Any:
+        if kwargs.get("output_root") is not None:
+            raise RuntimeError("injected standalone validation failure")
+        return real(**kwargs)
+
+    before = _tree(plain["recording"])
+    monkeypatch.setattr(driver, "validate_refined_member_quality", failing)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err, status="failed", step="validate_standalone", state="unchanged"
+    )
+    assert "injected standalone validation failure" in failed["error"]
+    assert _tree(plain["recording"]) == before
+    assert not (plain["recording"] / FAMILY).exists()
+
+
+def test_failure_in_import_before_the_rename(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = publisher._copy_tree  # noqa: SLF001
+
+    def corrupting_copy(src: Path, dst: Path, *, backend: str) -> None:
+        original(src, dst, backend=backend)
+        victim = next(
+            path
+            for path in sorted(dst.rglob("*"))
+            if path.is_file() and path.name != "zarr.json"
+        )
+        payload = bytearray(victim.read_bytes())
+        payload[0] ^= 0xFF
+        victim.write_bytes(bytes(payload))
+
+    before = _tree(plain["recording"])
+    siblings_before = sorted(p.name for p in plain["recording"].parent.iterdir())
+    monkeypatch.setattr(publisher, "_copy_tree", corrupting_copy)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(err, status="failed", step="import", state="unchanged")
+    assert "content digest differs" in failed["error"]
+    # Identical bytes, no hidden sibling, no family group left behind.
+    assert _tree(plain["recording"]) == before
+    assert not (plain["recording"] / FAMILY).exists()
+    assert (
+        sorted(p.name for p in plain["recording"].parent.iterdir()) == siblings_before
+        or set(sorted(p.name for p in plain["recording"].parent.iterdir()))
+        - set(siblings_before)
+        <= {f".{plain['recording'].name}.archive-publication.lock"}
+    )
+    # The same name can be retried by hand from the kept staging store.
+    monkeypatch.setattr(publisher, "_copy_tree", original)
+    assert (
+        driver.import_refined_member_quality(
+            analysis_zarr=plain["recording"],
+            refined_run=plain["refined_run"],
+            output_run=RUN,
+            output_root=plain["staging"],
+        )["status"]
+        == "imported"
+    )
+
+
+def test_failure_in_import_after_the_rename(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("injected visibility failure")
+
+    root_attrs = _document(plain["recording"] / "zarr.json")["attributes"]
+    monkeypatch.setattr(driver, "validate_direct_consolidated_subtree", broken)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err, status="failed", step="import", state="run_name_spent"
+    )
+    assert "injected visibility failure" in failed["error"]
+    assert any("directory" in item for item in failed["recording_state_evidence"])
+    assert "consolidated metadata" in failed["recording_state_evidence"]
+    for consolidated in (False, True):
+        view = zarr.open_group(
+            str(plain["recording"]), mode="r", use_consolidated=consolidated
+        )
+        run = view[f"{FAMILY}/{RUN}"]
+        assert run.attrs["palette_run_completion_status"] == "failed"
+        assert run.attrs["stage_selector_eligible"] is False
+        assert publisher.ATOMIC_PUBLICATION_TOMBSTONE_ATTR in run.attrs
+    assert _document(plain["recording"] / "zarr.json")["attributes"] == root_attrs
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="does not validate"):
+        _valid_in_both_views(plain)
+
+
+def test_failure_in_in_recording_validation(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = driver.validate_refined_member_quality
+
+    def failing(**kwargs: Any) -> Any:
+        if kwargs.get("output_root") is None:
+            raise OSError("injected in-recording read failure")
+        return real(**kwargs)
+
+    monkeypatch.setattr(driver, "validate_refined_member_quality", failing)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err, status="failed", step="validate_in_recording", state="run_published"
+    )
+    assert "injected in-recording read failure" in failed["error"]
+    monkeypatch.undo()
+    _pin_identity(monkeypatch)
+    _valid_in_both_views(plain)
+
+
+# --- admission receipt ----------------------------------------------------------
+
+
+def test_receipt_written_then_applied(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = plain["base"] / "receipts" / "quality.json"
+    recording_before = _tree(plain["recording"])
+    code, report, err = _run(
+        _materialize_argv(plain, "--write-admission-receipt", str(receipt)), capsys
+    )
+    assert code == 0 and err is None and report is not None
+    assert _tree(plain["recording"]) == recording_before
+    assert not plain["staging"].exists()
+    document = _document(receipt)
+    assert sorted(document) == ["payload", "payload_digest", "schema_id", "schema_version"]
+    assert document["schema_id"] == driver.MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID
+    assert document["schema_version"] == 1
+    payload = document["payload"]
+    assert document["payload_digest"] == driver.canonical_json_sha256(payload)
+    plan = report["plan"]
+    assert payload == {
+        "recording": str(plain["recording"]),
+        "refined_run": "refined_001",
+        "refined_manifest_digest": plan["refined_manifest_digest"],
+        "refined_manifest_payload_digest": plan["refined_manifest_payload_digest"],
+        "refined_manifest_schema_version": plan["refined_manifest_schema_version"],
+        "source_identity_kind": "whole_array_sha256",
+        "recipe_profile_id": CONN_ID,
+        "recipe_profile_version": 1,
+        "policy_digest": plan["recipe"]["policy_digest"],
+        "profile_digest": plan["recipe"]["profile_digest"],
+        "n_rows": 4,
+        "n_frames": 4,
+        "output_run": RUN,
+        "target_run_path": str(plain["recording"] / FAMILY / RUN),
+        "producing_commit": CLEAN_COMMIT,
+        "producing_commit_dirty": False,
+    }
+    assert report["admission_receipt"] == {
+        "mode": "written",
+        "path": str(receipt),
+        "payload_digest": document["payload_digest"],
+    }
+    # Create-only: the receipt is never replaced.
+    receipt_bytes = receipt.read_bytes()
+    code, _out, err = _run(
+        _materialize_argv(plain, "--write-admission-receipt", str(receipt)), capsys
+    )
+    assert code == 2
+    refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+    assert "Refusing to replace admission receipt" in refused["error"]
+    assert receipt.read_bytes() == receipt_bytes
+
+    code, applied, err = _run(
+        _materialize_argv(plain, "--apply", "--admission-receipt", str(receipt)), capsys
+    )
+    assert code == 0 and err is None and applied is not None
+    assert applied["status"] == "imported"
+    assert applied["admission_receipt"] == {
+        "mode": "verified",
+        "path": str(receipt),
+        "payload_digest": document["payload_digest"],
+    }
+
+
+def _write_receipt(
+    case: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    **argv_kwargs: Any,
+) -> Path:
+    receipt = case["base"] / "receipts" / name
+    code, _report, err = _run(
+        _materialize_argv(case, "--write-admission-receipt", str(receipt), **argv_kwargs),
+        capsys,
+    )
+    assert code == 0, err
+    return receipt
+
+
+def _apply_refused_with(
+    case: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    receipt: Path,
+    **argv_kwargs: Any,
+) -> dict[str, Any]:
+    before = _tree(case["recording"])
+    code, out, err = _run(
+        _materialize_argv(case, "--apply", "--admission-receipt", str(receipt), **argv_kwargs),
+        capsys,
+    )
+    assert code == 2 and out is None
+    refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+    assert _tree(case["recording"]) == before
+    assert not (case["staging"] / f"{argv_kwargs.get('output_run', RUN)}.zarr").exists()
+    return refused
+
+
+def test_receipt_with_a_different_output_run_is_refused(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = _write_receipt(plain, capsys, "run.json")
+    refused = _apply_refused_with(plain, capsys, receipt, output_run=f"{RUN}_other")
+    assert refused["error"].endswith("differing fields: output_run, target_run_path.")
+
+
+def test_receipt_with_a_different_recipe_is_refused(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Every registered driver recipe has only version 1; a different recipe
+    # is the recipe-binding case that exists.
+    receipt = _write_receipt(plain, capsys, "recipe.json", recipe=DEFAULT_ID)
+    refused = _apply_refused_with(plain, capsys, receipt)
+    assert "differing fields: recipe_profile_id, policy_digest, profile_digest" in (
+        refused["error"]
+    )
+
+
+def test_receipt_over_a_changed_refined_member_is_refused(
+    plain: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = _write_receipt(plain, capsys, "member.json")
+    other = Path(
+        rb._publish_refined(tmp_path / "other", run_id="refined_001").output_path  # noqa: SLF001
+    ).resolve()
+    shutil.rmtree(plain["recording"])
+    shutil.copytree(other, plain["recording"])
+    refused = _apply_refused_with(plain, capsys, receipt)
+    assert "refined_manifest_digest" in refused["error"]
+
+
+def test_tampered_receipt_is_refused(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = _write_receipt(plain, capsys, "tampered.json")
+    document = _document(receipt)
+    document["payload"]["n_rows"] = 5
+    receipt.write_text(json.dumps(document), "utf-8")
+    refused = _apply_refused_with(plain, capsys, receipt)
+    assert "payload digest differs" in refused["error"]
+    document["schema_version"] = 2
+    receipt.write_text(json.dumps(document), "utf-8")
+    assert "schema" in _apply_refused_with(plain, capsys, receipt)["error"]
+    receipt.write_text('{"schema_id": 1, "schema_id": 2}', "utf-8")
+    assert "strict JSON" in _apply_refused_with(plain, capsys, receipt)["error"]
+
+
+def test_receipt_flag_misuse_is_refused(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = plain["base"] / "receipts" / "misuse.json"
+    for argv, message in (
+        (
+            _materialize_argv(plain, "--apply", "--write-admission-receipt", str(receipt)),
+            "--write-admission-receipt is available only on the read-only form",
+        ),
+        (
+            _materialize_argv(plain, "--admission-receipt", str(receipt)),
+            "--admission-receipt is an apply input",
+        ),
+    ):
+        code, out, err = _run(argv, capsys)
+        assert code == 2 and out is None
+        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        assert message in refused["error"]
+    assert not receipt.exists()
+    assert not plain["staging"].exists()
+
+
+def test_receipt_inside_the_recording_or_a_zarr_store_is_refused(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    recording_before = _tree(plain["recording"])
+    for path, message in (
+        (plain["recording"] / "receipt.json", "outside the recording"),
+        (plain["base"] / "other.zarr" / "receipt.json", "inside a Zarr store"),
+    ):
+        code, out, err = _run(
+            _materialize_argv(plain, "--write-admission-receipt", str(path)), capsys
+        )
+        assert code == 2 and out is None
+        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        assert message in refused["error"]
+        assert not path.exists()
+        code, out, err = _run(
+            _materialize_argv(plain, "--apply", "--admission-receipt", str(path)), capsys
+        )
+        assert code == 2
+        assert message in err["error"]
+    assert _tree(plain["recording"]) == recording_before
+    assert not (plain["base"] / "other.zarr").exists()
+
+
+def test_materialize_cli_options(plain: dict[str, Any]) -> None:
+    parser = driver.build_parser()
+    parsed = parser.parse_args(_materialize_argv(plain))
+    assert parsed.apply is False and parsed.copy_backend == "python"
+    assert parsed.allow_dirty_producer is False
+    assert parsed.admission_receipt is None and parsed.admission_receipt_output is None
+    full = _materialize_argv(plain)
+    for option in (
+        "--analysis-zarr",
+        "--refined-run",
+        "--quality-recipe",
+        "--output-run",
+        "--staging-root",
+        "--scratch-root",
+    ):
+        index = full.index(option)
+        with pytest.raises(SystemExit):
+            parser.parse_args(full[:index] + full[index + 2 :])
+    with pytest.raises(SystemExit):  # the staging root has its own name here
+        parser.parse_args([*full, "--output-root", "/x"])
+    with pytest.raises(SystemExit):
+        parser.parse_args([*full, "--copy-backend", "cp"])

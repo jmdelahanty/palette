@@ -4,7 +4,8 @@ An existing recording's analysis Zarr already holds published refined
 subject-mask members.  This driver computes a mask-quality run for exactly one
 of them, named by the operator, under a named registered quality recipe.  It
 re-finalizes nothing, and computing a run never writes into the recording
-(only ``import --apply`` does, below): the recording is opened read-only, and
+(only ``import --apply`` does, below, also as a step of ``materialize
+--apply``): the recording is opened read-only, and
 the run is written by the existing inline publisher
 (:func:`publish_selector_ineligible_subject_mask_quality_snapshot`) as a sealed,
 manifest-validated, selector-ineligible standalone store below an explicit
@@ -49,6 +50,27 @@ Verbs:
     bundle is created or changed.  A failure before the rename leaves the
     recording unchanged and may be retried; a failure after it leaves a
     failed, selector-ineligible tombstone at the name, which is then spent.
+``materialize``
+    One job per input, sequencing the verbs above with the standalone store
+    as its intermediate, so that a failed or invalid run never reaches the
+    recording.  ``--staging-root`` takes the role ``--output-root`` has for
+    ``apply``.  Read-only by default: runs ``plan`` and every refusal the
+    later steps would raise that is known now (a run name already present in
+    the recording, an existing staging destination) and creates nothing in
+    the recording or the staging root; ``--write-admission-receipt`` also
+    writes a create-only JSON receipt binding the plan (outside the
+    recording and every Zarr store).  With ``--apply`` it runs ``plan``,
+    ``apply`` into ``<staging-root>/<output-run>.zarr``, ``validate`` of that
+    standalone run, ``import --apply`` and ``validate`` in the recording,
+    stopping at the first failure; ``--admission-receipt`` refuses unless a
+    fresh plan equals every bound field.  A refusal or failure reports
+    ``failed_step`` and ``recording_state``, found by inspecting the
+    recording: ``unchanged`` (the name is absent), ``run_name_spent`` (the
+    name is present but not a valid run, e.g. the import's failed tombstone;
+    retry under a new name) or ``run_published`` (present and valid; a later
+    step failed).  The staging store is never deleted, on success or
+    failure: it is the evidence of what was computed (a node-local staging
+    root disappears with the job).
 
 Every run records its producing code and environment as the run group's
 ``run_provenance`` attribute (``palette.run_provenance.v1``: commit, dirty
@@ -90,6 +112,7 @@ from fisheye.shared.atomic_run_publisher import (
     atomic_publish_run_group,
     tree_inventory,
 )
+from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.run_provenance import (
     PRODUCING_CODE_GIT_TIMEOUT_SECONDS as _SHARED_PRODUCING_CODE_GIT_TIMEOUT_SECONDS,
     RUN_PROVENANCE_ATTR,
@@ -1820,6 +1843,511 @@ def import_refined_member_quality(
     )
 
 
+# ---------------------------------------------------------------------------
+# materialize: plan, compute, validate, import and validate in one job
+# ---------------------------------------------------------------------------
+
+MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID = (
+    "palette.subject_mask_quality.refined_member_materialize_admission_receipt"
+)
+MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION = 1
+MATERIALIZE_STEPS = (
+    "plan",
+    "compute",
+    "validate_standalone",
+    "import",
+    "validate_in_recording",
+)
+RECORDING_STATE_UNCHANGED = "unchanged"
+RECORDING_STATE_RUN_NAME_SPENT = "run_name_spent"
+RECORDING_STATE_RUN_PUBLISHED = "run_published"
+RECORDING_STATE_UNKNOWN = "unknown"
+_ADMISSION_RECEIPT_ENVELOPE_FIELDS = frozenset(
+    {"schema_id", "schema_version", "payload", "payload_digest"}
+)
+_ADMISSION_RECEIPT_PAYLOAD_FIELDS = (
+    "recording",
+    "refined_run",
+    "refined_manifest_digest",
+    "refined_manifest_payload_digest",
+    "refined_manifest_schema_version",
+    "source_identity_kind",
+    "recipe_profile_id",
+    "recipe_profile_version",
+    "policy_digest",
+    "profile_digest",
+    "n_rows",
+    "n_frames",
+    "output_run",
+    "target_run_path",
+    "producing_commit",
+    "producing_commit_dirty",
+)
+
+
+class RefinedMemberQualityMaterializeFailure(Exception):
+    """A ``materialize`` step refused or failed; carries what the recording holds.
+
+    ``cause`` is the original refusal or error; ``failed_step`` is one of
+    :data:`MATERIALIZE_STEPS`; ``recording_state`` is what an inspection of
+    the recording found after the failure (see
+    :func:`materialize_refined_member_quality`).
+    """
+
+    def __init__(
+        self,
+        cause: BaseException,
+        *,
+        failed_step: str,
+        recording_state: str,
+        recording_state_evidence: Sequence[str],
+        staging_store: Path | None,
+    ) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.failed_step = failed_step
+        self.recording_state = recording_state
+        self.recording_state_evidence = list(recording_state_evidence)
+        self.staging_store = staging_store
+
+    @property
+    def refused(self) -> bool:
+        return isinstance(self.cause, RefinedMemberQualityRefusal)
+
+    def report_fields(self) -> dict[str, Any]:
+        error = (
+            str(self.cause)
+            if self.refused
+            else f"{type(self.cause).__name__}: {self.cause}"
+        )
+        return {
+            "error": error,
+            "failed_step": self.failed_step,
+            "recording_state": self.recording_state,
+            "recording_state_evidence": self.recording_state_evidence,
+            "staging_store": (
+                None if self.staging_store is None else str(self.staging_store)
+            ),
+        }
+
+
+def materialize_admission_payload(plan: RefinedMemberQualityPlan) -> dict[str, Any]:
+    """The fields an admission receipt binds, from one plan (no timestamp)."""
+
+    report = plan.as_report()
+    recipe = report["recipe"]
+    return {
+        "recording": report["recording"],
+        "refined_run": report["refined_run"],
+        "refined_manifest_digest": report["refined_manifest_digest"],
+        "refined_manifest_payload_digest": report["refined_manifest_payload_digest"],
+        "refined_manifest_schema_version": report["refined_manifest_schema_version"],
+        "source_identity_kind": report["source_identity_kind"],
+        "recipe_profile_id": recipe["profile_id"],
+        "recipe_profile_version": recipe["profile_version"],
+        "policy_digest": recipe["policy_digest"],
+        "profile_digest": recipe["profile_digest"],
+        "n_rows": report["n_rows"],
+        "n_frames": report["n_frames"],
+        "output_run": plan.output_run,
+        "target_run_path": str(_recording_target_run(plan.recording, plan.output_run)),
+        "producing_commit": plan.producing_commit,
+        "producing_commit_dirty": plan.producing_commit_dirty,
+    }
+
+
+def build_materialize_admission_receipt(
+    plan: RefinedMemberQualityPlan,
+) -> dict[str, Any]:
+    """Seal one plan's bound fields in the canonical JSON envelope."""
+
+    payload = materialize_admission_payload(plan)
+    return {
+        "schema_id": MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID,
+        "schema_version": MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION,
+        "payload": payload,
+        "payload_digest": canonical_json_sha256(payload),
+    }
+
+
+def validate_materialize_admission_receipt(value: object) -> dict[str, Any]:
+    """Validate one admission envelope (schema, version, own digest, fields)."""
+
+    if not isinstance(value, Mapping) or set(value) != _ADMISSION_RECEIPT_ENVELOPE_FIELDS:
+        raise _refuse("Admission receipt envelope fields are not exact.")
+    if (
+        value["schema_id"] != MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] != MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION
+    ):
+        raise _refuse(
+            "Admission receipt schema is not "
+            f"{MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID!r} version "
+            f"{MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION}."
+        )
+    payload = value["payload"]
+    digest = value["payload_digest"]
+    if not isinstance(payload, Mapping) or set(payload) != set(
+        _ADMISSION_RECEIPT_PAYLOAD_FIELDS
+    ):
+        raise _refuse("Admission receipt payload fields are not exact.")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(char not in "0123456789abcdef" for char in digest)
+        or digest != canonical_json_sha256(dict(payload))
+    ):
+        raise _refuse("Admission receipt payload digest differs from its payload.")
+    return {
+        "schema_id": value["schema_id"],
+        "schema_version": value["schema_version"],
+        "payload": dict(payload),
+        "payload_digest": digest,
+    }
+
+
+def _receipt_path(path: Path, *, recording: Path) -> Path:
+    """A receipt path outside the recording and outside every Zarr store."""
+
+    candidate = Path(path).expanduser().absolute()
+    resolved = candidate.resolve()
+    for item in {candidate, resolved}:
+        if _within(item, recording):
+            raise _refuse(
+                f"The admission receipt must be outside the recording: {candidate}"
+            )
+        inside_store = _enclosing_zarr_store(item)
+        if inside_store is not None:
+            raise _refuse(
+                f"The admission receipt must not be inside a Zarr store: {inside_store}"
+            )
+    return candidate
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        result[key] = item
+    return result
+
+
+def load_materialize_admission_receipt(path: Path) -> dict[str, Any]:
+    """Read one admission receipt file strictly and validate it."""
+
+    candidate = Path(path).expanduser()
+    if candidate.is_symlink() or not candidate.is_file():
+        raise _refuse(f"Admission receipt must be one regular file: {candidate}")
+    try:
+        value = json.loads(
+            candidate.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise _refuse(f"Admission receipt is not strict JSON: {candidate} ({exc})") from exc
+    return validate_materialize_admission_receipt(value)
+
+
+def _write_materialize_admission_receipt(
+    path: Path, receipt: Mapping[str, Any]
+) -> Path:
+    """Write the receipt atomically; never replace an existing file.
+
+    Follows the eye-angle materializer's create-only receipt policy.
+    """
+
+    if path.is_symlink() or path.exists():
+        raise _refuse(f"Refusing to replace admission receipt: {path}")
+    try:
+        write_json_atomic(path, dict(receipt), overwrite=False)
+    except FileExistsError as exc:
+        raise _refuse(f"Refusing to replace admission receipt: {path}") from exc
+    return path
+
+
+def _require_receipt_matches_plan(
+    receipt: Mapping[str, Any], plan: RefinedMemberQualityPlan
+) -> None:
+    fresh = materialize_admission_payload(plan)
+    bound = receipt["payload"]
+    differing = [
+        name for name in _ADMISSION_RECEIPT_PAYLOAD_FIELDS if bound[name] != fresh[name]
+    ]
+    if differing:
+        raise _refuse(
+            "The admission receipt does not match a fresh plan; differing fields: "
+            + ", ".join(differing)
+            + "."
+        )
+
+
+def _require_materialize_receipt_flags(
+    *, apply: bool, admission_receipt: object, admission_receipt_output: object
+) -> None:
+    if type(apply) is not bool:
+        raise _refuse("apply must be an exact bool.")
+    if apply and admission_receipt_output is not None:
+        raise _refuse(
+            "--write-admission-receipt is available only on the read-only form "
+            "(without --apply)."
+        )
+    if not apply and admission_receipt is not None:
+        raise _refuse(
+            "--admission-receipt is an apply input; use --write-admission-receipt "
+            "on the read-only form."
+        )
+
+
+def _name_presence_or_none(analysis_zarr: Path, output_run: object) -> list[str] | None:
+    """Presence of the output run name before this invocation, if checkable."""
+
+    try:
+        recording = _require_recording(analysis_zarr)
+        name = require_explicit_run_name(output_run, role="Output run")
+        return _run_name_presence(recording, name)
+    except Exception:  # noqa: BLE001 - the plan reports the reason
+        return None
+
+
+def inspect_materialize_recording_state(
+    *,
+    analysis_zarr: Path,
+    refined_run: object,
+    output_run: object,
+    quality_recipe: str | None,
+    quality_recipe_version: int | None,
+    present_before: Sequence[str] | None = None,
+) -> tuple[str, list[str]]:
+    """What the recording holds under the output run name, by inspection.
+
+    ``unchanged``: the name is absent from disk, direct and consolidated
+    metadata (or it was already present before this invocation, which then
+    refused before writing; or there is no recording store / no valid run
+    name to publish under).  ``run_published``: present and the full
+    in-recording validation passes in both metadata views.
+    ``run_name_spent``: present and not a valid published run (the atomic
+    publisher's failed tombstone, or anything else at the name).
+    ``unknown``: the presence check itself could not read the recording.
+    The second value lists where the name was found.
+    """
+
+    try:
+        recording = _require_recording(analysis_zarr)
+        name = require_explicit_run_name(output_run, role="Output run")
+    except RefinedMemberQualityRefusal:
+        return RECORDING_STATE_UNCHANGED, []
+    try:
+        present = _run_name_presence(recording, name)
+    except Exception as exc:  # noqa: BLE001 - reported, never guessed
+        return RECORDING_STATE_UNKNOWN, [f"presence check failed: {exc}"]
+    if not present:
+        return RECORDING_STATE_UNCHANGED, []
+    if present_before:
+        return RECORDING_STATE_UNCHANGED, present
+    try:
+        refined_name = require_explicit_run_name(refined_run, role="Refined run")
+        _run, source_manifest, _dimensions, _components = _open_refined_member(
+            recording, refined_name
+        )
+        for consolidated in (False, True):
+            _require_valid_quality_run(
+                recording,
+                name,
+                refined_name=refined_name,
+                source_manifest=source_manifest,
+                quality_recipe=quality_recipe,
+                quality_recipe_version=quality_recipe_version,
+                use_consolidated=consolidated,
+            )
+    except Exception:  # noqa: BLE001 - any failure means not a valid run
+        return RECORDING_STATE_RUN_NAME_SPENT, present
+    return RECORDING_STATE_RUN_PUBLISHED, present
+
+
+def materialize_refined_member_quality(
+    *,
+    analysis_zarr: Path,
+    refined_run: str,
+    quality_recipe: str,
+    quality_recipe_version: int | None,
+    output_run: str,
+    staging_root: Path,
+    scratch_root: Path,
+    compute_workers: int = 1,
+    source_compute_block_bytes: int = DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+    allow_dirty_producer: bool = False,
+    copy_backend: str = "python",
+    apply: bool = False,
+    admission_receipt: Path | None = None,
+    admission_receipt_output: Path | None = None,
+) -> dict[str, Any]:
+    """Plan, or compute, validate and import one quality run into the recording.
+
+    Without ``apply`` it is read-only: the ``plan`` checks plus the import's
+    refusal of a run name already in the recording, and optionally writes an
+    admission receipt.  With ``apply`` it runs, stopping at the first
+    failure: plan; ``apply`` into ``<staging_root>/<output_run>.zarr``;
+    ``validate`` of that standalone run; ``import --apply``; ``validate`` in
+    the recording.  The staging store is never deleted.  A refusal or failure
+    is raised as :class:`RefinedMemberQualityMaterializeFailure` with the step
+    and the recording state found by :func:`inspect_materialize_recording_state`.
+    """
+
+    started = time.perf_counter()
+    present_before = _name_presence_or_none(analysis_zarr, output_run)
+    step = "plan"
+    staging_store: Path | None = None
+    durations: dict[str, float] = {}
+    try:
+        _require_materialize_receipt_flags(
+            apply=apply,
+            admission_receipt=admission_receipt,
+            admission_receipt_output=admission_receipt_output,
+        )
+        _require_copy_backend(copy_backend)
+        plan = plan_refined_member_quality(
+            analysis_zarr=analysis_zarr,
+            refined_run=refined_run,
+            quality_recipe=quality_recipe,
+            quality_recipe_version=quality_recipe_version,
+            output_run=output_run,
+            output_root=staging_root,
+            scratch_root=scratch_root,
+            compute_workers=compute_workers,
+            source_compute_block_bytes=source_compute_block_bytes,
+            allow_dirty_producer=allow_dirty_producer,
+        )
+        staging_store = plan.destination
+        _refuse_existing_run_name(plan.recording, plan.output_run)
+        receipt_in = (
+            None
+            if admission_receipt is None
+            else _receipt_path(admission_receipt, recording=plan.recording)
+        )
+        receipt_out = (
+            None
+            if admission_receipt_output is None
+            else _receipt_path(admission_receipt_output, recording=plan.recording)
+        )
+        receipt_report: dict[str, Any] | None = None
+        if receipt_in is not None:
+            receipt = load_materialize_admission_receipt(receipt_in)
+            _require_receipt_matches_plan(receipt, plan)
+            receipt_report = {
+                "mode": "verified",
+                "path": str(receipt_in),
+                "payload_digest": receipt["payload_digest"],
+            }
+        target_run = _recording_target_run(plan.recording, plan.output_run)
+        if not apply:
+            if receipt_out is not None:
+                receipt = build_materialize_admission_receipt(plan)
+                _write_materialize_admission_receipt(receipt_out, receipt)
+                receipt_report = {
+                    "mode": "written",
+                    "path": str(receipt_out),
+                    "payload_digest": receipt["payload_digest"],
+                }
+            return _report(
+                "materialize",
+                "planned",
+                mutates_recording=False,
+                plan=plan.as_report(),
+                staging_store=str(plan.destination),
+                run_name=plan.output_run,
+                run_path=_recording_run_path(plan.output_run),
+                target_run_path=str(target_run),
+                selector_eligible=False,
+                apply_steps=list(MATERIALIZE_STEPS),
+                selectors_touched=[],
+                registry_touched=False,
+                admission_receipt=receipt_report,
+            )
+        durations["plan"] = time.perf_counter() - started
+        step = "compute"
+        applied = _apply_planned_quality(plan, started=time.perf_counter())
+        durations["compute"] = applied["durations_seconds"]["total"]
+        common = dict(
+            analysis_zarr=plan.recording,
+            refined_run=plan.refined_run,
+            output_run=plan.output_run,
+            quality_recipe=quality_recipe,
+            quality_recipe_version=quality_recipe_version,
+        )
+        step = "validate_standalone"
+        mark = time.perf_counter()
+        validate_refined_member_quality(**common, output_root=plan.output_root)
+        durations["validate_standalone"] = time.perf_counter() - mark
+        step = "import"
+        mark = time.perf_counter()
+        imported = import_refined_member_quality(
+            **common, output_root=plan.output_root, copy_backend=copy_backend
+        )
+        durations["import"] = time.perf_counter() - mark
+        step = "validate_in_recording"
+        mark = time.perf_counter()
+        in_recording = validate_refined_member_quality(**common, output_root=None)
+        durations["validate_in_recording"] = time.perf_counter() - mark
+    except Exception as exc:
+        state, evidence = inspect_materialize_recording_state(
+            analysis_zarr=analysis_zarr,
+            refined_run=refined_run,
+            output_run=output_run,
+            quality_recipe=quality_recipe,
+            quality_recipe_version=quality_recipe_version,
+            present_before=present_before,
+        )
+        raise RefinedMemberQualityMaterializeFailure(
+            exc,
+            failed_step=step,
+            recording_state=state,
+            recording_state_evidence=evidence,
+            staging_store=staging_store,
+        ) from exc
+    durations["total"] = time.perf_counter() - started
+    publication = imported["publication"]
+    return _report(
+        "materialize",
+        "imported",
+        mutates_recording=True,
+        recording=str(plan.recording),
+        refined_run=plan.refined_run,
+        refined_run_path=plan.refined_run_path,
+        destination=applied["destination"],
+        staging_store=str(plan.destination),
+        manifest=imported["manifest"],
+        recipe=imported["recipe"],
+        source_bindings=imported["source_bindings"],
+        producer=imported["producer"],
+        summary=in_recording["summary"],
+        plan=applied["plan"],
+        admission_receipt=receipt_report,
+        **{
+            "import": {
+                "run_name": imported["run_name"],
+                "run_path": imported["run_path"],
+                "target_run_path": imported["target_run_path"],
+                "standalone_store": imported["standalone_store"],
+                "standalone_content_sha256": imported["standalone_content_sha256"],
+                "file_count": imported["file_count"],
+                "physical_bytes": imported["physical_bytes"],
+                "family_created": imported["family_created"],
+                "selector_eligible": imported["selector_eligible"],
+                "selectors_touched": imported["selectors_touched"],
+                "registry_touched": imported["registry_touched"],
+                "publication_owner": imported["publication_owner"],
+                "published_at_utc": publication.get("published_at_utc"),
+                "direct_consolidated_metadata": imported[
+                    "direct_consolidated_metadata"
+                ],
+            }
+        },
+        validated_in_recording=in_recording["status"],
+        durations_seconds=durations,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1922,12 +2450,131 @@ def build_parser() -> argparse.ArgumentParser:
     importer.add_argument(
         "--copy-backend", choices=("python", "rsync"), default="python"
     )
+    materialize_help = (
+        "One job per input: read-only by default (plan plus every refusal the "
+        "import would raise that is known now; optionally write an admission "
+        "receipt). With --apply: compute and seal the standalone run in "
+        "<staging-root>/<output-run>.zarr, validate it, import it into the "
+        "recording and validate it there, stopping at the first failure. The "
+        "staging store is never deleted. A failure reports failed_step and "
+        "recording_state (unchanged, run_name_spent or run_published)."
+    )
+    materializer = commands.add_parser(
+        "materialize", help=materialize_help, description=materialize_help
+    )
+    materializer.add_argument("--analysis-zarr", required=True, type=Path)
+    materializer.add_argument(
+        "--refined-run",
+        required=True,
+        help="Exact refined_subject_masks_runs member name (never a selector).",
+    )
+    materializer.add_argument("--quality-recipe", required=True, help=recipe_help)
+    materializer.add_argument("--quality-recipe-version", type=int, default=None)
+    materializer.add_argument("--output-run", required=True)
+    materializer.add_argument(
+        "--staging-root",
+        required=True,
+        type=Path,
+        help=(
+            "Root of the intermediate standalone store "
+            "<staging-root>/<output-run>.zarr (the role --output-root has for "
+            "apply); kept after the job."
+        ),
+    )
+    materializer.add_argument(
+        "--scratch-root",
+        required=True,
+        type=Path,
+        help="Existing node-local scratch directory (/tmp, $TMPDIR, /scratch...).",
+    )
+    materializer.add_argument("--compute-workers", type=int, default=1)
+    materializer.add_argument(
+        "--source-compute-block-bytes",
+        type=int,
+        default=DEFAULT_SOURCE_COMPUTE_BLOCK_BYTES,
+    )
+    materializer.add_argument(
+        "--allow-dirty-producer",
+        action="store_true",
+        help=(
+            "Publish from a dirty tree (tests and development only). Refused by "
+            "default; the producing commit and dirty flag are always recorded "
+            "in the run provenance."
+        ),
+    )
+    materializer.add_argument(
+        "--copy-backend", choices=("python", "rsync"), default="python"
+    )
+    materializer.add_argument(
+        "--apply",
+        action="store_true",
+        help="Compute, validate and import; without it nothing is written.",
+    )
+    materializer.add_argument(
+        "--write-admission-receipt",
+        dest="admission_receipt_output",
+        type=Path,
+        default=None,
+        help=(
+            "Read-only form only: write a create-only admission receipt binding "
+            "this plan (outside the recording and any Zarr store)."
+        ),
+    )
+    materializer.add_argument(
+        "--admission-receipt",
+        type=Path,
+        default=None,
+        help=(
+            "With --apply only: refuse unless a fresh plan equals every field "
+            "the receipt binds."
+        ),
+    )
+    materializer.add_argument("--json", action="store_true", help="One-line JSON output.")
     return parser
+
+
+def _materialize_main(args: argparse.Namespace, indent: int | None) -> int:
+    if args.apply:
+        cap_subject_mask_driver_opencv_threads()
+    try:
+        result = materialize_refined_member_quality(
+            analysis_zarr=args.analysis_zarr,
+            refined_run=args.refined_run,
+            quality_recipe=args.quality_recipe,
+            quality_recipe_version=args.quality_recipe_version,
+            output_run=args.output_run,
+            staging_root=args.staging_root,
+            scratch_root=args.scratch_root,
+            compute_workers=args.compute_workers,
+            source_compute_block_bytes=args.source_compute_block_bytes,
+            allow_dirty_producer=args.allow_dirty_producer,
+            copy_backend=args.copy_backend,
+            apply=args.apply,
+            admission_receipt=args.admission_receipt,
+            admission_receipt_output=args.admission_receipt_output,
+        )
+    except RefinedMemberQualityMaterializeFailure as exc:
+        print(
+            json.dumps(
+                _report(
+                    "materialize",
+                    "refused" if exc.refused else "failed",
+                    **exc.report_fields(),
+                ),
+                indent=indent,
+            ),
+            file=sys.stderr,
+        )
+        return 2 if exc.refused else 1
+    print(json.dumps(result, indent=indent, sort_keys=True))
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     indent = None if args.json else 2
+    if args.command == "materialize":
+        return _materialize_main(args, indent)
     common = dict(
         analysis_zarr=args.analysis_zarr,
         refined_run=args.refined_run,
@@ -1987,13 +2634,22 @@ if __name__ == "__main__":  # pragma: no cover
 
 
 __all__ = [
+    "MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID",
+    "MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION",
+    "MATERIALIZE_STEPS",
+    "RefinedMemberQualityMaterializeFailure",
     "RefinedMemberQualityPlan",
     "RefinedMemberQualityRefusal",
     "apply_refined_member_quality",
+    "build_materialize_admission_receipt",
     "build_parser",
     "build_quality_run_provenance",
     "import_refined_member_quality",
+    "inspect_materialize_recording_state",
+    "load_materialize_admission_receipt",
     "main",
+    "materialize_admission_payload",
+    "materialize_refined_member_quality",
     "plan_refined_member_quality",
     "plan_refined_member_quality_import",
     "quality_run_producer",
@@ -2001,5 +2657,6 @@ __all__ = [
     "require_explicit_run_name",
     "resolve_driver_recipe",
     "summarize_quality_run",
+    "validate_materialize_admission_receipt",
     "validate_refined_member_quality",
 ]
