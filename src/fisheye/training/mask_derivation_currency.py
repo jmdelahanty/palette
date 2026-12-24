@@ -421,6 +421,12 @@ def mask_derivation_row_digests(
             f"({derivation.status}): {derivation.reason}."
         )
     wanted = _row_indices(rows, derivation.rows)
+    opened = _open_compared_for_rows(root, derivation, wanted)
+    return _digests(derivation, opened, wanted) if wanted else {}
+
+
+def _open_compared_for_rows(root: Any, derivation: _Derivation, wanted: list[int]) -> dict[str, Any]:
+    """Every compared run, opened; refuses one whose row identity differs in ``wanted``."""
     opened = {}
     for path in derivation.compared:
         found = _open_compared(root, derivation, path)
@@ -441,7 +447,52 @@ def mask_derivation_row_digests(
                     f"rows do not match the version ({name})."
                 )
         opened[path] = found
-    return _digests(derivation, opened, wanted) if wanted else {}
+    return opened
+
+
+def mask_derivation_compared_runs(
+    root: Any, run: Any, *, run_name: str | None = None
+) -> tuple[str, ...]:
+    """The editable mask runs a mask-derived version is compared with.
+
+    Empty for a run that is not a mask-derived tail version or whose
+    derivation cannot be resolved (``check_mask_derivation`` says why).
+    Reads attributes and array shapes only, never pixels.
+    """
+    derivation = _resolve(root, run, run_name)
+    if isinstance(derivation, MaskDerivationCheck):
+        return tuple(derivation.compared_runs)
+    return derivation.compared
+
+
+def mask_derivation_row_pixels(
+    root: Any, run: Any, row: int, *, run_name: str | None = None
+) -> dict[str, tuple[np.ndarray, str]]:
+    """One row's current derivation pixels in every compared run, with their digests.
+
+    Returns ``{compared run path: (pixels, digest)}``: ``pixels`` is the row's
+    ``(channels, H, W)`` uint8 derivation channels in ``DERIVATION_CHANNELS``
+    order and ``digest`` is ``ROW_PIXEL_DIGEST_RULE`` applied to exactly those
+    pixels, so a caller that shows them can bind the digests to what it
+    showed. The digests equal ``mask_derivation_row_digests`` for the row.
+    Refuses like ``mask_derivation_row_digests``. Read-only.
+    """
+    derivation = _resolve(root, run, run_name)
+    if isinstance(derivation, MaskDerivationCheck):
+        raise MaskReapprovalError(
+            f"Refined keypoint run {derivation.run!r} has no mask derivation pixels "
+            f"({derivation.status}): {derivation.reason}."
+        )
+    (index,) = _row_indices([row], derivation.rows)
+    opened = _open_compared_for_rows(root, derivation, [index])
+    out = {}
+    for path in derivation.compared:
+        _, masks, labels = opened[path]
+        channels = [labels.index(channel) for channel in derivation.channels]
+        pixels = np.asarray(masks.oindex[index:index + 1, channels])[0]
+        digest = _row_pixel_digest(pixels, derivation.channels)
+        out[path] = (np.asarray(pixels, dtype=np.uint8), digest)
+    return out
 
 
 def check_mask_derivation(
@@ -459,6 +510,139 @@ def check_mask_derivation(
     When rows differ and the status carries a mask re-approval record, the
     recorded rows among them are read again (``mask_derivation_row_digests``).
     """
+    return _check(root, run, run_name, None)
+
+
+def check_mask_derivation_rows(
+    root: Any, run: Any, rows: Iterable[int], *, run_name: str | None = None
+) -> MaskDerivationCheck:
+    """``check_mask_derivation`` restricted to ``rows``: the same answer for those rows only.
+
+    Resolution, row identity checks, geometry-upgrade baselines and the
+    mask re-approval record are handled exactly as in the full check, and
+    each listed row is compared by the same code on the same derivation
+    channels. Rows not listed are not read and never reported, so
+    ``current`` here means only that no listed row is outdated. Reads only
+    the listed rows of the sealed and compared ``masks_roi`` (each row chunk
+    holding listed rows is read once, listed rows only). For callers that
+    know which rows can differ (``mask_derivation_edited_rows``); export and
+    review use the full check.
+    """
+    derivation = _resolve(root, run, run_name)
+    if isinstance(derivation, MaskDerivationCheck):
+        return derivation
+    return _check(root, run, run_name, _row_indices(rows, derivation.rows))
+
+
+def mask_derivation_edited_rows(
+    root: Any, run: Any, *, run_name: str | None = None
+) -> tuple[list[int] | None, str | None]:
+    """Rows of a mask-derived version whose derivation pixels can differ, from ``edit_applied``.
+
+    Returns ``(rows, None)``, or ``(None, reason)`` when that cannot be
+    established and the full check is needed. The premise: every compared
+    editable run was seeded from this version's sealed masks and is written
+    only by the mask editor's Apply, which sets ``edit_applied[row, c]``
+    exactly when the row's channel differs from that seed. Then a row whose
+    ``edit_applied`` is false in every compared run holds the sealed pixels.
+    The premise is refused (``reason``) for a version that does not resolve,
+    a compared run seeded from another mask run (the source run of a
+    regenerated version) or from several, a derivation channel with stored
+    seed masks, and an ``edit_applied`` that is missing, not bool, not
+    ``(rows, channels)`` or of another row count than ``masks_roi``. Rows a
+    geometry upgrade kept from earlier masks are always included. Reads
+    attributes, shapes and ``edit_applied`` only. A write to ``masks_roi``
+    that bypasses the Apply path is not seen; the full check sees it.
+    """
+    derivation = _resolve(root, run, run_name)
+    if isinstance(derivation, MaskDerivationCheck):
+        return None, f"the version is {derivation.status}: {derivation.reason}"
+    sealed_name = _run_name(derivation.sealed_mask_run)
+    candidates: set[int] = set()
+    for path in derivation.compared:
+        group = _group(root, path)
+        if group is None or "masks_roi" not in group:
+            return None, f"editable mask run {path} is missing"
+        if _run_name(group.attrs.get("source_subject_mask_run")) != sealed_name:
+            return None, (
+                f"editable mask run {path} was not seeded from the sealed masks "
+                f"{derivation.sealed_mask_run}, so its edit_applied does not say which rows "
+                "differ from them"
+            )
+        if group.attrs.get("source_component_sources"):
+            return None, f"editable mask run {path} was seeded from several mask runs"
+        components = group.get("components")
+        for channel in derivation.channels:
+            component = components.get(channel) if components is not None else None
+            if component is not None and "source_seed_masks_roi" in component:
+                return None, (
+                    f"editable mask run {path} compares {channel} edits with stored seed masks"
+                )
+        if "edit_applied" not in group:
+            return None, f"editable mask run {path} has no edit_applied"
+        edited, masks = group["edit_applied"], group["masks_roi"]
+        if edited.dtype != np.bool_:
+            return None, f"editable mask run {path} edit_applied is {edited.dtype}, not bool"
+        if edited.ndim != 2 or int(edited.shape[1]) != int(masks.shape[1]):
+            return None, (
+                f"editable mask run {path} edit_applied has shape {tuple(edited.shape)}, not "
+                f"(rows, {int(masks.shape[1])} channels)"
+            )
+        if int(edited.shape[0]) != int(masks.shape[0]):
+            return None, (
+                f"editable mask run {path} edit_applied has {int(edited.shape[0])} rows, "
+                f"masks_roi {int(masks.shape[0])}"
+            )
+        flags = np.asarray(edited[:], dtype=bool).any(axis=1)
+        candidates.update(int(row) for row in np.flatnonzero(flags))
+    proof = derivation.binding.get(_REFRESH_PROOF_KEY)
+    upgrade = proof.get(_UPGRADE_KEY) if isinstance(proof, Mapping) else None
+    if isinstance(upgrade, Mapping):
+        candidates.update(int(key) for key in upgrade.get("non_target_mask_changed_rows") or ())
+    return sorted(row for row in candidates if 0 <= row < derivation.rows), None
+
+
+def _channel_blocks(masks, sealed_masks, current_index, sealed_index, baselines, sealed, total, rows):
+    """``(row indices, current pixels, derived-from pixels)`` blocks of one channel.
+
+    ``rows=None`` walks every row: one editable row chunk at a time, compared
+    against the sealed pixels in blocks of at most ``_SEALED_BLOCK_ROWS``
+    rows (or one sealed chunk). Otherwise only the listed rows, grouped by
+    editable row chunk, each group read once (orthogonal selection). Rows
+    whose baseline is not the sealed run take their pixels from it.
+    """
+    outer = max(1, int(masks.chunks[0]))
+    if rows is None:
+        # One chunk of the editable run at a time (its chunks may span
+        # many rows), compared against the sealed pixels in small blocks.
+        inner = max(1, min(outer, max(int(sealed_masks.chunks[0]), _SEALED_BLOCK_ROWS)))
+        for start in range(0, total, outer):
+            stop = min(total, start + outer)
+            current = np.asarray(masks[start:stop, current_index])
+            for sub in range(start, stop, inner):
+                sub_stop = min(stop, sub + inner)
+                derived_from = np.asarray(sealed_masks[sub:sub_stop, sealed_index])
+                for row in range(sub, sub_stop):
+                    if baselines[row] is not sealed:
+                        derived_from[row - sub] = baselines[row]["masks_roi"][row, sealed_index]
+                yield range(sub, sub_stop), current[sub - start:sub_stop - start], derived_from
+            del current
+        return
+    groups: dict[int, list[int]] = {}
+    for row in rows:
+        groups.setdefault(row // outer, []).append(row)
+    for members in groups.values():
+        current = np.asarray(masks.oindex[members, current_index])
+        derived_from = np.asarray(sealed_masks.oindex[members, sealed_index])
+        for offset, row in enumerate(members):
+            if baselines[row] is not sealed:
+                derived_from[offset] = baselines[row]["masks_roi"][row, sealed_index]
+        yield members, current, derived_from
+        del current, derived_from
+
+
+def _check(root: Any, run: Any, run_name: str | None, compare_rows) -> MaskDerivationCheck:
+    """The currency check; ``compare_rows`` (sorted, in range) restricts the comparison."""
     derivation = _resolve(root, run, run_name)
     if isinstance(derivation, MaskDerivationCheck):
         return derivation
@@ -507,27 +691,14 @@ def check_mask_derivation(
             return unverifiable(f"editable mask run {path} rows do not match the version")
         opened[path] = found
         for channel in channels:
-            current_index = labels.index(channel)
-            sealed_index = sealed_labels.index(channel)
-            # One chunk of the editable run at a time (its chunks may span
-            # many rows), compared against the sealed pixels in small blocks.
-            outer = max(1, int(masks.chunks[0]))
-            inner = max(1, min(outer, max(int(sealed_masks.chunks[0]), _SEALED_BLOCK_ROWS)))
-            for start in range(0, rows, outer):
-                stop = min(rows, start + outer)
-                current = np.asarray(masks[start:stop, current_index])
-                for sub in range(start, stop, inner):
-                    sub_stop = min(stop, sub + inner)
-                    derived_from = np.asarray(sealed_masks[sub:sub_stop, sealed_index])
-                    for row in range(sub, sub_stop):
-                        if baselines[row] is not sealed:
-                            derived_from[row - sub] = baselines[row]["masks_roi"][row, sealed_index]
-                    differs = np.any(
-                        current[sub - start:sub_stop - start] != derived_from, axis=(1, 2)
-                    )
-                    for offset in np.flatnonzero(differs):
-                        changed.setdefault(sub + int(offset), {}).setdefault(channel, set()).add(path)
-                del current
+            blocks = _channel_blocks(
+                masks, sealed_masks, labels.index(channel), sealed_labels.index(channel),
+                baselines, sealed, rows, compare_rows,
+            )
+            for block_rows, current, derived_from in blocks:
+                differs = np.any(current != derived_from, axis=(1, 2))
+                for offset in np.flatnonzero(differs):
+                    changed.setdefault(int(block_rows[offset]), {}).setdefault(channel, set()).add(path)
     if not changed:
         return MaskDerivationCheck(CURRENT, name, "derivation channels unchanged", **common)
     outdated = tuple(

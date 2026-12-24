@@ -19,7 +19,8 @@ the acquisition-hybrid writer, the atomic publication into the store and the
 composition record are all production code.
 
 What is not: the detector is the fake YOLO of the detection-publication tests,
-the crop video is a placeholder file, and the GPU decode is a seam.
+the crop video is a placeholder file, and the GPU decode is a seam.  The
+constant-QP recorder summary (``lossy_qp``) is a real one, copied read-only.
 ``decode_acquisition_crop_frames_exact`` needs PyNvVideoCodec and CUDA, so the
 writer is handed a decoder that returns known 384x384 frames and reports the
 backend name the real decoder records (``pynvvc_luma_exact_gop1_seek_torch``
@@ -42,9 +43,15 @@ from fisheye.training import training_crop_materialization_publication as crop_p
 from fisheye.utils import publish_training_crop_materialization
 
 from tests.unit.fisheye import test_training_store_chain as chain_fixtures
-from tests.unit.fisheye.test_orange_crop_cqp_gop1 import _cqp_summary
 
 CROP_RUN = "crop_acquisition_384_v1"
+REAL_CQP_SUMMARY_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "tests"
+    / "fixtures"
+    / "orange_crop_summary_cqp29_2026_12_07_v1"
+    / "crop_external_summary.json"
+)
 CROP_VIDEO_DECODE_BACKEND = "pynvvc_luma_exact_gop1_seek_torch"
 ROI_HW = (384, 384)
 
@@ -126,11 +133,16 @@ def _write_recording(
         },
     }
     if lossy_qp is not None:
-        cqp = _cqp_summary(lossy_qp)
-        document["tuning"] = cqp["tuning"]
-        document["rate_control"] = cqp["rate_control"]
-        encoder.update(cqp["video_metadata"]["encoder"])
-        encoder.pop("quality_value")
+        # A real recorder summary of a constant-QP recording (2026-12-07,
+        # QP 29), copied read-only into tests/fixtures.  Only frames_encoded
+        # is changed, to match this fixture's crop metadata; any QP other than
+        # 29 is written into its three QP fields.
+        document = json.loads(REAL_CQP_SUMMARY_PATH.read_text(encoding="utf-8"))
+        document["frames_encoded"] = len(acquisition_frames)
+        if lossy_qp != 29:
+            document["rate_control"]["const_qp"] = lossy_qp
+            document["video_metadata"]["encoder"]["qp"] = lossy_qp
+            document["video_metadata"]["encoder"]["quality_value"] = lossy_qp
     summary.write_text(json.dumps(document, sort_keys=True), encoding="utf-8")
     (recording / "recording_manifest.json").write_text(
         json.dumps(
@@ -167,7 +179,8 @@ def build_acquisition_crop_training_store(
     ``fallback_row=True`` marks the crop-video frame of the first reviewed row
     blank, so that row (and any other on the same frame) takes the full-frame
     fallback.  ``lossy_qp`` makes the crop video a
-    ``palette.orange_crop_cqp_gop1.v1`` constant-QP source.  Registry writes are
+    ``palette.orange_crop_cqp_gop1.v1`` constant-QP source whose recorder
+    summary is the real 2026-12-07 QP-29 summary in tests/fixtures.  Registry writes are
     disabled for the duration of the test.
     """
 

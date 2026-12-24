@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -12,6 +13,13 @@ import zarr
 from fisheye.shared.batch_logging import utc_now
 from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
 from fisheye.shared.type_conversions import normalize_attr as _decode_attr
+from fisheye.shared.orange_crop_compression import crop_run_source_compression
+from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
+from fisheye.shared.zarr.training_crop_materialization import (
+    SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -140,7 +148,26 @@ def _infer_crop_storage_mode(crop_group: zarr.Group) -> Optional[str]:
     return None
 
 
-def _resolve_crop_pixel_contract(crop_group: zarr.Group) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+_PIXEL_CONTRACT_DECLARATION_ATTRS = (
+    "roi_pixel_contract",
+    "crop_pixel_contract",
+    "roi_pixel_contract_name",
+)
+
+
+def _declares_pixel_contract(crop_group: zarr.Group) -> bool:
+    """Whether the run carries any pixel-contract declaration attr at all."""
+
+    return any(
+        crop_group.attrs.get(key) is not None for key in _PIXEL_CONTRACT_DECLARATION_ATTRS
+    )
+
+
+def _declared_crop_pixel_contract(
+    crop_group: zarr.Group,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Return the pixel contract and name the run's attrs declare, as stored."""
+
     contract = normalize_pixel_contract(
         crop_group.attrs.get("roi_pixel_contract") or crop_group.attrs.get("crop_pixel_contract")
     )
@@ -148,6 +175,95 @@ def _resolve_crop_pixel_contract(crop_group: zarr.Group) -> tuple[Optional[Dict[
     if not contract_name and contract:
         contract_name = _decode_attr(contract.get("name"))
     return contract, str(contract_name) if contract_name else None
+
+
+def _hybrid_run_is_lossless(
+    crop_group: zarr.Group, crop_run: str, zarr_path: Optional[Path]
+) -> bool:
+    """Whether an acquisition-hybrid training crop run records a lossless source.
+
+    Uses the one compression reader.  A run whose compression is constant QP,
+    not recorded, not admitted, or unreadable is not lossless.
+    """
+
+    try:
+        compression = crop_run_source_compression(crop_group)
+    except Exception as exc:  # noqa: BLE001 - one run must not fail the dataset.
+        _LOGGER.warning(
+            "crop_quality: the source compression of crop run %r in %s could not "
+            "be read (%s: %s); its row is recorded with no contract name.",
+            crop_run,
+            zarr_path,
+            type(exc).__name__,
+            exc,
+        )
+        return False
+    return compression.get("kind") == "lossless"
+
+
+def _resolve_crop_pixel_contract(
+    crop_group: zarr.Group,
+    *,
+    crop_run: str,
+    zarr_path: Optional[Path] = None,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Return the pixel contract and name a ``crop_quality`` row records.
+
+    A run carrying any pixel-contract declaration attr (``roi_pixel_contract``,
+    ``crop_pixel_contract`` or ``roi_pixel_contract_name``, even one that does
+    not parse) is read exactly as before and the resolver is not consulted, so
+    a refresh never renames or rewrites a declared row.
+
+    A training crop run of the acquisition-hybrid provider
+    (``sampled_acquisition_crop_video_hybrid``) that declares nothing takes the
+    contract ``authoritative_crop_roi_pixel_contract`` resolves from its
+    evidence, with the name and the JSON both taken from that one contract.
+    Lossless and admitted constant-QP runs of that provider share one contract
+    name (the compression is recorded beside it on the run).  This table has
+    no compression beside the name yet, so the name is recorded only for a run
+    whose recorded source compression is lossless, declared or not; a
+    constant-QP run stays unnamed here until the registry carries its
+    compression.  When the resolver returns ``None`` the run
+    stays unnamed; when it refuses the run, the run stays unnamed, the refusal
+    is logged, and the dataset's other runs are still extracted.
+
+    Undeclared runs of any other source stay unnamed, as before.  The resolver
+    would name some of them too (strict crop-v2 runs bind the full-frame
+    camera video, older acquisition crop-video runs bind the crop video, and
+    neither branch reads the source's compression); recording those names is a
+    separate registry decision.
+    """
+
+    provider = _decode_attr(crop_group.attrs.get("training_materialization_provider"))
+    is_hybrid_provider = provider == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
+    if is_hybrid_provider and not _hybrid_run_is_lossless(crop_group, crop_run, zarr_path):
+        # Lossless and admitted constant-QP runs of this provider share one
+        # contract name, and the compression is what tells them apart.  This
+        # table has no compression beside the name yet, so only a lossless
+        # run's name is recorded here, whether the run declares it or not.
+        return None, None
+    if _declares_pixel_contract(crop_group):
+        return _declared_crop_pixel_contract(crop_group)
+    if not is_hybrid_provider:
+        return None, None
+    try:
+        resolved = authoritative_crop_roi_pixel_contract(crop_group, run_id=crop_run)
+    except Exception as exc:  # noqa: BLE001 - one run's refusal must not fail the dataset.
+        _LOGGER.warning(
+            "crop_quality: crop run %r in %s declares no pixel contract and the "
+            "pixel-contract resolver refused it (%s: %s); its row is recorded "
+            "with no contract name.",
+            crop_run,
+            zarr_path,
+            type(exc).__name__,
+            exc,
+        )
+        return None, None
+    contract = normalize_pixel_contract(resolved) if resolved is not None else None
+    contract_name = _decode_attr(contract.get("name")) if contract else None
+    if not contract or not contract_name:
+        return None, None
+    return contract, str(contract_name)
 
 
 def _extract_crop_quality_rows(
@@ -189,7 +305,11 @@ def _extract_crop_quality_rows(
         detection_source_type = _decode_attr(crop_group.attrs.get("detection_source_type"))
         detection_source_path = _normalize_path_text(crop_group.attrs.get("detection_source_path"))
         crop_storage_mode = _infer_crop_storage_mode(crop_group)
-        roi_pixel_contract, roi_pixel_contract_name = _resolve_crop_pixel_contract(crop_group)
+        roi_pixel_contract, roi_pixel_contract_name = _resolve_crop_pixel_contract(
+            crop_group,
+            crop_run=str(crop_run),
+            zarr_path=zarr_path,
+        )
         roi_image_representation = (
             _decode_attr(crop_group.attrs.get("roi_image_representation"))
             or _decode_attr(roi_pixel_contract.get("image_representation") if roi_pixel_contract else None)

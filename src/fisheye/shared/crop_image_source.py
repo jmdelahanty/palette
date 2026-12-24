@@ -478,8 +478,8 @@ def _resolve_crop_group_pixel_contract(
 ) -> dict[str, Any]:
     if crop_storage_mode == "materialized":
         # A reviewed acquisition-hybrid training crop run reads its stored
-        # roi_images.  When its evidence names them (lossless crop video, no
-        # fallback row), report that contract whether or not the run predates
+        # roi_images.  When its evidence names them (admitted lossless or
+        # constant-QP crop video, no fallback row), report that contract whether or not the run predates
         # the writer stamping it, so the reader agrees with
         # authoritative_crop_roi_pixel_contract.  Any other run gets None here.
         training_contract = sampled_acquisition_crop_roi_pixel_contract(crop_group)

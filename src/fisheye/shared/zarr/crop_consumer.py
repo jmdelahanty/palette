@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from fisheye.shared.orange_crop_compression import crop_run_source_compression
 from fisheye.shared.roi_pixel_contract import (
     SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
     SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
@@ -323,10 +324,15 @@ def authoritative_crop_roi_pixel_contract(
     Acquisition crop-video runs are an independent current source profile and
     bind their already-cropped video frames.  A reviewed training crop run of
     the acquisition-hybrid provider binds that same contract only when its
-    persisted evidence shows every stored row is lossless crop-video PyNvVC
-    luma (``sampled_acquisition_crop_roi_pixel_contract``).  Older or otherwise
+    persisted evidence shows every stored row is crop-video PyNvVC luma from an
+    admitted compression, lossless or constant QP
+    (``sampled_acquisition_crop_roi_pixel_contract``).  Older or otherwise
     ambiguous sources return ``None`` instead of having a pixel contract
     inferred.
+
+    The contract name does not say how the source was compressed.  New
+    consumers should call :func:`crop_run_pixel_source`, which returns the
+    contract together with the compression record.
     """
 
     strict_contract = strict_crop_required_roi_pixel_contract(
@@ -352,11 +358,14 @@ def authoritative_crop_roi_pixel_contract(
         # A reviewed training crop run written by the acquisition-hybrid
         # provider (sampled_acquisition_crop_video_hybrid) is named the
         # canonical acquisition crop-video contract only when its evidence says
-        # every stored row is lossless crop-video PyNvVC luma.  A run with any
-        # full-frame fallback row stays unnamed: the hybrid contract above
-        # routes rows through ``source_pixel_kind_codes`` with another kind
-        # map, so it does not describe that run.  A constant-QP (lossy) source
-        # stays unnamed too.  Every other run returns None, as before.
+        # every stored row is crop-video PyNvVC luma from a source whose
+        # compression is an admitted rule (lossless, or constant QP under
+        # palette.orange_crop_cqp_gop1.v1; maintainer decision 2026-12-23).
+        # The name describes the pixel representation; read the compression
+        # beside it with crop_run_pixel_source.  A run with any full-frame
+        # fallback row stays unnamed: the hybrid contract above routes rows
+        # through ``source_pixel_kind_codes`` with another kind map, so it
+        # does not describe that run.  Every other run returns None, as before.
         return sampled_acquisition_crop_roi_pixel_contract(crop_group)
     expected = orange_mono_pynvvc_luma_pixel_contract(
         source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
@@ -370,8 +379,40 @@ def authoritative_crop_roi_pixel_contract(
     return expected
 
 
+def crop_run_pixel_source(
+    crop_group: Any,
+    *,
+    run_id: str,
+) -> dict[str, Any]:
+    """The crop run's pixel contract and the compression of its source, together.
+
+    ``contract`` is :func:`authoritative_crop_roi_pixel_contract`'s result, kept
+    only when ``compression`` (``orange_crop_compression.crop_run_source_compression``)
+    is a recorded, admitted rule; otherwise ``contract`` is ``None`` and
+    ``unnamed_reason`` says why.  A consumer of this reader therefore cannot
+    take a contract name without the compression beside it.  The bare
+    resolver keeps its existing behaviour for existing callers.
+    """
+
+    compression = crop_run_source_compression(crop_group)
+    contract = authoritative_crop_roi_pixel_contract(crop_group, run_id=run_id)
+    unnamed_reason: str | None = None
+    if contract is None:
+        unnamed_reason = "no_authoritative_pixel_contract"
+    elif compression["status"] != "recorded":
+        unnamed_reason = f"compression_{compression['status']}"
+        contract = None
+    return {
+        "contract": contract,
+        "contract_name": None if contract is None else contract.get("name"),
+        "compression": compression,
+        "unnamed_reason": unnamed_reason,
+    }
+
+
 __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
+    "crop_run_pixel_source",
     "CROP_RUN_REFERENCE_SCHEMA_ID",
     "CROP_RUN_REFERENCE_SCHEMA_VERSION",
     "CROP_RUN_REFERENCE_SIGNED_PROFILE",
