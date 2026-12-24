@@ -117,6 +117,13 @@ uses in `lr.origin_codes`; a code means the same thing in every run.
 | 5 | `model_prediction` | predicted by a pose model and not changed by a person |
 | 6 | `manual_not_visible` | a person marked the point not visible; the point is NaN and that is a label |
 
+A usable row can hold NaN points: the ones a person marked not visible. Under
+the rule decided on 2026-12-24 these can be the swim bladder or an eye. Such a
+row is still a label for its placed points, but it has no head triangle:
+`geometry_valid` is false, the triangle metrics are NaN, and `heading` is NaN
+when the heading needs the hidden point. Before computing anything from the
+head points of a usable row, check that those points are not NaN.
+
 ### Versions computed from masks
 
 Most 19-point runs are *mask-derived versions*: their eleven tail landmarks

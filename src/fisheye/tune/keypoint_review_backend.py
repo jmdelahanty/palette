@@ -15,6 +15,7 @@ import zarr
 from ..pose.heading import compute_heading_from_attrs
 from ..shared.keypoint_review_state import (
     crop_anchoring_gaps,
+    infer_zarr_use,
     require_keypoint_review_state,
     review_selects_recording_run,
 )
@@ -224,6 +225,25 @@ def resolve_not_visible_points(
     ):
         raise ValueError("Not-visible point indices are out of range or repeated.")
     return tuple(sorted(indices))
+
+
+def head_triangle_check_applies(
+    session: ReviewSession, not_visible: Sequence[int]
+) -> bool:
+    """Whether the head-triangle check decides if this saved row is usable.
+
+    It does, except for one case: in a training store, a row where a person
+    marked the swim bladder or an eye not visible. That row has no head
+    triangle to check, and training data does not need a heading, so the
+    missing triangle does not make the row unusable. Outside training stores,
+    and whenever all three head points are placed, the check applies.
+    """
+
+    if not not_visible:
+        return True
+    if set(session.head_triangle_indices.as_tuple).isdisjoint(not_visible):
+        return True
+    return infer_zarr_use(session.root, session.zarr_path) != "training"
 
 
 def _coerce_ints(values: Optional[Sequence[object]]) -> list[int]:
@@ -1376,11 +1396,15 @@ def save_roi_correction(
     refined_success = (
         manual_qc_result.refined_success if manual_qc_result is not None else True
     )
-    usable = (
-        manual_qc_result.usable_keypoints
-        if manual_qc_result is not None
-        else conf_ok and geom_ok
-    )
+    triangle_applies = head_triangle_check_applies(session, hidden)
+    if manual_qc_result is not None:
+        usable = manual_qc_result.usable_keypoints
+    elif triangle_applies:
+        usable = conf_ok and geom_ok
+    else:
+        # No head triangle was checked, so geometry_valid stays False below.
+        # The row is usable on its placed points; at least one must be placed.
+        usable = conf_ok and bool(placed.any())
     changed |= _set_roi_value_if_changed(
         session.refined_success_arr, roi_idx, refined_success
     )
@@ -1408,7 +1432,10 @@ def save_roi_correction(
     if session.reason_arr is not None:
         existing = session.reason_arr[roi_idx]
         existing_text = "" if existing is None else str(existing)
-        reason_value = _build_manual_reason(existing_text, geom_ok=geom_ok)
+        # A triangle that was not checked is not reported as a geometry issue.
+        reason_value = _build_manual_reason(
+            existing_text, geom_ok=geom_ok or not triangle_applies
+        )
         if reason_value != existing_text:
             session.reason_arr[roi_idx : roi_idx + 1] = np.array(
                 [reason_value], dtype=object
