@@ -146,7 +146,7 @@ Proposal: Palette mints the session id from the recording's own bytes, so import
 - Recording id = the existing mapping from (session id, camera id), unchanged.
 - Cameras delivered in one folder are grouped by a separate delivery field, not by a shared session id.
 - The identity claim names the minting profile, so a reader of the evidence can see that the session id was minted and from what. Today's claims carry only the verified source roles and the recording-id mapping profile.
-- Import refuses a frame table whose checksum is already registered.
+- A frame table already registered under a different recording id is refused (for example the same file renamed to another camera serial). Under the same recording id it is a replay and changes nothing.
 
 The frame table is a good anchor: it is small, and its nanosecond camera timestamps make two recordings' tables differ. The video's checksum is still measured and bound in the receipt.
 
@@ -200,7 +200,7 @@ Reviewed by the registry API agent against the live registry (schema 87) and `ma
 Nothing breaks structurally. `recordings` has no NOT NULL column, the overview and discovery views use LEFT JOINs, and a minted session id satisfies the identity tables. What can go wrong is meaning:
 
 - **NULL already means something else.** For older recordings a NULL means "never recorded". "Missing, with a reason" cannot be told apart from that in the existing columns. Subject has a status column already (`subject_identity_status = 'missing'`); rig, arena, dish and camera settings do not. The reason needs a stored place, and the registry step must say where.
-- **The registry has side doors today.** The `recordings` upsert keeps the old value only when the new one is NULL (`COALESCE(excluded.x, recordings.x)`, `registry/db.py:2641-2679`), so any later writer that supplies a value fills a NULL with no record. `recording_overview` falls back to other tables for rig, arena, camera, protocol and dish when the `recordings` column is NULL, and subject fields can come from provenance attributes. If any stage wrote a default rig or species into an external store, the views would show it as known. This contradicts section 3 and has to be closed for this class, with a test at view level: after a registry sync, `recording_discovery` still shows NULL for those fields on an external recording.
+- **The registry has side doors today.** The `recordings` upsert keeps the old value only when the new one is NULL (`COALESCE(excluded.x, recordings.x)`, `registry/db.py:2641-2679`), so any later writer that supplies a value fills a NULL with no record. `recording_overview` falls back to other tables for rig, arena, camera, protocol, canvas and dish when the `recordings` column is NULL, and subject fields can come from provenance attributes. If any stage wrote a default rig or species into an external store, the views would show it as known. This contradicts section 3 and has to be closed for this class, with a test at view level: after a registry sync, `recording_discovery` still shows NULL for those fields on an external recording.
 - **Start time.** `recording_discovery` derives `recording_date` and `started_utc_iso` from `recordings.started_utc` (`registry/recording_discovery.py:222-232`), and clients sort and filter on them. A camera timestamp with an unestablished epoch written there would be shown as a UTC date. `started_utc` stays NULL for this class; the first camera timestamp goes in a separately named field with its epoch status.
 - **`data_origin` is a different axis.** It exists on `recordings` with the producer-declared values `acquired` and `synthetic` (`shared/recording_transfer_snapshot.py:723`). The producer declared nothing here, so it stays NULL for an external recording. It is not reused for the class.
 
@@ -213,7 +213,7 @@ Where the class goes:
 Two more points for the rollout:
 
 - the run inventory has no automatic refresh, so an external recording's runs appear in the run views only after a refresh;
-- the migration is additive (one column, two view rebuilds, one trigger). Its number has to be agreed with the registry API agent before one is picked, and live intake needs a re-pin before a new registration path can run. Both need Jeremy's word.
+- the migration is additive: at least one column, the overview and discovery view rebuilds and one trigger. It is more if any of these are stored in the registry and not only in the store root and the receipt: the reason for a missing fact, the camera start time with its epoch status, the delivery field, and the frame-table checksum (needed there if the refusal above is a registry lookup and not a scan of stores). The run-inventory views are further rebuilds if they carry the class. Deciding registry or store for each belongs in rollout step 4. The migration's number has to be agreed with the registry API agent before one is picked, and live intake needs a re-pin before a new registration path can run. Both need Jeremy's word.
 
 ### 9. Storage
 
@@ -250,7 +250,7 @@ Checks that go in with the code, extending the existing ratchets:
   - a second concurrent attempt exits 75 and leaves no new file;
   - the registry refuses a change of `intake_class`, including through a second registration;
   - after a registry sync, the discovery view still shows the missing fields as missing and `started_utc` as NULL for an external recording;
-  - a frame table that is already registered is refused.
+  - a frame table already registered under a different recording id is refused, and under the same recording id it is a replay that changes nothing.
 - The sealed route's existing tests must pass unchanged. That is the proof that nothing was loosened.
 
 ## Rollout
