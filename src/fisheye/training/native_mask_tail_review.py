@@ -37,6 +37,10 @@ from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     consolidate_metadata_capture_expected_warnings,
 )
+from fisheye.shared.subject_mask_seed_validity import (
+    SeedValidityError,
+    refined_run_row_validity,
+)
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.training.mask_tail_keypoints import (
     CONTINUOUS_PIXEL_EDGE_POINTS,
@@ -69,6 +73,146 @@ def _approved(value):
             ("intended_use", "training"),
         )
     )
+
+
+# Crop runs written for detection-review training stores (the training-store
+# chain's crop providers) carry no ``detection_source``. They bind their
+# refined detection review run (``source_refined_detect_run``) and its row ids
+# (``source_refined_row_ids``). There the legacy code follows from the review
+# row's source kind exactly as the detection review backend derives it
+# (tune/detect_review_backend.py and tune/detect_review.py): 1 for an
+# interpolated row, 0 for every other kind.
+DETECTION_SOURCE_FROM_SOURCE_KIND_RULE = "refined_detect_source_kind_interpolated_is_1_else_0_v1"
+# A mask run made from a promptable mask seed (PR #631) records per-row,
+# per-component seed validity; an empty, unedited seed row is not supervision.
+# This applies the seed contract's export rule (``seed_valid | edit_applied``)
+# through fisheye.shared.subject_mask_seed_validity.refined_run_row_validity.
+SEED_VALIDITY_ATTR = "seed_validity"
+SEED_VALIDITY_SCHEMA = "palette.refined_subject_mask_seed_validity.v1"
+SEED_SUPERVISION_RULE = "supervised_where_seed_valid_or_edit_applied"
+_SEED_METHOD_PREFIX = "promptable_subject_mask_seed_"
+
+
+def _bool_matrix_sha256(values):
+    import hashlib
+
+    data = np.ascontiguousarray(np.asarray(values, dtype=bool))
+    digest = hashlib.sha256()
+    digest.update(repr(tuple(int(v) for v in data.shape)).encode("ascii") + b"\0")
+    digest.update(data.tobytes(order="C"))
+    return digest.hexdigest()
+
+
+def _crop_detection_source(root, crop, mask_ids):
+    """Legacy detection codes of the snapshot rows, and how they were obtained.
+
+    Returns ``(codes, None)`` for a crop run that stores ``detection_source``
+    (read exactly as before), and ``(codes, record)`` when the codes are
+    derived from the bound review run under
+    ``DETECTION_SOURCE_FROM_SOURCE_KIND_RULE``. Anything else is refused.
+    """
+    if "detection_source" in crop:
+        return np.asarray(crop["detection_source"].oindex[mask_ids]), None
+    review_run = crop.attrs.get("source_refined_detect_run")
+    path = f"refined_detect_runs/{review_run}/instances" if review_run else None
+    if (
+        not review_run
+        or "source_refined_row_ids" not in crop
+        or path not in root
+        or "source_kind_codes" not in root[path]
+        or "refined_row_ids" not in root[path]
+    ):
+        raise ValueError(
+            "The crop run has no detection_source and binds no refined detection "
+            "review rows (source_refined_detect_run, source_refined_row_ids, "
+            "source_kind_codes) to derive it from"
+        )
+    instances = root[path]
+    code_map = dict(instances.attrs.get("source_kind_code_map") or {})
+    if "interpolated" not in code_map:
+        raise ValueError(f"{path} declares no source_kind_code_map with 'interpolated'")
+    review_rows = np.asarray(instances["refined_row_ids"][:], dtype=np.int64)
+    kinds = np.asarray(instances["source_kind_codes"][:])
+    if review_rows.shape != kinds.shape or len(np.unique(review_rows)) != len(review_rows):
+        raise ValueError(f"{path} row ids are not unique, one per source kind")
+    lookup = {int(row): i for i, row in enumerate(review_rows)}
+    wanted = np.asarray(crop["source_refined_row_ids"].oindex[mask_ids], dtype=np.int64)
+    if any(int(row) not in lookup for row in wanted):
+        raise ValueError(f"A crop row names a review row that {path} does not hold")
+    row_kinds = kinds[[lookup[int(row)] for row in wanted]]
+    codes = (row_kinds == int(code_map["interpolated"])).astype(np.int8)
+    record = {
+        "rule": DETECTION_SOURCE_FROM_SOURCE_KIND_RULE,
+        "refined_detect_instances": path,
+        "source_kind_code_map": code_map,
+        "row_source_kind_codes_sha256": _sha256_array(row_kinds),
+    }
+    return codes, record
+
+
+def _seed_supervision_validity(mask, labels, n):
+    """Step 1: the run's rows x components supervision from the shared seed rule.
+
+    ``None`` for a run with no seed validity and no seed in its provenance.
+    A seeded run whose validity is missing or inconsistent is refused here
+    (``fisheye.shared.subject_mask_seed_validity.refined_run_row_validity``,
+    which also follows ``upstream_component_provenance``, so an assembled run
+    whose validity was stripped is refused).
+    """
+    try:
+        valid = refined_run_row_validity(mask, None, list(labels))
+    except SeedValidityError as exc:
+        raise ValueError(
+            "The mask run was made from a mask seed but carries no valid seed "
+            f"validity, so its empty seed rows cannot be told from reviewed ones ({exc})"
+        ) from exc
+    if valid is not None and valid.shape != (n, len(labels)):
+        raise ValueError("Seed validity and edit arrays do not match the mask rows")
+    return valid
+
+
+def _refuse_incomplete_supervision(supervised, labels):
+    """Step 2: refuse a seeded run that leaves any row unsupervised."""
+    if not supervised.all():
+        missing = {
+            str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c])][:10]
+            for c in range(len(labels))
+            if not supervised[:, c].all()
+        }
+        raise ValueError(
+            "Partially supervised mask rows are not accepted: these seed rows were "
+            "left empty by the model and nobody drew and applied them "
+            f"(component: first rows) {missing}"
+        )
+
+
+def _mask_supervision(mask, labels, n):
+    """Per-row, per-channel supervision of the mask snapshot, and its record.
+
+    A run without seed validity keeps today's rule: ``target_valid_channels``
+    when present, else every row supervised, with no record. A run made from
+    a promptable mask seed is supervised where ``seed_valid | edit_applied``
+    (the shared rule of ``fisheye.shared.subject_mask_seed_validity``); one
+    that came from a seed but carries no valid validity is refused.
+    """
+    supervised = _seed_supervision_validity(mask, labels, n)
+    if supervised is None:
+        target_valid = np.ones((n, len(labels)), bool)
+        if "target_valid_channels" in mask:
+            target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
+            if target_valid.shape != (n, len(labels)) or not target_valid.all():
+                raise ValueError("Partially supervised mask rows are not accepted")
+        return target_valid, None
+    _refuse_incomplete_supervision(supervised, labels)
+    record = mask.attrs.get(SEED_VALIDITY_ATTR)
+    seed_valid = np.asarray(mask["seed_valid"][:], dtype=bool)
+    edited = np.asarray(mask["edit_applied"][:], dtype=bool)
+    return supervised, {
+        "rule": SEED_SUPERVISION_RULE,
+        "seed_validity": dict(record),
+        "seed_valid_sha256": _bool_matrix_sha256(seed_valid),
+        "edit_applied_sha256": _bool_matrix_sha256(edited),
+    }
 
 
 def _row_ids(group, crop_frames):
@@ -179,11 +323,8 @@ def read_native_source(
     available = np.asarray(mask["available_channels"][:], dtype=bool)
     if available.shape != (len(labels),) or not available.all():
         raise ValueError("Every declared mask channel must be available")
-    target_valid = np.ones((n, len(labels)), bool)
-    if "target_valid_channels" in mask:
-        target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
-        if target_valid.shape != (n, len(labels)) or not target_valid.all():
-            raise ValueError("Partially supervised mask rows are not accepted")
+    target_valid, supervision = _mask_supervision(mask, labels, n)
+    detection_source, detection_derivation = _crop_detection_source(root, crop, mask_ids)
     source_points = np.asarray(points.oindex[pose_rows])
     arrays = {
         "roi_images": np.asarray(images.oindex[mask_ids]),
@@ -199,7 +340,7 @@ def read_native_source(
             crop["bbox_norm_coords"].oindex[mask_ids]
         ),
         "target_valid_channels": target_valid,
-        "detection_source": np.asarray(crop["detection_source"].oindex[mask_ids]),
+        "detection_source": detection_source,
     }
     if arrays["source_bbox_norm_coords"].shape != (n, 4) or arrays[
         "detection_source"
@@ -229,6 +370,12 @@ def read_native_source(
         "historical_edit_records": "source_run_retained; no invented per-point edit history",
         "coordinate_projection": "identity_roi_copy; sensor origins retained only as sealed source lineage",
     }
+    # Only present when they applied: bindings of crop runs that store
+    # detection_source and of masks without seed validity are unchanged.
+    if detection_derivation is not None:
+        binding["detection_source_derivation"] = detection_derivation
+    if supervision is not None:
+        binding["mask_supervision"] = supervision
     return arrays, labels, binding
 
 
@@ -297,11 +444,8 @@ def _read_native_mask_head_source(archive, *, mask_run):
     available = np.asarray(mask["available_channels"][:], dtype=bool)
     if available.shape != (len(labels),) or not available.all():
         raise ValueError("Every declared mask channel must be available")
-    target_valid = np.ones((n, len(labels)), bool)
-    if "target_valid_channels" in mask:
-        target_valid = np.asarray(mask["target_valid_channels"][:], dtype=bool)
-        if target_valid.shape != (n, len(labels)) or not target_valid.all():
-            raise ValueError("Partially supervised mask rows are not accepted")
+    target_valid, supervision = _mask_supervision(mask, labels, n)
+    detection_source, detection_derivation = _crop_detection_source(root, crop, mask_ids)
     arrays = {
         "roi_images": np.asarray(images.oindex[mask_ids]),
         "masks_roi": mask_values,
@@ -312,7 +456,7 @@ def _read_native_mask_head_source(archive, *, mask_run):
             crop["bbox_norm_coords"].oindex[mask_ids]
         ),
         "target_valid_channels": target_valid,
-        "detection_source": np.asarray(crop["detection_source"].oindex[mask_ids]),
+        "detection_source": detection_source,
     }
     if arrays["source_bbox_norm_coords"].shape != (n, 4) or arrays[
         "detection_source"
@@ -343,6 +487,12 @@ def _read_native_mask_head_source(archive, *, mask_run):
         "historical_edit_records": "source_run_retained; no invented per-point edit history",
         "coordinate_projection": "identity_roi_copy; sensor origins retained only as sealed source lineage",
     }
+    # Only present when they applied: bindings of crop runs that store
+    # detection_source and of masks without seed validity are unchanged.
+    if detection_derivation is not None:
+        binding["detection_source_derivation"] = detection_derivation
+    if supervision is not None:
+        binding["mask_supervision"] = supervision
     return arrays, labels, binding
 
 

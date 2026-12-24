@@ -39,6 +39,7 @@ from ..shared.row_lineage import (
     resolve_source_crop_row_ids,
 )
 from ..shared.subject_mask_registry_status import emit_refined_subject_mask_stage_completion
+from ..shared.subject_mask_seed_validity import SeedValidityError, assembled_run_seed_validity
 from ..shared.zarr_run_completion import require_runs_parent
 from ..shared.zarr.refined_keypoint_manifest import (
     refined_keypoint_source_bindings_from_manifest,
@@ -781,7 +782,15 @@ def _add_component_seed(
     seed: RefinedSubjectComponentSeed,
     *,
     review_payload: dict[str, object] | None = None,
+    origin: tuple[str, SourceSubjectMaskRun] | None = None,
+    origins: dict[str, tuple[str, SourceSubjectMaskRun]] | None = None,
 ) -> None:
+    """Add one component seed; ``origins`` keeps the loaded source run (and its stage) it came from.
+
+    The seed payload's ``source_run`` names where the pixels originally came
+    from (a merged or backfilled run names its own upstream run), so the
+    source run assembly loaded is kept here, not looked up by that name.
+    """
     if component_name in seeds:
         existing = seeds[component_name].source_payload
         existing_stage = existing.get("source_stage")
@@ -793,6 +802,8 @@ def _add_component_seed(
             f"{existing_stage}/{existing_run} and {new_stage}/{new_run}."
         )
     seeds[component_name] = seed
+    if origins is not None and origin is not None:
+        origins[component_name] = origin
     if review_payload is not None:
         review_overrides[component_name] = review_payload
 
@@ -812,9 +823,17 @@ def _collect_component_seeds(
     promote_source_review: bool = False,
     assignment_keypoint_group: Optional[str] = None,
     assignment_keypoints_run: Optional[str] = None,
-) -> tuple[dict[str, RefinedSubjectComponentSeed], list[str], dict[str, dict[str, object]], Optional[dict[str, object]]]:
+) -> tuple[
+    dict[str, RefinedSubjectComponentSeed],
+    list[str],
+    dict[str, dict[str, object]],
+    Optional[dict[str, object]],
+    dict[str, tuple[str, SourceSubjectMaskRun]],
+]:
     seeds: dict[str, RefinedSubjectComponentSeed] = {}
     review_overrides: dict[str, dict[str, object]] = {}
+    origins: dict[str, tuple[str, SourceSubjectMaskRun]] = {}
+    raw, refined = "subject_mask_runs", "refined_subject_masks_runs"
     eyes_union_assignment_summary: Optional[dict[str, object]] = None
 
     if subject_source is not None:
@@ -826,6 +845,8 @@ def _collect_component_seeds(
                 review_overrides,
                 component_name,
                 _component_seed_from_source(subject_source, component_name),
+                origin=(raw, subject_source),
+                origins=origins,
             )
 
     if body_source is not None:
@@ -835,6 +856,8 @@ def _collect_component_seeds(
             review_overrides,
             "subject_body",
             _component_seed_from_source(body_source, "subject_body"),
+            origin=(raw, body_source),
+            origins=origins,
         )
 
     if body_refined_source is not None:
@@ -843,6 +866,8 @@ def _collect_component_seeds(
             review_overrides,
             "subject_body",
             _component_seed_from_refined_subject_source(body_refined_source, "subject_body"),
+            origin=(refined, body_refined_source),
+            origins=origins,
             review_payload=_approved_component_review_from_refined_source(
                 body_refined_source,
                 "subject_body",
@@ -864,6 +889,8 @@ def _collect_component_seeds(
                         review_overrides,
                         component_name,
                         _component_seed_from_source(eye_source, component_name),
+                        origin=(raw, eye_source),
+                        origins=origins,
                     )
                     eye_components.append(component_name)
         if not eye_components:
@@ -878,6 +905,8 @@ def _collect_component_seeds(
                 review_overrides,
                 component_name,
                 _component_seed_from_refined_subject_source(eye_refined_source, component_name),
+                origin=(refined, eye_refined_source),
+                origins=origins,
                 review_payload=_approved_component_review_from_refined_source(
                     eye_refined_source,
                     component_name,
@@ -893,6 +922,8 @@ def _collect_component_seeds(
             review_overrides,
             "swim_bladder",
             _component_seed_from_source(swim_source, "swim_bladder"),
+            origin=(raw, swim_source),
+            origins=origins,
         )
 
     if swim_refined_source is not None:
@@ -901,6 +932,8 @@ def _collect_component_seeds(
             review_overrides,
             "swim_bladder",
             _component_seed_from_refined_subject_source(swim_refined_source, "swim_bladder"),
+            origin=(refined, swim_refined_source),
+            origins=origins,
             review_payload=_approved_component_review_from_refined_source(
                 swim_refined_source,
                 "swim_bladder",
@@ -915,6 +948,8 @@ def _collect_component_seeds(
             review_overrides,
             component_name,
             _component_seed_from_refined_subject_source(source, component_name),
+            origin=(refined, source),
+            origins=origins,
             review_payload=_approved_component_review_from_refined_source(
                 source,
                 component_name,
@@ -938,6 +973,8 @@ def _collect_component_seeds(
                     review_overrides,
                     component_name,
                     assignment_seeds[component_name],
+                    origin=(raw, subject_source),
+                    origins=origins,
                 )
         elif not set(_EYE_COMPONENTS).issubset(existing_eye_components):
             raise ValueError(
@@ -961,7 +998,9 @@ def _collect_component_seeds(
     component_names = [name for name in CANONICAL_COMPONENT_ORDER if name in seeds]
     if not component_names:
         raise ValueError("At least one source run is required to assemble refined subject masks.")
-    return seeds, component_names, review_overrides, eyes_union_assignment_summary
+    if set(origins) != set(seeds):
+        raise RuntimeError(f"assembly lost the source of components {sorted(set(seeds) - set(origins))}")
+    return seeds, component_names, review_overrides, eyes_union_assignment_summary, origins
 
 
 def _apply_component_review_overrides(
@@ -984,6 +1023,37 @@ def _apply_component_review_overrides(
         intended_use="training",
         notes="auto_aggregated_from_component_review_statuses_after_assembly",
     )
+
+
+def _carried_seed_validity(
+    *,
+    component_names: Sequence[str],
+    component_origins: Mapping[str, tuple[str, SourceSubjectMaskRun]],
+    rows: int,
+) -> Optional[tuple[np.ndarray, dict[str, object]]]:
+    """Per-row validity the assembled run must carry for components that came from a mask seed.
+
+    Each component's source is the run assembly loaded it from
+    (``component_origins``), never a run looked up by the name in its payload:
+    a run made by ``merge_subject_mask_runs`` or a backfill names its own
+    upstream run there. The source's export validity is carried
+    (``assembled_run_seed_validity``): a seed's ``seed_valid``, an editable seed
+    run's ``seed_valid | edit_applied``, and every row for a source not from a
+    seed. A source made from a seed that carries no validity is refused, so an
+    empty seed row can never reach the assembled run as a reviewed absent.
+    """
+
+    entries = []
+    for name in component_names:
+        stage, source = component_origins[name]
+        entries.append({
+            "component": str(name), "source_stage": stage, "source_run": source.run_name,
+            "group": source.group, "mask_labels": list(source.mask_labels),
+        })
+    try:
+        return assembled_run_seed_validity(entries, rows=int(rows))
+    except SeedValidityError as exc:
+        raise ValueError(f"cannot assemble: {exc}") from exc
 
 
 def _parse_refined_component_runs(values: Optional[Sequence[str]]) -> dict[str, str]:
@@ -1088,7 +1158,7 @@ def assemble_refined_subject_run(
                 f"({row_identity_mode!r} != {source_identity_mode!r})."
             )
 
-    component_seeds, component_names, review_overrides, eyes_union_assignment_summary = _collect_component_seeds(
+    component_seeds, component_names, review_overrides, eyes_union_assignment_summary, component_origins = _collect_component_seeds(
         root=root,
         subject_source=subject_source,
         body_source=body_source,
@@ -1178,6 +1248,13 @@ def assemble_refined_subject_run(
             eyes_union_assignment_summary["keypoint_success_dataset"]
         )
         summary.update(assignment_keypoint_attrs)
+    seed_validity = _carried_seed_validity(
+        component_names=component_names,
+        component_origins=component_origins,
+        rows=int(reference_source.masks_roi.shape[0]),
+    )
+    if seed_validity is not None:
+        summary["seed_validity_carried"] = dict(seed_validity[1]["component_sources"])
     if dry_run:
         return summary
 
@@ -1274,6 +1351,7 @@ def assemble_refined_subject_run(
         stage_command=" ".join(sys.argv) if sys.argv else "unknown",
         extra_attrs=extra_attrs,
         provenance_inputs=provenance_inputs,
+        seed_validity=seed_validity,
     )
     _apply_component_review_overrides(
         refined.group,

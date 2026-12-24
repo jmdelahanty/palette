@@ -792,6 +792,31 @@ Both are dry runs unless `--apply` is given.
   corrected masks. A version's corrected masks seed only a version with the
   same head source.
 
+### Native tail review on chain-built stores and seeded masks
+
+The generator also runs on stores built by the training-store chain
+(`workflows/chains/training_store.json`) and on mask runs made from a
+promptable mask seed:
+
+- Crop runs written by the chain's crop providers have no
+  `detection_source`. The generator then derives each row's legacy code from
+  the refined detection review row the crop binds (`source_refined_detect_run`,
+  `source_refined_row_ids`): 1 for a row whose review source kind is
+  `interpolated`, 0 for any other kind, as the detection review backend
+  derives it. The rule and the review run are recorded in the version's
+  binding as `detection_source_derivation`. A crop run with neither is
+  refused. Crop runs that store `detection_source` are read as before.
+- A mask run made from a mask seed carries `seed_valid` and the
+  `seed_validity` record. A row and component counts as supervised only where
+  the seed was valid or a person drew and applied it (`seed_valid |
+  edit_applied`). Any row the model left empty and nobody drew is refused
+  ("Partially supervised mask rows are not accepted", with the components and
+  first rows). The rule and the digests are recorded in the binding as
+  `mask_supervision`. A mask run that came from a seed but carries no
+  validity is refused.
+- Every mask component must still be approved with method `manual` for
+  training; the labeling web app records `manual` by default.
+
 ### Pixel convention of mask-derived tail points
 
 Stored keypoints are `continuous` ROI points: pixel `i` is centred at
@@ -836,6 +861,7 @@ same pixels as before.
 - Existing versions are not rewritten, and export does not shift them. Their
   recipe id says which convention their mask-derived points are in.
 
+### Training export refuses tail labels whose masks were corrected
 
 A 19-point tail version (`refined_keypoints_runs/head_tail11_fins_edit_<version>`,
 from `native_mask_tail_review`, `recover_merged_subject_masks` or a mask-Apply
@@ -857,14 +883,67 @@ outdated rows are never dropped silently. A version whose sealed pixels or
 editable run cannot be found (or that matches more than one editable run) is
 refused as unverifiable.
 
-Two ways out:
+Three ways out:
 
 - Remake the version from the corrected masks. A mask Apply in the labeling
   web app publishes a successor for a keypoint-sourced version
   (`fisheye.training.mask_tail_apply_refresh`); otherwise run
   `native_mask_tail_review` or `recover_merged_subject_masks` with
   `--refined-mask-run <the corrected mask edit run>` and a new `--version`.
+  Remaking re-derives the labels, so hand-placed labels on mask-derived points
+  are lost.
+- Approve the labels again against the corrected masks (re-approval), which
+  keeps the existing labels. This is done in the labeling web app.
 - Give the outdated run another review state, so it is not the approved run.
+
+**Re-approval record.** A re-approval adds a `mask_reapproval` entry to the
+run's approved `keypoint_review_status` and changes nothing else:
+
+```json
+"mask_reapproval": {
+  "schema_id": "palette.keypoint_review.mask_reapproval",
+  "schema_version": 1,
+  "digest_rule": "palette.mask_derivation_row_pixels.v1",
+  "head_source": "keypoints",
+  "channels": ["subject_body", "swim_bladder"],
+  "sealed_mask_run": "subject_mask_runs/mask_tail_snapshot_v1",
+  "rows": [
+    {
+      "roi_idx": 2,
+      "runs": {"refined_subject_masks_runs/mask_tail_edit_v1": "<sha256>"},
+      "reapproved_by": "<reviewer>",
+      "reapproved_at_utc": "2026-12-23T17:43:52+00:00"
+    }
+  ]
+}
+```
+
+`rows` lists only re-approved outdated rows, each with who re-approved it and
+when. A later re-approval of other rows carries the earlier rows unchanged
+(digests, reviewer and time); a carried row whose masks changed again is
+outdated and is recorded under whoever re-approves it then. Each digest covers that row's
+derivation channels in one compared editable run, as the reviewer was shown
+them: sha256 over a header naming the digest rule, the channels and the array
+shape, then the uint8 pixels (`ROW_PIXEL_DIGEST_RULE` in
+`mask_derivation_currency`, the only definition). The record is written only
+for an approved run (`keypoint_review_state.write_keypoint_mask_reapproval`),
+and only by `mask_derivation_currency.reapprove_mask_derived_rows`, which
+refuses unless the version is outdated, the re-approved rows are exactly its
+outdated rows, and every row's current digest still equals the one shown.
+
+Export accepts a differing row when the record has a known schema version and
+digest rule, the same head source, channels and sealed run, lists the row,
+and the row's current digest in every compared run equals the recorded one.
+If every differing row is accepted, the version is exportable and the check
+reports `current; N row(s) re-approved against corrected masks` with the rows
+in `reapproved_rows`. Otherwise the version stays outdated, lists only the
+rows not accepted, and says how many others were re-approved. A later
+correction of a re-approved row makes that row outdated again. A record with
+an unknown schema version or digest rule, or a malformed one, makes the
+version unverifiable. Any ordinary review-status change (including approving
+again) rebuilds the status without the record, so the version is refused
+again until it is re-approved. The web app side (showing the corrected masks
+and writing the record) is a separate change.
 
 A remade version is current until its own masks, or the run it was taken
 from, are corrected again. The check is

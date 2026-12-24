@@ -244,6 +244,11 @@ def test_apply_publishes_the_run_group_only_and_validates_in_place(
     result = driver.import_refined_member_quality(**_args(bundle))
 
     assert result["status"] == "imported" and result["selector_eligible"] is False
+    # Over the composable member the driver seals the composable source.
+    assert result["manifest"]["schema_version"] == 3
+    assert planned["source_bindings"]["source_identity_kind"] == (
+        "composable_logical_arrays_v1"
+    )
     assert result["family_created"] is False
     assert result["standalone_content_sha256"] == planned["content_sha256"]
     assert result["manifest"] == planned["manifest"]
@@ -621,3 +626,50 @@ def test_dirty_producer_run_imports_with_its_dirty_flag_reported(
     result = driver.import_refined_member_quality(**_args(case))
     assert result["producer"]["producing_commit_dirty"] is True
     assert result["producer"]["allow_dirty_producer"] is True
+
+
+def test_run_sealed_before_the_composable_seal_still_validates_and_imports(
+    bundle: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compatibility: a whole-array source over the composable member.
+
+    Every driver run made before the composable seal carries this form; it
+    is reproduced here by the publisher's default (the option off).
+    """
+
+    real_publisher = driver.publish_selector_ineligible_subject_mask_quality_snapshot
+
+    def old_driver_publisher(*args: Any, **kwargs: Any) -> Any:
+        kwargs.pop("seal_verified_composable_source")
+        return real_publisher(*args, **kwargs)
+
+    monkeypatch.setattr(
+        driver,
+        "publish_selector_ineligible_subject_mask_quality_snapshot",
+        old_driver_publisher,
+    )
+    old_run = "quality_conn_whole_array"
+    _produce(bundle["recording"], bundle["base"], refined_run="refined_member", output_run=old_run)
+    case_args = _args(bundle, output_run=old_run)
+
+    standalone = driver.validate_refined_member_quality(**case_args)
+    assert standalone["status"] == "valid"
+    bindings = standalone["source_bindings"]
+    assert "source_identity_kind" not in bindings
+    member = zarr.open_group(
+        str(bundle["recording"] / "refined_subject_masks_runs/refined_member"),
+        mode="r",
+        use_consolidated=False,
+    )
+    assert bindings["dense_array_values_sha256"] == hashlib.sha256(
+        member["masks_roi"][...].tobytes()
+    ).hexdigest()
+    assert standalone["manifest"]["schema_version"] == 2
+
+    result = driver.import_refined_member_quality(**case_args)
+    assert result["status"] == "imported"
+    in_recording = driver.validate_refined_member_quality(
+        **dict(case_args, output_root=None)
+    )
+    assert in_recording["status"] == "valid"
+    assert in_recording["source_bindings"] == bindings

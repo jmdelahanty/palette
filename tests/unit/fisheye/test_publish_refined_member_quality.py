@@ -640,12 +640,10 @@ def test_bundle_member_works_inactive_and_after_activation(tmp_path: Path) -> No
         == bindings["manifest_digest"]
     )
     member = archive["refined_subject_masks_runs/refined_member"]
-    assert bindings["dense_array_values_sha256"] == sha256_array(
-        np.asarray(member["masks_roi"][...])
-    )
-    assert bindings["source_array_values_sha256"] == {
-        path: sha256_array(np.asarray(member[path][...]))
-        for path in driver.QUALITY_SOURCE_PATHS
+    declared = member_manifest["payload"]["logical_content"]["document"]["arrays"]
+    assert bindings["source_identity_kind"] == "composable_logical_arrays_v1"
+    assert bindings["source_array_logical_identities"] == {
+        path: declared[path] for path in driver.QUALITY_SOURCE_PATHS
     }
     masks = np.asarray(member["masks_roi"][...])
     expected = _expected_summary(masks)
@@ -684,6 +682,230 @@ def test_bundle_member_works_inactive_and_after_activation(tmp_path: Path) -> No
     for path in left:
         np.testing.assert_array_equal(left[path], right[path], err_msg=path)
     assert active["source_bindings"] == bindings
+
+
+def _bundle_recording(tmp_path: Path, *, worker_quality: bool = True) -> Path:
+    """The shared composable bundle recording, inactive."""
+
+    from fisheye.cluster.subject_masks.publish_recording_bundle import (
+        publish_recording_subject_mask_bundle,
+    )
+
+    fixture = conn._recording_publisher_fixture(tmp_path)  # noqa: SLF001
+    common = dict(fixture["common"])
+    if not worker_quality:
+        common["require_worker_quality"] = False
+    publish_recording_subject_mask_bundle(
+        raw_run="raw_member",
+        refined_run="refined_member",
+        quality_run="quality_default_member",
+        cache_run="cache_member",
+        bundle_id="bundle_member",
+        local_output_root=tmp_path / "bundle_outputs",
+        quality_scratch_root=tmp_path / "bundle_scratch",
+        quality_partition_roots=fixture["default"] if worker_quality else None,
+        **common,
+    )
+    return Path(fixture["analysis"])
+
+
+def _member_manifest(analysis: Path) -> dict[str, Any]:
+    archive = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
+    return dict(
+        archive["refined_subject_masks_runs/refined_member"].attrs["run_manifest"]
+    )
+
+
+def test_driver_run_over_composable_member_seals_the_members_masks_roi_identity(
+    tmp_path: Path,
+) -> None:
+    from fisheye.shared.zarr.subject_mask_final_layout_units import (
+        SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM,
+    )
+    from fisheye.shared.zarr.subject_mask_quality_manifest import (
+        quality_source_from_manifest,
+    )
+
+    analysis = _bundle_recording(tmp_path)
+    options = _options(
+        analysis,
+        tmp_path,
+        refined_run="refined_member",
+        output_run="quality_conn_composable",
+        source_compute_block_bytes=4 * 8 * 8,
+    )
+    result = driver.apply_refined_member_quality(**options)
+    member_manifest = _member_manifest(analysis)
+    declared = member_manifest["payload"]["logical_content"]["document"]["arrays"]
+    assert (
+        declared["masks_roi"]["digest_algorithm"]
+        == SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_ALGORITHM
+    )
+
+    run = zarr.open_group(
+        str(
+            Path(result["destination"]["store"])
+            / "subject_mask_quality_runs/quality_conn_composable"
+        ),
+        mode="r",
+        use_consolidated=False,
+    )
+    manifest = run.attrs["run_manifest"]
+    snapshot = manifest["payload"]["source_refined_subject_mask_snapshot"]
+    source = quality_source_from_manifest(snapshot)
+    # The owner's equality: the same rule on both sides, from metadata alone.
+    assert (
+        canonical_json_sha256(declared["masks_roi"])
+        == snapshot["dense_array_logical_identity_digest"]
+        == source.dense_array_logical_identity_digest
+    )
+    assert snapshot["source_identity_kind"] == "composable_logical_arrays_v1"
+    assert snapshot["manifest_digest"] == canonical_json_sha256(member_manifest)
+    assert snapshot["source_array_logical_identities"] == {
+        path: declared[path] for path in driver.QUALITY_SOURCE_PATHS
+    }
+    assert "dense_array_values_sha256" not in snapshot
+    assert "source_array_values_sha256" not in snapshot
+    # The narrow arrays stay bound by their whole-array sha256, and those are
+    # the member's actual bytes.
+    member = zarr.open_group(
+        str(analysis / "refined_subject_masks_runs/refined_member"),
+        mode="r",
+        use_consolidated=False,
+    )
+    for path in driver.QUALITY_SOURCE_PATHS:
+        if path != "masks_roi":
+            assert snapshot["source_array_logical_identities"][path]["sha256"] == (
+                sha256_array(np.asarray(member[path][...]))
+            ), path
+    # Existing composable grammar; the inline receipt is unchanged.
+    assert manifest["schema_version"] == 3
+    assert manifest["payload"]["logical_content"]["document"]["schema_version"] == 2
+    receipt = manifest["payload"]["write_receipt"]
+    assert receipt["schema_version"] == 3
+    assert receipt["source_mode"] == "inline_dense_quality_compute"
+    assert receipt["source_compute_block_count"] > 0
+    assert result["source_bindings"] == dict(snapshot)
+
+    validated = driver.validate_refined_member_quality(**_validate_options(options))
+    assert validated["status"] == "valid"
+    assert validated["source_bindings"] == dict(snapshot)
+
+
+def test_composable_source_differing_from_the_member_manifest_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run over other pixels that names the member (the old binding hole)."""
+
+    from fisheye.shared.zarr import subject_mask_quality_publication as publication
+    from fisheye.shared.zarr.subject_mask_final_layout_units import (
+        SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_UNIT_ROWS,
+    )
+
+    analysis = _bundle_recording(tmp_path)
+    options = _options(
+        analysis,
+        tmp_path,
+        refined_run="refined_member",
+        output_run="quality_conn_forged",
+        source_compute_block_bytes=4 * 8 * 8,
+    )
+    plan = driver.plan_refined_member_quality(**options)
+    member = zarr.open_group(
+        str(plan.recording / plan.refined_run_path), mode="r", use_consolidated=False
+    )
+    arrays = {path: np.asarray(member[path][...]) for path in driver.QUALITY_SOURCE_PATHS}
+    arrays["masks_roi"] = arrays["masks_roi"].copy()
+    arrays["masks_roi"][0, 1, 0, 0] ^= np.uint8(1)
+    masks = arrays["masks_roi"]
+    identities = {
+        path: dict(record)
+        for path, record in plan.source.source_array_logical_identities.items()
+    }
+    units = []
+    for start in range(0, masks.shape[0], SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_UNIT_ROWS):
+        stop = min(start + SUBJECT_MASK_COMPOSABLE_LOGICAL_IDENTITY_UNIT_ROWS, masks.shape[0])
+        units.append(
+            {
+                "start_row": start,
+                "stop_row": stop,
+                "decoded_bytes": int(masks[start:stop].nbytes),
+                "sha256": sha256_array(masks[start:stop]),
+            }
+        )
+    identities["masks_roi"] = {
+        **identities["masks_roi"],
+        "units": units,
+        "units_digest": canonical_json_sha256(units),
+    }
+    forged = publication.SubjectMaskQualityComposableSourceExpectation(
+        run_name=plan.source.run_name,
+        manifest_digest=plan.source.manifest_digest,
+        component_registry_digest=plan.source.component_registry_digest,
+        source_array_logical_identities=identities,
+    )
+    common = dict(
+        n_frames=plan.dimensions.n_frames,
+        components=plan.components,
+        source=forged,
+        source_manifest=plan.source_manifest,
+        destination=plan.destination,
+        run_id=plan.output_run,
+        shadow_root=plan.output_root,
+        scratch_root=plan.scratch_root,
+        policy=plan.policy,
+        source_compute_block_bytes=plan.source_compute_block_bytes,
+        created_by=driver.CREATED_BY,
+        run_provenance=driver.build_quality_run_provenance(plan),
+        seal_verified_composable_source=True,
+    )
+    with pytest.raises(ValueError, match="do not bind the published refined"):
+        publication.publish_selector_ineligible_subject_mask_quality_snapshot(
+            arrays, **common
+        )
+    assert not plan.destination.exists()
+    # With the publisher's binding removed, such a run can be sealed; the
+    # driver's validate still refuses it from metadata.
+    monkeypatch.setattr(
+        publication,
+        "_composable_expectation_is_manifest_declaration",
+        lambda *_args: True,
+    )
+    publication.publish_selector_ineligible_subject_mask_quality_snapshot(
+        arrays, **common
+    )
+    with pytest.raises(
+        driver.RefinedMemberQualityRefusal, match="differ from refined member"
+    ):
+        driver.validate_refined_member_quality(**_validate_options(options))
+
+
+def test_bundle_inline_quality_and_cache_keep_the_whole_array_form(
+    tmp_path: Path,
+) -> None:
+    """Preservation: the bundle's inline quality over a composable member.
+
+    Its presentation cache is bound by the quality publication's whole-array
+    masks_roi sha256 (cross-binding plus_quality_sha_v1), so the publisher's
+    default stays the whole-array source.
+    """
+
+    analysis = _bundle_recording(tmp_path, worker_quality=False)
+    archive = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
+    quality = archive["subject_mask_quality_runs/quality_default_member"].attrs[
+        "run_manifest"
+    ]
+    snapshot = quality["payload"]["source_refined_subject_mask_snapshot"]
+    assert "source_identity_kind" not in snapshot
+    member = archive["refined_subject_masks_runs/refined_member"]
+    assert snapshot["dense_array_values_sha256"] == sha256_array(
+        np.asarray(member["masks_roi"][...])
+    )
+    assert quality["schema_version"] == 2
+    bundle = archive["subject_mask_bundle_runs/bundle_member"].attrs["run_manifest"]
+    assert bundle["payload"]["cross_binding"]["identity_policy"] == (
+        "manifest_bound_composable_dense_identity_plus_quality_sha_v1"
+    )
 
 
 # --- Producing-code and environment binding ---------------------------------
