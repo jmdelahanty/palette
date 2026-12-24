@@ -126,7 +126,12 @@ def test_empty_seed_rows_get_their_own_task_ahead_of_the_rest(tmp_path, monkeypa
     assert draw["scope"]["target_roi_indices"] == [1] and rest["scope"]["target_roi_indices"] == [0, 2]
     assert draw["priority"] == 70 and rest["priority"] == 50
     assert draw["title"].startswith("Draw missing eye_left · 1 rows · ")
-    assert "not used as a label" in draw["notes"] and "notes" not in rest
+    # The note names the two ways to finish a row: draw the part, or mark it absent.
+    assert draw["notes"] == (
+        "The model left eye_left empty on these rows. Draw it, or mark it absent if the part cannot "
+        "be seen; a row neither drawn nor marked absent is not used as a label."
+    )
+    assert "save without drawing" not in draw["notes"] and "notes" not in rest
     assert draw["task_id"].endswith("-missing") and rest["task_id"].endswith("-seeded")
     assert draw["task_id"] != rest["task_id"]
     for task in tasks:
@@ -150,6 +155,32 @@ def test_a_row_that_was_drawn_and_applied_is_no_longer_missing(tmp_path, monkeyp
     run["edit_applied"][:] = edited
     _, (task,), _ = _plan(store, tmp_path, "eye_left", ["--split-empty-seed"])
     assert task["scope"]["target_roi_indices"] == [0, 1, 2]
+
+
+def test_a_row_marked_absent_is_no_longer_missing(tmp_path, monkeypatch, no_registry, capsys):
+    from fisheye.shared.subject_mask_seed_validity import write_marked_absent
+
+    store = _seeded_store(tmp_path, monkeypatch, one_eye_rows=(1,))
+    run = zarr.open_group(str(store), mode="r+", use_consolidated=False)[f"refined_subject_masks_runs/{EDITABLE}"]
+    column = list(run.attrs["mask_labels"]).index("eye_left")
+    mask = np.asarray(run["masks_roi"][1, column])
+    assert not mask.any()
+    write_marked_absent(run, component_name="eye_left", rows=[1], masks=mask[np.newaxis], flags=[True])
+    _, (task,), _ = _plan(store, tmp_path, "eye_left", ["--split-empty-seed"])
+    assert task["scope"]["target_roi_indices"] == [0, 1, 2]
+
+
+def test_the_note_for_the_body_does_not_offer_the_absent_mark(tmp_path, monkeypatch, no_registry):
+    store = _seeded_store(tmp_path, monkeypatch, one_eye_rows=(1,))
+    record = plan_mask_selection(
+        open_mask_selection_source(store, SEED),
+        MaskSelectionPolicy(component="subject_body", count=3, full_bouts=0, use_swim_bouts=False),
+    )
+    draw, _rest = mask_task_manifest(
+        record, record_path=tmp_path / "s.json", refined_run=EDITABLE, empty_seed_rows=[1])["tasks"]
+    assert draw["notes"] == (
+        "The model left subject_body empty on these rows. Draw it; a row that is not drawn is not used as a label."
+    )
 
 
 def test_without_the_option_the_task_is_unchanged(tmp_path, monkeypatch, no_registry, capsys):
