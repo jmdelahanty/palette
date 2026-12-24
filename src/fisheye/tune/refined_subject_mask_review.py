@@ -2850,7 +2850,10 @@ def _write_refined_subject_component_apply_rows(
         component_metrics["ipr"][int(roi_idx)] = np.float32(component_updates["ipr"][row_offset])
         component_metrics["solidity"][int(roi_idx)] = np.float32(component_updates["solidity"][row_offset])
         source_row_fingerprint[int(roi_idx)] = np.uint64(component_updates["source_row_fingerprint"][row_offset])
-        manual_override[int(roi_idx)] = bool(component_updates["manual_override"][row_offset])
+        # A mark is the annotator's decision about the row: it holds the row like a drawing does.
+        manual_override[int(roi_idx)] = bool(component_updates["manual_override"][row_offset]) or bool(
+            marked_absent is not None and marked_absent[row_offset]
+        )
         source_row_stale[int(roi_idx)] = bool(component_updates["source_row_stale"][row_offset])
         reason_labels[int(roi_idx)] = str(component_updates["reason_labels"][row_offset])
         _write_reason_label_row(component_group, reason_labels, int(roi_idx))
@@ -2920,7 +2923,10 @@ def _write_refined_subject_component_authority_rows(
     if component_edit_arr is not None:
         update_rows_by_chunk(component_edit_arr, rows, edited_flags)
     if manual_override_arr is not None:
-        update_rows_by_chunk(manual_override_arr, rows, edited_flags)
+        # A mark is the annotator's decision about the row: it holds the row like a drawing does.
+        held = [bool(edited) or bool(marked_absent is not None and marked_absent[offset])
+                for offset, edited in enumerate(edited_flags)]
+        update_rows_by_chunk(manual_override_arr, rows, held)
     if source_row_stale_arr is not None:
         update_rows_by_chunk(source_row_stale_arr, rows, [False] * len(rows))
     component_group.attrs["source_update_pending_rows"] = pending_rows

@@ -89,7 +89,7 @@ An older labeling server does not know the mark. It applies a marked save as a p
 
 - **The editor, the save route and the Apply call site** (`fisheye.labeling.web*`): palette-labeling's PR (`pal-ba9s`), built against the names above. Until it passes `marked_absent`, the live Apply clears marks on the rows it rewrites and never sets one.
 - **A check for never-reviewed crops** is deferred as a separate design.
-- `check_refined_subject_source_updates` auto-syncs a row from a changed source when the row has no manual override. A marked row has `edit_applied` false, so it is auto-synced and its mark cleared, as any writer without flags does. Whether a mark should hold the row back like a manual override is not decided here.
+- A mark holds its row like a drawing does (decided by the user, 2026-12-24): both batch row writers set the component's `manual_override` true on a row saved with a true mark, in the same step as the mark, and derive it from "differs from the seed" again when a later save clears the mark. `edit_applied` keeps meaning "differs from the seed". `check_refined_subject_source_updates` therefore does not auto-sync a marked row. This is in "Contract", not "Not done"; it is listed here because the first draft left it open.
 - The mask-tail successor rule (`fisheye.training.mask_tail_keypoints.supervision_after_edits`, `supervised_where_snapshot_target_valid_or_editable_run_edit_applied_v1`) is not extended. Its editable run is made from a snapshot, carries no seed validity, and so falls under "a mark changes nothing about validity" here.
 - `merge_subject_mask_runs` still refuses seed-derived sources; it copies no editable-run rows.
 - Not verified on real data: no store holds a mark yet.
@@ -97,3 +97,4 @@ An older labeling server does not know the mark. It applies a marked save as a p
 ## Decision log
 
 - 2026-12-24: design approved by the user; store half implemented. Decided here: keep `EXPORT_RULE` and record the new rule only where a mark exists; keep the selection digest at v2 with a member that appears only for a marked selection; carry marks through assembly as marks, not folded into `seed_valid`.
+- 2026-12-24: a true mark sets `manual_override`, so the source auto-sync does not overwrite a marked row (the user's decision, on the labeling owner's recommendation).

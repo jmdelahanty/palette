@@ -167,6 +167,22 @@ def test_drawing_over_a_marked_row_clears_the_mark_and_makes_it_valid_by_the_edi
     assert np.asarray(_run(store)["masks_roi"][2, EYE_L]).any()
 
 
+@pytest.mark.parametrize("policy", [AUTHORITY, REFRESH])
+def test_a_mark_holds_the_row_like_a_drawing_and_releases_it_when_cleared(store, policy):
+    """``manual_override`` is what keeps the source auto-sync from overwriting a row."""
+
+    def held(row):
+        return bool(np.asarray(_run(store)["components/eye_left/manual_override"][row]))
+
+    _apply(store, "eye_left", [0, 2], policy=policy)  # creates the component state; pixels equal the seed
+    assert not held(0) and not held(2)
+    _apply(store, "eye_left", [0, 2], marked_absent=[False, True], policy=policy)
+    assert held(2) and not held(0)
+    assert not np.asarray(_run(store)["edit_applied"][2, EYE_L])  # still "equals the seed"
+    _apply(store, "eye_left", [2], policy=policy)  # the mark is cleared, the row equals its seed again
+    assert not held(2)
+
+
 def test_the_single_row_writeback_clears_the_mark_of_the_row_it_draws(store):
     _apply(store, "swim_bladder", [3], marked_absent=[True])
     summary = review.write_refined_subject_mask_edit(
