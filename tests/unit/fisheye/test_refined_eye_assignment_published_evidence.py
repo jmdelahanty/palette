@@ -238,9 +238,9 @@ def test_published_component_run_yields_sealed_version_2_evidence(component_run)
     # Deterministic: a second resolve reproduces the same record.
     assert egs.build_refined_eye_assignment_evidence(root, RUN) == record
 
-    from fisheye.analysis.eye_angle_analysis import _require_v6_eye_assignment_evidence
+    from fisheye.analysis.eye_angle_analysis import require_component_eye_assignment_evidence
 
-    assert _require_v6_eye_assignment_evidence(record)["record_sha256"] == (
+    assert require_component_eye_assignment_evidence(record)["record_sha256"] == (
         record["record_sha256"]
     )
 
@@ -248,7 +248,7 @@ def test_published_component_run_yields_sealed_version_2_evidence(component_run)
 def test_published_keypoint_run_is_refused_by_v6_naming_run_and_method(
     keypoint_run,
 ) -> None:
-    from fisheye.analysis.eye_angle_analysis import _require_v6_eye_assignment_evidence
+    from fisheye.analysis.eye_angle_analysis import require_component_eye_assignment_evidence
 
     record = egs.build_refined_eye_assignment_evidence(_root(keypoint_run), RUN)
     assert record["schema_version"] == 2
@@ -256,7 +256,7 @@ def test_published_keypoint_run_is_refused_by_v6_naming_run_and_method(
     # assignment_parameters is null for the keypoint method, as in production.
     assert record["eyes_union_assignment_parameters"] is None
     with pytest.raises(ValueError) as caught:
-        _require_v6_eye_assignment_evidence(record)
+        require_component_eye_assignment_evidence(record)
     assert str(caught.value) == (
         f"eye_angle_analysis.v6 refuses {RUN_PATH}: its eye masks were assigned "
         f"with {KEYPOINT_METHOD!r}, not {COMPONENT_METHOD!r}; the subject-shape "
@@ -264,6 +264,55 @@ def test_published_keypoint_run_is_refused_by_v6_naming_run_and_method(
         "published source-validation receipt (common scientific authority, "
         "eye_left/eye_right assignment_method).)"
     )
+
+
+def test_public_component_assignment_requirement_accepts_and_refuses(
+    component_run,
+) -> None:
+    """Pin the public requirement on the published component-run record."""
+
+    from fisheye.analysis import eye_angle_analysis as eye_writer
+
+    record = egs.build_refined_eye_assignment_evidence(_root(component_run), RUN)
+    assert record["eyes_union_assignment_method"] == COMPONENT_METHOD
+    # Accept: a canonical-JSON copy equal to the record, not the same object.
+    admitted = eye_writer.require_component_eye_assignment_evidence(record)
+    assert admitted == record
+    assert admitted is not record
+
+    # Refuse: no assignment method recorded.
+    with pytest.raises(ValueError) as caught:
+        eye_writer.require_component_eye_assignment_evidence(
+            {**record, "eyes_union_assignment_method": None}
+        )
+    assert str(caught.value) == (
+        f"eye_angle_analysis.v6 refuses {RUN_PATH}: it records no eyes_union "
+        "assignment method (its published source-validation receipt (common "
+        "scientific authority, eye_left/eye_right assignment_method))."
+    )
+
+    # Refuse: the scientific identity names another method for one eye.
+    identity_methods = {"eye_left": COMPONENT_METHOD, "eye_right": KEYPOINT_METHOD}
+    with pytest.raises(ValueError) as caught:
+        eye_writer.require_component_eye_assignment_evidence(
+            {
+                **record,
+                "scientific_identity_present": True,
+                "scientific_identity_eye_assignment_methods": identity_methods,
+            }
+        )
+    assert str(caught.value) == (
+        f"eye_angle_analysis.v6 refuses {RUN_PATH}: its scientific identity "
+        f"names eye assignment methods {identity_methods!r}."
+    )
+    # ...and the identity check is skipped when no identity is present.
+    assert eye_writer.require_component_eye_assignment_evidence(
+        {
+            **record,
+            "scientific_identity_present": False,
+            "scientific_identity_eye_assignment_methods": identity_methods,
+        }
+    )["scientific_identity_eye_assignment_methods"] == identity_methods
 
 
 def test_sidecar_is_read_once_per_resolve(component_run, monkeypatch) -> None:
