@@ -20,6 +20,8 @@ import zarr
 
 from fisheye.shared.orange_crop_compression import (
     CQP_GOP1_RULE_ID,
+    CROP_SOURCE_COMPRESSION_ATTR,
+    recorded_crop_compression,
     CropCompressionRefusal,
     cqp_gop1_compression,
 )
@@ -52,7 +54,9 @@ from fisheye.shared.zarr.storage_planner import plan_storage
 from fisheye.shared.zarr.storage_profiles import TRAINING_IMMUTABLE_V1
 from fisheye.shared.zarr.training_crop_materialization import (
     ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP,
-    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP,
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2,
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION,
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR,
     SAMPLED_ACQUISITION_CROP_HYBRID_CQP_SOURCE_PIXELS,
     SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS,
     SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
@@ -78,7 +82,10 @@ ACQUISITION_HYBRID_CROP_WRITER_SCHEMA_ID = (
 )
 ACQUISITION_HYBRID_CROP_WRITER_SCHEMA_VERSION = 1
 
-PIXEL_SOURCE_CODE_MAP = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP
+# New runs write the version 2 map, whose labels say only where a row's pixels
+# came from; the compression is recorded in source_crop_compression.
+PIXEL_SOURCE_CODE_MAP = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_V2
+PIXEL_SOURCE_CODE_MAP_VERSION = ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION
 FALLBACK_REASON_CODE_MAP = ACQUISITION_HYBRID_FALLBACK_REASON_CODE_MAP
 
 _AUXILIARY_CONTRACTS = {
@@ -504,6 +511,7 @@ def build_sampled_acquisition_crop_hybrid_plan(
             "source_crop_video_stat": dict(source.video_stat),
             "roi_size_wh": [roi_width, roi_height],
             "pixel_source_code_map": PIXEL_SOURCE_CODE_MAP,
+            "pixel_source_code_map_version": PIXEL_SOURCE_CODE_MAP_VERSION,
             "fallback_reason_code_map": FALLBACK_REASON_CODE_MAP,
         },
     )
@@ -727,6 +735,7 @@ def write_sampled_acquisition_crop_hybrid(
             "acquisition_encoder_contract": dict(source.encoder_contract),
             "acquisition_crop_shape": [roi_height, roi_width],
             "pixel_source_code_map": PIXEL_SOURCE_CODE_MAP,
+            ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR: PIXEL_SOURCE_CODE_MAP_VERSION,
             "fallback_reason_code_map": FALLBACK_REASON_CODE_MAP,
             "fallback_policy": "sampled_images_full_zero_padded_v1",
             "source_pixels": (
@@ -838,10 +847,22 @@ def write_sampled_acquisition_crop_hybrid(
                 f"Persisted crop row {row} differs from its declared pixel provider."
             )
 
+    # The compression is provenance every run carries, under the attr and in
+    # the shape the acquisition crop-video training exports already use
+    # (source_crop_compression: the classify_crop_summary record plus the
+    # summary path and SHA-256), re-checked from the encoder contract.
+    run.attrs[CROP_SOURCE_COMPRESSION_ATTR] = {
+        **recorded_crop_compression(
+            source.encoder_contract["encoder"],
+            source.encoder_contract.get("crop_compression"),
+        ),
+        "summary_path": str(source.summary_path),
+        "summary_sha256": source.summary_sha256,
+    }
     # Name the stored pixels only under the rule the resolver applies to every
     # run of this provider (crop_consumer.authoritative_crop_roi_pixel_contract):
-    # lossless crop video and no full-frame fallback row.  Otherwise neither
-    # attr is written and the run stays unnamed.
+    # an admitted compression (lossless or constant QP) and no full-frame
+    # fallback row.  Otherwise neither attr is written and the run is unnamed.
     pixel_contract = sampled_acquisition_crop_roi_pixel_contract(run)
     if pixel_contract is not None:
         run.attrs["roi_pixel_contract"] = pixel_contract
@@ -917,6 +938,7 @@ __all__ = [
     "AcquisitionHybridCropPlan",
     "FALLBACK_REASON_CODE_MAP",
     "PIXEL_SOURCE_CODE_MAP",
+    "PIXEL_SOURCE_CODE_MAP_VERSION",
     "build_sampled_acquisition_crop_hybrid_plan",
     "decode_acquisition_crop_frames_exact",
     "resolve_acquisition_crop_source",

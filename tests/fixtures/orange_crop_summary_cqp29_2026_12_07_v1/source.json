@@ -1,0 +1,13 @@
+{
+ "classify_crop_summary": {
+  "lossless": false,
+  "profile_name": "external_crop_hevc_cqp_gop1",
+  "qp": 29,
+  "rule": "palette.orange_crop_cqp_gop1.v1",
+  "tuning": "hq"
+ },
+ "copied_on": "2026-12-23",
+ "description": "A real Orange recorder crop summary of a constant-QP (QP 29, external_crop_hevc_cqp_gop1) recording, copied byte for byte, read-only. The constant-QP training crop tests rest on it: the fixture changes only frames_encoded to match its synthetic crop metadata.",
+ "source_path": "/groups/johnson/johnsonlab/jeremy/recordings/2026_12_07_14_42_43_Cam2010094/cams/acquisition/external_crop_recorder/Cam2010094_crop_external_summary.json",
+ "source_sha256": "7eeb9d12c6e37a488f28ea4456a109c54321a96ebc4a6067caa220d30b2fe155"
+}

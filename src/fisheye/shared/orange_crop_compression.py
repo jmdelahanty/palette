@@ -125,6 +125,230 @@ def classify_crop_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
     return {**cqp_gop1_compression(summary), "lossless": False}
 
 
+LOSSLESS_PROFILE = "external_crop_hevc_lossless_gop1"
+
+
+def recorded_crop_compression(
+    encoder: Mapping[str, Any] | None,
+    crop_compression: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Re-check the compression a materialized crop run recorded from its summary.
+
+    A run records the crop encoder's fields (``encoder``) and, for a
+    constant-QP source only, the ``cqp_gop1_compression`` result
+    (``crop_compression``).  Returns the ``classify_crop_summary`` shape for
+    that source: ``{"rule", "tuning", "lossless": True}`` for the frozen
+    lossless GOP-1 encoder, or ``{"rule", "profile_name", "tuning", "qp",
+    "lossless": False}`` for ``palette.orange_crop_cqp_gop1.v1``.  The summary's
+    ``rate_control`` block is not recorded on a run; the recorded rule record
+    and the encoder's own ``rate_control_strategy`` and ``qp`` stand for it.
+    Raises ``CropCompressionRefusal`` naming every field that does not match.
+    """
+
+    if not isinstance(encoder, Mapping):
+        raise CropCompressionRefusal("crop run records no encoder block")
+
+    def mismatched(expected: Mapping[str, Any], observed: Mapping[str, Any], prefix: str) -> dict[str, Any]:
+        return {
+            f"{prefix}{key}": observed.get(key)
+            for key, value in expected.items()
+            if observed.get(key) != value or type(observed.get(key)) is not type(value)
+        }
+
+    if crop_compression is None:
+        mismatches = mismatched(
+            {
+                "codec": "hevc",
+                "profile_name": LOSSLESS_PROFILE,
+                "tuning": "lossless",
+                "rate_control_strategy": "lossless",
+                "qp": 0,
+                "resolved_gop_length": 1,
+            },
+            encoder,
+            "encoder.",
+        )
+        if mismatches:
+            raise CropCompressionRefusal(
+                f"crop run records no constant-QP rule and is not the lossless encoder: {mismatches}"
+            )
+        return {"rule": LOSSLESS_RULE_ID, "tuning": "lossless", "lossless": True}
+    if not isinstance(crop_compression, Mapping):
+        raise CropCompressionRefusal("crop_compression must be an object when recorded")
+    mismatches: dict[str, Any] = {}
+    if set(crop_compression) != {"rule", "profile_name", "tuning", "qp"}:
+        mismatches["crop_compression.keys"] = sorted(crop_compression)
+    mismatches.update(
+        mismatched(
+            {"rule": CQP_GOP1_RULE_ID, "profile_name": CQP_GOP1_PROFILE, "tuning": CQP_TUNING},
+            crop_compression,
+            "crop_compression.",
+        )
+    )
+    qp = _strict_int(crop_compression.get("qp"))
+    if qp is None or not QP_RANGE[0] <= qp <= QP_RANGE[1]:
+        mismatches["crop_compression.qp"] = crop_compression.get("qp")
+    mismatches.update(
+        mismatched(
+            {
+                "codec": "hevc",
+                "profile_name": CQP_GOP1_PROFILE,
+                "tuning": CQP_TUNING,
+                "rate_control_strategy": "cqp",
+                "resolved_gop_length": 1,
+            },
+            encoder,
+            "encoder.",
+        )
+    )
+    if qp is not None and _strict_int(encoder.get("qp")) != qp:
+        mismatches["encoder.qp"] = encoder.get("qp")
+    if mismatches:
+        raise CropCompressionRefusal(
+            f"crop run compression is neither lossless nor {CQP_GOP1_RULE_ID}: {mismatches}"
+        )
+    return {
+        "rule": CQP_GOP1_RULE_ID,
+        "profile_name": CQP_GOP1_PROFILE,
+        "tuning": CQP_TUNING,
+        "qp": qp,
+        "lossless": False,
+    }
+
+
+CROP_SOURCE_COMPRESSION_ATTR = "source_crop_compression"
+CROP_SOURCE_COMPRESSION_READ_SCHEMA_ID = "palette.crop_run_source_compression"
+CROP_SOURCE_COMPRESSION_READ_SCHEMA_VERSION = 1
+COMPRESSION_KIND_LOSSLESS = "lossless"
+COMPRESSION_KIND_CONSTANT_QP = "constant_qp"
+COMPRESSION_KIND_UNKNOWN = "unknown"
+_RECORD_SUMMARY_FIELDS = ("summary_path", "summary_sha256")
+
+
+def _admitted_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The rule fields of a ``source_crop_compression`` record, re-checked."""
+
+    rule = record.get("rule")
+    core = {key: value for key, value in record.items() if key not in _RECORD_SUMMARY_FIELDS}
+    if rule == LOSSLESS_RULE_ID:
+        if core != {"rule": LOSSLESS_RULE_ID, "tuning": "lossless", "lossless": True}:
+            raise CropCompressionRefusal(f"source_crop_compression is not the lossless record: {core}")
+        return core
+    if rule == CQP_GOP1_RULE_ID:
+        qp = _strict_int(core.get("qp"))
+        expected = {
+            "rule": CQP_GOP1_RULE_ID,
+            "profile_name": CQP_GOP1_PROFILE,
+            "tuning": CQP_TUNING,
+            "qp": qp,
+            "lossless": False,
+        }
+        if qp is None or not QP_RANGE[0] <= qp <= QP_RANGE[1] or core != expected:
+            raise CropCompressionRefusal(
+                f"source_crop_compression is not a {CQP_GOP1_RULE_ID} record: {core}"
+            )
+        return core
+    raise CropCompressionRefusal(f"source_crop_compression names no admitted rule: {rule!r}")
+
+
+def crop_run_source_compression(crop_group: Any) -> dict[str, Any]:
+    """The compression of the crop video a crop run's pixels came from.
+
+    The one reader every consumer uses.  It reads only what the run records:
+
+    - ``source_crop_compression`` (the ``classify_crop_summary`` result plus
+      the summary path and SHA-256), written by the acquisition crop-video
+      training exports and, since 2026-12-23, by the sampled acquisition-hybrid
+      training writer;
+    - for an acquisition-hybrid training run, ``acquisition_encoder_contract``
+      (its encoder fields and, for constant QP, ``crop_compression``), which
+      every run of that writer carries, older ones included.
+
+    When both are present they must agree.  Returns ``status`` ``recorded``
+    with ``kind`` ``lossless`` or ``constant_qp``, the admitted ``rule`` and
+    the recorded ``codec``, ``profile_name``, ``tuning``, ``qp`` and
+    ``resolved_gop_length`` (``None`` where the run does not record a field);
+    ``status`` ``not_recorded`` with ``kind`` ``unknown`` when the run records
+    no compression; or ``status`` ``not_admitted`` with the refusal when what it
+    records is not an admitted rule.  Nothing is inferred from file names,
+    videos or defaults.
+    """
+
+    attrs = crop_group.attrs
+    recorded_by: list[str] = []
+    record_core: dict[str, Any] | None = None
+    encoder: Mapping[str, Any] | None = None
+    summary: dict[str, Any] = {}
+    refusal: str | None = None
+    raw_record = attrs.get(CROP_SOURCE_COMPRESSION_ATTR)
+    if raw_record is not None:
+        recorded_by.append(CROP_SOURCE_COMPRESSION_ATTR)
+        if not isinstance(raw_record, Mapping):
+            refusal = "source_crop_compression is not an object"
+        else:
+            summary = {key: raw_record.get(key) for key in _RECORD_SUMMARY_FIELDS if key in raw_record}
+            try:
+                record_core = _admitted_record(raw_record)
+            except CropCompressionRefusal as exc:
+                refusal = str(exc)
+    encoder_contract = attrs.get("acquisition_encoder_contract")
+    binding_core: dict[str, Any] | None = None
+    if isinstance(encoder_contract, Mapping):
+        recorded_by.append("acquisition_encoder_contract")
+        candidate = encoder_contract.get("encoder")
+        encoder = candidate if isinstance(candidate, Mapping) else None
+        if refusal is None:
+            try:
+                binding_core = recorded_crop_compression(
+                    encoder, encoder_contract.get("crop_compression")
+                )
+            except CropCompressionRefusal as exc:
+                refusal = str(exc)
+    if refusal is None and record_core is not None and binding_core is not None:
+        if record_core != binding_core:
+            raise ValueError(
+                "source_crop_compression disagrees with acquisition_encoder_contract: "
+                f"{record_core} != {binding_core}"
+            )
+    core = record_core if record_core is not None else binding_core
+    result: dict[str, Any] = {
+        "schema_id": CROP_SOURCE_COMPRESSION_READ_SCHEMA_ID,
+        "schema_version": CROP_SOURCE_COMPRESSION_READ_SCHEMA_VERSION,
+        "recorded_by": recorded_by,
+        "status": "recorded",
+        "kind": COMPRESSION_KIND_UNKNOWN,
+        "rule": None,
+        "codec": None,
+        "profile_name": None,
+        "tuning": None,
+        "qp": None,
+        "resolved_gop_length": None,
+        "refusal": None,
+        **summary,
+    }
+    if refusal is not None:
+        result.update({"status": "not_admitted", "refusal": refusal})
+        return result
+    if core is None:
+        result["status"] = "not_recorded"
+        return result
+    result.update(
+        {
+            "kind": COMPRESSION_KIND_LOSSLESS if core["lossless"] else COMPRESSION_KIND_CONSTANT_QP,
+            "rule": core["rule"],
+            "tuning": core.get("tuning"),
+            "profile_name": core.get("profile_name"),
+            "qp": core.get("qp"),
+        }
+    )
+    if encoder is not None:
+        for key in ("codec", "profile_name", "qp", "resolved_gop_length"):
+            value = encoder.get(key)
+            if value is not None:
+                result[key] = value
+    return result
+
+
 def start_snapshot_crop_qp(snapshot: Mapping[str, Any]) -> int:
     """The crop QP Orange's recorder received, from the sealed start snapshot."""
 
@@ -151,6 +375,15 @@ def require_start_snapshot_qp(snapshot: Mapping[str, Any], qp: int) -> None:
 
 
 __all__ = [
+    "COMPRESSION_KIND_CONSTANT_QP",
+    "COMPRESSION_KIND_LOSSLESS",
+    "COMPRESSION_KIND_UNKNOWN",
+    "CROP_SOURCE_COMPRESSION_ATTR",
+    "CROP_SOURCE_COMPRESSION_READ_SCHEMA_ID",
+    "CROP_SOURCE_COMPRESSION_READ_SCHEMA_VERSION",
+    "LOSSLESS_PROFILE",
+    "crop_run_source_compression",
+    "recorded_crop_compression",
     "CQP_GOP1_PROFILE",
     "CQP_GOP1_RULE_ID",
     "CropCompressionRefusal",
