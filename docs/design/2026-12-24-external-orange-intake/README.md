@@ -313,7 +313,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 5. **Settled 2026-12-24, for now:** the registry marks, and set builders refuse a mixed set unless a named option admits it (section 7).
 6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
 7. **Pixel contract.** What does a store made from this producer say about its pixels? Proposal: the producer profile names its own pixel contract (luma made by the encoder from a colour frame, range as measured, not converted), and nothing made from an external recording carries the lab Orange's full-range label. Whether values are rescaled before a model sees them is a separate, later choice. Raised by palette-training-data; not decided.
-8. **Training stores without a crop stream.** The chain cannot seal one today (section 10). Whether it should, and how, belongs to the training chain's owner and to Jeremy. It decides whether boxes on the sample can be drawn through the canonical workflow.
+8. **Training stores without a crop stream.** The chain cannot seal one today (section 10). Answered in the training chain owner's session (2026-12-24, relayed by palette-training-data): Jeremy, "yes, we should make it possible to make crops just from the full frame video". That change is palette-training-data's to build in its chain and is not started; it is not part of this design's rollout. Until it exists, boxes on the sample cannot be drawn through the canonical workflow.
 
 ## Decision log
 
