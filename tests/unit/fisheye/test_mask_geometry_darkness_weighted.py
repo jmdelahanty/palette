@@ -15,16 +15,26 @@ import pytest
 from fisheye.shared.mask_geometry import (
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
     DARKNESS_WEIGHTED_FAILURE_REASONS,
     INSUFFICIENT_WEIGHTED_SUPPORT_REASON,
     MASK_TOUCHES_OUT_OF_FRAME_PADDING_REASON,
     PIXELS_UNAVAILABLE_REASON,
     REFERENCE_REGION_INSUFFICIENT_REASON,
+    REGISTERED_EYE_GEOMETRY_RECIPES,
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+    STORED_POINT_CONVENTION_KEY,
+    STORED_POINT_CONVENTION_RASTER_INDEX,
     DarknessWeightedEyeGeometryRecipe,
+    eye_geometry_recipe_kernel,
+    eye_geometry_recipe_stored_point_convention,
     measure_mask_ellipse,
     measure_mask_ellipse_darkness_weighted,
+    measure_mask_ellipse_darkness_weighted_edge,
     measure_mask_ellipse_moments,
     opencv_uint8_gaussian_kernel_size,
+    raster_index_points_to_pixel_edge,
     registered_eye_geometry_recipe,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
@@ -162,6 +172,7 @@ _CHANGES = {
     "min_foreground_pixels": 14,
     "min_axis_length_px": 1.5,
     "uncalibrated_parameters": ("blur_sigma_px",),
+    "stored_point_convention": STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
 }
 
 
@@ -208,6 +219,106 @@ def test_invalid_recipe_values_are_refused(field: str, value) -> None:
 def test_unknown_recipe_id_is_refused() -> None:
     with pytest.raises(ValueError, match="Unknown eye-geometry recipe"):
         registered_eye_geometry_recipe("darkness_weighted_second_moments_in_refined_mask_v0")
+
+
+def test_unknown_stored_point_convention_is_refused() -> None:
+    with pytest.raises(ValueError, match="stored_point_convention"):
+        dataclasses.replace(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1, stored_point_convention="pixel_center")
+
+
+# ------------------------------------------------- v2: the pixel-edge successor
+
+RECIPE_V2_SHA256 = "4750faf6c1ca0cce1ac03b17856880ddb2b27ca3587515b911aec282828a86cb"
+
+
+def test_v2_record_declares_the_edge_ruler_and_names_the_edge_kernel() -> None:
+    v1, v2 = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1, DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2
+    assert v2.recipe_id == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID == (
+        "darkness_weighted_second_moments_in_refined_mask_v2"
+    )
+    assert registered_eye_geometry_recipe(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID) is v2
+    assert set(REGISTERED_EYE_GEOMETRY_RECIPES) == {
+        DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+        DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+    }
+    # Same numerical values as v1; only the id and the stored ruler differ.
+    assert dataclasses.replace(
+        v2, recipe_id=v1.recipe_id, stored_point_convention=STORED_POINT_CONVENTION_RASTER_INDEX
+    ) == v1
+    record, v1_record = v2.record(), v1.record()
+    assert record[STORED_POINT_CONVENTION_KEY] == STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    assert record["kernel"] == "fisheye.shared.mask_geometry.measure_mask_ellipse_darkness_weighted_edge"
+    assert record["moments"]["coordinates"] == (
+        "pixel_edge_pixel_row_r_col_c_spans_x_c_to_c_plus_1_y_r_to_r_plus_1_"
+        "centre_at_x_c_plus_0.5_y_r_plus_0.5"
+    )
+    assert "raster_index_points_to_pixel_edge" in record["moments"]["centre_conversion"]
+    # Everything else, including the failure reasons and policy, is v1's.
+    changed = {"recipe_id", "kernel", "moments", STORED_POINT_CONVENTION_KEY}
+    assert set(record) - changed == set(v1_record) - changed
+    for key in set(v1_record) - changed:
+        assert record[key] == v1_record[key], key
+    assert {k: v for k, v in record["moments"].items() if k not in {"coordinates", "centre_conversion"}} == {
+        k: v for k, v in v1_record["moments"].items() if k != "coordinates"
+    }
+    assert v2.digest == canonical_json_sha256(record) == RECIPE_V2_SHA256
+    assert v2.digest != v1.digest == RECIPE_V1_SHA256
+
+
+def test_stored_point_convention_helper_states_each_recipe_and_refuses_unknown() -> None:
+    assert eye_geometry_recipe_stored_point_convention(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID) == (
+        STORED_POINT_CONVENTION_RASTER_INDEX
+    )
+    assert eye_geometry_recipe_stored_point_convention(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID) == (
+        STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    )
+    for unknown in ("darkness_weighted_second_moments_in_refined_mask_v0", None, ""):
+        with pytest.raises(ValueError, match="Unknown eye-geometry recipe"):
+            eye_geometry_recipe_stored_point_convention(unknown)
+
+
+def test_kernel_for_each_recipe_and_refusal_of_unregistered_values() -> None:
+    assert eye_geometry_recipe_kernel(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1) is (
+        measure_mask_ellipse_darkness_weighted
+    )
+    assert eye_geometry_recipe_kernel(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2) is (
+        measure_mask_ellipse_darkness_weighted_edge
+    )
+    for forged in (
+        dataclasses.replace(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1, blur_sigma_px=1.25),
+        # v1's id claiming the edge ruler, and v2's id claiming the raster ruler.
+        dataclasses.replace(
+            DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+            stored_point_convention=STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+        ),
+        dataclasses.replace(
+            DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+            stored_point_convention=STORED_POINT_CONVENTION_RASTER_INDEX,
+        ),
+    ):
+        with pytest.raises(ValueError, match="differ from the registered recipe"):
+            eye_geometry_recipe_kernel(forged)
+    with pytest.raises(ValueError, match="Unknown eye-geometry recipe"):
+        eye_geometry_recipe_kernel(
+            dataclasses.replace(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1, recipe_id="not_registered_v1")
+        )
+
+
+def test_v2_kernel_is_v1_with_centre_plus_half_pixel_only() -> None:
+    rng = np.random.default_rng(5)
+    for _ in range(8):
+        _angle, _coverage_map, image, mask = _random_eye(rng)
+        v1 = eye_geometry_recipe_kernel(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1)(
+            image, mask, None, None, DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
+        )
+        v2 = eye_geometry_recipe_kernel(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2)(
+            image, mask, None, None, DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2
+        )
+        assert v1.success and v2.success and v2.failure_reason is None
+        np.testing.assert_array_equal(v2.ellipse[:2], raster_index_points_to_pixel_edge(v1.ellipse[:2]))
+        np.testing.assert_array_equal(v2.ellipse[2:], v1.ellipse[2:])
+        for name in ("reference_level", "weight_sum", "positive_weight_pixel_count", "reference_pixel_count"):
+            assert getattr(v2, name) == getattr(v1, name)
 
 
 # ------------------------------------------------------------- prototype parity

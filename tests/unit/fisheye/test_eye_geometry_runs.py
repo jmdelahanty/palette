@@ -644,7 +644,7 @@ def test_provider_returning_wrong_shape_aborts(tmp_path: Path) -> None:
 def test_unregistered_recipe_is_refused_before_writing(tmp_path: Path) -> None:
     data = _synthetic_rows(4)
     with pytest.raises(ValueError, match="Unknown eye-geometry recipe"):
-        _produce(tmp_path, data, recipe_id="darkness_weighted_second_moments_in_refined_mask_v2")
+        _produce(tmp_path, data, recipe_id="darkness_weighted_second_moments_in_refined_mask_v0")
     output = zarr.open_group(str(tmp_path / "out.zarr"), mode="r", use_consolidated=False)
     assert "analysis" not in output
 
