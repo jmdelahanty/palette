@@ -327,3 +327,77 @@ def test_subject_shape_runs_are_catalogued_and_readable(tmp_path):
     assert out["source_acquisition_frame_index"].tolist() == [12, 10]
     assert out["components/subject_body/bspline_sample_xy"].shape == (2, 64, 2)
     assert out["attrs"]["stage_selector_eligible"] is False
+
+
+def _crop_summary_record(summary_name="orange_crop_summary_cqp29_2026_12_07_v1"):
+    from fisheye.shared.orange_crop_compression import classify_crop_summary
+
+    path = Path(__file__).resolve().parents[2] / "fixtures" / summary_name / "crop_external_summary.json"
+    summary = json.loads(path.read_text())
+    return {**classify_crop_summary(summary), "summary_path": str(path), "summary_sha256": "0" * 64}
+
+
+def test_crop_runs_state_their_source_compression_beside_the_pixel_format_name(tmp_path):
+    """Lossless and constant-QP crops share one pixel-format name; the catalogue says which is which."""
+
+    name = "orange_mono_pynvvc_luma_hybrid_uint8_v1"
+    constant_qp = _crop_summary_record()
+    assert constant_qp["qp"] == 29 and constant_qp["lossless"] is False
+    lossless = {"rule": "palette.orange_crop_lossless.v1", "tuning": "lossless", "lossless": True}
+    z = tmp_path / "rec_training.zarr"
+    root = zarr.open_group(str(z), mode="w")
+    crops = root.create_group("crop_runs")
+    for run, attrs in {
+        "compressed": {"roi_pixel_contract_name": name, "source_crop_compression": constant_qp},
+        "lossless": {"roi_pixel_contract_name": name, "source_crop_compression": lossless},
+        "silent": {"roi_pixel_contract_name": name},
+        "odd": {"source_crop_compression": {"rule": "something_else"}},
+    }.items():
+        group = crops.create_group(run)
+        group.attrs.update(attrs)
+        _arr(group, "roi_coordinates_full", np.zeros((2, 2), dtype=np.int32))
+    rows = {row["run"]: row for row in catalog.scan_runs(z)}
+    assert rows["compressed"]["declared_roi_pixel_contract_name"] == rows["lossless"]["declared_roi_pixel_contract_name"] == name
+    assert (
+        rows["compressed"]["crop_source_compression_status"],
+        rows["compressed"]["crop_source_compression_kind"],
+        rows["compressed"]["crop_source_compression_qp"],
+        rows["compressed"]["crop_source_compression_rule"],
+    ) == ("recorded", "constant_qp", 29, "palette.orange_crop_cqp_gop1.v1")
+    assert (rows["lossless"]["crop_source_compression_status"], rows["lossless"]["crop_source_compression_kind"]) == (
+        "recorded", "lossless",
+    )
+    # A run that says nothing is unknown, never assumed lossless.
+    assert (rows["silent"]["crop_source_compression_status"], rows["silent"]["crop_source_compression_kind"]) == (
+        "not_recorded", "unknown",
+    )
+    assert rows["odd"]["crop_source_compression_status"] == "not_admitted"
+    assert rows["odd"]["crop_source_compression_kind"] == "unknown"
+    assert "names no admitted rule" in rows["odd"]["crop_source_compression_reason"]
+    assert set(catalog.CROP_COMPRESSION_COLUMNS) <= set(catalog.RUN_COLUMNS)
+
+
+def test_crop_compression_disagreement_is_recorded_not_raised():
+    """A run whose two compression records disagree is reported as an error, never as either one."""
+
+    constant_qp = {k: v for k, v in _crop_summary_record().items() if k in ("rule", "profile_name", "tuning", "qp")}
+    attrs = {
+        "roi_pixel_contract_name": "orange_mono_pynvvc_luma_hybrid_uint8_v1",
+        "source_crop_compression": {"rule": "palette.orange_crop_lossless.v1", "tuning": "lossless", "lossless": True},
+        "acquisition_encoder_contract": {
+            "encoder": {"codec": "hevc", "profile_name": "external_crop_hevc_cqp_gop1", "tuning": "hq", "qp": 29,
+                        "rate_control_strategy": "cqp", "resolved_gop_length": 1},
+            "crop_compression": constant_qp,
+        },
+    }
+    columns = catalog.crop_compression_columns(attrs)
+    assert columns["crop_source_compression_status"] == "error"
+    assert "disagrees" in columns["crop_source_compression_reason"]
+    assert "crop_source_compression_kind" not in columns
+    assert columns["declared_roi_pixel_contract_name"] == "orange_mono_pynvvc_luma_hybrid_uint8_v1"
+    # The same encoder record on its own is a recorded constant-QP source.
+    del attrs["source_crop_compression"]
+    alone = catalog.crop_compression_columns(attrs)
+    assert (alone["crop_source_compression_status"], alone["crop_source_compression_kind"], alone["crop_source_compression_qp"]) == (
+        "recorded", "constant_qp", 29,
+    )

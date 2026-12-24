@@ -58,10 +58,16 @@ from fisheye.shared.subject_shape_coordinate_publication import (
 from fisheye.shared.eye_geometry_run_contract import eye_geometry_run_path
 from fisheye.shared.eye_geometry_source import (
     EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
+    EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCOPE,
     validate_live_eye_geometry_run_authority,
     validate_staged_subject_shape_eye_geometry_authority,
 )
 from fisheye.shared.zarr_io import open_zarr_root
+from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+    QUALITY_STORE_RECORDING_ARCHIVE,
+    SubjectMaskQualityRunMissingError,
+    validate_live_subject_mask_quality_eye_verdict_record,
+)
 from fisheye.shared.tail_coordinate_publication import (
     load_completed_ineligible_tail_kinematics_coordinate_publication,
     load_tail_kinematics_coordinate_publication,
@@ -312,6 +318,99 @@ def _verify_v7_eye_geometry_source(root: Any, attrs: Mapping[str, Any]) -> None:
         ) from exc
 
 
+def _verify_mask_quality_source(root: Any, attrs: Mapping[str, Any]) -> None:
+    """Require a gated v6/v7 run's sealed eye-mask quality run to be the live run.
+
+    Metadata level, like the eye-geometry re-check: no array contents are
+    read (see ``validate_live_subject_mask_quality_eye_verdict_record`` for
+    exactly what is checked).  The run is found where the sealed record says:
+    in this recording, or in the separate quality store at the absolute path
+    the record seals.  That path is the store the gated run is bound to; a
+    store that was deleted or moved is refused, not searched for.  Importing
+    the quality run into the recording is the intended route.  Not checked:
+    the quality arrays' bytes against their recorded digests (the full
+    admission or the quality driver's ``validate`` re-hashes them).  Ungated
+    runs carry no ``mask_quality`` source contract and are not affected.
+    """
+
+    method = attrs.get("method_version")
+    record = attrs["eye_angle_source_contracts"]["mask_quality"]["quality_run"]
+    run_path = record.get("run_path") if isinstance(record, Mapping) else None
+    store = record.get("quality_store") if isinstance(record, Mapping) else None
+    where = (
+        f"{run_path}"
+        if store == QUALITY_STORE_RECORDING_ARCHIVE
+        else f"{run_path} in quality store {store}"
+    )
+    try:
+        validate_live_subject_mask_quality_eye_verdict_record(root, record)
+    except SubjectMaskQualityRunMissingError as exc:
+        detail = str(exc).rstrip(".")
+        raise ValueError(
+            f"{method} sealed eye-mask quality run {where} is missing: {detail}."
+        ) from exc
+    except ValueError as exc:
+        detail = str(exc).rstrip(".")
+        raise ValueError(
+            f"{method} sealed eye-mask quality run {where} is not current: {detail}."
+        ) from exc
+
+
+def _expected_subject_shape_selector_eligibility(
+    attrs: Mapping[str, Any],
+    source_authority: Mapping[str, Any],
+    execution_profile: WorkflowExecutionProfile,
+) -> bool:
+    """The subject-shape lifecycle an eye-angle run is re-checked against.
+
+    Under the production profile it is selector eligible, as for every stage.
+    Under the selector-ineligible canary profile it is the lifecycle the run
+    sealed when it read the subject shape: a candidate authority (with
+    ``candidate_admission``) sealed a selector-ineligible candidate; a
+    canonical authority sealed a selector-eligible publication (its builder
+    requires ``stage_selector_eligible`` true, and that attribute is among
+    the sealed ``source_contract_attrs``).  The canonical case is admitted
+    only for runs that are selector-ineligible by construction
+    (``eye_angle_analysis.v7`` and mask-quality-gated runs), whose candidate
+    status says nothing about the subject shape they read; any other
+    canary eye-angle run over a selector-eligible subject shape is refused
+    by name.  The digest-bound authority, the live subject-shape attributes
+    and the sealed publication metadata are then validated against this
+    lifecycle by ``validate_staged_subject_shape_eye_geometry_authority``, so
+    a subject shape whose lifecycle changed since the seal is refused.
+    The eye-angle run itself is resolved by the profile's lifecycle as
+    before: a candidate never verifies under the production profile.
+    """
+
+    if execution_profile.expected_selector_eligible:
+        return True
+    contract_attrs = source_authority.get("source_contract_attrs")
+    sealed_selector_eligible = (
+        source_authority.get("authority_scope")
+        == EYE_GEOMETRY_STAGED_SUBJECT_SHAPE_AUTHORITY_SCOPE
+        and "candidate_admission" not in source_authority
+        and isinstance(contract_attrs, Mapping)
+        and contract_attrs.get("stage_selector_eligible") is True
+    )
+    if not sealed_selector_eligible:
+        return False
+    source_contracts = attrs.get("eye_angle_source_contracts")
+    ineligible_by_construction = attrs.get(
+        "method_version"
+    ) == EYE_ANGLE_METHOD_VERSION_V7 or (
+        isinstance(source_contracts, Mapping) and "mask_quality" in source_contracts
+    )
+    if not ineligible_by_construction:
+        raise ValueError(
+            f"Eye-angle candidate ({attrs.get('method_version')}) sealed a "
+            "selector-eligible subject-shape publication; selector-ineligible "
+            "verification over a selector-eligible subject shape is supported only "
+            f"for {EYE_ANGLE_METHOD_VERSION_V7} and mask-quality-gated runs, which "
+            "are selector-ineligible by construction."
+        )
+    return True
+
+
 def _verify_eye_angles(
     zarr_path: Path,
     availability: StageAvailability,
@@ -401,20 +500,39 @@ def _verify_eye_angles(
             raise ValueError(
                 "Eye-angle geometry source contract lacks its staged authority."
             )
-        validate_staged_subject_shape_eye_geometry_authority(
-            root,
-            run_name=source_subject_shape_run,
-            authority=source_authority,
-            verify_payload=False,
-            expected_selector_eligible=(execution_profile.expected_selector_eligible),
-            publication_metadata_proof=(
-                session.subject_shape_metadata_proofs.get(source_subject_shape_run)
-                if session is not None
-                else None
-            ),
+        expected_subject_shape_eligible = (
+            _expected_subject_shape_selector_eligibility(
+                attrs, source_authority, execution_profile
+            )
         )
+        try:
+            validate_staged_subject_shape_eye_geometry_authority(
+                root,
+                run_name=source_subject_shape_run,
+                authority=source_authority,
+                verify_payload=False,
+                expected_selector_eligible=expected_subject_shape_eligible,
+                publication_metadata_proof=(
+                    session.subject_shape_metadata_proofs.get(source_subject_shape_run)
+                    if session is not None
+                    else None
+                ),
+            )
+        except ValueError as exc:
+            if (
+                expected_subject_shape_eligible
+                is execution_profile.expected_selector_eligible
+            ):
+                raise
+            raise ValueError(
+                f"Subject shape {source_subject_shape_run!r}: the selector-ineligible "
+                "eye-angle candidate sealed it as a selector-eligible publication, "
+                f"and it does not verify as one: {exc}"
+            ) from exc
         if attrs.get("method_version") == EYE_ANGLE_METHOD_VERSION_V7:
             _verify_v7_eye_geometry_source(root, attrs)
+        if "mask_quality" in source_contracts:
+            _verify_mask_quality_source(root, attrs)
     except Exception as exc:
         return StageAvailability(
             stage_id=availability.stage_id,
