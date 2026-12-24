@@ -77,7 +77,11 @@ from ..shared.subject_mask_stale import sync_source_subject_mask_stale_payload
 from ..shared.subject_mask_seed_validity import (
     EDITABLE_SEED_VALIDITY_ATTR,
     SEED_VALID_ARRAY,
+    MarkedAbsentError,
+    carried_marked_absent_flags,
+    check_marked_absent_flags,
     editable_run_seed_validity,
+    write_marked_absent,
 )
 from ..shared.run_provenance import build_run_provenance_from_stage_record
 from ..shared.stage_provenance import build_stage_provenance, write_stage_provenance
@@ -2789,9 +2793,14 @@ def _write_refined_subject_component_apply_rows(
     edited_masks_batch: np.ndarray,
     component_updates: Mapping[str, np.ndarray],
     row_update_reason: str,
+    marked_absent: Optional[Sequence[bool]] = None,
 ) -> None:
     run_group = refined.group
     comp_idx = int(refined.component_to_index[component_name])
+    # Refused before any pixel is written; None clears the rows' marks below.
+    marked_absent = check_marked_absent_flags(
+        component_name=component_name, masks=edited_masks_batch[:, comp_idx], flags=marked_absent
+    )
     masks_arr = run_group["masks_roi"]
     metrics = run_group["metrics"]
     edit_arr = run_group["edit_applied"]
@@ -2848,6 +2857,10 @@ def _write_refined_subject_component_apply_rows(
         if int(roi_idx) in pending_rows:
             pending_rows.remove(int(roi_idx))
 
+    write_marked_absent(
+        run_group, component_name=component_name, rows=roi_indices,
+        masks=edited_masks_batch[:, comp_idx], flags=marked_absent,
+    )
     component_group.attrs["source_update_pending_rows"] = pending_rows
     mark_component_rows_updated(
         component_group,
@@ -2867,11 +2880,16 @@ def _write_refined_subject_component_authority_rows(
     roi_indices: Sequence[int],
     edited_masks_batch: np.ndarray,
     row_update_reason: str,
+    marked_absent: Optional[Sequence[bool]] = None,
 ) -> None:
     """Persist canonical pixels and minimal live state without derived writes."""
 
     run_group = refined.group
     comp_idx = int(refined.component_to_index[component_name])
+    # Refused before any pixel is written; None clears the rows' marks below.
+    marked_absent = check_marked_absent_flags(
+        component_name=component_name, masks=edited_masks_batch[:, comp_idx], flags=marked_absent
+    )
     masks_arr = run_group["masks_roi"]
     edit_arr = run_group["edit_applied"]
     component_group = run_group.require_group("components").require_group(component_name)
@@ -2898,6 +2916,7 @@ def _write_refined_subject_component_authority_rows(
 
     update_rows_by_chunk(masks_arr, rows, masks, tail_index=(comp_idx,))
     update_rows_by_chunk(edit_arr, rows, edited_flags, tail_index=(comp_idx,))
+    write_marked_absent(run_group, component_name=component_name, rows=rows, masks=masks, flags=marked_absent)
     if component_edit_arr is not None:
         update_rows_by_chunk(component_edit_arr, rows, edited_flags)
     if manual_override_arr is not None:
@@ -2952,7 +2971,12 @@ def _apply_refined_subject_roi_rows(
     update_reason: Optional[str] = None,
     compute_workers: int = 1,
     derived_update_policy: str = DERIVED_UPDATE_POLICY_AUTHORITY_ONLY,
+    marked_absent: Optional[Sequence[bool]] = None,
 ) -> tuple[int, ...]:
+    """Apply edited rows. ``marked_absent``: one bool per row, in ``roi_indices``
+    order, for the single component of the call ("this part is absent"; the
+    row's mask must be empty). Omitted, the rows' marks are cleared."""
+
     _reject_immutable_canonical_refined_target(
         refined.group,
         run_name=str(refined.run_name),
@@ -2966,6 +2990,15 @@ def _apply_refined_subject_roi_rows(
     normalized_rows = tuple(_normalize_roi_indices(roi_indices, total_rois))
     normalized_components = _normalize_refined_component_names(refined, component_names)
     edited_batch = _normalize_refined_edited_masks_batch(refined, normalized_rows, edited_masks_batch)
+    if marked_absent is not None:
+        # Checked here, before the first masks_roi write of any component.
+        if len(normalized_components) != 1:
+            raise MarkedAbsentError("marked_absent is given for exactly one component per call")
+        marked_absent = check_marked_absent_flags(
+            component_name=normalized_components[0],
+            masks=edited_batch[:, int(refined.component_to_index[normalized_components[0]])],
+            flags=marked_absent,
+        )
     resolved_derived_policy = str(derived_update_policy or "").strip().lower()
     if resolved_derived_policy not in DERIVED_UPDATE_POLICIES:
         raise ValueError(
@@ -2993,6 +3026,7 @@ def _apply_refined_subject_roi_rows(
                 roi_indices=normalized_rows,
                 edited_masks_batch=edited_batch,
                 row_update_reason=resolved_reason,
+                marked_absent=marked_absent,
             )
         updated_at_utc = _finalize_refined_subject_apply(
             refined,
@@ -3037,6 +3071,7 @@ def _apply_refined_subject_roi_rows(
             edited_masks_batch=edited_batch,
             component_updates=component_updates,
             row_update_reason=resolved_reason,
+            marked_absent=marked_absent,
         )
 
     updated_at_utc = _finalize_refined_subject_apply(
@@ -3359,6 +3394,7 @@ def _write_refined_subject_mask_authority_row(
     run_group = context.refined.group
     run_group["masks_roi"][int(roi_idx), int(context.comp_idx)] = np.asarray(binary_mask, dtype=np.uint8)
     run_group["edit_applied"][int(roi_idx), int(context.comp_idx)] = True
+    write_marked_absent(run_group, component_name=context.component_name, rows=(int(roi_idx),))
 
     component_group = context.component_group
     component_edit_applied = component_group.get("edit_applied")
@@ -3608,6 +3644,8 @@ def sync_refined_subject_mask_metadata(
         update_mode="interactive",
         update_method=REFINED_SUBJECT_SYNC_METHOD,
         derived_update_policy=DERIVED_UPDATE_POLICY_REFRESH,
+        # The pixels are rewritten unchanged, so the rows keep their absent marks.
+        marked_absent=carried_marked_absent_flags(run_group, normalized_component, normalized_rows),
     )
 
     changed_count = 0

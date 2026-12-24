@@ -17,19 +17,37 @@ travels:
   seed's validity;
 - ``training_row_validity``: per row and component, whether the export may
   supervise it. For a seed run that is ``seed_valid``; for an editable run it
-  is ``seed_valid | edit_applied`` (a person who drew and applied a row makes
-  it supervised). A run that carries no seed validity returns ``None`` and is
+  is ``seed_valid | edit_applied | marked_absent`` (a person who drew and
+  applied a row, or marked the part absent, makes it supervised). A run that
+  carries no seed validity returns ``None`` and is
   exported exactly as before, unless its provenance says it came from a seed
   (including through ``upstream_component_provenance``), which is refused: its
   empty rows cannot be told from reviewed absents;
 - ``assembled_run_seed_validity``: what ``assemble_refined_subject_masks``
   carries for components it copies from seed-derived sources.
+
+The explicit "this part is absent" mark
+(docs/design/2026-12-24-mask-absent-mark/README.md) is owned here too.
+``edit_applied`` means "the mask differs from the seed", so an applied empty
+mask on an empty seed row leaves both terms false. An editable run therefore
+may hold ``marked_absent`` ``(N, C)``, created on the first true mark:
+
+- ``write_marked_absent`` (checked first by ``check_marked_absent_flags``) is
+  what the row writers call where they write ``edit_applied``;
+- ``marked_absent_cells`` and ``refined_run_row_validity_terms`` read it;
+- ``refuse_marked_nonempty_masks`` is the export's refusal of a marked cell
+  whose mask has pixels;
+- ``assembled_run_marked_absent`` and ``carried_marked_absent_flags`` carry
+  it through assembly and through a rewrite of unchanged pixels.
+
+A run without the array behaves exactly as before the mark existed.
 """
 
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Mapping, Optional, Sequence
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -41,11 +59,27 @@ SEED_METHOD_PREFIX = "promptable_subject_mask_seed_"
 # On the editable run (refined_subject_masks_runs/<run>).
 EDITABLE_SEED_VALIDITY_ATTR = "seed_validity"
 EDITABLE_SEED_VALIDITY_SCHEMA = "palette.refined_subject_mask_seed_validity.v1"
+# Recorded in every editable run's ``seed_validity`` attr and in exports of
+# runs that hold no mark. It is a record, never compared, and stays as it is:
+# existing stores carry it, and a run without marks is supervised by exactly
+# this rule.
 EXPORT_RULE = "supervised_where_seed_valid_or_edit_applied"
+# The explicit absent mark, on the editable run only.
+MARKED_ABSENT_ARRAY = "marked_absent"
+# v1: the parts that can truly be out of view. Never ``subject_body``.
+MARKED_ABSENT_COMPONENTS = ("eye_left", "eye_right", "swim_bladder")
+MARKED_ABSENT_CONTRACT_ATTR = "marked_absent_contract"
+MARKED_ABSENT_SCHEMA = "palette.refined_subject_mask_marked_absent.v1"
+# Recorded where a run holds at least one mark.
+MARKED_ABSENT_RULE = "supervised_where_seed_valid_or_edit_applied_or_marked_absent"
 
 
 class SeedValidityError(ValueError):
     """Seed validity is malformed, missing where it is required, or not the seed's."""
+
+
+class MarkedAbsentError(SeedValidityError):
+    """An absent mark is refused, or a stored mark contradicts its mask or its contract."""
 
 
 def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label: str) -> np.ndarray:
@@ -255,9 +289,12 @@ def assembled_run_seed_validity(
     ``component_sources`` holds, per assembled component in run order,
     ``{"component", "source_stage", "source_run", "group", "mask_labels"}``.
     Each source's export validity (:func:`training_row_validity`) is read as
-    the export would read it: a seed run gives ``seed_valid``, an editable run
-    of a seed gives ``seed_valid | edit_applied``, a source that is not from a
-    seed gives every row. So the assembled run's ``seed_valid`` already holds
+    the export would read it, less the absent marks: a seed run gives
+    ``seed_valid``, an editable run of a seed gives ``seed_valid |
+    edit_applied``, a source that is not from a seed gives every row. The
+    source's marks are not folded in: assembly carries them as the assembled
+    run's own ``marked_absent`` (:func:`assembled_run_marked_absent`), so a
+    marked row stays valid by its mark and the mark can still be withdrawn. So the assembled run's ``seed_valid`` already holds
     the source's applied edits, and the assembled run's own ``edit_applied``
     (reset by assembly) adds rows edited after assembly. A source made from a
     seed that carries no validity is refused by :func:`training_row_validity`.
@@ -276,7 +313,7 @@ def assembled_run_seed_validity(
         labels = [str(name) for name in item["mask_labels"]]
         key = (stage, run)
         if key not in cache:
-            cache[key] = training_row_validity(
+            cache[key] = _validity_without_marks(
                 item["group"], stage_group=stage, mask_labels=labels, rows=int(rows),
                 label=f"{stage}/{run}",
             )
@@ -305,6 +342,45 @@ def assembled_run_seed_validity(
         "export_rule": EXPORT_RULE,
     }
     return carried, attr
+
+
+@dataclass(frozen=True)
+class RowValidityTerms:
+    """The terms of an editable run's row validity, each ``(N, C)`` bool; ``valid`` is their OR."""
+
+    seed_valid: np.ndarray
+    edit_applied: np.ndarray
+    marked_absent: np.ndarray
+    valid: np.ndarray
+
+
+def _editable_run_validity_terms(
+    group: Any, *, mask_labels: Sequence[str], rows: int, label: str
+) -> RowValidityTerms:
+    """The terms of a run that carries a checked ``seed_validity`` record (the caller checked it)."""
+
+    attr = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
+    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+    if attr.get("seed_valid_sha256") != _array_sha256(valid):
+        raise SeedValidityError(f"{label}/{SEED_VALID_ARRAY} changed after the editable run was made")
+    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label)
+    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label)
+    if marked is None:
+        # No array: exactly the rule and the result before the mark existed.
+        return RowValidityTerms(valid, edited, np.zeros_like(valid), valid | edited)
+    return RowValidityTerms(valid, edited, marked, valid | edited | marked)
+
+
+def _validity_without_marks(
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+) -> Optional[np.ndarray]:
+    """:func:`training_row_validity` less the absent marks (same refusals), for assembly."""
+
+    valid = training_row_validity(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
+    if valid is None or stage_group != "refined_subject_masks_runs" or MARKED_ABSENT_ARRAY not in group:
+        return valid
+    terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label)
+    return terms.seed_valid | terms.edit_applied
 
 
 def training_row_validity(
@@ -340,11 +416,8 @@ def training_row_validity(
         raise SeedValidityError(f"{label} has {SEED_VALID_ARRAY} without a valid {EDITABLE_SEED_VALIDITY_ATTR} record")
     if list(attr.get("components") or []) != [str(name) for name in mask_labels]:
         raise SeedValidityError(f"{label} seed validity components differ from its mask_labels")
-    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label)
-    if attr.get("seed_valid_sha256") != _array_sha256(valid):
-        raise SeedValidityError(f"{label}/{SEED_VALID_ARRAY} changed after the editable run was made")
-    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label)
-    return valid | edited
+    terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label)
+    return terms.valid
 
 
 def refined_run_row_validity(
@@ -356,8 +429,8 @@ def refined_run_row_validity(
 
     For a generator that has only a store path (or an open root group), a
     refined run name and the component names it wants. The rule is
-    :func:`training_row_validity`'s (``seed_valid | edit_applied`` for a run
-    that carries seed validity, whether made by ``prepare_refined_subject_run``
+    :func:`training_row_validity`'s (``seed_valid | edit_applied |
+    marked_absent`` for a run that carries seed validity, whether made by ``prepare_refined_subject_run``
     or by assembly; ``None`` for a run with no seed validity and no seed in its
     provenance; refused, ``SeedValidityError``, for a seed-derived run without
     validity or with validity that does not match its record). Returns
@@ -365,6 +438,58 @@ def refined_run_row_validity(
     when ``component_names`` is ``None``. A store path is opened read-only with
     unconsolidated metadata (a training store is a mutable archive). With
     ``refined_run=None``, ``store_or_root`` is the refined run's own group.
+    """
+
+    group, label, labels, rows = _refined_run_group(store_or_root, refined_run)
+    valid = training_row_validity(
+        group, stage_group="refined_subject_masks_runs", mask_labels=labels, rows=rows, label=label,
+    )
+    if valid is None or component_names is None:
+        return valid
+    return np.asarray(valid, dtype=bool)[:, _component_columns(labels, component_names, label=label)]
+
+
+def refined_run_row_validity_terms(
+    store_or_root: Any,
+    refined_run: str | None = None,
+    component_names: Sequence[str] | None = None,
+) -> Optional[RowValidityTerms]:
+    """The terms of :func:`refined_run_row_validity`, same arguments, same refusals.
+
+    ``None`` exactly where that function returns ``None`` (a run with no seed
+    validity and no seed in its provenance). Otherwise ``.seed_valid``,
+    ``.edit_applied``, ``.marked_absent`` and ``.valid`` (their OR), each
+    ``(N, len(component_names))`` bool. A run without the ``marked_absent``
+    array gives all false for that term.
+    """
+
+    group, label, labels, rows = _refined_run_group(store_or_root, refined_run)
+    if training_row_validity(
+        group, stage_group="refined_subject_masks_runs", mask_labels=labels, rows=rows, label=label,
+    ) is None:
+        return None
+    terms = _editable_run_validity_terms(group, mask_labels=labels, rows=rows, label=label)
+    if component_names is None:
+        return terms
+    columns = _component_columns(labels, component_names, label=label)
+    return RowValidityTerms(*(
+        np.asarray(term, dtype=bool)[:, columns]
+        for term in (terms.seed_valid, terms.edit_applied, terms.marked_absent, terms.valid)
+    ))
+
+
+def _component_columns(labels: Sequence[str], component_names: Sequence[str], *, label: str) -> list[int]:
+    missing = [name for name in component_names if str(name) not in labels]
+    if missing:
+        raise SeedValidityError(f"{label} has no components {missing}")
+    return [list(labels).index(str(name)) for name in component_names]
+
+
+def _refined_run_group(store_or_root: Any, refined_run: str | None) -> tuple[Any, str, list[str], int]:
+    """The refined run's group, its label, its mask labels and its row count.
+
+    ``store_or_root`` is a store path, an open root group, or (with
+    ``refined_run=None``) the refined run's own group.
     """
 
     if isinstance(store_or_root, (str, bytes)) or hasattr(store_or_root, "__fspath__"):
@@ -390,20 +515,330 @@ def refined_run_row_validity(
         rows = int(group["source_crop_row_ids"].shape[0])
     else:
         raise SeedValidityError(f"{label} has neither masks_roi nor source_crop_row_ids to count rows")
-    valid = training_row_validity(
-        group, stage_group="refined_subject_masks_runs", mask_labels=labels, rows=rows, label=label,
-    )
-    if valid is None or component_names is None:
-        return valid
-    missing = [name for name in component_names if str(name) not in labels]
-    if missing:
-        raise SeedValidityError(f"{label} has no components {missing}")
-    return np.asarray(valid, dtype=bool)[:, [labels.index(str(name)) for name in component_names]]
+    return group, label, labels, rows
+
+
+# ---------------------------------------------------------------------------
+# the explicit absent mark
+
+
+def _marked_absent_matrix(
+    group: Any, *, mask_labels: Sequence[str], rows: int | None, label: str
+) -> np.ndarray | None:
+    """The run's ``marked_absent`` ``(N, C)``, or ``None`` when the run has no such array.
+
+    A mark on a component that cannot be marked is refused: nothing in
+    Palette writes one, and it would supervise an empty body.
+    """
+
+    if MARKED_ABSENT_ARRAY not in group:
+        return None
+    try:
+        marked = _bool_matrix(group, MARKED_ABSENT_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+    except SeedValidityError as exc:
+        raise MarkedAbsentError(str(exc)) from exc
+    forbidden = [
+        str(name) for index, name in enumerate(mask_labels)
+        if str(name) not in MARKED_ABSENT_COMPONENTS and bool(marked[:, index].any())
+    ]
+    if forbidden:
+        raise MarkedAbsentError(
+            f"{label}/{MARKED_ABSENT_ARRAY} marks {forbidden} absent; only "
+            f"{list(MARKED_ABSENT_COMPONENTS)} can be marked"
+        )
+    return marked
+
+
+def marked_absent_contract(mask_labels: Sequence[str]) -> dict[str, Any]:
+    """The ``marked_absent_contract`` attr of a run that holds the array."""
+
+    return {
+        "schema": MARKED_ABSENT_SCHEMA,
+        "array": MARKED_ABSENT_ARRAY,
+        "components": [str(name) for name in mask_labels],
+        "markable_components": [name for name in MARKED_ABSENT_COMPONENTS if name in set(map(str, mask_labels))],
+        "rule": MARKED_ABSENT_RULE,
+        "meaning": "true_means_a_person_stated_the_part_is_absent_and_the_mask_is_empty",
+    }
+
+
+def check_marked_absent_flags(
+    *, component_name: str, masks: Any, flags: Optional[Sequence[bool]], label: str = "refined subject-mask run"
+) -> Optional[list[bool]]:
+    """Refuse flags that cannot be written; return them as bools. Reads and writes no store.
+
+    ``masks`` holds the component's mask of each row being written, in the
+    order of ``flags``. Refused: a flag count other than the row count, a true
+    flag for a component outside ``MARKED_ABSENT_COMPONENTS``, and a true flag
+    on a row whose mask is not all zero. ``None`` stays ``None``.
+    """
+
+    if flags is None:
+        return None
+    if isinstance(flags, (str, bytes)) or np.ndim(flags) != 1:
+        raise MarkedAbsentError(f"{label}: marked_absent must be a sequence of one bool per row")
+    values = [bool(flag) for flag in flags]
+    count = int(len(masks))
+    if len(values) != count:
+        raise MarkedAbsentError(
+            f"{label}: marked_absent has {len(values)} flags for {count} rows of {component_name!r}"
+        )
+    if not any(values):
+        return values
+    if str(component_name) not in MARKED_ABSENT_COMPONENTS:
+        raise MarkedAbsentError(
+            f"{label}: {component_name!r} cannot be marked absent; only {list(MARKED_ABSENT_COMPONENTS)} can"
+        )
+    drawn = [offset for offset, flag in enumerate(values) if flag and bool(np.any(np.asarray(masks[offset])))]
+    if drawn:
+        raise MarkedAbsentError(
+            f"{label}: {component_name!r} is marked absent on rows whose mask is not empty "
+            f"(positions in the batch: {drawn[:10]})"
+        )
+    return values
+
+
+def write_marked_absent(
+    group: Any,
+    *,
+    component_name: str,
+    rows: Sequence[int],
+    masks: Any = None,
+    flags: Optional[Sequence[bool]] = None,
+) -> bool:
+    """Set ``marked_absent[row, component]`` for the rows a writer is writing; return whether it wrote.
+
+    ``group`` is the refined run's own group, ``masks`` the component's mask of
+    each row in ``rows`` order (what the writer writes to ``masks_roi``).
+    ``flags`` gives one bool per row. With ``flags=None`` every row's cell is
+    set false when the array exists, and the array is never created: a writer
+    that says nothing clears the mark on the rows it rewrites (``masks`` is
+    not needed then). The array is
+    created, filled false and chunked like the run's ``edit_applied``, only
+    when a flag is true. Everything is checked
+    (:func:`check_marked_absent_flags`) before anything is written.
+    """
+
+    label = str(getattr(group, "path", "") or "refined subject-mask run")
+    row_list = [int(row) for row in rows]
+    if flags is None:
+        if MARKED_ABSENT_ARRAY not in group:
+            return False  # a run without the array is written exactly as before the mark existed
+        values = [False] * len(row_list)
+    else:
+        if masks is None:
+            raise MarkedAbsentError(f"{label}: marked_absent flags need the masks being written")
+        values = check_marked_absent_flags(component_name=component_name, masks=masks, flags=flags, label=label)
+        if len(values) != len(row_list):
+            raise MarkedAbsentError(f"{label}: marked_absent has {len(values)} flags for {len(row_list)} rows")
+    labels = [str(name) for name in group.attrs.get("mask_labels") or []]
+    if str(component_name) not in labels:
+        raise MarkedAbsentError(f"{label} has no component {component_name!r}")
+    column = labels.index(str(component_name))
+    if MARKED_ABSENT_ARRAY not in group:
+        if not any(values):
+            return False
+        if "edit_applied" not in group:
+            raise MarkedAbsentError(f"{label} has no edit_applied to shape {MARKED_ABSENT_ARRAY} after")
+        edits = group["edit_applied"]
+        if len(edits.shape) != 2 or int(edits.shape[1]) != len(labels):
+            raise MarkedAbsentError(f"{label}/edit_applied is not (N, {len(labels)})")
+        layout: dict[str, Any] = {"chunks": tuple(int(v) for v in edits.chunks)}
+        if getattr(edits, "shards", None) is not None:
+            layout["shards"] = tuple(int(v) for v in edits.shards)
+        array = group.create_array(
+            MARKED_ABSENT_ARRAY, shape=tuple(int(v) for v in edits.shape), dtype=bool,
+            fill_value=False, overwrite=False, **layout,
+        )
+        group.attrs[MARKED_ABSENT_CONTRACT_ATTR] = marked_absent_contract(labels)
+    else:
+        array = group[MARKED_ABSENT_ARRAY]
+        if (
+            np.dtype(array.dtype) != np.dtype(bool) or len(array.shape) != 2
+            or int(array.shape[1]) != len(labels)
+        ):
+            raise MarkedAbsentError(f"{label}/{MARKED_ABSENT_ARRAY} is not (N, {len(labels)}) bool")
+    total = int(array.shape[0])
+    if any(row < 0 or row >= total for row in row_list):
+        raise MarkedAbsentError(f"{label}: rows outside [0, {total})")
+    current = np.asarray(array[:, column], dtype=bool)
+    wrote = False
+    for row, value in zip(row_list, values):
+        if bool(current[row]) != value:
+            array[row, column] = value
+            wrote = True
+    return wrote
+
+
+def marked_absent_cells(
+    store_or_root: Any,
+    refined_run: str | None = None,
+    component_name: str | None = None,
+    rows: Sequence[int] | None = None,
+) -> list[bool]:
+    """Whether ``component_name`` is marked absent on each of ``rows``: one bool per row.
+
+    All false for a run without the array. ``store_or_root`` and
+    ``refined_run`` are as in :func:`refined_run_row_validity` (the refined
+    run's own group with ``refined_run=None``, or a store path or root group
+    with the run's name). ``rows=None`` gives every row.
+    """
+
+    group, label, labels, total = _refined_run_group(store_or_root, refined_run)
+    if component_name is None or str(component_name) not in labels:
+        raise MarkedAbsentError(f"{label} has no component {component_name!r}")
+    row_list = list(range(total)) if rows is None else [int(row) for row in rows]
+    if any(row < 0 or row >= total for row in row_list):
+        raise MarkedAbsentError(f"{label}: rows outside [0, {total})")
+    marked = _marked_absent_matrix(group, mask_labels=labels, rows=total, label=label)
+    if marked is None:
+        return [False] * len(row_list)
+    column = marked[:, labels.index(str(component_name))]
+    return [bool(column[row]) for row in row_list]
+
+
+def carried_marked_absent_flags(group: Any, component_name: str, rows: Sequence[int]) -> Optional[list[bool]]:
+    """The flags a writer passes to keep the marks of rows whose pixels it rewrites unchanged.
+
+    ``None`` when none of the rows is marked, so a run without marks is
+    written exactly as before.
+    """
+
+    if MARKED_ABSENT_ARRAY not in group:
+        return None
+    flags = marked_absent_cells(group, None, component_name, rows)
+    return flags if any(flags) else None
+
+
+def marked_absent_matrix(
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int | None, label: str
+) -> np.ndarray | None:
+    """A run's marks ``(N, C)``, or ``None`` when it holds no true mark (only editable runs can)."""
+
+    if stage_group != "refined_subject_masks_runs":
+        return None
+    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label)
+    return marked if marked is not None and bool(marked.any()) else None
+
+
+def refuse_marked_nonempty_masks(
+    group: Any,
+    *,
+    stage_group: str,
+    mask_labels: Sequence[str],
+    rows: int,
+    label: str,
+    read_masks: Callable[[list[int], int], Any],
+) -> np.ndarray | None:
+    """Refuse a run with a marked cell whose mask has pixels; return its marks, ``None`` without any.
+
+    For a reader about to train from the run (the export). ``read_masks(rows,
+    channel)`` returns the masks of those rows of that channel. Such a cell
+    says two things at once, so the reader must not train it either way. It
+    applies whether or not the run carries seed validity.
+    """
+
+    marked = marked_absent_matrix(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
+    if marked is None:
+        return None
+    for channel, name in enumerate(mask_labels):
+        marked_rows = [int(row) for row in np.flatnonzero(marked[:, channel])]
+        if not marked_rows:
+            continue
+        masks = np.asarray(read_masks(marked_rows, channel))
+        masks = masks.reshape(len(marked_rows), -1)
+        drawn = [row for row, mask in zip(marked_rows, masks) if bool(mask.any())]
+        if drawn:
+            raise MarkedAbsentError(
+                f"{label}: {name!r} is marked absent on rows whose mask is not empty ({drawn[:10]}); "
+                "such a row is neither a drawn part nor an absent one"
+            )
+    return marked
+
+
+def validity_export_rule(marked: np.ndarray | None) -> str:
+    """The rule a reader records for a seeded run: unchanged unless the run holds a mark."""
+
+    return EXPORT_RULE if marked is None else MARKED_ABSENT_RULE
+
+
+def assembled_run_marked_absent(
+    component_sources: Sequence[Mapping[str, Any]], *, rows: int, masks: Sequence[Any] | None = None
+) -> np.ndarray | None:
+    """The marks ``(N, C)`` an assembled run carries, ``None`` when no copied component is marked.
+
+    ``component_sources`` is as in :func:`assembled_run_seed_validity`. A
+    component copied from an editable run carries that run's marks for it;
+    one copied from ``subject_mask_runs`` has none. ``masks``, when given,
+    holds the assembled masks per component in the same order, and a marked
+    row whose assembled mask has pixels is refused.
+    """
+
+    cache: dict[tuple[str, str], np.ndarray | None] = {}
+    columns: list[np.ndarray] = []
+    for position, item in enumerate(component_sources):
+        component = str(item["component"])
+        stage, run = str(item["source_stage"]), str(item["source_run"])
+        labels = [str(name) for name in item["mask_labels"]]
+        key = (stage, run)
+        if key not in cache:
+            cache[key] = marked_absent_matrix(
+                item["group"], stage_group=stage, mask_labels=labels, rows=int(rows), label=f"{stage}/{run}",
+            )
+        marked = cache[key]
+        if marked is None or component not in labels:
+            columns.append(np.zeros((int(rows),), dtype=bool))
+            continue
+        column = np.asarray(marked[:, labels.index(component)], dtype=bool)
+        if masks is not None and column.any():
+            check_marked_absent_flags(
+                component_name=component, masks=np.asarray(masks[position])[column],
+                flags=[True] * int(column.sum()), label=f"assembled from {stage}/{run}",
+            )
+        columns.append(column)
+    carried = np.stack(columns, axis=1) if columns else np.zeros((int(rows), 0), dtype=bool)
+    return carried if bool(carried.any()) else None
+
+
+def write_assembled_marked_absent(group: Any, marked: np.ndarray | None) -> dict[str, int]:
+    """Write the carried marks into a new assembled run; return the marked row count per component."""
+
+    counts: dict[str, int] = {}
+    if marked is None:
+        return counts
+    labels = [str(name) for name in group.attrs.get("mask_labels") or []]
+    for column, name in enumerate(labels):
+        rows = [int(row) for row in np.flatnonzero(marked[:, column])]
+        if not rows:
+            continue
+        masks = np.asarray(group["masks_roi"].get_orthogonal_selection(
+            (np.asarray(rows, dtype=np.int64), np.asarray([column], dtype=np.int64))))[:, 0]
+        write_marked_absent(group, component_name=name, rows=rows, masks=masks, flags=[True] * len(rows))
+        counts[name] = len(rows)
+    return counts
 
 
 __all__ = [
     "ASSEMBLED_SOURCE_STAGE",
+    "MARKED_ABSENT_ARRAY",
+    "MARKED_ABSENT_COMPONENTS",
+    "MARKED_ABSENT_CONTRACT_ATTR",
+    "MARKED_ABSENT_RULE",
+    "MARKED_ABSENT_SCHEMA",
+    "MarkedAbsentError",
+    "RowValidityTerms",
+    "assembled_run_marked_absent",
+    "carried_marked_absent_flags",
+    "check_marked_absent_flags",
+    "marked_absent_cells",
+    "marked_absent_contract",
+    "marked_absent_matrix",
     "refined_run_row_validity",
+    "refined_run_row_validity_terms",
+    "refuse_marked_nonempty_masks",
+    "validity_export_rule",
+    "write_assembled_marked_absent",
+    "write_marked_absent",
     "assembled_run_seed_validity",
     "EDITABLE_SEED_VALIDITY_ATTR",
     "EDITABLE_SEED_VALIDITY_SCHEMA",
