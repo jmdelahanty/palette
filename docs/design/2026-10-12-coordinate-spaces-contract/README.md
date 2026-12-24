@@ -558,8 +558,8 @@ session, handed over by PR-monitor.
 - Ownership (Jeremy, 2026-12-23):
   - this record's owner writes the plan;
   - the eye-angle session (`pal-tkgk`) owns the survey and the eye-geometry successor design;
-  - the subject-shape session owns the subject-shape successor design;
-  - the owner of the tail-posture successor is unsettled; see the addendum.
+  - the subject-shape session owns the subject-shape and tail-posture successor designs;
+  - step 1 (edge-ruler kernels) merged as palette#664 (`36004437`, 2026-12-24).
 - Plan, open decisions and evidence: [`pixel_ruler_unification_2026-12-23.md`](pixel_ruler_unification_2026-12-23.md).
 
 ### Orientation check, omnifin0, 2026-11-15 (NIR filters off)
