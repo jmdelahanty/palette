@@ -12,6 +12,11 @@ come from the head source the caller names; there is no fallback between them:
 - ``masks``: the pixel centroids of the approved mask run's own
   ``swim_bladder``, ``eye_left`` and ``eye_right`` channels. No keypoint run is
   read; the snout tip is mask-derived and fins start missing.
+
+The point layout is the caller's choice too (``--pose-schema``): the 19-point
+``head_tail11_fins_v2`` (default), or the 15-point ``head_tail11_v1``, which
+has no pectoral fin points (keypoint runs ``head_tail11_seed_<version>`` and
+``head_tail11_edit_<version>``). Both head sources work with both layouts.
 """
 
 from __future__ import annotations
@@ -43,7 +48,10 @@ from fisheye.shared.subject_mask_seed_validity import (
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.training.mask_tail_keypoints import (
+    NO_FINS_SCHEMA_NAME,
     SCHEMA_NAME,
+    layout_snout_index,
+    recipe_for_schema,
     supervised_mask_pixels,
     unsupervised_derivation_blocks,
     CONTINUOUS_PIXEL_EDGE_POINTS,
@@ -59,12 +67,25 @@ from fisheye.training.recover_merged_subject_masks import (
 )
 from fisheye.training.recovered_mask_review_payload import (
     build_review_payload,
+    refuse_other_layout_version,
     run_paths,
 )
 from fisheye.training.recovered_subject_mask_source import use_refined_mask_snapshot
 
 MAX_SOURCE_BYTES = 512 * 1024 * 1024
 HEAD_LABELS = ("swim_bladder", "eye_left", "eye_right")
+# Point layouts a native version can be generated in; the first is the default.
+NATIVE_POSE_SCHEMAS = (SCHEMA_NAME, NO_FINS_SCHEMA_NAME)
+
+
+def checked_native_pose_schema(value):
+    """``value`` if it names a native point layout; refuse anything else."""
+    if value not in NATIVE_POSE_SCHEMAS:
+        raise ValueError(
+            f"Unknown native pose schema {value!r}; expected one of "
+            + ", ".join(repr(name) for name in NATIVE_POSE_SCHEMAS)
+        )
+    return value
 
 
 def _approved(value):
@@ -236,7 +257,9 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
     }
 
 
-def _partial_supervision(supervised, labels, row_crop_ids, row_frames, *, head_source):
+def _partial_supervision(
+    supervised, labels, row_crop_ids, row_frames, *, head_source, pose_schema=SCHEMA_NAME
+):
     """The ``partial_supervision`` record: per affected row, what is unsupervised
     and which points are therefore not derived from the masks.
 
@@ -249,8 +272,9 @@ def _partial_supervision(supervised, labels, row_crop_ids, row_frames, *, head_s
     """
     from fisheye.utils.extend_keypoint_skeleton import _schema_to_attr_payload
 
-    _, schema = _schema_to_attr_payload(SCHEMA_NAME)
+    _, schema = _schema_to_attr_payload(pose_schema)
     names = schema["keypoint_labels"]
+    snout_index = layout_snout_index(pose_schema)
     rows = []
     not_derived = 0
     for row in np.flatnonzero(~np.asarray(supervised, bool).all(axis=1)):
@@ -261,7 +285,7 @@ def _partial_supervision(supervised, labels, row_crop_ids, row_frames, *, head_s
         points = (
             [names[i] for i, label in enumerate(HEAD_LABELS) if label in head_blocked]
             + (list(names[3:14]) if tail_blocked else [])
-            + ([names[18]] if snout_blocked else [])
+            + ([names[snout_index]] if snout_blocked else [])
         )
         not_derived += len(points)
         rows.append(
@@ -300,7 +324,7 @@ def _row_ids(group, crop_frames):
 
 def read_native_source(
     archive, *, mask_run, keypoint_run=None, head_source=NATIVE_HEAD_SOURCE_KEYPOINTS,
-    keep_partially_supervised_rows=False,
+    keep_partially_supervised_rows=False, pose_schema=SCHEMA_NAME,
 ):
     """Snapshot one native source; ``head_source`` names where head points come from.
 
@@ -308,15 +332,19 @@ def read_native_source(
     option existed. ``masks`` refuses a ``keypoint_run`` and reads none.
     ``keep_partially_supervised_rows`` keeps rows with an unsupervised mask
     component (recorded in ``target_valid_channels`` and the binding).
+    ``pose_schema`` is the layout whose point names the partial-supervision
+    record lists; nothing else read here depends on it.
     """
     checked_native_head_source(head_source)
+    checked_native_pose_schema(pose_schema)
     if head_source == NATIVE_HEAD_SOURCE_MASKS:
         if keypoint_run is not None:
             raise ValueError(
                 "Head source 'masks' reads no keypoint run; do not name one"
             )
         return _read_native_mask_head_source(
-            archive, mask_run=mask_run, keep_partial=keep_partially_supervised_rows
+            archive, mask_run=mask_run, keep_partial=keep_partially_supervised_rows,
+            pose_schema=pose_schema,
         )
     # The native archive contains mutable reviewed labels; consolidated metadata
     # must not hide new groups or current review attrs while taking the snapshot.
@@ -402,7 +430,7 @@ def read_native_source(
     partial = (
         _partial_supervision(
             target_valid, labels, mask_ids, frames[mask_ids],
-            head_source=NATIVE_HEAD_SOURCE_KEYPOINTS,
+            head_source=NATIVE_HEAD_SOURCE_KEYPOINTS, pose_schema=pose_schema,
         )
         if keep_partially_supervised_rows
         else None
@@ -464,7 +492,9 @@ def read_native_source(
     return arrays, labels, binding
 
 
-def _read_native_mask_head_source(archive, *, mask_run, keep_partial=False):
+def _read_native_mask_head_source(
+    archive, *, mask_run, keep_partial=False, pose_schema=SCHEMA_NAME
+):
     """Snapshot approved masks; head points are their head-channel centroids.
 
     Every requirement of the keypoint-sourced reader that concerns the masks
@@ -533,7 +563,7 @@ def _read_native_mask_head_source(archive, *, mask_run, keep_partial=False):
     partial = (
         _partial_supervision(
             target_valid, labels, mask_ids, frames[mask_ids],
-            head_source=NATIVE_HEAD_SOURCE_MASKS,
+            head_source=NATIVE_HEAD_SOURCE_MASKS, pose_schema=pose_schema,
         )
         if keep_partial
         else None
@@ -606,8 +636,17 @@ def generate_native_mask_review(
     refined_mask_run=None,
     point_convention=CONTINUOUS_PIXEL_EDGE_POINTS,
     keep_partially_supervised_rows=False,
+    pose_schema=SCHEMA_NAME,
 ):
     """Plan, or with ``apply`` publish, one native annotation version.
+
+    ``pose_schema`` names the point layout: ``head_tail11_fins_v2`` (19
+    points, the default) or ``head_tail11_v1`` (15 points: the same points in
+    the same order without the four pectoral fin points). The 15-point layout
+    names its keypoint runs ``head_tail11_seed_<version>`` and
+    ``head_tail11_edit_<version>``, exists only in the
+    ``continuous_pixel_edge`` convention, and declares ``manual_not_visible``
+    in ``keypoint_origin_codes``.
 
     By default a mask row with any unsupervised component refuses the
     version. With ``keep_partially_supervised_rows`` every row stays: the
@@ -629,8 +668,13 @@ def generate_native_mask_review(
     """
     checked_native_head_source(head_source)
     checked_point_convention(point_convention)
+    checked_native_pose_schema(pose_schema)
+    # Refuses a layout/convention pair with no registered recipe.
+    recipe_for_schema(pose_schema, point_convention=point_convention)
+    no_fins = pose_schema == NO_FINS_SCHEMA_NAME
     archive = Path(archive).resolve()
-    paths = run_paths(version, native=True)
+    paths = run_paths(version, native=True, pose_schema=pose_schema)
+    refuse_other_layout_version(archive, version, pose_schema)
     if any((archive / path).exists() for path in paths.values()):
         raise FileExistsError("Native annotation version exists; use a fresh version")
 
@@ -639,6 +683,7 @@ def generate_native_mask_review(
             archive, mask_run=mask_run, keypoint_run=keypoint_run,
             head_source=head_source,
             keep_partially_supervised_rows=keep_partially_supervised_rows,
+            pose_schema=pose_schema,
         )
         if refined_mask_run is not None:
             arrays, binding = use_refined_mask_snapshot(
@@ -673,7 +718,7 @@ def generate_native_mask_review(
         partial = _partial_supervision(
             arrays["target_valid_channels"], labels,
             arrays["source_training_crop_row_ids"], arrays["frame_indices"],
-            head_source=head_source,
+            head_source=head_source, pose_schema=pose_schema,
         )
     counts = (
         {
@@ -701,7 +746,7 @@ def generate_native_mask_review(
         root.attrs.update(zarr_purpose="training", recording_id=binding["recording_id"])
         result = build_review_payload(
             root, arrays, labels, binding, version=version, native=True,
-            point_convention=point_convention,
+            point_convention=point_convention, pose_schema=pose_schema,
         )
         # Release the source buffers before the publisher rechecks their hashes.
         del arrays
@@ -720,7 +765,23 @@ def generate_native_mask_review(
     tasks = review_tasks(archive, binding["recording_id"], result, version)
     for task in tasks:
         task["dataset_id"] = f"{binding['recording_id']}:native_mask_tail:{version}"
-        if task["workflow_kind"] == "keypoints" and head_source == NATIVE_HEAD_SOURCE_MASKS:
+        if task["workflow_kind"] == "keypoints" and no_fins:
+            if head_source == NATIVE_HEAD_SOURCE_MASKS:
+                task["title"] = "Review mask-derived head, snout, and tail (15 points)"
+                task["notes"] = (
+                    "Head3 are centroids of the approved swim-bladder and eye masks (no keypoint run was read). Snout tip and tail11 derived from the body mask. Rows with an empty head mask have no head point and no tail."
+                )
+            else:
+                task["title"] = (
+                    "Review mask-derived tail and retained head and snout labels (15 points)"
+                )
+                task["notes"] = (
+                    "Existing head and snout landmarks retained by name where finite. Tail11 re-derived as one arc-length sequence."
+                )
+            task["notes"] += (
+                " This layout has no pectoral fin points. Complete missing labels; mark a point that is not visible (for example a tail station outside the crop) with V instead of guessing. Review every crop."
+            )
+        elif task["workflow_kind"] == "keypoints" and head_source == NATIVE_HEAD_SOURCE_MASKS:
             task["title"] = (
                 "Review mask-derived head, snout, and tail; add pectoral fin labels (19 points)"
             )
@@ -776,6 +837,14 @@ def main(argv=None):
         help="Use corrected dense masks from an earlier native annotation version",
     )
     parser.add_argument("--version", required=True)
+    parser.add_argument(
+        "--pose-schema",
+        choices=NATIVE_POSE_SCHEMAS,
+        default=SCHEMA_NAME,
+        help="Point layout: head_tail11_fins_v2 (19 points, default) or "
+        "head_tail11_v1 (15 points: the same without the four pectoral fin "
+        "points; keypoint runs head_tail11_seed_VERSION/head_tail11_edit_VERSION)",
+    )
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"))
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")

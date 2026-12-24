@@ -43,6 +43,7 @@ from fisheye.training.recovered_mask_review_payload import (
     array_hashes,
     build_review_payload,
     payload_crop_run,
+    refuse_other_layout_version,
     run_paths,
 )
 from fisheye.training.recovered_subject_mask_source import (
@@ -52,7 +53,9 @@ from fisheye.training.recovered_subject_mask_source import (
 from fisheye.training.mask_tail_keypoints import (
     CONTINUOUS_PIXEL_EDGE_POINTS,
     LEGACY_SCHEMA_NAME,
+    NO_FINS_SCHEMA_NAME,
     SCHEMA_NAME,
+    checked_pose_schema,
     recipe_for_schema,
     recipe_point_convention,
 )
@@ -97,6 +100,20 @@ def review_tasks(archive, recording_id, result, version):
         "review_intended_use": "training",
         "auto_advance_on_save": True,
     }
+    title = (
+        "Review snout and tail; add pectoral fin landmarks (19 points)"
+        if count == 19
+        else "Add pectoral fin landmarks and review derived tail points"
+    )
+    notes = (
+        "Head3 recovered; tail11 derived; fin4 missing. Keep all points inside the crop. Failed rows need mask review or manual landmarks."
+        + snout_note
+    )
+    if result.get("pose_schema") == NO_FINS_SCHEMA_NAME:
+        title = "Review recovered head and mask-derived snout and tail (15 points)"
+        notes = (
+            "Head3 recovered; snout tip and tail11 derived; this layout has no pectoral fin points. Keep every placed point inside the crop; mark a point that is not visible (for example a tail station outside the crop) with V instead of guessing. Failed rows need mask review or manual landmarks."
+        )
     tasks = [
         {
             **common,
@@ -104,14 +121,9 @@ def review_tasks(archive, recording_id, result, version):
             "workflow_kind": "keypoints",
             "stage_group": "refined_keypoints_runs",
             "run_name": paths["pose_edit"].split("/")[1],
-            "title": (
-                "Review snout and tail; add pectoral fin landmarks (19 points)"
-                if count == 19
-                else "Add pectoral fin landmarks and review derived tail points"
-            ),
+            "title": title,
             "priority": 80,
-            "notes": "Head3 recovered; tail11 derived; fin4 missing. Keep all points inside the crop. Failed rows need mask review or manual landmarks."
-            + snout_note,
+            "notes": notes,
             "scope": {
                 **scope,
                 "refined_run": paths["pose_edit"].split("/")[1],
@@ -250,10 +262,21 @@ def recover_subject_masks(
 
     By default a new version uses the ``continuous_pixel_edge`` recipes and a
     resumed one keeps the convention its published seed recorded.
+
+    ``pose_schema`` names the point layout. ``head_tail11_v1`` is the 15-point
+    layout (no pectoral fin points); its keypoint runs are
+    ``head_tail11_seed_<version>``/``head_tail11_edit_<version>`` and it has
+    only ``continuous_pixel_edge`` recipes.
     """
-    recipe_for_schema(pose_schema)
+    checked_pose_schema(pose_schema)
+    if pose_schema == NO_FINS_SCHEMA_NAME:
+        # Refuses a convention this layout has no recipe for.
+        recipe_for_schema(
+            pose_schema, point_convention=point_convention or CONTINUOUS_PIXEL_EDGE_POINTS
+        )
     archive, merged = archive.resolve(), merged.resolve()
-    paths = run_paths(version)
+    paths = run_paths(version, pose_schema=pose_schema)
+    refuse_other_layout_version(archive, version, pose_schema)
     if not resume and any((archive / path).exists() for path in paths.values()):
         raise FileExistsError(
             "Recovery version already exists; choose a new version or validate with --resume"
@@ -341,9 +364,12 @@ def main(argv=None):
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
         "--pose-schema",
-        choices=(SCHEMA_NAME, LEGACY_SCHEMA_NAME),
+        choices=(SCHEMA_NAME, LEGACY_SCHEMA_NAME, NO_FINS_SCHEMA_NAME),
         default=SCHEMA_NAME,
-        help="Pose schema; the default includes snout_tip. v1 is legacy compatibility only.",
+        help="Pose schema; the default includes snout_tip. head_tail11_fins_v1 is "
+        "legacy compatibility only. head_tail11_v1 is the 15-point layout without "
+        "the pectoral fin points (keypoint runs head_tail11_seed_VERSION and "
+        "head_tail11_edit_VERSION).",
     )
     parser.add_argument(
         "--refined-mask-run",

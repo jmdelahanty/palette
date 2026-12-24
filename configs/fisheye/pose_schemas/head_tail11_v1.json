@@ -1,0 +1,184 @@
+{
+  "name": "head_tail11_v1",
+  "description": "Head landmarks, eleven tail arc-length stations, and a mask-derived snout tip. The 19 points of head_tail11_fins_v2 without the four pectoral fin points.",
+  "nodes": [
+    {
+      "id": 0,
+      "name": "swim_bladder"
+    },
+    {
+      "id": 1,
+      "name": "eye_left"
+    },
+    {
+      "id": 2,
+      "name": "eye_right"
+    },
+    {
+      "id": 3,
+      "name": "tail_base"
+    },
+    {
+      "id": 4,
+      "name": "tail_point_01"
+    },
+    {
+      "id": 5,
+      "name": "tail_point_02"
+    },
+    {
+      "id": 6,
+      "name": "tail_point_03"
+    },
+    {
+      "id": 7,
+      "name": "tail_point_04"
+    },
+    {
+      "id": 8,
+      "name": "tail_point_05"
+    },
+    {
+      "id": 9,
+      "name": "tail_point_06"
+    },
+    {
+      "id": 10,
+      "name": "tail_point_07"
+    },
+    {
+      "id": 11,
+      "name": "tail_point_08"
+    },
+    {
+      "id": 12,
+      "name": "tail_point_09"
+    },
+    {
+      "id": 13,
+      "name": "tail_tip"
+    },
+    {
+      "id": 14,
+      "name": "snout_tip"
+    }
+  ],
+  "edges": [
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      2
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      0,
+      3
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      4,
+      5
+    ],
+    [
+      5,
+      6
+    ],
+    [
+      6,
+      7
+    ],
+    [
+      7,
+      8
+    ],
+    [
+      8,
+      9
+    ],
+    [
+      9,
+      10
+    ],
+    [
+      10,
+      11
+    ],
+    [
+      11,
+      12
+    ],
+    [
+      12,
+      13
+    ],
+    [
+      14,
+      1
+    ],
+    [
+      14,
+      2
+    ]
+  ],
+  "metadata": {
+    "units": "pixels",
+    "coordinate_system": "roi",
+    "version": 1,
+    "skeleton_id": "pose_skel_head_tail11_v1",
+    "tail_sample_s": [
+      0,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      1
+    ],
+    "tail_base_definition": "Caudal swim-bladder contour anchor projected onto the oriented body centerline; use the corresponding position on its interpolating spline.",
+    "tail_tip_definition": "Posterior endpoint of the oriented body skeleton path.",
+    "missing_point_policy": "NaN until annotated, or marked not visible by a person (keypoint_origin manual_not_visible); exclude rows with an unplaced, unmarked point from training.",
+    "heading_computation": {
+      "version": 1,
+      "enabled": true,
+      "origin": {
+        "op": "midpoint",
+        "labels": [
+          "eye_left",
+          "eye_right"
+        ]
+      },
+      "direction_from": {
+        "op": "keypoint",
+        "label": "swim_bladder"
+      },
+      "direction_to": {
+        "op": "midpoint",
+        "labels": [
+          "eye_left",
+          "eye_right"
+        ]
+      },
+      "dependent_keypoints": [
+        "swim_bladder",
+        "eye_left",
+        "eye_right"
+      ]
+    },
+    "derived_from": "head_tail11_fins_v2",
+    "notes": "Same landmarks and order as head_tail11_fins_v2 with indices 14-17 (the pectoral fin points) removed; snout_tip is index 14 here and index 18 there. A separate skeleton, not a migration: 19-point runs are not converted.",
+    "snout_tip_definition": "Rostral body-contour point nearest the anatomical midline among candidates within one pixel of the most forward contour projection."
+  }
+}

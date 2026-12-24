@@ -20,6 +20,64 @@ artifacts; it is never reinterpreted as a 19-point skeleton. New versions use
 v2 by default. `--pose-schema head_tail11_fins_v1` is an explicit compatibility
 option for historical reproduction/resume.
 
+### The 15-point layout without the pectoral fins
+
+Decided 2026-12-24 (see the decision log of
+`docs/design/2026-12-09-one-keypoint-labelling-workflow`): keypoints seeded
+from masks use a 15-point skeleton, because the pectoral fins cannot be seen
+reliably in the current rig. `--pose-schema head_tail11_v1` selects it, on
+this command and on `fisheye.training.native_mask_tail_review`, with either
+head source. It is never the default, and no 19-point run is converted.
+
+| | `head_tail11_fins_v2` (default) | `head_tail11_v1` |
+| --- | --- | --- |
+| Skeleton id | `pose_skel_head_tail11_fins_v2` | `pose_skel_head_tail11_v1` |
+| Points | 19 | 15 |
+| Indices 0-2 | `swim_bladder`, `eye_left`, `eye_right` | the same |
+| Indices 3-13 | `tail_base`, `tail_point_01` ... `tail_point_09`, `tail_tip` | the same |
+| Indices 14-17 | right and left pectoral fin insertion and tip | not in the layout |
+| `snout_tip` | index 18 | index 14 |
+| Keypoint runs | `head_tail11_fins_seed_<version>`, `head_tail11_fins_edit_<version>` | `head_tail11_seed_<version>`, `head_tail11_edit_<version>` |
+| Recipe id (new versions) | `recovered_head_oriented_subject_shape_snout_tail11_arclength_continuous_px_v2` | `recovered_head_oriented_subject_shape_snout_tail11_no_fins_arclength_continuous_px_v1` |
+| `keypoint_origin_codes` | no `manual_not_visible` | declares `manual_not_visible` (6) from creation |
+| `training_row_policy` | `all_points_finite_inside_crop_and_usable` | `all_points_finite_inside_crop_or_marked_not_visible_and_usable` |
+
+The points the layout keeps are derived exactly as in the 19-point layout:
+the recipe has the same fields under its own id, and the stored coordinates
+are equal point for point. The layout exists only in the continuous
+pixel-edge convention; it has no raster-index variant. The crop and mask run
+names of a version do not depend on the layout, so one version name holds one
+layout and a second layout under the same version is refused.
+
+A 15-point run declares `manual_not_visible` when it is created, so the code
+is part of its contract digest. The editor therefore offers "Point not
+visible" (key V) on it: a tail station outside the crop is marked instead of
+guessed. The marked point is NaN with origin 6; the row can still be a usable
+training row, and every placed point must still be inside the crop. 18- and
+19-point runs did not declare the code and keep refusing the mark.
+
+Not built for this layout: mask-Apply tail successors (below). Applying a
+body or swim-bladder mask edit therefore never rewrites a 15-point version: no
+successor is published and no point, origin or `usable_keypoints` value of the
+existing version changes, so a point a person marked not visible stays
+marked. What the Apply does instead depends on the head source:
+
+- Head points from masks: the same recorded refusal as for a 19-point
+  masks-head version. The version is reported outdated for the rows whose
+  masks changed, and a new version is made from the corrected masks with
+  `--refined-mask-run` (which may also name a 19-point version's editable mask
+  run). As for any masks-head version, the new version starts from the masks:
+  hand-placed points and marks stay in the older version and are not carried.
+- Head points from a keypoint run, or a recovered store: the tail-refresh step
+  of the Apply fails with "Unsupported tail landmark schema" before anything
+  is superseded or published. Avoid correcting body masks under such a
+  version until successors are built for the layout.
+
+Successors for this layout would need their own visible-endpoint and
+head-anchored recipe ids, and rules that carry a marked point (today the
+successor code accepts only origin `manual` on a manually edited point, and
+makes a row with any empty point not usable).
+
 This is a scientific/schema addition with a crop-only review compatibility
 path. The existing three- and ten-point schemas, analytics sampling defaults,
 original recovery digest index, 192-pixel head crops, and stage selectors remain
@@ -64,8 +122,10 @@ in `keypoint_origin_codes`. Codes are append-only and never renumbered.
 `manual_not_visible` means a person marked the point not visible (occluded or
 outside the crop): the point is NaN, and it is a label, not a gap. The editor
 offers the mark (key V) only on runs that carry both origin arrays and already
-declare the code; recovered runs never get it, and no run's codebook is
-extended when the mark is first used.
+declare the code, and no run's codebook is extended when the mark is first
+used. A crop-only (recovered or native) run binds its codebook into its
+contract digest, so it takes the mark only if it declared the code when it was
+created: 15-point `head_tail11_v1` runs do, 18- and 19-point runs never do.
 
 Surviving source paths, run attrs, source ROI/detection identifiers, supervision
 codes, array digests, producing-code/environment provenance, and row joins are
@@ -101,6 +161,10 @@ Each recording gets new, explicitly named, selector-ineligible runs:
 | `refined_subject_masks_runs/recovered_masks_edit_<version>` | Editable dense masks through the existing component editor |
 | `keypoints_runs/head_tail11_fins_seed_<version>` | Immutable initial points, derivation diagnostics, and origin codes |
 | `refined_keypoints_runs/head_tail11_fins_edit_<version>` | Editable pose labels with empty fin slots |
+
+With `--pose-schema head_tail11_v1` the two keypoint runs are
+`keypoints_runs/head_tail11_seed_<version>` and
+`refined_keypoints_runs/head_tail11_edit_<version>`, and there are no fin slots.
 
 One recording is processed at a time, with a 512 MiB input payload limit. Image
 and mask writes use one row per physical chunk and one writer per run. The

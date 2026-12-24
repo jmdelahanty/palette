@@ -67,6 +67,7 @@ read the names from the data; never assume a column order.
 | `traditional_v1` / head | 3 | swim_bladder, eye_left, eye_right | 6 merged sets (57,881 rows), plus 2 older sets that call it `pose_skel_traditional_v2` |
 | `pose_skel_traditional_v3` | 10 | traditional_v2 plus mid_tail and four pectoral-fin points | 32 per-recording training zarrs, no merged set yet. 5 runs are `approved` by a reviewer (about 1,000 rows); 22 are `needs_review` seeds with only the five old points copied in |
 | `pose_skel_head_tail11_fins_v2` | 19 | head, tail_base, 9 tail points, tail_tip, fins, snout_tip | 17 training zarrs, no merged set yet (2026-12-23). In 16 of them the tail and snout points are computed from masks, then partly hand-corrected, in 52 versions that cover the same crops several times; 3 versions are `approved` (658 usable rows). One more store holds an approved run of model predictions corrected by a person (133 rows). Per-point `keypoint_origin` says which points a person placed. Read the rules below before using them |
+| `pose_skel_head_tail11_v1` | 15 | the 19 points above without the four pectoral-fin points: head, tail_base, 9 tail points, tail_tip, snout_tip | none yet on 2026-12-24, the day the skeleton was added. Versions seeded from masks from now on are meant to use it (see "Versions computed from masks") |
 | unrecorded | 5 | not stored | model output in 89 recordings (GoodBatBadBat, sleepyfish v2); almost certainly traditional_v2, but the run never recorded it |
 
 `skeletons.csv` has the full list with row counts. The registry's own skeleton
@@ -155,6 +156,21 @@ For a `raster_index` version, `lr.raster_index_points()` marks the affected
 points; add 0.5 to x and y of those points to bring them into the usual
 convention. The reader shifts nothing itself. On 2026-12-23 all 52 versions
 were `raster_index`.
+
+**The 15-point skeleton.** Decided 2026-12-24: the pectoral fins cannot be
+seen reliably in the current rig, so versions seeded from masks will use
+`pose_skel_head_tail11_v1`, which is the 19-point skeleton without the four
+pectoral-fin points. The landmark names and their order are otherwise the
+same, so `snout_tip` is the 15th point there and the 19th in
+`pose_skel_head_tail11_fins_v2`: read the names, never a column number. The
+existing 19-point versions are not converted. A 15-point version is always
+`continuous_pixel_edge`, and its run names start with `head_tail11_seed_` and
+`head_tail11_edit_` (the 19-point ones with `head_tail11_fins_`). In these
+versions a labeler can mark a point not visible, for example a tail landmark
+that lies outside the crop: that point is NaN with origin 6
+(`manual_not_visible`), and its row can still be usable. Decide what your
+training does with such a point (most pose losses take a per-point
+visibility flag); do not treat it as a missing label.
 
 ## Mask labels in a recording's training zarr
 

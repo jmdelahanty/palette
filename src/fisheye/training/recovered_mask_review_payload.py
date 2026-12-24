@@ -26,6 +26,7 @@ from fisheye.shared.keypoint_origin import (
     EXISTING_KEYPOINT,
     EXISTING_KEYPOINT_CODE,
     MANUAL,
+    MANUAL_NOT_VISIBLE,
     MASK_DERIVED,
     MISSING,
     keypoint_origin_codebook,
@@ -43,9 +44,13 @@ from fisheye.training.mask_tail_keypoints import (
     RASTER_INDEX_POINTS,
     mask_head_orientation,
     MASK_HEAD_POINT_METHOD,
+    NO_FINS_SCHEMA_NAME,
     ORIGIN_CODES,
     SCHEMA_NAME,
     derive_tail_seed,
+    RUN_NAME_STEMS,
+    layout_run_name_stem,
+    layout_snout_index,
     recipe_for_schema,
     recipe_with_visible_endpoint,
     registered_recipe,
@@ -64,12 +69,26 @@ from fisheye.tune.keypoint_failure_review import (
 from fisheye.utils.extend_keypoint_skeleton import _schema_to_attr_payload
 
 
-def run_paths(version, *, native=False, reference_crop=False):
+# What a version's rows must satisfy to be training rows. The 15-point layout
+# lets a person mark a point not visible, so its rows need every point either
+# placed inside the crop or marked.
+TRAINING_ROW_POLICY = "all_points_finite_inside_crop_and_usable"
+NOT_VISIBLE_TRAINING_ROW_POLICY = (
+    "all_points_finite_inside_crop_or_marked_not_visible_and_usable"
+)
+
+
+def run_paths(version, *, native=False, reference_crop=False, pose_schema=SCHEMA_NAME):
     """Archive-relative run paths of one payload version.
 
     ``reference_crop`` (tail-successor format v2) omits the crop run: those
     successors bind the existing crop run through ``source_crop_run``.
+    ``pose_schema`` names the keypoint runs: ``head_tail11_fins_*`` for the
+    18- and 19-point layouts, ``head_tail11_*`` for the 15-point layout. The
+    crop and mask run names do not depend on it, so one version name is one
+    layout.
     """
+    stem = layout_run_name_stem(pose_schema)
     if (
         not version
         or version.startswith(".")
@@ -84,20 +103,41 @@ def run_paths(version, *, native=False, reference_crop=False):
             "crop": f"crop_runs/mask_tail_full_roi_{version}",
             "mask": f"subject_mask_runs/mask_tail_snapshot_{version}",
             "mask_edit": f"refined_subject_masks_runs/mask_tail_edit_{version}",
-            "seed": f"keypoints_runs/head_tail11_fins_seed_{version}",
-            "pose_edit": f"refined_keypoints_runs/head_tail11_fins_edit_{version}",
+            "seed": f"keypoints_runs/{stem}_seed_{version}",
+            "pose_edit": f"refined_keypoints_runs/{stem}_edit_{version}",
         }
     else:
         paths = {
             "crop": f"crop_runs/recovered_full_roi_{version}",
             "mask": f"subject_mask_runs/recovered_masks_{version}",
             "mask_edit": f"refined_subject_masks_runs/recovered_masks_edit_{version}",
-            "seed": f"keypoints_runs/head_tail11_fins_seed_{version}",
-            "pose_edit": f"refined_keypoints_runs/head_tail11_fins_edit_{version}",
+            "seed": f"keypoints_runs/{stem}_seed_{version}",
+            "pose_edit": f"refined_keypoints_runs/{stem}_edit_{version}",
         }
     if reference_crop:
         del paths["crop"]
     return paths
+
+
+def refuse_other_layout_version(archive, version, pose_schema):
+    """Refuse a version name that already holds keypoint runs of another layout.
+
+    A version's crop and mask runs are named without the layout, so keypoint
+    runs of two layouts under one version would share one editable mask run.
+    """
+    stem = layout_run_name_stem(pose_schema)
+    for other in RUN_NAME_STEMS:
+        if other != stem and any(
+            (archive / path).exists()
+            for path in (
+                f"keypoints_runs/{other}_seed_{version}",
+                f"refined_keypoints_runs/{other}_edit_{version}",
+            )
+        ):
+            raise FileExistsError(
+                f"Version {version!r} already holds {other}_* keypoint runs of another "
+                "point layout; choose a new version"
+            )
 
 
 def payload_crop_run(result):
@@ -131,7 +171,7 @@ def _array(group, name, data):
     group.create_array(name, data=values, chunks=chunks)
 
 
-def _mark_unsupervised_rows(derived, unsupervised, labels, *, head_source):
+def _mark_unsupervised_rows(derived, unsupervised, labels, *, head_source, snout_index=18):
     """Tail and snout of rows whose unsupervised components block them: missing.
 
     The points are NaN with origin ``missing``, and the reason names the
@@ -158,8 +198,8 @@ def _mark_unsupervised_rows(derived, unsupervised, labels, *, head_source):
             if "tail_tip_truncated" in derived:
                 derived["tail_tip_truncated"][row] = False
         if snout_blocked and snout_reasons is not None:
-            derived["keypoints_roi"][row, 18] = np.nan
-            derived["keypoint_origin"][row, 18] = ORIGIN_CODES["missing"]
+            derived["keypoints_roi"][row, snout_index] = np.nan
+            derived["keypoint_origin"][row, snout_index] = ORIGIN_CODES["missing"]
             derived["snout_valid"][row] = False
             snout_reasons[row] = reason
     if snout_reasons is not None:
@@ -185,7 +225,14 @@ def build_review_payload(
     With ``reference_crop_run`` (tail-successor format v2) no crop run is
     written; every run records that existing crop run as ``source_crop_run``
     and ``arrays`` need not carry ``roi_images``/``source_bbox_norm_coords``.
+
+    ``pose_schema`` selects the point layout. The 15-point layout
+    (``head_tail11_v1``) has no pectoral fin points, exists only in the
+    ``continuous_pixel_edge`` convention, names its keypoint runs
+    ``head_tail11_seed_*``/``head_tail11_edit_*`` and declares
+    ``manual_not_visible`` in ``keypoint_origin_codes``.
     """
+    no_fins = pose_schema == NO_FINS_SCHEMA_NAME
     reference_crop = reference_crop_run is not None
     n = len(arrays["masks_roi"])
     if not reference_crop and len(arrays["roi_images"]) != n:
@@ -238,12 +285,19 @@ def build_review_payload(
     elif native:
         recipe = {
             **recipe,
-            "existing_keypoint_policy": "preserve_head_snout_fins_by_name_v1",
+            "existing_keypoint_policy": (
+                "preserve_head_snout_by_name_v1"
+                if no_fins
+                else "preserve_head_snout_fins_by_name_v1"
+            ),
             "tail_policy": "derive_all_11_stations_from_mask",
         }
     _, schema = _schema_to_attr_payload(pose_schema)
     point_count = len(schema["keypoint_labels"])
-    paths = run_paths(version, native=native, reference_crop=reference_crop)
+    snout_index = layout_snout_index(pose_schema)
+    paths = run_paths(
+        version, native=native, reference_crop=reference_crop, pose_schema=pose_schema
+    )
     crop_name = (
         str(reference_crop_run) if reference_crop else paths["crop"].split("/")[1]
     )
@@ -400,6 +454,7 @@ def build_review_payload(
         _mark_unsupervised_rows(
             derived, unsupervised, labels,
             head_source=NATIVE_HEAD_SOURCE_MASKS if mask_head else "keypoints",
+            **({} if snout_index is None else {"snout_index": snout_index}),
         )
     origins = ORIGIN_CODES
     if mask_head:
@@ -424,6 +479,11 @@ def build_review_payload(
                 finite = np.isfinite(values).all(axis=1)
                 derived["keypoints_roi"][finite, target_index] = values[finite]
                 derived["keypoint_origin"][finite, target_index] = EXISTING_KEYPOINT_CODE
+    if no_fins:
+        # Declared from creation, so the code is part of the contract digest
+        # and a person can mark a point (a tail station outside the crop) not
+        # visible instead of guessing. The codebook is never extended later.
+        origins = keypoint_origin_codebook(*origins, MANUAL_NOT_VISIBLE)
 
     attrs = {
         "pose_schema": schema,
@@ -437,7 +497,9 @@ def build_review_payload(
         "source_subject_mask_run": paths["mask"].split("/")[1],
         "source_mask_sha256": _sha256_array(arrays["masks_roi"]),
         "source_seed_run": paths["seed"].split("/")[1],
-        "training_row_policy": "all_points_finite_inside_crop_and_usable",
+        "training_row_policy": (
+            NOT_VISIBLE_TRAINING_ROW_POLICY if no_fins else TRAINING_ROW_POLICY
+        ),
         "mask_edit_policy": "new_derivation_version_required_after_mask_corrections",
     }
     min_angle, min_area, max_area = _resolve_review_geometry_defaults(attrs)
@@ -447,12 +509,14 @@ def build_review_payload(
         "max_triangle_area": max_area,
         "confidence_threshold": _DEFAULT_CONFIDENCE_THRESHOLD,
     }
+    # The 15-point layout has no fin points to add: its rows await review.
+    pending = "needs_manual_review" if no_fins else "needs_manual_fins"
     reasons = np.array(
         [
             (
-                "needs_manual_fins"
+                pending
                 if ok
-                else f"tail_derivation_failed:{reason}|needs_manual_fins"
+                else f"tail_derivation_failed:{reason}|{pending}"
             )
             for ok, reason in zip(
                 derived["tail_valid"], derived["tail_failure_reason"], strict=True
@@ -583,7 +647,7 @@ def build_review_payload(
         or (
             snout_reasons is not None
             and not derived["snout_valid"][i]
-            and not (native and derived["keypoint_origin"][i, 18] == EXISTING_KEYPOINT_CODE)
+            and not (native and derived["keypoint_origin"][i, snout_index] == EXISTING_KEYPOINT_CODE)
         )
     ]
     return {

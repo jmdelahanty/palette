@@ -131,15 +131,22 @@ def not_visible_mark_refusal(refined, *, recovered_roi_only):
 
     The mark needs both origin arrays and a run that already declares
     ``manual_not_visible`` in ``keypoint_origin_codes``. The codebook is never
-    extended on first use: recovered and native runs bind it into their
-    contract digest, so crop-only (recovered) runs never take the mark.
+    extended on first use. Crop-only (recovered and native) runs bind it into
+    their contract digest, so a crop-only run takes the mark only when the
+    codebook it was created with declares the code: the declaration must be
+    the one its ``initial_contract_sha256`` binds. The 15-point mask-tail
+    layout (``head_tail11_v1``) is created that way; the 18- and 19-point
+    layouts are not and always refuse.
     """
-    if recovered_roi_only:
+    codes = refined.attrs.get("keypoint_origin_codes")
+    declared = codes.get(MANUAL_NOT_VISIBLE) if isinstance(codes, Mapping) else None
+    if recovered_roi_only and (
+        declared != MANUAL_NOT_VISIBLE_CODE
+        or initial_contract_digest(refined) != refined.attrs.get("initial_contract_sha256")
+    ):
         return "crop-only runs cannot record a not-visible point"
     if any(name not in refined for name in POINT_ORIGIN_ARRAYS):
         return "this run records no per-point origin"
-    codes = refined.attrs.get("keypoint_origin_codes")
-    declared = codes.get(MANUAL_NOT_VISIBLE) if isinstance(codes, Mapping) else None
     if declared != MANUAL_NOT_VISIBLE_CODE:
         return (
             "this run's keypoint_origin_codes does not declare "

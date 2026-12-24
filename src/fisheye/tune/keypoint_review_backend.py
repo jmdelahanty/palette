@@ -210,7 +210,7 @@ def resolve_not_visible_points(
     refusal = not_visible_mark_refusal(
         session.refined, recovered_roi_only=bool(session.recovered_roi_only)
     )
-    if refusal is None and not session.records_point_origin:
+    if refusal is None and not _records_point_origin(session):
         refusal = "this run records no per-point origin"
     if refusal is not None:
         raise ValueError(f"Cannot mark a point not visible: {refusal}.")
@@ -1244,7 +1244,8 @@ def save_roi_correction(
     roi_idx = int(session.failures[position])
     delta_write: Optional[Mapping[str, object]] = None
     if session.recovered_roi_only:
-        validate_points_inside_crop(points_arr, session.roi_images.shape[1:])
+        # Every placed point; a point marked not visible has no position.
+        validate_points_inside_crop(points_arr[placed], session.roi_images.shape[1:])
     if session.immutable_base:
         delta_write = _append_immutable_keypoint_delta(
             session,
