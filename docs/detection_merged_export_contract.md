@@ -149,6 +149,11 @@ Required keys:
 - `bbox_coordinate_space`: `"stored_image_normalized_cxcywh"` (v5)
 - `source_image_transform_kinds`: list[str], one per source (v5)
 - `source_image_aspect_changed`: list[bool], one per source (v5)
+- `source_run_digests`: what the export read from each source store, digested
+  as it was read (`palette.training_export_source_run_digests.v1`; see
+  "What a Merged Export Records About Its Sources" in
+  `docs/training_data_workflow.md`). Added without a contract version bump;
+  absent on exports made before it was added, and never added to them.
 
 ## Box Space and Source Image Transforms (v5)
 

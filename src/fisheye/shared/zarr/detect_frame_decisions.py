@@ -174,7 +174,14 @@ def _validate_arrays(
     source_refined_detect_run: str,
     n_frames: int,
     source_acquisition_frame_index: np.ndarray,
+    arrays_read: dict[str, np.ndarray] | None = None,
 ) -> DetectFrameDecisions:
+    def _read(name: str) -> np.ndarray:
+        stored = np.asarray(run[name][:])
+        if arrays_read is not None:
+            arrays_read[f"{run.path}/{name}".lstrip("/")] = stored
+        return stored
+
     attrs = dict(run.attrs)
     expected_attrs = {
         "schema_id": DETECT_FRAME_DECISION_SCHEMA_ID,
@@ -220,20 +227,20 @@ def _validate_arrays(
             raise DetectFrameDecisionError(
                 f"Frame-decision array {name!r} violates its contract: {'; '.join(errors)}."
             )
-    frame_indices = np.asarray(run["frame_indices"][:], dtype=np.int32).reshape(-1)
+    frame_indices = np.asarray(_read("frame_indices"), dtype=np.int32).reshape(-1)
     if not np.array_equal(frame_indices, np.arange(int(n_frames), dtype=np.int32)):
         raise DetectFrameDecisionError(
             "frame_indices must equal arange(n_frames) exactly."
         )
     observed_source = np.asarray(
-        run["source_acquisition_frame_index"][:], dtype=np.int64
+        _read("source_acquisition_frame_index"), dtype=np.int64
     ).reshape(-1)
     if not np.array_equal(observed_source, source_acquisition_frame_index):
         raise DetectFrameDecisionError(
             "source_acquisition_frame_index does not match raw_video frame lineage."
         )
-    decisions = np.asarray(run["decision_codes"][:], dtype=np.uint8).reshape(-1)
-    reasons = np.asarray(run["reason_codes"][:], dtype=np.uint16).reshape(-1)
+    decisions = np.asarray(_read("decision_codes"), dtype=np.uint8).reshape(-1)
+    reasons = np.asarray(_read("reason_codes"), dtype=np.uint16).reshape(-1)
     unknown_decisions = sorted(
         set(int(v) for v in decisions.tolist()) - set(DECISION_CODE_MAP)
     )
@@ -265,8 +272,13 @@ def load_detect_frame_decisions(
     *,
     source_refined_detect_run: str,
     n_frames: int,
+    arrays_read: dict[str, np.ndarray] | None = None,
 ) -> DetectFrameDecisions:
-    """Load and deeply validate one bound decision run, or return all-unreviewed."""
+    """Load and deeply validate one bound decision run, or return all-unreviewed.
+
+    ``arrays_read``, when given, receives the bound run's four arrays as read,
+    each under its store-relative path.
+    """
 
     run_name = _require_run_component(source_refined_detect_run)
     if int(n_frames) <= 0:
@@ -281,6 +293,7 @@ def load_detect_frame_decisions(
         source_acquisition_frame_index=_source_acquisition_indices(
             root, n_frames=int(n_frames)
         ),
+        arrays_read=arrays_read,
     )
 
 

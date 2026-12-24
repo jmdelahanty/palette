@@ -1552,6 +1552,88 @@ Notes:
 For a pose/keypoint-focused operator runbook (query -> prepare -> pipeline -> validate),
 see `docs/keypoint_training_workflow.md`.
 
+## What a Merged Export Records About Its Sources
+
+Label runs in a per-recording `<recording>_training.zarr` are edited in place
+under the same name, so the name of a source run does not say what an export
+read from it. A merged export therefore records, inside itself, what it read
+from each source store: root attr `training_export.source_run_digests`
+(schema `palette.training_export_source_run_digests.v1`, module
+`fisheye.shared.training_export_source_digest`). The same record is in the
+export run's `run_provenance.params`.
+
+One entry per source store, in source order:
+
+- `source_index`, `dataset_id`, `store_path`;
+- `label_runs` and `image_runs`: the runs read, each with its `edit_revision`.
+  `null` means the run carries no revision attribute. A revision that is not
+  an integer does not fail the export; it is recorded as `null` with
+  `edit_revision_unparsed` holding the stored value.
+- `labels`: one sha256 over the label arrays read, with the list of those
+  arrays (store-relative path, dtype, shape, which rows, how read);
+- `images`: a separate sha256 over the image rows read, with the same list;
+- exporter-specific keys (for boxes: `frame_supervision`, and
+  `frame_decision_digest` when a frame-decision run is bound).
+
+The digests are taken at export, from the values the exporter read, in the
+source dtype and before any conversion (schema
+`palette.training_export_source_rows_sha256.v1`). The source is not read a
+second time for them. They do not survive a change of dtype; they survive
+rechunking. Each array's entry says how its values were read:
+
+- `stored`: the array's values as stored;
+- `mask_store_dense`: masks as `MaskStore.read_dense` returns them, which is
+  binarised (stored value > 0) uint8 for every mask surface, dense `masks_roi`
+  included. A stored 255 and a stored 1 give the same digest;
+- `strings_utf8_null_terminated`: a variable-length string column (a legacy
+  `reason` column), hashed in the fixed-width form of a `reason_bytes` column.
+
+Which exports carry the record:
+
+| Export | Record |
+|---|---|
+| Boxes, merged (`fisheye.utils.export_detect_training_zarr --merge`) | yes |
+| Boxes, legacy copy mode (no `--merge`) | never: it is a per-source copy, not a merged export |
+| Keypoints (`export_keypoint_training_zarr`) | not yet |
+| Masks (`export_subject_mask_training_zarr`) | not yet |
+
+An export made before its exporter wrote the record carries none, and none is
+added later: the values that were read cannot be recovered afterwards.
+
+For boxes the labels digest covers, per source, every label array the export
+reads: the box array, `instance_key`, `class_ids`, `source_kind_codes`,
+`manual_edit_flags`, the confidence array, the reason column, the instance
+`frame_indices`, `detection_source`, the row-identity arrays and, when a
+frame-decision run is bound, its four arrays. Every instance row is exported,
+so these are whole arrays. The images digest covers the frames of
+`raw_video/images_ds` (and `images_ds_rgb` when copied) that were exported, in
+export order; the rows are the export's own
+`source_index/source_frame_idx` where `source_index/source_dataset_idx` is the
+source. A frame that was not exported is not covered. No detection writer sets
+an edit revision today, so box sources record `null` and the digests are what
+shows an edit.
+
+To see whether the sources still hold what was exported:
+
+```bash
+scripts/py -m fisheye.utils.check_training_export_source_digests \
+  --export /nvme1/datasets/detect/detect_build_merged.zarr
+```
+
+It opens the export and every source store read-only, opens no registry and
+writes nothing. It prints one line per source (`unchanged`, `labels_changed`,
+`images_changed`, `labels_and_images_changed`, `source_store_missing`,
+`source_run_missing`) and a total; `--json` prints one JSON document with the
+recorded and current digests, edit revisions and what differs. A changed edit
+revision with unchanged digests is reported and is not an error.
+
+Exit codes:
+
+- `0`: every source is unchanged;
+- `1`: at least one source changed or is missing;
+- `2`: the export carries no record (it predates the record, so nothing can be
+  said), the record is malformed, or the export cannot be opened.
+
 ## Model Export CLI Choice
 
 Use `fisheye.training.export_detection` as the default export CLI for trained detect runs.
