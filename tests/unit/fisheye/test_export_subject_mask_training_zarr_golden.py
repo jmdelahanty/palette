@@ -127,3 +127,17 @@ GOLDEN = {
 def test_an_export_without_the_new_options_is_unchanged(tmp_path, case):
     out = _case(tmp_path, case)
     assert export_tree_digest(out, tmp_path) == GOLDEN[case]
+
+
+def test_the_validator_refuses_a_corrupt_mask_chunk_of_an_export_without_the_new_options(tmp_path):
+    """Review of PR #653: the validator must still decode every mask chunk, as on main."""
+
+    from fisheye.utils.export_subject_mask_training_zarr import validate_merged_subject_mask_training_zarr
+
+    out = _case(tmp_path, "refined_lr_to_lr")
+    assert validate_merged_subject_mask_training_zarr(out)["total_samples"] > 0
+    chunk = next(path for path in sorted((out / "subject_mask_runs").rglob("*"))
+                 if path.is_file() and "masks_roi/c" in path.as_posix())
+    chunk.write_bytes(b"\0garbage")
+    with pytest.raises(ValueError, match="cannot be read"):
+        validate_merged_subject_mask_training_zarr(out)

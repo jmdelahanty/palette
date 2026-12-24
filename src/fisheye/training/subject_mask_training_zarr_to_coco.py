@@ -361,7 +361,14 @@ def verify_subject_mask_coco_conversion(
         _fail(f"{out_dir} has no readable {MANIFEST_NAME}: {exc}")
     if not isinstance(manifest, Mapping) or manifest.get("schema") != CONVERSION_SCHEMA:
         _fail(f"{out_dir}/{MANIFEST_NAME} is not a {CONVERSION_SCHEMA} manifest")
-    now = _tree_digest(out_dir / manifest["output"]["data_dir"])
+    output = manifest.get("output") if isinstance(manifest.get("output"), Mapping) else {}
+    # The data folder is always OUT/coco; a manifest cannot point the digest elsewhere.
+    if output.get("data_dir") != DATA_DIR:
+        _fail(f"{out_dir}/{MANIFEST_NAME} names data folder {output.get('data_dir')!r}, not {DATA_DIR!r}")
+    data = (out_dir / DATA_DIR).resolve()
+    if data.parent != out_dir or not data.is_dir():
+        _fail(f"{out_dir}: the data folder {DATA_DIR!r} is missing or outside the conversion folder")
+    now = _tree_digest(data)
     if now != manifest["output"]["tree_digest"]:
         _fail(f"{out_dir}: the converted data no longer matches its manifest")
     recorded = manifest["input"]["export_tree_digest"]["tree_sha256"]

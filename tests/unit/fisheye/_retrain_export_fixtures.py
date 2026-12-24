@@ -94,11 +94,11 @@ def conversion_input(merged: Path, out_dir: Path, *, input_key: str = "coco_conv
             "current_path": str(out_dir), "recorded_digest": tree_digest(out_dir)}
 
 
-def registry_world(root: Path, stores: dict[str, Path], merged: Path, *, convert: bool = True) -> dict[str, Any]:
+def registry_world(root: Path, stores: dict[str, Path], merged: Path, *, convert: bool = False) -> dict[str, Any]:
     """A temporary registry naming the stores and the export, and a manifest with the export as input.
 
-    With ``convert`` (the default) the export is also converted to COCO and the
-    conversion declared as an input, as a SAM 3 model trained from it must.
+    With ``convert`` the export is also converted to COCO and the conversion
+    declared as an input (which blocks promotion in this version).
     """
 
     world = mfx.make_world(root / "w")
@@ -119,4 +119,51 @@ def registry_world(root: Path, stores: dict[str, Path], merged: Path, *, convert
     if convert:
         document["inputs"].append(conversion_input(merged, root / "coco_conversion"))
     world.update(merged=merged, stores=stores, document=document)
+    return world
+
+
+def registry_shaped_world(root: Path, *, convert: bool = False) -> dict[str, Any]:
+    """Stores shaped like the real ones (no ``dataset_id`` attribute), registered by ``Registry.scan_zarr``.
+
+    0 of 153 real ``*_training.zarr`` stores carry a ``dataset_id`` attribute;
+    the registry names them ``<session_uuid>:z<hash>``. The export runs with
+    ``--registry`` (as the real workflow does), takes those ids and registers
+    itself as a ``derived_training_merge`` dataset.
+    """
+
+    from fisheye.registry.db import Registry
+
+    stores = reviewed_stores(root)
+    for rec, path in stores.items():
+        group = zarr.open_group(str(path), mode="r+", use_consolidated=False)
+        del group.attrs["dataset_id"]
+        group.attrs.update({"session_uuid": rec, "zarr_use": "training"})
+    world = mfx.make_world(root / "w")
+    registry = Registry(world["registry"])
+    try:
+        ids = {rec: registry.scan_zarr(path) for rec, path in stores.items()}
+    finally:
+        registry.close()
+    conn = sqlite3.connect(str(world["registry"]))
+    conn.executemany("UPDATE datasets SET artifact_kind = 'source_recording', zarr_use = 'training' "
+                     "WHERE dataset_id = ?", [(dataset_id,) for dataset_id in ids.values()])
+    conn.commit()
+    conn.close()
+    merged = root / "datasets" / "set_merged.zarr"
+    export(stores, merged, registry=world["registry"])
+    conn = sqlite3.connect(str(world["registry"]))
+    merged_id = conn.execute("SELECT dataset_id FROM datasets WHERE zarr_path = ?", (str(merged),)).fetchone()[0]
+    assert conn.execute("SELECT artifact_kind FROM datasets WHERE dataset_id = ?", (merged_id,)).fetchone()[0] == (
+        "derived_training_merge")
+    conn.execute("UPDATE training_sets SET dataset_ids_json = ? WHERE set_id = ?",
+                 (json.dumps(sorted([*ids.values(), merged_id])), mfx.SET_ID))
+    conn.commit()
+    conn.close()
+    document = mfx.manifest_copy(world, held_out_recordings=["recC"])
+    document["inputs"] = [document["inputs"][0], {
+        "role": inputs.ROLE_MERGED_TRAINING_ZARR, "input_key": merged_id, "presence": "present",
+        "current_path": str(merged), "recorded_digest": tree_digest(merged)}]
+    if convert:
+        document["inputs"].append(conversion_input(merged, root / "coco_conversion"))
+    world.update(merged=merged, stores=stores, document=document, dataset_ids=ids)
     return world

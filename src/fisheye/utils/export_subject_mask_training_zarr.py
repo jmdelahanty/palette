@@ -1630,6 +1630,11 @@ def compare_export_with_sources(export_path: Path | str, source_paths: Sequence[
     target schema and validity rule, approval required) and its crop images,
     projected masks and target validity are compared with the export's rows
     for that source, which must be one contiguous block in source order.
+    Dataset ids are not re-derived here: without the registry a store with
+    no ``dataset_id`` attribute resolves to a different id than the registry
+    gives it, and the caller has already checked source order and
+    registration. ``source_index/source_roi_idx`` must be ``0..N-1`` per
+    source, as the export writes it.
     Returns ``{"equal", "problems", "sources": [{"dataset_id", "equal"}]}``.
     """
 
@@ -1643,6 +1648,7 @@ def compare_export_with_sources(export_path: Path | str, source_paths: Sequence[
     index = root["source_index"]
     owner = np.asarray(index["source_dataset_idx"][:], dtype=np.int64)
     frames_dest = np.asarray(index["source_frame_idx"][:], dtype=np.int64)
+    roi_idx_dest = np.asarray(index["source_roi_idx"][:], dtype=np.int64)
     ids = [str(v) for v in np.asarray(index["source_dataset_id"][:]).tolist()]
     runs = list(export.get("source_subject_mask_runs") or [])
     crops = list(export.get("source_crop_runs") or [])
@@ -1673,12 +1679,14 @@ def compare_export_with_sources(export_path: Path | str, source_paths: Sequence[
             results.append({"dataset_id": ids[position], "equal": False})
             offset += count
             continue
-        if source.row_count != count or source.dataset_id != ids[position]:
-            problems.append(f"{label}: has {source.row_count} rows and id {source.dataset_id!r}; the export holds "
-                            f"{count} rows for it")
+        if source.row_count != count:
+            problems.append(f"{label}: has {source.row_count} rows; the export holds {count} rows for it")
             equal = False
         elif not np.array_equal(frames_dest[offset:offset + count], np.asarray(source.frame_indices)):
             problems.append(f"{label}: frame indices differ")
+            equal = False
+        elif not np.array_equal(roi_idx_dest[offset:offset + count], np.arange(count, dtype=np.int64)):
+            problems.append(f"{label}: source_roi_idx is not 0..N-1 for its rows")
             equal = False
         else:
             for start in range(0, count, 256):
@@ -1803,8 +1811,18 @@ def validate_merged_subject_mask_training_zarr(
     if errors:
         raise ValueError("Merged subject-mask zarr validation failed:\n- " + "\n- ".join(errors))
 
-    # Only shapes are checked: the image and mask arrays are not loaded.
+    # Images and masks are read whole, as before, but in row blocks so memory
+    # stays bounded: every chunk is decoded, so a corrupt chunk is refused.
     roi = crop["roi_images"]
+    for name, array in (("roi_images", roi), ("masks_roi", masks["masks_roi"])):
+        block = max(1, int(array.chunks[0]) if getattr(array, "chunks", None) else 256)
+        for start in range(0, int(array.shape[0]) if array.ndim else 0, block):
+            try:
+                np.asarray(array[start:start + block])
+            except Exception as exc:  # noqa: BLE001 - any unreadable chunk refuses the export
+                raise ValueError(
+                    f"Merged subject-mask zarr validation failed:\n- {name} rows {start}.. cannot be read: {exc}"
+                ) from exc
     bbox = np.asarray(crop["bbox_norm_coords"][:])
     crop_bbox = np.asarray(crop["crop_bbox_norm_coords"][:])
     frame_indices = np.asarray(crop["frame_indices"][:])
