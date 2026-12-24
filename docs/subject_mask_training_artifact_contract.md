@@ -558,9 +558,11 @@ the export's rows, run, crop run, label schema, recorded approvals and
 splits; recomputes each source's selection at its registered path; compares
 the export's images, masks and target validity with each source row by row;
 and blocks promotion when any of that fails or a source is no longer
-registered at the same path. A promotable model must also declare the COCO
-conversion it was trained from (below) as a `training_data_export` input
-naming the merged export by tree digest. The full list is in the design note
+registered at the same path. A declared COCO conversion (below, a
+`training_data_export` input) must name a merged export input of the same
+registration by tree digest; like every `training_data_export` it blocks
+promotion, so a model trained through the conversion cannot be promoted yet
+(its content is not compared with the export). The full list is in the design note
 `docs/design/2026-12-23-sam3-retrain-export/README.md`.
 
 Without these options the export is unchanged, byte for byte apart from
