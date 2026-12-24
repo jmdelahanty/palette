@@ -1,7 +1,7 @@
 """Why a box run may be accepted without a review session of its own.
 
 A box run on a training store is normally accepted after a person reviewed it
-in the labeling web app. Two other grounds exist, each tied to evidence the
+in the labeling web app. Three other grounds exist, each tied to evidence the
 run itself carries. ``accept_detect_review --review-basis`` names one of them,
 and this module reads the evidence from the run's record or refuses.
 
@@ -11,8 +11,17 @@ and this module reads the evidence from the run's record or refuses.
   boxes. Recorded with method ``manual``, which is how they were reviewed.
 - ``derived_from_reviewed_keypoints``: each box is placed by a fixed rule on a
   keypoint a person reviewed. Recorded with method ``algorithmic``.
+- ``derived_from_reviewed_masks``: each box is placed by the same rule on the
+  centre of a mask a person reviewed. Recorded with method ``algorithmic``.
+  Its run carries its own record (``source_mask_anchor``), so a mask-derived
+  run has no keypoint record to be accepted on and a keypoint-derived run has
+  no mask record. Its evidence needs the mask pixels as they are now, read
+  under the row digest rule of ``fisheye.training.mask_derivation_currency``,
+  which this layer cannot import: the check is
+  ``fisheye.training.mask_centroid_anchor.mask_anchor_basis_evidence``, and
+  ``review_basis_evidence`` here refuses the basis and names it.
 
-Neither claims that a person looked at the run's frames. The review method
+None claims that a person looked at the run's frames. The review method
 vocabulary (``manual``, ``algorithmic``, ``hybrid``, ``spotcheck``) is not
 extended; the basis is a separate field of the review status.
 
@@ -41,10 +50,16 @@ REVIEW_BASIS_KEY = "review_basis"
 REVIEW_BASIS_EVIDENCE_KEY = "review_basis_evidence"
 REVIEW_BASIS_RECOVERED_HISTORICAL = "recovered_historical_review"
 REVIEW_BASIS_DERIVED_FROM_KEYPOINTS = "derived_from_reviewed_keypoints"
-REVIEW_BASES = (REVIEW_BASIS_RECOVERED_HISTORICAL, REVIEW_BASIS_DERIVED_FROM_KEYPOINTS)
+REVIEW_BASIS_DERIVED_FROM_MASKS = "derived_from_reviewed_masks"
+REVIEW_BASES = (
+    REVIEW_BASIS_RECOVERED_HISTORICAL,
+    REVIEW_BASIS_DERIVED_FROM_KEYPOINTS,
+    REVIEW_BASIS_DERIVED_FROM_MASKS,
+)
 REVIEW_BASIS_METHOD = {
     REVIEW_BASIS_RECOVERED_HISTORICAL: "manual",
     REVIEW_BASIS_DERIVED_FROM_KEYPOINTS: "algorithmic",
+    REVIEW_BASIS_DERIVED_FROM_MASKS: "algorithmic",
 }
 
 # Record of ``seed_refined_detect_from_recovered_boxes``.
@@ -59,6 +74,14 @@ RECOVERED_BOXES_SOURCE_PATH = "recovered_sources/detect/bbox_norm_coords"
 SOURCE_KEYPOINT_ANCHOR_ATTR = "source_keypoint_anchor"
 ANCHOR_BOXES_SCHEMA_ID = "palette.refined_detect_keypoint_anchor_boxes"
 ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE = "recovered_pose_rows"
+# Record of ``seed_refined_detect_from_keypoint_anchor --anchor-source masks``:
+# the anchor is the centre of a reviewed subject mask, not a keypoint. It is a
+# record of its own, with its own schema, so that no reader of the keypoint
+# record can take a mask-derived run for a keypoint-derived one.
+SOURCE_MASK_ANCHOR_ATTR = "source_mask_anchor"
+MASK_ANCHOR_BOXES_SCHEMA_ID = "palette.refined_detect_mask_anchor_boxes"
+MASK_ANCHOR_BOXES_SCHEMA_VERSION = 1
+ANCHOR_SOURCE_KIND_MASK_CENTROID = "reviewed_subject_mask_centroid"
 # Digest of the boxes the anchor tool wrote, kept in its record. A run whose
 # record has none was made before the digest existed and cannot be accepted on
 # this basis.
@@ -164,9 +187,12 @@ def _require_recovered_boxes_unchanged(
 
 
 def _require_written_boxes_unchanged(
-    refined_run: Any, record: Mapping[str, Any]
+    refined_run: Any, record: Mapping[str, Any], *, placed_on: str = "reviewed keypoints"
 ) -> dict[str, Any]:
-    """The run's boxes are still the ones its tool wrote, by the recorded digest."""
+    """The run's boxes are still the ones its tool wrote, by the recorded digest.
+
+    ``placed_on`` words the refusal for the record's kind of anchor.
+    """
 
     written = record.get(WRITTEN_BOXES_KEY)
     if (
@@ -178,15 +204,15 @@ def _require_written_boxes_unchanged(
         raise ReviewBasisError(
             f"The run's record holds no digest of the boxes its tool wrote "
             f"({WRITTEN_BOXES_KEY}): it was made before that digest was recorded, "
-            "so nothing shows its boxes are still the ones placed on the reviewed "
-            "keypoints. Seed the run again, or accept it after a review session."
+            f"so nothing shows its boxes are still the ones placed on the {placed_on}. "
+            "Seed the run again, or accept it after a review session."
         )
     frames, boxes = _run_boxes(refined_run)
     current = written_boxes_record(frames, boxes)
     if current != dict(written) or record.get("box_count") != current["row_count"]:
         raise ReviewBasisError(
-            "The run's boxes are not the boxes its tool placed on the reviewed "
-            f"keypoints: {_what_differs(frames, boxes, int(written.get('row_count', -1)))}. "
+            f"The run's boxes are not the boxes its tool placed on the {placed_on}: "
+            f"{_what_differs(frames, boxes, int(written.get('row_count', -1)))}. "
             "Accept an edited run after a review session."
         )
     return current
@@ -288,23 +314,34 @@ def review_basis_evidence(refined_run: Any, basis: str, *, root: Any) -> dict[st
         return _recovered_historical(refined_run, root)
     if basis == REVIEW_BASIS_DERIVED_FROM_KEYPOINTS:
         return _derived_from_keypoints(refined_run)
+    if basis == REVIEW_BASIS_DERIVED_FROM_MASKS:
+        raise ReviewBasisError(
+            f"Review basis {basis!r} is checked against the mask pixels as they are "
+            "now, by fisheye.training.mask_centroid_anchor.mask_anchor_basis_evidence; "
+            "this reader cannot see them and accepts nothing on that basis."
+        )
     raise ReviewBasisError(f"Unknown review basis {basis!r}; expected one of {REVIEW_BASES}.")
 
 
 __all__ = [
     "ANCHOR_BOXES_SCHEMA_ID",
     "ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE",
+    "ANCHOR_SOURCE_KIND_MASK_CENTROID",
+    "MASK_ANCHOR_BOXES_SCHEMA_ID",
+    "MASK_ANCHOR_BOXES_SCHEMA_VERSION",
     "RECOVERED_BOXES_SCHEMA_ID",
     "RECOVERED_BOXES_SCHEMA_VERSION",
     "RECOVERED_BOXES_SOURCE_PATH",
     "REVIEW_BASES",
     "REVIEW_BASIS_DERIVED_FROM_KEYPOINTS",
+    "REVIEW_BASIS_DERIVED_FROM_MASKS",
     "REVIEW_BASIS_EVIDENCE_KEY",
     "REVIEW_BASIS_KEY",
     "REVIEW_BASIS_METHOD",
     "REVIEW_BASIS_RECOVERED_HISTORICAL",
     "ReviewBasisError",
     "SOURCE_KEYPOINT_ANCHOR_ATTR",
+    "SOURCE_MASK_ANCHOR_ATTR",
     "SOURCE_RECOVERED_BOXES_ATTR",
     "WRITTEN_BOXES_DIGEST_RULE",
     "WRITTEN_BOXES_KEY",

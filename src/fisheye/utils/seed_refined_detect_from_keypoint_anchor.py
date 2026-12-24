@@ -27,14 +27,31 @@ its own stored frame before a box is written, and the store gets a run only
 if every frame has a reviewed row that passes. The accepted box run to take
 sizes from is named with ``--source-refined-run``.
 
+**The anchor from reviewed masks** (``--anchor-source masks --mask-run <run>``).
+A store whose subject masks were reviewed needs no keypoints to say where the
+swim bladder is: it has its own mask channel. The anchor is then the centre
+of that row's swim-bladder mask in the named ``refined_subject_masks_runs``
+run, by the rule ``native_mask_tail_review --head-source masks`` uses for the
+same point, placed on the camera frame through the crop run the masks were
+drawn on. The component must be approved by a person for training, and a row
+counts only where the mask export would train on it
+(``fisheye.training.mask_centroid_anchor``). ``--anchor-source`` is always the
+caller's choice; nothing falls back from one source to the other. A box whose
+row has no reviewed, non-empty mask has no anchor. The command then lists
+those frames and writes nothing, unless ``--leave-frames-without-anchor`` is
+given: the other boxes are written, those frames get no box, and the run can
+be accepted only after a person resolved them in the box app (never on the
+masks' review).
+
 The result is a new ``refined_detect_runs`` entry written by the same curation
 writer as the other entries. **The boxes are unreviewed candidates.** The run
 is selector-ineligible and carries no review status, no frame-review contract
 and no frame decisions; it changes nothing about the accepted review or the
 crops. Training export still needs the run accepted with
 ``accept_detect_review``: after a review in the labeling web app, or on the
-stated basis ``derived_from_reviewed_keypoints`` when the person responsible
-decides the rule and the reviewed keypoints are enough.
+stated basis ``derived_from_reviewed_keypoints`` (``derived_from_reviewed_masks``
+for a run placed on mask centres) when the person responsible decides the rule
+and the reviewed labels are enough.
 
 Default is a dry run. ``--apply`` writes.
 """
@@ -53,7 +70,11 @@ import numpy as np
 from fisheye.shared.detect_review_basis import (
     ANCHOR_BOXES_SCHEMA_ID,
     ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE,
+    ANCHOR_SOURCE_KIND_MASK_CENTROID,
+    MASK_ANCHOR_BOXES_SCHEMA_ID,
+    MASK_ANCHOR_BOXES_SCHEMA_VERSION,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
+    SOURCE_MASK_ANCHOR_ATTR,
     WRITTEN_BOXES_KEY,
     written_boxes_record,
 )
@@ -95,6 +116,13 @@ SEED_OPERATION = "keypoint_anchor_box_seed"
 SIZE_RULE = "median_width_and_height_of_source_run"
 EDGE_RULE = "cut_at_frame_edge"
 SOURCE_ANCHOR_ATTR = SOURCE_KEYPOINT_ANCHOR_ATTR
+# Where the anchor comes from. The caller names it; there is no fallback.
+ANCHOR_SOURCE_KEYPOINTS = "keypoints"
+ANCHOR_SOURCE_MASKS = "masks"
+ANCHOR_SOURCES = (ANCHOR_SOURCE_KEYPOINTS, ANCHOR_SOURCE_MASKS)
+MASK_SEED_REASON = "mask_anchor_box_unreviewed"
+MASK_SEED_OPERATION = "mask_anchor_box_seed"
+MASK_CROP_ORIGIN_ARRAY = "roi_coordinates_full"
 _TRAINING_USES = {"training", "analysis_and_training"}
 
 
@@ -329,6 +357,209 @@ def _plan_seed_recovered(
     }
 
 
+def _frames_without_anchor_text(without: list[dict[str, Any]]) -> str:
+    by_reason: dict[str, list[int]] = {}
+    for item in without:
+        by_reason.setdefault(str(item["reason"]), []).append(int(item["frame_index"]))
+    return "; ".join(
+        f"{reason}: frames {frames[:50]}" + (f" and {len(frames) - 50} more" if len(frames) > 50 else "")
+        for reason, frames in sorted(by_reason.items())
+    )
+
+
+def _plan_seed_masks(
+    root: Any, *, base: dict[str, Any], mask_run: str, anchor: str,
+    leave_frames_without_anchor: bool,
+) -> dict[str, Any]:
+    """Boxes from the centres of an approved mask run's component. Writes nothing."""
+
+    # Imported here so the keypoint sources load nothing of the mask code.
+    from fisheye.training.mask_centroid_anchor import (
+        MASK_FAMILY,
+        NO_MASK_ROW,
+        mask_rows_record,
+        read_mask_anchors,
+    )
+    from fisheye.training.mask_tail_keypoints import MASK_HEAD_POINT_METHOD
+
+    frame_height, frame_width = base["source_frame_shape_hw"]
+    source = read_mask_anchors(root, mask_run=mask_run, component=anchor)
+    crop_name, crop = source["crop_run"], source["crop"]
+    crop_rows = source["crop_rows"]
+    side = source["mask_hw"][0]
+    if MASK_CROP_ORIGIN_ARRAY not in crop or "roi_sizes_full" not in crop:
+        raise ValueError(
+            f"Crop run {crop_name!r} does not record where its crops sit in the camera frame."
+        )
+    origins = np.asarray(crop[MASK_CROP_ORIGIN_ARRAY][:])
+    sizes_full = np.asarray(crop["roi_sizes_full"][:])
+    if origins.ndim != 2 or origins.shape[1] != 2 or sizes_full.shape != origins.shape:
+        raise ValueError(f"Crop run {crop_name!r} does not record one corner and size per crop.")
+    # A square crop stored at its camera size: one crop pixel is one frame pixel.
+    if (
+        source["mask_hw"] != (side, side)
+        or np.unique(sizes_full[crop_rows], axis=0).tolist() != [[side, side]]
+    ):
+        raise ValueError(
+            f"Crop run {crop_name!r} is not stored at camera scale as one square size; "
+            "this tool does not rescale mask centres."
+        )
+    anchor_xy = origins[crop_rows].astype(np.float64) + source["points_roi"]
+    placed = np.isfinite(anchor_xy).all(axis=1)
+    outside = placed & (
+        (anchor_xy[:, 0] < 0) | (anchor_xy[:, 0] > frame_width)
+        | (anchor_xy[:, 1] < 0) | (anchor_xy[:, 1] > frame_height)
+    )
+    if outside.any():
+        raise ValueError(
+            f"{int(outside.sum())} reviewed mask row(s) put {anchor!r} outside the camera frame."
+        )
+
+    source_run = str(crop.attrs.get("source_refined_detect_run") or "")
+    family = root.get(REFINED_FAMILY)
+    if not source_run or family is None or source_run not in family:
+        raise ValueError(
+            f"Crop run {crop_name!r} does not name an accepted box review in this store."
+        )
+    accepted = _accepted_source_boxes(
+        root, source_run, frame_width=frame_width, frame_height=frame_height
+    )
+    box_keys, box_frames, box_coords = accepted["keys"], accepted["frames"], accepted["coords"]
+    if "instance_key" not in crop:
+        raise ValueError(f"Crop run {crop_name!r} has no instance_key.")
+    row_keys = np.asarray(crop["instance_key"][:])[crop_rows]
+    if np.unique(box_keys).size != box_keys.size or np.unique(row_keys).size != row_keys.size:
+        raise ValueError("Box or crop instance keys repeat; rows cannot be matched to boxes.")
+    order = np.argsort(row_keys)
+    at = np.searchsorted(row_keys[order], box_keys)
+    matched = (at < order.size) & (row_keys[order][np.minimum(at, order.size - 1)] == box_keys)
+    if int(row_keys.size - matched.sum()):
+        raise ValueError(
+            f"{int(row_keys.size - matched.sum())} mask row(s) belong to no box of {source_run!r}."
+        )
+    # The mask row each accepted box was drawn on, -1 where the run has none.
+    mask_row = np.where(matched, order[np.minimum(at, order.size - 1)], -1)
+    has_anchor = matched & placed[np.maximum(mask_row, 0)]
+    without = [
+        {
+            "source_box_row": int(box),
+            "frame_index": int(box_frames[box]),
+            "mask_row": int(mask_row[box]) if matched[box] else None,
+            "reason": (
+                source["no_anchor_reason"][int(mask_row[box])] if matched[box] else NO_MASK_ROW
+            ),
+        }
+        for box in np.flatnonzero(~has_anchor)
+    ]
+    if without and not leave_frames_without_anchor:
+        raise ValueError(
+            f"{len(without)} of {box_keys.size} accepted boxes have no reviewed {anchor!r} "
+            f"mask centre to be placed on ({_frames_without_anchor_text(without)}). Every "
+            "box needs one, so that no frame loses its box. Draw and apply the mask on "
+            "those rows in the mask editor and run again, or pass "
+            "--leave-frames-without-anchor to write the other boxes and resolve these "
+            "frames in the box app."
+        )
+    kept = np.flatnonzero(has_anchor)
+    if kept.size == 0:
+        raise ValueError(f"No accepted box has a reviewed {anchor!r} mask centre.")
+    used_rows = mask_row[kept]
+    centre = anchor_xy[used_rows] / np.asarray([frame_width, frame_height], dtype=np.float64)
+    # The size rule reads every accepted box, with or without an anchor.
+    size = np.median(box_coords[:, 2:], axis=0)
+    low = np.maximum(centre - size / 2, 0.0)
+    high = np.minimum(centre + size / 2, 1.0)
+    cut = ((centre - size / 2 < 0.0) | (centre + size / 2 > 1.0)).any(axis=1)
+    boxes = np.concatenate([(low + high) / 2, high - low], axis=1).astype(np.float32)
+    moved = np.hypot(
+        (centre[:, 0] - box_coords[kept, 0]) * frame_width,
+        (centre[:, 1] - box_coords[kept, 1]) * frame_height,
+    )
+    class_ids = (
+        accepted["class_ids"][kept]
+        if accepted["class_ids"] is not None
+        else np.zeros(kept.size, dtype=np.int32)
+    )
+    mask_path = f"{MASK_FAMILY}/{mask_run}"
+    record = {
+        "schema_id": MASK_ANCHOR_BOXES_SCHEMA_ID,
+        "schema_version": MASK_ANCHOR_BOXES_SCHEMA_VERSION,
+        "review_state": "unreviewed_candidate",
+        "anchor": anchor,
+        "anchor_source_kind": ANCHOR_SOURCE_KIND_MASK_CENTROID,
+        "mask_run": mask_path,
+        "mask_component": anchor,
+        "mask_component_review_status": source["review_status"],
+        "mask_row_validity_rule": source["validity_rule"],
+        "centroid_rule": MASK_HEAD_POINT_METHOD,
+        "mask_rows": mask_rows_record(
+            anchor, used_rows.tolist(), [source["row_digests"][int(row)] for row in used_rows]
+        ),
+        "crop_run": f"crop_runs/{crop_name}",
+        "crop_origin_array": MASK_CROP_ORIGIN_ARRAY,
+        "source_refined_run": f"{REFINED_FAMILY}/{source_run}",
+        "row_correspondence": (
+            "row i is the box of source_refined_run row source_box_rows[i], moved"
+            if without else "row i is the box of source_refined_run row i, moved"
+        ),
+        "size_rule": SIZE_RULE,
+        "box_size_norm": [float(size[0]), float(size[1])],
+        "edge_rule": EDGE_RULE,
+        "box_count": int(kept.size),
+        "boxes_cut_at_frame_edge": int(cut.sum()),
+        "frames_without_anchor": without,
+    }
+    if without:
+        record["source_box_rows"] = kept.tolist()
+    parameters = {
+        "method": MASK_SEED_OPERATION,
+        "anchor": anchor,
+        "anchor_source": ANCHOR_SOURCE_MASKS,
+        "mask_run": mask_run,
+        "source_refined_run": source_run,
+        "size_rule": SIZE_RULE,
+        "edge_rule": EDGE_RULE,
+        "centroid_rule": MASK_HEAD_POINT_METHOD,
+        "leave_frames_without_anchor": bool(leave_frames_without_anchor),
+    }
+    return {
+        "recording_id": base["recording_id"],
+        "frames": base["frames"],
+        "source_frame_shape_hw": [int(frame_height), int(frame_width)],
+        "anchor_source": ANCHOR_SOURCE_MASKS,
+        "mask_run": mask_run,
+        "mask_component_review_status": source["review_status"],
+        "anchor": anchor,
+        "crop_run": crop_name,
+        "source_refined_run": source_run,
+        "boxes": int(kept.size),
+        "frames_with_boxes": int(np.unique(box_frames[kept]).size),
+        "frames_without_anchor": without,
+        "box_size_px": [float(size[0] * frame_width), float(size[1] * frame_height)],
+        "boxes_cut_at_frame_edge": int(cut.sum()),
+        "centre_shift_px": {"median": float(np.median(moved)), "max": float(moved.max())},
+        "_frame_indices": box_frames[kept].astype(np.int32),
+        "_boxes": boxes,
+        "_class_ids": class_ids,
+        "_record": record,
+        "_record_attr": SOURCE_MASK_ANCHOR_ATTR,
+        "_seed_operation": MASK_SEED_OPERATION,
+        "_seed_reason": MASK_SEED_REASON,
+        "_parameters": parameters,
+        "_source_context": {
+            "selection_policy": "one_box_per_accepted_box_centred_on_mask_centre",
+            "anchor": anchor,
+            "mask_run": mask_run,
+            "source_refined_run": source_run,
+        },
+        "_input_artifacts": [
+            {"role": "reviewed_subject_masks", "path": mask_path},
+            {"role": "accepted_box_review", "path": record["source_refined_run"]},
+            {"role": "crop_geometry", "path": record["crop_run"]},
+        ],
+    }
+
+
 def plan_seed(
     root: Any,
     *,
@@ -336,10 +567,38 @@ def plan_seed(
     keypoints_run: Optional[str],
     anchor: str,
     source_refined_run: Optional[str] = None,
+    anchor_source: str = ANCHOR_SOURCE_KEYPOINTS,
+    mask_run: Optional[str] = None,
+    leave_frames_without_anchor: bool = False,
 ) -> dict[str, Any]:
     """Work out the boxes from the store. Writes nothing."""
 
+    if anchor_source not in ANCHOR_SOURCES:
+        raise ValueError(f"Unknown anchor source {anchor_source!r}; expected one of {ANCHOR_SOURCES}.")
     base = require_candidate_training_base(root, boxes_are="seeded")
+    if anchor_source == ANCHOR_SOURCE_MASKS:
+        if keypoints_run is not None:
+            raise ValueError("Anchor source 'masks' reads no keypoint run; do not name one.")
+        if base["base_kind"] == BASE_KIND_RECOVERED:
+            raise ValueError(
+                "Anchor source 'masks' is not offered on a recovered store, which has "
+                "no crop run with a stored corner to place a mask on the frame."
+            )
+        if source_refined_run is not None:
+            raise ValueError(
+                "--source-refined-run is for recovered stores; here the box review is "
+                "the one the masks' crop run was cut from."
+            )
+        if not mask_run:
+            raise ValueError("Name the approved refined subject-mask run with --mask-run.")
+        return _plan_seed_masks(
+            root, base=base, mask_run=mask_run, anchor=anchor,
+            leave_frames_without_anchor=leave_frames_without_anchor,
+        )
+    if mask_run is not None or leave_frames_without_anchor:
+        raise ValueError(
+            "--mask-run and --leave-frames-without-anchor belong to --anchor-source masks."
+        )
     if base["base_kind"] == BASE_KIND_RECOVERED:
         if keypoints_run is not None:
             raise ValueError(
@@ -575,19 +834,27 @@ def seed_refined_detect_from_keypoint_anchor(
     run_name: str,
     source_refined_run: Optional[str] = None,
     apply: bool = False,
+    anchor_source: str = ANCHOR_SOURCE_KEYPOINTS,
+    mask_run: Optional[str] = None,
+    leave_frames_without_anchor: bool = False,
 ) -> dict[str, Any]:
     zarr_path = Path(zarr_path)
     root = open_zarr_group_direct(zarr_path, mode="a" if apply else "r")
     plan = plan_seed(
         root, zarr_path=zarr_path, keypoints_run=keypoints_run, anchor=anchor,
-        source_refined_run=source_refined_run,
+        source_refined_run=source_refined_run, anchor_source=anchor_source,
+        mask_run=mask_run, leave_frames_without_anchor=leave_frames_without_anchor,
     )
     frame_indices = plan.pop("_frame_indices")
     boxes = plan.pop("_boxes")
     class_ids = plan.pop("_class_ids")
     recovered_base = bool(plan.pop("_recovered_base", False))
+    # A run placed on mask centres carries its own record and labels.
+    record_attr = plan.pop("_record_attr", SOURCE_ANCHOR_ATTR)
+    seed_operation = plan.pop("_seed_operation", SEED_OPERATION)
+    seed_reason = plan.pop("_seed_reason", SEED_REASON)
     rows = int(boxes.shape[0])
-    if recovered_base:
+    if "_record" in plan:
         documents = {
             "record": plan.pop("_record"),
             "parameters": plan.pop("_parameters"),
@@ -616,10 +883,10 @@ def seed_refined_detect_from_keypoint_anchor(
             {
                 # A candidate on a selector-ineligible base: never `latest`.
                 "stage_selector_eligible": False,
-                SOURCE_ANCHOR_ATTR: record,
+                record_attr: record,
                 "refined_family_path": REFINED_FAMILY,
                 "refinement_timestamp": datetime.now(timezone.utc).isoformat(),
-                "operations": [SEED_OPERATION],
+                "operations": [seed_operation],
                 "parameters": parameters,
                 "coverage_frames_total": plan["frames"],
             }
@@ -637,7 +904,7 @@ def seed_refined_detect_from_keypoint_anchor(
             # for a curated row without detector lineage; no row is flagged as
             # edited, and the reason and the run's record say what made it.
             instance_source_kind_labels=["manual"] * rows,
-            instance_reason_labels=[SEED_REASON] * rows,
+            instance_reason_labels=[seed_reason] * rows,
             # No bound detect run: -1 makes the writer mint a stable key per box.
             instance_source_detect_row_index=np.full(rows, -1, dtype=np.int32),
             instance_manual_edit_flags=np.zeros(rows, dtype=bool),
@@ -668,7 +935,7 @@ def seed_refined_detect_from_keypoint_anchor(
         # What acceptance on the keypoints' review compares the run with: a run
         # edited after this point is no longer the derived boxes.
         record = {**record, WRITTEN_BOXES_KEY: written_boxes_record(stored_frames, stored_boxes)}
-        group.attrs[SOURCE_ANCHOR_ATTR] = record
+        group.attrs[record_attr] = record
         mark_run_complete(
             group,
             parent_group=parent,
@@ -700,6 +967,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Recovered stores only: the accepted box run to take rows and size from.")
     parser.add_argument("--anchor", default="swim_bladder",
                         help="Keypoint the boxes are centred on (default: swim_bladder).")
+    parser.add_argument("--anchor-source", choices=list(ANCHOR_SOURCES),
+                        default=ANCHOR_SOURCE_KEYPOINTS,
+                        help="Where the anchor comes from: reviewed keypoints (default), or "
+                             "the centre of a reviewed subject mask (--mask-run). Never both; "
+                             "there is no fallback from one to the other.")
+    parser.add_argument("--mask-run", default=None,
+                        help="With --anchor-source masks: the approved refined subject-mask run "
+                             "whose --anchor mask centre the boxes are centred on, by exact name.")
+    parser.add_argument("--leave-frames-without-anchor", action="store_true",
+                        help="With --anchor-source masks: write the boxes that have a reviewed, "
+                             "non-empty mask and leave the other frames without a box, to be "
+                             "resolved by a person in the box app. Without it the command "
+                             "lists those frames and writes nothing.")
     parser.add_argument("--run-name", required=True, help="Name of the new refined detect run.")
     parser.add_argument("--apply", action="store_true", help="Write the run. Default is a dry run.")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON.")
@@ -711,6 +991,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_name=args.run_name,
         source_refined_run=args.source_refined_run,
         apply=bool(args.apply),
+        anchor_source=args.anchor_source,
+        mask_run=args.mask_run,
+        leave_frames_without_anchor=bool(args.leave_frames_without_anchor),
     )
     if args.json:
         json.dump(report, sys.stdout, indent=2, sort_keys=True)

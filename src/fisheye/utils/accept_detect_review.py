@@ -14,6 +14,7 @@ import zarr
 from fisheye.registry.db import Registry, RegistryPaths
 from fisheye.shared.detect_review_basis import (
     REVIEW_BASES,
+    REVIEW_BASIS_DERIVED_FROM_MASKS,
     REVIEW_BASIS_EVIDENCE_KEY,
     REVIEW_BASIS_KEY,
     REVIEW_BASIS_METHOD,
@@ -467,8 +468,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             "Accept a run that was never opened in a review session, on a stated "
             "ground whose evidence the run's own record carries: "
             "recovered_historical_review (the unchanged reviewed boxes of a "
-            "recovered store; method manual) or derived_from_reviewed_keypoints "
-            "(boxes placed by rule on reviewed keypoints; method algorithmic). "
+            "recovered store; method manual), derived_from_reviewed_keypoints "
+            "(boxes placed by rule on reviewed keypoints; method algorithmic) or "
+            "derived_from_reviewed_masks (boxes placed by rule on the centres of "
+            "reviewed masks; method algorithmic). "
             "Requires --selector-ineligible-candidate, --notes and a box on every frame."
         ),
     )
@@ -566,9 +569,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "--review-basis requires --notes saying who decided to accept "
                     "the run on this basis, and when."
                 )
-            basis_evidence = review_basis_evidence(
-                refined_run, args.review_basis, root=root
-            )
+            if args.review_basis == REVIEW_BASIS_DERIVED_FROM_MASKS:
+                # Reads the mask pixels as they are now, which the shared
+                # reader cannot (fisheye.shared.detect_review_basis). Imported
+                # here so the other bases load nothing of the mask code.
+                from fisheye.training.mask_centroid_anchor import (
+                    mask_anchor_basis_evidence,
+                )
+
+                basis_evidence = mask_anchor_basis_evidence(refined_run, root=root)
+            else:
+                basis_evidence = review_basis_evidence(
+                    refined_run, args.review_basis, root=root
+                )
             # The receipt below is an exact, validated document; what the basis
             # adds is recorded here and not in it.
             basis_evidence["frame_review_contract_declared_at_acceptance"] = (

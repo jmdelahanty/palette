@@ -197,7 +197,9 @@ def unsupervised_reason(unsupervised_components):
     return UNSUPERVISED_COMPONENT_REASON + ":" + "+".join(unsupervised_components)
 
 
-def mask_centroid_head_points(masks, mask_labels) -> np.ndarray:
+def mask_centroid_head_points(
+    masks, mask_labels, *, point_labels=HEAD_POINT_LABELS
+) -> np.ndarray:
     """Head points (N, 3, 2) from each row's swim_bladder/eye_left/eye_right masks.
 
     Each point is ``fisheye.shared.mask_geometry.mask_pixel_centroid`` of that
@@ -211,21 +213,26 @@ def mask_centroid_head_points(masks, mask_labels) -> np.ndarray:
     The historical recipes store ``derive_tail_seed``'s tail stations and
     snout tip in raster-index coordinates; the ``continuous_pixel_edge``
     recipes store them in this same convention (see ``CONTINUOUS_RECIPE_IDS``).
+
+    ``point_labels`` names the channels to take points from, in output order
+    (default: the three head points). A caller that needs one of them, by the
+    same rule, names only that channel and gets ``(N, len(point_labels), 2)``.
     """
     masks = np.asarray(masks)
     labels = tuple(mask_labels)
+    wanted = tuple(point_labels)
     if masks.ndim != 4 or masks.dtype != np.uint8 or len(labels) != masks.shape[1]:
         raise ValueError("Expected uint8 (N,C,H,W) masks with one label per channel")
-    missing = [name for name in HEAD_POINT_LABELS if name not in labels]
+    missing = [name for name in wanted if name not in labels]
     if missing:
         raise ValueError(
             "Mask-derived head points need the mask channels "
-            + ", ".join(HEAD_POINT_LABELS)
+            + ", ".join(wanted)
             + "; missing: "
             + ", ".join(missing)
         )
-    channels = [labels.index(name) for name in HEAD_POINT_LABELS]
-    points = np.full((len(masks), len(HEAD_POINT_LABELS), 2), np.nan, np.float32)
+    channels = [labels.index(name) for name in wanted]
+    points = np.full((len(masks), len(wanted), 2), np.nan, np.float32)
     for row in range(len(masks)):
         for point, channel in enumerate(channels):
             points[row, point] = mask_pixel_centroid(masks[row, channel])

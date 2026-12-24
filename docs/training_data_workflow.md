@@ -777,6 +777,102 @@ row is refused, and so is an anchor run made before that digest was recorded
 (seed it again). A run a person edited is accepted the usual way, after a
 review session in the box app.
 
+#### The anchor from a reviewed mask instead of a keypoint
+
+The maintainer's rule (2026-12-23): "I don't want the user/pipeline to *only*
+be capable of deriving things from keypoints or *only* from segmentation
+masks". So the anchor has two sources, and the caller names one with
+`--anchor-source`; nothing falls back from one to the other:
+
+```bash
+# The anchor is a reviewed keypoint (the default; everything above).
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$TRAINING_ZARR" --anchor-source keypoints \
+  --keypoints-run <approved refined keypoint run> \
+  --anchor swim_bladder --run-name refined_swim_bladder_boxes_YYYYMMDD
+
+# The anchor is the centre of a reviewed swim-bladder mask; no keypoint run is read.
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$TRAINING_ZARR" --anchor-source masks \
+  --mask-run <approved refined subject-mask run> \
+  --anchor swim_bladder --run-name refined_swim_bladder_boxes_YYYYMMDD
+```
+
+A store whose subject masks were reviewed needs no keypoint step for this: the
+swim bladder has its own mask channel. What the mask source needs:
+
+- **The mask run** is one `refined_subject_masks_runs/<run>`, named exactly
+  (`latest` is not a run). It must be complete and hold dense `masks_roi`.
+- **The review.** The run's `swim_bladder` component must be approved by a
+  person for training (`component_review_statuses`: state `approved`, method
+  `manual`, intended use training), which is what the mask editor records.
+  The other components need not be approved.
+- **Which rows are reviewed.** Approving a component approves every row, also
+  rows a mask seed left empty and nobody drew. A row counts only where the
+  mask training export would train on it
+  (`fisheye.shared.subject_mask_seed_validity`: in a run made from a seed,
+  `seed_valid` or `edit_applied`). Main has no per-row "absent" mark for
+  masks; a reviewed row whose swim-bladder mask is empty simply has no centre.
+- **The point** is the centre of that row's swim-bladder pixels by the rule
+  `native_mask_tail_review --head-source masks` uses for the same point
+  (`mask_pixel_centroid_plus_half_pixel_continuous_edge_v1`: the mean of the
+  foreground pixel indices plus 0.5 px), so both give the same swim bladder.
+- **Where it is in the camera frame** comes from the crop run the masks were
+  drawn on (`roi_coordinates_full` plus the point's position in the crop), at
+  camera scale, exactly as for a keypoint.
+- Which boxes exist, their size and the edge rule are as above. Only
+  `--anchor swim_bladder` is offered from masks, and only on a sampled base
+  (a recovered store has no crop run with a stored corner).
+
+**Frames without an anchor.** A box whose row is not a reviewed row, or whose
+reviewed swim-bladder mask is empty, has no anchor, and no box is invented
+for it. The command then lists those frames with the reason
+(`mask_row_not_reviewed`, `mask_empty`, `no_mask_row`) and writes nothing. The
+usual remedy is in the mask editor: draw the swim bladder on those rows,
+apply, and run again. Where that is not possible (the swim bladder cannot be
+seen), `--leave-frames-without-anchor` writes the boxes that do have an
+anchor and leaves those frames without a box. Such a run is never accepted on
+the masks' review. A person resolves each of those frames in the box app
+(draws a box, or marks the frame as having no fish), and the run is then
+accepted the usual way, after that review session. This needed no new
+acceptance rule: acceptance already refuses a run with a frame that has
+neither a box nor a recorded decision.
+
+The run is written like a keypoint-anchored one (unreviewed candidate,
+selector-ineligible, rows of kind `manual` with reason
+`mask_anchor_box_unreviewed`), but with a record of its own,
+`source_mask_anchor` (schema `palette.refined_detect_mask_anchor_boxes`), not
+`source_keypoint_anchor`: a mask centre is not a keypoint, and a separate
+record means nothing that reads the keypoint record can take a mask-derived
+run for a keypoint-derived one. It names the source kind
+`reviewed_subject_mask_centroid`, the mask run, the component and the review
+status seen, the rule that decided which rows were reviewed, the centre rule,
+the crop run, the accepted box review, the size and edge rules, any frames
+left without an anchor, the digest of the boxes written (`written_boxes`),
+and `mask_rows`: each mask row a box was placed on with the digest of its
+swim-bladder pixels under `palette.mask_derivation_row_pixels.v1`, the row
+digest rule of the tail-label currency check.
+
+Acceptance without a review session uses its own basis:
+
+```bash
+scripts/py -m fisheye.utils.accept_detect_review "$TRAINING_ZARR" \
+  --refined-run refined_swim_bladder_boxes_YYYYMMDD \
+  --state approved --method algorithmic --intended-use training \
+  --reviewer <who decided> --notes "<who decided, when, and why>" \
+  --selector-ineligible-candidate --review-basis derived_from_reviewed_masks
+```
+
+It refuses unless, at that moment: the run carries the mask record with a box
+on every frame; its boxes are the boxes the tool wrote; the named mask run's
+`swim_bladder` component is still approved for training; and every mask row a
+box was placed on is still a reviewed row whose swim-bladder pixels have the
+recorded digest. Masks corrected after the boxes were made are refused with
+the rows named: seed the run again from the corrected masks. A mask-derived
+run is refused on `derived_from_reviewed_keypoints` and a keypoint-derived
+run on `derived_from_reviewed_masks`, because each basis reads only its own
+record.
+
 ### Tail keypoints from reviewed masks: where the head points come from
 
 `fisheye.training.native_mask_tail_review` seeds a 19-point annotation version

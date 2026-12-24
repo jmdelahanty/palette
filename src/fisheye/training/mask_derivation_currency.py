@@ -377,6 +377,23 @@ def _read_row_digests(masks: Any, labels: tuple[str, ...], channels, rows) -> di
     return out
 
 
+def mask_run_row_pixel_digests(
+    masks: Any, labels: Iterable[str], channels: Iterable[str], rows: Iterable[int]
+) -> dict[int, str]:
+    """``ROW_PIXEL_DIGEST_RULE`` digests of ``rows`` of one mask run, ``channels`` only.
+
+    For a derivation that reads an editable mask run directly and keeps no
+    sealed copy of its pixels (boxes centred on a mask's centre): it records
+    these digests when it derives, and the same call later says whether a row
+    was corrected since. ``masks`` is the run's ``masks_roi`` ``(N, C, H, W)``
+    and ``labels`` its channel names. Reads each touched row chunk once.
+    """
+    return _read_row_digests(
+        masks, tuple(str(name) for name in labels), tuple(str(name) for name in channels),
+        [int(row) for row in rows],
+    )
+
+
 def _digests(derivation: _Derivation, opened: Mapping[str, Any], rows) -> dict[int, dict[str, str]]:
     per_run = {
         path: _read_row_digests(masks, labels, derivation.channels, rows)
