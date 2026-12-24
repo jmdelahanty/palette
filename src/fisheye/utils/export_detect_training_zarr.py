@@ -1938,7 +1938,7 @@ def _discover_merge_sources(
         # A manifest that names its box run (prepare_detect_training --refined-run)
         # has that run admitted again here; a manifest without the record is unchanged.
         verify_manifest_box_source(
-            root, dataset, datasets=manifest.datasets, source_zarr=source_zarr
+            root, dataset, manifest=manifest, source_zarr=source_zarr
         )
         # What planning reads from this source; the copy adds to it.
         reads = SourceReadLog()

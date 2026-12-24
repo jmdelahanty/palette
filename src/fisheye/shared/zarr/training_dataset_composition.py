@@ -160,6 +160,7 @@ def _read_detection_table(
     frame_count: int,
     allow_float64_boxes: bool = False,
     require_key_order: bool = True,
+    require_boxes_inside_frame: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str]:
     """Read and check one detection table.
 
@@ -169,6 +170,11 @@ def _read_detection_table(
     detector's own order inside a frame, its keys are minted from content, so
     two boxes on one frame are in key order only by chance, and a published
     run is never rewritten. The raw table must still be in frame order.
+
+    ``require_boxes_inside_frame`` is the rule that a whole box lies on the
+    frame. Without it a box must still be finite, have positive width and
+    height, and have its centre, width and height in [0, 1]; see
+    ``read_reviewed_box_table``.
     """
 
     table = _instances(run, family=family)
@@ -191,7 +197,7 @@ def _read_detection_table(
     boxes_source_dtype = str(boxes.dtype)
     boxes_source_digest = _sha256_array(boxes)
     boxes = np.asarray(boxes, dtype=np.float32)
-    if count:
+    if count and require_boxes_inside_frame:
         half = np.float32(0.5)
         if (
             not np.isfinite(boxes).all()
@@ -202,6 +208,16 @@ def _read_detection_table(
             raise TrainingDatasetCompositionError(
                 f"{family} bbox_norm_coords must remain finite, positive, and contained after float32 canonicalization."
             )
+    elif count and (
+        not np.isfinite(boxes).all()
+        or np.any(boxes[:, 2:] <= 0)
+        or np.any(boxes < 0)
+        or np.any(boxes > 1)
+    ):
+        raise TrainingDatasetCompositionError(
+            f"{family} bbox_norm_coords must remain finite, with positive width and "
+            "height and every value in [0, 1], after float32 canonicalization."
+        )
     if keys.shape != (count,) or keys.dtype != np.dtype(np.uint64):
         raise TrainingDatasetCompositionError(
             f"{family} instance_key must have exact uint64 shape ({count},)."
@@ -237,6 +253,34 @@ def _read_detection_table(
     )
 
 
+def read_reviewed_box_table(
+    run: Any, *, frame_count: int, boxes_inside_frame: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str]:
+    """A reviewed box run's rows, under the checks of ``validate_training_detection_review_base``.
+
+    Frame indices, boxes as float32, instance keys, the boxes' stored dtype
+    and their digest. The rows must have integer frame indices inside the
+    store's frame axis, one [cx, cy, w, h] box of float32 or float64 each,
+    finite with positive width and height, a unique uint64 ``instance_key``
+    each, and be ordered by frame then key.
+
+    ``boxes_inside_frame=True`` adds the crop gate's rule that the whole box
+    lies on the frame. ``False`` is for the reviewed boxes of a recovered
+    store: a fish at the edge of the dish was boxed with its box running off
+    the frame, and those boxes are carried unchanged. They are still required
+    to have centre, width and height in [0, 1], which is what the recovery
+    tools require of them (``seed_refined_detect_from_recovered_boxes``).
+    """
+
+    return _read_detection_table(
+        run,
+        family="refined-detect",
+        frame_count=frame_count,
+        allow_float64_boxes=True,
+        require_boxes_inside_frame=boxes_inside_frame,
+    )
+
+
 def validate_selector_ineligible_candidate_receipt(
     root: Any,
     *,
@@ -256,6 +300,10 @@ def validate_selector_ineligible_candidate_receipt(
     ``frame_count`` is the store's frame axis; ``detect_run_id`` is the
     detector run a sampled store's review was made from, and is omitted for a
     store that has none. Returns the frame plan the receipt was checked against.
+
+    The receipt holds the frame decisions' digest and the row and frame
+    counts. It does not hold box coordinates, so this check does not show
+    that a box is as it was when the run was approved.
     """
 
     refined_parent = root["refined_detect_runs"]
@@ -692,6 +740,7 @@ __all__ = [
     "bind_training_dataset_composition",
     "build_training_dataset_composition",
     "SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE",
+    "read_reviewed_box_table",
     "validate_selector_ineligible_candidate_receipt",
     "validate_training_detection_review_base",
     "validate_training_crop_source_join",

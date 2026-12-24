@@ -1,4 +1,4 @@
-"""A detection set names the reviewed box run it exports, and records it.
+"""A detection set names the reviewed training candidate it exports, and records it.
 
 Every store here is built by the real tools: the recovered-store fixtures
 (frame base, recovered boxes, swim-bladder boxes, acceptance) and the
@@ -25,16 +25,24 @@ from fisheye.shared.detect_review_basis import (
 from fisheye.shared.training_export_source_digest import SOURCE_RUN_DIGESTS_KEY
 from fisheye.shared.zarr.detect_frame_decisions import DETECT_FRAME_DECISION_FAMILY
 from fisheye.shared.zarr.detect_training_box_source import (
+    BOXES_COMPARED_WITH_ACCEPTANCE,
+    BOXES_NOT_BOUND,
     BOX_SOURCES_KEY,
     BOX_SOURCE_KEY,
     BOX_SOURCE_SELECTION_KEY,
     NamedRefinedRunError,
     admit_named_refined_detect_run,
 )
+from fisheye.shared.zarr.training_base_frames import read_training_base_frames
+from fisheye.shared.zarr.training_dataset_composition import (
+    TrainingDatasetCompositionError,
+    read_reviewed_box_table,
+)
 from fisheye.training.recovered_training_frame_base import refresh_recovered_store_metadata
 from fisheye.training.training_crop_materialization_publication import (
     add_sampled_images_full_crops_to_training_store,
 )
+from fisheye.tune import detect_review_backend as backend
 from fisheye.utils import accept_detect_review
 from fisheye.utils import export_detect_training_zarr as export
 from fisheye.utils import seed_refined_detect_from_keypoint_anchor as anchor_seed
@@ -99,6 +107,22 @@ def _recovered_store(
                 method="algorithmic", capsys=capsys,
             )
             assert code == 0, out
+    capsys.readouterr()
+    return store
+
+
+def _session_reviewed_recovered_store(tmp_path: Path, monkeypatch, capsys) -> Path:
+    """A recovered store whose anchor run was accepted after a review session.
+
+    No review basis is recorded, so nothing compares its boxes with what a
+    tool wrote: only the box-table checks and the receipt stand behind it.
+    """
+
+    store = _recovered_store(tmp_path, capsys, accept_anchor=False)
+    monkeypatch.setattr(backend.detect_review_mod, "get_environment_info", lambda **_kwargs: {})
+    backend.resolve_review_context(str(store), refined_run=ANCHOR_RUN, include_all=True)
+    code, out = recovered._accept(store, ANCHOR_RUN, basis=None, method="manual", capsys=capsys)
+    assert code == 0, out
     capsys.readouterr()
     return store
 
@@ -184,7 +208,9 @@ def test_a_selector_ineligible_approved_run_is_named_exported_and_recorded(
             "digest": receipt["frame_decision_digest"],
             "frame_count": 4, "positive_frame_count": 4, "negative_frame_count": 0,
         }
+        # A review-basis run: its boxes are the ones acceptance recorded.
         assert record["boxes"] == status["review_basis_evidence"]["boxes_at_acceptance"]
+        assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
         rule = record["box_rule"]
         assert (rule["record"], rule["anchor"]) == ("source_keypoint_anchor", "swim_bladder")
         assert rule["size_rule"] == anchor_seed.SIZE_RULE
@@ -210,6 +236,17 @@ def test_the_named_run_is_the_one_exported_when_a_store_holds_two_approved_runs(
     store = _recovered_store(tmp_path, capsys)
     reviewed, moved = _run_boxes(store, BOXES_RUN), _run_boxes(store, ANCHOR_RUN)
     assert reviewed.tobytes() != moved.tobytes()
+    # The reviewed box of the fish at the dish edge runs off the left of the
+    # frame. It is a recovered box as reviewed, and it is admitted; the crop
+    # gate's rule that a whole box lies on the frame is the one table check
+    # the recovered path leaves out.
+    assert reviewed[3, 0] - reviewed[3, 2] / 2 < 0 < reviewed[3, 0]
+    root = _open(store)
+    frames = read_training_base_frames(root).frame_count
+    run_group = root[f"refined_detect_runs/{BOXES_RUN}"]
+    assert read_reviewed_box_table(run_group, frame_count=frames, boxes_inside_frame=False)[0].size == 4
+    with pytest.raises(TrainingDatasetCompositionError, match="finite, positive, and contained"):
+        read_reviewed_box_table(run_group, frame_count=frames, boxes_inside_frame=True)
 
     exported = {}
     for run in (BOXES_RUN, ANCHOR_RUN):
@@ -248,12 +285,21 @@ def test_a_run_reviewed_on_a_sampled_training_base_is_admitted_by_the_crop_gates
 
     record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
     assert record["review"]["method"] == "manual" and "review_basis" not in record["review"]
+    # Accepted after a review session: the acceptance holds no box digest.
+    assert record["boxes_bound_to_approval"] == BOXES_NOT_BOUND
     assert record["source_detect_run"] == chain_fixtures.DETECT_RUN
     assert "box_rule" not in record
     merged = _export(tmp_path, manifest_path)
     exported = _exported_boxes(merged)
     assert exported.tobytes() == _run_boxes(store, run).astype(exported.dtype).tobytes()
     assert merged.attrs["training_export"][BOX_SOURCES_KEY]["sources"][0]["refined_run"] == run
+
+    # The detector run the review was made from is checked too: once a
+    # selector names it, the candidate acceptance no longer stands.
+    _open(store, "r+")["detect_runs"].attrs["latest"] = chain_fixtures.DETECT_RUN
+    with pytest.raises(ValueError, match="conflicts with a parent selector"):
+        _prepare(tmp_path, [store], "--refined-run", run, out="detector_selected")
+    assert not (tmp_path / "detector_selected").exists()
 
 
 def test_boxes_placed_on_keypoints_of_a_sampled_training_base_are_admitted(
@@ -326,7 +372,11 @@ def test_an_unapproved_named_run_is_refused(tmp_path: Path, capsys) -> None:
     root = _open(store, "r+")
     run = root[f"refined_detect_runs/{BOXES_RUN}"]
     approved = dict(run.attrs["detect_review_status"])
-    for change in ({"state": "needs_review"}, {"intended_use": "full_recording"}):
+    for change in (
+        {"state": "needs_review"},
+        {"intended_use": "full_recording"},
+        {"intended_use": "analysis_and_training"},
+    ):
         run.attrs["detect_review_status"] = {**approved, **change}
         with pytest.raises(ValueError, match="is not approved for training"):
             _prepare(tmp_path, [store], "--refined-run", BOXES_RUN)
@@ -393,6 +443,51 @@ def _approval_without_receipt(root: zarr.Group) -> None:
     }
 
 
+def _edit_anchor_status(root: zarr.Group, **changes) -> None:
+    run = root[f"refined_detect_runs/{ANCHOR_RUN}"]
+    run.attrs["detect_review_status"] = {**dict(run.attrs["detect_review_status"]), **changes}
+
+
+def _scope_without_receipt(root: zarr.Group) -> None:
+    run = root[f"refined_detect_runs/{ANCHOR_RUN}"]
+    status = dict(run.attrs["detect_review_status"])
+    del status["selector_ineligible_candidate_receipt"]
+    run.attrs["detect_review_status"] = status
+
+
+def _approval_not_deferred(root: zarr.Group) -> None:
+    _edit_anchor_status(root, authoritative_approval={"status": "ok", "run": ANCHOR_RUN})
+
+
+def _receipt_flag_not_boolean(root: zarr.Group) -> None:
+    run = root[f"refined_detect_runs/{ANCHOR_RUN}"]
+    status = dict(run.attrs["detect_review_status"])
+    status["selector_ineligible_candidate_receipt"] = {
+        **status["selector_ineligible_candidate_receipt"],
+        "frame_decision_would_materialize": "true",
+    }
+    run.attrs["detect_review_status"] = status
+
+
+def _store_made_selectable(root: zarr.Group) -> None:
+    root.attrs["stage_selector_eligible"] = True
+
+
+def _store_purpose_analysis(root: zarr.Group) -> None:
+    root.attrs["zarr_purpose"] = "analysis"
+
+
+def _boxes_at_acceptance_rewritten(root: zarr.Group) -> None:
+    run = root[f"refined_detect_runs/{ANCHOR_RUN}"]
+    status = dict(run.attrs["detect_review_status"])
+    evidence = dict(status["review_basis_evidence"])
+    evidence["boxes_at_acceptance"] = {
+        **evidence["boxes_at_acceptance"], "bbox_norm_coords_sha256": "0" * 64,
+    }
+    status["review_basis_evidence"] = evidence
+    run.attrs["detect_review_status"] = status
+
+
 def _move_a_box(root: zarr.Group) -> None:
     boxes = root[f"refined_detect_runs/{ANCHOR_RUN}/instances/bbox_norm_coords"]
     row = np.asarray(boxes[0])
@@ -410,8 +505,14 @@ def _mark_running(root: zarr.Group) -> None:
         (_drop_decision_run, "receipt is stale or malformed"),
         (_select_the_run, "conflicts with a parent selector"),
         (_unfinished_receipt, "receipt is stale or malformed"),
-        (_approval_without_receipt, "admitted only on an acceptance made with"),
+        (_approval_without_receipt, "was not accepted as a training candidate"),
+        (_scope_without_receipt, "lacks its candidate receipt"),
+        (_approval_not_deferred, "must defer authoritative selection"),
+        (_receipt_flag_not_boolean, "must be boolean"),
+        (_store_made_selectable, "must remain ineligible"),
+        (_store_purpose_analysis, "zarr_purpose is 'analysis'"),
         (_move_a_box, "not the boxes its tool placed"),
+        (_boxes_at_acceptance_rewritten, "not the boxes recorded when it was accepted"),
         (_mark_running, "is not marked complete"),
     ],
 )
@@ -424,6 +525,182 @@ def test_an_acceptance_that_no_longer_matches_the_store_is_refused(
     with pytest.raises(ValueError, match=reason):
         _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
     assert not (tmp_path / "set").exists()
+
+
+# --------------------------------------------------------------------------
+# the box table of a run on a recovered store
+
+
+def _set_box(values: list[float]):
+    def _change(root: zarr.Group) -> None:
+        root[f"refined_detect_runs/{ANCHOR_RUN}/instances/bbox_norm_coords"][1] = np.asarray(values)
+
+    return _change
+
+
+def _repeat_a_key(root: zarr.Group) -> None:
+    keys = root[f"refined_detect_runs/{ANCHOR_RUN}/instances/instance_key"]
+    keys[1] = np.asarray(keys[0])
+
+
+def _swap_two_rows_of_one_frame(root: zarr.Group) -> None:
+    # Rows 1 and 2 put on one frame with their keys in descending order.
+    instances = root[f"refined_detect_runs/{ANCHOR_RUN}/instances"]
+    keys = np.asarray(instances["instance_key"][:])
+    low, high = sorted((int(keys[1]), int(keys[2])))
+    instances["instance_key"][1], instances["instance_key"][2] = np.uint64(high), np.uint64(low)
+    instances["frame_indices"][2] = np.asarray(instances["frame_indices"][1])
+
+
+def _frame_outside_the_base(root: zarr.Group) -> None:
+    root[f"refined_detect_runs/{ANCHOR_RUN}/instances/frame_indices"][3] = 9
+
+
+BOX_VALUES = "finite, with positive width and height and every value in \\[0, 1\\]"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        # The reviewer's box: centre off the frame, negative width.
+        (_set_box([1.5, 0.5, -0.1, 0.1]), BOX_VALUES),
+        (_set_box([0.5, 0.5, 0.0, 0.1]), BOX_VALUES),
+        (_set_box([0.5, 1.2, 0.1, 0.1]), BOX_VALUES),
+        (_set_box([0.5, 0.5, 0.1, float("nan")]), BOX_VALUES),
+        (_repeat_a_key, "instance_key values must be unique"),
+        (_swap_two_rows_of_one_frame, "sorted by frame_indices then instance_key"),
+        (_frame_outside_the_base, "outside the sampled training frame axis"),
+    ],
+)
+def test_a_box_table_that_is_not_a_reviewed_table_is_refused_on_a_recovered_store(
+    tmp_path: Path, monkeypatch, capsys, change, reason: str
+) -> None:
+    # Accepted after a review session, so no review basis compares the boxes
+    # with what a tool wrote: the table checks are what refuses these.
+    store = _session_reviewed_recovered_store(tmp_path, monkeypatch, capsys)
+    manifest_path = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="before")
+    record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
+    assert "review_basis" not in record["review"]
+    assert record["boxes_bound_to_approval"] == BOXES_NOT_BOUND
+
+    change(_open(store, "r+"))
+
+    with pytest.raises(ValueError, match=reason):
+        _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
+    assert not (tmp_path / "set").exists()
+    # The export of the manifest made before the change refuses it as well.
+    _refused_at_export(tmp_path, manifest_path, reason)
+
+
+def test_a_session_reviewed_runs_approval_is_not_bound_to_its_box_coordinates(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """What admission does not show, stated as a test until acceptance records a box digest.
+
+    A valid box moved after approval leaves the frame decisions and the
+    counts as they were, so the acceptance still matches the store and the
+    run is admitted. The record says the approval is not bound to the boxes.
+    """
+
+    store = _session_reviewed_recovered_store(tmp_path, monkeypatch, capsys)
+    before = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="before")
+    _move_a_box(_open(store, "r+"))
+
+    after = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="after")
+
+    old, new = (
+        json.loads(path.read_text())["datasets"][0][BOX_SOURCE_KEY] for path in (before, after)
+    )
+    assert new["boxes_bound_to_approval"] == BOXES_NOT_BOUND
+    assert new["review_status_sha256"] == old["review_status_sha256"]
+    assert new["boxes"] != old["boxes"]
+    # A change made between the manifest and the export is still caught.
+    _refused_at_export(tmp_path, before, r"differs in \['boxes'\]")
+
+
+# --------------------------------------------------------------------------
+# only a reviewed training candidate can be named
+
+
+def _marker(value):
+    def _change(root: zarr.Group) -> None:
+        root[f"refined_detect_runs/{ANCHOR_RUN}"].attrs["stage_selector_eligible"] = value
+
+    return _change
+
+
+def _marker_deleted(root: zarr.Group) -> None:
+    del root[f"refined_detect_runs/{ANCHOR_RUN}"].attrs["stage_selector_eligible"]
+
+
+def _selectable_with_a_hand_written_approval(root: zarr.Group) -> None:
+    _marker_deleted(root)
+    _approval_without_receipt(root)
+
+
+def _selectable_and_superseded(root: zarr.Group) -> None:
+    # Another run is the one the selectors choose.
+    _marker(True)(root)
+    root["refined_detect_runs"].attrs["latest"] = BOXES_RUN
+
+
+def _selectable_with_an_edited_box(root: zarr.Group) -> None:
+    _marker(True)(root)
+    _move_a_box(root)
+
+
+def _selectable_on_an_analysis_store(root: zarr.Group) -> None:
+    _marker_deleted(root)
+    root.attrs["zarr_purpose"] = "analysis"
+    _edit_anchor_status(root, intended_use="analysis_and_training")
+
+
+@pytest.mark.parametrize(
+    ("change", "marker"),
+    [
+        (_marker_deleted, "'missing'"),
+        (_marker(True), "True"),
+        (_marker("false"), "'false'"),
+        (_marker(0), "0"),
+        (_selectable_with_a_hand_written_approval, "'missing'"),
+        (_selectable_and_superseded, "True"),
+        (_selectable_with_an_edited_box, "True"),
+        (_selectable_on_an_analysis_store, "'missing'"),
+    ],
+)
+def test_a_run_the_selectors_may_choose_cannot_be_named(
+    tmp_path: Path, capsys, change, marker: str
+) -> None:
+    store = _recovered_store(tmp_path, capsys)
+    change(_open(store, "r+"))
+
+    with pytest.raises(ValueError) as refused:
+        _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
+
+    message = str(refused.value)
+    assert f"{store}: refined_detect_runs/{ANCHOR_RUN} is not a selector-ineligible training candidate" in message
+    assert f"stage_selector_eligible is {marker}, not false" in message
+    assert "exported by the default route, without --refined-run" in message
+    assert not (tmp_path / "set").exists()
+
+
+def test_the_run_a_stores_selectors_choose_goes_through_the_default_route_only(
+    tmp_path: Path, capsys
+) -> None:
+    store = tmp_path / "selected.zarr"
+    smoke_fixtures._create_minimal_detect_zarr(store, include_crop=False)
+    base = [str(store), "--base-config", str(_base_config(tmp_path))]
+
+    with pytest.raises(ValueError, match="is not a selector-ineligible training candidate"):
+        prepare_detect_training.main([
+            *base, "--refined-run", "refined_detect_smoke_001",
+            "--out-config", str(tmp_path / "named" / "plain.yaml"),
+        ])
+    assert not (tmp_path / "named").exists()
+
+    prepare_detect_training.main([*base, "--out-config", str(tmp_path / "set" / "plain.yaml")])
+    assert (tmp_path / "set" / "plain.manifest.json").is_file()
+    capsys.readouterr()
 
 
 def test_the_options_that_do_not_go_together_are_refused(tmp_path: Path, capsys) -> None:
@@ -525,6 +802,33 @@ def test_a_manifest_whose_record_was_edited_by_hand_is_refused_at_export(
 
     _refused_at_export(tmp_path, _rewrite(_other_labels), "does not describe the box array")
 
+    # A crop run is named: the export would take the boxes' frames from it.
+    def _a_crop_run(payload) -> None:
+        payload["datasets"][0]["crop_run"] = "crop_of_another_review"
+
+    _refused_at_export(tmp_path, _rewrite(_a_crop_run), "does not describe the box array")
+
+    # The manifest's own statement of the run it named says another run, or is gone.
+    def _other_selection(payload) -> None:
+        payload[BOX_SOURCE_SELECTION_KEY]["refined_run"] = BOXES_RUN
+
+    _refused_at_export(
+        tmp_path, _rewrite(_other_selection),
+        f"names '{BOXES_RUN}' and this dataset's record names '{ANCHOR_RUN}'",
+    )
+
+    def _no_selection(payload) -> None:
+        del payload[BOX_SOURCE_SELECTION_KEY]
+
+    _refused_at_export(tmp_path, _rewrite(_no_selection), "names None and this dataset's record")
+
+    # Every record is removed and the manifest still says a run was named.
+    def _records_only(payload) -> None:
+        for dataset in payload["datasets"]:
+            del dataset[BOX_SOURCE_KEY]
+
+    _refused_at_export(tmp_path, _rewrite(_records_only), "records none for this one")
+
     # The record claims a person reviewed the frames.
     def _other_review(payload) -> None:
         payload["datasets"][0][BOX_SOURCE_KEY]["review"]["method"] = "manual"
@@ -535,7 +839,7 @@ def test_a_manifest_whose_record_was_edited_by_hand_is_refused_at_export(
     def _drop_record(payload) -> None:
         del payload["datasets"][1][BOX_SOURCE_KEY]
 
-    _refused_at_export(tmp_path, _rewrite(_drop_record), "for some datasets and not for this one")
+    _refused_at_export(tmp_path, _rewrite(_drop_record), "records none for this one")
 
 
 def test_the_copy_export_refuses_a_manifest_that_names_its_run(tmp_path: Path, capsys) -> None:
@@ -553,8 +857,12 @@ def test_the_record_adds_nothing_to_what_the_export_read_from_its_sources(
 ) -> None:
     store = _recovered_store(tmp_path, capsys)
     manifest_path = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
+    # A manifest with every trace of the named run removed is a manifest of
+    # the default route as far as the export can tell: it is exported with no
+    # check, as before, and its set does not say where its boxes come from.
     stripped = json.loads(manifest_path.read_text())
     del stripped["datasets"][0][BOX_SOURCE_KEY]
+    del stripped[BOX_SOURCE_SELECTION_KEY]
     stripped_path = manifest_path.with_name("stripped.manifest.json")
     stripped_path.write_text(json.dumps(stripped, indent=2))
 

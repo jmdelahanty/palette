@@ -1163,6 +1163,12 @@ the run named. The merged set records, per source, that its boxes are the
 swim-bladder run and the rule that placed them
 (`training_export.box_sources`).
 
+Both runs of a recovered store were accepted on a review basis, so their
+approval is tied to their boxes: each is admitted only while its boxes are
+the ones recorded at acceptance. A run on a recovered store that was instead
+accepted after a review session has no such tie (section 5, "What approved
+covers").
+
 ### Detection boxes vs acquisition crop-video review
 
 Do not treat acquisition crop-video review readiness as detection-box review
@@ -1373,20 +1379,32 @@ before the store's frames or boxes are used:
 
 - The name applies to every store given. There is no per-store mapping; a set
   whose stores name their run differently is not supported yet.
-- The run must exist, be marked complete, hold the refined `instances`
-  surface, and carry a review that is `approved` with intended use `training`
-  (`analysis_and_training` also counts, as at the crop gate).
-- A selector-ineligible run is admitted only on an acceptance made with
-  `--selector-ineligible-candidate`, and only while that acceptance still
-  holds: the receipt is `complete` and equal, field for field, to what the
-  store gives today (the bound `detect_frame_decision_runs/<run>` exists and
-  digests to the recorded value, every frame is decided, the store and the run
-  are still selector-ineligible, no selector names the run). On a store with
-  camera frames this is `validate_training_detection_review_base`, the crop
-  gate's own validator; on a recovered frame base, which has no camera frames
-  and no detector run, it is the receipt part of that validator.
-- A run accepted on a review basis (`recovered_historical_review`,
-  `derived_from_reviewed_keypoints`) must still hold the boxes its tool wrote.
+- **Only a reviewed training candidate can be named.** The run's
+  `stage_selector_eligible` must be exactly `false`. A run the selectors may
+  choose (the marker is `true`, missing or not a boolean) is refused by name,
+  whatever its review says: it is exported by the default route, without
+  `--refined-run`.
+- The run must exist, be marked complete and hold the refined `instances`
+  surface, in a store whose `zarr_purpose` is `training`.
+- Its review must be `approved` with intended use `training` and authority
+  scope `selector_ineligible_training_candidate`, which is what
+  `accept_detect_review --selector-ineligible-candidate` writes.
+- That acceptance must still hold: the receipt is `complete` and equal, field
+  for field, to what the store gives today (the bound
+  `detect_frame_decision_runs/<run>` exists and digests to the recorded value,
+  every frame is decided, the store and the run are still selector-ineligible,
+  no selector names the run or its detector run). On a store with camera
+  frames this is `validate_training_detection_review_base`, the crop gate's
+  own validator.
+- A recovered frame base has no camera frames and no detector run, so that
+  validator cannot run on it. The same receipt check and the same box-table
+  checks are applied there: integer frame indices inside the base, one finite
+  `[cx, cy, w, h]` box per row with positive width and height, one unique
+  `instance_key` per row, rows ordered by frame then key. **One table check is
+  left out: that the whole box lies on the frame.** The reviewed boxes of a
+  recovered store are carried unchanged, and a fish at the dish edge was boxed
+  with its box running off the frame. Such a box is still required to have its
+  centre, width and height in `[0, 1]`, as the recovery tools require.
 - A store that does not hold the run is **refused by name**. It never falls
   back to another run or to the selectors. With
   `--skip-stores-without-refined-run` such a store is left out, printed under
@@ -1398,21 +1416,43 @@ before the store's frames or boxes are used:
 Without `--refined-run` nothing changes: same route, same refusals, same
 manifest.
 
+What "approved" covers, by how the run was accepted:
+
+- **Accepted on a review basis** (`recovered_historical_review`,
+  `derived_from_reviewed_keypoints`). Acceptance compared the run's boxes with
+  what its tool wrote and recorded their digest
+  (`review_basis_evidence.boxes_at_acceptance`). Admission makes that
+  comparison again and requires the recorded digest to equal the boxes as
+  stored now. A changed, added, removed or reordered row is refused. The
+  record says `boxes_bound_to_approval: compared_with_boxes_at_acceptance`.
+  This is still not a claim that a person looked at the run's frames; the
+  review basis says what was reviewed.
+- **Accepted after a review session** (no review basis). The acceptance
+  receipt holds the frame decisions' digest and the row and frame counts. It
+  holds no box coordinates, and saving a box does not reset the review. So the
+  approval is **not bound to the box coordinates**: a box moved or resized
+  after approval, with every frame still decided and the counts unchanged, is
+  admitted. The record says
+  `boxes_bound_to_approval: not_bound_no_box_digest_at_acceptance`. Until
+  acceptance records a box digest, the only check on such a run's coordinates
+  is the box-table check above and the record's own `boxes` digest, which
+  shows a change made between the manifest and the export.
+
 What the manifest records when a run is named:
 
 - `box_source_selection`: the run name, whether stores without it were
   `refused` or `skipped`, and the stores skipped. `query_filter` gains
   `refined_run` and `skip_stores_without_refined_run`.
-- `datasets[].box_source`, per store: the run and its box array path; whether
-  it is selector-eligible; `review` (state, method, intended use, review basis,
-  reviewer, timestamp, authority scope, notes); `review_status_sha256`; for a
-  selector-ineligible run `candidate_receipt` (status and digest of the
-  receipt) and `frame_decision` (path, digest and frame counts of the bound
-  decision run, read from the store); `boxes` (a digest of the frame indices
-  and boxes as stored); `source_detect_run` when the run names one; and
-  `box_rule` when a tool placed the boxes: for a keypoint-anchor run the
-  anchor, the size rule and box size, the edge rule, the source run and the
-  keypoint source, from the run's `source_keypoint_anchor` record; for
+- `datasets[].box_source`, per store: the run and its box array path;
+  `selector_eligible: false`; `review` (state, method, intended use, review
+  basis, reviewer, timestamp, authority scope, notes); `review_status_sha256`;
+  `candidate_receipt` (status and digest of the receipt); `frame_decision`
+  (path, digest and frame counts of the bound decision run, read from the
+  store); `boxes` (a digest of the frame indices and boxes as stored);
+  `boxes_bound_to_approval` (above); `source_detect_run` when the run names
+  one; and `box_rule` when a tool placed the boxes: for a keypoint-anchor run
+  the anchor, the size rule and box size, the edge rule, the source run and
+  the keypoint source, from the run's `source_keypoint_anchor` record; for
   recovered boxes that they are the recovered boxes unchanged, and from which
   set.
 
@@ -1820,16 +1860,25 @@ When the manifest names its box run (`prepare_detect_training --refined-run`;
 1. admits the run again from the store as it is at export, with the same code
    the preflight used, and refuses the export unless the result equals the
    manifest's record. A review that was withdrawn or redone, a frame-decision
-   run that changed or is gone, a box that was edited, or a record edited by
-   hand (another run's box array, another review) is refused, naming the store
-   and the fields that differ. `--dry-run` makes the same check;
-2. refuses a manifest that carries the record for some datasets and not for
-   others;
+   run that changed or is gone, a box that differs from the one the manifest
+   digested, or a record edited by hand (another review, another digest) is
+   refused, naming the store and the fields that differ. `--dry-run` makes
+   the same check;
+2. requires the manifest to agree with itself: its `box_source_selection`
+   names the run of every dataset's record; each such dataset names that
+   run's box array and label group and no `crop_run` (the export would take
+   the boxes' frame indices from a crop run); and a manifest that names a run
+   for the set, or carries a record on some datasets, carries one on all;
 3. copies the records into `training_export.box_sources`
    (`palette.detect_training_box_sources` version 1): `sources`, one entry
    per source in source order, each with `source_index`, `dataset_id` and the
    manifest's record (run, review, receipt and frame-decision digests, box
-   digest, box rule).
+   digest, whether the approval is bound to the boxes, box rule).
+
+What this check shows is what admission shows ("What approved covers" in
+section 5): for a run accepted after a review session it does not show that
+the boxes are the ones that were approved, only that they are the ones the
+manifest digested.
 
 The check reads the review and the boxes; it adds nothing to
 `source_run_digests`, which is the same with and without the record.
@@ -1837,11 +1886,12 @@ The check reads the review and the boxes; it adds nothing to
 The exporter's per-dataset copy mode (its default without `--merge`) does not
 make this check, so it refuses a manifest that carries the record.
 
-A manifest without the record is exported exactly as before, and its set has
-no `box_sources`. That is also how a hand-built manifest shows: the set it
-makes does not say which reviewed run its boxes are. The exporter does not
-refuse it, because every manifest made before this record, and every manifest
-of the selector route, has none.
+A manifest with neither `box_source_selection` nor any record is exported
+exactly as before, and its set has no `box_sources`. That is also how a
+hand-built manifest shows, and a manifest from which every trace of the named
+run was removed: the set it makes does not say which reviewed run its boxes
+are. The exporter does not refuse it, because every manifest made before this
+record, and every manifest of the selector route, looks the same.
 
 ### Checking the sources of an export
 

@@ -2,36 +2,69 @@
 
 ``prepare_detect_training`` normally takes a store's boxes from the refined
 run its parent group selects (``authoritative_run``, else a complete
-``latest``). A training store can also hold box runs that are approved for
-training and deliberately never selected: runs accepted with
-``accept_detect_review --selector-ineligible-candidate``, for example the two
-runs of a recovered January store (the reviewed boxes, and the same boxes
-moved onto the swim bladder). ``prepare_detect_training --refined-run NAME``
-names such a run. This module is the one place that decides whether a named
-run may be used, and what the manifest and the merged set record about it.
+``latest``). A training store also holds box runs that are approved for
+training and deliberately never selected: reviewed training candidates,
+accepted with ``accept_detect_review --selector-ineligible-candidate``, for
+example the two runs of a recovered January store (the reviewed boxes, and
+the same boxes moved onto the swim bladder). ``prepare_detect_training
+--refined-run NAME`` names such a run. This module is the one place that
+decides whether a named run may be used, and what the manifest and the merged
+set record about it.
 
-A named run is admitted only if it
+Only a reviewed training candidate can be named. A run the selectors may
+choose (``stage_selector_eligible`` true, missing or not a boolean) is refused
+by name: it goes through the default route, which reads the selectors.
 
-- exists in the store and is marked complete;
-- holds the refined ``instances`` surface;
-- carries a review status that is ``approved`` for training;
-- when it is selector-ineligible: carries the acceptance receipt, and that
-  receipt equals what the store gives today (the bound frame-decision run
-  exists and digests to the recorded value, every frame is decided, the run
-  is still selector-ineligible and no selector names it). On a store with
-  camera frames the check is ``validate_training_detection_review_base``,
-  the crop gate's validator. A recovered frame base has no camera frames and
-  no detector run, so that validator refuses it; there the receipt part of
-  it, ``validate_selector_ineligible_candidate_receipt``, is applied alone;
-- when it was accepted on a review basis: still holds the boxes its tool
-  wrote (``fisheye.shared.detect_review_basis``).
+A named run is admitted only if
 
-The result is a record: the run, the review it was admitted on, the digest of
-its review status, its frame decisions, a digest of its boxes and, for a run
-a tool placed by rule, that rule. ``prepare_detect_training`` writes the
-record into the manifest (``datasets[].box_source``). The merged export
-admits the run again, refuses unless the result equals the manifest's record,
-and copies the records into ``training_export.box_sources`` in source order.
+- it exists in the store, is marked complete and holds the refined
+  ``instances`` surface;
+- its ``stage_selector_eligible`` is exactly ``false`` and the store is a
+  training-purpose store;
+- its review status is ``approved`` with intended use ``training`` and
+  authority scope ``selector_ineligible_training_candidate``;
+- its acceptance receipt equals what the store gives today: the bound
+  frame-decision run exists and digests to the recorded value, every frame is
+  decided, the run and the store are still selector-ineligible and no
+  selector names the run. On a store with camera frames this is
+  ``validate_training_detection_review_base``, the crop gate's validator. A
+  recovered frame base has no camera frames and no detector run, so that
+  validator refuses it; there the same receipt check
+  (``validate_selector_ineligible_candidate_receipt``) and the same box-table
+  checks (``read_reviewed_box_table``) are applied, except the rule that a
+  whole box lies on the frame, which the reviewed boxes of a recovered store
+  do not all meet;
+- its boxes are the boxes that were approved, as far as the acceptance
+  recorded them (next section).
+
+What "approved" covers
+----------------------
+
+The acceptance receipt binds the frame decisions and the row and frame
+counts. It does not hold the box coordinates. What ties the coordinates to
+the approval depends on how the run was accepted, and
+``_boxes_bound_to_approval`` is the one place that checks it:
+
+- A run accepted on a review basis (``recovered_historical_review``,
+  ``derived_from_reviewed_keypoints``): acceptance compared the boxes with
+  what the run's tool wrote and recorded their digest
+  (``review_basis_evidence.boxes_at_acceptance``). Admission makes the
+  comparison again and requires the recorded digest to equal the boxes now.
+  A changed, added, removed or reordered row is refused.
+- A run accepted after a review session: acceptance records no box digest,
+  and saving a box does not reset the review. So the approval is **not bound
+  to the box coordinates**: a box changed after approval, with the frame
+  decisions and the counts unchanged, is admitted. The record says so
+  (``boxes_bound_to_approval``). The record's own ``boxes`` digest still
+  shows a change made between the manifest and the export.
+
+The result is a record: the run, the review it was admitted on, the digests
+of its review status and acceptance receipt, its frame decisions, a digest of
+its boxes, whether the approval is bound to those boxes and, for a run a tool
+placed by rule, that rule. ``prepare_detect_training`` writes the record into
+the manifest (``datasets[].box_source``). The merged export admits the run
+again, refuses unless the result equals the manifest's record, and copies the
+records into ``training_export.box_sources`` in source order.
 
 Design: ``docs/design/2026-12-22-recovered-store-frame-base/README.md``.
 """
@@ -44,6 +77,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from fisheye.shared.detect_review_basis import (
+    REVIEW_BASIS_EVIDENCE_KEY,
     REVIEW_BASIS_KEY,
     REVIEW_BASIS_METHOD,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
@@ -62,13 +96,11 @@ from fisheye.shared.zarr.training_base_frames import (
 )
 from fisheye.shared.zarr.training_dataset_composition import (
     SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE,
+    read_reviewed_box_table,
     validate_selector_ineligible_candidate_receipt,
     validate_training_detection_review_base,
 )
-from fisheye.shared.zarr_run_completion import (
-    is_run_complete_in_parent,
-    is_run_selector_eligible,
-)
+from fisheye.shared.zarr_run_completion import is_run_complete_in_parent
 
 # Manifest: one record per dataset, and what was asked for the whole set.
 BOX_SOURCE_KEY = "box_source"
@@ -81,9 +113,11 @@ BOX_SOURCES_SCHEMA_ID = "palette.detect_training_box_sources"
 BOX_SOURCES_SCHEMA_VERSION = 1
 SELECTION_NAMED_REFINED_RUN = "named_refined_run"
 
+# ``boxes_bound_to_approval`` of a record (module docstring, "What approved covers").
+BOXES_COMPARED_WITH_ACCEPTANCE = "compared_with_boxes_at_acceptance"
+BOXES_NOT_BOUND = "not_bound_no_box_digest_at_acceptance"
+
 REFINED_FAMILY = "refined_detect_runs"
-# The uses an approval may state, as the crop gate accepts them.
-_TRAINING_USES = frozenset({"training", "analysis_and_training"})
 _REVIEW_FIELDS = (
     "state",
     "method",
@@ -193,22 +227,33 @@ def _source_detect_run(root: Any, run: Any) -> str | None:
 def _candidate_frame_plan(
     root: Any, run: Any, name: str, status: Mapping[str, Any], *, archive_path: Path
 ) -> Any:
-    """Check a selector-ineligible approval against the store; return its frame plan.
+    """Check a training candidate's rows and acceptance; return its frame plan.
 
     The two kinds of store are told apart as ``accept_detect_review`` tells
     them apart when it writes the receipt.
     """
 
+    purpose = str(root.attrs.get("zarr_purpose") or "").strip().lower()
+    if purpose != "training":
+        raise NamedRefinedRunError(
+            f"the store's zarr_purpose is {purpose or None!r}; a named run is "
+            "exported from a training-purpose store only."
+        )
     if RECOVERED_BASE_PUBLICATION_ATTR in root.attrs:
-        # No camera frames and no detector run: the frame axis is the base's
-        # downsampled frames, and the receipt is checked on its own.
+        # No camera frames and no detector run, so the crop gate's validator
+        # cannot run. Its box-table checks and its receipt check are applied
+        # here, on the base's downsampled frames. One table check is left out:
+        # that a whole box lies on the frame (read_reviewed_box_table).
         frames = read_training_base_frames(root)
+        rows = read_reviewed_box_table(
+            run, frame_count=frames.frame_count, boxes_inside_frame=False
+        )
         return validate_selector_ineligible_candidate_receipt(
             root,
             refined_run_id=name,
             review_status=status,
             frame_count=frames.frame_count,
-            instance_count=int(run["instances"]["frame_indices"].shape[0]),
+            instance_count=int(rows[0].shape[0]),
         )
     base = validate_training_detection_review_base(
         archive_path,
@@ -224,6 +269,39 @@ def _candidate_frame_plan(
     )
 
 
+def _boxes_bound_to_approval(
+    root: Any, run: Any, status: Mapping[str, Any], boxes_now: Mapping[str, Any]
+) -> str:
+    """Compare the run's boxes with what was approved; say how they are bound.
+
+    The one place where box coordinates are held against the approval.
+    ``boxes_now`` is ``written_boxes_record`` of the run's rows as stored.
+    """
+
+    basis = status.get(REVIEW_BASIS_KEY)
+    if basis is None:
+        # Accepted after a review session. That acceptance records the frame
+        # decisions and the counts, not the boxes, so nothing shows whether a
+        # box was changed after approval. When acceptance records a box
+        # digest, compare it with ``boxes_now`` here.
+        return BOXES_NOT_BOUND
+    if status.get("method") != REVIEW_BASIS_METHOD.get(str(basis)):
+        raise NamedRefinedRunError(
+            f"review basis {basis!r} is not recorded with method {status.get('method')!r}."
+        )
+    # The boxes are still the ones the run's tool wrote ...
+    review_basis_evidence(run, str(basis), root=root)
+    # ... and the ones acceptance recorded.
+    evidence = status.get(REVIEW_BASIS_EVIDENCE_KEY)
+    recorded = evidence.get("boxes_at_acceptance") if isinstance(evidence, Mapping) else None
+    if not isinstance(recorded, Mapping) or dict(recorded) != dict(boxes_now):
+        raise NamedRefinedRunError(
+            "its boxes are not the boxes recorded when it was accepted "
+            f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance)."
+        )
+    return BOXES_COMPARED_WITH_ACCEPTANCE
+
+
 def admit_named_refined_detect_run(
     root: Any, run_name: str, *, archive_path: str | Path
 ) -> dict[str, Any]:
@@ -233,6 +311,12 @@ def admit_named_refined_detect_run(
     Returns the box-source record (module docstring). The record holds no
     path, time of admission or null value, so admitting the same unchanged
     run twice gives equal records.
+
+    Admission shows that the run is a reviewed training candidate whose
+    acceptance still matches the store. Whether that acceptance is bound to
+    the box coordinates is a separate fact, recorded as
+    ``boxes_bound_to_approval``; for a run accepted after a review session it
+    is not (module docstring, "What approved covers").
     """
 
     name = _run_component(run_name)
@@ -244,6 +328,15 @@ def admit_named_refined_detect_run(
             f"{path} is not in the store (it holds {held if held else 'no refined detect runs'})."
         )
     run = parent[name]
+    marker = run.attrs.get("stage_selector_eligible", "missing")
+    if marker is not False:
+        raise NamedRefinedRunError(
+            f"{path} is not a selector-ineligible training candidate "
+            f"(stage_selector_eligible is {marker!r}, not false). Naming a run is for "
+            "reviewed training candidates accepted with accept_detect_review "
+            "--selector-ineligible-candidate; a run the store's selectors may choose "
+            "is exported by the default route, without --refined-run."
+        )
     if not is_run_complete_in_parent(parent, run, legacy_default=False):
         raise NamedRefinedRunError(f"{path} is not marked complete.")
     instances = run.get("instances")
@@ -260,69 +353,57 @@ def admit_named_refined_detect_run(
     if not isinstance(status, Mapping):
         raise NamedRefinedRunError(
             f"{path} carries no review status; accept it with "
-            "fisheye.utils.accept_detect_review first."
+            "fisheye.utils.accept_detect_review --selector-ineligible-candidate first."
         )
     state = str(status.get("state") or "").strip().lower()
     intended_use = str(status.get("intended_use") or "").strip().lower()
-    if state != "approved" or intended_use not in _TRAINING_USES:
+    if state != "approved" or intended_use != "training":
         raise NamedRefinedRunError(
             f"{path} is not approved for training (state {state or None!r}, "
             f"intended use {intended_use or None!r})."
         )
     scope = str(status.get("authority_scope") or "").strip()
-    selector_eligible = bool(is_run_selector_eligible(run))
+    if scope != SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE:
+        raise NamedRefinedRunError(
+            f"{path} was not accepted as a training candidate (authority scope "
+            f"{scope or None!r}); accept it with accept_detect_review "
+            "--selector-ineligible-candidate."
+        )
+    boxes_now = written_boxes_record(
+        np.asarray(instances["frame_indices"][:]), np.asarray(instances["bbox_norm_coords"][:])
+    )
+    try:
+        plan = _candidate_frame_plan(root, run, name, status, archive_path=Path(archive_path))
+        if plan.source_decision_run_path is None or plan.source_decision_digest is None:
+            raise NamedRefinedRunError("its frame-decision run is absent.")
+        boxes_bound = _boxes_bound_to_approval(root, run, status, boxes_now)
+    except (ValueError, KeyError) as exc:
+        raise NamedRefinedRunError(f"{path}: its approval does not hold: {exc}") from exc
+    receipt = status["selector_ineligible_candidate_receipt"]
     record: dict[str, Any] = {
         "schema_id": BOX_SOURCE_SCHEMA_ID,
         "schema_version": BOX_SOURCE_SCHEMA_VERSION,
         "selection": SELECTION_NAMED_REFINED_RUN,
         "refined_run": name,
         "bbox_array_path": named_run_bbox_path(name),
-        "selector_eligible": selector_eligible,
+        "selector_eligible": False,
         "review": {key: status[key] for key in _REVIEW_FIELDS if status.get(key) is not None},
         "review_status_sha256": canonical_json_sha256(dict(status)),
+        "candidate_receipt": {
+            "schema_id": receipt["schema_id"],
+            "status": receipt["status"],
+            "sha256": canonical_json_sha256(dict(receipt)),
+        },
+        "frame_decision": {
+            "path": str(plan.source_decision_run_path),
+            "digest": str(plan.source_decision_digest),
+            "frame_count": int(plan.frame_count),
+            "positive_frame_count": int(plan.positive_frame_count),
+            "negative_frame_count": int(plan.negative_frame_count),
+        },
+        "boxes": boxes_now,
+        "boxes_bound_to_approval": boxes_bound,
     }
-    try:
-        if scope == SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE:
-            plan = _candidate_frame_plan(
-                root, run, name, status, archive_path=Path(archive_path)
-            )
-            if plan.source_decision_run_path is None or plan.source_decision_digest is None:
-                raise NamedRefinedRunError("its frame-decision run is absent.")
-            receipt = status["selector_ineligible_candidate_receipt"]
-            record["candidate_receipt"] = {
-                "schema_id": receipt["schema_id"],
-                "status": receipt["status"],
-                "sha256": canonical_json_sha256(dict(receipt)),
-            }
-            record["frame_decision"] = {
-                "path": str(plan.source_decision_run_path),
-                "digest": str(plan.source_decision_digest),
-                "frame_count": int(plan.frame_count),
-                "positive_frame_count": int(plan.positive_frame_count),
-                "negative_frame_count": int(plan.negative_frame_count),
-            }
-        elif scope or not selector_eligible:
-            raise NamedRefinedRunError(
-                "a selector-ineligible run is admitted only on an acceptance made with "
-                "accept_detect_review --selector-ineligible-candidate "
-                f"(authority scope {scope or None!r})."
-            )
-        basis = status.get(REVIEW_BASIS_KEY)
-        if basis is not None:
-            if status.get("method") != REVIEW_BASIS_METHOD.get(str(basis)):
-                raise NamedRefinedRunError(
-                    f"review basis {basis!r} is not recorded with method "
-                    f"{status.get('method')!r}."
-                )
-            # The basis holds only while the run holds the boxes its tool wrote.
-            review_basis_evidence(run, str(basis), root=root)
-    except NamedRefinedRunError as exc:
-        raise NamedRefinedRunError(f"{path}: its approval does not hold: {exc}") from exc
-    except (ValueError, KeyError) as exc:
-        raise NamedRefinedRunError(f"{path}: its approval does not hold: {exc}") from exc
-    record["boxes"] = written_boxes_record(
-        np.asarray(instances["frame_indices"][:]), np.asarray(instances["bbox_norm_coords"][:])
-    )
     source_detect_run = run.attrs.get("source_detect_run")
     if source_detect_run:
         record["source_detect_run"] = str(source_detect_run)
@@ -354,29 +435,60 @@ def _differing_fields(recorded: Mapping[str, Any], current: Mapping[str, Any]) -
     )
 
 
+def manifest_box_source_selection(manifest: Any) -> Mapping[str, Any] | None:
+    """What a manifest says was asked for the whole set, if a run was named."""
+
+    extra = getattr(manifest, "model_extra", None)
+    if extra is None and isinstance(manifest, Mapping):
+        extra = manifest
+    value = (extra or {}).get(BOX_SOURCE_SELECTION_KEY)
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise NamedRefinedRunError(f"A manifest's {BOX_SOURCE_SELECTION_KEY} must be a mapping.")
+    return value
+
+
 def verify_manifest_box_source(
-    root: Any, dataset: Any, *, datasets: Sequence[Any], source_zarr: str | Path
+    root: Any, dataset: Any, *, manifest: Any, source_zarr: str | Path
 ) -> None:
     """Export-time check of one manifest dataset's box-source record.
 
-    A dataset without a record is left alone, unless another dataset of the
-    same manifest carries one: ``prepare_detect_training --refined-run``
-    names the run for every store, so a mixed manifest was edited by hand.
-    A dataset with a record has its run admitted again from the store as it
-    is now; the export is refused unless the result equals the record.
+    ``prepare_detect_training --refined-run`` names one run for every store
+    and says so at the top of the manifest. So a manifest either names a run
+    there and carries a record of that run on every dataset, or does neither;
+    anything between was edited by hand and is refused. A manifest that does
+    neither is left alone: it is a manifest of the default route.
+
+    A dataset with a record must name the record's box array and label group
+    and no crop run (the export would take frame indices from a crop run),
+    and has its run admitted again from the store as it is now; the export is
+    refused unless the result equals the record.
     """
 
     recorded = manifest_box_source(dataset)
+    selection = manifest_box_source_selection(manifest)
+    datasets = getattr(manifest, "datasets", None) or []
     if recorded is None:
-        if any(manifest_box_source(other) is not None for other in datasets):
+        if selection is not None or any(
+            manifest_box_source(other) is not None for other in datasets
+        ):
             raise NamedRefinedRunError(
-                f"{source_zarr}: the manifest records a box source for some datasets "
-                "and not for this one; build it again with prepare_detect_training."
+                f"{source_zarr}: the manifest names a box run for the set or for other "
+                "datasets, and records none for this one; build it again with "
+                "prepare_detect_training."
             )
         return
     bbox_path = str(getattr(dataset, "bbox_array_path", "")).strip("/")
     labels_path = str(getattr(dataset, "detection_source_path", None) or "").strip("/")
+    crop_run = getattr(dataset, "crop_run", None)
     run_name = recorded.get("refined_run")
+    if selection is None or selection.get("refined_run") != run_name:
+        raise NamedRefinedRunError(
+            f"{source_zarr}: the manifest's {BOX_SOURCE_SELECTION_KEY} names "
+            f"{selection.get('refined_run') if selection is not None else None!r} and this "
+            f"dataset's record names {run_name!r}."
+        )
     if (
         recorded.get("schema_id") != BOX_SOURCE_SCHEMA_ID
         or recorded.get("schema_version") != BOX_SOURCE_SCHEMA_VERSION
@@ -385,10 +497,12 @@ def verify_manifest_box_source(
         or recorded.get("bbox_array_path") != bbox_path
         or bbox_path != named_run_bbox_path(run_name)
         or labels_path != f"{REFINED_FAMILY}/{run_name}/instances"
+        or crop_run
     ):
         raise NamedRefinedRunError(
             f"{source_zarr}: the manifest's box-source record does not describe the "
-            f"box array ({bbox_path!r}) and label group ({labels_path!r}) the dataset names."
+            f"box array ({bbox_path!r}), label group ({labels_path!r}) and crop run "
+            f"({crop_run!r}) the dataset names."
         )
     try:
         current = admit_named_refined_detect_run(root, run_name, archive_path=source_zarr)
@@ -449,6 +563,8 @@ def training_export_box_sources(
 
 
 __all__ = [
+    "BOXES_COMPARED_WITH_ACCEPTANCE",
+    "BOXES_NOT_BOUND",
     "BOX_SOURCES_KEY",
     "BOX_SOURCES_SCHEMA_ID",
     "BOX_SOURCES_SCHEMA_VERSION",
@@ -461,6 +577,7 @@ __all__ = [
     "SELECTION_NAMED_REFINED_RUN",
     "admit_named_refined_detect_run",
     "manifest_box_source",
+    "manifest_box_source_selection",
     "named_run_bbox_path",
     "require_no_box_sources_for_copy_export",
     "training_export_box_sources",

@@ -491,6 +491,112 @@ def test_crops_stop_being_valid_when_the_review_is_reopened(
     capsys.readouterr()
 
 
+# --- the acceptance receipt, as the review gate and the crop step read it -------
+
+
+def _edit_review(root: zarr.Group, **changes) -> None:
+    run = root["refined_detect_runs"][REFINED_RUN]
+    run.attrs["detect_review_status"] = {**dict(run.attrs["detect_review_status"]), **changes}
+
+
+def _edit_receipt(root: zarr.Group, **changes) -> None:
+    receipt = root["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"][
+        "selector_ineligible_candidate_receipt"]
+    _edit_review(root, selector_ineligible_candidate_receipt={**dict(receipt), **changes})
+
+
+def _drop_receipt(root: zarr.Group) -> None:
+    run = root["refined_detect_runs"][REFINED_RUN]
+    status = dict(run.attrs["detect_review_status"])
+    del status["selector_ineligible_candidate_receipt"]
+    run.attrs["detect_review_status"] = status
+
+
+def _rows_without_an_instances_group(root: zarr.Group) -> None:
+    # The same rows directly on the run, the layout the table reader also
+    # accepts; acceptance writes a receipt only for the instances surface.
+    run = root["refined_detect_runs"][REFINED_RUN]
+    for name in ("frame_indices", "bbox_norm_coords", "instance_key"):
+        run.create_array(name, data=np.asarray(run["instances"][name][:]))
+    del run["instances"]
+
+
+RECEIPT_CASES = {
+    "the detector run is selected": (
+        lambda root: root["detect_runs"].attrs.update(latest=DETECT_RUN),
+        "conflicts with a parent selector",
+    ),
+    "the review run is selected": (
+        lambda root: root["refined_detect_runs"].attrs.update(latest_complete=REFINED_RUN),
+        "conflicts with a parent selector",
+    ),
+    "the store is made selectable": (
+        lambda root: root.attrs.update(stage_selector_eligible=True),
+        "must remain ineligible and be review-complete or complete",
+    ),
+    "the run is made selectable": (
+        lambda root: root["refined_detect_runs"][REFINED_RUN].attrs.update(
+            stage_selector_eligible=True),
+        "must remain ineligible and be review-complete or complete",
+    ),
+    "the store is back to awaiting review": (
+        lambda root: root.attrs.update(training_artifact_status="awaiting_detection_review"),
+        "must remain ineligible and be review-complete or complete",
+    ),
+    "the approval claims an authoritative selection": (
+        lambda root: _edit_review(
+            root, authoritative_approval={"status": "ok", "reason_code": None, "run": REFINED_RUN}),
+        "must defer authoritative selection",
+    ),
+    "the receipt's materialize flag is not a boolean": (
+        lambda root: _edit_receipt(root, frame_decision_would_materialize="false"),
+        "frame_decision_would_materialize must be boolean",
+    ),
+    "the receipt is gone": (_drop_receipt, "lacks its candidate receipt"),
+    "the receipt is of a dry run": (
+        lambda root: _edit_receipt(root, status="would_finalize"),
+        "receipt is stale or malformed",
+    ),
+    "the receipt counts another number of boxes": (
+        lambda root: _edit_receipt(root, instance_count=99),
+        "receipt is stale or malformed",
+    ),
+    "the run has no instances group": (
+        _rows_without_an_instances_group,
+        "requires the refined instances surface",
+    ),
+}
+
+
+def test_an_acceptance_that_no_longer_matches_the_store_fails_the_review_gate(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Each check of the acceptance receipt, through the gate and the crop step's validator."""
+
+    store, spec_path = _store_with_detector_run(tmp_path, monkeypatch)
+    _seed_review(store)
+    _review_and_accept(store, monkeypatch)
+    values = _values(store, spec_path)
+    assert len(probes.detection_review_approved(values)) == 64
+
+    for number, (case, (change, message)) in enumerate(RECEIPT_CASES.items()):
+        copy = tmp_path / f"case_{number}" / store.name
+        shutil.copytree(store, copy)
+        change(zarr.open_group(str(copy), mode="r+", use_consolidated=False))
+
+        with pytest.raises(composition.TrainingDatasetCompositionError, match=message):
+            composition.validate_training_detection_review_base(
+                copy, detect_run_id=DETECT_RUN, refined_run_id=REFINED_RUN
+            )
+        with pytest.raises(probes.ProbeNotSatisfied, match=message):
+            probes.detection_review_approved({**values, "training_zarr": str(copy)})
+        assert case  # names the case in a failure report
+
+    # The store the copies were made from still passes.
+    assert len(probes.detection_review_approved(values)) == 64
+    capsys.readouterr()
+
+
 def test_the_base_check_passes_on_a_published_base_and_follows_the_sealed_frame_list(
     tmp_path: Path, monkeypatch
 ) -> None:

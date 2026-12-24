@@ -9,8 +9,11 @@ on `refined_detect_runs/<run>/instances`.
 
 Which refined run a store contributes is chosen by the store's own selectors
 (`authoritative_run`, else a complete `latest`), or named with `--refined-run`.
-A named run is admitted by `fisheye.shared.zarr.detect_training_box_source`
-and recorded in the manifest (`datasets[].box_source`).
+Only a reviewed training candidate (a selector-ineligible run accepted with
+`accept_detect_review --selector-ineligible-candidate`) can be named. It is
+admitted by `fisheye.shared.zarr.detect_training_box_source`, which also says
+what its approval does and does not cover, and it is recorded in the manifest
+(`datasets[].box_source`).
 """
 
 from __future__ import annotations
@@ -811,6 +814,7 @@ def _print_summary(manifest: TrainingManifest) -> None:
                 f"basis {review.get('review_basis') or 'review session'}, "
                 f"reviewer {review.get('reviewer')})"
             )
+            print(f"  Boxes bound to that approval: {box_source.get('boxes_bound_to_approval')}")
             rule = box_source.get("box_rule")
             if isinstance(rule, dict):
                 described = {
@@ -901,9 +905,11 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         type=str,
         help=(
             "Take every store's boxes from this refined detect run instead of the run "
-            "the store's selectors choose. The run must be complete and approved for "
-            "training in every store; a selector-ineligible run must also carry a "
-            "complete acceptance receipt that matches the store. A store without the "
+            "the store's selectors choose. Only a reviewed training candidate can be "
+            "named: a complete, selector-ineligible run of a training store, approved "
+            "for training with accept_detect_review --selector-ineligible-candidate, "
+            "whose acceptance receipt still matches the store. A run the selectors may "
+            "choose is refused; it goes through the default route. A store without the "
             "run is refused unless --skip-stores-without-refined-run is given."
         ),
     )

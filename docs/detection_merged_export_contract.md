@@ -163,9 +163,14 @@ Required keys:
   `sources`, one entry per source in source order, each `source_index`,
   `dataset_id` and the manifest's box-source record (the refined run, the
   review it was admitted on, the digests of its review status, acceptance
-  receipt, frame decisions and boxes, and the rule that placed the boxes when
-  a tool did). Added without a contract version bump; a manifest without the
-  record gives an export without the key, unchanged in every other respect.
+  receipt, frame decisions and boxes, `boxes_bound_to_approval`, and the rule
+  that placed the boxes when a tool did). `boxes_bound_to_approval` is
+  `compared_with_boxes_at_acceptance` for a run accepted on a review basis and
+  `not_bound_no_box_digest_at_acceptance` for a run accepted after a review
+  session, whose acceptance holds no box digest: for such a source the record
+  does not show that the boxes are the ones that were approved. Added without
+  a contract version bump; a manifest without the record gives an export
+  without the key, unchanged in every other respect.
 
 ## Box Space and Source Image Transforms (v5)
 
@@ -294,17 +299,24 @@ Behavior:
   fast.
 - `--split` writes fixed index arrays in `splits/`.
 - The exporter takes each source's boxes from the array its manifest names
-  and reads no review status of its own. When a manifest dataset carries a
-  `box_source` record, the named run is admitted again from the source store
-  (`fisheye.shared.zarr.detect_training_box_source`): the export, and
-  `--dry-run`, are refused unless the run is still complete, approved for
-  training, holding unchanged boxes and, when it is selector-ineligible,
-  bound to an unchanged acceptance receipt and frame-decision run, and the
-  result equals the manifest's record. A
-  manifest that carries the record for some datasets and not for others is
-  refused. A manifest without the record is exported as before. The
-  per-dataset copy mode (no `--merge`) refuses a manifest that carries the
-  record: only the merged export checks and records it.
+  and reads no review status of its own. When a manifest names its box run
+  (`box_source_selection`, and a `box_source` record on each dataset), every
+  named run is admitted again from its source store
+  (`fisheye.shared.zarr.detect_training_box_source`). The export, and
+  `--dry-run`, are refused unless the run is still a complete,
+  selector-ineligible training candidate, approved for training, bound to an
+  unchanged acceptance receipt and frame-decision run, with a box table that
+  passes the reviewed-table checks, and the result equals the manifest's
+  record, including its box digest. The manifest must agree with itself: the
+  selection names the run of every record, each dataset names that run's box
+  array and label group and no `crop_run`, and a record is carried by every
+  dataset or by none. A manifest with neither the selection nor a record is
+  exported as before. The per-dataset copy mode (no `--merge`) refuses a
+  manifest that carries a record: only the merged export checks and records
+  it.
+- What the admission does not show: for a run accepted after a review
+  session, that its boxes are as they were when it was approved (see
+  `boxes_bound_to_approval` above).
 
 ## Validation Checklist
 
