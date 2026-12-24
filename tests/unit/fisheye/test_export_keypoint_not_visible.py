@@ -4,8 +4,13 @@ In a per-recording training store a point a person marked not visible is NaN
 in ``keypoints_roi`` and ``manual_not_visible`` in the run's
 ``keypoint_origin``. The merged keypoint export writes
 ``keypoints_runs/<run>/keypoint_visibility`` (2 placed, 0 no position) beside
-the coordinates, stores the placeholder 0 at a point with no position, and
-computes the row's box from its placed points.
+the coordinates, keeps the marked point empty (NaN) in ``keypoints_roi``, and
+computes the row's box from its placed points. The points of a box-only row
+stay 0, as before, with visibility 0.
+
+A row with a marked point must leave the trainer something to learn from: at
+least two placed points, and a box at least 8 crop pixels wide and high. A
+set stamped with a storage version newer than this code knows is refused.
 
 Every case runs the real exporter (``_export_merged`` or the immutable
 publication) and the real validator on stores on disk. What the trainer's
@@ -47,7 +52,7 @@ from tests.unit.fisheye.test_export_keypoint_training_zarr import (
 
 REFINED = records.REFINED
 RAW = records.RAW
-ROI = 16
+ROI = 64
 POINTS = 5
 # Crop rows 0, 1 and 3 are usable; they are export rows 0, 1 and 2.
 USABLE_CROP_ROWS = [0, 1, 3]
@@ -61,14 +66,26 @@ def _open(path: Path, mode: str = "r") -> zarr.Group:
     return zarr.open_group(str(path), mode=mode, use_consolidated=False)
 
 
+def _fish_points() -> np.ndarray:
+    """Four rows of five points along a diagonal of the 64 px crop, float32 (4, 5, 2).
+
+    Any two points of a row are at least 9 px apart in x and 10 px in y, so
+    the box of any two placed points is well above the 8 px floor.
+    """
+
+    row, point = np.meshgrid(np.arange(4), np.arange(POINTS), indexing="ij")
+    return np.stack([8.0 + 9.0 * point + row, 6.0 + 10.0 * point + 2.0 * row], axis=-1).astype(np.float32)
+
+
 def _source(tmp_path: Path, *, marks=(), unmarked_nan=(), origin: bool = True, declare: bool = True,
-            marked_with_coordinates=(), name: str = "refined.zarr") -> Path:
+            marked_with_coordinates=(), place=None, name: str = "refined.zarr") -> Path:
     """A reviewed five-point run (usable crop rows 0, 1, 3) as the editor leaves it.
 
     ``marks`` are (crop row, point) pairs a person marked not visible: NaN in
     ``keypoints_roi``, ``manual_not_visible`` in ``keypoint_origin`` and set in
     ``keypoint_manual_edit``. ``unmarked_nan`` are points that are NaN with no
     mark; ``marked_with_coordinates`` carry the mark and keep their coordinates.
+    ``place`` maps (crop row, point) to the (x, y) a point is placed at.
     """
 
     path = tmp_path / name
@@ -76,11 +93,13 @@ def _source(tmp_path: Path, *, marks=(), unmarked_nan=(), origin: bool = True, d
         path, skeleton_id="pose_skel_traditional_v1", kpt_shape=(3, 3), keypoint_count=3,
         refined_run_name="refined_kp_pose_v2_001", refined_skeleton_id="pose_skel_traditional_v2",
         refined_runtime_kpt_shape=(POINTS, 2), refined_keypoint_count=POINTS,
-        refined_pose_schema_name="traditional_v2",
+        refined_pose_schema_name="traditional_v2", roi_hw=(ROI, ROI),
     )
     records._distinct_values(path, 2)
     run = _open(path, "r+")[REFINED]
-    points = np.asarray(run["keypoints_roi"][:])
+    points = _fish_points()
+    for (row, point), xy in (place or {}).items():
+        points[row, point] = xy
     codes = np.full((4, POINTS), MODEL_PREDICTION_CODE, dtype=np.uint8)
     edited = np.zeros((4, POINTS), dtype=np.bool_)
     for row, point in marks:
@@ -167,9 +186,9 @@ def test_marked_points_are_exported_without_a_position_and_loaded_with_visibilit
     exported = np.asarray(keypoints["keypoints_roi"][:])
     source_points = _source_points(source)
     placed = expected_visibility == 2
-    assert np.isfinite(exported).all()
     assert np.array_equal(exported[placed], source_points[placed])
-    assert np.array_equal(exported[~placed], np.zeros((int((~placed).sum()), 2), dtype=np.float32))
+    # A marked point is stored empty: NaN in both coordinates.
+    assert np.isnan(exported[~placed]).all()
     # Every row keeps its keypoints: none became box-only, none was dropped.
     assert not np.asarray(keypoints["keypoint_box_only"][:]).any()
     assert np.asarray(keypoints["detection_success"][:]).all()
@@ -181,7 +200,7 @@ def test_marked_points_are_exported_without_a_position_and_loaded_with_visibilit
             boxes[export_row], _box_of_placed(source_points[export_row][placed[export_row]]), rtol=1e-6, atol=0,
         )
     assert keypoints.attrs["keypoint_visibility_semantics"] == {
-        "0": "no_position_coordinates_are_placeholder_0", "2": "placed"}
+        "0": "no_position_nan_where_marked_not_visible_0_on_box_only_rows", "2": "placed"}
     assert _open(export).attrs["training_export"]["storage"] == {
         "schema_id": "palette.legacy_merged_keypoint_training_storage", "schema_version": 2,
         "profile_id": "legacy_per_array_chunks"}
@@ -205,10 +224,10 @@ def test_marks_are_read_from_the_run_the_keypoints_come_from(tmp_path: Path) -> 
     """Raw labels: the keypoint run itself carries the origin arrays."""
 
     path = tmp_path / "raw.zarr"
-    _write_source_pose_zarr(path, skeleton_id="pose_skel_shared")
+    _write_source_pose_zarr(path, skeleton_id="pose_skel_shared", roi_hw=(ROI, ROI))
     records._distinct_values(path, 1)
     run = _open(path, "r+")[RAW]
-    points = np.asarray(run["keypoints_roi"][:])
+    points = _fish_points()[:, :3]
     points[1, 2] = np.nan
     run["keypoints_roi"][:] = points
     codes = np.full((4, 3), MANUAL_CODE, dtype=np.uint8)
@@ -219,16 +238,16 @@ def test_marks_are_read_from_the_run_the_keypoints_come_from(tmp_path: Path) -> 
     mod.validate_merged_keypoint_training_zarr(export)
     # detection_success is true on crop rows 0, 1, 3.
     assert _visibility(export).tolist() == [[2, 2, 2], [2, 2, 0], [2, 2, 2]]
-    assert np.asarray(_runs(export)[1]["keypoints_roi"][:])[1, 2].tolist() == [0.0, 0.0]
+    assert np.isnan(np.asarray(_runs(export)[1]["keypoints_roi"][:])[1, 2]).all()
 
 
-def test_padding_moves_placed_points_and_leaves_the_placeholder_at_zero(tmp_path: Path) -> None:
+def test_padding_moves_placed_points_and_leaves_the_marked_point_empty(tmp_path: Path) -> None:
     source = _source(tmp_path, marks=[(0, TAIL_TIP)])
-    export = _export(tmp_path, source, roi_transform_mode="pad_to_shape", target_roi_hw=(20, 20))
+    export = _export(tmp_path, source, roi_transform_mode="pad_to_shape", target_roi_hw=(72, 72))
     exported = np.asarray(_runs(export)[1]["keypoints_roi"][:])
     source_points = _source_points(source)
-    assert exported[0, TAIL_TIP].tolist() == [0.0, 0.0]
-    assert np.array_equal(exported[0, :TAIL_TIP], source_points[0, :TAIL_TIP] + np.float32(2.0))
+    assert np.isnan(exported[0, TAIL_TIP]).all()
+    assert np.array_equal(exported[0, :TAIL_TIP], source_points[0, :TAIL_TIP] + np.float32(4.0))
     assert _visibility(export)[0].tolist() == [2, 2, 2, 2, 0]
 
 
@@ -252,11 +271,12 @@ def _box_only_export(tmp_path: Path) -> Path:
     return export
 
 
-def test_box_only_rows_have_no_position_at_any_point(tmp_path: Path) -> None:
+def test_box_only_rows_have_no_position_at_any_point_and_keep_their_zeros(tmp_path: Path) -> None:
     export = _box_only_export(tmp_path)
     _crop_run, keypoints = _runs(export)
     assert np.asarray(keypoints["keypoint_box_only"][:]).tolist() == [False, False, True, False]
     assert _visibility(export).tolist() == [[2, 2, 2], [2, 2, 2], [0, 0, 0], [2, 2, 2]]
+    # The existing box-only contract: coordinates 0, not NaN.
     assert np.array_equal(np.asarray(keypoints["keypoints_roi"][:])[2], np.zeros((3, 2), dtype=np.float32))
 
 
@@ -308,6 +328,57 @@ def test_a_marked_point_that_still_has_coordinates_is_refused(tmp_path: Path) ->
             "(source crop rows [3])") in message
 
 
+# --- a marked row needs a box the trainer can use ----------------------------------------------
+
+# Crop row 1 keeps points 0 and 1; the rest are marked not visible.
+TWO_PLACED = [(1, 2), (1, 3), (1, 4)]
+
+
+@pytest.mark.parametrize(
+    "first, second, size",
+    [
+        ((20.0, 30.0), (40.0, 30.0), "30.00 x 0.00 px"),
+        ((20.0, 30.0), (40.0, 31.0), "30.00 x 1.50 px"),
+        ((20.0, 30.0), (20.5, 50.0), "0.75 x 30.00 px"),
+        ((20.0, 30.0), (40.0, 35.0), "30.00 x 7.50 px"),
+    ],
+    ids=["level", "one_pixel_apart", "one_above_the_other", "just_under_the_floor"],
+)
+def test_a_marked_row_whose_box_is_under_the_floor_is_refused(tmp_path: Path, first, second, size) -> None:
+    message = _refusal(tmp_path, marks=TWO_PLACED, place={(1, 0): first, (1, 1): second})
+    assert ("Cannot export this source: 1 row(s) with points marked manual_not_visible have a box from "
+            "their placed points smaller than 8 px in width or height (source crop rows [1]; "
+            f"the smallest is {size})") in message
+    assert "would train as background" in message
+    assert str(tmp_path / "refined.zarr") in message
+
+
+def test_a_marked_row_whose_box_is_above_the_floor_is_exported(tmp_path: Path) -> None:
+    # 6 px apart in y: the box (the envelope plus half its span) is 9 px high.
+    export = _export(tmp_path, _source(tmp_path, marks=TWO_PLACED, place={(1, 0): (20.0, 30.0), (1, 1): (40.0, 36.0)}))
+    box = np.asarray(_runs(export)[0]["bbox_norm_coords"][:])[1]
+    np.testing.assert_allclose(box[2:] * ROI, [30.0, 9.0], rtol=1e-6)
+    assert _visibility(export)[1].tolist() == [2, 2, 0, 0, 0]
+
+
+def test_a_row_with_every_point_placed_is_not_held_to_the_floor(tmp_path: Path) -> None:
+    """As before: five level points give a flat box, and the row is exported."""
+
+    level = {(1, point): (10.0 + 8.0 * point, 30.0) for point in range(POINTS)}
+    export = _export(tmp_path, _source(tmp_path, place=level))
+    box = np.asarray(_runs(export)[0]["bbox_norm_coords"][:])[1]
+    assert box[3] == np.float32(1e-6)
+    assert _visibility(export)[1].tolist() == [2] * POINTS
+
+
+def test_the_floor_is_eight_crop_pixels_on_the_box() -> None:
+    assert visibility_contract.MIN_MARKED_ROW_BOX_SIDE_PX == 8.0
+    boxes = np.asarray([[0.5, 0.5, 8 / 64, 8 / 64], [0.5, 0.5, 7.99 / 64, 0.5], [0.5, 0.5, 0.5, 7.99 / 64]])
+    assert visibility_contract.box_below_floor(boxes, roi_h=64, roi_w=64).tolist() == [False, True, True]
+    # The unit is crop pixels: the same normalised box is smaller on a smaller crop.
+    assert visibility_contract.box_below_floor(boxes[:1], roi_h=32, roi_w=32).tolist() == [True]
+
+
 def test_a_misaligned_origin_array_in_a_run_that_declares_the_code_is_refused(tmp_path: Path) -> None:
     source = _source(tmp_path)
     run = _open(source, "r+")[REFINED]
@@ -333,7 +404,7 @@ def test_the_immutable_publication_carries_the_array_under_storage_version_4(tmp
         scratch_root=scratch, manifest_payload=manifest, manifest_path=manifest_path, out_zarr=target,
         merged_dataset_id="immutable_not_visible", train_ratio=1.0, val_ratio=0.0, test_ratio=0.0, seed=42,
         copy_batch_size=2, row_gate_policy="auto", invocation={}, roi_transform_mode="pad_to_shape",
-        target_roi_hw=(20, 20), split_unit="leakage_group",
+        target_roi_hw=(72, 72), split_unit="leakage_group",
     )
     storage = _open(target).attrs["training_export"]["storage"]
     assert (storage["schema_id"], storage["schema_version"]) == ("palette.merged_keypoint_training", 4)
@@ -371,19 +442,46 @@ def _set(array: zarr.Array, index, value) -> None:
     [
         (lambda root, run: _set(run["keypoint_visibility"], (1, 0), 1), r"values must be 0 or 2, found \[1\]"),
         (lambda root, run: _set(run["keypoints_roi"], (0, TAIL_TIP, 0), 3.0),
-         r"is 0 where keypoints_roi is not the placeholder 0 \(rows \[0\]\)"),
+         r"is 0 where keypoints_roi is not NaN, on rows that keep their keypoints \(rows \[0\]\)"),
+        # The box-only form (0, 0) is not accepted for a marked point.
+        (lambda root, run: _set(run["keypoints_roi"], (0, TAIL_TIP), 0.0),
+         r"is 0 where keypoints_roi is not NaN, on rows that keep their keypoints \(rows \[0\]\)"),
         (lambda root, run: _set(run["keypoints_roi"], (2, 1, 1), np.nan),
          r"is 2 where keypoints_roi is not finite \(rows \[2\]\)"),
         (lambda root, run: _set(run["keypoint_box_only"], 1, True),
          "must be 0 for every point of a keypoint_box_only row"),
         (lambda root, run: (_set(run["keypoint_visibility"], (0, slice(1, 5)), 0),
-                            _set(run["keypoints_roi"], (0, slice(1, 5)), 0.0)),
+                            _set(run["keypoints_roi"], (0, slice(1, 5)), np.nan)),
          r"leaves fewer than 2 placed points on full rows \[0\]"),
+        (lambda root, run: _set(root[f"crop_runs/{root['crop_runs'].attrs['latest']}/bbox_norm_coords"],
+                                (0, 3), 7.0 / ROI),
+         r"1 row\(s\) with points marked manual_not_visible have a box from their placed points "
+         r"smaller than 8 px in width or height \(rows \[0\]"),
     ],
-    ids=["other_value", "position_under_zero", "nan_under_two", "box_only_row_placed", "one_placed_point"],
+    ids=["other_value", "position_under_zero", "zero_under_zero_on_a_full_row", "nan_under_two",
+         "box_only_row_placed", "one_placed_point", "box_under_the_floor"],
 )
 def test_the_validator_refuses_an_inconsistent_visibility_array(tmp_path: Path, edit, message: str) -> None:
     export = _edited_export(tmp_path, edit)
+    with pytest.raises(ValueError, match=message):
+        mod.validate_merged_keypoint_training_zarr(export)
+
+
+@pytest.mark.parametrize(
+    "edit, message",
+    [
+        (lambda root, run: _set(run["keypoints_roi"], (2, 1, 0), 3.0),
+         r"is 0 on keypoint_box_only rows where keypoints_roi is not 0 \(rows \[2\]\)"),
+        # The marked form (NaN) is not accepted on a box-only row.
+        (lambda root, run: _set(run["keypoints_roi"], (2, 1), np.nan),
+         r"is 0 on keypoint_box_only rows where keypoints_roi is not 0 \(rows \[2\]\)"),
+    ],
+    ids=["position_on_a_box_only_row", "nan_on_a_box_only_row"],
+)
+def test_the_validator_accepts_only_zero_on_a_box_only_row(tmp_path: Path, edit, message: str) -> None:
+    export = _box_only_export(tmp_path)
+    root = _open(export, "r+")
+    edit(root, root[f"keypoints_runs/{root['keypoints_runs'].attrs['latest']}"])
     with pytest.raises(ValueError, match=message):
         mod.validate_merged_keypoint_training_zarr(export)
 
@@ -424,6 +522,49 @@ def test_the_array_is_required_from_the_storage_version_that_introduced_it(tmp_p
     training_export["storage"] = {**training_export["storage"], "schema_version": 1}
     _open(export, "r+").attrs["training_export"] = training_export
     mod.validate_merged_keypoint_training_zarr(export)
+
+
+def _stamp_storage_version(export: Path, version: int) -> None:
+    root = _open(export, "r+")
+    training_export = dict(root.attrs["training_export"])
+    training_export["storage"] = {**training_export["storage"], "schema_version": version}
+    root.attrs["training_export"] = training_export
+
+
+@pytest.mark.parametrize("layout", ["legacy", "immutable_layout"])
+def test_the_validator_refuses_a_set_newer_than_it_knows(tmp_path: Path, layout: str) -> None:
+    storage = V3 if layout == "immutable_layout" else {}
+    export = _export(tmp_path, _source(tmp_path), **storage)
+    schema_id, newest = (
+        ("palette.merged_keypoint_training", 4) if storage
+        else ("palette.legacy_merged_keypoint_training_storage", 2)
+    )
+    _stamp_storage_version(export, newest + 1)
+    with pytest.raises(ValueError) as raised:
+        mod.validate_merged_keypoint_training_zarr(export)
+    assert (f"this merged keypoint set declares storage {schema_id} version {newest + 1}; the newest "
+            f"version this code reads is {newest}. Update the trainer checkout") in str(raised.value)
+    _stamp_storage_version(export, newest)
+    mod.validate_merged_keypoint_training_zarr(export)
+
+
+def test_the_newest_known_versions_live_beside_the_storage_schema() -> None:
+    from fisheye.shared.zarr import merged_keypoint_training_storage as storage
+
+    assert dict(storage.NEWEST_KNOWN_STORAGE_VERSIONS) == {
+        "palette.merged_keypoint_training": 4, "palette.legacy_merged_keypoint_training_storage": 2}
+    problem = storage.newer_storage_version_problem
+    for known in (
+        None, {}, {"schema_id": "something.else", "schema_version": 99},
+        {"schema_id": "palette.merged_keypoint_training", "schema_version": 3},
+        {"schema_id": "palette.merged_keypoint_training", "schema_version": 4},
+        {"schema_id": "palette.legacy_merged_keypoint_training_storage", "schema_version": 1},
+        {"schema_id": "palette.legacy_merged_keypoint_training_storage", "schema_version": 2},
+    ):
+        assert problem(known) is None
+    assert "version 5" in problem({"schema_id": "palette.merged_keypoint_training", "schema_version": 5})
+    assert "version 3" in problem({"schema_id": "palette.legacy_merged_keypoint_training_storage",
+                                   "schema_version": 3})
 
 
 def test_storage_versions_that_require_the_array() -> None:
@@ -514,43 +655,66 @@ def test_reading_a_run_without_the_array_gives_none_and_leaves_coordinates_alone
     points = np.asarray([[[1.0, 2.0], [0.0, 0.0]]], dtype=np.float32)
     assert visibility_contract.read_keypoint_visibility({}, rows=1, points=2, where="run") is None
     assert visibility_contract.keypoints_with_no_position_as_nan({}, points, where="run") is points
-    marked = {"keypoint_visibility": np.asarray([[2, 0]], dtype=np.uint8)}
-    out = visibility_contract.keypoints_with_no_position_as_nan(marked, points, where="run")
-    assert out[0, 0].tolist() == [1.0, 2.0] and np.isnan(out[0, 1]).all()
-    assert points[0, 1].tolist() == [0.0, 0.0]
+    # Either stored form of a point with no position comes back NaN.
+    for stored in ([0.0, 0.0], [np.nan, np.nan]):
+        points[0, 1] = stored
+        marked = {"keypoint_visibility": np.asarray([[2, 0]], dtype=np.uint8)}
+        out = visibility_contract.keypoints_with_no_position_as_nan(marked, points, where="run")
+        assert out[0, 0].tolist() == [1.0, 2.0] and np.isnan(out[0, 1]).all()
+    assert visibility_contract.BOX_ONLY_COORDINATE == 0.0 and np.isnan(visibility_contract.NOT_VISIBLE_COORDINATE)
 
 
 # --- the source census counts marked points on their own ----------------------------------------
 
 
+def _census(points, marked) -> tuple[dict[str, int], list[str]]:
+    return census._usable_point_census(  # noqa: SLF001
+        np.asarray(points, dtype=np.float64), np.asarray(marked, dtype=np.bool_), roi_height=ROI, roi_width=ROI)
+
+
 def test_the_census_does_not_call_a_marked_point_non_finite_or_out_of_bounds() -> None:
-    points = np.asarray(
-        [
-            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
-            [[1.0, 2.0], [np.nan, np.nan], [5.0, 6.0]],
-        ]
-    )
+    points = [
+        [[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]],
+        [[10.0, 20.0], [np.nan, np.nan], [50.0, 60.0]],
+    ]
     no_marks = np.zeros((2, 3), dtype=np.bool_)
     marked = no_marks.copy()
     marked[1, 1] = True
 
-    counts, problems = census._usable_point_census(points, marked, roi_height=16, roi_width=16)  # noqa: SLF001
+    counts, problems = _census(points, marked)
     assert problems == []
     assert counts == {"usable_finite": 2, "usable_in_bounds": 2, "usable_with_not_visible_points": 1,
-                      "not_visible_points": 1}
+                      "not_visible_points": 1, "not_visible_rows_with_box_below_floor": 0}
 
     # The same rows without the mark: as before, not safe to merge.
-    counts, problems = census._usable_point_census(points, no_marks, roi_height=16, roi_width=16)  # noqa: SLF001
+    counts, problems = _census(points, no_marks)
     assert problems == ["usable_keypoints_nonfinite", "usable_keypoints_out_of_roi_bounds"]
     assert counts == {"usable_finite": 1, "usable_in_bounds": 1, "usable_with_not_visible_points": 0,
-                      "not_visible_points": 0}
+                      "not_visible_points": 0, "not_visible_rows_with_box_below_floor": 0}
 
 
 def test_the_census_reports_what_the_export_would_refuse() -> None:
-    points = np.asarray([[[1.0, 2.0], [np.nan, np.nan], [np.nan, np.nan]], [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]])
-    marked = np.asarray([[False, True, True], [False, True, False]])
-    _counts, problems = census._usable_point_census(points, marked, roi_height=16, roi_width=16)  # noqa: SLF001
+    points = [[[10.0, 20.0], [np.nan, np.nan], [np.nan, np.nan]], [[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]]]
+    marked = [[False, True, True], [False, True, False]]
+    _counts, problems = _census(points, marked)
     assert problems == ["not_visible_points_with_coordinates", "not_visible_rows_with_fewer_than_two_placed_points"]
     empty, problems = census._usable_point_census(  # noqa: SLF001
-        np.zeros((0, 3, 2)), np.zeros((0, 3), dtype=np.bool_), roi_height=16, roi_width=16)
+        np.zeros((0, 3, 2)), np.zeros((0, 3), dtype=np.bool_), roi_height=ROI, roi_width=ROI)
     assert problems == [] and set(empty.values()) == {0}
+
+
+def test_the_census_reports_marked_rows_whose_box_is_under_the_floor() -> None:
+    marked = [[False, False, True]] * 3
+    points = [
+        [[20.0, 30.0], [40.0, 30.0], [np.nan, np.nan]],  # level: no height
+        [[20.0, 30.0], [40.0, 35.0], [np.nan, np.nan]],  # 7.5 px high
+        [[20.0, 30.0], [40.0, 36.0], [np.nan, np.nan]],  # 9 px high
+    ]
+    counts, problems = _census(points, marked)
+    assert problems == ["not_visible_rows_with_box_below_floor"]
+    assert counts["not_visible_rows_with_box_below_floor"] == 2
+    assert counts["usable_finite"] == 3 and counts["usable_in_bounds"] == 3
+    # The same level points with every point placed are not held to the floor.
+    level = [[[20.0, 30.0], [40.0, 30.0], [50.0, 30.0]]]
+    counts, problems = _census(level, [[False, False, False]])
+    assert problems == [] and counts["not_visible_rows_with_box_below_floor"] == 0

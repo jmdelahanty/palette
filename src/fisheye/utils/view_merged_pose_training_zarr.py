@@ -192,8 +192,8 @@ def main() -> int:
             "WARNING: merged crop run missing crop_bbox_norm_coords; "
             "continuing in legacy-compat mode."
         )
-    # A point with no position (keypoint_visibility 0) stores the placeholder
-    # 0; as NaN it is not drawn. An export without the array is unchanged.
+    # A point with no position (keypoint_visibility 0) is not drawn: NaN
+    # here, whatever is stored. An export without the array is unchanged.
     keypoints_all = keypoints_with_no_position_as_nan(
         kp_group,
         np.asarray(kp_group["keypoints_roi"][:], dtype=np.float32),

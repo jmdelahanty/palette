@@ -68,6 +68,30 @@ def _write_atomic(path: Path, document: dict[str, Any]) -> None:
             temporary.unlink()
 
 
+def sampled_labels(group: Any, keypoints_path: str, rows: Sequence[int]) -> list[np.ndarray]:
+    """The labels (points, 2) float64 of the sampled rows, NaN where a point has no position.
+
+    ``group`` is the merged training set, ``keypoints_path`` its keypoint
+    array. A point whose ``keypoint_visibility`` is 0 (a point marked not
+    visible, or any point of a box-only row) is not a label: it comes back
+    NaN in both coordinates, which the measurement skips, whatever the set
+    stores there. A set without the array is returned as stored.
+    """
+
+    keypoints = group[keypoints_path]
+    labels = [np.asarray(keypoints[int(row)], dtype=np.float64)[:, :2].copy() for row in rows]
+    visibility = read_keypoint_visibility(
+        group[keypoints_path.rpartition("/")[0]],
+        rows=int(keypoints.shape[0]),
+        points=int(keypoints.shape[1]),
+        where=keypoints_path,
+    )
+    if visibility is not None:
+        for label, row in zip(labels, rows, strict=True):
+            label[visibility[int(row)] == VISIBILITY_NO_POSITION] = np.nan
+    return labels
+
+
 def _square(value: int) -> tuple[int, int]:
     return int(value), int(value)
 
@@ -191,24 +215,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     group = zarr.open_group(zarr_path, mode="r", use_consolidated=False)
     rois = group[roi_path]
-    keypoints = group[keypoints_path]
     val = np.sort(np.asarray(group["splits/val_indices"][:], dtype=np.int64))
     rng = np.random.default_rng(int(args.seed))
     count = min(int(args.sample_rows), int(val.size))
     rows = [int(r) for r in np.sort(rng.choice(val, size=count, replace=False))]
     images = [np.asarray(rois[r], dtype=np.uint8) for r in rows]
-    labels = [np.asarray(keypoints[r], dtype=np.float64)[:, :2] for r in rows]
-    # A point with no position stores the placeholder 0; as NaN it is not
-    # measured against. An export without keypoint_visibility is unchanged.
-    visibility = read_keypoint_visibility(
-        group[keypoints_path.rpartition("/")[0]],
-        rows=int(keypoints.shape[0]),
-        points=int(keypoints.shape[1]),
-        where=f"{zarr_path}: {keypoints_path}",
-    )
-    if visibility is not None:
-        for label, row in zip(labels, rows, strict=True):
-            label[visibility[row] == VISIBILITY_NO_POSITION] = np.nan
+    labels = sampled_labels(group, keypoints_path, rows)
     source_shape = tuple(int(v) for v in images[0].shape[:2])
     if any(tuple(image.shape) != source_shape for image in images):
         raise SystemExit("Training crops do not share one ROI shape.")

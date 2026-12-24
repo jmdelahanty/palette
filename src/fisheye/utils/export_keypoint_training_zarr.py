@@ -57,8 +57,11 @@ from fisheye.shared.zarr.metadata_equivalence import (
     validate_direct_consolidated_subtree,
 )
 from fisheye.shared.zarr.merged_keypoint_training_storage import (
+    LEGACY_SCHEMA_ID,
+    LEGACY_SCHEMA_VERSION,
     PlannedTrainingArray,
     create_planned_training_array,
+    newer_storage_version_problem,
     plan_merged_keypoint_training_arrays,
     storage_plan_manifest,
     validate_merged_keypoint_training_storage,
@@ -66,8 +69,6 @@ from fisheye.shared.zarr.merged_keypoint_training_storage import (
 from fisheye.shared.zarr.merged_keypoint_visibility import (
     KEYPOINT_VISIBILITY_ARRAY,
     KEYPOINT_VISIBILITY_SEMANTICS,
-    LEGACY_STORAGE_SCHEMA_ID,
-    LEGACY_STORAGE_VERSION_WITH_VISIBILITY,
     VISIBILITY_PLACED,
     storage_requires_visibility,
     visibility_errors,
@@ -3053,8 +3054,9 @@ def _export_merged(
         dtype=np.bool_,
         chunks=vector_chunks,
     )
-    # 2 = the point was placed; 0 = it has no position and its stored x and y
-    # are the placeholder 0 (fisheye.shared.zarr.merged_keypoint_visibility).
+    # 2 = the point was placed; 0 = it has no position: NaN in keypoints_roi
+    # for a point marked not visible, 0 on a box-only row
+    # (fisheye.shared.zarr.merged_keypoint_visibility).
     visibility_dest = _create_numeric_array(
         keypoint_group,
         name="keypoint_visibility",
@@ -3378,8 +3380,8 @@ def _export_merged(
             if pad_top:
                 finite_y = np.isfinite(keypoints_export[..., 1])
                 keypoints_export[..., 1][finite_y] += float(pad_top)
-            # Box-only rows and points marked not visible get placeholder
-            # finite coordinates and visibility 0; any other non-finite point
+            # Box-only rows (coordinates 0) and points marked not visible
+            # (coordinates NaN) get visibility 0; any other non-finite point
             # of a row that keeps its keypoints refuses the source.
             keypoints_export, visibility_export = (
                 export_visibility.export_rows_with_visibility(
@@ -3400,6 +3402,15 @@ def _export_merged(
                     roi_h=roi_h,
                     roi_w=roi_w,
                     placed=visibility_export[full_idx] == VISIBILITY_PLACED,
+                )
+                # A row with a marked point needs a box the trainer can use.
+                export_visibility.require_boxes_above_floor(
+                    pose_bbox_full,
+                    visibility=visibility_export[full_idx],
+                    source_rows=selected[full_idx],
+                    roi_h=roi_h,
+                    roi_w=roi_w,
+                    source_zarr=spec.annotation_zarr,
                 )
                 pose_bbox[full_idx] = pose_bbox_full
             if recovered_materialized:
@@ -4124,9 +4135,9 @@ def _export_merged(
             storage_plan_manifest(storage_plans)
             if storage_plans is not None
             else {
-                "schema_id": LEGACY_STORAGE_SCHEMA_ID,
+                "schema_id": LEGACY_SCHEMA_ID,
                 # 2: the export carries keypoints_runs/<run>/keypoint_visibility.
-                "schema_version": LEGACY_STORAGE_VERSION_WITH_VISIBILITY,
+                "schema_version": LEGACY_SCHEMA_VERSION,
                 "profile_id": "legacy_per_array_chunks",
             }
         ),
@@ -4543,6 +4554,13 @@ def validate_merged_keypoint_training_zarr(
         storage_declaration.get("schema_id") == "palette.merged_keypoint_training"
         and int(storage_declaration.get("schema_version") or 0) >= 3
     )
+    # A set written under a storage version newer than this code knows is not
+    # validated on a guess of what that version holds.
+    newer_version = newer_storage_version_problem(storage_declaration)
+    if newer_version is not None:
+        raise ValueError(
+            f"Merged keypoint zarr validation failed:\n- {newer_version}"
+        )
     train_input_format = expected_input_format
     if train_input_format is None:
         if isinstance(training_export, dict):
@@ -4610,6 +4628,10 @@ def validate_merged_keypoint_training_zarr(
                 keypoint_visibility,
                 keypoints=keypoints,
                 box_only=keypoint_box_only,
+                boxes_xywhn=bbox,
+                roi_hw=(
+                    (int(roi.shape[1]), int(roi.shape[2])) if roi.ndim >= 3 else None
+                ),
             )
         )
     elif storage_requires_visibility(storage_declaration):
@@ -5003,6 +5025,8 @@ def validate_merged_keypoint_training_zarr(
         if path not in root:
             errors.append(f"missing required array {path}.")
 
+    # The source index is read only when nothing above failed.
+    source_index_read = not errors
     if not errors:
         source_dataset_idx = np.asarray(root[src_dataset_idx_path][:])
         source_frame_idx = np.asarray(root[src_frame_idx_path][:])
@@ -5329,6 +5353,12 @@ def validate_merged_keypoint_training_zarr(
         if isinstance(training_export, Mapping)
         else None
     )
+    if not source_index_read and isinstance(materialized_contract, Mapping):
+        # The lineage checks below use the source index, which was not read
+        # because of the errors above; report those instead of failing on it.
+        raise ValueError(
+            "Merged keypoint zarr validation failed:\n- " + "\n- ".join(errors)
+        )
     if isinstance(materialized_contract, Mapping):
         materialized_contract_version = int(
             materialized_contract.get("schema_version") or 1

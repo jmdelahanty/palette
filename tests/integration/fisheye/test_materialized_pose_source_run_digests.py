@@ -332,7 +332,20 @@ def test_a_pose_crop_row_with_a_point_without_a_position_fails_validation(materi
     values[0, 1] = 0
     writable["keypoint_visibility"][:] = values
     points = np.asarray(writable["keypoints_roi"][:])
-    points[0, 1] = 0.0
+    points[0, 1] = np.nan
     writable["keypoints_roi"][:] = points
     with pytest.raises(ValueError, match="keypoint_visibility must be 2 for every point of a materialized pose-crop row"):
+        mod.validate_merged_keypoint_training_zarr(export, expected_total_samples=4)
+
+
+def test_an_earlier_validation_error_on_a_pose_crop_export_is_reported(materialized) -> None:
+    """It used to end in UnboundLocalError: the lineage checks ran without the source index."""
+
+    export, _paths = materialized
+    root, run = _export_run(export)
+    writable = _open(export, "r+")[f"keypoints_runs/{run}"]
+    values = np.asarray(writable["keypoint_visibility"][:])
+    values[0, 1] = 1
+    writable["keypoint_visibility"][:] = values
+    with pytest.raises(ValueError, match=r"keypoint_visibility values must be 0 or 2, found \[1\]"):
         mod.validate_merged_keypoint_training_zarr(export, expected_total_samples=4)

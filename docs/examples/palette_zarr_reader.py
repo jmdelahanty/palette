@@ -101,9 +101,10 @@ class TrainingSet:
             self._images = self._crop["roi_images"]
             self._keypoints = np.asarray(self._kp["keypoints_roi"][:])
             self._box_only = np.asarray(self._kp["keypoint_box_only"][:])
-            # Per point: 2 placed, 0 no position (the stored x, y are then the
-            # placeholder 0, not a label). Sets exported before 2026-12-24 have
-            # no such array: every point of a row with keypoints is placed.
+            # Per point: 2 placed, 0 no position. The stored x, y are then not
+            # a label: NaN for a point marked not visible, 0 on a box-only row.
+            # Sets exported before 2026-12-24 have no such array: every point
+            # of a row with keypoints is placed.
             self._visibility = (
                 np.asarray(self._kp["keypoint_visibility"][:])
                 if "keypoint_visibility" in self._kp

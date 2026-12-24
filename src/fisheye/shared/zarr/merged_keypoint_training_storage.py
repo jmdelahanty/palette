@@ -4,12 +4,20 @@
 
 - 3: the immutable merged export (leakage-grouped splits, frame mapping v3).
 - 4 (2026-12-24): adds ``keypoints_runs/<run>/keypoint_visibility`` (uint8
-  (N, K); 2 = placed, 0 = no position, coordinates placeholder 0). No other
-  array changes dtype, shape, layout or bytes; ``keypoints_roi`` and
-  ``bbox_norm_coords`` differ from version 3 only on rows with a point marked
-  not visible, which version 3 refused to export. A version 3 export has no
-  such array and reads as "every point of a full row placed"
-  (``fisheye.shared.zarr.merged_keypoint_visibility``).
+  (N, K); 2 = placed, 0 = no position). A point a person marked not visible
+  is NaN in ``keypoints_roi``; the points of a box-only row stay 0, as
+  before. No other array changes dtype, shape, layout or bytes;
+  ``keypoints_roi`` and ``bbox_norm_coords`` differ from version 3 only on
+  rows with a point marked not visible, which version 3 refused to export. A
+  version 3 export has no such array and reads as "every point of a full row
+  placed" (``fisheye.shared.zarr.merged_keypoint_visibility``).
+
+The legacy record (``palette.legacy_merged_keypoint_training_storage``, the
+non-immutable ``--merge`` layout) went from 1 to 2 with the same array.
+
+A reader must not guess at a set written under a version newer than the
+newest it knows: :func:`newer_storage_version_problem` says so, and the
+trainer's loader and the merged-export validator refuse such a set.
 """
 
 from __future__ import annotations
@@ -44,6 +52,55 @@ from fisheye.shared.zarr.storage_profiles import (
 
 SCHEMA_ID = "palette.merged_keypoint_training"
 SCHEMA_VERSION = 4
+LEGACY_SCHEMA_ID = "palette.legacy_merged_keypoint_training_storage"
+LEGACY_SCHEMA_VERSION = 2
+# The newest version of each ``training_export.storage`` record this code
+# reads. A set that declares a newer one is refused, not read on a guess.
+NEWEST_KNOWN_STORAGE_VERSIONS: Mapping[str, int] = {
+    SCHEMA_ID: SCHEMA_VERSION,
+    LEGACY_SCHEMA_ID: LEGACY_SCHEMA_VERSION,
+}
+# The version of each record from which a set carries ``keypoint_visibility``.
+FIRST_STORAGE_VERSION_WITH_KEYPOINT_VISIBILITY: Mapping[str, int] = {
+    SCHEMA_ID: 4,
+    LEGACY_SCHEMA_ID: 2,
+}
+
+
+def declared_storage_version(storage_declaration: Any) -> tuple[str, int] | None:
+    """``(schema_id, schema_version)`` of a ``training_export.storage`` record this code knows, else None.
+
+    None for a set with no storage record, a record of another schema, or a
+    version that is not a number: those are read as they always were.
+    """
+
+    if not isinstance(storage_declaration, Mapping):
+        return None
+    schema_id = storage_declaration.get("schema_id")
+    if schema_id not in NEWEST_KNOWN_STORAGE_VERSIONS:
+        return None
+    try:
+        version = int(storage_declaration.get("schema_version"))
+    except (TypeError, ValueError):
+        return None
+    return str(schema_id), version
+
+
+def newer_storage_version_problem(storage_declaration: Any) -> str | None:
+    """Why a merged keypoint set cannot be read by this code for its storage version; None when it can."""
+
+    declared = declared_storage_version(storage_declaration)
+    if declared is None:
+        return None
+    schema_id, version = declared
+    newest = int(NEWEST_KNOWN_STORAGE_VERSIONS[schema_id])
+    if version <= newest:
+        return None
+    return (
+        f"this merged keypoint set declares storage {schema_id} version {version}; "
+        f"the newest version this code reads is {newest}. Update the trainer "
+        "checkout (Palette) to one that reads that version before using the set."
+    )
 
 
 @dataclass(frozen=True)
@@ -227,7 +284,8 @@ def plan_merged_keypoint_training_arrays(
                 shape_template=("N", "K"),
                 axis_names=("sample", "keypoint"),
                 description=(
-                    "Per point: 2 placed, 0 no position (coordinates are placeholder 0)."
+                    "Per point: 2 placed, 0 no position (NaN coordinates for a point "
+                    "marked not visible, 0 on a box-only row)."
                 ),
             ),
             (n_samples, int(keypoint_shape[0])),
@@ -381,8 +439,14 @@ def storage_plan_manifest(
 
 
 __all__ = [
+    "FIRST_STORAGE_VERSION_WITH_KEYPOINT_VISIBILITY",
+    "LEGACY_SCHEMA_ID",
+    "LEGACY_SCHEMA_VERSION",
+    "NEWEST_KNOWN_STORAGE_VERSIONS",
     "SCHEMA_ID",
     "SCHEMA_VERSION",
+    "declared_storage_version",
+    "newer_storage_version_problem",
     "PlannedTrainingArray",
     "create_planned_training_array",
     "plan_merged_keypoint_training_arrays",

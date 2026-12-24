@@ -1560,30 +1560,48 @@ coordinates: `keypoints_runs/<run>/keypoint_visibility`, uint8, shape
 (rows, points).
 
 - `2`: the point was placed. `keypoints_roi` holds its x and y.
-- `0`: the point has no position. `keypoints_roi` holds the placeholder 0 for
-  x and y, which is not a label.
+- `0`: the point has no position. What `keypoints_roi` holds is not a label.
 
-A point is 0 in two cases only:
+A point is 0 in two cases only, and each is stored in its own way:
 
-- every point of a box-only row (`keypoint_box_only` true);
-- a point a person marked not visible in the editor. In the source store that
-  point is NaN in `keypoints_roi` and `manual_not_visible` in the run's
+- a point a person marked not visible in the editor. `keypoints_roi` is NaN
+  for it, in x and in y: the point is empty. In the source store that point
+  is NaN in `keypoints_roi` and `manual_not_visible` in the run's
   `keypoint_origin`. The mark counts only when the run declares
   `manual_not_visible` in `keypoint_origin_codes`. The export reads the origin
-  array from the run it reads the keypoints from.
+  array from the run it reads the keypoints from;
+- every point of a box-only row (`keypoint_box_only` true). `keypoints_roi`
+  is 0 for these points, as it was before the array existed.
+
+A marked point is stored empty and not as 0 so that a reader that does not
+know the array cannot take it for a point at the corner of the crop.
 
 The box of a row with marked points (`bbox_norm_coords`) is computed from its
 placed points with the same formula as every other row: the envelope of the
-points plus half its span.
+points plus half its span. For a fish that is partly hidden this box is
+smaller than the fish, so the box target and the OKS area the trainer derives
+from it shrink for that row.
 
-The export still refuses a source, and names the source crop rows and the
-reason, when a selected row that keeps its keypoints has:
+The export refuses a source, and names the source crop rows and the reason,
+when a selected row that keeps its keypoints has:
 
 - a point without a finite position that is not marked not visible. This
   includes a NaN point in a run with no `keypoint_origin` array, and in a run
   that does not declare the code;
 - a point marked not visible that still has coordinates;
-- points marked not visible and fewer than two placed points.
+- points marked not visible and fewer than two placed points;
+- points marked not visible and a box from the placed points that is under
+  8 px wide or under 8 px high. The unit is crop pixels at the stored crop
+  scale (pixels of the export's `roi_images`; crops are padded, never
+  resized). Two placed points that are level, or within about a pixel of
+  each other in x or in y, give a flat box. Measured in the review of this
+  change (Ultralytics 8.3.214, untrained yolov8n-pose), such a row gives
+  zero box, pose and keypoint-objectness loss: the labelled fish trains as
+  background. The floor is one constant,
+  `MIN_MARKED_ROW_BOX_SIDE_PX` in
+  `fisheye.shared.zarr.merged_keypoint_visibility`; its value is the
+  maintainer's to change. A row with every point placed is not held to it
+  and is exported as before.
 
 Pose-crop sources (`materialized_pose_crop`, `recovered_pose_crop`) keep only
 rows with every point visible, as before. Their exports carry the array too,
@@ -1596,31 +1614,89 @@ of `palette.legacy_merged_keypoint_training_storage`
 (`training_export.storage.schema_version`). An export that declares one of
 those versions must carry the array, and
 `validate_merged_keypoint_training_zarr` checks it: uint8, shape
-(rows, points), values 0 or 2, the placeholder under every 0, a finite
-position under every 2, 0 at every point of a box-only row, at least two
-placed points in any other row that has a 0, and 2 everywhere on pose-crop
-rows. An export made before that date declares version 3 or 1 and has no
-array. It is still valid and reads as "every point of a row with keypoints is
-placed", which is what it holds. No other array changed dtype, shape, layout
-or bytes, and `logical_dataset_hash` does not include the new array.
+(rows, points), values 0 or 2, a finite position under every 2, NaN under
+every 0 of a row that keeps its keypoints, 0 under every 0 of a box-only row,
+0 at every point of a box-only row, at least two placed points and a box of
+at least 8 px by 8 px in any other row that has a 0, and 2 everywhere on
+pose-crop rows. An export made before that date declares version 3 or 1 and
+has no array. It is still valid and reads as "every point of a row with
+keypoints is placed", which is what it holds. No other array changed dtype,
+shape, layout or bytes, and `logical_dataset_hash` does not include the new
+array.
+
+A set newer than the code. The newest storage versions this code reads are
+kept beside the storage schema
+(`NEWEST_KNOWN_STORAGE_VERSIONS` in
+`fisheye.shared.zarr.merged_keypoint_training_storage`). The trainer's loader
+and the validator refuse a merged keypoint set that declares a newer
+version, name both versions, and say to update the trainer checkout. Sets
+that declare a known version, and sets with no storage record, are read as
+before. This protects from here on. It does not protect a trainer checkout
+from before 2026-12-24: no loader before that date reads the storage
+version. Such a loader, given an export with a marked point, does not train
+on a wrong point, because the point is NaN, but it also does not use the
+row: it treats the row as having no labels. With augmentation on
+(`augment: true`) it stops on that row with "cannot reshape array of size 0
+into shape (0,newaxis)". With augmentation off (the default of
+`train_pose`) and in validation it does not stop, and the image is used with
+no labels, as background. Train sets that hold marked points with a checkout
+that has this change.
 
 The trainer's loader (`fisheye.training.zarr_yolo_dataset_loader`) reads the
-array when it is present: a point with 0 is given visibility 0 in the label
-with its placeholder coordinates, and a row's box is computed from its placed
-points, so it equals the exported box. Without the array the loader behaves
-as before. `view_merged_pose_training_zarr` and
-`measure_pose_network_geometry` treat a point with 0 as missing, not as a
-point at (0, 0). `recover_merged_training_recording` refuses rows that carry
-one.
+array when it is present. A point with 0 gets visibility 0 in the label and
+finite coordinates (0, 0), whatever the export stores for it, so no NaN
+reaches the label tensor. A row's box is computed from its placed points, so
+it equals the exported box. Without the array the loader behaves as before.
+When augmentation filters out every label of a sample, the sample is now a
+valid sample with no labels; before, it raised the reshape error above.
+`view_merged_pose_training_zarr` and `measure_pose_network_geometry` treat a
+point with 0 as missing. `recover_merged_training_recording` refuses rows
+that carry one.
 
-Two tools that read the per-recording stores still refuse a row with a marked
-point: `materialize_pose_head_crops` refuses the archive, and
-`export_acquisition_crop_pose_training_zarr` rejects the row as non-finite.
+Saving. The editor's save rule matches the export's rule on placed points.
+In a training store, a row where a person marked the swim bladder or an eye
+not visible is usable only when at least two points are placed and the
+placed points pass the confidence check. With fewer than two placed points
+the row is saved not usable, its reason gains `fewer_than_two_placed_points`
+(shown on the editor's Reason line), and the save response carries
+`result.not_usable_notice` with the reason and a sentence for the labeler.
+The save rule does not apply the 8 px box floor: a marked row with two or
+more placed points and a box under the floor is saved usable and is refused
+at export. The census reports such rows.
+
+Deploy condition for the save rule. On mutable runs the row's state
+(`usable_keypoints`, reason and the other row fields) is computed when the
+labeler saves and is stored in the checkpoint; Apply writes those stored
+fields and does not compute them again. A save made before this rule and
+applied after it keeps the old rule's result. Deploy the labeling server
+with no unapplied keypoint saves.
+
+Known constraints.
+
+- Immutable refined-keypoint runs (the v2 schema) require
+  `usable_keypoints` to equal `refined_success & confidence_valid &
+  geometry_valid` on every row (`_validate_refined_qc` in
+  `fisheye.shared.zarr.keypoint_schema`). A usable row with a hidden head
+  point has `geometry_valid` false, so it breaks that identity. This is not
+  reached today: immutable runs refuse the mark. A path that turns a marked
+  training-store row into such a run would have to change the identity
+  first.
+- The tail refresh after a mask Apply
+  (`fisheye.training.mask_tail_apply_refresh`) sets a row with any NaN point
+  not usable. It runs on recovered and native mask-tail review runs, which
+  refuse the mark today.
+- Two tools that read the per-recording stores still refuse a row with a
+  marked point: `materialize_pose_head_crops` refuses the archive when the
+  hidden point is a head point, and
+  `export_acquisition_crop_pose_training_zarr` rejects the row as
+  non-finite.
+
 `census_keypoint_training_sources` counts marked points on their own
 (`rows.not_visible_points`, `rows.usable_with_not_visible_points`), so a
-marked point alone does not make a source unsafe to merge; it reports what
-the export would refuse as `not_visible_points_with_coordinates` and
-`not_visible_rows_with_fewer_than_two_placed_points`.
+marked point alone does not make a source unsafe to merge. It reports what
+the export would refuse as `not_visible_points_with_coordinates`,
+`not_visible_rows_with_fewer_than_two_placed_points` and
+`not_visible_rows_with_box_below_floor` (with the count under `rows`).
 
 ## What a Merged Export Records About Its Sources
 
@@ -1792,6 +1868,14 @@ Labels, per source:
   `detection_source_type`. When the run the keypoints were read from has a
   `keypoint_origin` array, its `keypoint_origin_codes`: a mark counts only
   when the run declares `manual_not_visible` there.
+- reading `keypoint_origin` changes the labels digest of a source that has
+  the array. Every run that can carry marks has it, whether or not a point
+  is marked, so for such a source the labels digest and its byte count are
+  not the ones an export made before 2026-12-24 recorded for the same rows
+  (one more array is digested). The digest of a source without the array is
+  unchanged; its record gains the one `absent` entry. Records are compared
+  with the source, never with another export's record, so both kinds of
+  record check as before.
 - `attributes`, materialized kinds: the run's `schema_id`, `schema_version`,
   `crop_storage_mode`, `stage_selector_eligible`, `roi_size`, `pose_schema`,
   `source_bindings`, `keypoint_skeleton`, `skeleton_id`; for a materialized

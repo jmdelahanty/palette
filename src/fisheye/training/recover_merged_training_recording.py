@@ -174,10 +174,10 @@ def _require_every_pose_point_placed(
 ) -> None:
     """Refuse merged pose rows that carry a point with no position.
 
-    An export with ``keypoint_visibility`` stores the placeholder 0 at such a
-    point (a box-only row, or a point marked not visible); recovering it would
-    invent a point at the crop's corner. An export without the array has no
-    such marks and passes, as before.
+    An export with ``keypoint_visibility`` gives such a point (every point of
+    a box-only row, or a point marked not visible) visibility 0; its stored
+    coordinates are not a label, and recovering it would invent a point. An
+    export without the array has no such marks and passes, as before.
     """
 
     visibility_path = f"keypoints_runs/{pose_run}/keypoint_visibility"

@@ -28,10 +28,14 @@ from fisheye.shared.zarr.merged_keypoint_visibility import (
     MIN_PLACED_POINTS,
     SOURCE_ORIGIN_ARRAY,
     SOURCE_ORIGIN_CODES_ATTR,
+    box_below_floor,
     not_visible_points_from_origin,
 )
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
-from fisheye.utils.export_keypoint_training_zarr import _resolve_roi_pixel_contract
+from fisheye.utils.export_keypoint_training_zarr import (
+    _pose_bbox_from_keypoints_px,
+    _resolve_roi_pixel_contract,
+)
 
 CENSUS_SCHEMA_ID = "palette.keypoint_training_source_census"
 CENSUS_SCHEMA_VERSION = 1
@@ -312,8 +316,12 @@ def _usable_point_census(
     design: the export gives it visibility 0, so it is counted on its own and
     is neither a non-finite nor an out-of-bounds point. The export refuses a
     source for a point without a position that carries no mark, a marked
-    point that also has coordinates, and a marked row with fewer than
-    ``MIN_PLACED_POINTS`` placed points; each is a problem here.
+    point that also has coordinates, a marked row with fewer than
+    ``MIN_PLACED_POINTS`` placed points, and a marked row whose box from its
+    placed points is under ``MIN_MARKED_ROW_BOX_SIDE_PX`` in width or height;
+    each is a problem here. The box is computed with the exporter's own
+    function, on the source crop (the export pads crops and never resizes
+    them, so the pixel size is the same).
     """
 
     counts = {
@@ -321,6 +329,7 @@ def _usable_point_census(
         "usable_in_bounds": 0,
         "usable_with_not_visible_points": 0,
         "not_visible_points": 0,
+        "not_visible_rows_with_box_below_floor": 0,
     }
     problems: list[str] = []
     if keypoints.shape[0] == 0:
@@ -352,6 +361,26 @@ def _usable_point_census(
     placed = (has_position & ~marked).sum(axis=1)
     if bool((marked_rows & finite_rows & (placed < MIN_PLACED_POINTS)).any()):
         problems.append("not_visible_rows_with_fewer_than_two_placed_points")
+    # Marked rows the export would otherwise take: is their box big enough?
+    exportable = (
+        marked_rows
+        & finite_rows
+        & (placed >= MIN_PLACED_POINTS)
+        & ~(marked & has_position).any(axis=1)
+    )
+    if bool(exportable.any()):
+        boxes = _pose_bbox_from_keypoints_px(
+            keypoints[exportable],
+            roi_h=int(roi_height),
+            roi_w=int(roi_width),
+            placed=~marked[exportable],
+        )
+        below = int(
+            box_below_floor(boxes, roi_h=int(roi_height), roi_w=int(roi_width)).sum()
+        )
+        counts["not_visible_rows_with_box_below_floor"] = below
+        if below:
+            problems.append("not_visible_rows_with_box_below_floor")
     return counts, problems
 
 

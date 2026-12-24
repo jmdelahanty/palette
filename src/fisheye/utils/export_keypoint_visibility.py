@@ -22,13 +22,15 @@ import numpy as np
 
 from fisheye.shared.keypoint_origin import MANUAL_NOT_VISIBLE, MANUAL_NOT_VISIBLE_CODE
 from fisheye.shared.zarr.merged_keypoint_visibility import (
-    PLACEHOLDER_COORDINATE,
     SOURCE_ORIGIN_ARRAY,
     SOURCE_ORIGIN_CODES_ATTR,
+    VISIBILITY_NO_POSITION,
+    box_floor_problem,
     declares_not_visible,
     exported_visibility,
     not_visible_points_from_origin,
     point_problems_of_full_rows,
+    write_no_position,
 )
 
 MATERIALIZED_ORIGIN_STATE = (
@@ -104,8 +106,9 @@ def export_rows_with_visibility(
     canvas; ``marked`` (rows, points) their not-visible marks; ``box_only``
     (rows,) the rows exported without keypoints; ``source_rows`` each row's
     crop row in the source, for messages. Marked points and box-only rows get
-    the placeholder coordinate and visibility 0. A row that keeps its
-    keypoints and cannot be exported refuses the whole source.
+    visibility 0; a marked point is stored empty (NaN) and a box-only row's
+    points 0. A row that keeps its keypoints and cannot be exported refuses
+    the whole source.
     """
 
     box_rows = np.asarray(box_only, dtype=np.bool_)
@@ -123,17 +126,43 @@ def export_rows_with_visibility(
         )
     out = np.array(keypoints, copy=True)
     visibility = exported_visibility(marks, box_rows)
-    # Box-only rows first, as before; then the marked points of full rows.
-    if np.any(box_rows):
-        out[box_rows] = PLACEHOLDER_COORDINATE
-    marks[box_rows] = False
-    if np.any(marks):
-        out[marks] = PLACEHOLDER_COORDINATE
+    # Box-only rows keep their 0 coordinates, as before; a marked point of a
+    # row that keeps its keypoints is stored empty (NaN).
+    write_no_position(out, box_only_rows=box_rows, marked_points=marks)
     return out, visibility
+
+
+def require_boxes_above_floor(
+    boxes_xywhn: np.ndarray,
+    *,
+    visibility: np.ndarray,
+    source_rows: np.ndarray,
+    roi_h: int,
+    roi_w: int,
+    source_zarr: Path,
+) -> None:
+    """Refuse the source when a row with a marked point has a box under the floor.
+
+    ``boxes_xywhn`` (rows, 4) and ``visibility`` (rows, points) are the rows
+    exported with their keypoints; ``source_rows`` each row's crop row in the
+    source. A row with every point placed is not held to the floor.
+    """
+
+    problem = box_floor_problem(
+        boxes_xywhn,
+        (np.asarray(visibility) == VISIBILITY_NO_POSITION).any(axis=1),
+        row_ids=source_rows,
+        roi_h=roi_h,
+        roi_w=roi_w,
+        row_name="source crop rows",
+    )
+    if problem is not None:
+        raise ValueError(f"{source_zarr}: Cannot export this source: {problem}")
 
 
 __all__ = [
     "MATERIALIZED_ORIGIN_STATE",
     "export_rows_with_visibility",
+    "require_boxes_above_floor",
     "read_source_not_visible_points",
 ]
