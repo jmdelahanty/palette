@@ -4,8 +4,9 @@ Hand-set crop attributes hid that the chain's crop runs declared no pixel
 contract the sealing command could read. These stores are made by the chain's
 own code: the acquisition crop provider (the one the November stores used)
 and the full-frame provider. The sealing command follows whatever the crop
-resolver returns: a named run seals, an unnamed one is refused with the
-evidence verdict in the message.
+resolver returns: a named run seals, a run with a fallback row seals with
+its row naming, and a run with no named row is refused with the evidence
+verdict in the message.
 """
 
 from __future__ import annotations
@@ -72,6 +73,9 @@ def test_a_lossless_acquisition_crop_store_seals_under_the_standard_contract(tmp
     task = json.loads(Path(sealed["task"]).read_text())
     assert json.loads(task["values"]["crop_source_compression"]) == record
     assert task["values"]["crop_pixel_contract"] == STANDARD_CONTRACT
+    # A run the whole-run reader names seals with every row named.
+    assert facts["row_naming"]["unnamed_row_count"] == 0 and facts["row_naming"]["named_row_count"] == 3
+    assert json.loads(task["values"]["crop_row_naming"]) == facts["row_naming"]
 
 
 def test_a_constant_qp_acquisition_crop_store_seals_under_the_same_contract_with_its_qp(
@@ -96,11 +100,43 @@ def test_a_constant_qp_acquisition_crop_store_seals_under_the_same_contract_with
         "store crops are constant QP 29 (palette.orange_crop_cqp_gop1.v1); ")
 
 
-def test_an_acquisition_crop_run_with_a_fallback_row_is_refused_with_its_verdict(tmp_path, monkeypatch) -> None:
-    (tmp_path / "chain").mkdir()
-    built = build_acquisition_crop_training_store(tmp_path / "chain", monkeypatch, fallback_row=True)
+def test_an_acquisition_crop_run_with_a_fallback_row_seals_with_its_row_naming(tmp_path, monkeypatch) -> None:
+    """Before row naming this run was refused with its ``fallback_row`` verdict."""
 
-    with pytest.raises(sealer.SealRefused, match="fallback_row"):
+    import numpy as np
+
+    from fisheye.shared.subject_mask_seed_validity import _array_sha256
+
+    monkeypatch.setattr(sealer, "DEFINITION_PATH", DEFINITION_PATH)
+    (tmp_path / "chain").mkdir()
+    built = build_acquisition_crop_training_store(tmp_path / "chain", monkeypatch, fallback_row=True, lossy_qp=29)
+    monkeypatch.delenv("PALETTE_DISABLE_REGISTRY_WRITES", raising=False)
+
+    facts = sealer.crop_run_facts(built.store, built.crop_run)
+
+    assert facts["pixel_contract"] == STANDARD_CONTRACT
+    assert facts["pixel_contract_source"] == "authoritative"
+    assert facts["source_compression"] == "constant_qp"
+    assert facts["row_naming"] == {
+        "row_count": 3, "named_row_count": 2, "unnamed_row_count": 1,
+        "unnamed_row_reasons": {"sampled_images_full_fallback": 1},
+        "named_rows_sha256": _array_sha256(np.array([False, True, True])),
+        "named_by": "authoritative",
+    }
+    sealed = _seal(tmp_path, built.store, built.crop_run, facts)["sealed"][0]
+    task = json.loads(Path(sealed["task"]).read_text())
+    assert json.loads(task["values"]["crop_row_naming"]) == facts["row_naming"] == sealed["crop_row_naming"]
+    assert task["values"]["crop_row_naming"] == facts["row_naming_json"]
+    assert task["values"]["crop_pixel_contract"] == STANDARD_CONTRACT
+    assert json.loads(task["values"]["crop_source_compression"]) == facts["compression"]
+    assert sealed["crop_row_naming_note"].startswith("1 of 3 crop rows have no named pixel format")
+
+
+def test_an_acquisition_crop_run_of_only_fallback_rows_is_refused_with_its_verdict(tmp_path, monkeypatch) -> None:
+    (tmp_path / "chain").mkdir()
+    built = build_acquisition_crop_training_store(tmp_path / "chain", monkeypatch, every_row_fallback=True)
+
+    with pytest.raises(sealer.SealRefused, match="declares no pixel contract.*fallback_row.*none of its 3 rows"):
         sealer.crop_run_facts(built.store, built.crop_run)
 
 

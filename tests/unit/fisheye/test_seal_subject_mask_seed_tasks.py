@@ -77,7 +77,7 @@ def test_the_sealed_task_has_exactly_the_chain_keys_and_the_registered_model(wor
     assert mfx.sha(world["registry"]) == before  # read-only
     task = _task(world)
     values = task["values"]
-    assert set(values) == set(DEFINITION.task_keys) and len(values) == 22
+    assert set(values) == set(DEFINITION.task_keys) and len(values) == 23
     assert task["chain_id"] == "subject_mask_seed" and task["recording_id"] == "recA_training"
     assert values["training_zarr"] == str(world["store_a"])
     assert values["model_run_id"] == mfx.RUN_ID
@@ -98,6 +98,11 @@ def test_the_sealed_task_has_exactly_the_chain_keys_and_the_registered_model(wor
     assert values["crop_pixel_contract"] == report["pixel_contract"] == mfx.CONTRACT
     assert values["crop_source_compression"] == sfx.NOT_RECORDED_COMPRESSION_JSON
     assert report["crop_source_compression"] == "unknown"
+    # The declaration covers every row, and the sealed row naming says the
+    # name was declared, not read by row.
+    assert values["crop_row_naming"] == sfx.row_naming_json(5)
+    assert report["crop_row_naming"] == sfx.row_naming(5) and report["crop_row_naming_note"] == ""
+    assert report["crop_row_naming"]["named_by"] == "declared_roi_pixel_contract"
     assert report["crop_source_compression_record"] == json.loads(sfx.NOT_RECORDED_COMPRESSION_JSON)
     assert report["model_trained_on_compression"] == "not_recorded_by_model_registration"
     assert report["compression_note"] == (
@@ -316,6 +321,10 @@ def test_a_lossless_store_seals_with_the_lossless_record_and_no_note(world, caps
     assert report["pixel_contract_source"] == "authoritative"
     assert report["crop_source_compression"] == "lossless"
     assert report["crop_source_compression_record"] == sfx.LOSSLESS_COMPRESSION
+    # Every row of a run the whole-run reader names is named.
+    assert values["crop_row_naming"] == sfx.row_naming_json(5, named_by="authoritative")
+    assert report["crop_row_naming"]["unnamed_row_count"] == 0
+    assert report["crop_row_naming"]["unnamed_row_reasons"] == {}
     assert report["model_trained_on_compression"] == "not_recorded_by_model_registration"
     assert report["compression_note"] == "" and "note:" not in captured.err
 
@@ -430,13 +439,14 @@ def test_a_constant_qp_task_drives_the_chain_and_the_seed_run_carries_the_record
     recorded = zarr.open_group(values["training_zarr"], mode="r", use_consolidated=False)[
         "subject_mask_runs/seed_001"].attrs["seed_crop_source"]
     assert recorded == {
-        "schema": "palette.subject_mask_seed_crop_source.v1",
+        "schema": "palette.subject_mask_seed_crop_source.v2",
         "crop_run": sfx.CROP_RUN,
         "pixel_contract": mfx.CONTRACT,
         "pixel_contract_source": "authoritative",
         "crop_source_compression": sfx.cqp_compression(29),
         "model_trained_on_compression": "not_recorded_by_model_registration",
         "compression_note": report["compression_note"],
+        "row_naming": json.loads(values["crop_row_naming"]),
         "compared_to_sealed_task": True,
     }
     command = chain.job_argv(editable, values)
@@ -462,16 +472,23 @@ def test_the_seed_step_refuses_a_crop_run_whose_compression_changed_after_sealin
     assert not (world["store_a"] / "subject_mask_runs").exists()
 
 
+@pytest.mark.parametrize("absent, count", [
+    (("crop_pixel_contract", "crop_source_compression", "crop_row_naming"), 20),
+    (("crop_row_naming",), 22),
+])
 def test_a_task_sealed_before_the_crop_source_keys_is_never_driven_again_and_its_done_steps_stay_done(
-    world,
+    world, absent, count
 ) -> None:
-    """The 16 November 2026 tasks hold the 20 keys of the earlier definition and are complete."""
+    """The 16 November 2026 tasks hold the 20 keys of the earlier definition and are complete.
+
+    A task of the 22-key definition (the crop source keys without the row
+    naming; none was ever sealed) is handled the same way.
+    """
 
     _seal(world)
     path = world["campaign"] / "tasks" / "recA_training.json"
-    values = {key: value for key, value in _task(world)["values"].items()
-              if key not in ("crop_pixel_contract", "crop_source_compression")}
-    assert len(values) == 20
+    values = {key: value for key, value in _task(world)["values"].items() if key not in absent}
+    assert len(values) == count
     path.write_text(json.dumps(chain.seal_task("subject_mask_seed", "recA_training", values)))
     config = chain.parse_config(
         {"schema": chain.CONFIG_SCHEMA, "chain_id": "subject_mask_seed", "campaign_id": "c1",

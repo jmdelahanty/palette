@@ -434,6 +434,12 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   false and its reason stored (`seed_validity_contract.reason_labels`). An
   empty seed is not a valid "absent". `metrics/detection_count` keeps the
   model's raw counts, before the containment rule.
+- A row whose crop pixels have no named pixel format (a full-frame fallback
+  row of an acquisition crop run; `seed_crop_source.row_naming`) seeds
+  nothing: all four components have zero mask and probabilities, `seed_valid`
+  false and reason 13, `crop_pixels_not_named`, whatever the model detected
+  there. That reason takes precedence over every other one. No other row
+  carries it.
 - v2 replaced v1 on 2026-12-22 by adding the containment rule and the
   no-body rule; v1 runs were written only to scratch copies. v3 replaced v2
   on 2026-12-23 (v2 runs were scratch only): a row whose eye sides would come
@@ -449,21 +455,30 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   recognises a seed run does so by the method prefix
   `promptable_subject_mask_seed_`, and nothing requires them to be rewritten.
   A v3 run cannot satisfy a task that sealed a crop source.
+- Still v4 (2026-12-24, before any v4 run was written to a store): the
+  row rule above, reason code 13 and `seed_crop_source.row_naming`.
 - `seed_crop_source` (v4; design
   `docs/design/2026-12-24-seed-crop-compression/README.md`): `schema`
-  (`palette.subject_mask_seed_crop_source.v1`), `crop_run`, `pixel_contract`
+  (`palette.subject_mask_seed_crop_source.v2`), `crop_run`, `pixel_contract`
   (the name), `pixel_contract_source` (`authoritative`,
   `declared_roi_pixel_contract` or `declared_roi_pixel_contract_name`),
   `crop_source_compression` (`status`, `kind`, `rule`, `codec`,
   `profile_name`, `tuning`, `qp`, `resolved_gop_length`; from
-  `crop_consumer.crop_run_pixel_source`), `model_trained_on_compression`
+  `crop_consumer.crop_run_row_pixel_sources`), `row_naming` (`row_count`,
+  `named_row_count`, `unnamed_row_count`, `unnamed_row_reasons`,
+  `named_rows_sha256`: the SHA-256 of the per-crop-row bool array's shape and
+  bytes, and `named_by`: `authoritative` when the reader named the rows, the
+  declared source when a declared contract covers the whole run),
+  `model_trained_on_compression`
   (`not_recorded_by_model_registration`: a model registration records crop
   sizes and contract names, no compression), `compression_note` (empty for
   lossless crops, otherwise one sentence saying what the crops are) and
   `compared_to_sealed_task`. The writer reads the crop run when it writes
-  and refuses when the contract name or the compression record is not the
-  sealed task's. The validator requires the record to equal what the crop
-  run gives now and, when the task's values are given, the sealed ones.
+  and refuses when the contract name, the compression record or the row
+  naming is not the sealed task's. The validator requires the record to
+  equal what the crop run gives now and, when the task's values are given,
+  the sealed ones, and requires reason 13 on exactly the rows the row naming
+  leaves unnamed.
 - Eyes are named by `subject_eye_instances_mask_heading_assignment_v2`
   (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
   `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`). After

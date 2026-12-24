@@ -114,7 +114,7 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
     assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v4"
     # The crop source is read and recorded even when no sealed value was given.
     assert attrs["seed_crop_source"] == {
-        "schema": "palette.subject_mask_seed_crop_source.v1",
+        "schema": "palette.subject_mask_seed_crop_source.v2",
         "crop_run": fx.CROP_RUN,
         "pixel_contract": fx.PIXEL_CONTRACT,
         "pixel_contract_source": "declared_roi_pixel_contract",
@@ -122,6 +122,8 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
         "model_trained_on_compression": "not_recorded_by_model_registration",
         "compression_note": ("the store's crop run records no compression for its crops; the model "
                              "registration records no compression for its training crops"),
+        # A declared contract covers every row; the naming says it was declared.
+        "row_naming": fx.row_naming(5),
         "compared_to_sealed_task": False,
     }
     assert attrs["run_provenance"]["params"]["crop_source"] == attrs["seed_crop_source"]
@@ -176,6 +178,7 @@ def test_the_command_line_exit_codes(store, intermediate, capsys):
     argv = [str(store), "--crop-run", fx.CROP_RUN, "--run-name", "seed_cli",
             "--crop-pixel-contract", fx.PIXEL_CONTRACT,
             "--crop-source-compression", fx.NOT_RECORDED_COMPRESSION_JSON,
+            "--crop-row-naming", fx.row_naming_json(5),
             "--intermediate", str(intermediate), "--model-run-id", fx.MODEL_RUN_ID,
             "--weights-sha256", fx.WEIGHTS_SHA, "--base-weights-sha256", fx.BASE_SHA,
             "--environment-identity-sha256", fx.ENV_SHA, "--model-status-at-seal", "success",
@@ -189,7 +192,11 @@ def test_the_command_line_exit_codes(store, intermediate, capsys):
     with pytest.raises(SystemExit):
         seed_mod.main([word for word in argv if word not in (
             "--crop-pixel-contract", fx.PIXEL_CONTRACT,
-            "--crop-source-compression", fx.NOT_RECORDED_COMPRESSION_JSON)])
+            "--crop-source-compression", fx.NOT_RECORDED_COMPRESSION_JSON,
+            "--crop-row-naming", fx.row_naming_json(5))])
+    with pytest.raises(SystemExit):
+        seed_mod.main([word for word in argv if word not in (
+            "--crop-row-naming", fx.row_naming_json(5))])
 
 
 def test_the_keypoint_cross_check_is_stored_and_never_changes_the_seed(store, intermediate):
@@ -278,7 +285,8 @@ def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded, int
               "seed_intermediate": str(intermediate)}
     # This run was written without sealed values, so a task cannot claim it.
     sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT,
-              "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON}
+              "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON,
+              "crop_row_naming": fx.row_naming_json(5)}
     with pytest.raises(probes.ProbeNotSatisfied, match="without the sealed crop source"):
         probes.subject_mask_seed_run({**values, **sealed})
     run = _run(store, "r+")
@@ -552,19 +560,32 @@ def test_a_crop_run_that_is_not_the_sealed_one_is_refused_before_anything_is_wri
     with pytest.raises(seed_mod.SeedRefused, match=message):
         seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(
             store, intermediate, crop_pixel_contract=sealed_contract,
-            crop_source_compression=_json(sealed_record)))
+            crop_source_compression=_json(sealed_record),
+            crop_row_naming=fx.row_naming_json(5, named_by="authoritative")))
     assert "subject_mask_runs" not in zarr.open_group(str(store), mode="r", use_consolidated=False)
 
 
 def test_the_sealed_crop_source_must_be_complete_and_canonical(store, intermediate):
+    naming = fx.row_naming_json(5)
+    complete = {"crop_pixel_contract": fx.PIXEL_CONTRACT,
+                "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON}
     for overrides, message in (
         ({"crop_pixel_contract": fx.PIXEL_CONTRACT}, "go together"),
         ({"crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON}, "go together"),
-        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": "lossless"}, "not JSON"),
+        ({"crop_row_naming": naming}, "go together"),
         ({"crop_pixel_contract": fx.PIXEL_CONTRACT,
+          "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON}, "go together"),
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": "lossless",
+          "crop_row_naming": naming}, "not JSON"),
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_row_naming": naming,
           "crop_source_compression": json.dumps(fx.LOSSLESS_COMPRESSION)}, "canonical JSON"),
-        ({"crop_pixel_contract": fx.PIXEL_CONTRACT,
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_row_naming": naming,
           "crop_source_compression": _json({"kind": "lossless"})}, "canonical JSON"),
+        ({**complete, "crop_row_naming": "all"}, "row naming is not JSON"),
+        ({**complete, "crop_row_naming": json.dumps(fx.row_naming(5))}, "row naming must be the canonical JSON"),
+        ({**complete, "crop_row_naming": _json({"row_count": 5})}, "row naming must be the canonical JSON"),
+        ({**complete, "crop_row_naming": _json({**fx.row_naming(5), "extra": 1})},
+         "row naming must be the canonical JSON"),
     ):
         with pytest.raises(seed_mod.SeedRefused, match=message):
             seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate, **overrides))
@@ -587,7 +608,8 @@ def test_a_crop_run_without_a_pixel_contract_or_with_one_withheld_is_refused(sto
 def test_a_new_seed_run_on_acquisition_crops_carries_the_record_and_validates(store, intermediate, qp):
     fx.stamp_acquisition_crop_attrs(store, qp=qp)
     record = fx.LOSSLESS_COMPRESSION if qp is None else fx.cqp_compression(qp)
-    sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": _json(record)}
+    sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": _json(record),
+              "crop_row_naming": fx.row_naming_json(5, named_by="authoritative")}
     summary = seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate, **sealed))
     recorded = _run(store).attrs["seed_crop_source"]
     assert summary["crop_source"] == recorded
@@ -596,6 +618,10 @@ def test_a_new_seed_run_on_acquisition_crops_carries_the_record_and_validates(st
     assert recorded["crop_source_compression"] == record
     assert recorded["model_trained_on_compression"] == "not_recorded_by_model_registration"
     assert recorded["compared_to_sealed_task"] is True
+    # Every row of a run the whole-run reader names is named.
+    assert recorded["row_naming"] == fx.row_naming(5, named_by="authoritative")
+    assert recorded["row_naming"]["unnamed_row_count"] == 0
+    assert summary["crop_rows_without_named_pixels"] == 0
     assert bool(recorded["compression_note"]) is (qp is not None)
     if qp is not None:
         assert recorded["compression_note"].startswith(
@@ -608,8 +634,14 @@ def test_a_new_seed_run_on_acquisition_crops_carries_the_record_and_validates(st
         _validate(store, **{**sealed, "crop_source_compression": _json(other)})
     with pytest.raises(SubjectMaskSeedValidationError, match="the task sealed"):
         _validate(store, **{**sealed, "crop_pixel_contract": "decord_rgb_channel_mean_uint8"})
+    with pytest.raises(SubjectMaskSeedValidationError, match="row naming .* the task sealed"):
+        _validate(store, **{**sealed, "crop_row_naming": fx.row_naming_json(
+            5, unnamed_rows=[1], named_by="authoritative")})
     with pytest.raises(SubjectMaskSeedValidationError, match="go together"):
         _validate(store, crop_pixel_contract=fx.PIXEL_CONTRACT)
+    with pytest.raises(SubjectMaskSeedValidationError, match="go together"):
+        _validate(store, crop_pixel_contract=fx.PIXEL_CONTRACT,
+                  crop_source_compression=sealed["crop_source_compression"])
 
 
 def test_a_new_run_without_its_crop_source_record_or_with_another_one_is_refused(seeded):
@@ -623,6 +655,9 @@ def test_a_new_run_without_its_crop_source_record_or_with_another_one_is_refused
         {**record, "compression_note": ""},
         {**record, "model_trained_on_compression": "lossless"},
         {**record, "crop_run": "crop_002"},
+        {**record, "schema": "palette.subject_mask_seed_crop_source.v1"},
+        {key: value for key, value in record.items() if key != "row_naming"},
+        {**record, "row_naming": {**record["row_naming"], "named_by": "authoritative"}},
         {key: value for key, value in record.items() if key != "crop_source_compression"},
     ):
         run.attrs["seed_crop_source"] = changed
@@ -676,7 +711,8 @@ def test_a_v3_run_without_the_record_still_validates_and_is_still_a_seed_run(see
     # A v3 run cannot satisfy a task that sealed a crop source.
     with pytest.raises(SubjectMaskSeedValidationError, match="records no crop source"):
         _validate(store, crop_pixel_contract=fx.PIXEL_CONTRACT,
-                  crop_source_compression=fx.NOT_RECORDED_COMPRESSION_JSON)
+                  crop_source_compression=fx.NOT_RECORDED_COMPRESSION_JSON,
+                  crop_row_naming=fx.row_naming_json(5))
     # And the editable run is made from it exactly as from a new run.
     from fisheye.utils import prepare_refined_subject_mask_run as prepare_mod
 

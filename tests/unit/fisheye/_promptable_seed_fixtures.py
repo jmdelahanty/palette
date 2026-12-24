@@ -59,6 +59,66 @@ def cqp_compression(qp: int) -> dict:
     }
 
 
+FALLBACK_ROW_REASON = "sampled_images_full_fallback"
+
+
+def row_naming(rows: int, *, unnamed_rows=(), named_by: str = "declared_roi_pixel_contract",
+               reason: str = FALLBACK_ROW_REASON) -> dict:
+    """The row naming a crop run of ``rows`` rows seals, with ``unnamed_rows`` not named.
+
+    The digest is computed by the function that hashes ``seed_valid``
+    (``shared.subject_mask_seed_validity._array_sha256``), not by the code
+    under test. ``make_store``'s crop run declares its contract, so its rows
+    are all covered by the declaration (``named_by``).
+    """
+
+    from fisheye.shared.subject_mask_seed_validity import _array_sha256
+
+    named = np.ones((rows,), dtype=bool)
+    named[list(unnamed_rows)] = False
+    unnamed = int(rows - named.sum())
+    return {
+        "row_count": rows, "named_row_count": int(named.sum()), "unnamed_row_count": unnamed,
+        "unnamed_row_reasons": {reason: unnamed} if unnamed else {},
+        "named_rows_sha256": _array_sha256(named), "named_by": named_by,
+    }
+
+
+def row_naming_json(rows: int, **kwargs) -> str:
+    return json.dumps(row_naming(rows, **kwargs), sort_keys=True, separators=(",", ":"))
+
+
+def mark_fallback_rows(store: Path, rows, *, crop_run: str = CROP_RUN) -> None:
+    """Make ``rows`` of a stamped acquisition crop run full-frame fallback rows (code 1), the rest crop video."""
+
+    crop = zarr.open_group(str(store), mode="r+", use_consolidated=False)["crop_runs"][crop_run]
+    codes = np.zeros((crop["roi_images"].shape[0],), dtype=np.uint8)
+    codes[list(rows)] = 1
+    _write_row_evidence(crop, codes)
+
+
+def _write_row_evidence(crop, codes: np.ndarray) -> None:
+    """The per-row codes and the four evidence arrays, agreeing as the crop writer stores them.
+
+    A crop-video row has fallback reason 0 and nonnegative crop-video lineage;
+    a fallback row has reason 2 (``blank_crop_frame``) and lineage -1.
+    """
+
+    crop_video = codes == 0
+    index = np.arange(codes.shape[0], dtype=np.int64)
+    for name, data in (
+        ("pixel_source_codes", codes),
+        ("fallback_reason_codes", np.where(crop_video, 0, 2).astype(np.uint8)),
+        ("source_crop_meta_row_indices", np.where(crop_video, index, -1)),
+        ("source_crop_video_frame_indices", np.where(crop_video, index + 7, -1)),
+        ("source_crop_local_frame_ids", np.where(crop_video, index + 100, -1)),
+    ):
+        if name in crop:
+            crop[name][:] = data
+        else:
+            crop.create_array(name, data=data)
+
+
 def stamp_acquisition_crop_attrs(store: Path, *, qp: int | None = None, crop_run: str = CROP_RUN) -> None:
     """Make the crop run an acquisition-hybrid run with the real November attributes.
 
@@ -82,7 +142,7 @@ def stamp_acquisition_crop_attrs(store: Path, *, qp: int | None = None, crop_run
     crop.attrs.clear()
     crop.attrs.update({**attrs, **kept})
     if "pixel_source_codes" not in crop:
-        crop.create_array("pixel_source_codes", data=np.zeros((crop["roi_images"].shape[0],), dtype=np.uint8))
+        _write_row_evidence(crop, np.zeros((crop["roi_images"].shape[0],), dtype=np.uint8))
 
 
 @functools.lru_cache(maxsize=1)

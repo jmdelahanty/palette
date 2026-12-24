@@ -20,14 +20,17 @@ command, under Palette's environment:
    bladder is an empty, not-valid seed, like every empty seed). A row without
    a valid body seeds no eye and no swim bladder (``body_unavailable`` when
    one was detected). A component whose rule fails is left empty and says
-   why;
+   why. Before any of that, a row whose crop pixels have no named pixel
+   format (step 4) seeds nothing: all four components are empty, not valid,
+   with the reason ``crop_pixels_not_named``, whatever the model detected;
 3. names the two eyes with ``subject_eye_instances_mask_heading_assignment_v2``
    (``fisheye.refinement.subject_eye_assignment``) with the prompt recipe's
    three eye-rule limits; a row whose sides would come from the body-centroid
    fallback (no swim bladder seeded) seeds no eye
    (``heading_reference_fallback``); when a keypoint run is named, stores per
    row whether its eye keypoints agree, never acting on it;
-4. reads the crop run's pixel contract and the compression of its crops again
+4. reads the crop run's pixel contract, the compression of its crops and
+   which of its rows have a named pixel format again
    (``subject_mask_seed_crop_source.seed_crop_source``, the reader the sealing
    command used), refuses unless they are the sealed ones (the crop run
    changed between sealing and seeding), and records them on the run as
@@ -94,6 +97,7 @@ from .subject_mask_seed_crop_source import (
     SEED_CROP_SOURCE_ATTR,
     SeedCropSourceRefused,
     parse_compression_record_json,
+    parse_row_naming_json,
     seed_crop_source,
     seed_crop_source_record,
 )
@@ -105,6 +109,7 @@ from .promptable_mask_seed_intermediate import (
     read_seed_intermediate,
 )
 from .subject_mask_seed_validation import (
+    CROP_PIXELS_NOT_NAMED_REASON,
     MODEL_STATUSES_AT_SEAL,
     PART_OUTSIDE_BODY_RULE,
     SEED_INTERMEDIATE_ATTR,
@@ -200,8 +205,16 @@ def _decide_rows(
     eye_keypoints: tuple[np.ndarray, np.ndarray] | None,
     part_outside_body_max_fraction: float,
     eye_rule_limits: Mapping[str, float],
+    named_rows: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Masks, probabilities, validity and eye outcomes for rows [start, stop).
+
+    ``named_rows`` (one bool per crop row) marks the rows whose crop pixels
+    have a named pixel format. A row it marks false seeds nothing: all four
+    components get ``crop_pixels_not_named`` and every other per-row value is
+    what a row without an accepted body has (no score, no reference, no
+    fallback; ``detection_count`` keeps the model's raw counts). That reason
+    takes precedence over every other, ``body_unavailable`` included.
 
     Order per row: the body by its count rule; then, only when the body is
     valid, every eye and swim bladder instance with more than
@@ -237,6 +250,12 @@ def _decide_rows(
         if eye_keypoints is not None:
             left_kp, right_kp = eye_keypoints[0][row], eye_keypoints[1][row]
             keypoint_check[offset] = KEYPOINT_CHECK_CODES[KEYPOINT_CHECK_NOT_APPLICABLE]
+
+        if named_rows is not None and not named_rows[row]:
+            # The crop pixels of this row have no named pixel format: the
+            # model's detections on them are not used.
+            reasons[offset, :] = SEED_REASON_CODES[CROP_PIXELS_NOT_NAMED_REASON]
+            continue
 
         reasons[offset, BODY] = _count_reason(int(fish_ix.size), exact=1)
         if reasons[offset, BODY] != 0:
@@ -384,6 +403,7 @@ def seed_subject_masks_promptable(
     command: str | None = None,
     crop_pixel_contract: str | None = None,
     crop_source_compression: str | None = None,
+    crop_row_naming: str | None = None,
 ) -> dict[str, Any]:
     """Write ``subject_mask_runs/<run_name>``; return a summary. Raises ``SeedRefused``.
 
@@ -391,11 +411,14 @@ def seed_subject_masks_promptable(
     prompt recipe's values; the effective values are recorded in the run's
     model binding either way.
 
-    ``crop_pixel_contract`` and ``crop_source_compression`` (canonical JSON)
-    are the sealed task's; given, the crop run must still have exactly that
-    contract name and compression record. The crop run's contract and
-    compression are read and recorded either way (``seed_crop_source``), and a
-    crop run they cannot be read from is refused.
+    ``crop_pixel_contract``, ``crop_source_compression`` and
+    ``crop_row_naming`` (both canonical JSON) are the sealed task's; given,
+    the crop run must still have exactly that contract name, compression
+    record and row naming (counts, reasons and the digest of which rows are
+    named). The crop run's contract, compression and row naming are read and
+    recorded either way (``seed_crop_source``), and a crop run they cannot be
+    read from is refused. Rows without a named pixel format are written empty
+    and not valid on every component (``crop_pixels_not_named``).
     """
 
     started = time.perf_counter()
@@ -423,11 +446,15 @@ def seed_subject_masks_promptable(
         raise SeedRefused("part outside-body max fraction must be in [0, 1)")
     if (keypoint_group is None) != (keypoint_run is None):
         raise SeedRefused("--keypoint-group and --keypoint-run go together")
-    if (crop_pixel_contract is None) != (crop_source_compression is None):
-        raise SeedRefused("--crop-pixel-contract and --crop-source-compression go together")
+    if len({crop_pixel_contract is None, crop_source_compression is None,
+            crop_row_naming is None}) != 1:
+        raise SeedRefused(
+            "--crop-pixel-contract, --crop-source-compression and --crop-row-naming go together"
+        )
     if crop_source_compression is not None:
         try:
             parse_compression_record_json(crop_source_compression)
+            parse_row_naming_json(crop_row_naming)
         except SeedCropSourceRefused as exc:
             raise SeedRefused(f"the sealed {exc}") from exc
     if not (store / "zarr.json").is_file():
@@ -483,12 +510,18 @@ def seed_subject_masks_promptable(
         for label, now, sealed in (
             ("pixel contract", crop_source["pixel_contract"], str(crop_pixel_contract)),
             ("source compression", crop_source["compression_json"], crop_source_compression),
+            ("row naming", crop_source["row_naming_json"], crop_row_naming),
         ):
             if now != sealed:
                 raise SeedRefused(
                     f"crop_runs/{crop_run} {label} is now {now}; the task sealed {sealed} "
                     "(the crop run changed between sealing and seeding)"
                 )
+    named_rows = np.asarray(crop_source["named_rows"], dtype=bool)
+    if named_rows.shape != (rows,):
+        raise SeedRefused(
+            f"crop_runs/{crop_run} names {named_rows.shape[0]} rows; the intermediate has {rows}"
+        )
     crop_source_record = seed_crop_source_record(
         crop_source, crop_run=str(crop_run),
         compared_to_sealed_task=crop_source_compression is not None,
@@ -514,6 +547,7 @@ def seed_subject_masks_promptable(
             rows=rows, height=height, width=width, eye_keypoints=eye_keypoints,
             keypoint_summary=keypoint_summary,
             crop_source_record=crop_source_record,
+            named_rows=named_rows,
             binding={
                 "registered_run_id": str(model_run_id),
                 "weights_sha256": weights_sha256,
@@ -559,6 +593,7 @@ def _write_run(
     eye_keypoints: tuple[np.ndarray, np.ndarray] | None,
     keypoint_summary: Mapping[str, Any] | None,
     crop_source_record: Mapping[str, Any],
+    named_rows: np.ndarray,
     binding: Mapping[str, Any],
     started: float,
     command: str | None,
@@ -601,6 +636,7 @@ def _write_run(
             intermediate, start, stop, eye_keypoints=eye_keypoints,
             part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
             eye_rule_limits=binding["eye_rule_limits"],
+            named_rows=named_rows,
         )
         masks_arr[start:stop] = decided["masks"]
         probs_arr[start:stop] = decided["probs"]
@@ -705,6 +741,7 @@ def _write_run(
             "part_outside_body_dropped": "metrics/part_outside_body_dropped",
             "part_outside_body_dropped_prompts": ["eye", "swim_bladder"],
             "without_valid_body": "no_eye_or_swim_bladder_seeded",
+            "without_named_crop_pixels": f"no_component_seeded_reason_{CROP_PIXELS_NOT_NAMED_REASON}",
             "empty_seed": "seed_valid_false_never_a_trained_absent",
         },
         "eye_assignment": {
@@ -782,6 +819,7 @@ def _write_run(
         "seed_reason_counts": reason_counts,
         "payload_sha256": run.attrs[SEED_PAYLOAD_DIGEST_ATTR],
         "crop_source": dict(crop_source_record),
+        "crop_rows_without_named_pixels": int(np.count_nonzero(~named_rows)),
     }
 
 
@@ -823,6 +861,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="the compression record of the crop run's source crops, as the "
                              "task sealed it (canonical JSON); refused if the crop run now "
                              "records another")
+    parser.add_argument("--crop-row-naming", required=True,
+                        help="which crop rows have a named pixel format, as the task sealed it "
+                             "(canonical JSON: counts, reasons and the digest of the named "
+                             "rows); refused if the crop run now names other rows")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--intermediate", type=Path, required=True)
     parser.add_argument("--intermediate-sha256")
@@ -865,6 +907,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             keypoint_run=args.keypoint_run,
             crop_pixel_contract=args.crop_pixel_contract,
             crop_source_compression=args.crop_source_compression,
+            crop_row_naming=args.crop_row_naming,
             command=" ".join(["python -m fisheye.segmentation.seed_subject_masks_promptable", *arguments]),
         )
     except SeedRefused as exc:

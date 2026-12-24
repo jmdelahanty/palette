@@ -10,9 +10,12 @@ dense masks and probabilities, per-row per-component validity and its
 consistency with the masks, per-component provenance, the completion marker,
 the payload digest the writer sealed, and that the run was made by the model
 the task sealed. For a run of the current method it also checks the recorded
-crop source (``seed_crop_source``: pixel contract and the compression of the
-crops) against the crop run and, when given, against the sealed task. It
-returns a 64-hex digest of what it checked.
+crop source (``seed_crop_source``: pixel contract, the compression of the
+crops, and which crop rows have a named pixel format) against the crop run
+and, when given, against the sealed task, and that the rows without a named
+pixel format, and only they, are empty with the reason
+``crop_pixels_not_named`` on every component. It returns a 64-hex digest of
+what it checked.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from .subject_mask_seed_crop_source import (
     SEED_CROP_SOURCE_ATTR,
     SeedCropSourceRefused,
     compression_record_json,
+    row_naming_json,
     seed_crop_source,
     seed_crop_source_record,
 )
@@ -62,6 +66,11 @@ SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 # (``seed_crop_source``), and the validator requires that record. v3 runs
 # exist in production stores (the 16 November 2026 stores) without it; they
 # stay valid as written and are not required to carry it.
+# Still v4 (2026-12-24, before any v4 run was written): pixel formats are
+# named by crop row. A crop row without a named pixel format is seeded empty
+# and not valid on all four components (``crop_pixels_not_named``), whatever
+# the model detected there; the record carries the row naming. Rows with a
+# named pixel format are seeded by the v3 rules, unchanged.
 SEED_METHOD = f"{SEED_METHOD_PREFIX}v4"
 SEED_METHODS_WITHOUT_CROP_SOURCE = (f"{SEED_METHOD_PREFIX}v3",)
 # Applied against the accepted body only, before the count rules.
@@ -93,8 +102,14 @@ SEED_REASON_LABELS: dict[int, str] = {
     11: "heading_reference_fallback",
     # The bladder reference lies ahead of the eyes relative to the body.
     12: "heading_not_away_from_body",
+    # The crop row's pixels have no named pixel format (a full-frame fallback
+    # row of an acquisition crop run): nothing is seeded on any component of
+    # the row, whatever the model detected. Only in runs that record
+    # ``seed_crop_source``.
+    13: "crop_pixels_not_named",
 }
 SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
+CROP_PIXELS_NOT_NAMED_REASON = "crop_pixels_not_named"
 # Arrays covered by the sealed payload digest, in this order.
 SEED_PAYLOAD_ARRAYS = ("masks_roi", "mask_probs_roi", SEED_VALID_ARRAY, SEED_REASON_ARRAY)
 _PROVENANCE_REQUIRED = (
@@ -190,8 +205,13 @@ def _checked_crop_source(
     crop_run: str,
     crop_pixel_contract: str | None,
     crop_source_compression: str | None,
-) -> dict[str, Any]:
-    """The run's ``seed_crop_source`` record, equal to the crop run's and the sealed task's."""
+    crop_row_naming: str | None,
+) -> tuple[dict[str, Any], np.ndarray]:
+    """The run's ``seed_crop_source`` record, equal to the crop run's and the sealed task's.
+
+    Also returns the crop run's named rows (one bool per crop row), whose
+    digest the record was just compared with.
+    """
 
     if not isinstance(recorded, Mapping):
         _fail(f"{label} carries no {SEED_CROP_SOURCE_ATTR} (the crop run's pixel contract and "
@@ -211,8 +231,9 @@ def _checked_crop_source(
         _fail(f"{label} {SEED_CROP_SOURCE_ATTR} differs from crop_runs/{crop_run} in {differing}: "
               f"recorded {({key: recorded.get(key) for key in differing})!r}, the crop run gives "
               f"{({key: expected.get(key) for key in differing})!r}")
-    if (crop_pixel_contract is None) != (crop_source_compression is None):
-        _fail("the sealed crop pixel contract and crop source compression go together")
+    if len({crop_pixel_contract is None, crop_source_compression is None,
+            crop_row_naming is None}) != 1:
+        _fail("the sealed crop pixel contract, crop source compression and crop row naming go together")
     if crop_source_compression is not None:
         if recorded["pixel_contract"] != str(crop_pixel_contract):
             _fail(f"{label} records pixel contract {recorded['pixel_contract']!r}; the task sealed "
@@ -221,9 +242,13 @@ def _checked_crop_source(
         if recorded_json != str(crop_source_compression):
             _fail(f"{label} records crop source compression {recorded_json}; the task sealed "
                   f"{crop_source_compression}")
+        recorded_naming = row_naming_json(recorded["row_naming"])
+        if recorded_naming != str(crop_row_naming):
+            _fail(f"{label} records crop row naming {recorded_naming}; the task sealed "
+                  f"{crop_row_naming}")
         if not compared:
             _fail(f"{label} was written without the sealed crop source to compare against")
-    return recorded
+    return recorded, np.asarray(source["named_rows"], dtype=bool)
 
 
 def validate_subject_mask_seed_run(
@@ -242,6 +267,7 @@ def validate_subject_mask_seed_run(
     intermediate_path: Path | str | None = None,
     crop_pixel_contract: str | None = None,
     crop_source_compression: str | None = None,
+    crop_row_naming: str | None = None,
 ) -> str:
     """Return the evidence digest of a valid seed run, or raise why not.
 
@@ -260,12 +286,16 @@ def validate_subject_mask_seed_run(
     they are the defaults of the prompt recipe the run records.
 
     A run of the current method must record ``seed_crop_source`` equal to
-    what the crop run gives now. ``crop_pixel_contract`` and
-    ``crop_source_compression`` (canonical JSON), when given, are the sealed
-    task's: the record must hold exactly those and say the writer compared
-    them. A v3 run (``SEED_METHODS_WITHOUT_CROP_SOURCE``) carries no such
-    record and validates as it always did; it cannot satisfy a task that
-    sealed a crop source.
+    what the crop run gives now, the row naming (counts, reasons and the
+    digest of the named rows) included. ``crop_pixel_contract``,
+    ``crop_source_compression`` and ``crop_row_naming`` (canonical JSON), when
+    given, are the sealed task's: the record must hold exactly those and say
+    the writer compared them. Every row whose crop row has no named pixel
+    format must carry ``crop_pixels_not_named`` on all four components (so it
+    is empty and not valid), and no other row may carry that reason. A v3 run
+    (``SEED_METHODS_WITHOUT_CROP_SOURCE``) carries no such record and
+    validates as it always did: it may not hold that reason, and it cannot
+    satisfy a task that sealed a crop source.
     """
 
     from ..shared.zarr_helpers import open_zarr_group_direct
@@ -377,11 +407,14 @@ def validate_subject_mask_seed_run(
 
     # Crop source: pixel contract and the compression of the crops.
     crop_source: dict[str, Any] | None = None
-    sealed_given = crop_pixel_contract is not None or crop_source_compression is not None
+    crop_named_rows: np.ndarray | None = None
+    sealed_given = (crop_pixel_contract is not None or crop_source_compression is not None
+                    or crop_row_naming is not None)
     if method == SEED_METHOD:
-        crop_source = _checked_crop_source(
+        crop_source, crop_named_rows = _checked_crop_source(
             attrs.get(SEED_CROP_SOURCE_ATTR), crop, label=label, crop_run=str(crop_run),
             crop_pixel_contract=crop_pixel_contract, crop_source_compression=crop_source_compression,
+            crop_row_naming=crop_row_naming,
         )
     elif sealed_given:
         _fail(f"{label} was written by {method!r}, which records no crop source; the task sealed one")
@@ -415,6 +448,26 @@ def validate_subject_mask_seed_run(
     # Validity: codes known, valid iff seeded, consistent with the masks.
     if not set(np.unique(reasons).tolist()) <= set(SEED_REASON_LABELS):
         _fail(f"{label}/{SEED_REASON_ARRAY} holds unknown codes")
+    # Rows whose crop pixels have no named pixel format: all four components
+    # carry the reason (so, by the checks below, no pixels, no probabilities,
+    # not valid), and no other row does.
+    not_named = reasons == SEED_REASON_CODES[CROP_PIXELS_NOT_NAMED_REASON]
+    if crop_named_rows is None:
+        if not_named.any():
+            _fail(f"{label}/{SEED_REASON_ARRAY} holds {CROP_PIXELS_NOT_NAMED_REASON!r}, which a "
+                  f"{method!r} run cannot")
+    else:
+        if crop_named_rows.shape != (crop_rows,):
+            _fail(f"crop_runs/{crop_run} names {crop_named_rows.shape[0]} rows; it stores {crop_rows}")
+        unnamed = ~crop_named_rows[row_ids]
+        if not not_named[unnamed].all():
+            _fail(f"{label} has a row whose crop pixels have no named pixel format "
+                  f"(rows {np.flatnonzero(unnamed & ~not_named.all(axis=1))[:10].tolist()}) without "
+                  f"{CROP_PIXELS_NOT_NAMED_REASON!r} on every component")
+        if not_named[~unnamed].any():
+            _fail(f"{label} marks {CROP_PIXELS_NOT_NAMED_REASON!r} on a row whose crop pixels have a "
+                  f"named pixel format (rows "
+                  f"{np.flatnonzero(~unnamed & not_named.any(axis=1))[:10].tolist()})")
     if not np.array_equal(valid, reasons == 0):
         _fail(f"{label}/{SEED_VALID_ARRAY} disagrees with {SEED_REASON_ARRAY}")
     if np.any(valid[:, 1:].any(axis=1) & ~valid[:, 0]):
@@ -492,6 +545,7 @@ def validate_subject_mask_seed_run(
 
 
 __all__ = [
+    "CROP_PIXELS_NOT_NAMED_REASON",
     "MODEL_STATUSES_AT_SEAL",
     "PART_OUTSIDE_BODY_RULE",
     "SEED_LABEL_SCHEMA_ID",
