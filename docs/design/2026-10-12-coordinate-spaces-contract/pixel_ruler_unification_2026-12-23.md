@@ -5,7 +5,12 @@ palette#377). Plan only: nothing here changes code, stored data or contracts.
 
 **Ownership (Jeremy, 2026-12-23, given in the Palette owner session):**
 - The coordinate-spaces session owns this addendum, the §2 ruler definitions and the §10 deviation list.
-- The eye-angle session (problem-tree node `pal-tkgk`) owns the survey. It also owns the successor designs for eye-geometry runs (D4), subject-shape runs (D5–D10) and tail-posture views (D11). Jeremy gave it subject-shape runs separately, relayed by Crimson.
+- The eye-angle session (problem-tree node `pal-tkgk`) owns the survey and the successor design for eye-geometry runs (D4).
+- **Unsettled: who owns subject-shape runs (D5–D10) and tail-posture views (D11).** Two relays of Jeremy's word disagree:
+  - one (via Crimson) gave them to the eye-angle session;
+  - a later one (via palette-agent-contracts) gave subject-shape runs to a new "subject-shape" agent.
+
+  Jeremy has been asked. Step 3b has no owner until he answers.
 
 ## The ruler
 
@@ -79,7 +84,7 @@ Each step is its own PR, in the order below. A step marked **(Jeremy)** waits fo
    - Classification: enforcement correction for the consumers that adopt it.
 3. **Producer successors, in dependency order (Jeremy, per family).** Each successor is a new method version. It writes edge values under `continuous` and records its ruler, following #637.
    - a. Subject-mask and refined-mask metrics (D1–D3); these feed D12.
-   - b. Subject-shape runs and tail-posture views (D5–D11). This touches the subject-shape publication contract and Crimson's `subject_shape_read`. Owner: eye-angle session.
+   - b. Subject-shape runs and tail-posture views (D5–D11). This touches the subject-shape publication contract and Crimson's `subject_shape_read`. Owner: unsettled (see Ownership).
    - c. Eye-geometry runs (D4); low priority, because centres are not used by angles. Owner: eye-angle session. Jeremy's call on the three staged runs (import as they are, or re-make them) sets the timing.
    - d. Dish image-fit (D13) and the legacy dish rescale (D14).
    - e. B1: fix the inclusive box or refuse to publish it.

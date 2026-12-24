@@ -557,7 +557,8 @@ session, handed over by PR-monitor.
 - Directions, angles and lengths are unaffected. Positions are off by 0.5 px.
 - Ownership (Jeremy, 2026-12-23):
   - this record's owner writes the plan;
-  - the eye-angle session (`pal-tkgk`) owns the survey and the eye-geometry, subject-shape and tail-posture successor designs.
+  - the eye-angle session (`pal-tkgk`) owns the survey and the eye-geometry successor design;
+  - the owner of the subject-shape and tail-posture successors is unsettled; see the addendum.
 - Plan, open decisions and evidence: [`pixel_ruler_unification_2026-12-23.md`](pixel_ruler_unification_2026-12-23.md).
 
 ### Orientation check, omnifin0, 2026-11-15 (NIR filters off)
