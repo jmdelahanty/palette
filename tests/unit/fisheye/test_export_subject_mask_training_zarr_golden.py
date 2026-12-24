@@ -3,12 +3,19 @@
 Design: docs/design/2026-12-23-sam3-retrain-export/README.md ("What must not
 change"). The export gained explicit options (a per-source selection receipt,
 a split by recording). An export that uses none of them must stay as it was:
-every file path, every array's metadata and values, and every attribute,
-except what differs from run to run by construction (timestamps, the run
-provenance with its git identity, and the temporary folder in source paths).
+every file path, every array's shape, data type, chunk shape, fill value and
+values, and every attribute, except what differs from run to run by
+construction (timestamps, the run provenance with its git identity, and the
+temporary folder in source paths).
+
+The digest reads arrays and attributes through zarr and never hashes a
+``zarr.json`` document: how zarr serializes array metadata (codec
+configuration, consolidated metadata at the root) differs between zarr
+releases (3.1.3 here, 3.1.6 in CI), and is physical layout, not what the
+export promises.
 
 The digests were captured on the export code at 67843732a, before the options
-existed.
+existed, with this digest function.
 """
 
 from __future__ import annotations
@@ -53,8 +60,28 @@ def _normalize(value: Any, tmp: str) -> Any:
     return value
 
 
+def _array_record(array: zarr.Array, tmp_text: str) -> tuple[dict[str, Any], bytes]:
+    values = np.asarray(array[...])
+    if values.dtype == object or values.dtype.kind in "UT":
+        data_type = "string"
+        fill_value: Any = _normalize(str(array.fill_value), tmp_text)
+        data = json.dumps([_normalize(str(item), tmp_text) for item in values.reshape(-1)]).encode()
+    else:
+        data_type = values.dtype.str
+        fill_value = np.asarray(array.fill_value).tolist()
+        data = np.ascontiguousarray(values).tobytes()
+    record = {
+        "shape": [int(size) for size in array.shape],
+        "data_type": data_type,
+        "chunk_shape": [int(size) for size in array.chunks],
+        "fill_value": fill_value,
+        "attributes": _normalize(dict(array.attrs), tmp_text),
+    }
+    return record, data
+
+
 def export_tree_digest(out: Path, tmp: Path) -> str:
-    """Digest of an export: file paths, array metadata and values, attributes (normalized)."""
+    """Digest of an export: file paths, then every group's attributes and every array's record and values."""
 
     tmp_text = str(Path(tmp).resolve())
     digest = hashlib.sha256()
@@ -63,17 +90,15 @@ def export_tree_digest(out: Path, tmp: Path) -> str:
     for name in files:
         if not name.endswith("zarr.json"):
             continue
-        document = json.loads((out / name).read_text())
-        document["attributes"] = _normalize(document.get("attributes", {}), tmp_text)
-        digest.update(name.encode() + b"\0" + json.dumps(document, sort_keys=True).encode() + b"\0")
-        if document.get("node_type") == "array":
-            array = zarr.open_array(str(out / Path(name).parent), mode="r")
-            values = np.asarray(array[...])
-            if values.dtype == object or values.dtype.kind in "UT":
-                data = json.dumps([_normalize(str(item), tmp_text) for item in values.reshape(-1)]).encode()
-            else:
-                data = np.ascontiguousarray(values).tobytes()
-            digest.update(data + b"\0")
+        node_path = out / Path(name).parent
+        node_type = json.loads((out / name).read_text()).get("node_type")
+        if node_type == "array":
+            record, data = _array_record(zarr.open_array(str(node_path), mode="r"), tmp_text)
+        else:
+            group = zarr.open_group(str(node_path), mode="r", use_consolidated=False)
+            record, data = {"attributes": _normalize(dict(group.attrs), tmp_text)}, b""
+        record["node_type"] = node_type
+        digest.update(name.encode() + b"\0" + json.dumps(record, sort_keys=True).encode() + b"\0" + data + b"\0")
     return digest.hexdigest()
 
 
@@ -115,11 +140,11 @@ def _case(tmp_path: Path, case: str) -> Path:
 
 
 GOLDEN = {
-    "raw_lr_to_lr": "4fd120ab001cd5a3a8ea0bb9328dd17a056f2cfd39f09d041307a49d399126f3",
-    "refined_lr_to_lr": "700bc65dfa3ec65d72e7e0a1cf1047edaed2a6cf1e4e4dd98c6e9a29c02e8a60",
-    "refined_lr_to_union": "2b354998c78e64247572862aaee00feb9bdac6e23da71abfb5a08a37c256917a",
-    "seeded_editable_lr": "341dfdd097dcc3b7282a0c44504184bbd2bd29f4339df40bcf64b420eb48d487",
-    "two_sources_three_splits": "93837c219ff5ab6d684cd9034324f54655eb669bfb0cfbbded68f04c02771937",
+    "raw_lr_to_lr": "e96927700c0e055aa8172346133a1384e122c4792a01dd83963ee8655fd99f7d",
+    "refined_lr_to_lr": "4a43ba8de19ec5c1736db743a81c2d2ee1082e01278e0602f777c499ca7e61a3",
+    "refined_lr_to_union": "47dc4140fff4f84d66e74fb737c63bcd427a5dc27508b2dde63a3d57417d60e8",
+    "seeded_editable_lr": "3cdef2d9a79b103e9f91ad0acd4267fdccc18edb7eeda9e821b6d9b476b4fd86",
+    "two_sources_three_splits": "16df25b1ff308e6cbc85eba8a2a9fa9ca2065300613276d825d0ce9d42c5ae7c",
 }
 
 
