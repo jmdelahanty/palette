@@ -546,6 +546,22 @@ session, handed over by PR-monitor.
 - New versions use named successor recipes (`…_continuous_px_v1` to `…_continuous_px_v4`, `stored_point_convention: continuous_pixel_edge`). They shift head points by −0.5 px into the geometry and every mask-derived output by +0.5 px. Historical recipe ids keep their meaning and outputs; no stored version is rewritten, and export applies no shift to them. Mask-Apply successors keep their source's convention.
 - Not changed here: the analysis subject-shape runs (`analysis/subject_shape_runs.py`) have the same raster-index points, and `shared/subject_shape_coordinate_publication.py` translates them with the `continuous` row offsets and no +0.5 (`transform_subject_shape_geometry_to_source_camera`). That is a separate decision.
 
+**Pixel-ruler survey and unification plan, 2026-12-23.**
+- The same deviation is wider than subject shape. A read-only survey on main `a58a63e4f` found raster-index values under `continuous` in:
+  - subject-mask and refined-mask centroids;
+  - refined and eye-geometry ellipse centres (#611);
+  - every subject-shape and tail-posture point array;
+  - mask-estimator subject positions;
+  - the image-fit and legacy dish circles.
+- Pose keypoints follow their training labels and are not determined.
+- Directions, angles and lengths are unaffected. Positions are off by 0.5 px.
+- Ownership (Jeremy, 2026-12-23):
+  - this record's owner writes the plan;
+  - the eye-angle session (`pal-tkgk`) owns the survey and the eye-geometry successor design;
+  - the subject-shape session owns the subject-shape successor design;
+  - the owner of the tail-posture successor is unsettled; see the addendum.
+- Plan, open decisions and evidence: [`pixel_ruler_unification_2026-12-23.md`](pixel_ruler_unification_2026-12-23.md).
+
 ### Orientation check, omnifin0, 2026-11-15 (NIR filters off)
 
 Run on Jeremy's go. Rig `omnifin0`, `rig_geometry_revision` 16, rig file
