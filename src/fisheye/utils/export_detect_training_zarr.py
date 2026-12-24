@@ -40,6 +40,20 @@ from fisheye.shared.zarr_run_completion import (
     require_runs_parent,
 )
 from fisheye.shared.system_metadata import build_invocation_record
+from fisheye.shared.training_export_source_digest import (
+    NODE_ROW_COUNT,
+    NODE_ROW_SHAPE,
+    READ_STRINGS,
+    SOURCE_RUN_DIGESTS_KEY,
+    SourceReadLog,
+    SourceRowsHasher,
+    build_source_record,
+    build_source_run_digests,
+    is_string_array,
+    run_reference,
+    run_reference_for_arrays,
+    strings_as_bytes,
+)
 from fisheye.shared.zarr_metadata import get_downsample_array_name, get_downsample_array_path
 from fisheye.shared.zarr.training_image_storage import (
     direct_resize_preserves_aspect,
@@ -49,6 +63,7 @@ from fisheye.shared.zarr.training_image_storage import (
 )
 from fisheye.training.detection_frame_supervision import (
     DETECTION_TRAINING_SUPERVISION_GROUP,
+    FRAME_SUPERVISION_POSITIVE_ONLY,
     LABEL_STATE_NEGATIVE,
     LABEL_STATE_POSITIVE,
     DetectionFrameSupervisionPlan,
@@ -150,6 +165,9 @@ class MergeSourceSpec:
     instance_count: int = 0
     supervision_plan: Optional[DetectionFrameSupervisionPlan] = None
     image_geometry: Optional[SourceImageGeometry] = None
+    # What discovery read from this source to plan it; the copy adds what it
+    # reads, and the whole goes into training_export.source_run_digests.
+    source_reads: Optional[SourceReadLog] = None
 
 
 @dataclass
@@ -495,24 +513,52 @@ def _as_text(value: Any) -> Optional[str]:
     return text or None
 
 
-def _first_attr_text(attrs: Any, names: Sequence[str]) -> Optional[str]:
+def _first_attr_text(
+    attrs: Any,
+    names: Sequence[str],
+    *,
+    reads: Optional[SourceReadLog] = None,
+    path: str = "",
+) -> Optional[str]:
+    """The first of ``names`` with a non-empty value in ``attrs``.
+
+    ``reads`` is told each attribute of the source node at ``path`` that was
+    read on the way (the pixel-contract and decode attributes of the images).
+    """
+
     for name in names:
         try:
             value = attrs.get(name)
         except Exception:
             value = None
+        if reads is not None:
+            try:
+                present = name in attrs
+            except Exception:
+                present = False
+            reads.note_attribute(path, name, present, value, part="images")
         text = _as_text(value)
         if text:
             return text
     return None
 
 
-def _raw_image_attr_text(raw_group: zarr.Group, array_name: str, names: Sequence[str]) -> Optional[str]:
+def _raw_image_attr_text(
+    raw_group: zarr.Group,
+    array_name: str,
+    names: Sequence[str],
+    reads: Optional[SourceReadLog] = None,
+) -> Optional[str]:
     if array_name in raw_group:
-        text = _first_attr_text(raw_group[array_name].attrs, names)
+        text = _first_attr_text(
+            raw_group[array_name].attrs,
+            names,
+            reads=reads,
+            path=f"{raw_group.path}/{array_name}",
+        )
         if text:
             return text
-    return _first_attr_text(raw_group.attrs, names)
+    return _first_attr_text(raw_group.attrs, names, reads=reads, path=raw_group.path)
 
 
 def _collapse_metadata_values(
@@ -1063,7 +1109,9 @@ def validate_merged_training_zarr(
     }
 
 
-def _resolve_frame_indices_path(root: zarr.Group, dataset: DatasetManifest) -> Optional[str]:
+def _resolve_frame_indices_path(
+    root: zarr.Group, dataset: DatasetManifest, reads: Optional[SourceReadLog] = None
+) -> Optional[str]:
     candidates: List[str] = []
     if dataset.crop_run:
         candidates.append(f"crop_runs/{dataset.crop_run}/frame_indices")
@@ -1076,10 +1124,14 @@ def _resolve_frame_indices_path(root: zarr.Group, dataset: DatasetManifest) -> O
     for candidate in candidates:
         if candidate in root:
             return candidate
+        if reads is not None:
+            reads.note_absent(candidate)
     return None
 
 
-def _resolve_detection_source_path(root: zarr.Group, dataset: DatasetManifest) -> Optional[str]:
+def _resolve_detection_source_path(
+    root: zarr.Group, dataset: DatasetManifest, reads: Optional[SourceReadLog] = None
+) -> Optional[str]:
     candidates: List[str] = []
     if dataset.crop_run:
         candidates.append(f"crop_runs/{dataset.crop_run}/detection_source")
@@ -1097,6 +1149,8 @@ def _resolve_detection_source_path(root: zarr.Group, dataset: DatasetManifest) -
             continue
         seen.add(candidate)
         if candidate not in root:
+            if reads is not None:
+                reads.note_absent(candidate)
             continue
         if isinstance(root[candidate], zarr.Array):
             return candidate
@@ -1113,16 +1167,47 @@ def _resolve_bbox_parent_group(root: zarr.Group, bbox_path: str) -> Optional[zar
     return group if isinstance(group, zarr.Group) else None
 
 
+def _store_relative_path(path: str) -> str:
+    return str(path).strip("/")
+
+
+def _source_attr(
+    reads: Optional[SourceReadLog],
+    node: Any,
+    name: str,
+    *,
+    part: str = "labels",
+) -> Tuple[bool, Any]:
+    """One attribute of a source group or array: whether it is there, and its value.
+
+    The read is noted in ``reads`` for ``training_export.source_run_digests``
+    (``part`` says whether it decides labels or images).
+    """
+
+    attrs = node.attrs
+    present = name in attrs
+    value = attrs.get(name) if present else None
+    if reads is not None:
+        reads.note_attribute(node.path, name, present, value, part=part)
+    return present, value
+
+
 def _read_optional_source_vector(
     group: Optional[zarr.Group],
     name: str,
     *,
     expected_len: int,
     dtype: np.dtype | type,
+    reads: Optional[SourceReadLog] = None,
 ) -> Optional[np.ndarray]:
     if group is None or name not in group:
+        if reads is not None and group is not None:
+            reads.note_absent(f"{group.path}/{name}")
         return None
-    arr = np.asarray(group[name][:], dtype=dtype).reshape(-1)
+    stored = np.asarray(group[name][:])
+    if reads is not None:
+        reads.note_array(f"{group.path}/{name}", stored)
+    arr = np.asarray(stored, dtype=dtype).reshape(-1)
     if int(arr.shape[0]) != int(expected_len):
         raise ValueError(f"{name} length mismatch ({arr.shape[0]} != {expected_len}).")
     return arr
@@ -1133,6 +1218,7 @@ def _read_required_source_instance_keys(
     *,
     expected_len: int,
     source_zarr: Path,
+    reads: Optional[SourceReadLog] = None,
 ) -> np.ndarray:
     """Read the exact stable observation identities for one merged source.
 
@@ -1152,7 +1238,10 @@ def _read_required_source_instance_keys(
             f"{source_zarr}: source instance_key must use exact uint64 dtype; "
             f"got {node.dtype}."
         )
-    keys = np.asarray(node[:], dtype=np.uint64).reshape(-1)
+    stored = np.asarray(node[:])
+    if reads is not None:
+        reads.note_array(f"{group.path}/instance_key", stored)
+    keys = np.asarray(stored, dtype=np.uint64).reshape(-1)
     if keys.shape != (int(expected_len),):
         raise ValueError(
             f"{source_zarr}: instance_key length mismatch "
@@ -1170,6 +1259,7 @@ def _source_kind_payload_for_merge(
     source_group: Optional[zarr.Group],
     detection_source: np.ndarray,
     row_count: int,
+    reads: Optional[SourceReadLog] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Dict[str, int]]:
     """Return canonical refined-instance payload vectors for one source dataset.
 
@@ -1184,6 +1274,7 @@ def _source_kind_payload_for_merge(
         "source_kind_codes",
         expected_len=row_count,
         dtype=np.int8,
+        reads=reads,
     )
     if source_kind_codes is not None:
         invalid_codes = sorted(
@@ -1225,11 +1316,16 @@ def _source_kind_payload_for_merge(
         "manual_edit_flags",
         expected_len=row_count,
         dtype=bool,
+        reads=reads,
     )
     if manual_edit_flags is None:
         manual_edit_flags = source_kind_labels == "manual"
 
-    reason_labels = read_reason_labels(source_group) if source_group is not None else None
+    reason_labels = (
+        read_reason_labels(source_group, reads=reads)
+        if source_group is not None
+        else None
+    )
     if reason_labels is None or int(np.asarray(reason_labels).reshape(-1).shape[0]) != row_count:
         reason_labels = np.asarray(source_kind_labels, dtype=object)
     else:
@@ -1240,6 +1336,7 @@ def _source_kind_payload_for_merge(
         "confidence_scores",
         expected_len=row_count,
         dtype=np.float32,
+        reads=reads,
     )
     if confidence_scores is None:
         confidence_scores = _read_optional_source_vector(
@@ -1247,12 +1344,14 @@ def _source_kind_payload_for_merge(
             "scores",
             expected_len=row_count,
             dtype=np.float32,
+            reads=reads,
         )
     class_ids = _read_optional_source_vector(
         source_group,
         "class_ids",
         expected_len=row_count,
         dtype=np.int32,
+        reads=reads,
     )
 
     code_by_label = {str(key): int(value) for key, value in REFINED_SOURCE_KIND_CODE_MAP.items()}
@@ -1317,7 +1416,14 @@ def _copy_indexed_frames(
     *,
     batch_size: int = 128,
     on_copied: Optional[Callable[[int], None]] = None,
+    on_source_block: Optional[Callable[[np.ndarray], None]] = None,
 ) -> None:
+    """Copy the frames at ``frame_indices``, in that order, into ``dest_array``.
+
+    ``on_source_block`` receives each block as it was read from the source,
+    in the order read, which is the order of ``frame_indices``.
+    """
+
     if frame_indices.size == 0:
         return
     batch_size = max(1, int(batch_size))
@@ -1328,7 +1434,10 @@ def _copy_indexed_frames(
         first = int(frame_indices[0])
         expected = np.arange(first, first + total, dtype=np.int64)
         if np.array_equal(frame_indices.astype(np.int64, copy=False), expected):
-            dest_array[dest_start : dest_start + total] = src_array[first : first + total]
+            block = src_array[first : first + total]
+            if on_source_block is not None:
+                on_source_block(block)
+            dest_array[dest_start : dest_start + total] = block
             if on_copied is not None:
                 on_copied(total)
             return
@@ -1349,6 +1458,8 @@ def _copy_indexed_frames(
                 batch = src_array.vindex[selection, ...]
             except Exception:
                 batch = np.stack([src_array[int(idx)] for idx in selection], axis=0)
+        if on_source_block is not None:
+            on_source_block(batch)
         dest_array[dest_start + start : dest_start + stop] = batch
         if on_copied is not None:
             on_copied(stop - start)
@@ -1374,11 +1485,17 @@ def _read_optional_vector(
     *,
     expected_len: int,
     dtype: np.dtype | type,
+    reads: Optional[SourceReadLog] = None,
 ) -> Optional[np.ndarray]:
     for name in names:
         if name not in group:
+            if reads is not None:
+                reads.note_absent(f"{group.path}/{name}")
             continue
-        arr = np.asarray(group[name][:], dtype=dtype)
+        stored = np.asarray(group[name][:])
+        if reads is not None:
+            reads.note_array(f"{group.path}/{name}", stored)
+        arr = np.asarray(stored, dtype=dtype)
         if arr.ndim == 1 and int(arr.shape[0]) == int(expected_len):
             return arr
     return None
@@ -1418,6 +1535,7 @@ def _resolve_source_row_identity(
     total_rows: int,
     crop_run: Optional[str] = None,
     frame_indices_path: Optional[str] = None,
+    reads: Optional[SourceReadLog] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     refined = None
     detect = None
@@ -1433,6 +1551,7 @@ def _resolve_source_row_identity(
                 ("source_refined_row_ids", "refined_row_ids"),
                 expected_len=total_rows,
                 dtype=np.int64,
+                reads=reads,
             )
         if detect is None:
             detect = _read_optional_vector(
@@ -1440,6 +1559,7 @@ def _resolve_source_row_identity(
                 ("source_detect_row_index",),
                 expected_len=total_rows,
                 dtype=np.int32,
+                reads=reads,
             )
         if refined is not None and detect is not None:
             break
@@ -1570,7 +1690,10 @@ _ROOT_SIZE_EVIDENCE = "root height/width attrs"
 
 
 def _recorded_source_frame_hw(
-    root: zarr.Group, raw: zarr.Group, source_zarr: Path
+    root: zarr.Group,
+    raw: zarr.Group,
+    source_zarr: Path,
+    reads: Optional[SourceReadLog] = None,
 ) -> Tuple[Optional[Tuple[int, int]], Tuple[str, ...]]:
     """Return the source frame [height, width] the store records, and where.
 
@@ -1582,9 +1705,15 @@ def _recorded_source_frame_hw(
     recorded: Dict[str, Tuple[int, int]] = {}
     if "images_full" in raw:
         shape = tuple(int(dim) for dim in raw["images_full"].shape)
+        if reads is not None:
+            reads.note_attribute(
+                f"{raw.path}/images_full", NODE_ROW_SHAPE, True, list(shape[1:])
+            )
         if len(shape) >= 3:
             recorded["raw_video/images_full"] = (shape[1], shape[2])
-    original = raw.attrs.get("original_resolution")
+    elif reads is not None:
+        reads.note_absent(f"{raw.path}/images_full")
+    _, original = _source_attr(reads, raw, "original_resolution")
     if original is not None:
         values = list(original) if isinstance(original, (list, tuple)) else []
         if len(values) != 2 or any(_positive_int(value) is None for value in values):
@@ -1593,8 +1722,8 @@ def _recorded_source_frame_hw(
                 "[height, width] of positive integers."
             )
         recorded["raw_video.original_resolution"] = (int(values[0]), int(values[1]))
-    height = _positive_int(root.attrs.get("height"))
-    width = _positive_int(root.attrs.get("width"))
+    height = _positive_int(_source_attr(reads, root, "height")[1])
+    width = _positive_int(_source_attr(reads, root, "width")[1])
     if height is not None and width is not None:
         recorded[_ROOT_SIZE_EVIDENCE] = (height, width)
     if len(set(recorded.values())) > 1:
@@ -1611,6 +1740,7 @@ def _resolve_source_image_geometry(
     *,
     stored_hw: Tuple[int, int],
     source_zarr: Path,
+    reads: Optional[SourceReadLog] = None,
 ) -> SourceImageGeometry:
     """Read how a source's stored images were made, or refuse the source.
 
@@ -1622,14 +1752,18 @@ def _resolve_source_image_geometry(
     """
 
     declared: Dict[str, Any] = {}
-    if "downsample_transform" in raw.attrs:
-        declared["raw_video.downsample_transform"] = raw.attrs["downsample_transform"]
+    present, value = _source_attr(reads, raw, "downsample_transform")
+    if present:
+        declared["raw_video.downsample_transform"] = value
     for name in ("images_ds", "images_ds_rgb"):
-        if name in raw and "source_to_stored_transform" in raw[name].attrs:
-            declared[f"raw_video/{name}.source_to_stored_transform"] = raw[name].attrs[
-                "source_to_stored_transform"
-            ]
-    recorded_hw, evidence = _recorded_source_frame_hw(root, raw, source_zarr)
+        if name not in raw:
+            if reads is not None:
+                reads.note_absent(f"{raw.path}/{name}")
+            continue
+        present, value = _source_attr(reads, raw[name], "source_to_stored_transform")
+        if present:
+            declared[f"raw_video/{name}.source_to_stored_transform"] = value
+    recorded_hw, evidence = _recorded_source_frame_hw(root, raw, source_zarr, reads)
 
     if declared:
         documents = [_plain_json(value) for value in declared.values()]
@@ -1718,6 +1852,7 @@ def _require_source_normalised_boxes(
     *,
     bbox_path: str,
     source_zarr: Path,
+    reads: Optional[SourceReadLog] = None,
 ) -> None:
     """Refuse to move boxes that are not declared normalised to the source frame.
 
@@ -1733,6 +1868,13 @@ def _require_source_normalised_boxes(
     space = attrs.get("bbox_norm_reference_space")
     width = attrs.get("bbox_norm_reference_width")
     height = attrs.get("bbox_norm_reference_height")
+    if reads is not None and bbox_group is not None:
+        for name, value in (
+            ("bbox_norm_reference_space", space),
+            ("bbox_norm_reference_width", width),
+            ("bbox_norm_reference_height", height),
+        ):
+            reads.note_attribute(bbox_group.path, name, name in attrs, value)
     source_h, source_w = geometry.source_hw
     if (
         space != "source_image"
@@ -1788,6 +1930,8 @@ def _discover_merge_sources(
         if "raw_video" not in root:
             raise KeyError(f"{source_zarr}: missing raw_video group.")
         raw = root["raw_video"]
+        # What planning reads from this source; the copy adds to it.
+        reads = SourceReadLog()
 
         has_gray = "images_ds" in raw
         has_rgb = "images_ds_rgb" in raw
@@ -1801,8 +1945,8 @@ def _discover_merge_sources(
             raise ValueError(f"{source_zarr}: bbox array '{dataset.bbox_array_path}' must have shape (N, 4).")
         instance_count = int(bbox.shape[0])
 
-        frame_indices_path = _resolve_frame_indices_path(root, dataset)
-        detection_source_path = _resolve_detection_source_path(root, dataset)
+        frame_indices_path = _resolve_frame_indices_path(root, dataset, reads)
+        detection_source_path = _resolve_detection_source_path(root, dataset, reads)
 
         image_frame_counts = []
         if has_gray:
@@ -1819,8 +1963,12 @@ def _discover_merge_sources(
             bbox_path=dataset.bbox_array_path,
             frame_indices_path=frame_indices_path,
             n_frames=image_frame_counts[0],
+            reads=reads,
         )
         sample_count = supervision_plan.frame_count
+        # Pixel attributes are recorded for the image formats this export copies.
+        gray_reads = reads if need_gray else None
+        rgb_reads = reads if need_rgb else None
 
         dataset_gray_shape = tuple(int(dim) for dim in raw["images_ds"].shape[1:]) if has_gray else None
         dataset_rgb_shape = tuple(int(dim) for dim in raw["images_ds_rgb"].shape[1:]) if has_rgb else None
@@ -1833,62 +1981,62 @@ def _discover_merge_sources(
             else None
         )
         dataset_gray_pixel_contract_name = (
-            _raw_image_attr_text(raw, "images_ds", _PIXEL_CONTRACT_NAME_ATTRS)
+            _raw_image_attr_text(raw, "images_ds", _PIXEL_CONTRACT_NAME_ATTRS, gray_reads)
             if has_gray
             else None
         )
         dataset_rgb_pixel_contract_name = (
-            _raw_image_attr_text(raw, "images_ds_rgb", _PIXEL_CONTRACT_NAME_ATTRS)
+            _raw_image_attr_text(raw, "images_ds_rgb", _PIXEL_CONTRACT_NAME_ATTRS, rgb_reads)
             if has_rgb
             else None
         )
         dataset_gray_decode_backend = (
-            _raw_image_attr_text(raw, "images_ds", _DECODE_BACKEND_ATTRS)
+            _raw_image_attr_text(raw, "images_ds", _DECODE_BACKEND_ATTRS, gray_reads)
             if has_gray
             else None
         )
         dataset_rgb_decode_backend = (
-            _raw_image_attr_text(raw, "images_ds_rgb", _DECODE_BACKEND_ATTRS)
+            _raw_image_attr_text(raw, "images_ds_rgb", _DECODE_BACKEND_ATTRS, rgb_reads)
             if has_rgb
             else None
         )
         dataset_gray_source_pixels = (
-            _raw_image_attr_text(raw, "images_ds", _SOURCE_PIXELS_ATTRS)
+            _raw_image_attr_text(raw, "images_ds", _SOURCE_PIXELS_ATTRS, gray_reads)
             if has_gray
             else None
         )
         dataset_rgb_source_pixels = (
-            _raw_image_attr_text(raw, "images_ds_rgb", _SOURCE_PIXELS_ATTRS)
+            _raw_image_attr_text(raw, "images_ds_rgb", _SOURCE_PIXELS_ATTRS, rgb_reads)
             if has_rgb
             else None
         )
         dataset_gray_applied_range_semantics = (
-            _raw_image_attr_text(raw, "images_ds", _APPLIED_RANGE_SEMANTICS_ATTRS)
+            _raw_image_attr_text(raw, "images_ds", _APPLIED_RANGE_SEMANTICS_ATTRS, gray_reads)
             if has_gray
             else None
         )
         dataset_rgb_applied_range_semantics = (
-            _raw_image_attr_text(raw, "images_ds_rgb", _APPLIED_RANGE_SEMANTICS_ATTRS)
+            _raw_image_attr_text(raw, "images_ds_rgb", _APPLIED_RANGE_SEMANTICS_ATTRS, rgb_reads)
             if has_rgb
             else None
         )
         dataset_gray_source_pixel_contract = (
-            _raw_image_attr_text(raw, "images_ds", _SOURCE_PIXEL_CONTRACT_ATTRS)
+            _raw_image_attr_text(raw, "images_ds", _SOURCE_PIXEL_CONTRACT_ATTRS, gray_reads)
             if has_gray
             else None
         )
         dataset_rgb_source_pixel_contract = (
-            _raw_image_attr_text(raw, "images_ds_rgb", _SOURCE_PIXEL_CONTRACT_ATTRS)
+            _raw_image_attr_text(raw, "images_ds_rgb", _SOURCE_PIXEL_CONTRACT_ATTRS, rgb_reads)
             if has_rgb
             else None
         )
         dataset_gray_source_pixel_range = (
-            _raw_image_attr_text(raw, "images_ds", _SOURCE_PIXEL_RANGE_ATTRS)
+            _raw_image_attr_text(raw, "images_ds", _SOURCE_PIXEL_RANGE_ATTRS, gray_reads)
             if has_gray
             else None
         )
         dataset_rgb_source_pixel_range = (
-            _raw_image_attr_text(raw, "images_ds_rgb", _SOURCE_PIXEL_RANGE_ATTRS)
+            _raw_image_attr_text(raw, "images_ds_rgb", _SOURCE_PIXEL_RANGE_ATTRS, rgb_reads)
             if has_rgb
             else None
         )
@@ -1946,15 +2094,18 @@ def _discover_merge_sources(
             raw,
             stored_hw=(int(stored_shape[0]), int(stored_shape[1])),
             source_zarr=source_zarr,
+            reads=reads,
         )
         _require_source_normalised_boxes(
             _resolve_bbox_parent_group(root, dataset.bbox_array_path),
             image_geometry,
             bbox_path=dataset.bbox_array_path,
             source_zarr=source_zarr,
+            reads=reads,
         )
 
         fps = raw.attrs.get("fps")
+        reads.note_attribute(raw.path, "fps", "fps" in raw.attrs, fps, part="images")
         if isinstance(fps, (int, float)):
             fps_values.append(float(fps))
 
@@ -1993,6 +2144,7 @@ def _discover_merge_sources(
                 gray_source_pixel_range=dataset_gray_source_pixel_range,
                 rgb_source_pixel_range=dataset_rgb_source_pixel_range,
                 image_geometry=image_geometry,
+                source_reads=reads,
             )
         )
 
@@ -2025,6 +2177,73 @@ def _supervision_plans_equal(
             left.instance_output_frame_indices,
             right.instance_output_frame_indices,
         )
+    )
+
+
+SOURCE_DIGEST_EXPORT_TOOL = "fisheye.utils.export_detect_training_zarr"
+# Where the merged export itself records which source frames it read, in order.
+SOURCE_DIGEST_IMAGE_ROWS = {
+    "export_array": "source_index/source_frame_idx",
+    "source_member_array": "source_index/source_dataset_idx",
+}
+
+
+def _source_label_run_path(bbox_path: str) -> str:
+    """The run that holds a source's boxes: ``<family>/<run>`` of ``<family>/<run>/...``."""
+
+    parts = _store_relative_path(bbox_path).split("/")
+    return "/".join(parts[:2]) if len(parts) >= 3 else "/".join(parts[:-1])
+
+
+def _source_run_digest_record(
+    root: zarr.Group,
+    spec: MergeSourceSpec,
+    plan: DetectionFrameSupervisionPlan,
+    *,
+    reads: SourceReadLog,
+    images: SourceRowsHasher,
+) -> Dict[str, Any]:
+    """One source's entry of ``training_export.source_run_digests``.
+
+    Labels: the box array, then every other label array this export read from
+    the source (``reads``), in path order, each whole and in its stored dtype;
+    with the paths it looked for and did not find and the attributes it read.
+    Images: ``images`` already holds the frames as the copy read them.
+    """
+
+    bbox_path = _store_relative_path(spec.bbox_path)
+    arrays = reads.arrays()
+    labels = SourceRowsHasher("labels")
+    for path in (bbox_path, *sorted(name for name in arrays if name != bbox_path)):
+        values = arrays[path]
+        if is_string_array(values):
+            labels.add(path, strings_as_bytes(values), rows="all", read=READ_STRINGS)
+        else:
+            labels.add(path, values, rows="all")
+    # The group that holds the box array (a refined run's ``instances``) is
+    # asked for an edit revision first, then the run.
+    label_paths = [entry["path"] for entry in labels.result()["arrays"]]
+    label_runs = [
+        run_reference_for_arrays(root, _source_label_run_path(spec.bbox_path), label_paths)
+    ]
+    if plan.source_decision_run_path is not None:
+        label_runs.append(
+            run_reference_for_arrays(root, plan.source_decision_run_path, label_paths)
+        )
+    extra: Dict[str, Any] = {"frame_supervision": str(plan.variant)}
+    if plan.source_decision_digest is not None:
+        extra["frame_decision_digest"] = str(plan.source_decision_digest)
+    return build_source_record(
+        source_index=int(spec.ordinal),
+        dataset_id=str(spec.dataset_id),
+        store_path=os.path.abspath(str(spec.source_zarr)),
+        label_runs=label_runs,
+        image_runs=[run_reference(root["raw_video"], "raw_video")],
+        labels=labels,
+        images=images,
+        images_selected_rows=SOURCE_DIGEST_IMAGE_ROWS,
+        reads=reads,
+        extra=extra,
     )
 
 
@@ -2221,6 +2440,7 @@ def _export_merged(
 
     frame_offset = 0
     instance_offset = 0
+    source_digest_records: List[Dict[str, Any]] = []
     try:
         for spec in source_specs:
             if copy_progress is not None and copy_task_id is not None:
@@ -2234,24 +2454,34 @@ def _export_merged(
                 )
             if spec.image_geometry is None:
                 raise RuntimeError(f"{spec.source_zarr}: missing source image geometry.")
-            bbox_all = np.asarray(root[spec.bbox_path][:], dtype=np.float32)
-            source_image_axis = int(
-                root[
-                    "raw_video/images_ds"
-                    if spec.has_gray
-                    else "raw_video/images_ds_rgb"
-                ].shape[0]
+            # What is read from this source, as it is read; recorded once the
+            # source is copied (source_run_digests). Planning began the log.
+            reads = spec.source_reads
+            if reads is None:
+                raise RuntimeError(f"{spec.source_zarr}: missing source read log.")
+            bbox_stored = np.asarray(root[spec.bbox_path][:])
+            reads.note_array(spec.bbox_path, bbox_stored)
+            bbox_all = np.asarray(bbox_stored, dtype=np.float32)
+            source_image_axis_path = (
+                "raw_video/images_ds" if spec.has_gray else "raw_video/images_ds_rgb"
             )
+            source_image_axis = int(root[source_image_axis_path].shape[0])
             current_plan = build_detection_frame_supervision_plan(
                 root,
                 bbox_path=spec.bbox_path,
                 frame_indices_path=spec.frame_indices_path,
                 n_frames=source_image_axis,
+                reads=reads,
             )
             if not _supervision_plans_equal(plan, current_plan):
                 raise ValueError(
                     f"{spec.source_zarr}: detection review changed after export planning; "
                     "restart from a stable completed review."
+                )
+            if current_plan.variant != FRAME_SUPERVISION_POSITIVE_ONLY:
+                # Every source frame is exported, so the frame count decides the set.
+                reads.note_attribute(
+                    source_image_axis_path, NODE_ROW_COUNT, True, source_image_axis
                 )
             local_instance_total = int(bbox_all.shape[0])
             source_rows = plan.source_instance_row_indices
@@ -2267,6 +2497,7 @@ def _export_merged(
                 bbox_path=spec.bbox_path,
                 frame_indices_path=spec.frame_indices_path,
                 total_rows=local_instance_total,
+                reads=reads,
             )
             source_refined_row_ids = source_refined_row_ids[source_rows]
             source_detect_row_index = source_detect_row_index[source_rows]
@@ -2288,9 +2519,9 @@ def _export_merged(
             supervised_source_frames = plan.source_frame_indices
 
             if spec.detection_source_path:
-                detection_source_all = np.asarray(
-                    root[spec.detection_source_path][:], dtype=np.int8
-                )
+                detection_source_stored = np.asarray(root[spec.detection_source_path][:])
+                reads.note_array(spec.detection_source_path, detection_source_stored)
+                detection_source_all = np.asarray(detection_source_stored, dtype=np.int8)
                 if detection_source_all.shape[0] != local_instance_total:
                     raise ValueError(
                         f"{spec.source_zarr}: detection_source length mismatch "
@@ -2305,6 +2536,7 @@ def _export_merged(
                 source_group,
                 expected_len=local_instance_total,
                 source_zarr=spec.source_zarr,
+                reads=reads,
             )[source_rows]
             (
                 source_kind_labels,
@@ -2319,8 +2551,12 @@ def _export_merged(
                 source_group=source_group,
                 detection_source=detection_source,
                 row_count=local_instance_count,
+                reads=reads,
             )
 
+            # The frames as the copy reads them, in the order of
+            # supervised_source_frames (recorded in source_index/source_frame_idx).
+            images_hasher = SourceRowsHasher("images")
             if need_gray and gray_dest is not None:
                 src_gray = root["raw_video/images_ds"]
                 frame_limit = int(src_gray.shape[0])
@@ -2332,6 +2568,12 @@ def _export_merged(
                             f"{spec.source_zarr}: frame_indices out of bounds for images_ds "
                             f"(min={min_idx}, max={max_idx}, frame_count={frame_limit})."
                         )
+                images_hasher.begin(
+                    "raw_video/images_ds",
+                    src_gray.dtype,
+                    (int(supervised_source_frames.shape[0]), *src_gray.shape[1:]),
+                    rows="selected",
+                )
                 _copy_indexed_frames(
                     src_gray,
                     supervised_source_frames,
@@ -2339,7 +2581,9 @@ def _export_merged(
                     frame_offset,
                     batch_size=copy_batch_size,
                     on_copied=_advance_copy,
+                    on_source_block=images_hasher.update,
                 )
+                images_hasher.end()
 
             if need_rgb and rgb_dest is not None:
                 src_rgb = root["raw_video/images_ds_rgb"]
@@ -2352,6 +2596,12 @@ def _export_merged(
                             f"{spec.source_zarr}: frame_indices out of bounds for images_ds_rgb "
                             f"(min={min_idx}, max={max_idx}, frame_count={frame_limit})."
                         )
+                images_hasher.begin(
+                    "raw_video/images_ds_rgb",
+                    src_rgb.dtype,
+                    (int(supervised_source_frames.shape[0]), *src_rgb.shape[1:]),
+                    rows="selected",
+                )
                 _copy_indexed_frames(
                     src_rgb,
                     supervised_source_frames,
@@ -2359,7 +2609,9 @@ def _export_merged(
                     frame_offset,
                     batch_size=copy_batch_size,
                     on_copied=_advance_copy,
+                    on_source_block=images_hasher.update,
                 )
+                images_hasher.end()
 
             instance_slice = slice(
                 instance_offset, instance_offset + local_instance_count
@@ -2416,6 +2668,15 @@ def _export_merged(
                     f"{spec.source_zarr}: detection review changed while images were "
                     "being copied; the partial destination is not publishable."
                 )
+            source_digest_records.append(
+                _source_run_digest_record(
+                    root,
+                    spec,
+                    current_plan,
+                    reads=reads,
+                    images=images_hasher,
+                )
+            )
 
             frame_offset += local_frame_count
             instance_offset += local_instance_count
@@ -2682,6 +2943,11 @@ def _export_merged(
             "seed": int(seed),
             "strategy": "global_random",
         },
+        # What was read from each source, digested as it was read; no contract
+        # version bump (fisheye.shared.training_export_source_digest).
+        SOURCE_RUN_DIGESTS_KEY: build_source_run_digests(
+            source_digest_records, export_tool=SOURCE_DIGEST_EXPORT_TOOL
+        ),
     }
     out_root.attrs.update(
         {
