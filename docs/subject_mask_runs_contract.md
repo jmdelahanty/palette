@@ -67,11 +67,37 @@ Operational note:
 - curated/training-oriented backfills should preserve `subject_v1_lr` whenever
   the source stage provides anatomical left/right eye semantics
 
+Adult Danionella schema (added 2026-12-24; design:
+`docs/design/2026-12-24-mask-schema-eyes-rostral-caudal/README.md`):
+
+- `label_schema_id = "subject_v1_eyes_rostral_caudal"`, schema version 1
+- `mask_labels = ["subject_body", "eyes_both", "swim_bladder_rostral",
+  "swim_bladder_caudal"]`
+
+This is a distinct schema, not an extension of the two above:
+
+- `eyes_both` holds both eyes in one channel, with no left/right identity. It
+  is the eye component of this schema. It is deliberately not named
+  `eyes_union`: under the v1 schemas `eyes_union` is raw/model output that
+  refinement splits into `eye_left` / `eye_right`, and that name keeps that
+  meaning and its existing QC policy.
+- `swim_bladder_rostral` and `swim_bladder_caudal` are the two chambers of the
+  adult swim bladder. The schema has no single `swim_bladder` component, and a
+  request for `swim_bladder` on a run of this schema is refused, never mapped to
+  a chamber.
+- The three named schemas are registered in
+  `fisheye.shared.zarr.subject_mask_schema.SUBJECT_MASK_COMPONENT_SCHEMAS`.
+- Writers of this schema today: none in production. The U-Net trainer,
+  U-Net inference and the legacy backfill/merge tools know only the two v1
+  schemas. The training export and the smart finalizer refuse a source run of
+  this schema.
+
 Readers must never infer channel meaning from channel index alone.
 
 ### Component requiredness and completeness
 
-The named `subject_v1_union` and `subject_v1_lr` component schemas currently
+The named `subject_v1_union`, `subject_v1_lr` and
+`subject_v1_eyes_rostral_caudal` component schemas currently
 declare every listed component required. Requiredness is part of the named mask
 schema; validators must not assign it from component-name heuristics. A future
 schema that permits optional components must use a distinct schema identity or

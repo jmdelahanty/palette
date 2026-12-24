@@ -18,9 +18,18 @@ from fisheye.shared.refined_subject_mask_mutation import (
     resolve_mutable_refined_subject_mask_run,
 )
 from fisheye.shared.subject_mask_chunks import refined_subject_mask_metric_row_chunk
+from fisheye.shared.zarr.subject_mask_schema import (
+    REFINED_SUBJECT_MASK_COMPONENT_SCHEMAS,
+    SUBJECT_V1_LR_COMPONENT_SCHEMA,
+)
 from fisheye.shared.zarr_io import open_zarr_root
 
+# Required components of a run that does not declare a named refined component
+# schema other than subject_v1_lr (see _resolve_required_components).
 REQUIRED_COMPONENTS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
+REQUIRED_COMPONENTS_BASIS_SCHEMA = "named_refined_component_schema"
+REQUIRED_COMPONENTS_BASIS_DEFAULT = "fixed_subject_v1_lr_default"
+REQUIRED_COMPONENTS_BASIS_CALLER = "caller_override"
 REQUIRED_RUN_ARRAYS = (
     "frame_indices",
     "source_crop_row_ids",
@@ -386,6 +395,46 @@ def _ensure_array(
     return group.create_array(name, shape=shape, dtype=dtype, chunks=chunks, fill_value=fill_value, overwrite=True)
 
 
+def _resolve_required_components(
+    run: zarr.Group,
+    labels: Sequence[str],
+    *,
+    run_path: str,
+    issues: list[ContractIssue],
+) -> tuple[tuple[str, ...], str]:
+    """Required components for this run, and where they came from.
+
+    A run that declares ``subject_v1_lr``, a partial/custom id, or no id keeps
+    the fixed ``REQUIRED_COMPONENTS`` exactly as before. A run that declares
+    another named refined schema is held to that schema's required labels, and
+    its ``mask_labels`` must be exactly the schema's labels.
+    """
+
+    declared = str(run.attrs.get("label_schema_id") or "").strip()
+    schema = next(
+        (
+            candidate
+            for candidate in REFINED_SUBJECT_MASK_COMPONENT_SCHEMAS
+            if candidate.schema_id == declared
+        ),
+        None,
+    )
+    if schema is None or schema.schema_id == SUBJECT_V1_LR_COMPONENT_SCHEMA.schema_id:
+        return tuple(REQUIRED_COMPONENTS), REQUIRED_COMPONENTS_BASIS_DEFAULT
+    if labels and tuple(labels) != schema.labels:
+        _add_issue(
+            issues,
+            severity="error",
+            code="label_schema_mismatch",
+            path=f"{run_path}.attrs['mask_labels']",
+            message=(
+                f"mask_labels {list(labels)!r} are not the labels of label_schema_id "
+                f"{schema.schema_id!r}: {list(schema.labels)!r}."
+            ),
+        )
+    return tuple(schema.required_labels), REQUIRED_COMPONENTS_BASIS_SCHEMA
+
+
 def _backfill_available_channels(run: zarr.Group, labels: Sequence[str], summary: dict[str, object]) -> bool:
     if "available_channels" in run:
         return False
@@ -627,8 +676,14 @@ def validate_refined_subject_mask_contract(
     zarr_path: Path | str,
     *,
     run_name: str = "latest",
-    required_components: Sequence[str] = REQUIRED_COMPONENTS,
+    required_components: Optional[Sequence[str]] = None,
 ) -> dict[str, object]:
+    """Validate one refined subject-mask run.
+
+    ``required_components=None`` (the default) takes the required components
+    from the run's declared schema; see ``_resolve_required_components``.
+    """
+
     root = open_zarr_root(zarr_path, mode="r")
     issues: list[ContractIssue] = []
     try:
@@ -645,6 +700,13 @@ def validate_refined_subject_mask_contract(
 
     run_path = f"refined_subject_masks_runs/{resolved_run}"
     labels = _normalize_labels(run.attrs.get("mask_labels"))
+    if required_components is None:
+        required_components, required_basis = _resolve_required_components(
+            run, labels, run_path=run_path, issues=issues
+        )
+    else:
+        required_components = tuple(str(name) for name in required_components)
+        required_basis = REQUIRED_COMPONENTS_BASIS_CALLER
     mask_store = None
     for attr in REQUIRED_RUN_ATTRS:
         if attr not in run.attrs:
@@ -942,7 +1004,12 @@ def validate_refined_subject_mask_contract(
                             message=f"{arr_name} shape {shape} != {(total_rows,)}.",
                         )
 
-    return _summary(zarr_path, run_name, resolved_run, labels, available_components, issues)
+    summary = _summary(zarr_path, run_name, resolved_run, labels, available_components, issues)
+    label_schema_id = run.attrs.get("label_schema_id")
+    summary["label_schema_id"] = None if label_schema_id is None else str(label_schema_id)
+    summary["required_components"] = list(required_components)
+    summary["required_components_basis"] = required_basis
+    return summary
 
 
 def _summary(

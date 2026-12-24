@@ -90,6 +90,10 @@ from ..shared.zarr_run_completion import (
 )
 from ..shared.system_metadata import get_environment_info, get_git_info
 from ..shared.zarr_io import open_zarr_root
+from ..shared.zarr.subject_mask_schema import (
+    SUBJECT_V1_EYES_ROSTRAL_CAUDAL_COMPONENT_SCHEMA,
+    refined_subject_mask_component_schema_for_labels,
+)
 
 try:
     cv2_threads = max(1, int(os.environ.get("OMP_NUM_THREADS", "2")))
@@ -111,10 +115,26 @@ COMPONENT_ALIASES = {
     "swimbladder": "swim_bladder",
     "swim_bladder": "swim_bladder",
     "swim-bladder": "swim_bladder",
+    # The two chambers of subject_v1_eyes_rostral_caudal. Bare ``swim_bladder``
+    # stays the single v1 component and never resolves to a chamber.
+    "swim_bladder_rostral": "swim_bladder_rostral",
+    "swim-bladder-rostral": "swim_bladder_rostral",
+    "rostral_swim_bladder": "swim_bladder_rostral",
+    "rostral-swim-bladder": "swim_bladder_rostral",
+    "swim_bladder_caudal": "swim_bladder_caudal",
+    "swim-bladder-caudal": "swim_bladder_caudal",
+    "caudal_swim_bladder": "swim_bladder_caudal",
+    "caudal-swim-bladder": "swim_bladder_caudal",
     "eye": "eyes_union",
     "eyes": "eyes_union",
     "eyes_union": "eyes_union",
     "eye-union": "eyes_union",
+    # Both eyes in one channel (subject_v1_eyes_rostral_caudal). ``eye``/``eyes``
+    # keep meaning the v1 ``eyes_union``.
+    "eyes_both": "eyes_both",
+    "eyes-both": "eyes_both",
+    "both_eyes": "eyes_both",
+    "both-eyes": "eyes_both",
     "eye_left": "eye_left",
     "left_eye": "eye_left",
     "left-eye": "eye_left",
@@ -125,6 +145,9 @@ COMPONENT_ALIASES = {
 COMPONENT_COLORS: dict[str, tuple[int, int, int]] = {
     "subject_body": (0, 220, 0),
     "swim_bladder": (255, 220, 0),
+    "swim_bladder_rostral": (255, 160, 0),
+    "swim_bladder_caudal": (0, 140, 255),
+    "eyes_both": (200, 0, 255),
     "eyes_union": (255, 0, 255),
     "eye_left": (0, 255, 255),
     "eye_right": (255, 128, 255),
@@ -638,8 +661,9 @@ def _default_refined_run_name() -> str:
 
 def _infer_refined_label_schema_id(component_names: Sequence[str]) -> str:
     labels = tuple(component_names)
-    if labels == ("subject_body", "eye_left", "eye_right", "swim_bladder"):
-        return "subject_v1_lr"
+    full_schema = refined_subject_mask_component_schema_for_labels(labels)
+    if full_schema is not None:
+        return full_schema.schema_id
     if labels == ("subject_body",):
         return "refined_subject_v1_body"
     if labels == ("swim_bladder",):
@@ -647,6 +671,32 @@ def _infer_refined_label_schema_id(component_names: Sequence[str]) -> str:
     if labels == ("subject_body", "swim_bladder"):
         return "refined_subject_v1_body_swim"
     return "refined_subject_v1_custom"
+
+
+def _reject_components_absent_from_rostral_caudal_source(
+    source: SourceSubjectMaskRun,
+    component_names: Sequence[str],
+) -> None:
+    """Refuse a component a ``subject_v1_eyes_rostral_caudal`` source does not have.
+
+    For other sources an absent component seeds an empty editable channel, as
+    before. Here that would turn a request for the v1 ``swim_bladder`` (or
+    ``eyes_union``, or a left/right eye) into an empty channel beside the real
+    chambers and eyes.
+    """
+
+    schema = SUBJECT_V1_EYES_ROSTRAL_CAUDAL_COMPONENT_SCHEMA
+    declared = str(source.group.attrs.get("label_schema_id") or "").strip()
+    if declared != schema.schema_id and tuple(source.mask_labels) != schema.labels:
+        return
+    missing = [name for name in component_names if name not in source.mask_labels]
+    if missing:
+        raise ValueError(
+            f"Component(s) {missing!r} are not in subject_mask_runs/{source.run_name} "
+            f"(schema {schema.schema_id!r} has {', '.join(source.mask_labels)}). "
+            "The single v1 'swim_bladder', 'eyes_union' and the left/right eyes are "
+            "not components of this schema."
+        )
 
 
 def _review_payload(
@@ -2319,6 +2369,7 @@ def _open_or_create_refined_subject_run(
         )
 
     component_names = tuple(components)
+    _reject_components_absent_from_rostral_caudal_source(source, component_names)
     component_seeds = _build_single_source_component_seeds(source, component_names)
     seed_validity = editable_run_seed_validity(
         source.group,
