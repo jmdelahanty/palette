@@ -140,7 +140,7 @@ Every intake fact of an external recording is stored with one of three origins. 
 
 The recording does not carry a session id, and Palette's identity needs one: `recording_id` is a hash of the session id and the camera id (`shared/source_recording_identity.py:136-149`, profile `palette.source_recording_identity.v2`).
 
-Proposal: Palette mints the session id from the recording's own bytes, so importing the same recording twice gives the same identity and a different recording never collides.
+Decided 2026-12-24: Palette mints the session id from the recording's own bytes, one camera at a time, so importing the same recording twice gives the same identity and a different recording never collides.
 
 - Session id = a hash over (camera serial, that camera's frame-table checksum), under a new named mapping profile. Each camera is minted on its own.
 - Recording id = the existing mapping from (session id, camera id), unchanged.
@@ -150,14 +150,14 @@ Proposal: Palette mints the session id from the recording's own bytes, so import
 
 The frame table is a good anchor: it is small, and its nanosecond camera timestamps make two recordings' tables differ. The video's checksum is still measured and bound in the receipt.
 
-Why per camera: `recording_id` is the only key the registry has. If the session id were a hash of the whole folder, importing some cameras now and the rest later would give the same video a second `recording_id`, and nothing would catch it. The cost is that two cameras recorded together do not share a session id, as they do on the sealed route; the delivery field carries that link instead (open question 1).
+Why per camera: `recording_id` is the only key the registry has. If the session id were a hash of the whole folder, importing some cameras now and the rest later would give the same video a second `recording_id`, and nothing would catch it. The cost is that two cameras recorded together do not share a session id, as they do on the sealed route; the delivery field carries that link instead.
 
 The external recording therefore has identity v2 like any other. It is not a "legacy" store, and the existing refusal "legacy intake is forbidden" (`utils/import_recording_analysis.py:415, 473`) keeps its meaning.
 
 ### 5. Frame clock and continuity
 
 - **Camera timestamps** are published as the camera clock with `producer_passthrough_epoch_not_established`, the status Palette already uses when it cannot show the epoch (`shared/acquisition_frame_clock.py:677-685`). The PTP offsets are kept as evidence. They show the camera was locked to some master; they do not show which time scale that master kept.
-- **`timestamp_sys`** must not be published under the wall-clock statement. Recommended for the first version: publish the system timestamps as not valid for this class, and keep the source file and its checksum so nothing is lost. This needs no change to the persisted clock grammar. Publishing them with a correct "time since start-up" meaning is the better end state, and needs a versioned change to the clock record (open question 3).
+- **`timestamp_sys`** must not be published under the wall-clock statement. Decided 2026-12-24 for the first version: publish the system timestamps as not valid for this class, and keep the source file and its checksum so nothing is lost. This needs no change to the persisted clock grammar. Publishing them with a correct "time since start-up" meaning is a possible later step, and needs a versioned change to the clock record.
 - **Continuity** is measured, not assumed:
   - the frame table must have exactly as many rows as the video has frames (the existing rule);
   - `frame_id` must be contiguous (the existing rule), which shows the encoder queue refused no frame;
@@ -190,7 +190,7 @@ Rules:
 - It is written once, by the intake module, into the store's root, the import receipt and the registry row.
 - It cannot be changed. A recording admitted as external can never become sealed, whatever is declared about it later. The registry refuses the change; the receipt binds the value.
 - Every product derived from the recording, every export and every catalogue row carries it.
-- The registry marks and does not refuse: discovery returns external recordings with the class on every row and no default filter. Refusal belongs where a set is built for analysis or training (cohort release, analytics export, training-set and catalogue builders): a mixed set is refused by default, and a named option admits it and is recorded in the output's manifest (open question 5).
+- The registry marks and does not refuse: discovery returns external recordings with the class on every row and no default filter. Refusal belongs where a set is built for analysis or training (cohort release, analytics export, training-set and catalogue builders): a mixed set is refused by default, and a named option admits it and is recorded in the output's manifest (decided 2026-12-24, "for now").
 - Existing recordings are not relabelled. A row with no class is exactly that: admitted before the label existed. Labelling history would be a backfill and needs its own approval.
 
 ### 8. The registry
@@ -275,11 +275,11 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 
 ## Open questions
 
-1. **Session identity for several cameras.** The proposal mints each camera on its own and groups cameras by a delivery field, so a later import of the remaining cameras cannot give a video a second identity. The other choice is one session id for the folder as delivered, which keeps "cameras recorded together share a session" and needs the already-registered refusal to be safe. Which?
+1. **Settled 2026-12-24:** identity is minted per camera; cameras delivered together are linked by a delivery field (section 4).
 2. **Settled 2026-12-24:** the video is moved into the store (section 9). Referencing in place is future work.
-3. **`timestamp_sys`.** Publish as not valid now (no grammar change), or version the clock record so it can state "time since start-up"?
+3. **Settled 2026-12-24:** `timestamp_sys` is published as not valid for this class; the source file is kept (section 5).
 4. **Which recordings.** Is there a list of the other-Orange recordings people want run, or does each one get asked for as it comes?
-5. **Pooling.** The proposal: the registry marks, and set builders refuse a mixed set unless a named option admits it. Is default-refuse right, or should they only show the class?
+5. **Settled 2026-12-24, for now:** the registry marks, and set builders refuse a mixed set unless a named option admits it (section 7).
 6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
 
 ## Decision log
@@ -289,3 +289,4 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 - 2026-12-24, Jeremy: `rob_minimal` is the primary other version in use. Facts the recording lacks "can be set to missing for now". Asked for this document as a draft.
 - 2026-12-24, Jeremy: the registry API agent must know about this. Its review is section 8; it also changed the identity proposal to one mint per camera and the pooling proposal to "registry marks, set builders refuse". These are proposals, not decisions.
 - 2026-12-24, Jeremy: move the video into the store, do not copy it. Later he wants intake and the registry able to reference raw video in places outside the store; recorded as future work in section 9.
+- 2026-12-24, Jeremy: agreed to all three remaining proposals. Identity is minted per camera. Their system-clock column is left out of the published clock (marked not valid, source file kept). Tools that build a set stop on a mix of sealed and external recordings unless told to allow it, "for now".
