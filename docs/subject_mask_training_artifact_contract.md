@@ -517,7 +517,8 @@ rule promptable-model registration uses for held-out recordings; other
 layouts are refused), `train_recordings`, `val_recordings`,
 `test_recordings`, and per source `source_recordings` and `source_splits`.
 The export refuses a named recording that no source belongs to, a recording
-named for both test and val, and a split that leaves nothing in train.
+named for both test and val, a split that leaves nothing in train, and a
+split with no test recording.
 Cameras recorded as separate recordings are separate units: holding out a
 fish seen by four cameras means naming all four.
 
@@ -537,22 +538,30 @@ what it read from each source so a model trained from it can be promoted:
   (`palette.training_export_selection_receipt.v2`, the same selections), with
   `training_export.selection_receipt = {path, schema, sha256}`. Being inside
   the export, the receipt is covered by the export's tree digest.
-- The digests are taken before the copy and again after it; a difference
-  refuses the export, which is left without completion markers or receipt.
+- The first digests are taken before anything that decides supervision is
+  read (only run names, `masks_roi` shapes, crop-run names and dataset ids
+  are read first), and again after the copy; a difference refuses the
+  export, which is left without completion markers or receipt.
 - It needs `refined_subject_masks_runs` sources with every available
   component approved, an explicit `--subject-label-schema`, one source per
-  dataset, and source runs whose `source_crop_row_ids` are `0..N-1` with
-  frame indices equal to the crop run's (the export pairs mask row `i` with
-  crop row `i`).
+  dataset, source runs whose `source_crop_row_ids` are `0..N-1` with frame
+  indices equal to the crop run's (the export pairs mask row `i` with crop row
+  `i`), and no `--crop-run` other than each run's own `source_crop_run`.
 - The command's summary carries `export_tree_digest`
   (`palette.tree_sha256.path_size_content.v1` of the finished export): the
   digest a registration records for the merged input and the COCO
   conversion takes as its expected input digest.
 
 Promptable-model registration (`fisheye.registry.promptable_mask_models`)
-checks these records against the receipt and the export's rows, recomputes
-each source's selection on the store, and blocks promotion when a source
-changed since export.
+checks these records against the receipt (written by this export tool) and
+the export's rows, run, crop run, label schema, recorded approvals and
+splits; recomputes each source's selection at its registered path; compares
+the export's images, masks and target validity with each source row by row;
+and blocks promotion when any of that fails or a source is no longer
+registered at the same path. A promotable model must also declare the COCO
+conversion it was trained from (below) as a `training_data_export` input
+naming the merged export by tree digest. The full list is in the design note
+`docs/design/2026-12-23-sam3-retrain-export/README.md`.
 
 Without these options the export is unchanged, byte for byte apart from
 timestamps and run provenance
@@ -589,7 +598,12 @@ record, per-source selection digests and receipt reference, the rules above,
 per-split image/annotation counts, per-label counts (`rows`,
 `target_valid`, `supervised`, `annotated`, `supervised_empty`,
 `valid_but_category_unsupervised`), the producing commit, and the tree digest
-of `OUT/coco`. `verify_subject_mask_coco_conversion(OUT)` re-hashes it.
+of `OUT/coco`. `verify_subject_mask_coco_conversion(OUT)` re-hashes it. The
+same export converted by the same code gives the same `OUT/coco` digest; the
+manifest file itself carries a timestamp and is outside that digest. An
+export containing a symlink is refused (`inventory_tree` refuses symlinked
+files and folders). The partial-label loader is mandatory: SAM 3's stock COCO
+loader trains every category missing from an image as absent.
 
 ## Source Projection Rules
 
