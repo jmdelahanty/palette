@@ -16,6 +16,10 @@ import numpy as np
 import zarr
 
 from ...analysis import detect_bouts_multi_level as bout_writer
+from ...analysis.megabouts_bout_segmentation import (
+    MEGABOUTS_TRAJECTORY_METHOD,
+    megabouts_stored_run_errors,
+)
 from ...analysis.swim_bout_frame_axis import (
     FRAME_AXIS_CONTRACT_SCHEMA_ID,
     canonical_frame_axis_sha256,
@@ -174,6 +178,14 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
     if str(attrs.get("row_axis")) != "swim_bout_rows":
         errors.append("invalid row_axis")
     errors.extend(validate_swim_bout_array_manifest(group))
+    # A Megabouts run must name a registered recipe and store exactly its
+    # record; runs of the speed methods are validated as before.
+    megabouts_recipe_id = None
+    if MEGABOUTS_TRAJECTORY_METHOD in (attrs.get("method"), attrs.get("detection_method")):
+        errors.extend(megabouts_stored_run_errors(group))
+        identity = attrs.get("bout_segmentation_recipe")
+        if isinstance(identity, dict):
+            megabouts_recipe_id = identity.get("recipe_id")
     if not isinstance(attrs.get("parameters"), dict):
         errors.append("missing parameters")
     if not isinstance(attrs.get("source_refs"), dict):
@@ -257,7 +269,7 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
         except Exception as exc:
             errors.append(f"frame-axis validation failed: {type(exc).__name__}: {exc}")
 
-    return {
+    result = {
         "valid": not errors,
         "errors": errors,
         "schema_version": attrs.get("schema_version"),
@@ -268,6 +280,10 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
         "default_detector_finite_count": default_detector_finite_count,
         "resolved_axis_count": axis_count,
     }
+    if megabouts_recipe_id is not None:
+        # Only on Megabouts runs, so the stored result of a speed run is unchanged.
+        result["bout_segmentation_recipe_id"] = megabouts_recipe_id
+    return result
 
 
 def publish_swim_bout_run(

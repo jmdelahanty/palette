@@ -20,6 +20,7 @@ not tracked.  Outputs are sample indices into that grid.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import sys
@@ -28,6 +29,7 @@ from typing import Any, Mapping, Optional
 import numpy as np
 
 from fisheye.analysis.bout_segmentation_recipes import (
+    REGISTERED_BOUT_SEGMENTATION_RECIPES,
     MegaboutsTrajectoryBoutRecipe,
     bout_segmentation_recipe_identity,
 )
@@ -522,6 +524,111 @@ def write_megabouts_arrays(run_group: Any, segments: MegaboutsTrackSegments) -> 
     )
 
 
+_SEGMENT_ARRAYS = (
+    "bout_id",
+    "onset_frame",
+    "peak_frame",
+    "offset_frame",
+    "peak_kinematic_activity",
+    "touches_no_tracking",
+    "touches_untracked_input",
+)
+
+
+def megabouts_stored_run_errors(run_group: Any) -> list[str]:
+    """What is wrong with a stored ``megabouts_trajectory`` swim-bout run.
+
+    Checks what the array manifest cannot: that the run names a registered
+    Megabouts trajectory recipe and stores exactly that recipe's record and
+    digest, that it says where Megabouts came from, and that its segment
+    arrays agree with each other and with the bout table of every speed
+    level.  Returns an empty list for a sound run.
+    """
+
+    errors: list[str] = []
+    attrs = json.loads(json.dumps(dict(run_group.attrs)))
+    for name in ("method", "detection_method"):
+        if attrs.get(name) != MEGABOUTS_TRAJECTORY_METHOD:
+            errors.append(f"{name} is not {MEGABOUTS_TRAJECTORY_METHOD!r}")
+
+    identity = attrs.get("bout_segmentation_recipe")
+    parameters = attrs.get("parameters") if isinstance(attrs.get("parameters"), dict) else {}
+    if not isinstance(identity, dict):
+        errors.append("missing bout_segmentation_recipe")
+    else:
+        recipe = REGISTERED_BOUT_SEGMENTATION_RECIPES.get(identity.get("recipe_id"))
+        if not isinstance(recipe, MegaboutsTrajectoryBoutRecipe):
+            errors.append(
+                "bout_segmentation_recipe does not name a registered Megabouts "
+                f"trajectory recipe: {identity.get('recipe_id')!r}"
+            )
+        elif identity != json.loads(json.dumps(bout_segmentation_recipe_identity(recipe))):
+            errors.append(
+                f"stored record or digest of recipe {recipe.recipe_id!r} differs "
+                "from the registered recipe"
+            )
+        for stored, key in (
+            ("bout_segmentation_recipe_id", "recipe_id"),
+            ("bout_segmentation_recipe_sha256", "recipe_sha256"),
+        ):
+            if parameters.get(stored) != identity.get(key):
+                errors.append(f"parameters.{stored} disagrees with bout_segmentation_recipe")
+
+    execution = attrs.get("megabouts_execution")
+    if not isinstance(execution, dict) or not execution.get("megabouts_package_version"):
+        errors.append("missing megabouts_execution.megabouts_package_version")
+    source = attrs.get("megabouts_trajectory_source")
+    if not isinstance(source, dict) or source.get("heading_source") not in MEGABOUTS_HEADING_SOURCES:
+        errors.append("missing or unknown megabouts_trajectory_source.heading_source")
+
+    def _array(path: str) -> Optional[np.ndarray]:
+        try:
+            node = run_group[path]
+        except KeyError:
+            node = None
+        if node is None or not hasattr(node, "shape") or len(node.shape) != 1:
+            errors.append(f"missing or not one-dimensional: {path}")
+            return None
+        return np.asarray(node[:])
+
+    _array("signals/megabouts_kinematic_activity")
+    segments = {name: _array(f"{MEGABOUTS_SEGMENT_GROUP}/{name}") for name in _SEGMENT_ARRAYS}
+    table = {
+        name: _array(f"tables/bouts/{name}")
+        for name in ("signal_id", "bout_id", "start_frame", "end_frame")
+    }
+    if any(value is None for value in (*segments.values(), *table.values())):
+        return errors
+
+    n = int(segments["bout_id"].shape[0])
+    if any(int(value.shape[0]) != n for value in segments.values()):
+        errors.append("megabouts_segments arrays differ in length")
+        return errors
+    if not np.array_equal(segments["bout_id"], np.arange(1, n + 1)):
+        errors.append("megabouts_segments/bout_id is not 1..n")
+    onset, peak, offset = (segments[name] for name in ("onset_frame", "peak_frame", "offset_frame"))
+    if not ((onset <= peak) & (peak <= offset)).all():
+        errors.append("a Megabouts activity peak lies outside its segment")
+    summary = attrs.get("megabouts_segmentation_summary")
+    if not isinstance(summary, dict) or summary.get("n_segments_written") != n:
+        errors.append("megabouts_segmentation_summary.n_segments_written disagrees with the arrays")
+
+    signal_ids = np.unique(table["signal_id"])
+    if signal_ids.size == 0 and n:
+        errors.append("tables/bouts is empty but megabouts_segments is not")
+    for signal_id in signal_ids.tolist():
+        rows = table["signal_id"] == signal_id
+        if int(rows.sum()) != n or not np.array_equal(table["bout_id"][rows], segments["bout_id"]):
+            errors.append(f"tables/bouts signal {signal_id} does not hold the Megabouts segments")
+            continue
+        start, end = table["start_frame"][rows], table["end_frame"][rows]
+        if not ((onset <= start) & (start <= end) & (end <= offset)).all():
+            errors.append(
+                f"tables/bouts signal {signal_id} has an interval outside its Megabouts segment"
+            )
+    return errors
+
+
 __all__ = [
     "DEFAULT_MEGABOUTS_HEADING_SOURCE",
     "MEGABOUTS_HEADING_SOURCES",
@@ -532,6 +639,7 @@ __all__ = [
     "megabouts_active_detection_contract",
     "megabouts_run_attrs",
     "megabouts_source_record",
+    "megabouts_stored_run_errors",
     "segment_track",
     "write_megabouts_arrays",
     "MegaboutsTrajectorySegmentation",

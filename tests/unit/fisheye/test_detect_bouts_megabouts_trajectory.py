@@ -20,6 +20,7 @@ from fisheye.analysis.bout_segmentation_recipes import (
 )
 from fisheye.analysis.swim_bout_io import load_swim_bout_events, resolve_swim_bout_candidate
 from fisheye.analysis.swim_bout_schema import validate_swim_bout_array_manifest
+from fisheye.analysis_workflows.materializers import swim_bouts as materializer
 from fisheye.analysis.track_kinematics_io import (
     TRACK_KINEMATICS_PUBLICATION_PROFILE_SELECTOR_ACTIVATED_V1,
 )
@@ -39,6 +40,8 @@ def _real_runtime() -> megabouts_mod.MegaboutsSegmentationRuntime:
             checkout if (checkout / "megabouts").is_dir() else None
         )
     except RuntimeError as exc:
+        if os.environ.get("PALETTE_REQUIRE_MEGABOUTS") == "1":
+            raise
         pytest.skip(f"Megabouts is not importable here: {exc}")
 
 
@@ -132,6 +135,10 @@ def _archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **track_kwargs) ->
     root = zarr.open_group(str(zarr_path), mode="w")
     root.create_group("analysis")
     speeds, metadata = _swim_track(**track_kwargs)
+    # The frame axis a published run is validated against.
+    track = root.create_group(TRACK_PATH)
+    for name in ("frame_indices", "source_acquisition_frame_index"):
+        track.create_array(name, data=np.asarray(speeds["frames"], dtype=np.int64))
 
     def _load(_zarr_path, _run_name, track_id=0, **_kwargs):
         return {key: np.array(value) for key, value in speeds.items()}, dict(metadata)
@@ -345,3 +352,135 @@ def test_a_track_without_heading_is_refused_before_anything_is_written(
     with pytest.raises(ValueError, match="does not provide them"):
         _write(zarr_path, object())
     assert "analysis/swim_bout_runs" not in zarr.open_group(str(zarr_path), mode="r")
+
+
+def _materialize(zarr_path: Path, scratch: Path, runtime, recipe_id: str, **kwargs) -> dict:
+    writer_arguments = [
+        "--track-kinematics-run", "tk_1", "--track-id", "0",
+        "--method", "megabouts_trajectory", "--bout-segmentation-recipe-id", recipe_id,
+    ]
+    if runtime.source_repo is not None:
+        writer_arguments += ["--megabouts-repo", runtime.source_repo]
+    return materializer.materialize_swim_bouts(
+        zarr_path, scratch_root=scratch, run_name="megabouts_canary",
+        writer_arguments=writer_arguments, copy_backend="python", apply=True, **kwargs,
+    )
+
+
+def test_workflow_materializer_publishes_a_megabouts_run_beside_the_selected_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    lowered = MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_V1
+    zarr_path = _archive(tmp_path, monkeypatch, glide_scales=(1.0, 0.15, 1.0))
+    parent = zarr.open_group(str(zarr_path), mode="a")["analysis"].require_group("swim_bout_runs")
+    selectors = {"latest": "speed_bouts", "latest_complete": "speed_bouts"}
+    parent.attrs.update(selectors)
+
+    result = _materialize(
+        zarr_path, tmp_path / "scratch", runtime, lowered.recipe_id, promote=False
+    )
+
+    assert result["status"] == "complete"
+    validation = result["local_materialization"]["local_validation"]
+    assert validation["valid"] is True and validation["errors"] == []
+    assert validation["bout_segmentation_recipe_id"] == lowered.recipe_id
+    assert result["publish"]["selector_eligible"] is False
+    # Published complete, selector-ineligible, and the selected run is still selected.
+    published_parent = zarr.open_group(str(zarr_path), mode="r", use_consolidated=False)[
+        "analysis/swim_bout_runs"
+    ]
+    assert {name: published_parent.attrs[name] for name in selectors} == selectors
+    run = published_parent["megabouts_canary"]
+    assert run.attrs["palette_run_completion_status"] == "complete"
+    assert run.attrs["stage_selector_eligible"] is False
+    assert run.attrs["bout_segmentation_recipe"]["recipe_sha256"] == lowered.digest
+    assert run["megabouts_segments/bout_id"][:].tolist() == [1, 2, 3]
+    assert megabouts_mod.megabouts_stored_run_errors(run) == []
+    assert validate_swim_bout_array_manifest(run) == ()
+    assert not (tmp_path / "scratch").exists()
+
+
+def test_workflow_materializer_refuses_a_megabouts_run_whose_recipe_is_not_the_registered_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch)
+    real_main = mod.main
+
+    def _tampering_main(argv) -> int:
+        code = real_main(argv)
+        output = Path(argv[argv.index("--output-zarr-path") + 1])
+        run = zarr.open_group(str(output), mode="a")["analysis/swim_bout_runs/megabouts_canary"]
+        identity = json.loads(json.dumps(run.attrs["bout_segmentation_recipe"]))
+        identity["record"]["segmentation"]["peak_prominence"] = 0.05
+        run.attrs["bout_segmentation_recipe"] = identity
+        return code
+
+    monkeypatch.setattr(materializer.bout_writer, "main", _tampering_main)
+    with pytest.raises(RuntimeError, match="differs from the registered recipe"):
+        _materialize(zarr_path, tmp_path / "scratch", runtime, RECIPE.recipe_id, promote=False)
+    assert "analysis/swim_bout_runs" not in zarr.open_group(str(zarr_path), mode="r")
+
+
+def test_stored_megabouts_run_validator_names_each_defect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch)
+    _write(zarr_path, runtime)
+    run = zarr.open_group(str(zarr_path), mode="a")["analysis/swim_bout_runs/megabouts_bouts"]
+    assert megabouts_mod.megabouts_stored_run_errors(run) == []
+    sound = json.loads(json.dumps(dict(run.attrs)))
+
+    def _errors_with(**changes: object) -> str:
+        run.attrs.update(changes)
+        try:
+            return " | ".join(megabouts_mod.megabouts_stored_run_errors(run))
+        finally:
+            run.attrs.update({name: sound[name] for name in changes})
+
+    identity = sound["bout_segmentation_recipe"]
+    assert "does not name a registered Megabouts" in _errors_with(
+        bout_segmentation_recipe={**identity, "recipe_id": "megabouts_trajectory_segmentation.v9"}
+    )
+    assert "does not name a registered Megabouts" in _errors_with(
+        bout_segmentation_recipe={**identity, "recipe_id": SPEED_PEAK_EVENT_RECIPE_ID}
+    )
+    # The registered id with another recipe's digest, or with an edited record.
+    lowered = bout_segmentation_recipe_identity(MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_V1)
+    assert "differs from the registered recipe" in _errors_with(
+        bout_segmentation_recipe={**identity, "recipe_sha256": lowered["recipe_sha256"]}
+    )
+    assert "differs from the registered recipe" in _errors_with(
+        bout_segmentation_recipe={**identity, "record": lowered["record"]}
+    )
+    assert "parameters.bout_segmentation_recipe_id disagrees" in _errors_with(
+        parameters={**sound["parameters"], "bout_segmentation_recipe_id": lowered["recipe_id"]}
+    )
+    assert "megabouts_execution" in _errors_with(megabouts_execution={})
+    assert "heading_source" in _errors_with(
+        megabouts_trajectory_source={**sound["megabouts_trajectory_source"], "heading_source": "x"}
+    )
+    assert "method is not" in _errors_with(method="peak_event")
+    assert "n_segments_written disagrees" in _errors_with(
+        megabouts_segmentation_summary={**sound["megabouts_segmentation_summary"], "n_segments_written": 2}
+    )
+    assert megabouts_mod.megabouts_stored_run_errors(run) == []
+
+    # Arrays that no longer agree with the bout table.
+    onset = run["megabouts_segments/onset_frame"]
+    original = onset[:]
+    onset[:] = original + 5
+    assert "interval outside its Megabouts segment" in " | ".join(
+        megabouts_mod.megabouts_stored_run_errors(run)
+    )
+    onset[:] = original
+    peak = run["megabouts_segments/peak_frame"]
+    original = peak[:]
+    peak[:] = run["megabouts_segments/offset_frame"][:] + 1
+    assert "peak lies outside its segment" in " | ".join(
+        megabouts_mod.megabouts_stored_run_errors(run)
+    )
+    peak[:] = original
+    assert megabouts_mod.megabouts_stored_run_errors(run) == []
