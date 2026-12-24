@@ -217,7 +217,14 @@ Two more points for the rollout:
 
 ### 9. Storage
 
-The video is copied into the recording store, never moved and never linked: the source belongs to someone else, who may delete or change it. The sample is 794 GB. `/groups/johnson` had 46 TB free of 130 TB on 2026-12-24. Checksumming a file of this size also takes a while and should be measured on the first import, not estimated.
+Decided by Jeremy (2026-12-24): the video is moved into the recording store, not copied.
+
+- This is what the sealed route already does: it hard-links the delivered file into the store and then retires the delivery (`utils/organize_transfer_recordings.py:942-960`), copying only when a link is not possible. On one filesystem that costs no extra space and no second 794 GB.
+- The source is retired only after the import receipt is published and verified, so a failed import leaves the source where it was.
+- A linked file keeps its owner. Intake must check that the file in the store cannot be changed afterwards by whoever recorded it, and refuse or copy when it can.
+- Checksumming a file of this size takes a while and should be measured on the first import, not estimated.
+
+**Not in this design: referencing a video where it lies.** Jeremy wants intake and the registry to be able, later, to point at raw video on a rig or another store without bringing it into the recording store. That is possible but is its own design. Today the video is found by a path relative to the recording folder, the registry recognises a recording by its path under the store (`registry/db.py:635-640`), and more than a dozen tools resolve the video path on their own. Referencing in place needs one shared way to locate a video, a stored reference (where, how large, which checksum, when last verified), a check before each use, and a stated behavior when the file has gone, changed or cannot be reached from a cluster node. Nothing in this design should make that harder: the facts and the class are bound to the video's checksum, not to where it sits.
 
 ## What this does not promise
 
@@ -269,7 +276,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 ## Open questions
 
 1. **Session identity for several cameras.** The proposal mints each camera on its own and groups cameras by a delivery field, so a later import of the remaining cameras cannot give a video a second identity. The other choice is one session id for the folder as delivered, which keeps "cameras recorded together share a session" and needs the already-registered refusal to be safe. Which?
-2. **Copy or leave in place.** Copying is the proposal. It costs 794 GB for this one recording. Is that acceptable for recordings of this size, or should some stay where they are with only a checksum bound?
+2. **Settled 2026-12-24:** the video is moved into the store (section 9). Referencing in place is future work.
 3. **`timestamp_sys`.** Publish as not valid now (no grammar change), or version the clock record so it can state "time since start-up"?
 4. **Which recordings.** Is there a list of the other-Orange recordings people want run, or does each one get asked for as it comes?
 5. **Pooling.** The proposal: the registry marks, and set builders refuse a mixed set unless a named option admits it. Is default-refuse right, or should they only show the class?
@@ -281,3 +288,4 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 - 2026-12-23, Jeremy: shared store and registry, marked by class. Behavior-only is the right first scope.
 - 2026-12-24, Jeremy: `rob_minimal` is the primary other version in use. Facts the recording lacks "can be set to missing for now". Asked for this document as a draft.
 - 2026-12-24, Jeremy: the registry API agent must know about this. Its review is section 8; it also changed the identity proposal to one mint per camera and the pooling proposal to "registry marks, set builders refuse". These are proposals, not decisions.
+- 2026-12-24, Jeremy: move the video into the store, do not copy it. Later he wants intake and the registry able to reference raw video in places outside the store; recorded as future work in section 9.
