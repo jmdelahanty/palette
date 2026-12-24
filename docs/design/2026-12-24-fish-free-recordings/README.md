@@ -4,6 +4,7 @@
 - **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
 - **Last reviewed:** 2026-12-24.
 - **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md), [canonical subject fields](../2026-10-06-canonical-subject-fields/README.md), [recording identity](../2026-09-23-recording-identity/README.md). It shares its registry step and its set-builder refusal with the draft [intake of recordings made with other Orange versions](https://github.com/jmdelahanty/palette/pull/668) (`intake_class`).
+- **Reviews taken in:** the registry API agent (section 5, read against the live registry, schema 87, read-only), Orange (section 9, read from Orange production code `59f4ea15`), and the training-data agent as the consumer.
 - **Basis:** Palette `origin/main` @ `1ab00cfa3` (2026-12-24). The live intake deployment is pinned at `cf3d1b64`, which has the same subject-step code. No fish-free recording was run through intake for this document. File references are relative to `src/fisheye/` unless they say otherwise.
 - **Tracking:** problem-tree node `pal-bfi6`. The consumer's node is `pal-0vct`.
 
@@ -15,7 +16,7 @@ A detector learns what is not a fish from frames that hold no fish. The swim-bla
 
 This design makes "no fish in this recording" a fact that:
 
-1. comes from the rig's own sealed statement, never from a detector finding nothing;
+1. comes from a recorded statement by a person, sealed with the recording where there is one, and never from a detector finding nothing;
 2. is checked and written once, at intake;
 3. can be read from the recording's store without the registry, and is in the registry;
 4. cannot be mistaken for "subject information is missing";
@@ -28,7 +29,8 @@ It does not change what a fish-free recording must carry to pass intake. Every e
 - **Recording:** one camera stream, as everywhere in Palette. A session with four cameras is four recordings.
 - **Stated blank:** a camera entry `{"blank": true}` in Orange's start declaration v2. Its contract text: "this camera records no subject on purpose".
 - **Undeclared:** the declaration says nothing about the camera's subject. Orange's GUI button "Blank all" produces this, not a stated blank.
-- **Fish-free recording:** a recording whose camera carries a stated blank that intake has checked.
+- **Statement after the recording:** a named person's recorded statement, made later, that a recording holds no fish (section 10).
+- **Fish-free recording:** a recording whose camera carries a stated blank that intake has checked, or a recorded statement after the recording. The two are kept apart everywhere.
 
 ## What exists today
 
@@ -54,71 +56,101 @@ The empty-dish background capture is a different thing. Its `scene_declaration.d
 
 ## Design
 
-### 1. One authority
+### 1. Two sources, kept apart
 
-"No fish in this recording" has one source: the stated blank for the recording's camera in the sealed start declaration v2, after the existing cross-check against the sealed subject reference has passed.
+"No fish in this recording" can come from two places, and each gives its own value (section 2):
+
+- **Sealed with the recording:** the stated blank for the recording's camera in the sealed start declaration v2, after the existing cross-check against the sealed subject reference has passed. This is the normal way and the only one for recordings made from now on.
+- **Stated after the recording:** a named person's recorded statement about a recording whose sealed record says nothing about its subject. This exists for recordings already made without a stated blank (section 10).
 
 Not sources, in any combination:
 
 - the empty-dish background capture;
-- an undeclared camera, a v1 declaration, or "Blank all";
+- an undeclared camera, a v1 declaration, or "Blank all", by themselves;
 - a missing subject record;
-- a detector that found nothing, or a person's review of some frames.
+- a detector that found nothing, or a background-subtraction check. These can be cited as supporting evidence beside a person's statement. They are never the statement.
 
-The statement is a person's declaration, recorded with who made it and from what (an operator, a run spec, or a signed Orchard run plan). Palette checks that it is sealed, well formed and consistent. Palette does not check it against the pixels. Section 7 says what that leaves open.
+Both sources are a person's declaration, recorded with who made it and from what. Palette checks that the statement is well formed, bound to the recording and consistent with the sealed record. Palette does not check it against the pixels. Section 7 says what that leaves open.
 
 ### 2. The fact
 
-Intake writes one fact per recording, `subject_presence`, with one value in the first version:
+Intake writes one fact per recording, `subject_presence`. Two values are stored:
 
-- `declared_absent`: the recording's camera carries a checked stated blank.
+- `declared_absent`: the recording's camera carries a checked stated blank, sealed with the recording.
+- `declared_absent_after_recording`: a recorded statement after the recording (section 10).
 
-A recording without the fact is every other recording, and its subject information is read as it is today. The fact is not written with a second value such as "present": what is known about a present subject is already in the subject record and the registry's subject columns, and a second copy could disagree with them.
+A recording without the fact is every other recording, and its subject information is read as it is today. No value such as "present" is stored. What is known about a present subject is already in the subject record and the registry's subject columns; a second, frozen copy could go stale when a subject is corrected later. A plain three-way reading can be computed in the registry views without storing it (section 5).
+
+A fish-free recording has no subject count. The count is stored as missing, never as 0: no contract gives 0 a meaning, and the registry's integrity audit treats a count below 1 as an error (`registry/maintenance.py:8052-8090`).
 
 Beside the value, the fact names its evidence, so a training store or an export can cite it:
 
-- the authority (`orange.recording_start_declaration` v2, stated blank) and the camera serial;
-- the confirmation file's checksum, which `orange_start_declaration` already records;
-- who declared it and the declaration's source kind, both recorded as claims.
+- the source: `orange.recording_start_declaration` v2 stated blank, or the statement record of section 10;
+- the camera serial;
+- the checksum of the file that holds the statement: the sealed confirmation file, which `orange_start_declaration` already records, or the statement record;
+- who declared it and from what, both recorded as claims.
 
 Where it is written, once, by the intake module:
 
 - the store's root, readable without the registry;
-- the import receipt, which binds the value;
+- a receipt, which binds the value: the import receipt for a sealed blank, the statement command's receipt for a later statement;
 - the registry row (section 5).
 
-It cannot be changed afterwards. A wrong declaration is corrected the way any wrong sealed fact is: by a recorded correction with its own approval, not by editing the value.
+A stored value cannot be changed. A wrong declaration is corrected the way any wrong sealed fact is: by a recorded correction with its own approval, not by editing the value.
 
 ### 3. A contradiction refuses
 
 A stated blank and a sealed statement that a subject is there cannot both stand. Intake refuses the import when the camera is stated blank and any of these holds:
 
-- the session's H5 declares a dish, a fish, a group or a subject count for that camera's arena;
+- the session's H5 declares a dish, a fish, a group or a subject count for that camera's arena. A count of 0 is included: intake does not read 0 as "blank";
 - the sealed subject reference for the camera is anything but `not_collected` / `declared_blank` (already refused today).
 
 A Citrus H5 that holds only lookup statuses, which is what Citrus writes when no dish is declared, is not a contradiction.
 
 This is a tightened refusal, not a cleanup. It changes no recording already in the store, because none carries a stated blank.
 
+Orange's read of its own code (2026-12-24): in a start bound to Citrus, current Orange already refuses to arm on this disagreement. A camera's stated blank must meet a blank in the Citrus plan for that camera, and the plan must come from an Orchard run plan (Orange `src/recording_subject_reference.cpp:806-810`). So current Orange should not produce the combination. The intake refusal covers older recordings and anything that slips past.
+
 ### 4. One camera, and arena groups
 
 The start declaration states a blank per camera, and a Palette recording is one camera, so the fact needs nothing new from the contract in the layout used today.
 
-With arena groups, one camera records several dishes and each arena is its own recording. A stated blank for the camera then makes every arena of that camera fish-free. One empty dish beside three with fish cannot be stated today; that would need a per-arena entry in the declaration, which is a change in the agent-contracts repository. It is left out of the first version (open question 3).
+With arena groups, one camera records several dishes and each arena is its own recording. A stated blank for the camera then makes every arena of that camera fish-free. One empty dish beside three with fish cannot be stated today. Orange has a draft of a start declaration v3 with a blank per region (branch `agent/acquisition/arena-groups-20261219`, drafted 2026-12-20). It is a draft only: not agreed with Palette, Citrus or the experiment spec, and nothing in Orange writes it. It is left out of the first version, which matches where Orange is.
 
 A session-wide statement, "every camera of this session was stated blank", is not stored. It can be derived from the session's recordings when a consumer needs it. The training-data agent has said it does not: a training store is one recording, one camera.
 
 ### 5. The registry
 
-The registry step is a migration and needs the registry API agent's review against the live schema, as in the other-Orange draft. Proposed, to be confirmed in that review:
+Reviewed by the registry API agent against the live registry (schema 87, read-only) and `main` @ `1ab00cfa3`. Nothing in the registry was changed. The registry step is a migration and each part below is to be confirmed in that migration's own review.
 
-- a nullable `subject_presence` column on `recordings`, with the confirmation checksum beside it, carried through `recording_overview`, `recording_discovery` and the cohort-context view;
-- a never-null view column beside it that names NULL (for example `not_declared_absent`), so a filter that excludes fish-free recordings does not also drop every row where the column is empty;
-- the existing `subject_identity_status` is left alone. It would read `missing` for a fish-free recording, and existing readers compare against its current values. The new column is what tells "declared absent" from "missing";
-- a trigger that refuses a change of `subject_presence` once it is set, and a test that a second registration with a different value aborts. The `recordings` upsert keeps an old value only when the new one is NULL (`registry/db.py:2641-2679`), so without the trigger a later writer could overwrite it;
-- existing rows are not touched. No recording in the store is fish-free, so there is nothing to backfill.
+Where the fact goes:
 
-If the other-Orange `intake_class` column is built, both columns can go in one migration. The migration's number is agreed with the registry API agent before one is picked. Live intake needs a re-pin before the new registration can run.
+- a nullable `subject_presence` column on `recordings`, with the statement's checksum in a column beside it. It belongs on `recordings` and not in the subject tables: `recording_subjects` holds one row per recording and subject, and a placeholder row for "no subject" would be counted as a subject by every view built on it;
+- carried through `recording_overview`, `recording_discovery`, `dataset_context_current` and the run-inventory view `recording_processing`. `dataset_context_current` already joins `recordings`, so every store of the recording shows the fact, which is what `query_datasets` and the negatives tool read;
+- a never-null view column beside it that names NULL, so a filter that excludes fish-free recordings does not also drop every row where the column is empty. In `dataset_context_current` and `recording_discovery`, where the subject status is at hand, this column can give the plain three-way reading: the stored value when there is one; `subject_recorded` when the status is `explicit`, `partial`, `legacy_explicit` or `count_only`; `not_declared` otherwise. Nothing is stored twice;
+- the browser metadata (`docs/registry_browser/datasette-metadata.yaml`) and the schema reference describe both columns.
+
+What must not happen:
+
+- **The value changing.** A trigger refuses a change of the value or of its checksum once they are set; they are written together. A second registration with a different value must abort, and that needs its own test, because the `recordings` upsert keeps an old value only when the new one is NULL (`registry/db.py:2641-2679`).
+- **A subject appearing on a fish-free recording.** Nothing today stops a later writer adding a `recording_subjects` row to it: the subject snapshot upsert (`registry/db.py:3079`), subject corrections and subject backfill tools all can. A trigger on insert into `recording_subjects` aborts when the recording is fish-free, and the integrity audit checks for the pair.
+- **A count of 0.** With a count of 0 and no subject row, the view's rule gives `subject_identity_status = 'count_only'` and the integrity audit raises `source_subject_count_invalid`. With a missing count the status is `missing` and the audit raises nothing (`registry/migration_bodies.py:6560-6569`). Section 2 therefore stores no count.
+
+The existing `subject_identity_status` is left alone. It reads `missing` for a fish-free recording, and existing readers compare against its current values. The new column is what tells "declared absent" from "missing".
+
+Lists a fish-free recording would sit on for ever, unless they read the new column:
+
+- **"What still needs processing."** The run inventory shows one column per stage, empty when no run exists, and a fish-free recording never gets a detection, keypoint or mask run. The step-status writer (`utils/check_recording_steps.py`) records the fish stages as `na`, a status it already has, for a fish-free recording.
+- **"Subject missing."** The live registry has 56 source datasets with a missing subject context. A fish-free recording would join every such list, and cohort summaries would count it under `missing` (`cohorts/registry.py:855`). Those lists filter on the new column. Not every tool that builds one has been found yet.
+- **Selection by assay.** `recording_discovery` lists a fish-free recording made with a protocol under that protocol's assay family, with species and count empty. A selection by assay alone returns it, so the column has to be in that view.
+- **`query_datasets`.** With a subject-count bound it drops fish-free recordings, because a comparison with a missing count is not true. Without one, which is how the training preparation tools call it, it returns them. The function of section 6 covers that; the view column also lets `query_datasets` exclude them by default.
+
+Two points of order:
+
+- **No fish-free recording is imported before the registry step is live.** Live intake at `cf3d1b64` already accepts a stated blank and would register the recording with no fact. Once step 1 of the rollout is deployed, the store root would carry the fact and the registry would not. Step 4 of the rollout comes after step 2 for this reason, and Jeremy's no-staging rule protects it meanwhile. With that order there is nothing to backfill.
+- **Registry sync.** A registry rebuilt from the stores needs the fact, and `data_origin` already reaches the registry from the store root that way (`registry/db.py:792`). The proposal is that a sync may set the column from the store root. With the trigger, a sync writing the same value passes and a different value aborts.
+
+If the other-Orange `intake_class` column is built, both can go in one migration: two nullable columns on `recordings` plus the checksum, the four view rebuilds, the immutability trigger and the `recording_subjects` trigger. The migration's number is agreed with the registry API agent before one is picked. Live intake needs a re-pin before the new registration can run.
 
 ### 6. What a fish-free recording is kept out of
 
@@ -128,7 +160,7 @@ Refusal belongs in the tools that expect a fish:
 
 - **Tools that gather recordings into a set** for analysis or training on fish: cohort builders and releases, analytics exports, pose and mask training exports, the training-data catalogue. A fish-free recording is refused by name. There is no option to admit one, because none of these has a use for it.
 - **Pipeline stages that look for a fish** (detection for analysis, refinement, crops, keypoints, masks, kinematics): the stage refuses a fish-free recording with a message that names the fact. The existing count check stays as it is.
-- **The one consumer that wants them:** a detector training set's negative examples. That tool admits a recording as a source of negatives only when it carries the fact, and writes the fact's evidence into the training store's record.
+- **The one consumer that wants them:** a detector training set's negative examples. That tool admits a recording as a source of negatives only when it carries the fact, with either value, and writes the value and its evidence into the training store's record. It still puts every frame in front of a person; the declaration does not become reviewed negatives by itself.
 
 **There is no shared gate today.** Read at `1ab00cfa3`, these tools choose recordings in three different ways, and no single function is called by all of them before a recording is admitted:
 
@@ -163,19 +195,45 @@ How a negative frame is recorded today, for reference: the only reviewed-negativ
 
 Jeremy's standing rule is that fish-free gates and tests are never staged. This design does not lift it. It makes a fish-free recording safe to take in when Jeremy chooses to stage one.
 
-Proposed for the first version: no new field says what a fish-free recording is for. Staging one is a choice made at the rig, recording by recording, as it is for every recording. A declared purpose (for example "detector negatives" against "gate test") would be a contract change and is left for later (open question 2).
+Proposed for the first version: no new field says what a fish-free recording is for. Staging one is a choice made at the rig, recording by recording, as it is for every recording. A declared purpose (for example "detector negatives" against "gate test") would be a contract change and is left for later (open question 4).
 
-The six fish-free recordings on the rig are not part of this design. Jeremy said in Orange's session that they are not to be staged. Four of them (2026-12-19) carry a v1 declaration with no subject information, so under this design they can never be sources of negatives, whatever is decided about staging. Making them usable would need a rule for a statement made after the recording. That is a different fact from the one here, with a different author and time, and it is not mixed into `declared_absent`.
+The six fish-free recordings on the rig are not staged by this design. Jeremy said in Orange's session that they are not to be staged. The two of 2026-12-06 carry a v2 declaration with every camera stated blank, from an Orchard plan. The four of 2026-12-19 carry a v1 declaration with no subject information; section 10 is about them.
 
-### 9. What Orange has to do
+### 9. What Orange writes, and what it would have to change
 
-- Later fish-free recordings carry a start declaration v2 with each camera stated blank. An undeclared camera or "Blank all" does not make a fish-free recording.
-- If fish-free recordings are to be started from the GUI, the GUI needs a way to state a blank per camera. Whether it has one today is a question for Orange; the contract text only names "Blank all".
-- No contract change for the per-camera case.
+From Orange's read of its production code `59f4ea15` (2026-12-24). No contract change is needed for the per-camera case.
+
+- **Who can state a blank today.** Only a start declaration v2 can hold `{"blank": true}`. Two things write one: Orchard's `tools/declare.py` from a signed run plan (the two gates of 2026-12-06 were made this way), and an Orange experiment spec's `fixed.declaration`.
+- **Not the GUI.** The Subject panel edits a dish and a count per camera and has "Blank all (no subject information)". A panel confirmation carries no declaration, so it cannot hold a stated blank. A camera without a dish comes out as undeclared.
+- **Not the local-control client.** It builds a v1 declaration; its `--blank-subjects` flag gives undeclared. A hand-written v2 declaration of kind `operator` sent over the local-control socket should be accepted as the code reads. Orange has not run that route on the rig.
+- **A start bound to Citrus needs the blank on both sides.** Orange refuses to arm unless its stated blank meets a blank in the Citrus plan for that camera, from an Orchard run plan. A blank stated by an operator cannot pass a Citrus-bound start today. A recording-only start has no such check.
+
+So, as things stand, a fish-free recording is made from an Orchard run plan or an experiment spec. Starting one from the GUI would need a new control in Orange.
+
+### 10. A statement made after the recording
+
+**Why this section exists.** The four recordings of 2026-12-19 (`2026_12_19_16_38_17`, `16_42_47`, `16_57_16`, `17_12_03`; cameras 2010093 to 2010096) carry a v1 declaration with no subject information. Jeremy looked at their 16 full-frame videos and said, in the training-data session: "All the videos I double checked have no fish in them", and then "We need to make them usable". Both sentences reached this document through the training-data agent. They are taken here as a requirement to design for; the rule below still needs Jeremy's word in the intake session before anything is built.
+
+**The rule proposed.**
+
+- The value is `declared_absent_after_recording`. It is never merged with `declared_absent`. Every consumer records which of the two it relied on.
+- It is allowed only where the sealed record says nothing about the camera's subject: the sealed reference is `not_collected` with an undeclared reason, and the session's H5 holds no more than lookup statuses for that arena. Where the sealed record names a dish, a fish or a count, the statement is refused. Changing a sealed subject is a correction and belongs to [the correction design](../2026-11-08-subject-identity-correction/README.md), not here.
+- The statement is a record with a fixed form: the recording (session and camera), who states it, when, the sentence stated, where it was said, and the evidence cited.
+- Evidence is cited, with a checksum wherever it is a file:
+  - the video files the person looked at. The command refuses unless each checksum equals the checksum of that recording's video in the store, so the statement is about the bytes Palette holds and not about a copy that may differ;
+  - supporting checks, named as supporting: here, the background-subtraction check under tree evidence `pal-i09o/nofish_20261219`;
+  - context, named as context: the recording's empty-dish background capture.
+- It is written by one named command inside `fisheye.intake`, started by a person, for one recording at a time, after that recording has been imported in the ordinary way. It writes the record beside the recording, the fact on the store root, a receipt and the registry row.
+- Each use changes a recorded fact about an existing recording, so each needs Jeremy's approval.
+- Per-frame review as negative stays the check, exactly as for a sealed blank.
+
+**What is not known about these four.** They were started as stimulus experiments bound to Citrus. What their H5 files say about the subject has not been read; the rig host cannot be reached from here. If an H5 names a dish or a fish, the rule above refuses the statement for that recording, and it would need the correction route.
+
+**Staging them is a separate decision.** They are on the rig only. Making them usable means staging them and taking them in, and Jeremy told Orange on the same day that they should not be staged. That word is his to give where the staging happens. Until the statement command exists, a staged recording of these four would be an ordinary recording with an undeclared subject, on every "subject missing" list, kept out of analysis only by the count check.
 
 ## What this does not promise
 
-- No fish-free recording is staged, imported or registered by this design.
+- No fish-free recording is staged, imported or registered by this design, and no statement is recorded about any recording.
 - No training store is built. Building negatives stores is the training-data agent's work. It has said it will not build any until this fact exists, and that two gaps on its side are its own to close: the box tools cannot make a run with no boxes, and the only reviewed-negative reason today is `subject_outside_dish`.
 - No change to how a recording with a fish is taken in.
 
@@ -197,32 +255,54 @@ Checks that go in with the code, extending the existing tests and ratchets:
   - an undeclared camera, a v1 declaration and a "Blank all" declaration import as today and carry no fact;
   - a stated blank beside an H5 that declares a dish or a fish is refused;
   - a stated blank beside an H5 that holds only lookup statuses imports;
+  - a stated blank beside an H5 count of 0 is refused;
   - a replay changes nothing.
-- The registry refuses a change of `subject_presence`, including through a second registration.
-- After a registry sync, the discovery view still shows the fact, and the never-null column names every other row.
+- The statement command of section 10:
+  - records a statement for an imported recording whose sealed record is undeclared, and the store root, receipt and registry row carry `declared_absent_after_recording` with the record's checksum;
+  - refuses when the sealed record names a dish, a fish or a count;
+  - refuses when a cited video checksum differs from the store's;
+  - refuses a recording that already carries either value.
+- The registry:
+  - refuses a change of `subject_presence` or of its checksum, including through a second registration;
+  - refuses a `recording_subjects` row for a fish-free recording;
+  - after a sync, discovery shows the fact, a missing subject count and status `missing`, the never-null column names every other row, and the integrity audit raises nothing;
+  - the fish stages of a fish-free recording read `na` in the step status, and it is absent from a "needs detection" query.
 - Each tool in the table of section 6 refuses a fish-free recording through its real entry point, whether the recording reached it by a registry query, an explicit list or a store scan. The negatives tool refuses a recording without the fact.
 - The existing subject-step tests pass unchanged.
 
 ## Rollout
 
-Each step is a small pull request and needs Jeremy's go. Steps 2 and 4 change shared state and need his word for that specifically.
+Each step is a small pull request and needs Jeremy's go. Steps 2, 4 and 6 change shared state and need his word for that specifically.
 
 0. This document.
-1. Intake writes the fact to the store root and the receipt, and refuses the contradiction of section 3. Fixture tests only; nothing registered.
-2. The registry column, views and trigger (a migration, reviewed by the registry API agent), and registration. Live intake needs a re-pin before this runs.
+1. Intake writes the fact for a sealed blank to the store root and the receipt, and refuses the contradiction of section 3. Fixture tests only; nothing registered.
+2. The registry columns, views and triggers (a migration, reviewed by the registry API agent), registration, and the step-status change. Live intake needs a re-pin before this runs. No fish-free recording is imported before this step is live.
 3. The shared function of section 6 and its first caller, then the other tools one at a time. The tools not yet read are read first.
-4. The first fish-free recording, staged on Jeremy's word and made with a v2 declaration that states each camera blank. It is the first real check of the whole route.
-5. The training-data agent builds the first negatives store from it.
+4. The first fish-free recording with a sealed blank, staged on Jeremy's word. It is the first real check of the whole route.
+5. The statement command of section 10, with fixture tests.
+6. If Jeremy gives the staging word for the four recordings of 2026-12-19: they are taken in as ordinary recordings, their H5 subject records are read, and a statement is recorded for each one that the rule admits, each on his approval.
+7. The training-data agent builds the first negatives store.
+
+Steps 5 and 6 do not wait for step 4. They do wait for steps 2 and 3.
 
 ## Open questions
 
-1. **One value or three.** The draft writes only `declared_absent` and leaves every other recording without the fact. The other choice writes a value on every recording (`declared_absent`, `declared_present`, `not_declared`), which reads more plainly in the registry and duplicates what the subject record already says. Which?
-2. **A declared purpose.** Should a fish-free recording say what it is for (detector negatives, gate test), so that gates and tests can be told from training material without relying on what was staged? It needs a contract change with Orange.
-3. **One empty dish in an arena group.** Needed, or is "the whole camera is blank" enough for negatives?
-4. **The GUI.** Does Orange's GUI let a person state a blank per camera? If not, fish-free recordings can only be started from a run spec or an Orchard plan.
-5. **Bound to Citrus or not.** The two fish-free gate recordings of 2026-12-06 are, as Orange reports them, stimulus experiments with a Citrus binding. Should fish-free recordings for negatives be made that way, so the stimulus is on the screen as in a real experiment, or as recording-only?
+1. **The statement after the recording.** Jeremy's two sentences were relayed. Does the rule of section 10 say what he wants: a second value, allowed only where the sealed record is silent, with the videos he looked at bound by checksum?
+2. **Staging the four recordings of 2026-12-19.** His word to Orange was that they should not be staged; his word to the training-data agent was that they must be made usable. Which stands, and when?
+3. **Can a statement be withdrawn?** The draft says no stored value changes, and a wrong one is handled by a recorded correction. A lighter rule for the after-the-fact value is possible.
+4. **A declared purpose.** Should a fish-free recording say what it is for (detector negatives, gate test), so that gates and tests can be told from training material without relying on what was staged? It needs a contract change with Orange.
+5. **Bound to Citrus or recording-only.** A bound fish-free recording needs the blank in the Citrus plan as well, from an Orchard run plan (section 9), and shows the stimulus as in a real experiment. A recording-only one needs only Orange's declaration. Which should negatives be?
+6. **Starting one from the GUI.** Not possible today. Wanted, or are Orchard plans and experiment specs enough?
+
+Settled while drafting:
+
+- One value or three: two values are stored, and the plain three-way reading is computed in the views (registry API agent's advice; a value on every recording would need a backfill and could go stale).
+- One empty dish in an arena group: left out; Orange has it only as a draft of a later declaration version.
+- The session-wide statement: not stored; the consumer does not need it.
 
 ## Decision log
 
 - 2026-12-24, Jeremy (training-data session, relayed): fish-free recordings need to be part of the system; asked that the intake-workflow agent look at it.
 - 2026-12-24, Jeremy (intake-workflow session): yes to this document as a draft.
+- 2026-12-24, reviews: the registry API agent (section 5), Orange (section 9) and the training-data agent (sections 6, 7 and 10).
+- 2026-12-24, Jeremy (training-data session, relayed, about the four recordings of 2026-12-19): "All the videos I double checked have no fish in them" and "We need to make them usable". Section 10 is the proposed rule. Not yet confirmed in the intake session.
