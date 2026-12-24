@@ -41,7 +41,21 @@ snapshot `palette_registry_20261208_191313.sqlite` (schema 83, integrity ok) in
   preview is recorded in `~/.palette/email_outbox/`.
 - Never export fish-free test recordings. The catalogue lists what exists; it
   is not a list of what may be shared.
-- Work on ws1 with `scripts/py`.
+- Work on ws1 with `scripts/py`, from a clean, separate worktree at a current
+  main commit (`~/gitrepos/palette-worktrees/<name>`). Never build a
+  catalogue or run an export from `~/gitrepos/palette`: that checkout is on an
+  old branch (last commit 2026-09-04; 1,832 commits behind main on
+  2026-12-23) with uncommitted work, and `scripts/py` there imports its old
+  code. It lacks the mask-derivation check, so a catalogue built there would
+  have no answer for outdated tail labels. Do not update, switch or clean it
+  either. `catalog.json` records `palette_commit`; check it after a build.
+- This skill builds a catalogue; it does not run merged-set exports
+  (palette-training-data owns those). If you are ever asked to run one: no
+  export may include a store with SAM 3-seeded masks unless the exporting
+  code contains #631's merge commit, and for keypoints the code must contain
+  #633 and #638 (merged 34ba0b6a, f30f5b7f). Older code trains an empty
+  seeded mask as "nothing there" and admits tail labels whose masks were
+  corrected later. Each export's manifest records the commit it ran at.
 
 ## Step 1: build the catalogue
 
@@ -63,6 +77,15 @@ Output tables: `training_sets.csv`, `models.csv`, `skeletons.csv`, `runs.csv`
 `subjects.csv` (fish metadata), and `catalog.json` (commit, registry schema,
 counts, metadata mode).
 
+Since catalogue schema v2 (2026-12-23) `runs.csv` also says, for each
+mask-derived keypoint version, whether its masks were corrected after its
+points were computed (`mask_derivation_status`, from
+`check_mask_derivation`, the check training export refuses on) and which
+point convention it stores (`stored_point_convention`). Nothing in a store
+marks such a row, so the catalogue is the only place a reader without
+Palette can learn it, and only for the catalogue's date. `--no-resolve`
+leaves these columns empty.
+
 ## Step 2: verify
 
 Exit 0 is not done. Check:
@@ -73,6 +96,9 @@ Exit 0 is not done. Check:
 - `*_error` columns in `recording_reads.csv`: on 2026-12-08 only 2 stores had
   one ("No detection source available"). A new error is a resolver refusal:
   report its text, do not work around it.
+- `catalog.json` `counts.mask_derived_keypoint_versions`: on 2026-12-23,
+  20 `current` and 32 `outdated` in 16 stores. An `error` or `unverifiable`
+  count is a refusal to report, not something to work around.
 - Reader on one set of each task:
   `python -I docs/examples/palette_zarr_reader.py summary <merged zarr>`.
   `-I` proves it runs without Palette on the path.
@@ -114,10 +140,18 @@ campus needs auth and Jeremy's decision.
   are runs in per-recording `*_training.zarr`s. Read with `LabelRun`. Merged
   sets hold only reviewed rows, but per-recording zarrs also hold seeds and
   Jeremy's unfinished labelling: offer only `review_state = approved` runs
-  (`runs.csv`), and within them only `usable_keypoints` rows. 19-point runs
+  (`runs.csv`), and within them only `usable_keypoints` rows
+  (`LabelRun.usable_rows`). 19-point runs
   can now carry a run review state too; an older one without it is not yet
   reviewed. A training zarr may hold one approved run per skeleton: choose by
   skeleton, never by the parent's `latest` or `authoritative_run`.
+  For a mask-derived version, offer it only when `mask_derivation_status` is
+  `current` in a catalogue built that day, and say which point convention it
+  stores. The 2026-12-08 guide told readers to take `training_eligible` rows
+  of unapproved 19-point runs; that rule is withdrawn.
+- "Mask labels in a recording's training zarr": no rule is published. An
+  approved component does not make every row a label (a model-seeded row
+  nobody drew can be empty and unknown). Offer the merged mask set.
 - "Boxes for recording R": `recording_reads.csv`, then `read_detections`.
 - "Splines / midlines / body shape": `runs.csv` family
   `analysis/subject_shape_runs`, read with `read_shapes`. None is selected; the
