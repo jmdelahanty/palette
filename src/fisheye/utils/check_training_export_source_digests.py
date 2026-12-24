@@ -24,6 +24,14 @@ recorded with ``arrays_reread_with_other_values`` is reported with that fact
 whatever its status: the export read an array twice and the two reads
 differed, so the export itself may be internally inconsistent.
 
+A keypoint source records the mask-derivation check the export ran
+(``mask_derivation_status`` on ``mask_derivation_checked_run``) and the
+attributes of that run the check resolved on. This command runs the same
+read-only check again (``fisheye.training.mask_derivation_currency``) on the
+run as it is now, so a mask-derived label version whose masks were corrected
+after the export is ``labels_changed``, with what a re-export would do. Such
+a difference is kept apart as ``mask_derivation_differences``.
+
 Read-only: the export and every source store are opened with mode ``r``;
 nothing is written and no registry is opened or imported.
 
@@ -62,6 +70,17 @@ from fisheye.shared.training_export_source_digest import (
     validate_source_run_digests,
 )
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
+from fisheye.training.mask_derivation_currency import (
+    NOT_APPLICABLE,
+    check_mask_derivation,
+    refusal_message,
+)
+from fisheye.utils.export_keypoint_source_digests import (
+    MASK_DERIVATION_CHECKED_RUN_KEY,
+    MASK_DERIVATION_CHECKED_RUN_STORE_KEY,
+    MASK_DERIVATION_STATUS_KEY,
+    mask_derivation_attribute_names,
+)
 
 REPORT_SCHEMA = "palette.training_export_source_digest_check.v1"
 EXIT_UNCHANGED = 0
@@ -211,6 +230,86 @@ def _reread_remark(entry: Mapping[str, Any]) -> str:
     )
 
 
+def _mask_derivation_report(
+    source: Mapping[str, Any], store_root: Any, annotation_root: Any | None
+) -> tuple[dict[str, Any], list[str], list[str]] | None:
+    """The mask-derivation check of a keypoint source, run again on the source as it is now.
+
+    ``None`` for a source whose record carries no ``mask_derivation_status``
+    (boxes, masks, the materialized keypoint kinds). Otherwise ``(report,
+    differences, notes)``: the recorded and present answers of
+    ``check_mask_derivation`` for the recorded run; the differences in words,
+    each saying what a re-export would do; and remarks that are not changes.
+    A difference is: the run is gone; the check would refuse a re-export now
+    (outdated or unverifiable); its answer is not the recorded one; or the
+    recorded answer is not ``not_applicable`` and the record was written
+    before the export recorded the attributes the check resolves on, so that
+    it cannot be said whether the version still names the masks it named at
+    export. Nothing is compared here: the masks are read by the check itself.
+    """
+
+    if MASK_DERIVATION_STATUS_KEY not in source:
+        return None
+    recorded = str(source[MASK_DERIVATION_STATUS_KEY])
+    run_path = str(source.get(MASK_DERIVATION_CHECKED_RUN_KEY) or "").strip("/")
+    store = source.get(MASK_DERIVATION_CHECKED_RUN_STORE_KEY)
+    if store is None:
+        # A record without the key: the store of the label run of that path, else the source store.
+        store = next((run.get(STORE_KEY) for run in source["label_runs"] if run["path"] == run_path), None)
+    names = mask_derivation_attribute_names(recorded)
+    noted = {
+        entry["name"] for entry in source["labels"]["attributes"]
+        if entry["path"] == run_path and entry.get(STORE_KEY) == store
+    }
+    report: dict[str, Any] = {
+        "checked_run": run_path,
+        "status_recorded": recorded,
+        "status_now": None,
+        "attributes_recorded": all(name in noted for name in names),
+        "now": None,
+    }
+    if store is not None:
+        report[STORE_KEY] = store
+    differences: list[str] = []
+    notes: list[str] = []
+    where = f"{run_path} (annotation store)" if store == STORE_ANNOTATION else run_path
+    root = annotation_root if store == STORE_ANNOTATION else store_root
+    group = store_node(root, run_path) if root is not None and run_path else None
+    if group is None or hasattr(group, "dtype"):
+        differences.append(
+            f"{where}: the run the mask-derivation check ran on at export ({recorded}) is not there now, "
+            "so the check cannot be run again; a re-export would not find the run"
+        )
+        return report, differences, notes
+    now = check_mask_derivation(root, group, run_name=run_path.rpartition("/")[2])
+    report["status_now"], report["now"] = now.status, now.as_dict()
+    if not now.exportable:
+        differences.append(
+            f"{where}: the mask-derivation check said {recorded} at export and says {now.status} now; "
+            f"a re-export would refuse: {refusal_message(now)}"
+        )
+    elif now.status != recorded:
+        differences.append(
+            f"{where}: the mask-derivation check said {recorded} at export and says {now.status} now "
+            f"({now.reason}); a re-export would pass the check with that other answer"
+        )
+    elif recorded != NOT_APPLICABLE and not report["attributes_recorded"]:
+        differences.append(
+            f"{where}: the mask-derivation check says {now.status} now, as at export, and a re-export would "
+            "pass it; but this record was written before the export recorded the attributes the check "
+            f"resolves on ({', '.join(names)}), so it is not known whether the version still names the "
+            "masks it named at export"
+        )
+    if now.exportable and now.reapproved_rows:
+        rows = ", ".join(f"roi {row.roi_idx} ({'/'.join(row.channels)})" for row in now.reapproved_rows)
+        notes.append(
+            f"{where}: {len(now.reapproved_rows)} row(s) differ from the masks the labels were derived "
+            f"from and are accepted by a mask re-approval ({rows}); a re-export would pass the check. "
+            "Whether the masks were corrected before or after the export is not recorded"
+        )
+    return report, differences, notes
+
+
 def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]:
     report: dict[str, Any] = {
         "source_index": int(source["source_index"]),
@@ -268,6 +367,15 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
             "differences": now["differences"],
             "notes": now["notes"],
         }
+    derivation = _mask_derivation_report(source, store_root, annotation_root)
+    if derivation is not None:
+        # A fourth kind of difference, kept apart from the three above and counted with them.
+        report["mask_derivation"], differences, notes = derivation
+        labels = report["labels"]
+        labels["mask_derivation_differences"] = differences
+        labels["differences"] = [*labels["differences"], *differences]
+        labels["notes"] = [*labels["notes"], *notes]
+        labels["changed"] = changed["labels"] = changed["labels"] or bool(differences)
     report["status"] = _CHANGED_STATUS[(changed["labels"], changed["images"])]
     if COMPONENT_REVIEW_STATES_KEY in source:
         # The states are those of the first label run: the mask run of a mask
