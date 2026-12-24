@@ -26,7 +26,10 @@ from fisheye.labeling.web_keypoint_checkpoints import (
     stage_keypoint_checkpoint,
 )
 from fisheye.labeling.web_mask_tail_refresh import refresh_training_tail_after_mask_apply
-from fisheye.labeling.web_subject_mask_apply_state import TAIL_REFRESH_MASK_HEAD_REFUSED
+from fisheye.labeling.web_subject_mask_apply_state import (
+    TAIL_REFRESH_LAYOUT_REFUSED,
+    TAIL_REFRESH_MASK_HEAD_REFUSED,
+)
 from fisheye.labeling.web_runtimes import (
     _get_keypoint_runtime,
     _subject_mask_tail_border_status,
@@ -748,7 +751,7 @@ def test_body_mask_apply_never_rewrites_a_marked_row_of_a_masks_head_version(rev
 
 
 def test_body_mask_apply_never_rewrites_a_marked_row_of_a_keypoints_head_version(tmp_path, scratch):
-    """Here the refresh refuses before it supersedes or publishes anything."""
+    """Here the refresh records its refusal before it closes or publishes anything."""
 
     path = build_native_store(tmp_path / "marked.zarr")
     result = generate(
@@ -771,12 +774,15 @@ def test_body_mask_apply_never_rewrites_a_marked_row_of_a_keypoints_head_version
             run_name=runtime.refined.run_name, component_name="subject_body",
             scope={"zarr_path": str(path), "refined_run": runtime.refined.run_name},
         )
-        with pytest.raises(ValueError, match="does not support the 15-point layout head_tail11_v1"):
-            refresh_training_tail_after_mask_apply(
-                store=store, runtime=runtime, apply_id="body-apply", expected_mask_revision=1
-            )
-        # The keypoint task that was closed for the refresh is open again.
+        events = store.list_events(task_id=pose_task["task_id"], limit=100)
+        offer = refresh_training_tail_after_mask_apply(
+            store=store, runtime=runtime, apply_id="body-apply", expected_mask_revision=1
+        )
+        assert offer["tail_refresh_status"] == TAIL_REFRESH_LAYOUT_REFUSED
+        assert "does not support the 15-point layout head_tail11_v1" in offer["tail_refresh_detail"]
+        # The keypoint task was never closed for the refresh (test_mask_apply_15_point_refusal).
         assert store.get_task(pose_task["task_id"])["state"] == "pending"
+        assert store.list_events(task_id=pose_task["task_id"], limit=100) == events
     finally:
         store.close()
     assert _runs_on_disk(path) == runs_before

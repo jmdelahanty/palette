@@ -26,6 +26,7 @@ from fisheye.shared.recovered_training_review_contract import (
     native_head_source,
 )
 from fisheye.labeling.web_subject_mask_apply_state import (
+    TAIL_REFRESH_LAYOUT_REFUSED,
     TAIL_REFRESH_MASK_HEAD_REFUSED,
     TAIL_SUCCESSOR_EVENT,
     tail_successor_event,
@@ -62,6 +63,7 @@ def refresh_training_tail_after_mask_apply(
     if runtime.component_name not in {"subject_body", "swim_bladder"}:
         return {"tail_refresh_status": "not_applicable"}
     from fisheye.training.mask_tail_apply_refresh import (
+        refuse_layout_without_successors,
         regenerate_training_tail_version,
         validate_completed_tail_version,
     )
@@ -72,6 +74,15 @@ def refresh_training_tail_after_mask_apply(
         apply_id=apply_id,
         expected_mask_revision=expected_mask_revision,
     )
+    if completed is not None and (
+        completed["after"]["tail_refresh"].get("tail_refresh_status") == TAIL_REFRESH_LAYOUT_REFUSED
+    ):
+        # A retry of an Apply whose layout refusal is already recorded.
+        return _record_refusal(
+            store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision,
+            status=TAIL_REFRESH_LAYOUT_REFUSED,
+            detail=str(completed["after"]["tail_refresh"]["tail_refresh_detail"]),
+        )
     if completed is not None:
         after = completed["after"]
         paths = validate_completed_tail_version(
@@ -117,6 +128,16 @@ def refresh_training_tail_after_mask_apply(
             "Tail refresh requires exactly one bound keypoint review run; source selection is ambiguous or missing."
         )
     pose_name = candidates[0]
+    try:
+        refuse_layout_without_successors(parent[pose_name].attrs)
+    except ValueError as exc:
+        # A layout with no successor: refuse here, before any task is closed,
+        # and record it so the Apply's effects complete. Raising instead would
+        # leave the effects owed and fail the same way on every retry.
+        return _record_refusal(
+            store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision,
+            status=TAIL_REFRESH_LAYOUT_REFUSED, detail=str(exc),
+        )
     archive = Path(runtime.zarr_path).resolve()
     replaced, source_tasks = _replaced_tasks(
         store, runtime, archive=archive, pose_name=pose_name
@@ -219,6 +240,15 @@ def refresh_training_tail_after_mask_apply(
 
 
 def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revision):
+    from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
+
+    return _record_refusal(
+        store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision,
+        status=TAIL_REFRESH_MASK_HEAD_REFUSED, detail=MASK_HEAD_SOURCE_REFUSAL,
+    )
+
+
+def _record_refusal(store, runtime, *, apply_id, expected_mask_revision, status, detail):
     """Record (once per Apply) and return the refusal offer for the editor.
 
     Recorded like a completed successor (same event type, keyed by Apply ID)
@@ -236,7 +266,6 @@ def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revisio
     ``tail_refresh_reapproval_task_error``.
     """
     from .web_keypoint_mask_reapproval import open_reapproval_tasks_after_refused_refresh
-    from fisheye.training.mask_tail_apply_refresh import MASK_HEAD_SOURCE_REFUSAL
 
     existing = tail_successor_event(
         store, runtime, apply_id=apply_id, expected_mask_revision=expected_mask_revision
@@ -251,8 +280,8 @@ def _record_mask_head_refusal(store, runtime, *, apply_id, expected_mask_revisio
             after={
                 "source_mask_run": f"refined_subject_masks_runs/{runtime.refined.run_name}",
                 "tail_refresh": {
-                    "tail_refresh_status": TAIL_REFRESH_MASK_HEAD_REFUSED,
-                    "tail_refresh_detail": MASK_HEAD_SOURCE_REFUSAL,
+                    "tail_refresh_status": str(status),
+                    "tail_refresh_detail": str(detail),
                     "tail_refresh_mask_revision": int(expected_mask_revision),
                 },
             },
