@@ -35,6 +35,7 @@ from ..shared.keypoint_manual_review_qc import (
     evaluate_manual_keypoint_qc,
 )
 from ..shared.keypoint_origin import MANUAL_NOT_VISIBLE_CODE
+from ..shared.zarr.merged_keypoint_visibility import MIN_PLACED_POINTS
 from ..shared.subject_mask_stale import mark_downstream_subject_mask_runs_stale
 from ..shared.tabular_deltas import (
     KEYPOINT_DELTA_REASON_CODE_MAP,
@@ -59,6 +60,7 @@ from .keypoint_failure_review import (
     _DEFAULT_LABELS,
     _apply_review_status,
     _build_cleared_failure_reason,
+    TOO_FEW_PLACED_POINTS_REASON,
     _build_manual_reason,
     _clean_reason,
     _ensure_review_derived_metric_storage,
@@ -244,6 +246,36 @@ def head_triangle_check_applies(
     if set(session.head_triangle_indices.as_tuple).isdisjoint(not_visible):
         return True
     return infer_zarr_use(session.root, session.zarr_path) != "training"
+
+
+def placed_points_rule_fails(
+    session: ReviewSession, not_visible: Sequence[int], placed: np.ndarray
+) -> bool:
+    """Whether a saved row is not usable because too few of its points are placed.
+
+    The rule applies where the head-triangle check does not: in a training
+    store, a row where a person marked the swim bladder or an eye not visible.
+    Such a row is exported for training with its marked points left out, and
+    its box is computed from its placed points, which needs at least
+    ``MIN_PLACED_POINTS`` (two) of them. With fewer the row is saved not
+    usable. A row whose three head points are all placed always has at least
+    three, and outside a training store a hidden head point already makes the
+    row not usable.
+    """
+
+    if head_triangle_check_applies(session, not_visible):
+        return False
+    return int(np.count_nonzero(placed)) < MIN_PLACED_POINTS
+
+
+# What the labeler is told when the placed-points rule made the saved row not
+# usable. The editor shows the row's reason tag on its "Reason" line; the
+# save response carries this text under ``not_usable_notice``.
+TOO_FEW_PLACED_POINTS_MESSAGE = (
+    "This row was saved as not usable: fewer than two points are placed. "
+    "A row with a point marked not visible needs at least two placed points "
+    "to be used for training. Place another point, or leave the row not usable."
+)
 
 
 def _coerce_ints(values: Optional[Sequence[object]]) -> list[int]:
@@ -1397,14 +1429,16 @@ def save_roi_correction(
         manual_qc_result.refined_success if manual_qc_result is not None else True
     )
     triangle_applies = head_triangle_check_applies(session, hidden)
+    too_few_placed = placed_points_rule_fails(session, hidden, placed)
     if manual_qc_result is not None:
         usable = manual_qc_result.usable_keypoints
     elif triangle_applies:
         usable = conf_ok and geom_ok
     else:
         # No head triangle was checked, so geometry_valid stays False below.
-        # The row is usable on its placed points; at least one must be placed.
-        usable = conf_ok and bool(placed.any())
+        # The row is usable on its placed points; the export computes its box
+        # from them, so at least two must be placed.
+        usable = conf_ok and not too_few_placed
     changed |= _set_roi_value_if_changed(
         session.refined_success_arr, roi_idx, refined_success
     )
@@ -1434,7 +1468,9 @@ def save_roi_correction(
         existing_text = "" if existing is None else str(existing)
         # A triangle that was not checked is not reported as a geometry issue.
         reason_value = _build_manual_reason(
-            existing_text, geom_ok=geom_ok or not triangle_applies
+            existing_text,
+            geom_ok=geom_ok or not triangle_applies,
+            too_few_placed=too_few_placed,
         )
         if reason_value != existing_text:
             session.reason_arr[roi_idx : roi_idx + 1] = np.array(
@@ -1460,7 +1496,7 @@ def save_roi_correction(
     if session.recovered_roi_only:
         session.refined["training_eligible"][roi_idx] = bool(usable)
 
-    return {
+    result: dict[str, object] = {
         "roi_idx": roi_idx,
         "position": int(position),
         "frame_idx": frame_idx,
@@ -1472,6 +1508,13 @@ def save_roi_correction(
         "confidence_ok": bool(conf_ok),
         "readback": summarize_roi(session, roi_idx),
     }
+    if too_few_placed and not usable:
+        # Present only when the placed-points rule left the row not usable.
+        result["not_usable_notice"] = {
+            "reason": TOO_FEW_PLACED_POINTS_REASON,
+            "message": TOO_FEW_PLACED_POINTS_MESSAGE,
+        }
+    return result
 
 
 def _nan_like_row(arr: Optional[zarr.Array], roi_idx: int) -> object:

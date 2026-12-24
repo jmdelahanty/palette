@@ -7,9 +7,14 @@ its angle and area limits.
 In a training store (``*_training.zarr``), a row where a person marked a
 head-triangle point not visible has no triangle to check. The check does not
 apply to that row, so it does not make the row unusable: the row is usable
-when at least one point is placed and the placed points pass the confidence
+when at least two points are placed and the placed points pass the confidence
 check. ``geometry_valid`` stays false and the triangle metrics stay NaN,
 because no triangle was checked.
+
+Two placed points are needed because the merged export computes such a row's
+box from its placed points. With fewer the row is saved not usable, its reason
+gains ``fewer_than_two_placed_points``, and the save result says so in words
+(``not_usable_notice``).
 
 Everything else is stored exactly as before: rows without a mark in every
 store, and marked rows outside a training store. The expected arrays below
@@ -339,11 +344,100 @@ def test_placed_head_triangle_that_fails_is_not_usable_in_a_training_store(tmp_p
 def test_every_point_hidden_in_a_training_store_is_not_usable(tmp_path):
     session = _saved_row(tmp_path, TRAINING_STORE, marks=[0, 1, 2, 3, 4])
     # Nothing is placed, so there is nothing to train on. No triangle was
-    # checked, so the row carries no geometry_issue reason.
+    # checked, so the row carries no geometry_issue reason; its reason says
+    # that too few points are placed.
     _assert_row(
         session,
-        {**PLACED_ROW, **EVERY_POINT_HIDDEN, "reason": "manual_correction"},
+        {
+            **PLACED_ROW,
+            **EVERY_POINT_HIDDEN,
+            "reason": "manual_correction|fewer_than_two_placed_points",
+        },
     )
+
+
+# --- the rule needs two placed points ---------------------------------------------
+
+
+def test_one_placed_point_in_a_training_store_is_not_usable(tmp_path):
+    marks = [0, 1, 2, 3]
+    training = _stored_row(_saved_row(tmp_path / "t", TRAINING_STORE, marks=marks))
+    analysis = _stored_row(_saved_row(tmp_path / "a", ANALYSIS_STORE, marks=marks))
+    assert training["usable_keypoints"] is False
+    assert training["confidence_valid"] is True
+    assert training["reason"] == "manual_correction|fewer_than_two_placed_points"
+    # Outside a training store the row is not usable for its missing triangle,
+    # as before; only the reason differs.
+    assert analysis["usable_keypoints"] is False
+    assert analysis["reason"] == "manual_correction|geometry_issue"
+    assert _differing_arrays(training, analysis) == {"reason"}
+
+
+def test_two_placed_points_in_a_training_store_are_enough(tmp_path):
+    training = _stored_row(_saved_row(tmp_path, TRAINING_STORE, marks=[0, 1, 2]))
+    assert training["usable_keypoints"] is True
+    assert training["reason"] == "manual_correction"
+
+
+def test_three_point_run_with_two_hidden_points_is_not_usable(tmp_path):
+    session = _saved_row(tmp_path, TRAINING_STORE, marks=[1, 2], keypoint_count=3)
+    assert session.refined["usable_keypoints"][0] == np.False_
+    assert session.refined["geometry_valid"][0] == np.False_
+    assert session.refined["reason"][0] == "manual_correction|fewer_than_two_placed_points"
+
+
+def test_the_backend_save_result_says_why_the_row_is_not_usable(tmp_path):
+    from fisheye.tune import keypoint_review_backend as backend
+
+    store, runtime = _runtime(tmp_path, TRAINING_STORE, keypoint_count=3)
+    try:
+        session = runtime.review_session
+        points = [list(point) for point in POINTS[:3]]
+        result = backend.save_roi_correction(
+            session, position=0, points=points, not_visible=[1, 2]
+        )
+        assert result["not_usable_notice"] == {
+            "reason": "fewer_than_two_placed_points",
+            "message": (
+                "This row was saved as not usable: fewer than two points are placed. "
+                "A row with a point marked not visible needs at least two placed points "
+                "to be used for training. Place another point, or leave the row not usable."
+            ),
+        }
+        assert (
+            result["readback"]["reason"]
+            == "manual_correction|fewer_than_two_placed_points"
+        )
+        assert result["readback"]["status"]["usable_keypoints"] is False
+        # One hidden point leaves two placed: usable, and nothing to say.
+        result = backend.save_roi_correction(
+            session, position=0, points=points, not_visible=[2]
+        )
+        assert "not_usable_notice" not in result
+        assert result["readback"]["reason"] == "manual_correction"
+        assert result["readback"]["status"]["usable_keypoints"] is True
+    finally:
+        store.close()
+
+
+def test_placing_a_point_later_drops_the_reason(tmp_path):
+    store, runtime = _runtime(tmp_path, TRAINING_STORE, keypoint_count=3)
+    try:
+        session = runtime.review_session
+        _save_and_apply(
+            store, runtime, marks=[1, 2], points=POINTS[:3], apply_id="apply-one"
+        )
+        assert session.refined["usable_keypoints"][0] == np.False_
+        assert store.mark_session_checkpoint_apply_effects_complete(
+            task_id="task-a", component_name="keypoints", apply_id="apply-one"
+        )
+        _save_and_apply(
+            store, runtime, marks=[2], points=POINTS[:3], apply_id="apply-two"
+        )
+        assert session.refined["usable_keypoints"][0] == np.True_
+        assert session.refined["reason"][0] == "manual_correction"
+    finally:
+        store.close()
 
 
 def test_hidden_eye_with_a_failed_confidence_check_is_not_usable(tmp_path):
@@ -420,5 +514,59 @@ def test_http_save_and_apply_of_a_hidden_eye(tmp_path, store_name, usable):
         assert bool(session.refined["usable_keypoints"][0]) is usable
         assert session.refined["geometry_valid"][0] == np.False_
         assert np.isnan(session.refined["triangle_area"][0])
+        # Two points stay placed: the save has nothing to say about usability.
+        assert "not_usable_notice" not in saved["result"]
+    finally:
+        store.close()
+
+
+def test_http_save_of_a_row_with_one_placed_point_says_it_is_not_usable(tmp_path):
+    from .test_labeling_web_routes import _json_request, _running_server
+
+    store, runtime = _runtime(tmp_path, TRAINING_STORE, keypoint_count=3)
+    try:
+        session = runtime.review_session
+
+        def configure(state):
+            state.keypoint_sessions[runtime.session_id] = runtime
+
+        base = f"/api/sessions/{runtime.session_id}/keypoints"
+        with _running_server(store, user="alice", configure_state=configure) as url:
+            _status, initial = _json_request(url, f"{base}/state")
+            token = initial["state"]["target_token"]
+            _status, current = _json_request(url, f"{base}/roi/current")
+            roi = current.get("roi", current)
+            save_status, saved = _json_request(
+                url, f"{base}/save", method="POST",
+                payload={
+                    "points": roi["points"],
+                    "not_visible": [1, 2],
+                    "target_token": token,
+                    "advance": False,
+                },
+            )
+            apply_status, applied = _json_request(
+                url, f"{base}/apply", method="POST",
+                payload={
+                    "apply_id": "http-one-placed",
+                    "checkpoint_snapshot_sha256": saved["state"]["checkpoint_snapshot_sha256"],
+                    "target_token": token,
+                },
+            )
+            _status, after = _json_request(url, f"{base}/roi/current")
+
+        # The Save response says it, before anything is applied.
+        assert save_status == 200, saved
+        assert saved["result"]["applied"] is False
+        assert saved["result"]["not_usable_notice"]["reason"] == "fewer_than_two_placed_points"
+        assert saved["result"]["not_usable_notice"]["message"].startswith(
+            "This row was saved as not usable: fewer than two points are placed."
+        )
+        # Apply writes the row as saved; the editor's Reason line then shows the tag.
+        assert apply_status == 200, applied
+        assert session.refined["usable_keypoints"][0] == np.False_
+        after_roi = after.get("roi", after)
+        assert after_roi["reason"] == "manual_correction|fewer_than_two_placed_points"
+        assert after_roi["status"]["usable_keypoints"] is False
     finally:
         store.close()
