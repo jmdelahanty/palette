@@ -64,6 +64,8 @@ from fisheye.training.mask_tail_keypoints import (
     SCHEMA_NAME,
     RASTER_INDEX_POINTS,
     recipe_for_schema,
+    supervised_mask_pixels,
+    supervision_after_edits,
     recipe_point_convention,
     recipe_with_visible_endpoint,
     registered_recipe,
@@ -308,6 +310,36 @@ def _capture(
             raise ValueError(f"Mask/keypoint row identity mismatch: {name}")
         identities[name] = values
     masks = np.asarray(mask["masks_roi"][:])
+    source_mask_name = _safe_name(mask.attrs.get("source_subject_mask_run") or "")
+    original = root[f"subject_mask_runs/{source_mask_name}"]
+    if keypoint_source_crop_run_from_attributes(original.attrs) != crop_name:
+        raise ValueError("Mask source crop mismatch")
+    binding = dict(pose.attrs["source_bindings"])
+    # Retain the original supplier declaration without recursive generations.
+    binding.pop("mask_apply_refresh", None)
+    # Supervision: the snapshot's, plus every row/component a person applied
+    # an edit to in the editable run (all true for fully supervised versions).
+    if tuple(original.attrs.get("mask_labels") or ()) != labels:
+        raise ValueError("Mask snapshot and editable run label order differ")
+    target_valid, supervision_record = supervision_after_edits(
+        np.asarray(original["target_valid_channels"][:], dtype=bool),
+        (
+            np.asarray(mask["edit_applied"][:], dtype=bool)
+            if "edit_applied" in mask
+            else np.zeros((len(masks), len(labels)), dtype=bool)
+        ),
+        masks, labels, binding=binding,
+        row_identity=lambda row: {
+            key: int(identities[name][row])
+            for name, key in (
+                ("source_training_crop_row_ids", "source_crop_row_id"),
+                ("frame_indices", "frame_index"),
+            )
+            if name in identities
+        },
+        snapshot_run=str(original.path), editable_run=str(mask.path),
+    )
+    derivation_masks = supervised_mask_pixels(masks, target_valid)
     points = np.asarray(pose["keypoints_roi"][:])
     manual = np.asarray(pose["keypoint_manual_edit"][:], dtype=bool)
     origins = np.asarray(pose["keypoint_origin"][:])
@@ -389,7 +421,7 @@ def _capture(
         for key in accepted:
             accepted_rows[int(key)] = True
         legacy_now = derive_tail_seed(
-            masks, labels, points[:, :3], schema_name=schema_name,
+            derivation_masks, labels, points[:, :3], schema_name=schema_name,
             accepted_crop_border_rows=accepted_rows if accepted else None,
             point_convention=point_convention,
         )
@@ -409,13 +441,6 @@ def _capture(
         or len(original_reasons) != n
     ):
         raise ValueError("Invalid dense mask or manual-origin provenance")
-    source_mask_name = _safe_name(mask.attrs.get("source_subject_mask_run") or "")
-    original = root[f"subject_mask_runs/{source_mask_name}"]
-    if keypoint_source_crop_run_from_attributes(original.attrs) != crop_name:
-        raise ValueError("Mask source crop mismatch")
-    binding = dict(pose.attrs["source_bindings"])
-    # Retain the original supplier declaration without recursive generations.
-    binding.pop("mask_apply_refresh", None)
     proof = {
         "schema_id": SUCCESSOR_FORMAT_SCHEMAS[SUCCESSOR_FORMAT_POLICIES[successor_format]],
         "policy": SUCCESSOR_FORMAT_POLICIES[successor_format],
@@ -443,6 +468,10 @@ def _capture(
         },
         "recovered_review_qc": dict(pose.attrs["recovered_review_qc"]),
     }
+    if supervision_record is not None:
+        # Recorded in the refresh proof (the successor's own record), only when
+        # an edit supervised a part the source left unsupervised.
+        proof["supervision_from_edits"] = supervision_record
     if selected_rows is not None:
         proof["geometry_upgrade"] = {
             "method": HEAD_ANCHORED_CENTERLINE_METHOD,
@@ -475,7 +504,7 @@ def _capture(
     )
     if fallback:
         row_method_codes = _fallback_method_codes(
-            masks, labels, points, schema_name=schema_name, accepted=accepted,
+            derivation_masks, labels, points, schema_name=schema_name, accepted=accepted,
             point_convention=point_convention,
         )
         proof["tail_method_selection"] = {
@@ -491,7 +520,7 @@ def _capture(
         "masks_roi": masks,
         "head_keypoints_roi": points[:, :3].copy(),
         "detection_source": np.asarray(original["detection_source"][:]),
-        "target_valid_channels": np.asarray(original["target_valid_channels"][:]),
+        "target_valid_channels": target_valid,
     }
     if not reference_crop:
         # v1 copies the crop run's pixels and boxes into its own crop run.

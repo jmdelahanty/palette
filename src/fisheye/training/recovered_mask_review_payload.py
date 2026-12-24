@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from fisheye.shared.detect_reason_codec import decode_reason_bytes, write_reason_columns
+from fisheye.shared.detect_reason_codec import (
+    decode_reason_bytes,
+    encode_reason_bytes,
+    write_reason_columns,
+)
 from fisheye.shared.refined_subject_mask_mutation import (
     stamp_refined_subject_mask_editable_draft,
 )
@@ -32,6 +36,9 @@ from fisheye.shared.zarr_run_completion import (
     require_runs_parent,
 )
 from fisheye.training.mask_tail_keypoints import (
+    supervised_mask_pixels,
+    unsupervised_derivation_blocks,
+    unsupervised_reason,
     HEAD_POINT_LABELS,
     RASTER_INDEX_POINTS,
     mask_head_orientation,
@@ -122,6 +129,43 @@ def _array(group, name, data):
         else (min(256, len(values)), *values.shape[1:])
     )
     group.create_array(name, data=values, chunks=chunks)
+
+
+def _mark_unsupervised_rows(derived, unsupervised, labels, *, head_source):
+    """Tail and snout of rows whose unsupervised components block them: missing.
+
+    The points are NaN with origin ``missing``, and the reason names the
+    components (``mask_component_unsupervised:...``), as a failed tail's does.
+    """
+    snout_reasons = (
+        list(decode_reason_bytes(derived["snout_failure_reason_bytes"]))
+        if "snout_valid" in derived
+        else None
+    )
+    for row in np.flatnonzero(unsupervised.any(axis=1)):
+        missing = [str(labels[c]) for c in np.flatnonzero(unsupervised[row])]
+        _, tail_blocked, snout_blocked = unsupervised_derivation_blocks(
+            missing, head_source=head_source
+        )
+        reason = unsupervised_reason(missing)
+        if tail_blocked:
+            derived["keypoints_roi"][row, 3:14] = np.nan
+            derived["keypoint_origin"][row, 3:14] = ORIGIN_CODES["missing"]
+            derived["tail_valid"][row] = False
+            derived["tail_failure_reason"][row] = reason
+            for name in ("tail_arc_length_px", "tail_spline_u", "tail_base_polyline_xy", "swim_caudal_anchor_xy"):
+                derived[name][row] = np.nan
+            if "tail_tip_truncated" in derived:
+                derived["tail_tip_truncated"][row] = False
+        if snout_blocked and snout_reasons is not None:
+            derived["keypoints_roi"][row, 18] = np.nan
+            derived["keypoint_origin"][row, 18] = ORIGIN_CODES["missing"]
+            derived["snout_valid"][row] = False
+            snout_reasons[row] = reason
+    if snout_reasons is not None:
+        derived["snout_failure_reason_bytes"] = encode_reason_bytes(
+            np.asarray(snout_reasons, dtype=object)
+        )
 
 
 def build_review_payload(
@@ -304,11 +348,17 @@ def build_review_payload(
         if name in arrays:
             _array(mask, name, arrays[name])
 
+    # Partial supervision: derive only from supervised pixels; rows whose
+    # missing components block a derivation are overridden below.
+    unsupervised = ~np.asarray(arrays["target_valid_channels"], dtype=bool)
+    derivation_masks = supervised_mask_pixels(
+        arrays["masks_roi"], arrays["target_valid_channels"]
+    )
     if derivation_method == "legacy":
         if row_method_codes is not None:
             raise ValueError("Legacy recipe cannot accept per-row method codes")
         derived = derive_tail_seed(
-            arrays["masks_roi"], labels, arrays["head_keypoints_roi"],
+            derivation_masks, labels, arrays["head_keypoints_roi"],
             schema_name=pose_schema, point_convention=point_convention,
             **({"accepted_crop_border_rows": accepted_rows} if accepted_rows is not None else {}),
         )
@@ -325,7 +375,7 @@ def build_review_payload(
             raise ValueError("Invalid per-row tail derivation methods")
         if np.any(codes == 0):
             derived = derive_tail_seed(
-                arrays["masks_roi"], labels, arrays["head_keypoints_roi"],
+                derivation_masks, labels, arrays["head_keypoints_roi"],
                 schema_name=pose_schema, point_convention=point_convention,
                 **({"accepted_crop_border_rows": accepted_rows} if accepted_rows is not None else {}),
             )
@@ -334,7 +384,7 @@ def build_review_payload(
         if np.any(codes == 1):
             selected = codes == 1
             head_anchored = derive_tail_seed(
-                arrays["masks_roi"][selected], labels,
+                derivation_masks[selected], labels,
                 arrays["head_keypoints_roi"][selected],
                 schema_name=pose_schema, method=derivation_method,
                 point_convention=point_convention,
@@ -346,6 +396,11 @@ def build_review_payload(
                 for name, values in head_anchored.items():
                     derived[name][selected] = values
         derived["tail_derivation_method_code"] = codes.copy()
+    if unsupervised.any():
+        _mark_unsupervised_rows(
+            derived, unsupervised, labels,
+            head_source=NATIVE_HEAD_SOURCE_MASKS if mask_head else "keypoints",
+        )
     origins = ORIGIN_CODES
     if mask_head:
         # derive_tail_seed marks finite head points recovered_head; these came
