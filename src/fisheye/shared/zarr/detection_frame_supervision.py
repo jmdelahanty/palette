@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import numpy as np
 import zarr
@@ -30,6 +30,9 @@ from fisheye.shared.zarr.array_factory import create_array_from_plan
 from fisheye.shared.zarr.storage_intent import AccessPattern, WriteMode
 from fisheye.shared.zarr.storage_planner import plan_storage
 from fisheye.shared.zarr.storage_profiles import TRAINING_IMMUTABLE_V1
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadLog
 
 
 DETECTION_TRAINING_SUPERVISION_GROUP = "detection_training_supervision"
@@ -158,7 +161,7 @@ def build_detection_frame_supervision_plan(
     bbox_path: str,
     frame_indices_path: Optional[str],
     n_frames: int,
-    arrays_read: Optional[dict[str, np.ndarray]] = None,
+    reads: Optional["SourceReadLog"] = None,
 ) -> DetectionFrameSupervisionPlan:
     """Build a fail-closed frame-axis plan for one detection-training source.
 
@@ -166,9 +169,10 @@ def build_detection_frame_supervision_plan(
     source frame is either positive or explicitly negative.  Historical sources
     without that surface preserve their positive-only behavior.
 
-    ``arrays_read``, when given, receives the instance frame-index array and a
-    bound decision run's arrays as this call read them, each under its
-    store-relative path.
+    ``reads``, when given, is told what this call read to choose the frame
+    axis: the instance frame-index array, the refined run's frame-review
+    contract attribute, and either the bound decision run's arrays and
+    attributes or that no decision run is bound.
     """
 
     if int(n_frames) <= 0:
@@ -187,8 +191,8 @@ def build_detection_frame_supervision_plan(
         instance_frames = np.arange(instance_count, dtype=np.int64)
     else:
         stored_instance_frames = np.asarray(root[frame_indices_path][:])
-        if arrays_read is not None:
-            arrays_read[str(frame_indices_path).strip("/")] = stored_instance_frames
+        if reads is not None:
+            reads.note_array(frame_indices_path, stored_instance_frames)
         instance_frames = np.asarray(
             stored_instance_frames, dtype=np.int64
         ).reshape(-1)
@@ -226,18 +230,31 @@ def build_detection_frame_supervision_plan(
     refined_run = (
         root.get(f"refined_detect_runs/{run_name}") if run_name is not None else None
     )
-    strict_review_declared = bool(
-        refined_run is not None
-        and refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR)
-        == FRAME_REVIEW_CONTRACT_ID
+    review_contract = (
+        refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR)
+        if refined_run is not None
+        else None
     )
+    strict_review_declared = bool(
+        refined_run is not None and review_contract == FRAME_REVIEW_CONTRACT_ID
+    )
+    if reads is not None and run_name is not None and not has_bound_decisions:
+        # No decision run is bound, so the frame axis rests on these two facts.
+        reads.note_absent(f"{DETECT_FRAME_DECISION_FAMILY}/{run_name}")
+        if refined_run is not None:
+            reads.note_attribute(
+                f"refined_detect_runs/{run_name}",
+                FRAME_REVIEW_CONTRACT_ATTR,
+                FRAME_REVIEW_CONTRACT_ATTR in refined_run.attrs,
+                review_contract,
+            )
     if has_bound_decisions:
         assert run_name is not None
         decisions = load_detect_frame_decisions(
             root,
             source_refined_detect_run=run_name,
             n_frames=int(n_frames),
-            arrays_read=arrays_read,
+            reads=reads,
         )
         variant = FRAME_SUPERVISION_DECISION_RUN
         positive_mask = np.zeros(int(n_frames), dtype=bool)

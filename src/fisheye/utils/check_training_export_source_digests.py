@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Check whether the sources of a merged training export still hold what was exported.
+"""Check whether what a merged training export read from its sources is still there.
 
-A merged export records, per source store, the runs it read, their edit
-revisions, a digest of the label values it read and a digest of the image rows
-it read (``training_export["source_run_digests"]``, see
+A merged export records, per source store and per part (labels, images): the
+arrays it read with a digest of their values, the paths it looked for and did
+not find, and the attributes it read that decide what is exported
+(``training_export["source_run_digests"]``, see
 ``fisheye.shared.training_export_source_digest``). This command re-reads each
-source at the recorded rows and compares.
+source and compares. A part is ``unchanged`` only when every recorded array
+re-reads to the recorded digest, no path recorded absent exists now, and
+every recorded attribute has the presence and value it had.
+
+``unchanged`` does not cover content the exporter never looked at, attributes
+it did not record, rows of per-row arrays it did not read (frames that were
+not exported), or edits made while the export was running.
 
 Read-only: the export and every source store are opened with mode ``r``;
 nothing is written and no registry is opened or imported.
@@ -59,9 +66,45 @@ NO_RECORD_MESSAGE = (
 )
 
 
-def _open_read_only(path: Path) -> Any:
-    # A training store is a mutable archive: direct (unconsolidated) metadata.
-    return open_zarr_group_direct(path, mode="r")
+def _zarr_group_problem(path: Path) -> str | None:
+    """Why ``path`` is not a zarr group on disk, or ``None`` when it is one.
+
+    Decided from the store's own metadata file, not from the exception zarr
+    raises for a path that holds no group: that class differs between zarr
+    versions.
+    """
+
+    if not path.exists():
+        return f"{path} does not exist"
+    if not path.is_dir():
+        return f"{path} is not a directory"
+    metadata = path / "zarr.json"
+    if metadata.is_file():
+        try:
+            node_type = json.loads(metadata.read_text(encoding="utf-8")).get("node_type")
+        except (OSError, ValueError, AttributeError):
+            return f"{metadata} is not readable zarr metadata"
+        return None if node_type == "group" else f"{path} holds a zarr {node_type!r}, not a group"
+    if (path / ".zgroup").is_file():
+        return None
+    return f"{path} holds no zarr group metadata (zarr.json or .zgroup)"
+
+
+def _open_read_only(path: Path) -> tuple[Any | None, str | None]:
+    """The zarr group at ``path`` opened read-only, or ``None`` and why it cannot be opened.
+
+    A training store is a mutable archive: direct (unconsolidated) metadata.
+    After the metadata check only a filesystem error is turned into a reason;
+    anything else zarr raises for a group that is there is left to surface.
+    """
+
+    problem = _zarr_group_problem(path)
+    if problem is not None:
+        return None, problem
+    try:
+        return open_zarr_group_direct(path, mode="r"), None
+    except OSError as exc:
+        return None, f"{path} cannot be read: {exc}"
 
 
 def _selected_rows(export_root: Any, part_record: Mapping[str, Any], source_index: int) -> np.ndarray | None:
@@ -126,14 +169,10 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
         "detail": [],
         "runs": [],
     }
-    store_path = Path(source["store_path"])
-    try:
-        if not store_path.exists():
-            raise FileNotFoundError(f"{store_path} does not exist")
-        store_root = _open_read_only(store_path)
-    except (OSError, ValueError) as exc:
+    store_root, problem = _open_read_only(Path(source["store_path"]))
+    if store_root is None:
         report["status"] = STATUS_STORE_MISSING
-        report["detail"].append(str(exc))
+        report["detail"].append(str(problem))
         return report
     report["runs"], groups = _run_reports(store_root, source)
     missing = [run["path"] for run in report["runs"] if not run["present"]]
@@ -148,11 +187,15 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
             store_root, recorded, part=part,
             selected_rows=_selected_rows(export_root, recorded, int(source["source_index"])),
         )
-        changed[part] = now["sha256"] != recorded["sha256"]
+        changed[part] = not now["unchanged"]
         report[part] = {
             "changed": changed[part],
             "sha256_recorded": recorded["sha256"],
             "sha256_now": now["sha256"],
+            # The three kinds of difference, then all of them in one list.
+            "array_differences": now["array_differences"],
+            "absent_now_present": now["absent_now_present"],
+            "attribute_differences": now["attribute_differences"],
             "differences": now["differences"],
             "notes": now["notes"],
         }
@@ -183,12 +226,9 @@ def check_training_export_source_digests(export_path: Path | str) -> dict[str, A
         report.update({"status": status, "exit_code": EXIT_NO_RECORD, "message": message})
         return report
 
-    try:
-        if not path.exists():
-            raise FileNotFoundError(f"{path} does not exist")
-        export_root = _open_read_only(path)
-    except (OSError, ValueError) as exc:
-        return refused("export_unreadable", f"the export cannot be opened: {exc}")
+    export_root, problem = _open_read_only(path)
+    if export_root is None:
+        return refused("export_unreadable", f"the export cannot be opened: {problem}")
     training_export = export_root.attrs.get("training_export")
     if not isinstance(training_export, Mapping) or SOURCE_RUN_DIGESTS_KEY not in training_export:
         return refused("no_record", NO_RECORD_MESSAGE)

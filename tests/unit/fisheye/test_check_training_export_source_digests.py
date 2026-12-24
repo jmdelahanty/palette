@@ -214,13 +214,20 @@ def test_an_edited_mask_value_is_labels_changed_only(export, stores, capsys) -> 
     _flip_mask_value(stores[1])
     assert check.main(["--export", str(export)]) == 1
     lines = capsys.readouterr().out.strip().splitlines()
-    assert lines[1] == f"source 1  rec_1  labels_changed  {stores[1]}"
+    assert lines[1] == (f"source 1  rec_1  labels_changed  {stores[1]}  "
+                        "[the labels values read differ from the digest taken at export]")
     assert lines[2] == "2 sources: 1 labels_changed, 1 unchanged"
     report = check.check_training_export_source_digests(export)
     assert report["status"] == "changed" and report["exit_code"] == 1
     changed = report["sources"][1]
     assert changed["labels"]["changed"] is True and changed["images"]["changed"] is False
     assert changed["labels"]["sha256_now"] != changed["labels"]["sha256_recorded"]
+    # The three kinds of difference are kept apart, and joined in ``differences``.
+    assert changed["labels"]["array_differences"] == [
+        "the labels values read differ from the digest taken at export"]
+    assert changed["labels"]["absent_now_present"] == [] and changed["labels"]["attribute_differences"] == []
+    assert changed["labels"]["differences"] == changed["labels"]["array_differences"]
+    assert changed["images"]["differences"] == []
     assert _statuses(export) == ["unchanged", "labels_changed"]
 
 
@@ -334,10 +341,99 @@ def test_a_moved_store_is_source_store_missing(export, stores, capsys) -> None:
     assert "labels" not in report["sources"][0] and report["sources"][0]["runs"] == []
 
 
-def test_a_store_path_that_is_not_a_zarr_group_is_source_store_missing(export, stores) -> None:
-    shutil.rmtree(stores[0])
-    stores[0].mkdir()
+def _replace_with(store: Path, kind: str) -> None:
+    shutil.rmtree(store)
+    if kind == "empty directory":
+        store.mkdir()
+    elif kind == "file":
+        store.write_text("not a store", encoding="utf-8")
+    elif kind == "array":
+        zarr.create_array(str(store), shape=(2,), dtype=np.uint8)
+    elif kind == "unreadable metadata":
+        store.mkdir()
+        (store / "zarr.json").write_text("{not json", encoding="utf-8")
+    elif kind == "metadata that is not an object":
+        store.mkdir()
+        (store / "zarr.json").write_text("[]", encoding="utf-8")
+    else:
+        raise AssertionError(kind)
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("empty directory", "holds no zarr group metadata"),
+    ("file", "is not a directory"),
+    ("array", "holds a zarr 'array', not a group"),
+    ("unreadable metadata", "is not readable zarr metadata"),
+    ("metadata that is not an object", "is not readable zarr metadata"),
+])
+def test_a_store_path_that_holds_no_zarr_group_is_source_store_missing(export, stores, kind, reason) -> None:
+    # Decided from the store's metadata file, never from the exception class zarr raises.
+    _replace_with(stores[0], kind)
+    report = check.check_training_export_source_digests(export)
+    assert [source["status"] for source in report["sources"]] == ["source_store_missing", "unchanged"]
+    assert reason in report["sources"][0]["detail"][0]
+    assert report["exit_code"] == 1
+
+
+@pytest.mark.parametrize("kind", ["empty directory", "file", "array", "unreadable metadata"])
+def test_an_export_path_that_holds_no_zarr_group_exits_2(export, kind: str, capsys) -> None:
+    _replace_with(export, kind)
+    assert check.main(["--export", str(export)]) == 2
+    assert "the export cannot be opened" in capsys.readouterr().out
+    assert check.check_training_export_source_digests(export)["status"] == "export_unreadable"
+
+
+def test_the_open_does_not_depend_on_what_zarr_raises_for_a_missing_group(export, stores, monkeypatch) -> None:
+    # Whatever class another zarr version raises, the answer is the same: zarr is not asked.
+    opened: list[Path] = []
+    real = check.open_zarr_group_direct
+
+    def recording(path, *, mode):
+        opened.append(Path(path))
+        return real(path, mode=mode)
+
+    monkeypatch.setattr(check, "open_zarr_group_direct", recording)
+    _replace_with(stores[0], "empty directory")
     assert _statuses(export) == ["source_store_missing", "unchanged"]
+    assert stores[0] not in opened and stores[1] in opened
+
+
+def test_a_filesystem_error_while_opening_is_a_reason_and_any_other_error_surfaces(export, monkeypatch) -> None:
+    def denied(path, *, mode):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(check, "open_zarr_group_direct", denied)
+    report = check.check_training_export_source_digests(export)
+    assert report["status"] == "export_unreadable" and "Permission denied" in report["message"]
+
+    def broken(path, *, mode):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(check, "open_zarr_group_direct", broken)
+    with pytest.raises(RuntimeError, match="a bug"):
+        check.check_training_export_source_digests(export)
+
+
+def test_a_zarr_v2_source_store_is_opened(tmp_path: Path) -> None:
+    store = tmp_path / "v2_training.zarr"
+    root = zarr.open_group(str(store), mode="w", zarr_format=2)
+    run = root.create_group("keypoint_runs").create_group("kp_001")
+    run.create_array("keypoints", data=np.arange(12, dtype=np.float32).reshape(3, 2, 2))
+    crop = root.create_group("crop_runs").create_group(CROP)
+    crop.create_array("roi_images", data=np.arange(48, dtype=np.uint8).reshape(3, 4, 4))
+    assert (store / ".zgroup").is_file() and not (store / "zarr.json").exists()
+    labels = sd.SourceRowsHasher("labels")
+    labels.add("keypoint_runs/kp_001/keypoints", np.asarray(run["keypoints"][:]), rows="all")
+    images = sd.SourceRowsHasher("images")
+    images.add(f"{CROP_PATH}/roi_images", np.asarray(crop["roi_images"][:]), rows="all")
+    record = sd.build_source_record(
+        source_index=0, dataset_id="v2", store_path=store,
+        label_runs=[sd.run_reference(run, "keypoint_runs/kp_001")],
+        image_runs=[sd.run_reference(crop, CROP_PATH)], labels=labels, images=images)
+    export = _write_export(tmp_path / "merged.zarr", [record])
+    assert _statuses(export) == ["unchanged"]
+    run["keypoints"][0, 0, 0] = 5.0
+    assert _statuses(export) == ["labels_changed"]
 
 
 @pytest.mark.parametrize("deleted", [RUN_PATH, CROP_PATH])
@@ -390,7 +486,8 @@ def test_a_malformed_record_exits_2(export, capsys) -> None:
 
 def test_an_export_that_cannot_be_opened_exits_2(tmp_path: Path, capsys) -> None:
     assert check.main(["--export", str(tmp_path / "absent.zarr")]) == 2
-    assert "cannot be opened" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "cannot be opened" in out and "does not exist" in out
 
 
 # --- compact mask surfaces, stored values ------------------------------------------

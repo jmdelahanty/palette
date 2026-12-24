@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 import numpy as np
 import zarr
@@ -28,6 +28,9 @@ from fisheye.shared.zarr.array_factory import create_array_from_plan
 from fisheye.shared.zarr.storage_intent import AccessPattern, WriteMode
 from fisheye.shared.zarr.storage_planner import plan_storage
 from fisheye.shared.zarr.storage_profiles import EDITABLE_LOCAL_V1
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadLog
 
 DETECT_FRAME_DECISION_FAMILY = "detect_frame_decision_runs"
 DETECT_FRAME_DECISION_SCHEMA_ID = "palette.detect_frame_decisions"
@@ -115,6 +118,19 @@ _ARRAY_CONTRACTS: Mapping[str, ArrayContract] = MappingProxyType(
 )
 
 
+# The run attributes ``_validate_arrays`` requires exact values of.
+_VALIDATED_RUN_ATTRS = (
+    "schema_id",
+    "schema_version",
+    "source_refined_detect_run",
+    "n_frames",
+    "decision_code_map",
+    "reason_code_map",
+    "selector_eligible",
+    "lifecycle_state",
+)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -135,12 +151,15 @@ def _empty(n_frames: int) -> DetectFrameDecisions:
     )
 
 
-def _source_acquisition_indices(root: zarr.Group, *, n_frames: int) -> np.ndarray:
+def _source_acquisition_indices(
+    root: zarr.Group, *, n_frames: int, reads: "SourceReadLog | None" = None
+) -> np.ndarray:
     raw_video = root.get("raw_video")
     if raw_video is not None and "original_frame_indices" in raw_video:
-        values = np.asarray(
-            raw_video["original_frame_indices"][:], dtype=np.int64
-        ).reshape(-1)
+        stored = np.asarray(raw_video["original_frame_indices"][:])
+        if reads is not None:
+            reads.note_array("raw_video/original_frame_indices", stored)
+        values = np.asarray(stored, dtype=np.int64).reshape(-1)
         if values.shape != (int(n_frames),):
             raise DetectFrameDecisionError(
                 "raw_video/original_frame_indices length does not match the frame-decision axis."
@@ -150,6 +169,8 @@ def _source_acquisition_indices(root: zarr.Group, *, n_frames: int) -> np.ndarra
                 "raw_video/original_frame_indices must be nonnegative and strictly increasing."
             )
         return values
+    if reads is not None:
+        reads.note_absent("raw_video/original_frame_indices")
     return np.arange(int(n_frames), dtype=np.int64)
 
 
@@ -174,15 +195,19 @@ def _validate_arrays(
     source_refined_detect_run: str,
     n_frames: int,
     source_acquisition_frame_index: np.ndarray,
-    arrays_read: dict[str, np.ndarray] | None = None,
+    reads: "SourceReadLog | None" = None,
 ) -> DetectFrameDecisions:
     def _read(name: str) -> np.ndarray:
         stored = np.asarray(run[name][:])
-        if arrays_read is not None:
-            arrays_read[f"{run.path}/{name}".lstrip("/")] = stored
+        if reads is not None:
+            reads.note_array(f"{run.path}/{name}", stored)
         return stored
 
     attrs = dict(run.attrs)
+    if reads is not None:
+        # The attributes checked below, as read.
+        for key in _VALIDATED_RUN_ATTRS:
+            reads.note_attribute(run.path, key, key in attrs, attrs.get(key))
     expected_attrs = {
         "schema_id": DETECT_FRAME_DECISION_SCHEMA_ID,
         "schema_version": DETECT_FRAME_DECISION_SCHEMA_VERSION,
@@ -272,12 +297,13 @@ def load_detect_frame_decisions(
     *,
     source_refined_detect_run: str,
     n_frames: int,
-    arrays_read: dict[str, np.ndarray] | None = None,
+    reads: "SourceReadLog | None" = None,
 ) -> DetectFrameDecisions:
     """Load and deeply validate one bound decision run, or return all-unreviewed.
 
-    ``arrays_read``, when given, receives the bound run's four arrays as read,
-    each under its store-relative path.
+    ``reads``, when given, is told what was read: the bound run's four arrays
+    and the attributes validated, ``raw_video/original_frame_indices`` (or
+    that it is absent), or that no decision run is bound.
     """
 
     run_name = _require_run_component(source_refined_detect_run)
@@ -285,15 +311,17 @@ def load_detect_frame_decisions(
         raise DetectFrameDecisionError("n_frames must be positive.")
     family = root.get(DETECT_FRAME_DECISION_FAMILY)
     if family is None or run_name not in family:
+        if reads is not None:
+            reads.note_absent(f"{DETECT_FRAME_DECISION_FAMILY}/{run_name}")
         return _empty(int(n_frames))
     return _validate_arrays(
         family[run_name],
         source_refined_detect_run=run_name,
         n_frames=int(n_frames),
         source_acquisition_frame_index=_source_acquisition_indices(
-            root, n_frames=int(n_frames)
+            root, n_frames=int(n_frames), reads=reads
         ),
-        arrays_read=arrays_read,
+        reads=reads,
     )
 
 

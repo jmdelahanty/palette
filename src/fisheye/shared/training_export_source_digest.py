@@ -2,20 +2,29 @@
 
 A merged training export names its source runs and the rows it read, but label
 runs in a per-recording ``<recording>_training.zarr`` are edited in place under
-the same name. So that a later reader can tell whether a source still holds
-what was exported, an exporter records, per source store and inside the export
-itself (``training_export["source_run_digests"]``):
+the same name. So that a later reader can tell whether what the exporter read
+from a source is still what the source holds, an exporter records, per source
+store and inside the export itself (``training_export["source_run_digests"]``):
 
 - the label run(s) and image run(s) it read, each with its edit revision
   (:func:`run_reference`; JSON null when the run carries no revision, and
   null with ``edit_revision_unparsed`` when it carries one that is not an int);
-- one sha256 over the LABEL values it read and a separate sha256 over the
-  IMAGE rows it read (``palette.training_export_source_rows_sha256.v1``).
+- per part (``labels``, ``images``): one sha256 over the values it read
+  (``palette.training_export_source_rows_sha256.v1``) with the list of the
+  arrays hashed; ``absent``, the paths it looked for while deciding what to
+  read and did not find; and ``attributes``, the attributes it read that
+  decide what is exported or how the values are interpreted, each as read.
 
-The record is taken at export, from the values the exporter read, in the
-blocks it read them (:class:`SourceRowsHasher`); the source is not read a
+The record is taken at export, from what the exporter read, as it read it
+(:class:`SourceReadLog`, :class:`SourceRowsHasher`); the source is not read a
 second time. An export made before an exporter wrote the record carries none,
 and none is added later.
+
+A part is unchanged (:func:`recompute_source_part`) only when every recorded
+array re-reads to the recorded digest, no path recorded absent exists now, and
+every recorded attribute has the presence and value it had. That says nothing
+about content the exporter never looked at, attributes it did not record,
+rows of per-row arrays it did not read, or edits made while it was exporting.
 
 Digest layout. sha256 seeded with ``<schema id>\\0<part>\\0`` (``part`` is
 ``labels`` or ``images``, so equal bytes in the two parts give different
@@ -40,17 +49,23 @@ survive a change of dtype; it survives rechunking.
   (``<run>/masks_roi``, ``<run>/mask_bitpacked`` or ``<run>/mask_rle``).
   ``read_dense`` binarises a dense ``masks_roi`` too, so an exporter that
   reads masks through ``MaskStore`` hashes these values for every surface;
-- ``strings_utf8_null_terminated``: a variable-length string array, which has
-  no fixed bytes of its own, encoded by :func:`strings_as_bytes` the way a
-  ``reason_bytes`` column is (``detect_reason_codec.encode_reason_bytes``):
-  uint8 ``(strings, width)``, UTF-8, NUL padded, ``width`` the longest string
-  plus one and at least 64. The recorded dtype and shape are the encoded
-  ones. The whole array is read at once.
+- ``strings_length_prefixed_utf8``: a variable-length string array, which has
+  no fixed bytes of its own, encoded by :func:`strings_as_bytes`: the row
+  count, then per row a tag (missing value, string, or another object) and,
+  for a value, its UTF-8 length and bytes. No two different arrays give the
+  same bytes. The recorded dtype and shape are those of the encoded bytes
+  (uint8, one axis). The whole array is read at once.
 
 ``rows`` is ``all`` (every row, by position) or ``selected``; for
 ``selected`` the part's ``selected_rows`` names the export arrays that hold
 the rows: ``export[export_array][export[source_member_array] ==
 source_index]``, in export order.
+
+An ``attributes`` entry is ``{"path", "name", "present", "value"}``: ``path``
+is the store-relative group or array (``""`` for the root), ``value`` a JSON
+copy of what was read, ``null`` when not present. A ``name`` that starts with
+``@`` is the node's own metadata, not a zarr attribute: ``@row_count`` is an
+array's first extent and ``@row_shape`` the rest of its shape.
 
 :func:`recompute_source_part` re-reads a recorded part from a source store
 for ``fisheye.utils.check_training_export_source_digests``.
@@ -60,11 +75,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from fisheye.shared.detect_reason_codec import encode_reason_bytes
 from fisheye.shared.rowset_fingerprint import (
     RowsetFingerprintError,
     declared_rowset_edit_revision,
@@ -81,13 +96,17 @@ ROWS_SELECTED = "selected"
 ROWS_VALUES = (ROWS_ALL, ROWS_SELECTED)
 READ_STORED = "stored"
 READ_MASK_STORE_DENSE = "mask_store_dense"
-READ_STRINGS = "strings_utf8_null_terminated"
+READ_STRINGS = "strings_length_prefixed_utf8"
 READ_VALUES = (READ_STORED, READ_MASK_STORE_DENSE, READ_STRINGS)
 COMPONENT_REVIEW_STATES_KEY = "component_review_states"
 
 _TOP_KEYS = ("schema", "digest_schema_id", "export_tool", "taken", "sources")
 _SOURCE_KEYS = ("source_index", "dataset_id", "store_path", "label_runs", "image_runs", *PARTS)
-_PART_KEYS = ("sha256", "byte_count", "arrays", "selected_rows")
+_PART_KEYS = ("sha256", "byte_count", "arrays", "selected_rows", "absent", "attributes")
+_ATTRIBUTE_KEYS = ("path", "name", "present", "value")
+NODE_ROW_COUNT = "@row_count"
+NODE_ROW_SHAPE = "@row_shape"
+_NODE_METADATA_NAMES = (NODE_ROW_COUNT, NODE_ROW_SHAPE)
 _ARRAY_KEYS = ("path", "dtype", "shape", "rows", "read")
 _SELECTED_ROWS_KEYS = ("export_array", "source_member_array")
 _RUN_REFERENCE_KEYS = ("path", "edit_revision")
@@ -142,8 +161,8 @@ def _check_array_entry(path: Any, dtype: Any, shape: Any, rows: Any, read: Any) 
         raise SourceDigestError(f"{path}: shape must be a list of non-negative ints; got {shape!r}")
     if read == READ_MASK_STORE_DENSE and (resolved != _MASK_STORE_DENSE_DTYPE or len(extents) != 4):
         raise SourceDigestError(f"{path}: a mask_store_dense read is uint8 (rows, components, H, W)")
-    if read == READ_STRINGS and (resolved != _STRING_BYTES_DTYPE or len(extents) != 2):
-        raise SourceDigestError(f"{path}: a {READ_STRINGS} read is uint8 (strings, width)")
+    if read == READ_STRINGS and (resolved != _STRING_BYTES_DTYPE or len(extents) != 1):
+        raise SourceDigestError(f"{path}: a {READ_STRINGS} read is uint8 with one axis")
     if read == READ_STRINGS and rows != ROWS_ALL:
         raise SourceDigestError(f"{path}: a {READ_STRINGS} read covers the whole array (rows='all')")
     return resolved, [int(v) for v in extents]
@@ -155,15 +174,120 @@ def is_string_array(values: Any) -> bool:
     return np.asarray(values).dtype.kind in "OT"
 
 
-def strings_as_bytes(values: Any) -> np.ndarray:
-    """A string array as the uint8 ``(strings, width)`` a ``strings_utf8_null_terminated`` read hashes.
+_STRING_ROW_MISSING = b"\x00"
+_STRING_ROW_TEXT = b"\x01"
+_STRING_ROW_OTHER = b"\x02"
 
-    The encoding is ``reason_bytes``' own (``encode_reason_bytes``), so a
-    string column is hashed in the fixed-width form Palette stores strings in.
+
+def strings_as_bytes(values: Any) -> np.ndarray:
+    """A string array as the uint8 bytes a ``strings_length_prefixed_utf8`` read hashes.
+
+    Layout: the row count (uint64, little endian), then per row, in C order,
+    one tag byte: ``0`` a missing value (``None``); ``1`` a string, followed
+    by its UTF-8 length (uint64, little endian) and bytes; ``2`` any other
+    object, followed by the length and bytes of its ``repr``. Lengths, not
+    terminators, separate the rows, so ``None`` and ``"None"``, or a string
+    with and without a trailing NUL, give different bytes.
     """
 
-    strings = np.asarray(values, dtype=object).reshape(-1)
-    return encode_reason_bytes(np.asarray([str(item) for item in strings.tolist()], dtype=object))
+    items = np.asarray(values, dtype=object).reshape(-1).tolist()
+    parts = [struct.pack("<Q", len(items))]
+    for item in items:
+        if item is None:
+            parts.append(_STRING_ROW_MISSING)
+            continue
+        tag, text = (_STRING_ROW_TEXT, item) if isinstance(item, str) else (_STRING_ROW_OTHER, repr(item))
+        data = text.encode("utf-8", "surrogatepass")
+        parts.append(tag + struct.pack("<Q", len(data)) + data)
+    return np.frombuffer(b"".join(parts), dtype=np.uint8)
+
+
+def _json_copy(value: Any) -> Any:
+    """A JSON-safe copy of an attribute value as read."""
+
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if isinstance(value, Mapping):
+        return {str(key): _json_copy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_copy(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return repr(value)
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _store_path(path: Any) -> str:
+    return str(path).strip("/")
+
+
+class SourceReadLog:
+    """What an exporter read from one source store while exporting it.
+
+    Helpers on an exporter's read path take ``reads: SourceReadLog | None`` and
+    note three things as they happen, so nothing is read twice for the record:
+
+    - :meth:`note_array`: a label array, as read (stored dtype, before any
+      conversion), under its store-relative path;
+    - :meth:`note_absent`: a path that was looked for while deciding what to
+      read and was not there;
+    - :meth:`note_attribute`: an attribute that decides what is exported or how
+      values are interpreted, with whether it was present and its value.
+
+    A later note for the same path or attribute replaces an earlier one, so a
+    log filled while planning and again while copying holds the later read.
+    ``part`` says which part of the record an absence or attribute belongs to.
+    Image rows are not noted here; they go through a :class:`SourceRowsHasher`
+    as they are copied.
+    """
+
+    def __init__(self) -> None:
+        self._arrays: dict[str, np.ndarray] = {}
+        self._absent: dict[str, set[str]] = {part: set() for part in PARTS}
+        self._attributes: dict[str, dict[tuple[str, str], dict[str, Any]]] = {part: {} for part in PARTS}
+
+    @staticmethod
+    def _part(part: str) -> str:
+        if part not in PARTS:
+            raise SourceDigestError(f"part must be one of {list(PARTS)}; got {part!r}")
+        return part
+
+    def note_array(self, path: Any, stored: Any) -> None:
+        key = _store_path(path)
+        self._arrays[key] = np.asarray(stored)
+        for absent in self._absent.values():
+            absent.discard(key)
+
+    def note_absent(self, path: Any, *, part: str = "labels") -> None:
+        key = _store_path(path)
+        self._absent[self._part(part)].add(key)
+        self._arrays.pop(key, None)
+
+    def note_attribute(self, path: Any, name: str, present: bool, value: Any, *, part: str = "labels") -> None:
+        key = _store_path(path)
+        self._attributes[self._part(part)][(key, str(name))] = {
+            "path": key,
+            "name": str(name),
+            "present": bool(present),
+            "value": _json_copy(value) if present else None,
+        }
+
+    def arrays(self) -> dict[str, np.ndarray]:
+        """The label arrays noted, by store-relative path."""
+
+        return dict(self._arrays)
+
+    def absent(self, part: str) -> list[str]:
+        return sorted(self._absent[self._part(part)])
+
+    def attributes(self, part: str) -> list[dict[str, Any]]:
+        noted = self._attributes[self._part(part)]
+        return [dict(noted[key]) for key in sorted(noted)]
 
 
 class SourceRowsHasher:
@@ -210,13 +334,18 @@ class SourceRowsHasher:
             raise SourceDigestError(
                 f"{current['path']}: block shape {list(values.shape)} is not rows of {current['shape']}"
             )
-        data = np.ascontiguousarray(values).tobytes(order="C")
-        if current["hashed"] + len(data) > current["expected"]:
+        size = int(values.nbytes)
+        if current["hashed"] + size > current["expected"]:
             raise SourceDigestError(
                 f"{current['path']}: more than the declared {current['expected']} bytes were given"
             )
-        self._digest.update(data)
-        current["hashed"] += len(data)
+        if size:
+            # The bytes of tobytes(order="C"), without the copy: a C-contiguous
+            # block is hashed in place (a whole frame range can be one block).
+            if not values.flags.c_contiguous:
+                values = np.ascontiguousarray(values)
+            self._digest.update(memoryview(values.reshape(-1).view(np.uint8)))
+        current["hashed"] += size
 
     def end(self) -> None:
         """Close the open array; refuses unless exactly the declared bytes were hashed."""
@@ -316,7 +445,9 @@ def component_review_states(group: Any, labels: Sequence[str] | None = None) -> 
     return states
 
 
-def _part_record(hasher: Any, part: str, selected_rows: Mapping[str, Any] | None) -> dict[str, Any]:
+def _part_record(
+    hasher: Any, part: str, selected_rows: Mapping[str, Any] | None, reads: SourceReadLog | None
+) -> dict[str, Any]:
     if not isinstance(hasher, SourceRowsHasher) or hasher.part != part:
         raise SourceDigestError(f"{part} must be a SourceRowsHasher({part!r})")
     selected = None
@@ -324,7 +455,12 @@ def _part_record(hasher: Any, part: str, selected_rows: Mapping[str, Any] | None
         if not isinstance(selected_rows, Mapping) or set(selected_rows) != set(_SELECTED_ROWS_KEYS):
             raise SourceDigestError(f"{part} selected_rows must name exactly {list(_SELECTED_ROWS_KEYS)}")
         selected = {key: str(selected_rows[key]) for key in _SELECTED_ROWS_KEYS}
-    return {**hasher.result(), "selected_rows": selected}
+    return {
+        **hasher.result(),
+        "selected_rows": selected,
+        "absent": reads.absent(part) if reads is not None else [],
+        "attributes": reads.attributes(part) if reads is not None else [],
+    }
 
 
 def build_source_record(
@@ -338,9 +474,15 @@ def build_source_record(
     images: SourceRowsHasher,
     labels_selected_rows: Mapping[str, Any] | None = None,
     images_selected_rows: Mapping[str, Any] | None = None,
+    reads: SourceReadLog | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One source's record. ``extra`` adds exporter-specific keys beside the common ones."""
+    """One source's record. ``extra`` adds exporter-specific keys beside the common ones.
+
+    ``reads`` gives each part its ``absent`` paths and ``attributes``; without
+    it both are empty, which claims the exporter looked for nothing else and
+    read no attribute that matters.
+    """
 
     record: dict[str, Any] = {
         "source_index": int(source_index),
@@ -348,8 +490,8 @@ def build_source_record(
         "store_path": str(store_path),
         "label_runs": [dict(item) for item in label_runs],
         "image_runs": [dict(item) for item in image_runs],
-        "labels": _part_record(labels, "labels", labels_selected_rows),
-        "images": _part_record(images, "images", images_selected_rows),
+        "labels": _part_record(labels, "labels", labels_selected_rows, reads),
+        "images": _part_record(images, "images", images_selected_rows, reads),
     }
     for key, value in (extra or {}).items():
         if key in record:
@@ -426,6 +568,33 @@ def _validate_part(value: Any, *, where: str) -> None:
             raise SourceDigestError(f"{where}: selected_rows must be null or name {list(_SELECTED_ROWS_KEYS)}")
     elif any(entry["rows"] == ROWS_SELECTED for entry in arrays):
         raise SourceDigestError(f"{where} has selected rows but no selected_rows")
+    absent = value["absent"]
+    if (not isinstance(absent, list) or any(not isinstance(item, str) or not item.strip() for item in absent)
+            or absent != sorted(set(absent))):
+        raise SourceDigestError(f"{where}: absent must be a sorted list of distinct store-relative paths")
+    if paths & set(absent):
+        raise SourceDigestError(f"{where} names {sorted(paths & set(absent))} both read and absent")
+    attributes = value["attributes"]
+    if not isinstance(attributes, list):
+        raise SourceDigestError(f"{where}: attributes must be a list")
+    keys: list[tuple[str, str]] = []
+    for entry in attributes:
+        if not isinstance(entry, Mapping) or set(entry) != set(_ATTRIBUTE_KEYS):
+            raise SourceDigestError(f"{where}: an attribute entry has exactly {list(_ATTRIBUTE_KEYS)}")
+        name = entry["name"]
+        if not isinstance(entry["path"], str) or not isinstance(name, str) or not name:
+            raise SourceDigestError(f"{where}: an attribute entry names a path (\"\" for the root) and a name")
+        if name.startswith("@") and name not in _NODE_METADATA_NAMES:
+            raise SourceDigestError(f"{where}: {name!r} is not one of {list(_NODE_METADATA_NAMES)}")
+        if not isinstance(entry["present"], bool) or (not entry["present"] and entry["value"] is not None):
+            raise SourceDigestError(f"{where}: {entry['path']} {name}: present is a bool and an absent value is null")
+        try:
+            _canonical(entry["value"])
+        except (TypeError, ValueError) as exc:
+            raise SourceDigestError(f"{where}: {entry['path']} {name}: value is not JSON") from exc
+        keys.append((entry["path"], name))
+    if keys != sorted(set(keys)):
+        raise SourceDigestError(f"{where}: attributes must be sorted by path and name, each named once")
 
 
 def validate_source_run_digests(payload: Any) -> dict[str, Any]:
@@ -502,6 +671,30 @@ def _read_selected(array: Any, rows: np.ndarray) -> np.ndarray:
     return np.asarray(array.get_orthogonal_selection((distinct,)))[inverse]
 
 
+def _attribute_now(store_root: Any, path: str, name: str) -> tuple[bool, Any]:
+    """Whether ``name`` is present on the node at ``path`` now, and its value."""
+
+    node = store_root if not path else store_node(store_root, path)
+    if node is None:
+        return False, None
+    if name in _NODE_METADATA_NAMES:
+        if not _is_array(node):
+            return False, None
+        shape = [int(v) for v in node.shape]
+        if name == NODE_ROW_SHAPE:
+            return True, shape[1:]
+        return (True, shape[0]) if shape else (False, None)
+    attrs = node.attrs
+    if name not in attrs:
+        return False, None
+    return True, _json_copy(attrs.get(name))
+
+
+def _attribute_text(present: bool, value: Any) -> str:
+    # Readable JSON; separators are set here so text inside a string value is left as it is.
+    return json.dumps(value, sort_keys=True, separators=(", ", ": ")) if present else "absent"
+
+
 def recompute_source_part(
     store_root: Any,
     part_record: Mapping[str, Any],
@@ -518,13 +711,19 @@ def recompute_source_part(
     source_path)`` replaces ``open_mask_store(..., prefer="dense")`` for
     ``mask_store_dense`` arrays.
 
-    Returns ``{"sha256", "byte_count", "differences", "notes"}``. An array that
-    is absent, unreadable, or whose dtype or shape is no longer the recorded
-    one is a change, not an error: it is listed in ``differences`` and
-    ``sha256`` is ``None``. Otherwise ``sha256`` is the digest of the values
-    now in the store, to compare with ``part_record["sha256"]``. ``notes``
-    holds remarks that are not changes. Raises :class:`SourceDigestError` only
-    for a malformed record or missing ``selected_rows``.
+    The part is ``unchanged`` only when all three hold: every recorded array
+    re-reads to the recorded digest; no path recorded ``absent`` exists now;
+    every recorded attribute has the presence and value it had.
+
+    Returns ``{"unchanged", "sha256", "byte_count", "array_differences",
+    "absent_now_present", "attribute_differences", "differences", "notes"}``.
+    The three lists say, in plain words, what failed each condition, and
+    ``differences`` is the three joined. An array that is absent, unreadable,
+    or whose dtype or shape is no longer the recorded one is a change, not an
+    error, and then ``sha256`` is ``None``; otherwise ``sha256`` is the digest
+    of the values now in the store. ``notes`` holds remarks that are not
+    changes. Raises :class:`SourceDigestError` only for a malformed record or
+    missing ``selected_rows``.
     """
 
     _validate_part(part_record, where=str(part))
@@ -565,7 +764,7 @@ def recompute_source_part(
                 if now_dtype.kind not in "OTU":
                     differences.append(f"{path}: was strings, is {now_dtype.str} {full_shape}")
                     continue
-                # Its encoded width is known only from its values: read it whole, once.
+                # Its encoded size is known only from its values: read it whole, once.
                 array = strings_as_bytes(array[...])
                 now_dtype, full_shape = array.dtype, [int(v) for v in array.shape]
         if rows == ROWS_SELECTED:
@@ -579,9 +778,15 @@ def recompute_source_part(
         else:
             now_shape = full_shape
         if now_dtype != recorded_dtype or now_shape != recorded_shape:
-            differences.append(
-                f"{path}: was {recorded_dtype.str} {recorded_shape}, is {now_dtype.str} {now_shape}"
-            )
+            if read == READ_STRINGS:
+                differences.append(
+                    f"{path}: its strings differ (encoded as {recorded_shape[0]} bytes at export, "
+                    f"{now_shape[0]} now)"
+                )
+            else:
+                differences.append(
+                    f"{path}: was {recorded_dtype.str} {recorded_shape}, is {now_dtype.str} {now_shape}"
+                )
             continue
         if differences:
             continue  # no digest can be given any more; keep listing what differs
@@ -599,11 +804,36 @@ def recompute_source_part(
                              else array[start:stop])
                 hasher.update(np.asarray(block))
         hasher.end()
-    if differences:
-        return {"sha256": None, "byte_count": 0, "differences": differences, "notes": notes}
-    result = hasher.result()
-    return {"sha256": result["sha256"], "byte_count": result["byte_count"],
-            "differences": [], "notes": notes}
+    sha256, byte_count = None, 0
+    if not differences:
+        result = hasher.result()
+        sha256, byte_count = result["sha256"], result["byte_count"]
+        if sha256 != part_record["sha256"]:
+            differences.append(f"the {part} values read differ from the digest taken at export")
+    now_present = [
+        f"{path} is now present; it was absent at export"
+        for path in part_record["absent"]
+        if store_node(store_root, path) is not None
+    ]
+    attribute_differences: list[str] = []
+    for entry in part_record["attributes"]:
+        path, name = str(entry["path"]), str(entry["name"])
+        present, value = _attribute_now(store_root, path, name)
+        if present != entry["present"] or _canonical(value) != _canonical(entry["value"]):
+            attribute_differences.append(
+                f"{path or '(store root)'} {name} was {_attribute_text(entry['present'], entry['value'])}, "
+                f"is {_attribute_text(present, value)}"
+            )
+    return {
+        "unchanged": not (differences or now_present or attribute_differences),
+        "sha256": sha256,
+        "byte_count": byte_count,
+        "array_differences": differences,
+        "absent_now_present": now_present,
+        "attribute_differences": attribute_differences,
+        "differences": [*differences, *now_present, *attribute_differences],
+        "notes": notes,
+    }
 
 
 __all__ = [
@@ -619,7 +849,10 @@ __all__ = [
     "SOURCE_ROWS_DIGEST_SCHEMA_ID",
     "SOURCE_RUN_DIGESTS_KEY",
     "SOURCE_RUN_DIGESTS_SCHEMA",
+    "NODE_ROW_COUNT",
+    "NODE_ROW_SHAPE",
     "SourceDigestError",
+    "SourceReadLog",
     "SourceRowsHasher",
     "TAKEN_AT_EXPORT",
     "array_header_bytes",

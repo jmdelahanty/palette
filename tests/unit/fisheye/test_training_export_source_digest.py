@@ -19,10 +19,21 @@ import zarr
 from zarr.core.dtype import VariableLengthUTF8
 
 from fisheye.shared import training_export_source_digest as sd
-from fisheye.shared.detect_reason_codec import decode_reason_bytes, encode_reason_bytes
 
 MASK_PATH = "refined_subject_masks_runs/run_a/masks_roi"
 IMAGE_PATH = "crop_runs/crop_a/roi_images"
+SELECTED = {"export_array": "a", "source_member_array": "b"}
+
+
+def _part(hasher: sd.SourceRowsHasher, selected_rows=None, absent=(), attributes=()) -> dict:
+    """A part record as ``build_source_record`` makes it."""
+
+    return {**hasher.result(), "selected_rows": selected_rows, "absent": list(absent),
+            "attributes": [dict(item) for item in attributes]}
+
+
+def _attribute(path: str, name: str, value=None, present: bool = True) -> dict:
+    return {"path": path, "name": name, "present": present, "value": value if present else None}
 
 
 def _values(shape=(5, 2, 3), dtype=np.uint8, seed=3) -> np.ndarray:
@@ -105,6 +116,69 @@ def test_a_non_contiguous_block_hashes_its_values_in_c_order() -> None:
     view = values[:, :, ::2]
     assert not view.flags["C_CONTIGUOUS"]
     assert _digest("labels", view) == _digest("labels", np.ascontiguousarray(view))
+
+
+def _reference_digest(part: str, path: str, values: np.ndarray) -> str:
+    """The digest as first written: header, then ``tobytes(order="C")``."""
+
+    digest = hashlib.sha256(f"palette.training_export_source_rows_sha256.v1\0{part}\0".encode())
+    digest.update(sd.array_header_bytes(path, values.dtype, values.shape))
+    digest.update(np.ascontiguousarray(values).tobytes(order="C"))
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("values", [
+    np.arange(24, dtype=np.uint8).reshape(4, 3, 2),
+    np.arange(24, dtype="<i8").reshape(4, 6),
+    np.arange(24, dtype=">i4").reshape(4, 6),
+    np.linspace(0.0, 1.0, 12, dtype=np.float32).reshape(3, 4),
+    np.asarray([True, False, True]),
+    np.asarray([1, 2, 3], dtype=np.uint64),
+    np.asarray(7, dtype=np.int16),
+    np.zeros((0, 4), dtype=np.float32),
+    np.asfortranarray(np.arange(24, dtype=np.int16).reshape(4, 6)),
+    np.arange(48, dtype=np.int16).reshape(4, 12)[:, ::2],
+    np.arange(24, dtype=np.uint8).reshape(4, 6)[::-1],
+    np.asarray(["2026-12-24", "2026-12-25"], dtype="datetime64[D]"),
+], ids=["u1", "i8", "big_endian", "f4", "bool", "u8", "zero_d", "no_rows", "fortran", "strided", "reversed",
+        "datetime"])
+def test_hashing_a_block_in_place_gives_the_bytes_of_tobytes(values: np.ndarray) -> None:
+    hasher = sd.SourceRowsHasher("images")
+    hasher.add(IMAGE_PATH, values, rows="all")
+    assert hasher.result()["sha256"] == _reference_digest("images", IMAGE_PATH, values)
+    assert hasher.result()["byte_count"] == values.nbytes
+    if values.ndim and values.shape[0] > 1:
+        split = sd.SourceRowsHasher("images")
+        split.begin(IMAGE_PATH, values.dtype, values.shape, rows="all")
+        split.update(values[:1])
+        split.update(values[1:])
+        split.end()
+        assert split.result() == hasher.result()
+
+
+def test_update_does_not_copy_a_contiguous_block(monkeypatch) -> None:
+    values = _values(shape=(6, 4, 4))
+    read_only = values.copy()
+    read_only.setflags(write=False)
+    copies: list[int] = []
+    original = np.ascontiguousarray
+
+    def counting(array, *args, **kwargs):
+        copies.append(1)
+        return original(array, *args, **kwargs)
+
+    monkeypatch.setattr(sd.np, "ascontiguousarray", counting)
+    hasher = sd.SourceRowsHasher("images")
+    hasher.begin(IMAGE_PATH, values.dtype, values.shape, rows="all")
+    hasher.update(read_only[:3])
+    hasher.update(values[3:])
+    hasher.end()
+    assert copies == []
+    strided = sd.SourceRowsHasher("images")
+    strided.add(IMAGE_PATH, values[:, ::2], rows="all")
+    assert copies == [1]
+    monkeypatch.undo()
+    assert hasher.result()["sha256"] == _reference_digest("images", IMAGE_PATH, values)
 
 
 def test_the_part_is_in_the_seed() -> None:
@@ -304,6 +378,10 @@ def test_the_record_holds_one_entry_per_source_and_validates() -> None:
     assert set(source) == {"source_index", "dataset_id", "store_path", "label_runs", "image_runs",
                            "labels", "images"}
     assert source["labels"]["selected_rows"] is None and source["images"]["selected_rows"] is None
+    # Without a read log a part claims nothing was looked for and no attribute mattered.
+    assert set(source["labels"]) == {"sha256", "byte_count", "arrays", "selected_rows", "absent", "attributes"}
+    assert source["labels"]["absent"] == [] and source["labels"]["attributes"] == []
+    assert source["images"]["absent"] == [] and source["images"]["attributes"] == []
     assert source["labels"]["sha256"] == _digest("labels", _values())["sha256"]
     assert sd.validate_source_run_digests(payload) == payload
     assert sd.SOURCE_RUN_DIGESTS_KEY == "source_run_digests"
@@ -371,12 +449,35 @@ def _mutations():
             at_source("label_runs", [{"path": "a", "edit_revision": None, "edit_revision_unparsed": ""}]),
             "beside a null edit_revision"),
         "strings read of another shape": (
-            at_array("read", "strings_utf8_null_terminated"), "is uint8 \\(strings, width\\)"),
+            at_array("read", "strings_length_prefixed_utf8"), "is uint8 with one axis"),
+        "absent not a list": (at_labels("absent", "runs/a/class_ids"), "absent must be a sorted list"),
+        "absent unsorted": (at_labels("absent", ["runs/b", "runs/a"]), "absent must be a sorted list"),
+        "absent repeated": (at_labels("absent", ["runs/a", "runs/a"]), "absent must be a sorted list"),
+        "absent empty path": (at_labels("absent", [""]), "absent must be a sorted list"),
+        "absent and read": (at_labels("absent", [MASK_PATH]), "both read and absent"),
+        "attributes not a list": (at_labels("attributes", {}), "attributes must be a list"),
+        "attribute keys": (at_labels("attributes", [{"path": "a", "name": "n", "present": True}]),
+                           "an attribute entry has exactly"),
+        "attribute without a name": (at_labels("attributes", [_attribute("a", "", 1)]), "names a path"),
+        "attribute present not bool": (
+            at_labels("attributes", [{"path": "a", "name": "n", "present": 1, "value": 1}]), "present is a bool"),
+        "absent attribute with a value": (
+            at_labels("attributes", [{"path": "a", "name": "n", "present": False, "value": 1}]),
+            "an absent value is null"),
+        "attribute named twice": (
+            at_labels("attributes", [_attribute("a", "n", 1), _attribute("a", "n", 2)]), "each named once"),
+        "attributes unsorted": (
+            at_labels("attributes", [_attribute("b", "n", 1), _attribute("a", "n", 1)]), "sorted by path and name"),
+        "unknown node metadata name": (
+            at_labels("attributes", [_attribute("a", "@chunks", [1])]), "is not one of"),
         "revision zero as text": (at_source("label_runs", [{"path": "a", "edit_revision": "0"}]),
                                   "edit_revision must be an int or null"),
         "revision bool": (at_source("label_runs", [{"path": "a", "edit_revision": True}]),
                           "edit_revision must be an int or null"),
         "part keys": (lambda payload: payload["sources"][0]["labels"].pop("selected_rows"), "must have exactly"),
+        "part without absent": (lambda payload: payload["sources"][0]["labels"].pop("absent"), "must have exactly"),
+        "part without attributes": (
+            lambda payload: payload["sources"][0]["images"].pop("attributes"), "must have exactly"),
         "short sha256": (at_labels("sha256", "abc123"), "64 lowercase hex"),
         "upper case sha256": (at_labels("sha256", "A" * 64), "64 lowercase hex"),
         "non hex sha256": (at_labels("sha256", "g" * 64), "64 lowercase hex"),
@@ -415,31 +516,50 @@ def test_validate_refuses_a_path_named_twice_in_a_part() -> None:
 # --- string arrays -------------------------------------------------------------
 
 
-def test_strings_are_hashed_in_the_reason_bytes_encoding() -> None:
-    labels = np.asarray(["clean", "manual_edit", ""], dtype=object)
+def test_strings_are_hashed_length_prefixed_so_no_two_arrays_collide() -> None:
+    labels = np.asarray(["clean", "é", ""], dtype=object)
     encoded = sd.strings_as_bytes(labels)
-    assert encoded.dtype == np.uint8 and encoded.shape == (3, 64)
-    assert np.array_equal(encoded, encode_reason_bytes(labels))
-    assert decode_reason_bytes(encoded).tolist() == ["clean", "manual_edit", ""]
+    assert encoded.dtype == np.uint8 and encoded.ndim == 1
+    # Row count, then per row: tag 1, the UTF-8 length, the bytes.
+    assert encoded.tobytes() == (
+        (3).to_bytes(8, "little")
+        + b"\x01" + (5).to_bytes(8, "little") + b"clean"
+        + b"\x01" + (2).to_bytes(8, "little") + "é".encode("utf-8")
+        + b"\x01" + (0).to_bytes(8, "little")
+    )
     assert sd.is_string_array(labels) and not sd.is_string_array(encoded)
-    # Wider than 64 only when a string needs it; no strings is still (0, 64).
-    assert sd.strings_as_bytes(np.asarray(["x" * 70], dtype=object)).shape == (1, 71)
-    assert sd.strings_as_bytes(np.asarray([], dtype=object)).shape == (0, 64)
+    assert sd.strings_as_bytes(np.asarray([], dtype=object)).tobytes() == (0).to_bytes(8, "little")
+
+    def encoded_bytes(values: list) -> bytes:
+        return sd.strings_as_bytes(np.asarray(values, dtype=object)).tobytes()
+
+    # A missing value is not the string "None", and not the empty string.
+    assert encoded_bytes([None]) == (1).to_bytes(8, "little") + b"\x00"
+    assert len({encoded_bytes([None]), encoded_bytes(["None"]), encoded_bytes([""])}) == 3
+    # A trailing NUL is part of the string.
+    assert encoded_bytes(["a"]) != encoded_bytes(["a\x00"])
+    # Row boundaries are lengths, so moving a character between rows shows.
+    assert encoded_bytes(["ab", "c"]) != encoded_bytes(["a", "bc"])
+    assert encoded_bytes(["a", ""]) != encoded_bytes(["a"])
+    # An object that is not a string is not its text.
+    assert encoded_bytes([5]) != encoded_bytes(["5"])
+    # A shape change of the stored array is a flattening here; the rows are what is hashed.
+    assert np.array_equal(sd.strings_as_bytes(np.asarray([["a", "b"]], dtype=object)),
+                          sd.strings_as_bytes(np.asarray(["a", "b"], dtype=object)))
 
     hasher = sd.SourceRowsHasher("labels")
-    hasher.add("runs/a/reason", encoded, rows="all", read="strings_utf8_null_terminated")
+    hasher.add("runs/a/reason", encoded, rows="all", read="strings_length_prefixed_utf8")
     assert hasher.result()["arrays"] == [
-        {"path": "runs/a/reason", "dtype": "|u1", "shape": [3, 64], "rows": "all",
-         "read": "strings_utf8_null_terminated"}]
-    assert hasher.result()["byte_count"] == 3 * 64
+        {"path": "runs/a/reason", "dtype": "|u1", "shape": [int(encoded.size)], "rows": "all",
+         "read": "strings_length_prefixed_utf8"}]
     with pytest.raises(sd.SourceDigestError, match="object dtype"):
         sd.SourceRowsHasher("labels").add("runs/a/reason", labels, rows="all")
-    with pytest.raises(sd.SourceDigestError, match="is uint8 \\(strings, width\\)"):
-        sd.SourceRowsHasher("labels").add("runs/a/codes", np.zeros((2,), np.uint8), rows="all",
-                                          read="strings_utf8_null_terminated")
+    with pytest.raises(sd.SourceDigestError, match="is uint8 with one axis"):
+        sd.SourceRowsHasher("labels").add("runs/a/codes", np.zeros((2, 2), np.uint8), rows="all",
+                                          read="strings_length_prefixed_utf8")
     with pytest.raises(sd.SourceDigestError, match="covers the whole array"):
         sd.SourceRowsHasher("labels").add("runs/a/reason", encoded, rows="selected",
-                                          read="strings_utf8_null_terminated")
+                                          read="strings_length_prefixed_utf8")
 
 
 def test_recompute_reads_a_variable_length_string_array(tmp_path: Path) -> None:
@@ -457,19 +577,23 @@ def test_recompute_reads_a_variable_length_string_array(tmp_path: Path) -> None:
     assert sd.is_string_array(stored)
     hasher = sd.SourceRowsHasher("labels")
     hasher.add("detect_runs/run_a/reason", sd.strings_as_bytes(stored), rows="all",
-               read="strings_utf8_null_terminated")
-    part = {**hasher.result(), "selected_rows": None}
+               read="strings_length_prefixed_utf8")
+    part = _part(hasher)
 
     def now() -> dict:
         return sd.recompute_source_part(_open(path), part, part="labels")
 
-    assert now()["sha256"] == part["sha256"]
-    write(["clean", "manual_edit", "x"])
-    assert now()["sha256"] not in (None, part["sha256"])
-    write(["clean", "manual_edit", "y" * 64])
-    assert now()["differences"] == ["detect_runs/run_a/reason: was |u1 [3, 64], is |u1 [3, 65]"]
+    assert now()["unchanged"] is True and now()["sha256"] == part["sha256"]
+    write(["clean", "manual_edix", ""])  # the same encoded size, other characters
+    changed = now()
+    assert changed["unchanged"] is False and changed["sha256"] not in (None, part["sha256"])
+    assert changed["array_differences"] == ["the labels values read differ from the digest taken at export"]
+    write(["clean", "manual_edits", ""])
+    assert now()["differences"] == [
+        "detect_runs/run_a/reason: its strings differ (encoded as 51 bytes at export, 52 now)"]
     write(["clean", "manual_edit"])
-    assert now()["differences"] == ["detect_runs/run_a/reason: was |u1 [3, 64], is |u1 [2, 64]"]
+    assert now()["differences"] == [
+        "detect_runs/run_a/reason: its strings differ (encoded as 51 bytes at export, 42 now)"]
     run.create_array("reason", data=np.asarray([1, 2, 3], dtype=np.int16), overwrite=True)
     assert now()["differences"] == ["detect_runs/run_a/reason: was strings, is <i2 [3]"]
 
@@ -498,12 +622,16 @@ def test_recompute_reads_all_rows_and_selected_rows_in_the_given_order(tmp_path:
     hasher = sd.SourceRowsHasher("labels")
     hasher.add("keypoint_runs/run_a/keypoints", values[rows], rows="selected")
     hasher.add("keypoint_runs/run_a/names", names, rows="all")
-    part = {**hasher.result(), "selected_rows": {"export_array": "a", "source_member_array": "b"}}
+    part = _part(hasher, SELECTED)
 
     # One row per block, so the block boundaries of the re-read differ from the export's.
     monkeypatch.setattr(sd, "_BLOCK_BYTES", 1)
     now = sd.recompute_source_part(_open(path), part, part="labels", selected_rows=rows)
-    assert now == {"sha256": part["sha256"], "byte_count": part["byte_count"], "differences": [], "notes": []}
+    assert now == {
+        "unchanged": True, "sha256": part["sha256"], "byte_count": part["byte_count"],
+        "array_differences": [], "absent_now_present": [], "attribute_differences": [],
+        "differences": [], "notes": [],
+    }
     assert sd.recompute_source_part(_open(path), part, part="labels",
                                     selected_rows=[5, 3, 0, 3])["sha256"] != part["sha256"]
     assert sd.recompute_source_part(_open(path), part, part="images", selected_rows=rows)["sha256"] != part["sha256"]
@@ -524,7 +652,7 @@ def test_recompute_reports_a_changed_dtype_shape_or_absent_array_as_a_change(tmp
     hasher = sd.SourceRowsHasher("labels")
     hasher.add("keypoint_runs/run_a/keypoints", values, rows="all")
     hasher.add("keypoint_runs/run_a/names", names, rows="all")
-    part = {**hasher.result(), "selected_rows": None}
+    part = _part(hasher)
     assert sd.recompute_source_part(_open(path), part, part="labels")["sha256"] == part["sha256"]
 
     run = _open(path, "r+")["keypoint_runs/run_a"]
@@ -543,7 +671,7 @@ def test_recompute_reports_a_changed_dtype_shape_or_absent_array_as_a_change(tmp
     ]
 
     selected = {**part, "arrays": [dict(part["arrays"][0], rows="selected"), part["arrays"][1]],
-                "selected_rows": {"export_array": "a", "source_member_array": "b"}}
+                "selected_rows": SELECTED}
     now = sd.recompute_source_part(_open(path), selected, part="labels", selected_rows=[0, 1, 2, 9])
     assert now["differences"][0] == "keypoint_runs/run_a/keypoints: selected rows lie outside its 5 rows"
 
@@ -563,10 +691,10 @@ def test_recompute_reads_mask_store_dense_arrays_through_the_mask_store(tmp_path
     dense = sd.SourceRowsHasher("labels")
     dense.add("subject_mask_runs/run_a/masks_roi", (masks > 0).astype(np.uint8), rows="all",
               read="mask_store_dense")
-    dense_part = {**dense.result(), "selected_rows": None}
+    dense_part = _part(dense)
     stored = sd.SourceRowsHasher("labels")
     stored.add("subject_mask_runs/run_a/masks_roi", masks, rows="all", read="stored")
-    stored_part = {**stored.result(), "selected_rows": None}
+    stored_part = _part(stored)
     assert dense_part["sha256"] != stored_part["sha256"]
 
     assert sd.recompute_source_part(_open(path), dense_part, part="labels")["sha256"] == dense_part["sha256"]
@@ -582,7 +710,7 @@ def test_recompute_reads_mask_store_dense_arrays_through_the_mask_store(tmp_path
     picked = sd.SourceRowsHasher("labels")
     picked.add("subject_mask_runs/run_a/masks_roi", (masks[rows] > 0).astype(np.uint8), rows="selected",
                read="mask_store_dense")
-    picked_part = {**picked.result(), "selected_rows": {"export_array": "a", "source_member_array": "b"}}
+    picked_part = _part(picked, SELECTED)
     assert sd.recompute_source_part(_open(path), picked_part, part="labels",
                                     selected_rows=rows)["sha256"] == picked_part["sha256"]
     assert sd.recompute_source_part(_open(path), picked_part, part="labels",
@@ -601,3 +729,146 @@ def test_recompute_reads_mask_store_dense_arrays_through_the_mask_store(tmp_path
     missing = {**dense_part, "arrays": [dict(dense_part["arrays"][0], path="subject_mask_runs/gone/masks_roi")]}
     now = sd.recompute_source_part(_open(path), missing, part="labels")
     assert now["differences"] == ["subject_mask_runs/gone/masks_roi: run 'subject_mask_runs/gone' is absent"]
+
+
+# --- absent paths and attributes ------------------------------------------------
+
+
+def test_the_read_log_keeps_the_later_note_and_sorts_what_it_reports() -> None:
+    log = sd.SourceReadLog()
+    log.note_absent("/runs/a/class_ids")
+    log.note_absent("runs/a/scores")
+    log.note_absent("raw_video/images_ds_rgb", part="images")
+    log.note_array("runs/a/boxes", np.zeros((2, 4), dtype=np.float64))
+    log.note_attribute("raw_video/", "original_resolution", True, (8, np.int64(8)))
+    log.note_attribute("", "height", False, "ignored")
+    log.note_attribute("raw_video", "fps", True, 60.0, part="images")
+    assert log.absent("labels") == ["runs/a/class_ids", "runs/a/scores"]
+    assert log.absent("images") == ["raw_video/images_ds_rgb"]
+    assert list(log.arrays()) == ["runs/a/boxes"] and log.arrays()["runs/a/boxes"].dtype == np.float64
+    assert log.attributes("labels") == [
+        {"path": "", "name": "height", "present": False, "value": None},
+        {"path": "raw_video", "name": "original_resolution", "present": True, "value": [8, 8]},
+    ]
+    assert log.attributes("images") == [{"path": "raw_video", "name": "fps", "present": True, "value": 60.0}]
+
+    # Looked for and absent while planning, read while copying: it was read.
+    log.note_array("runs/a/class_ids", np.zeros((2,), dtype=np.int32))
+    assert log.absent("labels") == ["runs/a/scores"]
+    # And the other way round.
+    log.note_absent("runs/a/boxes")
+    assert sorted(log.arrays()) == ["runs/a/class_ids"]
+    # A later read of an attribute replaces the earlier one.
+    log.note_attribute("raw_video", "original_resolution", True, [16, 8])
+    assert log.attributes("labels")[1]["value"] == [16, 8]
+    with pytest.raises(sd.SourceDigestError, match="part must be one of"):
+        log.note_absent("x", part="masks")
+
+
+def test_a_source_record_takes_absent_paths_and_attributes_from_the_read_log() -> None:
+    log = sd.SourceReadLog()
+    log.note_absent("refined_subject_masks_runs/run_a/seed_valid")
+    log.note_attribute("refined_subject_masks_runs/run_a", "label_schema_id", True, "subject_v1_lr")
+    log.note_attribute("crop_runs/crop_a", "pixel_contract_name", False, None, part="images")
+    record = _record(reads=log)
+    assert record["labels"]["absent"] == ["refined_subject_masks_runs/run_a/seed_valid"]
+    assert record["labels"]["attributes"] == [
+        _attribute("refined_subject_masks_runs/run_a", "label_schema_id", "subject_v1_lr")]
+    assert record["images"]["absent"] == []
+    assert record["images"]["attributes"] == [_attribute("crop_runs/crop_a", "pixel_contract_name", present=False)]
+    sd.build_source_run_digests([record], export_tool="tests.exporter")
+
+
+def _labelled_store(tmp_path: Path) -> tuple[Path, dict]:
+    values = _values(shape=(4, 3), dtype=np.int16)
+    path = _store(tmp_path, values, np.asarray([1, 0], dtype=np.int16))
+    root = _open(path, "r+")
+    root.attrs["height"] = 8
+    root["keypoint_runs/run_a"].attrs.update({"schema": "kp_v1", "reference": {"width": 8, "space": "source"}})
+    hasher = sd.SourceRowsHasher("labels")
+    hasher.add("keypoint_runs/run_a/keypoints", values, rows="all")
+    part = _part(
+        hasher,
+        absent=["keypoint_runs/run_a/visibility", "keypoint_runs/run_b"],
+        attributes=[
+            _attribute("", "height", 8),
+            _attribute("", "width", present=False),
+            _attribute("keypoint_runs/run_a", "reference", {"space": "source", "width": 8}),
+            _attribute("keypoint_runs/run_a", "schema", "kp_v1"),
+            _attribute("keypoint_runs/run_a/keypoints", "@row_count", 4),
+            _attribute("keypoint_runs/run_a/keypoints", "@row_shape", [3]),
+        ],
+    )
+    return path, part
+
+
+def test_a_part_is_unchanged_only_when_arrays_absences_and_attributes_all_hold(tmp_path: Path) -> None:
+    path, part = _labelled_store(tmp_path)
+
+    def now() -> dict:
+        return sd.recompute_source_part(_open(path), part, part="labels")
+
+    # Arrays re-read to the digest, the absent paths are still absent, the attributes are as recorded.
+    fresh = now()
+    assert fresh["unchanged"] is True and fresh["differences"] == []
+
+    # An array or a group now at a path that was absent.
+    _open(path, "r+")["keypoint_runs/run_a"].create_array("visibility", data=np.ones((4,), dtype=np.uint8))
+    _open(path, "r+")["keypoint_runs"].create_group("run_b")
+    changed = now()
+    assert changed["unchanged"] is False
+    assert changed["sha256"] == part["sha256"] and changed["array_differences"] == []
+    assert changed["absent_now_present"] == [
+        "keypoint_runs/run_a/visibility is now present; it was absent at export",
+        "keypoint_runs/run_b is now present; it was absent at export",
+    ]
+    assert changed["attribute_differences"] == [] and changed["differences"] == changed["absent_now_present"]
+
+
+def test_attribute_changes_are_reported_in_plain_words(tmp_path: Path) -> None:
+    path, part = _labelled_store(tmp_path)
+    root = _open(path, "r+")
+    root.attrs["height"] = 16  # changed
+    root.attrs["width"] = 8  # was not present, now is
+    run = root["keypoint_runs/run_a"]
+    attrs = dict(run.attrs)
+    attrs.pop("schema")  # removed
+    attrs["reference"] = {"width": 8, "space": "stored"}  # nested value changed
+    run.attrs.clear()
+    run.attrs.update(attrs)
+    now = sd.recompute_source_part(_open(path), part, part="labels")
+    assert now["unchanged"] is False and now["array_differences"] == [] and now["absent_now_present"] == []
+    assert now["attribute_differences"] == [
+        "(store root) height was 8, is 16",
+        "(store root) width was absent, is 8",
+        'keypoint_runs/run_a reference was {"space": "source", "width": 8}, is {"space": "stored", "width": 8}',
+        'keypoint_runs/run_a schema was "kp_v1", is absent',
+    ]
+
+
+def test_an_attribute_value_is_compared_as_json_whatever_its_key_order(tmp_path: Path) -> None:
+    path, part = _labelled_store(tmp_path)
+    _open(path, "r+")["keypoint_runs/run_a"].attrs["reference"] = {"width": 8, "space": "source"}
+    assert sd.recompute_source_part(_open(path), part, part="labels")["unchanged"] is True
+
+
+def test_node_metadata_attributes_follow_the_array_shape(tmp_path: Path) -> None:
+    path, part = _labelled_store(tmp_path)
+    values = np.asarray(_open(path)["keypoint_runs/run_a/keypoints"][:])
+    run = _open(path, "r+")["keypoint_runs/run_a"]
+    run.create_array("keypoints", data=np.concatenate([values, values[:1]]), overwrite=True)
+    now = sd.recompute_source_part(_open(path), part, part="labels")
+    assert now["array_differences"] == ["keypoint_runs/run_a/keypoints: was <i2 [4, 3], is <i2 [5, 3]"]
+    assert now["attribute_differences"] == ["keypoint_runs/run_a/keypoints @row_count was 4, is 5"]
+    del run["keypoints"]
+    now = sd.recompute_source_part(_open(path), part, part="labels")
+    assert now["attribute_differences"] == [
+        "keypoint_runs/run_a/keypoints @row_count was 4, is absent",
+        "keypoint_runs/run_a/keypoints @row_shape was [3], is absent",
+    ]
+
+
+def test_attribute_text_leaves_colons_and_commas_inside_string_values_alone() -> None:
+    assert sd._attribute_text(True, "2026-02-27T00:00:00+00:00") == '"2026-02-27T00:00:00+00:00"'
+    assert sd._attribute_text(True, {"b": [1, 2], "a": "x,y:z"}) == '{"a": "x,y:z", "b": [1, 2]}'
+    assert sd._attribute_text(False, None) == "absent"

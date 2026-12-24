@@ -10,6 +10,7 @@ from that record.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,7 @@ from fisheye.utils.export_detect_training_zarr import (
     _export_merged,
     validate_merged_training_zarr,
 )
+from tests.unit.fisheye import test_export_detect_training_zarr_letterbox as letterbox
 from tests.unit.fisheye.test_export_detect_training_zarr_paths import (
     _write_detect_source_zarr,
     _write_multi_instance_negative_source_zarr,
@@ -49,9 +51,9 @@ def _open(path: Path, mode: str = "r") -> zarr.Group:
     return zarr.open_group(str(path), mode=mode, use_consolidated=False)
 
 
-def _dataset(name: str, store: Path, run: str, boxes: int) -> DatasetManifest:
+def _dataset(name: str, store: Path, run: str, boxes: int, crop_run: str | None = None) -> DatasetManifest:
     return DatasetManifest(
-        name=name, zarr_path=str(store), dataset_id=name, session_uuid=name, crop_run=None,
+        name=name, zarr_path=str(store), dataset_id=name, session_uuid=name, crop_run=crop_run,
         bbox_array_path=f"{run}/instances/bbox_norm_coords", detection_source_type="refined",
         detection_source_path=f"{run}/instances", includes_interpolated=False, input_format="gray",
         images_ds_shape=[8, 8], total_bboxes=boxes, invalid_bboxes=0,
@@ -112,6 +114,18 @@ def _statuses(export: Path) -> list[str]:
     return [source["status"] for source in check.check_training_export_source_digests(export)["sources"]]
 
 
+def _positive_export(tmp_path: Path, positive: Path, **kwargs) -> Path:
+    return _export(tmp_path, [_dataset("positive_only", positive, POSITIVE_RUN, 4)], **kwargs)
+
+
+def _source_report(export: Path, index: int = 0) -> dict:
+    return check.check_training_export_source_digests(export)["sources"][index]
+
+
+def _exported_frames(export: Path) -> list[int]:
+    return np.asarray(_open(export)["source_index/source_frame_idx"][:]).tolist()
+
+
 # --- the record -------------------------------------------------------------------
 
 
@@ -145,6 +159,40 @@ def test_the_export_records_one_valid_entry_per_source_in_source_order(merged, p
     assert first["images"]["arrays"] == [
         {"path": "raw_video/images_ds", "dtype": "|u1", "shape": [4, 8, 8], "rows": "selected", "read": "stored"}]
     assert first["images"]["selected_rows"] == IMAGE_ROWS
+    # What the export looked for in this source and did not find.
+    assert first["labels"]["absent"] == [
+        "detect_frame_decision_runs/refined_detect_001",
+        "raw_video/images_ds_rgb",
+        "raw_video/images_full",
+        f"{instances}/class_ids",
+        f"{instances}/confidence_scores",
+        f"{instances}/detection_source",
+        f"{instances}/reason",
+        f"{instances}/reason_bytes",
+        f"{instances}/scores",
+        f"{instances}/source_refined_row_ids",
+    ]
+    assert first["images"]["absent"] == []
+    # The attributes it read that decide the frame set and the box mapping.
+    assert first["labels"]["attributes"] == [
+        {"path": "", "name": "height", "present": True, "value": 8},
+        {"path": "", "name": "width", "present": True, "value": 8},
+        {"path": "raw_video", "name": "downsample_transform", "present": False, "value": None},
+        {"path": "raw_video", "name": "original_resolution", "present": True, "value": [8, 8]},
+        {"path": "raw_video/images_ds", "name": "source_to_stored_transform", "present": False, "value": None},
+        {"path": POSITIVE_RUN, "name": "detect_frame_review_contract", "present": False, "value": None},
+    ]
+    # And the pixel attributes of the image format it copied (rgb is not copied here).
+    image_attributes = {(item["path"], item["name"]): item for item in first["images"]["attributes"]}
+    assert image_attributes[("raw_video", "pixel_contract_name")]["value"] == "legacy_gray_uint8_v1"
+    assert image_attributes[("raw_video", "decode_backend")]["value"] == "legacy_import_gray"
+    assert image_attributes[("raw_video", "fps")] == {
+        "path": "raw_video", "name": "fps", "present": False, "value": None}
+    assert {path for path, _name in image_attributes} == {"raw_video", "raw_video/images_ds"}
+    assert {name for _path, name in image_attributes} == {
+        "pixel_contract_name", "raw_pixel_contract_name", "source_pixel_contract_name", "decode_backend",
+        "decode_backend_effective", "source_decode_backend", "source_pixels", "applied_range_semantics",
+        "source_pixel_contract", "source_pixel_range", "fps"}
 
     assert second["label_runs"] == [
         {"path": REVIEWED_RUN, "edit_revision": None}, {"path": DECISION_RUN, "edit_revision": None}]
@@ -157,6 +205,19 @@ def test_the_export_records_one_valid_entry_per_source_in_source_order(merged, p
     assert f"{REVIEWED_RUN}/instances/class_ids" in paths
     assert all(entry["rows"] == "all" and entry["read"] == "stored" for entry in second["labels"]["arrays"])
     assert second["images"]["arrays"][0]["shape"] == [4, 8, 8]
+    # The lineage array the decision run is validated against is read, so it is digested.
+    assert "raw_video/original_frame_indices" in paths
+    assert DECISION_RUN not in second["labels"]["absent"]
+    second_attributes = {(item["path"], item["name"]): item["value"] for item in second["labels"]["attributes"]}
+    # Every source frame is exported for a decision-bound source: the frame count decides the set.
+    assert second_attributes[("raw_video/images_ds", "@row_count")] == 4
+    assert second_attributes[(DECISION_RUN, "n_frames")] == 4
+    assert second_attributes[(DECISION_RUN, "source_refined_detect_run")] == "reviewed"
+    assert {name for path, name in second_attributes if path == DECISION_RUN} == {
+        "schema_id", "schema_version", "source_refined_detect_run", "n_frames", "decision_code_map",
+        "reason_code_map", "selector_eligible", "lifecycle_state"}
+    # The review-contract attribute decides nothing while a decision run is bound.
+    assert (REVIEWED_RUN, "detect_frame_review_contract") not in second_attributes
 
 
 def test_the_frame_decision_digest_is_the_one_the_export_already_records(merged) -> None:
@@ -370,10 +431,14 @@ def test_reason_confidence_and_detection_source_arrays_are_digested(tmp_path: Pa
     by_path = {entry["path"]: entry for entry in first["labels"]["arrays"]}
     prefix = f"{POSITIVE_RUN}/instances"
     assert by_path[f"{prefix}/bbox_norm_coords"]["dtype"] == "<f8"
-    # A variable-length string column has no fixed bytes: hashed in the reason_bytes encoding.
+    # A variable-length string column has no fixed bytes: hashed length-prefixed.
+    encoded = sd.strings_as_bytes(np.asarray(["clean", "manual_edit", "clean", "x"], dtype=object))
     assert by_path[f"{prefix}/reason"] == {
-        "path": f"{prefix}/reason", "dtype": "|u1", "shape": [4, 64], "rows": "all",
-        "read": "strings_utf8_null_terminated"}
+        "path": f"{prefix}/reason", "dtype": "|u1", "shape": [int(encoded.size)], "rows": "all",
+        "read": "strings_length_prefixed_utf8"}
+    # The higher-priority column that was not there is recorded as absent.
+    assert f"{prefix}/reason_bytes" in first["labels"]["absent"]
+    assert f"{prefix}/confidence_scores" in first["labels"]["absent"]
     assert by_path[f"{prefix}/scores"]["dtype"] == "<f8"
     assert by_path[f"{prefix}/detection_source"]["dtype"] == "<i2"
     by_path = {entry["path"]: entry for entry in second["labels"]["arrays"]}
@@ -405,6 +470,305 @@ def test_gray_and_rgb_frames_are_both_digested_when_both_are_copied(tmp_path: Pa
     assert _statuses(merged) == ["unchanged"]
     rgb[5, 7, 7, 2] = 255 - int(rgb[5, 7, 7, 2])
     assert _statuses(merged) == ["images_changed"]
+
+
+# --- content that was absent at export, and attributes -----------------------------------
+#
+# The check re-reads the recorded arrays. A re-export can also change because
+# something the exporter looked for and did not find is there now, or because
+# an attribute it read has another value. Both are recorded and compared.
+
+
+def test_frames_marked_negative_after_export_are_labels_changed(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    assert _exported_frames(merged) == [1, 2, 4, 5]
+    assert _statuses(merged) == ["unchanged"]
+    root = _open(positive, "a")
+    for frame in (0, 3):  # creates detect_frame_decision_runs/refined_detect_001
+        set_detect_frame_negative(root, source_refined_detect_run="refined_detect_001", n_frames=6, frame_index=frame)
+
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["absent_now_present"] == [
+        "detect_frame_decision_runs/refined_detect_001 is now present; it was absent at export"]
+    # No recorded array changed: without the absent paths this would have read as unchanged.
+    assert report["labels"]["array_differences"] == [] and report["labels"]["attribute_differences"] == []
+    assert report["labels"]["sha256_now"] == report["labels"]["sha256_recorded"]
+    assert report["images"]["changed"] is False
+    assert check.main(["--export", str(merged)]) == 1
+    # A re-export does read something else: every frame, two of them negative.
+    again = _positive_export(tmp_path, positive, name="again.zarr")
+    assert _exported_frames(again) == [0, 1, 2, 3, 4, 5]
+    assert _record(again)["sources"][0]["frame_supervision"] == "frame_decision_run"
+    assert _statuses(again) == ["unchanged"]
+
+
+def test_class_ids_added_after_export_are_labels_changed(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    instances = _open(positive, "a")[f"{POSITIVE_RUN}/instances"]
+    instances.create_array("class_ids", data=np.asarray([0, 1, 1, 0], dtype=np.int32))
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["absent_now_present"] == [
+        f"{POSITIVE_RUN}/instances/class_ids is now present; it was absent at export"]
+    assert report["labels"]["array_differences"] == []
+    again = _open(_positive_export(tmp_path, positive, name="again.zarr"))
+    run = again["refined_detect_runs"].attrs["latest"]
+    assert np.asarray(again[f"refined_detect_runs/{run}/instances/class_ids"][:]).tolist() == [0, 1, 1, 0]
+
+
+def test_reason_bytes_added_beside_a_legacy_reason_column_is_labels_changed(tmp_path: Path, positive) -> None:
+    instances = _open(positive, "a")[f"{POSITIVE_RUN}/instances"]
+    reason = instances.create_array("reason", shape=(4,), dtype=VariableLengthUTF8(), fill_value="", chunks=(4,))
+    reason[:] = np.asarray(["clean"] * 4, dtype=object)
+    merged = _positive_export(tmp_path, positive)
+    assert _statuses(merged) == ["unchanged"]
+    # reason_bytes takes priority over reason in read_reason_labels. (The canonical
+    # writer, write_reason_columns, would also delete ``reason``; here both stay.)
+    instances.create_array(
+        "reason_bytes", data=np.frombuffer(b"manual".ljust(64, b"\0") * 4, dtype=np.uint8).reshape(4, 64))
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["absent_now_present"] == [
+        f"{POSITIVE_RUN}/instances/reason_bytes is now present; it was absent at export"]
+    assert report["labels"]["array_differences"] == []  # the legacy column itself is untouched
+
+
+def test_a_changed_original_resolution_is_labels_changed(tmp_path: Path, positive, capsys) -> None:
+    merged = _positive_export(tmp_path, positive)
+    _open(positive, "a")["raw_video"].attrs["original_resolution"] = [16, 8]
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["attribute_differences"] == ["raw_video original_resolution was [8, 8], is [16, 8]"]
+    assert report["labels"]["array_differences"] == [] and report["labels"]["absent_now_present"] == []
+    assert check.main(["--export", str(merged)]) == 1
+    assert "raw_video original_resolution was [8, 8], is [16, 8]" in capsys.readouterr().out
+    # --json keeps the three kinds apart.
+    assert check.main(["--export", str(merged), "--json"]) == 1
+    labels = json.loads(capsys.readouterr().out)["sources"][0]["labels"]
+    assert labels["attribute_differences"] == ["raw_video original_resolution was [8, 8], is [16, 8]"]
+    assert labels["array_differences"] == [] and labels["absent_now_present"] == []
+    assert labels["differences"] == labels["attribute_differences"]
+
+
+def test_a_removed_attribute_is_labels_changed(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    raw = _open(positive, "a")["raw_video"]
+    attrs = {key: value for key, value in dict(raw.attrs).items() if key != "original_resolution"}
+    raw.attrs.clear()
+    raw.attrs.update(attrs)
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["attribute_differences"] == ["raw_video original_resolution was [8, 8], is absent"]
+
+
+@pytest.mark.parametrize("node,name,value,words", [
+    ("raw_video", "downsample_transform", {"mode": "direct_resize"},
+     'raw_video downsample_transform was absent, is {"mode": "direct_resize"}'),
+    (POSITIVE_RUN, FRAME_REVIEW_CONTRACT_ATTR, FRAME_REVIEW_CONTRACT_ID,
+     f'{POSITIVE_RUN} detect_frame_review_contract was absent, is "{FRAME_REVIEW_CONTRACT_ID}"'),
+    ("raw_video/images_ds", "source_to_stored_transform", {"mode": "letterbox"},
+     'raw_video/images_ds source_to_stored_transform was absent, is {"mode": "letterbox"}'),
+])
+def test_an_attribute_that_was_not_there_and_now_is_is_labels_changed(
+    tmp_path: Path, positive, node: str, name: str, value, words: str
+) -> None:
+    merged = _positive_export(tmp_path, positive)
+    recorded = {(item["path"], item["name"]): item for item in _record(merged)["sources"][0]["labels"]["attributes"]}
+    assert recorded[(node, name)] == {"path": node, "name": name, "present": False, "value": None}
+    _open(positive, "a")[node].attrs[name] = value
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["attribute_differences"] == [words]
+
+
+def test_root_size_attributes_are_compared(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    _open(positive, "a").attrs["height"] = 16
+    assert _source_report(merged)["labels"]["attribute_differences"] == ["(store root) height was 8, is 16"]
+
+
+def test_what_was_absent_and_still_is_and_what_was_never_looked_for_stay_unchanged(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    assert len(_record(merged)["sources"][0]["labels"]["absent"]) == 10
+    assert _statuses(merged) == ["unchanged"]
+    root = _open(positive, "a")
+    # Not covered, by design: an array and an attribute the exporter never looks at.
+    root[f"{POSITIVE_RUN}/instances"].create_array("annotator_notes", data=np.zeros((4,), dtype=np.uint8))
+    root[POSITIVE_RUN].attrs["curation_updated_at_utc"] = "2026-12-24T00:00:00+00:00"
+    root.create_group("crop_runs")
+    assert _statuses(merged) == ["unchanged"]
+
+
+def test_a_changed_pixel_attribute_is_images_changed_only(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    _open(positive, "a")["raw_video"].attrs["pixel_contract_name"] = "another_contract_v1"
+    report = _source_report(merged)
+    assert report["status"] == "images_changed"
+    assert report["images"]["attribute_differences"] == [
+        'raw_video pixel_contract_name was "legacy_gray_uint8_v1", is "another_contract_v1"']
+    assert report["images"]["sha256_now"] == report["images"]["sha256_recorded"]
+    assert report["labels"]["changed"] is False
+    # A higher-priority name on the image array was read and absent; it is compared too.
+    _open(positive, "a")["raw_video"].attrs["pixel_contract_name"] = "legacy_gray_uint8_v1"
+    assert _statuses(merged) == ["unchanged"]
+    _open(positive, "a")["raw_video/images_ds"].attrs["raw_pixel_contract_name"] = "another_contract_v1"
+    assert _source_report(merged)["images"]["attribute_differences"] == [
+        'raw_video/images_ds raw_pixel_contract_name was absent, is "another_contract_v1"']
+
+
+def test_more_instances_are_labels_changed(tmp_path: Path, positive) -> None:
+    merged = _positive_export(tmp_path, positive)
+    instances = _open(positive, "a")[f"{POSITIVE_RUN}/instances"]
+    for name, row in (("bbox_norm_coords", np.zeros((1, 4), dtype=np.float32)), ("frame_indices", [5]),
+                      ("source_kind_codes", [1]), ("manual_edit_flags", [False]), ("refined_row_ids", [104]),
+                      ("source_detect_row_index", [204]), ("instance_key", [1004])):
+        stored = np.asarray(instances[name][:])
+        instances.create_array(name, data=np.concatenate([stored, np.asarray(row, dtype=stored.dtype)]),
+                               overwrite=True)
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed" and report["labels"]["sha256_now"] is None
+    assert report["labels"]["array_differences"][0] == (
+        f"{POSITIVE_RUN}/instances/bbox_norm_coords: was <f4 [4, 4], is <f4 [5, 4]")
+    assert len(report["labels"]["array_differences"]) == 7
+
+
+def test_rgb_images_that_appear_after_a_gray_export_are_labels_changed(tmp_path: Path, positive) -> None:
+    # They can carry a transform that would move the boxes, so the export looks for them.
+    merged = _positive_export(tmp_path, positive)
+    _open(positive, "a")["raw_video"].create_array(
+        "images_ds_rgb", data=np.zeros((6, 8, 8, 3), dtype=np.uint8), chunks=(3, 8, 8, 3))
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["absent_now_present"] == [
+        "raw_video/images_ds_rgb is now present; it was absent at export"]
+    assert report["images"]["changed"] is False
+
+
+def test_a_frame_indices_array_at_a_higher_priority_path_is_labels_changed(tmp_path: Path, positive) -> None:
+    # With a crop run in the manifest, crop_runs/<crop>/frame_indices is looked for first.
+    dataset = _dataset("positive_only", positive, POSITIVE_RUN, 4, crop_run="crop_001")
+    merged = _export(tmp_path, [dataset])
+    absent = _record(merged)["sources"][0]["labels"]["absent"]
+    assert "crop_runs/crop_001/frame_indices" in absent and "crop_runs/crop_001/detection_source" in absent
+    assert _statuses(merged) == ["unchanged"]
+    crop = _open(positive, "a").create_group("crop_runs").create_group("crop_001")
+    assert _statuses(merged) == ["unchanged"]  # the group alone is not what was looked for
+    crop.create_array("frame_indices", data=np.asarray([0, 1, 2, 3], dtype=np.int64))
+    report = _source_report(merged)
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["absent_now_present"] == [
+        "crop_runs/crop_001/frame_indices is now present; it was absent at export"]
+    assert _exported_frames(_export(tmp_path, [dataset], name="again.zarr")) == [0, 1, 2, 3]
+
+
+def test_appended_frames_matter_only_where_every_frame_is_exported(tmp_path: Path, positive, reviewed) -> None:
+    merged = _export(tmp_path, [_dataset("positive_only", positive, POSITIVE_RUN, 4),
+                                _dataset("reviewed", reviewed, REVIEWED_RUN, 3)])
+    for store in (positive, reviewed):
+        raw = _open(store, "a")["raw_video"]
+        frames = np.asarray(raw["images_ds"][:])
+        raw.create_array("images_ds", data=np.concatenate([frames, frames[:1]]), chunks=(2, 8, 8), overwrite=True)
+    first, second = check.check_training_export_source_digests(merged)["sources"]
+    # Positive-only: a frame without a box is not exported, so nothing a re-export reads changed.
+    assert first["status"] == "unchanged"
+    # Decision-bound: every frame is exported, so the frame count is part of the labels.
+    assert second["status"] == "labels_changed"
+    assert second["labels"]["attribute_differences"] == ["raw_video/images_ds @row_count was 4, is 5"]
+    assert second["images"]["changed"] is False
+
+
+def test_a_source_whose_boxes_are_moved_records_the_box_space_and_the_transform(tmp_path: Path) -> None:
+    transform = letterbox.sampled_training_downsample_transform(
+        source_hw=(16, 32), target_hw=(8, 8), method="area", preserve_aspect=True)
+    source = tmp_path / "v1_pad.zarr"
+    letterbox._write_source(
+        source, images=np.zeros((1, 8, 8), dtype=np.uint8),
+        boxes=np.asarray([[0.5, 0.5, 0.25, 0.5]], dtype=np.float32), key_base=100,
+        raw_transform=transform, images_ds_transform=transform, box_space=("source_image", 32, 16),
+        images_full_shape=(1, 16, 32),
+    )
+    merged = letterbox._export(tmp_path, [letterbox._dataset(source, "v1_pad", (8, 8))])
+    labels = _record(merged)["sources"][0]["labels"]
+    attributes = {(item["path"], item["name"]): item["value"] for item in labels["attributes"]}
+    instances = "refined_detect_runs/reviewed/instances"
+    # Read only when boxes are moved; an identity source does not record them (see the first test).
+    assert attributes[(instances, "bbox_norm_reference_space")] == "source_image"
+    assert attributes[(instances, "bbox_norm_reference_width")] == 32
+    assert attributes[(instances, "bbox_norm_reference_height")] == 16
+    assert attributes[("raw_video", "downsample_transform")] == transform
+    assert attributes[("raw_video/images_ds", "source_to_stored_transform")] == transform
+    assert attributes[("raw_video/images_full", "@row_shape")] == [16, 32]
+    assert "raw_video/images_full" not in labels["absent"]
+    assert _statuses(merged) == ["unchanged"]
+
+    root = _open(source, "a")
+    root[instances].attrs["bbox_norm_reference_width"] = 64
+    assert _source_report(merged)["labels"]["attribute_differences"] == [
+        f"{instances} bbox_norm_reference_width was 32, is 64"]
+    root[instances].attrs["bbox_norm_reference_width"] = 32
+    root["raw_video"].create_array("images_full", shape=(1, 32, 32), dtype=np.uint8, chunks=(1, 32, 32),
+                                   overwrite=True)
+    assert _source_report(merged)["labels"]["attribute_differences"] == [
+        "raw_video/images_full @row_shape was [16, 32], is [32, 32]"]
+
+
+def test_rechunking_a_source_leaves_the_check_unchanged(tmp_path: Path, positive, reviewed, capsys) -> None:
+    merged = _export(tmp_path, [_dataset("positive_only", positive, POSITIVE_RUN, 4),
+                                _dataset("reviewed", reviewed, REVIEWED_RUN, 3)])
+    for store, run in ((positive, POSITIVE_RUN), (reviewed, REVIEWED_RUN)):
+        root = _open(store, "a")
+        for path, chunks in ((f"{run}/instances/bbox_norm_coords", (1, 4)), (f"{run}/instances/frame_indices", (1,)),
+                             ("raw_video/images_ds", (1, 4, 4))):
+            node = root[path]
+            before = tuple(node.chunks)
+            parent, _, name = path.rpartition("/")
+            root[parent].create_array(name, data=np.asarray(node[:]), chunks=chunks, overwrite=True)
+            assert tuple(root[path].chunks) == chunks != before
+    assert check.main(["--export", str(merged)]) == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1] == "2 sources: 2 unchanged"
+
+
+def _write_tiny_source(path: Path, index: int) -> None:
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    root.attrs.update({"width": 8, "height": 8})
+    raw = root.create_group("raw_video")
+    raw.attrs.update({"original_resolution": [8, 8], "pixel_contract_name": "tiny_gray_uint8_v1"})
+    raw.create_array("images_ds", data=np.full((2, 8, 8), index % 251, dtype=np.uint8))
+    instances = root.create_group("refined_detect_runs").create_group("r").create_group("instances")
+    instances.create_array("bbox_norm_coords", data=np.full((2, 4), 0.25, dtype=np.float32))
+    instances.create_array("frame_indices", data=np.asarray([0, 1], dtype=np.int64))
+    instances.create_array("instance_key", data=np.asarray([2 * index, 2 * index + 1], dtype=np.uint64))
+
+
+def test_many_sources_keep_the_record_small_and_the_check_exact(tmp_path: Path) -> None:
+    count = 150
+    stores = [tmp_path / "sources" / f"s{index:03d}.zarr" for index in range(count)]
+    for index, store in enumerate(stores):
+        _write_tiny_source(store, index)
+    merged = _export(
+        tmp_path, [_dataset(f"s{index:03d}", store, "refined_detect_runs/r", 2) for index, store in enumerate(stores)],
+        copy_batch_size=128,
+    )
+    record = _record(merged)
+    assert [source["source_index"] for source in record["sources"]] == list(range(count))
+    # 4,165 bytes of JSON per source for this layout on 2026-12-24 (most of it
+    # the attributes read); the bound is a guard against growth, not a budget.
+    per_source = len(json.dumps(record)) / count
+    assert 3000 < per_source < 6000, per_source
+    report = check.check_training_export_source_digests(merged)
+    assert report["exit_code"] == 0 and report["counts"] == {"unchanged": count}
+
+    _open(stores[77], "r+")["refined_detect_runs/r/instances/bbox_norm_coords"][1, 0] = 0.5
+    _open(stores[3], "r+")["raw_video/images_ds"][0, 0, 0] = 200
+    _open(stores[149], "a")["refined_detect_runs/r/instances"].create_array(
+        "class_ids", data=np.asarray([0, 1], dtype=np.int32))
+    report = check.check_training_export_source_digests(merged)
+    changed = {source["source_index"]: source["status"] for source in report["sources"]
+               if source["status"] != "unchanged"}
+    assert changed == {3: "images_changed", 77: "labels_changed", 149: "labels_changed"}
+    assert report["counts"] == {"images_changed": 1, "labels_changed": 2, "unchanged": count - 3}
+    assert report["exit_code"] == 1
 
 
 # --- nothing else in the export changed --------------------------------------------------
