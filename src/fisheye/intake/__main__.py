@@ -5,6 +5,9 @@ of the import owners and their children) goes to stderr. Exit codes: 0 done
 (probe true), 65 refused, 75 held by another live job, 1 retryable failure;
 probes exit 0 for a true verdict and 1 for a false one. A usage error exits
 2 (argparse), never 1, so a typo is never retried as transient.
+``inspect-external`` is read-only and outside the runner's contract: it exits
+0 when the folder fits the chosen producer profile and 65 when it does not,
+with its report on stdout in both cases.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from fisheye.intake.outcomes import (
     IntakeRefused,
     exit_code_for,
 )
+from fisheye.shared.external_producer_profiles import PRODUCER_PROFILES
 
 HELD_SCHEMA = "palette.intake.held.v1"
 ERROR_SCHEMA = "palette.intake.error.v1"
@@ -153,6 +157,18 @@ def _parser() -> argparse.ArgumentParser:
     destination(sub)
     sub.add_argument("--json", action="store_true")
 
+    sub = commands.add_parser(
+        "inspect-external",
+        help="Print what Palette would record about a recording made with another "
+             "Orange version. Reads only; writes nothing.",
+    )
+    sub.add_argument("source_dir", type=Path, help="The folder that holds the camera files.")
+    sub.add_argument("--producer-profile", required=True, choices=sorted(PRODUCER_PROFILES),
+                     help="Which Orange version wrote the folder. There is no default.")
+    sub.add_argument("--hash-video", action="store_true",
+                     help="Also measure each video's checksum (reads every video once).")
+    sub.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON.")
+
     for name in ("probe-import", "probe-register"):
         sub = commands.add_parser(name, help="Read-only verdict from durable evidence.")
         sub.add_argument("snapshot_sha", type=_sha_argument)
@@ -172,6 +188,14 @@ def _run(args: argparse.Namespace) -> tuple[int, dict]:
         register_delivery,
     )
 
+    if args.command == "inspect-external":
+        # No destination: this command reads one folder and writes nothing.
+        from fisheye.intake.external import inspect_external
+
+        inspection = inspect_external(
+            args.source_dir, args.producer_profile, hash_video=args.hash_video
+        )
+        return (EXIT_DONE if inspection.fits_profile else EXIT_REFUSED), inspection.to_json()
     destination = require_live_destination_root(
         args.destination_root or default_destination_root()
     )

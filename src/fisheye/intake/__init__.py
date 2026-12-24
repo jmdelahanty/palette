@@ -12,6 +12,13 @@ Five public entry points (docs/design/2026-10-07-intake-single-writer,
 - :func:`probe_import` / :func:`probe_register` - the only definition of
   done, from durable evidence, with replay-stable evidence digests.
 
+One more entry point is read-only and takes nothing in:
+
+- :func:`inspect_external` - what Palette would record about a recording made
+  with another Orange version (a video and a frame table, no sealed marker),
+  and whether the folder fits the chosen producer profile
+  (docs/design/2026-12-24-external-orange-intake, rollout step 1).
+
 The organizer, the recording import owner, the identity authority and the
 shadow-publication gateway stay the owners of what they write; this package
 sequences them and owns only the claims and the exit-code contract.
@@ -33,6 +40,7 @@ deployment at the receipts' producer commit; the refusal JSON names it
 """
 
 from fisheye.intake.discovery import discover
+from fisheye.intake.external import ExternalInspection, inspect_external
 from fisheye.intake.importing import import_delivery
 from fisheye.intake.outcomes import (
     EXIT_DONE,
@@ -50,12 +58,14 @@ __all__ = [
     "EXIT_FAILED",
     "EXIT_HELD",
     "EXIT_REFUSED",
+    "ExternalInspection",
     "IntakeHeld",
     "IntakeRefused",
     "ProbeResult",
     "RegistryWriter",
     "discover",
     "import_delivery",
+    "inspect_external",
     "probe_import",
     "probe_register",
     "register_delivery",
