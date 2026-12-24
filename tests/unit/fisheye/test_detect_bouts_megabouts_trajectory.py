@@ -20,6 +20,8 @@ from fisheye.analysis.bout_segmentation_recipes import (
 )
 from fisheye.analysis.swim_bout_io import (
     SwimBoutIOError,
+    list_swim_bout_run_versions,
+    load_exact_selector_ineligible_swim_bout_tables,
     load_swim_bout_events,
     resolve_swim_bout_candidate,
 )
@@ -312,6 +314,53 @@ def test_direct_writer_leaves_the_selected_run_selected(
     parent = zarr.open_group(str(zarr_path), mode="r")["analysis/swim_bout_runs"]
     assert {name: parent.attrs[name] for name in selectors} == selectors
     assert "latest_pending" not in parent.attrs or parent.attrs["latest_pending"] is None
+
+
+def test_a_megabouts_run_is_listed_with_its_recipe_and_read_as_a_named_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    lowered = MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_V1
+    zarr_path = _archive(tmp_path, monkeypatch)
+    assert list_swim_bout_run_versions(zarr.open_group(str(zarr_path), mode="r")) == []
+    _write(zarr_path, runtime)
+    mod.detect_and_save_bouts(
+        zarr_path, "megabouts_lowered", track_kinematics_run="tk_1", method="megabouts_trajectory",
+        min_gap_duration_s=None, megabouts_runtime=runtime,
+        bout_segmentation_recipe_id=lowered.recipe_id,
+    )
+    # A speed-peak run on the same track: the writer selects it, as before.
+    mod.detect_and_save_bouts(zarr_path, "speed_bouts", track_kinematics_run="tk_1", method="peak_event")
+    root = zarr.open_group(str(zarr_path), mode="r")
+
+    versions = list_swim_bout_run_versions(root)
+    assert [(v.run_name, v.detection_method, v.bout_segmentation_recipe_id) for v in versions] == [
+        ("speed_bouts", "peak_event", None),
+        ("megabouts_bouts", "megabouts_trajectory", RECIPE.recipe_id),
+        ("megabouts_lowered", "megabouts_trajectory", lowered.recipe_id),
+    ]
+    assert [(v.is_selected, v.selector_eligible, v.complete) for v in versions] == [
+        (True, True, True),
+        (False, False, True),
+        (False, False, True),
+    ]
+    assert versions[1].bout_segmentation_recipe_sha256 == RECIPE.digest
+    assert versions[2].bout_segmentation_recipe_sha256 == lowered.digest
+    assert {v.source_track_kinematics_run for v in versions} == {"tk_1"}
+    assert {(v.schema_version, v.layout, v.track_id) for v in versions} == {(8, "compact_tabular_v2", 0)}
+    # Ordinary readers still get the speed-peak run.
+    assert resolve_swim_bout_candidate(root).run_name == "speed_bouts"
+
+    # The candidate reader hands out a Megabouts run by its exact name.
+    tables = load_exact_selector_ineligible_swim_bout_tables(root, run_name="megabouts_bouts")
+    assert tables.run_name == "megabouts_bouts"
+    np.testing.assert_array_equal(
+        np.asarray(tables.bouts)["start_frame"],
+        root["analysis/swim_bout_runs/megabouts_bouts/megabouts_segments/onset_frame"][:],
+    )
+    assert np.asarray(tables.peak_events).shape == (0,)
+    with pytest.raises(SwimBoutIOError):
+        load_exact_selector_ineligible_swim_bout_tables(root, run_name="speed_bouts")
 
 
 def test_cli_writes_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

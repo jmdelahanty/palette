@@ -238,6 +238,98 @@ def discover_swim_bout_candidates(
     return sorted(candidates, key=lambda item: (not item.is_latest, item.run_name))
 
 
+@dataclass(frozen=True)
+class SwimBoutRunVersion:
+    """One swim-bout run of a recording and the detector that made it.
+
+    ``bout_segmentation_recipe_id`` and its digest come from the run's
+    ``bout_segmentation_recipe`` attribute and are ``None`` for a run that does
+    not carry one (speed-method runs written so far).  ``is_selected`` is true
+    for the one run ordinary readers hand out; ``selector_eligible`` says
+    whether ordinary readers may hand the run out at all.  A complete run that
+    is not selector-eligible is a named candidate, read with
+    ``load_exact_selector_ineligible_swim_bout_tables`` and its siblings.
+    """
+
+    run_name: str
+    run_path: str
+    detection_method: str
+    bout_segmentation_recipe_id: Optional[str]
+    bout_segmentation_recipe_sha256: Optional[str]
+    complete: bool
+    selector_eligible: bool
+    is_selected: bool
+    source_track_kinematics_run: Optional[str]
+    track_id: Optional[int]
+    schema_version: Optional[int]
+    layout: Optional[str]
+
+
+def list_swim_bout_run_versions(
+    root: zarr.Group,
+    *,
+    legacy_compatibility: bool = False,
+) -> list[SwimBoutRunVersion]:
+    """List every swim-bout run of a recording with its method and recipe.
+
+    Unlike ``discover_swim_bout_candidates`` this hides nothing: incomplete
+    runs and selector-ineligible candidates are listed and marked, so a
+    consumer can see which segmentations exist before asking for one.  It
+    reads run attributes only.  The selected run sorts first, then by name.
+    """
+
+    parent = _get_child(root, "analysis/swim_bout_runs")
+    if parent is None:
+        return []
+    selected_name = resolve_latest_complete_run_name(
+        parent,
+        legacy_default=legacy_compatibility,
+    )
+    versions: list[SwimBoutRunVersion] = []
+    for run_name in _group_names(parent):
+        run_group = parent[run_name]
+        attrs = _attrs_dict(run_group)
+        recipe = attrs.get("bout_segmentation_recipe")
+        recipe = recipe if isinstance(recipe, Mapping) else {}
+        track_id = attrs.get("track_id")
+        schema_version = attrs.get("schema_version")
+        versions.append(
+            SwimBoutRunVersion(
+                run_name=str(run_name),
+                run_path=f"analysis/swim_bout_runs/{run_name}",
+                detection_method=str(
+                    attrs.get("detection_method") or attrs.get("method") or "unknown"
+                ),
+                bout_segmentation_recipe_id=(
+                    str(recipe["recipe_id"]) if recipe.get("recipe_id") else None
+                ),
+                bout_segmentation_recipe_sha256=(
+                    str(recipe["recipe_sha256"]) if recipe.get("recipe_sha256") else None
+                ),
+                complete=is_run_complete_in_parent(
+                    parent,
+                    run_group,
+                    legacy_default=legacy_compatibility,
+                ),
+                selector_eligible=is_run_selector_eligible(run_group),
+                is_selected=selected_name is not None and str(selected_name) == str(run_name),
+                source_track_kinematics_run=(
+                    str(attrs["source_track_kinematics_run"])
+                    if attrs.get("source_track_kinematics_run") is not None
+                    else None
+                ),
+                track_id=int(track_id) if isinstance(track_id, (int, np.integer)) else None,
+                schema_version=(
+                    int(schema_version)
+                    if isinstance(schema_version, (int, np.integer))
+                    else None
+                ),
+                layout=str(attrs["layout"]) if attrs.get("layout") is not None else None,
+            )
+        )
+    return sorted(versions, key=lambda item: (not item.is_selected, item.run_name))
+
+
 def load_default_swim_bout_tables(
     root: zarr.Group,
     *,
