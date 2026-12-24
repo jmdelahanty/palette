@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tomllib
 from typing import Any
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 import yaml
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 CI_WORKFLOW_PATH = REPOSITORY_ROOT / ".github" / "workflows" / "ci.yml"
+CI_CONSTRAINTS_NAME = "ci-constraints.txt"
 
 
 def _ci_jobs() -> dict[str, dict[str, Any]]:
@@ -170,3 +174,67 @@ def test_subject_shape_fixture_restores_for_all_shards_but_has_one_writer() -> N
     save = by_name["Save canonical subject-shape source fixture"]
     assert save["uses"] == "actions/cache/save@v4"
     assert "subject-shape-fixture-owner.outputs.selected == 'true'" in save["if"]
+
+
+def _ci_constraints() -> dict[str, Requirement]:
+    pins: dict[str, Requirement] = {}
+    text = (REPOSITORY_ROOT / CI_CONSTRAINTS_NAME).read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        requirement = Requirement(line)
+        name = canonicalize_name(requirement.name)
+        assert name not in pins, f"Duplicate CI constraint: {line}"
+        pins[name] = requirement
+    return pins
+
+
+def test_every_ci_install_that_resolves_dependencies_is_constrained() -> None:
+    # --no-deps installs resolve nothing: the project itself, its built wheel,
+    # or a file that pins its own versions.
+    for job_name, job in _ci_jobs().items():
+        for line in _run_commands(job).splitlines():
+            if "pip install" not in line or "--no-deps" in line:
+                continue
+            assert f"-c {CI_CONSTRAINTS_NAME}" in line, (
+                f"CI job {job_name!r} installs without {CI_CONSTRAINTS_NAME}: "
+                f"{line.strip()!r}"
+            )
+
+    for job_name, job in _ci_jobs().items():
+        for step in job["steps"]:
+            options = step.get("with") or {}
+            if options.get("cache") == "pip":
+                assert CI_CONSTRAINTS_NAME in options["cache-dependency-path"], (
+                    f"CI job {job_name!r} caches pip without keying on "
+                    f"{CI_CONSTRAINTS_NAME}."
+                )
+
+
+def test_ci_constraints_are_exact_pins_inside_the_declared_ranges() -> None:
+    pins = _ci_constraints()
+    assert "palette" not in pins
+    for name, requirement in pins.items():
+        specifiers = list(requirement.specifier)
+        assert len(specifiers) == 1 and specifiers[0].operator == "==", name
+        assert "*" not in specifiers[0].version, name
+        assert not requirement.extras and not requirement.marker, name
+        assert requirement.url is None, name
+
+    project = tomllib.loads(
+        (REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]
+    declared = [
+        *project["dependencies"],
+        *project["optional-dependencies"]["dev"],
+        *project["optional-dependencies"]["gpu"],
+    ]
+    for text in declared:
+        requirement = Requirement(text)
+        pin = pins.get(canonicalize_name(requirement.name))
+        if pin is None:
+            continue
+        version = next(iter(pin.specifier)).version
+        assert requirement.specifier.contains(version, prereleases=True), (
+            f"{CI_CONSTRAINTS_NAME} pins {pin}, outside pyproject.toml's {text!r}."
+        )
