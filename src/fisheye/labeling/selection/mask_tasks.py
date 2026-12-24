@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from fisheye.shared.subject_mask_seed_validity import MARKED_ABSENT_COMPONENTS
+
 from .record import SELECTION_RECORD_SCHEMA_ID, validate_selection_record
 from .task_split import split_rows_into_parts, split_task
 
@@ -101,9 +103,12 @@ def mask_task_manifest(
             draw["title"] = f"Draw missing {component} · {len(missing)} rows · {recording_id}"
             draw["priority"] = int(empty_seed_priority)
             draw["notes"] = (
-                f"The model left {component} empty on these rows. Draw it, or save without "
-                "drawing if the part cannot be seen; a row saved without drawing is not "
+                f"The model left {component} empty on these rows. Draw it, or mark it absent "
+                "if the part cannot be seen; a row neither drawn nor marked absent is not "
                 "used as a label."
+                if component in MARKED_ABSENT_COMPONENTS else
+                f"The model left {component} empty on these rows. Draw it; a row that is "
+                "not drawn is not used as a label."
             )
             draw["scope"] = {**scope, "target_roi_indices": missing}
             tasks = [draw]
