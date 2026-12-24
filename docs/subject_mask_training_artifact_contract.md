@@ -542,6 +542,9 @@ what it read from each source so a model trained from it can be promoted:
   read (only run names, `masks_roi` shapes, crop-run names and dataset ids
   are read first), and again after the copy; a difference refuses the
   export, which is left without completion markers or receipt.
+- With `--registry`, each source's dataset id is its one registered
+  per-recording row, looked up read-only by path; an unregistered store is
+  refused and the store is never rescanned.
 - It needs `refined_subject_masks_runs` sources with every available
   component approved, an explicit `--subject-label-schema`, one source per
   dataset, source runs whose `source_crop_row_ids` are `0..N-1` with frame
@@ -558,11 +561,11 @@ the export's rows, run, crop run, label schema, recorded approvals and
 splits; recomputes each source's selection at its registered path; compares
 the export's images, masks and target validity with each source row by row;
 and blocks promotion when any of that fails or a source is no longer
-registered at the same path. A declared COCO conversion (below, a
-`training_data_export` input) must name a merged export input of the same
-registration by tree digest; like every `training_data_export` it blocks
-promotion, so a model trained through the conversion cannot be promoted yet
-(its content is not compared with the export). The full list is in the design note
+registered at the same path. A merged export input must be named by tree
+digest by a declared, verified COCO conversion (below, a
+`training_data_export` input), and like every `training_data_export` that
+declaration blocks promotion: no promptable model can be promoted yet (the
+conversion's content is not compared with the export). The full list is in the design note
 `docs/design/2026-12-23-sam3-retrain-export/README.md`.
 
 Without these options the export is unchanged, byte for byte apart from
