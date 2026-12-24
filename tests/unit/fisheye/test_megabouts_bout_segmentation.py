@@ -236,6 +236,8 @@ def _real_runtime() -> mod.MegaboutsSegmentationRuntime:
             checkout if (checkout / "megabouts").is_dir() else None
         )
     except RuntimeError as exc:
+        if os.environ.get("PALETTE_REQUIRE_MEGABOUTS") == "1":
+            raise
         pytest.skip(f"Megabouts is not importable here: {exc}")
 
 

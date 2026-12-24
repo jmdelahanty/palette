@@ -1,0 +1,17 @@
+# Megabouts, the package behind the megabouts_trajectory bout-segmentation
+# recipes (fisheye.analysis.megabouts_bout_segmentation).
+#
+# Install with --no-deps, after Palette's own dependencies:
+#
+#   python -m pip install --no-deps --require-hashes -r requirements-megabouts.txt
+#
+# Megabouts 0.1.2 declares numpy==1.26.4; Palette needs numpy>=2. A normal
+# install would downgrade numpy, so Megabouts cannot be a pyproject dependency
+# or extra. Its trajectory preprocessing and segmentation run on numpy 2.2 (the
+# recipe tests run them); what they import (numpy, pandas, scipy,
+# scikit-learn, pybaselines, matplotlib) Palette already requires. Megabouts'
+# sparse coding needs sporco, which Palette does not install or use.
+#
+# Licence: non-commercial research and academic use (Fundação Champalimaud).
+megabouts==0.1.2 \
+    --hash=sha256:90f3c14d08e024f2520111455a81e375400e2244c9c03e08283249b7914e0754

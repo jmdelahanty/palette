@@ -224,6 +224,9 @@ jobs:
       MPLBACKEND: Agg
       PALETTE_PYTHON: python
       PYTHONUNBUFFERED: "1"
+      # The Megabouts recipe tests fail here instead of skipping when
+      # Megabouts cannot be imported.
+      PALETTE_REQUIRE_MEGABOUTS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -235,7 +238,9 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-megabouts.txt
 
       - name: Restore persistent test fixtures
         uses: actions/cache@v4
@@ -249,6 +254,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,gpu]"
+          # Megabouts pins numpy 1.26; see requirements-megabouts.txt.
+          python -m pip install --no-deps --require-hashes -r requirements-megabouts.txt
 
       - name: Select canonical subject-shape fixture owner
         id: subject-shape-fixture-owner

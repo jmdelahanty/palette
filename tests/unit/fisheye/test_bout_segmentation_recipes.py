@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import os
 from pathlib import Path
 import sys
@@ -179,8 +180,12 @@ def test_megabouts_recipe_equals_the_package_defaults_when_megabouts_is_present(
     checkout = _megabouts_checkout()
     if checkout is not None and str(checkout) not in sys.path:
         sys.path.insert(0, str(checkout))
-    preprocessing = pytest.importorskip("megabouts.config.preprocessing_config")
-    segmentation = pytest.importorskip("megabouts.config.segmentation_config")
+    if os.environ.get("PALETTE_REQUIRE_MEGABOUTS") == "1":
+        preprocessing = importlib.import_module("megabouts.config.preprocessing_config")
+        segmentation = importlib.import_module("megabouts.config.segmentation_config")
+    else:
+        preprocessing = pytest.importorskip("megabouts.config.preprocessing_config")
+        segmentation = pytest.importorskip("megabouts.config.segmentation_config")
     recipe = recipes.MEGABOUTS_TRAJECTORY_RECIPE_V1
     for fps in (30, 100, 700):
         default_pre = preprocessing.TrajPreprocessingConfig(fps=fps)

@@ -52,6 +52,9 @@ dependencies:
   - bokeh
   - joblib
 
+  # Megabouts (bout-segmentation recipes) is not listed below: it pins numpy
+  # 1.26 and must be installed afterwards with --no-deps, from
+  # requirements-megabouts.txt.
   # Pure-Python or pip-first tools. Do not pin torch/torchvision here.
   - pip:
       - ultralytics==8.3.169
