@@ -201,6 +201,64 @@ def test_a_metadata_sync_that_rewrites_unchanged_pixels_keeps_the_mark(store):
     assert _validity(store)[2, EYE_L]
 
 
+def test_the_batch_metadata_recompute_keeps_the_marks(store):
+    """``refine_subject_masks`` rewrites stored pixels unchanged (review of PR #666, M1)."""
+
+    from fisheye.refinement import refine_subject_masks as refine
+
+    _apply(store, "eye_left", [2], marked_absent=[True])
+    before = np.asarray(_run(store)["masks_roi"][:]).copy()
+    summary = refine.refine_subject_masks(
+        store, refined_run=RUN, components=("eye_left", "swim_bladder"), roi_indices=[0, 2, 3],
+        chunk_size=2, scheduler="single-threaded",
+    )
+    assert summary["status"] == "updated"
+    assert sv.marked_absent_cells(store, RUN, "eye_left", [0, 2, 3]) == [False, True, False]
+    assert _validity(store)[2, EYE_L]
+    assert bool(np.asarray(_run(store)["components/eye_left/manual_override"][2]))
+    assert np.array_equal(np.asarray(_run(store)["masks_roi"][:]), before)
+
+
+def test_a_forced_source_sync_does_not_overwrite_a_marked_row_without_an_override(store):
+    """An assembled run carries the mark but not ``manual_override`` (review of PR #666, S1)."""
+
+    _apply(store, "eye_left", [0, 2], marked_absent=[False, True])
+    group = _run(store, "r+")
+    group["components/eye_left/manual_override"][2] = False  # as on a run that carried only the mark
+    result = review.check_refined_subject_source_updates(
+        store, refined_run=RUN, component_name="eye_left", roi_indices=[0, 2], force_source_changed=True,
+    )
+    assert sv.marked_absent_cells(store, RUN, "eye_left", [2]) == [True]
+    assert _validity(store)[2, EYE_L]
+    assert 2 not in [int(row) for row in result.get("auto_synced_rows", [])]
+
+
+@pytest.mark.parametrize("policy", [AUTHORITY, REFRESH])
+def test_a_malformed_stored_array_is_refused_before_any_pixel_is_written(store, policy):
+    """Review of PR #666, S2."""
+
+    group = _run(store, "r+")
+    group.create_array(sv.MARKED_ABSENT_ARRAY, data=np.zeros((5, len(LABELS)), dtype=np.uint8))
+    before = _state(store)
+    with pytest.raises(sv.MarkedAbsentError, match="bool"):
+        _apply(store, "eye_left", [2], masks={2: DISK}, policy=policy)
+    with pytest.raises(sv.MarkedAbsentError, match="bool"):
+        _apply(store, "eye_left", [2], marked_absent=[True], policy=policy)
+    assert _state(store) == before
+
+
+@pytest.mark.parametrize("flags", [["false"], ("yes",), [2], [None], [0.0], [1]])
+def test_only_real_booleans_are_flags(store, flags):
+    """JSON reaches the writer through the editor (review of PR #666, S3)."""
+
+    before = _state(store)
+    with pytest.raises(sv.MarkedAbsentError, match="real booleans"):
+        _apply(store, "eye_left", [2], marked_absent=flags)
+    assert _state(store) == before
+    _apply(store, "eye_left", [2], marked_absent=[np.True_])
+    assert sv.marked_absent_cells(store, RUN, "eye_left", [2]) == [True]
+
+
 # --- refusals: nothing is written ----------------------------------------------------
 
 

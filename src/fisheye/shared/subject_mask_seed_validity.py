@@ -577,6 +577,9 @@ def check_marked_absent_flags(
         return None
     if isinstance(flags, (str, bytes)) or np.ndim(flags) != 1:
         raise MarkedAbsentError(f"{label}: marked_absent must be a sequence of one bool per row")
+    if not all(isinstance(flag, (bool, np.bool_)) for flag in flags):
+        # JSON reaches this through the editor: "false", 2 or None must not become a mark or a no-mark.
+        raise MarkedAbsentError(f"{label}: marked_absent takes real booleans only, one per row")
     values = [bool(flag) for flag in flags]
     count = int(len(masks))
     if len(values) != count:
@@ -596,6 +599,37 @@ def check_marked_absent_flags(
             f"(positions in the batch: {drawn[:10]})"
         )
     return values
+
+
+def check_marked_absent_target(group: Any, *, component_name: str, flags: Optional[Sequence[bool]]) -> None:
+    """Refuse, before a writer writes its first pixel, a run the mark cannot be written to.
+
+    A stored ``marked_absent`` that is not ``(N, C)`` bool, a component the run
+    does not hold and, when a flag is true and the array has to be created, a
+    missing or misshapen ``edit_applied``. Reads only.
+    """
+
+    label = str(getattr(group, "path", "") or "refined subject-mask run")
+    labels = [str(name) for name in group.attrs.get("mask_labels") or []]
+    if MARKED_ABSENT_ARRAY in group:
+        array = group[MARKED_ABSENT_ARRAY]
+        if (
+            np.dtype(array.dtype) != np.dtype(bool) or len(array.shape) != 2
+            or int(array.shape[1]) != len(labels)
+        ):
+            raise MarkedAbsentError(f"{label}/{MARKED_ABSENT_ARRAY} is not (N, {len(labels)}) bool")
+        if str(component_name) not in labels:
+            raise MarkedAbsentError(f"{label} has no component {component_name!r}")
+        return
+    if flags is None or not any(bool(flag) for flag in flags):
+        return
+    if str(component_name) not in labels:
+        raise MarkedAbsentError(f"{label} has no component {component_name!r}")
+    if "edit_applied" not in group:
+        raise MarkedAbsentError(f"{label} has no edit_applied to shape {MARKED_ABSENT_ARRAY} after")
+    edits = group["edit_applied"]
+    if len(edits.shape) != 2 or int(edits.shape[1]) != len(labels):
+        raise MarkedAbsentError(f"{label}/edit_applied is not (N, {len(labels)})")
 
 
 def write_marked_absent(
@@ -829,6 +863,7 @@ __all__ = [
     "RowValidityTerms",
     "assembled_run_marked_absent",
     "carried_marked_absent_flags",
+    "check_marked_absent_target",
     "check_marked_absent_flags",
     "marked_absent_cells",
     "marked_absent_contract",

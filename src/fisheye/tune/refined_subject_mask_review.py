@@ -80,6 +80,7 @@ from ..shared.subject_mask_seed_validity import (
     MarkedAbsentError,
     carried_marked_absent_flags,
     check_marked_absent_flags,
+    check_marked_absent_target,
     editable_run_seed_validity,
     write_marked_absent,
 )
@@ -2801,6 +2802,7 @@ def _write_refined_subject_component_apply_rows(
     marked_absent = check_marked_absent_flags(
         component_name=component_name, masks=edited_masks_batch[:, comp_idx], flags=marked_absent
     )
+    check_marked_absent_target(run_group, component_name=component_name, flags=marked_absent)
     masks_arr = run_group["masks_roi"]
     metrics = run_group["metrics"]
     edit_arr = run_group["edit_applied"]
@@ -2893,6 +2895,7 @@ def _write_refined_subject_component_authority_rows(
     marked_absent = check_marked_absent_flags(
         component_name=component_name, masks=edited_masks_batch[:, comp_idx], flags=marked_absent
     )
+    check_marked_absent_target(run_group, component_name=component_name, flags=marked_absent)
     masks_arr = run_group["masks_roi"]
     edit_arr = run_group["edit_applied"]
     component_group = run_group.require_group("components").require_group(component_name)
@@ -3761,6 +3764,10 @@ def check_refined_subject_source_updates(
     auto_sync_rows: list[int] = []
     stale_rows: list[int] = []
     unchanged_rows: list[int] = []
+    # A mark holds its row like a manual override, also where manual_override was never set
+    # for it (an assembled run carries the mark, not the override).
+    marked_rows = carried_marked_absent_flags(run_group, normalized_component, normalized_rows)
+    held_by_mark = {int(row) for row, flag in zip(normalized_rows, marked_rows or ()) if flag}
 
     for roi_idx in normalized_rows:
         current_source_mask = np.asarray(source_component_masks[int(roi_idx)], dtype=np.uint8)
@@ -3774,7 +3781,7 @@ def check_refined_subject_source_updates(
             continue
 
         source_row_fingerprint_arr[int(roi_idx)] = np.uint64(current_source_fingerprint)
-        if bool(np.asarray(manual_override_arr[int(roi_idx)], dtype=bool)):
+        if bool(np.asarray(manual_override_arr[int(roi_idx)], dtype=bool)) or int(roi_idx) in held_by_mark:
             source_row_stale_arr[int(roi_idx)] = True
             stale_rows.append(int(roi_idx))
         else:
