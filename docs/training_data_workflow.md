@@ -151,6 +151,22 @@ compression claim. Older runs keep the version 1 labels, whose
 `acquisition_crop_video_lossless` is historical. See
 `docs/training_crop_materialization_providers_20260805.md`.
 
+A fallback row is a row whose pixels were cut from the store's own full frames
+because the crop video could not supply it (for example a blank crop frame, or a
+reviewed box outside the recorded crop). It carries no pixel format name. The
+maintainer's decision (2026-12-24), on "Name by row: rows from the crop video
+carry the shared name with the compression record, fallback rows stay unnamed,
+and seeding takes only the named rows": "I agree with this". A run with fallback
+rows therefore still has no pixel contract name as a run, and
+`crop_run_row_pixel_sources` (in `fisheye.shared.zarr.crop_consumer`) says row by
+row which rows are named: the crop-video rows, under the same conditions as the
+run-level rule, with the compression record beside them. A row counts as a
+crop-video row only when its own record agrees: crop-video code, no fallback
+reason, and a crop-video frame it came from. He also agreed that
+unnamed rows stay out of merged training exports until their pixels have a named
+format. As of 2026-12-24 that reader exists but seeding and the exports do not
+call it yet.
+
 Operator steps, all on the workstation:
 
 ```bash
