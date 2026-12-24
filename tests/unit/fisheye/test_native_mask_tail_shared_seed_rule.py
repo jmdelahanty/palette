@@ -166,3 +166,35 @@ def test_an_assembled_seeded_run_with_its_validity_stripped_is_refused(chain_sto
     with pytest.raises(ValueError, match="made from a mask seed but carries no valid seed validity"):
         generate_native_mask_review(archive=chain_store, mask_run="assembled_review", version="v1",
                                     scratch_root=scratch, head_source="masks")
+
+
+def test_a_part_marked_absent_is_supervised_and_the_binding_records_the_marks(chain_store, scratch):
+    """The absent mark (docs/design/2026-12-24-mask-absent-mark) reaches the native tail through the shared rule."""
+
+    from fisheye.shared import subject_mask_seed_validity as sv
+
+    _seeded_and_approved(chain_store, empty=((1, "eye_left"),))
+    group = zarr.open_group(str(chain_store), mode="r+", use_consolidated=False)[
+        f"refined_subject_masks_runs/{EDIT_RUN}"]
+    labels = list(group.attrs["mask_labels"])
+    n = int(group["masks_roi"].shape[0])
+    with pytest.raises(ValueError, match="Partially supervised mask rows are not accepted"):
+        native._mask_supervision(group, labels, n)
+    mask = np.asarray(group["masks_roi"][1, labels.index("eye_left")])
+    assert not mask.any()
+    sv.write_marked_absent(group, component_name="eye_left", rows=[1], masks=mask[np.newaxis], flags=[True])
+
+    supervised, record = native._mask_supervision(group, labels, n)
+    assert supervised.all()
+    assert record["rule"] == sv.MARKED_ABSENT_RULE
+    assert record["marked_absent_sha256"] == _main_bool_matrix_sha256(np.asarray(group["marked_absent"][:]))
+    # Without the marks the record is 642's, key for key.
+    old_keys = {"rule", "seed_validity", "seed_valid_sha256", "edit_applied_sha256"}
+    assert set(record) == old_keys | {"marked_absent_sha256"}
+
+    # A mark withdrawn leaves the array, all false: the record is 642's again and the row is unsupervised.
+    sv.write_marked_absent(group, component_name="eye_left", rows=[1])
+    _draw(chain_store, 1, "eye_left")
+    (new, new_record), (old, old_record) = _both(group)
+    np.testing.assert_array_equal(new, old)
+    assert _canonical(new_record) == _canonical(old_record)

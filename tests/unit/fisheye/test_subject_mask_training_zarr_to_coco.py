@@ -124,6 +124,44 @@ def test_one_valid_eye_alone_does_not_supervise_the_eye_category(tmp_path, store
     assert manifest["label_counts"]["eye_right"]["valid_but_category_unsupervised"] == 1
 
 
+def test_one_eye_marked_absent_and_the_other_drawn_supervises_the_eye_category_with_one_instance(
+    tmp_path, stores
+) -> None:
+    """The absent mark (docs/design/2026-12-24-mask-absent-mark): a marked part is "supervised, no instance"."""
+
+    # recA row 2 seeded no eyes; a person draws the right eye and marks the left one absent.
+    summary = review.write_refined_subject_mask_edit(
+        stores["recA"], refined_run=rx.REFINED_RUN, component_name="eye_right", roi_index=2,
+        mask=fx.disk(fx.EYE_LOWER_XY, 3).astype(np.uint8), expected_row_revision=0)
+    assert summary["ok"] is True
+    root = zarr.open_group(str(stores["recA"]), mode="r+", use_consolidated=False)
+    source, refined = review.prepare_refined_subject_run(root, subject_run="seed_001", refined_run=rx.REFINED_RUN)
+    batch = np.asarray(refined.group["masks_roi"][2:3], dtype=np.uint8)
+    assert not batch[0, 1].any()
+    review._apply_refined_subject_roi_rows(
+        source=source, refined=refined, roi_indices=[2], edited_masks_batch=batch,
+        component_names=("eye_left",), marked_absent=[True])
+    _approve_all(stores["recA"], rx.REFINED_RUN)
+    path = tmp_path / "absent_eye.zarr"
+    digest = rx.export(stores, path)["export_tree_digest"]["tree_sha256"]
+    arrays = _export_arrays(path)
+    assert arrays["valid"][2, 1] and arrays["valid"][2, 2]
+    assert not arrays["masks"][2, 1].any() and arrays["masks"][2, 2].any()
+    manifest = coco.convert_subject_mask_training_zarr_to_coco(path, expected_tree_sha256=digest,
+                                                               out_dir=tmp_path / "c")
+    train = _split(tmp_path / "c", "train")
+    image = _image(train, 2)
+    assert EYE in image["labelled_category_ids"]
+    assert "eye_left" in image["supervised_labels"] and "eye_right" in image["supervised_labels"]
+    assert image["supervised_empty_labels"] == ["eye_left"]
+    labels = _annotations(train, image["id"])
+    assert "eye_right" in labels and "eye_left" not in labels
+    eye_instances = [item for item in train["annotations"]
+                     if item["image_id"] == image["id"] and item["category_id"] == EYE]
+    assert len(eye_instances) == 1 and eye_instances[0]["palette_label"] == "eye_right"
+    assert manifest["label_counts"]["eye_left"]["supervised_empty"] == 1
+
+
 def test_a_reviewed_truly_absent_part_is_supervised_with_no_instance(converted) -> None:
     arrays = _export_arrays(converted["path"])
     row = 5 + 1  # recB row 1

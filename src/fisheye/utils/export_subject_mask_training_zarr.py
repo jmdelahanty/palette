@@ -19,9 +19,10 @@ from fisheye.shared.frame_flags import resolve_row_identity_arrays
 from fisheye.shared.mask_store import DENSE_MASK_ENCODING_V1, MaskStore, open_mask_store
 from fisheye.shared.subject_mask_chunks import refined_subject_mask_storage_chunks
 from fisheye.shared.subject_mask_seed_validity import (
-    EXPORT_RULE as SEED_VALIDITY_EXPORT_RULE,
     SeedValidityError,
+    refuse_marked_nonempty_masks,
     training_row_validity,
+    validity_export_rule,
 )
 
 # A source that is itself a merged training export supervises only where its
@@ -345,6 +346,8 @@ class SubjectResolvedSource:
     # What ``row_valid`` comes from (seed validity, the source's own
     # target_valid_channels, or both); None when row_valid is None.
     row_valid_rule: Optional[str] = None
+    # Rows and source channels a person marked absent (checked empty); None without any mark.
+    marked_absent: Optional[np.ndarray] = None
 
 
 def _resolve_source_spec(
@@ -402,9 +405,16 @@ def _resolve_source_spec(
             rows=int(mask_store.n_rows),
             label=f"{source_path.name}: {stage_group}/{subject_run}",
         )
+        # A marked cell with pixels is neither a part nor an absent: refused, seeded or not.
+        marked_absent = refuse_marked_nonempty_masks(
+            subject_group, stage_group=stage_group, mask_labels=source_labels, rows=int(mask_store.n_rows),
+            label=f"{source_path.name}: {stage_group}/{subject_run}",
+            read_masks=lambda rows, channel: mask_store.read_dense(rows=rows, channels=[channel]),
+        )
     except SeedValidityError as exc:
         raise ValueError(str(exc)) from exc
-    row_valid_rule = SEED_VALIDITY_EXPORT_RULE if row_valid is not None else None
+    seed_rule = validity_export_rule(marked_absent)
+    row_valid_rule = seed_rule if row_valid is not None else None
     if "target_valid_channels" in subject_group:
         # A merged training export used as a source (review finding N2): its rows
         # are supervised only where it said so; its empty unsupervised rows must
@@ -419,7 +429,7 @@ def _resolve_source_spec(
             row_valid, row_valid_rule = source_target_valid, SOURCE_TARGET_VALID_RULE
         else:
             row_valid = np.asarray(row_valid, dtype=np.bool_) & source_target_valid
-            row_valid_rule = f"{SEED_VALIDITY_EXPORT_RULE}+{SOURCE_TARGET_VALID_RULE}"
+            row_valid_rule = f"{seed_rule}+{SOURCE_TARGET_VALID_RULE}"
     roi_images = crop_group["roi_images"]
     if int(roi_images.shape[0]) != int(mask_store.n_rows):
         raise ValueError(
@@ -475,6 +485,7 @@ def _resolve_source_spec(
         input_format=input_format,
         row_valid=row_valid,
         row_valid_rule=row_valid_rule,
+        marked_absent=marked_absent,
     )
 
 
@@ -524,8 +535,8 @@ def _project_masks_and_validity(
     """Project masks to the target schema; validity is channel availability per row.
 
     ``source_row_valid`` ``(rows, source channels)`` further restricts validity
-    row by row (a mask seed's ``seed_valid``, or ``seed_valid | edit_applied``
-    for an editable run made from one). Without it every row of an available
+    row by row (a mask seed's ``seed_valid``, or ``seed_valid | edit_applied |
+    marked_absent`` for an editable run made from one). Without it every row of an available
     channel is valid, as before.
     """
 
@@ -1524,6 +1535,12 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 for channel, label in enumerate(source.source_mask_labels)
                 if bool(source.available_channels[channel])
             },
+            # Only for a source that holds a mark, so other exports are unchanged.
+            **({"marked_absent_rows_by_channel": {
+                str(label): int(np.sum(source.marked_absent[:, channel]))
+                for channel, label in enumerate(source.source_mask_labels)
+                if bool(source.available_channels[channel])
+            }} if source.marked_absent is not None else {}),
         }
         for index, source in enumerate(resolved_sources)
         if source.row_valid is not None

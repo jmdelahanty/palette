@@ -13,8 +13,15 @@ decides its supervision:
   the selected rows (sorted, distinct) and, when given, the rows of each split;
 - the run's ``available_channels`` (whole), the selected rows of its
   ``masks_roi``, ``frame_indices`` and ``source_crop_row_ids``, of
-  ``edit_applied`` and ``seed_valid`` when the run has them, and the crop
+  ``edit_applied`` and ``seed_valid`` when the run has them, of
+  ``marked_absent`` when a selected row holds a true mark, and the crop
   run's ``roi_images`` at those rows' ``source_crop_row_ids``.
+
+``marked_absent`` (2026-12-24, the explicit absent mark) is a member only
+when one of the selected rows is marked, so the digest of a selection without
+marks, with or without the array, is byte for byte what it was before the
+mark existed, and any change of a mark changes the digest. That is why this
+is still v2: no digest that could have been written before changes.
 
 v2 replaced v1 on 2026-12-23 (review finding S5): v1 left out
 ``available_channels``, the target schema, the splits and the review states,
@@ -55,6 +62,8 @@ REQUIRED_RUN_ARRAYS = ("masks_roi", "frame_indices", "source_crop_row_ids")
 # Hashed whole, not by row: which channels are supervised at all.
 RUN_CHANNEL_ARRAY = "available_channels"
 OPTIONAL_RUN_ARRAYS = ("edit_applied", "seed_valid")
+# A member only when a selected row holds a true mark (see the module docstring).
+MARKED_ABSENT_RUN_ARRAY = "marked_absent"
 _ROW_BLOCK = 64
 
 
@@ -170,6 +179,9 @@ def training_selection_digest(
             raise TrainingSelectionDigestError(f"run {run!r}: its crop run {crop_run!r} has no roi_images")
         rows = _rows(item.get("rows") or [], run=run, length=int(group["masks_roi"].shape[0]))
         arrays = [*REQUIRED_RUN_ARRAYS, *(name for name in OPTIONAL_RUN_ARRAYS if name in group)]
+        if MARKED_ABSENT_RUN_ARRAY in group and bool(np.any(np.asarray(
+                group[MARKED_ABSENT_RUN_ARRAY].get_orthogonal_selection((np.asarray(rows, dtype=np.int64),))))):
+            arrays.append(MARKED_ABSENT_RUN_ARRAY)
         labels = [str(v) for v in group.attrs.get("mask_labels") or []]
         entry: dict[str, Any] = {
             "refined_run": run,
@@ -288,6 +300,7 @@ __all__ = [
     "build_selection_receipt",
     "receipt_selection",
     "validate_selection_receipt",
+    "MARKED_ABSENT_RUN_ARRAY",
     "OPTIONAL_RUN_ARRAYS",
     "REQUIRED_RUN_ARRAYS",
     "RUN_CHANNEL_ARRAY",
