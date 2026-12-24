@@ -6,8 +6,9 @@ palette#377). Plan only: nothing here changes code, stored data or contracts.
 **Ownership (Jeremy, 2026-12-23, given in the Palette owner session):**
 - The coordinate-spaces session owns this addendum, the §2 ruler definitions and the §10 deviation list.
 - The eye-angle session (problem-tree node `pal-tkgk`) owns the survey and the successor design for eye-geometry runs (D4).
-- The subject-shape session owns the successor design for subject-shape runs (D5–D10). Jeremy said so in the eye-angle session on 2026-12-23, as relayed by that session: "There's also a subject-shape agent now that can be briefed about owning the subject-shape ruler fix." This supersedes an earlier relay, via Crimson, that gave these runs to the eye-angle session.
-- **Unsettled: who owns tail-posture views (D11).** Jeremy did not mention them. The subject-shape session will raise it with him.
+- The subject-shape session (node `pal-9j5t`, a child of `pal-tkgk`) owns the successor design for subject-shape runs (D5–D10) and tail-posture views (D11).
+  - D5–D10: Jeremy said so in the eye-angle session on 2026-12-23, as relayed by that session: "There's also a subject-shape agent now that can be briefed about owning the subject-shape ruler fix." This supersedes an earlier relay, via Crimson, that gave these runs to the eye-angle session.
+  - D5–D11 confirmed: Jeremy said so in the subject-shape session on 2026-12-24 ("Yes and yes to both please"), as relayed by the eye-angle session.
 
 ## The ruler
 
@@ -39,6 +40,7 @@ I rechecked three claims on main `10242efa`, and all three hold:
 - D4: `analysis/eye_geometry_runs` ellipse centres (#611). Three runs are staged and none is imported.
 - D5–D10: every point array of `analysis/subject_shape_runs`, and its source-camera publication.
 - D11: tail-posture-view `head_xy` and `tail_keypoints_xy`.
+- D11b (added 2026-12-24, from the subject-shape session's change-site map; checked on main `36004437`): tail-kinematics `tail_angle_sample_xy`. It is derived from subject-shape `tail_sample_xy`/`tail_base_xy` and published as `continuous` (`shared/tail_coordinate_publication.py:129, 1184`), so it is raster by inheritance. Tail angles and lateral deflection are differences and do not change. It follows its source shape run's ruler and must not add its own shift. Proposed owner: the subject-shape session, with D11; Jeremy has not yet confirmed it.
 - D12: subject-position runs from the two mask estimators.
 - D13: the Palette image-fit dish circle.
 - D14: the legacy `dish_mask` centre. It is a raster index that is then rescaled as if it were on the edge ruler, so it is off by about `0.5·(s − 1)` px after the rescale.
@@ -75,19 +77,22 @@ Each step is its own PR, in the order below. A step marked **(Jeremy)** waits fo
    - Add edge-returning variants beside `mask_pixel_centroid`, `batch_mask_spatial_metrics`, `measure_mask_ellipse*`, and the contour and skeleton helpers in `shared/mask_geometry.py`.
    - Keep the existing functions unchanged, so the test that pins them still passes. Their callers and the publishers' re-derivation checks keep working.
    - Classification: behaviour-preserving addition.
+   - **Done 2026-12-24:** palette#664, merged `36004437`. Each `*_edge` variant returns its original's output with exactly 0.5 px added to every point through `raster_index_points_to_pixel_edge`, so a stored raster value maps exactly to its edge value. The skeleton and `skimage` contour paths live in `analysis/subject_shape_runs.py`, not in this module; their successor applies the same helper.
 2. **A reader-side ruler lookup (contract owner) (Jeremy).**
    - One table maps each known producer/method version that stores raster values under `continuous` to `raster_index`. Readers consult it, and stored attrs are never edited.
    - It gives consumers a way to know the true ruler of historical runs without rewriting them.
    - Classification: enforcement correction for the consumers that adopt it.
 3. **Producer successors, in dependency order (Jeremy, per family).** Each successor is a new method version. It writes edge values under `continuous` and records its ruler, following #637.
    - a. Subject-mask and refined-mask metrics (D1–D3); these feed D12.
-   - b. Subject-shape runs and tail-posture views (D5–D11). This touches the subject-shape publication contract and Crimson's `subject_shape_read`. Owner: subject-shape session for D5–D10; D11 unsettled (see Ownership).
-   - c. Eye-geometry runs (D4); low priority, because centres are not used by angles. Owner: eye-angle session. Jeremy's call on the three staged runs (import as they are, or re-make them) sets the timing.
+   - b. Subject-shape runs and tail-posture views (D5–D11). This touches the subject-shape publication contract and Crimson's `subject_shape_read`. Owner: subject-shape session.
+   - c. Eye-geometry runs (D4); low priority, because centres are not used by angles. Owner: eye-angle session. Jeremy decided on 2026-12-23, in the eye-angle session as relayed by it, that the three staged runs are imported as they are: "So long as future runs are correct, I think A is okay. .5 pixels at about 50 microns per pixel is acceptable to me." Recipe `darkness_weighted_second_moments_in_refined_mask_v1` therefore stays a known raster-index deviation, which step 2's lookup lists. Its successor needs its own recipe id, because the v1 recipe record describes raster-index coordinates.
    - d. Dish image-fit (D13) and the legacy dish rescale (D14).
    - e. B1: fix the inclusive box or refuse to publish it.
 4. **Consumers that mix rulers (contract owner).**
    - Every consumer in the survey's §D refuses inputs whose rulers differ under step 2's lookup.
    - No consumer applies its own shift. A shift lives only in a producer successor, so there is one place where the +0.5 happens.
+   - Added 2026-12-24: `analysis/core_chaser_relative_frame_adapter.py:238-292` subtracts the subject-shape body origin (raster) from chaser points (edge, from the Citrus homography).
+   - Displays that draw a family's points on a raster `imshow` axis are proposed for that family's successor owner rather than step 4: `visualization/visualize_subject_shape_overlays.py` and `analysis/gaze_convention_validation.py`. Jeremy has not yet confirmed this. The successor map is `~/phd-projects/palette/evidence/pal-9j5t/change_site_map_2026-12-24.md`.
 5. **Keypoints (K1) (Jeremy).**
    - First run the survey's per-model residual measurement against held-out web-editor labels.
    - Then either retrain on edge-ruler labels only, or declare each model's measured ruler in its preprocessing record (a new admitted value beside `inherited_from_palette_training_labels_v1`).
