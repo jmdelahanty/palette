@@ -470,6 +470,37 @@ Tail kinematics itself is executable after its staged, chunk-safe materializer
 and million-frame canary validation.
 Registry updates remain serialized after successful artifact publication.
 
+## Methods fixed by a profile
+
+Schema version 3 adds `stage_methods`: scientific choices a profile makes for a
+stage instead of leaving them to the materializer's default. Versions 1 and 2
+refuse the field and serialize exactly as before. The accepted fields are
+`eye_angles.method_version`, `eye_angles.mask_quality_gate`, and
+`eye_geometry.recipe_id`; their accepted values belong to the eye-angle writer.
+
+`profiles/core_behavior_v2.yaml` uses it to compute `eye_angle_analysis.v7`. It
+is `core_behavior_v1` plus an `eye_geometry` prerequisite that `eye_angles`
+depends on. Select it with `--config`; `core_behavior_v1` stays the default.
+
+Before anything runs, the planner blocks a v2 `eye_angles` node, and says why,
+when:
+
+- the selected refined eye masks were not assigned by
+  `subject_eyes_union_component_assignment_v1`. The planner uses the evidence
+  reader and policy of the eye-angle writer, which for a published mask bundle
+  read the validation receipt its manifest binds;
+- the profile requires the eye-mask quality gate, which this version cannot
+  bind yet. As packaged, v2 therefore plans motion and tail products but never
+  eye angles or the bout kinematics that read them;
+- no eye-geometry run resolves. `analysis/eye_geometry_runs` has no selection
+  contract, so only an exact named candidate under
+  `selector_ineligible_canary_v1` does, and it must have measured the selected
+  masks with the declared recipe.
+
+`--force-stage` does not bypass these refusals. An existing eye-angle run is
+reused only when it has the declared method version and, for v7, read the
+planned eye-geometry run.
+
 ## Adding another workflow
 
 Create another versioned YAML profile using the same schema ID and canonical
