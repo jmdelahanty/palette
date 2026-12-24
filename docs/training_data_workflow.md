@@ -1841,7 +1841,11 @@ For keypoint exports it also does not cover:
 The check errs towards `changed`: a path recorded absent that exists now, or
 a recorded attribute that differs, is reported even where a re-export would
 come out the same (RGB images that appear without an image transform, for
-example). For keypoints: a refined run added under the refined parent is
+example). The part named can be the cautious one too: for boxes, RGB images
+added to a source of a gray-only export, or root `height`/`width` removed,
+are reported as `labels_changed` (either can carry the transform that places
+the boxes), and `fps`, `source_pixels` or `applied_range_semantics` added are
+reported as `images_changed`. For keypoints: a refined run added under the refined parent is
 reported through `@members` even when it is bound to another raw run and
 would not be a candidate; the keypoints of a box-only row are digested
 although the export writes zeros for them; and an edit to a row-identity
