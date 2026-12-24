@@ -1,0 +1,253 @@
+# Intake of recordings made with other Orange versions
+
+- **Status:** draft. Nothing in this document is built or approved to build.
+- **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
+- **Last reviewed:** 2026-12-24.
+- **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md) (its Goal sentence, see "Standing decisions this amends"), [workflow runner](../2026-10-07-workflow-runner/README.md), [recording identity](../2026-09-23-recording-identity/README.md), [frame clock, declared TAI](../2026-10-12-frame-clock-declared-tai/README.md).
+- **Basis:** Palette `origin/main` @ `36004437a` (2026-12-24); Orange branch `rob_minimal` of `moments-behavior/orange` @ `34d00212` (2026-10-01); one real recording read without changing it (see "The sample"). File references are relative to `src/fisheye/` unless they name another repository.
+- **Tracking:** problem-tree node `pal-4g5n`.
+
+## Goal
+
+People in the lab record with Orange versions other than the one Palette's intake was built for. Those versions write a video and a frame table and almost nothing else. Jeremy's request (2026-12-23): let such recordings run through the pipeline anyway, with the missing provenance shown as missing.
+
+This design adds a second, named way into Palette for those recordings. It does not loosen any check on the existing way in.
+
+Decisions already made by Jeremy (2026-12-23 and 2026-12-24):
+
+1. These recordings share the recording store and the registry with sealed ones, marked by class.
+2. The first scope is behavior only: detection, refinement, crops, keypoints, masks, kinematics. Stimulus analyses are out.
+3. Facts the recording does not carry (session id, camera settings, Orange version, rig, dish, subject) are stored as missing for now. No person is asked to declare them in the first version.
+4. `rob_minimal` is the primary other version in use, so it is the first and only producer profile.
+
+## Terms
+
+- **Sealed route:** today's intake. Orange and Citrus write a transfer with a completion marker, a snapshot, `recording_session.json`, per-camera contexts and a finalization file; `fisheye.intake` verifies and imports it.
+- **External route:** the new way in described here.
+- **Intake class:** a label on the recording saying which route admitted it.
+- **Producer profile:** Palette's own description of what one Orange version writes and what each column means.
+
+## What the other Orange writes
+
+Read from `rob_minimal` @ `34d00212` (`moments-behavior/orange`):
+
+| Item | What it is | Source |
+|---|---|---|
+| Folder | `<recording root>/exp/unsorted/<YYYY_MM_DD_HH_MM_SS>/`, named for the local start time | `src/orange.cpp:847-849`, `src/utils.cpp:299-312` |
+| `Cam<serial>.mp4` | one HEVC or H.264 video per camera | `src/gpu_video_encoder.cpp:72-104` |
+| `Cam<serial>_meta.csv` | one row per encoded frame: `frame_id,timestamp,timestamp_sys,ptp_offset` | `src/gpu_video_encoder.cpp:53-69, 197-198` |
+| `Cam<serial>_keyframe.csv` | keyframe positions | `src/gpu_video_encoder.cpp:84-85` |
+
+Column meanings:
+
+| Column | Meaning in `rob_minimal` | Source |
+|---|---|---|
+| `frame_id` | Orange's count of frames it received from the camera, from 0. It is not the camera's frame number. | `src/video_capture.cpp:281` |
+| `timestamp` | the camera's own timestamp for the frame, in nanoseconds | `src/video_capture.cpp:280` |
+| `timestamp_sys` | `clock_gettime(CLOCK_MONOTONIC_RAW)`: nanoseconds since the computer started. It is not a date. | `src/video_capture.cpp:245-247` |
+| `ptp_offset` | the camera's `PtpOffset` parameter, read after each frame | `src/video_capture.cpp:237-238` |
+
+How a lost frame shows up:
+
+- A frame the camera dropped leaves no gap in `frame_id`. It shows as a doubled step in `timestamp`.
+- A frame the encoder queue refused leaves a gap in `frame_id` (`src/gpu_video_encoder.cpp:269-312`).
+- The dropped-frame count Orange keeps is printed to the terminal and not written to any file (`src/video_capture.cpp:104-112`).
+
+Not written at all: a session or recording id, camera settings (gain, exposure, offsets), the Orange version or commit, rig, dish, subject, checksums, a completion marker.
+
+## The sample
+
+`/groups/johnson/johnsonlab/jeremy/forMarzia`, a Danionella recording by a colleague. Read on 2026-12-23; nothing was changed, imported or registered.
+
+| Measured | Value |
+|---|---|
+| Files | `Cam2002743.mp4` (794 GB), `Cam2002743_meta.csv` (75 MB). The keyframe file and the dated folder name did not come with the copy. |
+| Video header | HEVC Main, 6400 x 6400, `yuv420p`, color range `tv`, 30 frames a second, 1,588,695 frames, 14.7 hours |
+| Frame table | 1,588,695 rows; `frame_id` 0 to 1,588,694 with every step 1 |
+| Camera timestamp step | 33.3334 to 33.3346 ms, median 33.3338 ms: no dropped frame |
+| First camera timestamp | reads as 2026-11-11 23:05:57 if the clock is UTC, 23:05:20 UTC if it is TAI. The recording does not say which. |
+| `ptp_offset` | -1245 to -50 ns, median -505 ns |
+| `timestamp_sys` | starts at 6,069 s, which is time since start-up, as the source says |
+| Picture | one fish in one round dish that fills the frame |
+
+Palette's frame-clock parser reads this table as it is: `parse_acquisition_frame_clock_csv` accepts `frame_id` as the frame column (`shared/acquisition_frame_clock.py:722-773`) and returned 1,588,695 rows on the real file.
+
+A separate scratch trial by the sam3-finetune agent on the same video (problem-tree `pal-ileg`) found that the dish shifts during the recording. That matters for dish geometry below.
+
+## Why the sealed route refuses it
+
+There is no list of accepted Orange versions. A folder like the sample fails at the first file the sealed route requires and the other Orange does not write:
+
+- the transfer completion marker and its snapshot (`intake/discovery.py:66-98`);
+- `recording_session.json`, schema `orange.recording_session` v1 (`shared/recording_transfer_snapshot.py:1323-1327`);
+- per-camera recording contexts, the frame CSV in its sealed form, and the video's `finalization.json` v2 (same file, 672-745, 1229-1256, 1504-1570).
+
+These refusals are correct for the sealed route and stay.
+
+## A trap the existing clock path would fall into
+
+When Palette publishes a frame clock it records the meaning of `timestamp_sys` itself, as a fixed statement: `clock_gettime(CLOCK_REALTIME)`, a wall-clock date, `producer_declared_by_orange_code` (`shared/acquisition_frame_clock.py:688-700`). That is true for the lab's Orange, which names `CLOCK_REALTIME` as its host clock. It is false for `rob_minimal`, where the same column name holds time since start-up.
+
+So the same column name carries different clocks in different Orange versions, and the recording does not say which version made it. Feeding the sample through the existing clock path would store a false statement about it. This is the main reason the external route needs producer profiles and cannot be "the sealed route with checks switched off".
+
+## Design
+
+### 1. A second route in the same module
+
+`fisheye.intake` stays the only module that writes intake facts. It gains one more entry point beside `import_delivery`, proposed as `import_external(source_dir, producer_profile, run_dir)`, exposed as `scripts/py -m fisheye.intake import-external`.
+
+- It is started by a person, for one folder. There is no marker to discover, so `discover` and the cron poller do not look for these.
+- It uses the same claim (the intake lock, taken before any side effect), the same exit codes (0, 65, 75, 1), the same import receipt and the same registration step and gateway as the sealed route. The runner contract keeps its shape.
+- The two routes refuse each other's input:
+  - the external route refuses a folder that holds a sealed marker, a snapshot or `recording_session.json` (that recording belongs on the sealed route);
+  - the sealed route keeps refusing a folder without them.
+
+### 2. Producer profiles
+
+A producer profile is a small, versioned table inside Palette. The first one is `orange_rob_minimal_v1`:
+
+- the files it expects per camera and their name pattern;
+- the exact frame-table header;
+- the meaning of each column, as in "What the other Orange writes";
+- the Orange branch and commit the profile was read from.
+
+The recording does not name its Orange version, so the profile is chosen by the person who starts the import and is recorded as chosen at intake, not as proven. Intake checks what it can: the file names and the header must match the profile exactly, and `timestamp_sys` must behave like the profile says (for `rob_minimal`: far too small to be a date). A folder that does not fit is refused, not guessed at.
+
+A different Orange version gets its own profile, read from its own source. No profile means no intake.
+
+### 3. Where each fact comes from
+
+Every intake fact of an external recording is stored with one of three origins. A fourth, `declared_by_person`, is reserved for a later version and is not written by the first one.
+
+| Fact | Origin in the first version | Note |
+|---|---|---|
+| Video checksum, size, codec, frame size, frame rate, frame count, color range | measured by Palette | the same measurements the sealed route makes |
+| Camera serial | read from their file name (`Cam<serial>`) | |
+| Frame table (frame id, camera timestamp, PTP offset) | read from their file, with its checksum | |
+| Frame continuity | measured by Palette | see section 5 |
+| Recording start time | read from their file: the first camera timestamp, with its epoch marked not established | the dated folder name is recorded when it is present |
+| Acquisition session id | missing in the source; Palette mints one | see section 4 |
+| Camera settings (gain, exposure, offsets) | missing | |
+| Orange version and commit | missing; the chosen profile is recorded separately | |
+| Rig, arena | missing | |
+| Dish | missing | see section 6 |
+| Subject (species, genotype, age, count) | missing | |
+| Experiment context | missing: `experiment_context_status=absent`, the status Palette already has | |
+
+"Missing" is a stored value with a reason, never an empty field that a reader could mistake for a default. Nothing fills a missing fact in later by a side door: a later declaration goes through the intake module, adds a new record with its author and date, and does not rewrite the first one.
+
+### 4. Identity
+
+The recording does not carry a session id, and Palette's identity needs one: `recording_id` is a hash of the session id and the camera id (`shared/source_recording_identity.py:136-149`, profile `palette.source_recording_identity.v2`).
+
+Proposal: Palette mints the session id from the recording's own bytes, so importing the same folder twice gives the same identity and a different folder never collides.
+
+- Session id = a hash over the sorted list of (camera serial, frame-table checksum) for every camera in the folder, under a new named mapping profile.
+- Recording id = the existing mapping from (session id, camera id), unchanged.
+
+The frame table is a good anchor: it is small, and its nanosecond camera timestamps make two recordings' tables differ. The video's checksum is still measured and bound in the receipt.
+
+The external recording therefore has identity v2 like any other. It is not a "legacy" store, and the existing refusal "legacy intake is forbidden" (`utils/import_recording_analysis.py:415, 473`) keeps its meaning.
+
+### 5. Frame clock and continuity
+
+- **Camera timestamps** are published as the camera clock with `producer_passthrough_epoch_not_established`, the status Palette already uses when it cannot show the epoch (`shared/acquisition_frame_clock.py:677-685`). The PTP offsets are kept as evidence. They show the camera was locked to some master; they do not show which time scale that master kept.
+- **`timestamp_sys`** must not be published under the wall-clock statement. Recommended for the first version: publish the system timestamps as not valid for this class, and keep the source file and its checksum so nothing is lost. This needs no change to the persisted clock grammar. Publishing them with a correct "time since start-up" meaning is the better end state, and needs a versioned change to the clock record (open question 3).
+- **Continuity** is measured, not assumed:
+  - the frame table must have exactly as many rows as the video has frames (the existing rule);
+  - `frame_id` must be contiguous (the existing rule), which shows the encoder queue refused no frame;
+  - the camera timestamp step must stay within a stated tolerance of the nominal frame period, which shows the camera dropped no frame.
+
+  The first version refuses a recording that fails any of the three. Admitting recordings with gaps, with the gaps recorded, waits for a real example.
+
+The clock meaning comes from the producer profile. The fixed statements in `_clock_semantics` stay as they are for the sealed route.
+
+### 6. Dish geometry
+
+The external recording has no dish geometry source. Palette's geometry loaders take theirs from the producer's folder, from the Citrus H5, or from a recovery receipt (`shared/recording_geometry.py`); none exists here. The first version stores dish geometry as missing.
+
+Stages that need the dish cannot run on such a recording until it has a geometry source. That source is a separate piece of work and a separate decision, because it is a measurement, not a missing file:
+
+- it would be a dish outline measured from the recording's own frames and accepted by a person through the existing geometry review;
+- in the sample the dish shifts during the recording, so one outline for 14.7 hours would be wrong for part of it. The source has to either describe a dish that moves or refuse a recording where it does.
+
+Until that exists, an external recording is intake-only: stored, registered, visible, and not analysed.
+
+### 7. The intake class
+
+One label, `intake_class`, with two values to start:
+
+- `sealed_transfer_v2`: admitted by the sealed route;
+- `external_unsealed_v1`: admitted by the external route.
+
+Rules:
+
+- It is written once, by the intake module, into the store's root, the import receipt and the registry row.
+- It cannot be changed. A recording admitted as external can never become sealed, whatever is declared about it later. The registry refuses the change; the receipt binds the value.
+- Every product derived from the recording, every export and every catalogue row carries it.
+- Cohort tools show it, and pooling sealed and external recordings in one analysis needs an explicit choice by the person running it (open question 5).
+- Existing recordings are not relabelled. A row with no class is exactly that: admitted before the label existed. Labelling history would be a backfill and needs its own approval.
+
+### 8. Storage
+
+The video is copied into the recording store, never moved and never linked: the source belongs to someone else, who may delete or change it. The sample is 794 GB. `/groups/johnson` had 46 TB free of 130 TB on 2026-12-24. Checksumming a file of this size also takes a while and should be measured on the first import, not estimated.
+
+## What this does not promise
+
+- **That the models work.** The detector, pose and mask models were trained on larval zebrafish on the lab's rigs. The sample is another species in a 6400-pixel frame. Intake working says nothing about detection working. The sam3-finetune trial (`pal-ileg`) is the first look at that and has no ground truth yet.
+- **Stimulus analyses.** There is no stimulus record to read.
+- **Frame-exact timing against anything outside the camera.** The camera clock's epoch is not established and the host clock is not a date.
+- **Camera settings, rig geometry lineage or a confirmed subject.** They are missing and stay shown as missing.
+
+## Standing decisions this amends
+
+| Decision | Change |
+|---|---|
+| "Every new recording enters Palette through one path: Orange/Citrus transfer-v2" (intake single-writer, Goal) | Becomes two routes in one module. One owner and one authority per fact still hold on both. |
+| Only `fisheye.intake` writes intake facts | Unchanged. The external route is inside it. |
+| A non-unified H5 is refused for new intake (`utils/organize_transfer_recordings.py:236`) | Unchanged. The external route reads no H5 at all in the first version. |
+| No adapter from the new layout to the old one (2026-10-12) | Unchanged. Nothing is converted into the legacy layout; the external recording gets a current-layout store. |
+| `intake_video_only_recording` writes training stores only (`utils/intake_video_only_recording.py:262-271`) | Unchanged. It is not the external route and is not extended. |
+
+## Enforcement
+
+Checks that go in with the code, extending the existing ratchets:
+
+- The import contracts that allow only `fisheye.intake` to call the owner functions cover the new entry point; no new exception is added.
+- Tests on the real entry points:
+  - a `rob_minimal`-shaped fixture imports, registers and probes true, and a replay changes nothing;
+  - the sealed route still refuses that fixture;
+  - the external route refuses a sealed delivery;
+  - a wrong header, a row count that differs from the video, a `frame_id` gap, a doubled camera step and a date-like `timestamp_sys` are each refused;
+  - the published clock never states `CLOCK_REALTIME` for this class;
+  - a second concurrent attempt exits 75 and leaves no new file;
+  - the registry refuses a change of `intake_class`.
+- The sealed route's existing tests must pass unchanged. That is the proof that nothing was loosened.
+
+## Rollout
+
+Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also change shared state and need his word for that specifically.
+
+0. This document.
+1. The producer profile and a read-only `inspect-external` command that prints the fact table of section 3 for a folder and writes nothing. Run it on the sample.
+2. Clock publication takes its column meanings from the profile for the external class.
+3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered.
+4. The registry column for `intake_class` (a migration) and registration through the existing gateway.
+5. The first real import: the sample, on Jeremy's word.
+6. Dish geometry for external recordings: its own design.
+7. A first behavior run on one external recording, as a canary, once 6 exists.
+
+## Open questions
+
+1. **Session identity for several cameras.** The proposal hashes every camera in the folder as delivered. Importing only some of a session's cameras would then give a different session id from importing all of them. Is "the folder as delivered" the right unit, or should each camera be its own session?
+2. **Copy or leave in place.** Copying is the proposal. It costs 794 GB for this one recording. Is that acceptable for recordings of this size, or should some stay where they are with only a checksum bound?
+3. **`timestamp_sys`.** Publish as not valid now (no grammar change), or version the clock record so it can state "time since start-up"?
+4. **Which recordings.** Is there a list of the other-Orange recordings people want run, or does each one get asked for as it comes?
+5. **Pooling.** Should cohort tools refuse to mix classes unless told to, or only show the class?
+6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
+
+## Decision log
+
+- 2026-12-23, Jeremy: wants recordings from other Orange versions to run through the pipeline "albeit with an immense amount of provenance missing".
+- 2026-12-23, Jeremy: shared store and registry, marked by class. Behavior-only is the right first scope.
+- 2026-12-24, Jeremy: `rob_minimal` is the primary other version in use. Facts the recording lacks "can be set to missing for now". Asked for this document as a draft.
