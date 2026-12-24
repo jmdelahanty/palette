@@ -7,8 +7,10 @@ module) and drive its non-model logic with ``FakePredictor``.
 
 from __future__ import annotations
 
+import copy
 import functools
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -20,6 +22,7 @@ REPO = Path(__file__).resolve().parents[3]
 INFER_SCRIPT = REPO / "workflows" / "chains" / "scripts" / "sam3_mask_seed_infer.py"
 SIZE = 64
 CROP_RUN = "crop_001"
+PIXEL_CONTRACT = "orange_mono_pynvvc_luma_uint8_v1"
 RECIPE = "sam3_text_prompts_v1"
 THRESHOLD = 0.5
 OUTSIDE_MAX = 0.2
@@ -33,6 +36,53 @@ BLADDER_XY = (20, 32)
 EYE_UPPER_XY = (44, 26)
 EYE_LOWER_XY = (44, 38)
 BODY_XY = (30, 32)
+# The attributes of a real November 2026 acquisition crop run (lossless).
+REAL_CROP_ATTRS = REPO / "tests" / "fixtures" / "nov_2026_acquisition_crop_run_attrs_v1" / "crop_run_attributes.json"
+# What the sealing command seals for make_store's crop run: a declared
+# contract and no compression record.
+NOT_RECORDED_COMPRESSION_JSON = (
+    '{"codec":null,"kind":"unknown","profile_name":null,"qp":null,"resolved_gop_length":null,'
+    '"rule":null,"status":"not_recorded","tuning":null}'
+)
+LOSSLESS_COMPRESSION = {
+    "status": "recorded", "kind": "lossless", "rule": "palette.orange_crop_lossless.v1",
+    "codec": "hevc", "profile_name": "external_crop_hevc_lossless_gop1", "tuning": "lossless",
+    "qp": 0, "resolved_gop_length": 1,
+}
+
+
+def cqp_compression(qp: int) -> dict:
+    return {
+        "status": "recorded", "kind": "constant_qp", "rule": "palette.orange_crop_cqp_gop1.v1",
+        "codec": "hevc", "profile_name": "external_crop_hevc_cqp_gop1", "tuning": "hq",
+        "qp": qp, "resolved_gop_length": 1,
+    }
+
+
+def stamp_acquisition_crop_attrs(store: Path, *, qp: int | None = None, crop_run: str = CROP_RUN) -> None:
+    """Make the crop run an acquisition-hybrid run with the real November attributes.
+
+    Lossless as recorded, or constant QP ``qp`` under
+    ``palette.orange_crop_cqp_gop1.v1`` (the edit the PR #646 tests make). The
+    declared contract of ``make_store`` is removed: the contract of such a run
+    is the authoritative one, with the compression beside it.
+    """
+
+    attrs = json.loads(REAL_CROP_ATTRS.read_text(encoding="utf-8"))
+    if qp is not None:
+        attrs = copy.deepcopy(attrs)
+        attrs["source_pixels"] = "cqp_acquisition_crop_or_explicit_full_frame_fallback"
+        attrs["acquisition_encoder_contract"]["crop_compression"] = {
+            "rule": "palette.orange_crop_cqp_gop1.v1", "profile_name": "external_crop_hevc_cqp_gop1",
+            "tuning": "hq", "qp": qp}
+        attrs["acquisition_encoder_contract"]["encoder"].update(
+            tuning="hq", rate_control_strategy="cqp", profile_name="external_crop_hevc_cqp_gop1", qp=qp)
+    crop = zarr.open_group(str(store), mode="r+", use_consolidated=False)["crop_runs"][crop_run]
+    kept = {key: crop.attrs[key] for key in ("crop_signature", "crop_revision")}
+    crop.attrs.clear()
+    crop.attrs.update({**attrs, **kept})
+    if "pixel_source_codes" not in crop:
+        crop.create_array("pixel_source_codes", data=np.zeros((crop["roi_images"].shape[0],), dtype=np.uint8))
 
 
 @functools.lru_cache(maxsize=1)
@@ -69,10 +119,25 @@ def make_store(path: Path, *, rows: int = 5, consolidated: bool = False, seed: i
         "crop_storage_mode": "materialized",
         "crop_signature": {"signature_version": 2, "crop_revision": 1},
         "crop_revision": 1,
+        # A declared contract and no compression record: the seed writer
+        # refuses a crop run with no pixel contract at all.
+        "roi_pixel_contract": {"name": PIXEL_CONTRACT},
     })
     if consolidated:
         zarr.consolidate_metadata(str(path))
     return path
+
+
+def declare_pixel_contract(store: Path, crop_run: str) -> None:
+    """Declare a pixel contract on a crop run whose provider names none.
+
+    The training-store chain's full-frame crop provider declares no pixel
+    contract; the sealing command refuses such a run and so does the seed
+    writer. Tests that seed such a store directly declare one first.
+    """
+
+    crop = zarr.open_group(str(store), mode="r+", use_consolidated=False)["crop_runs"][crop_run]
+    crop.attrs["roi_pixel_contract"] = {"name": PIXEL_CONTRACT}
 
 
 class FakePredictor:

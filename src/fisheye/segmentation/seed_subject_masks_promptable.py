@@ -27,7 +27,13 @@ command, under Palette's environment:
    fallback (no swim bladder seeded) seeds no eye
    (``heading_reference_fallback``); when a keypoint run is named, stores per
    row whether its eye keypoints agree, never acting on it;
-4. writes ``subject_mask_runs/<run>`` in schema ``subject_v1_lr`` with dense
+4. reads the crop run's pixel contract and the compression of its crops again
+   (``subject_mask_seed_crop_source.seed_crop_source``, the reader the sealing
+   command used), refuses unless they are the sealed ones (the crop run
+   changed between sealing and seeding), and records them on the run as
+   ``seed_crop_source`` together with what the model registration records
+   about compression (nothing) and a note when the crops are not lossless;
+5. writes ``subject_mask_runs/<run>`` in schema ``subject_v1_lr`` with dense
    ``masks_roi`` and ``mask_probs_roi``, per-row per-component ``seed_valid``
    and ``seed_reason_code``, metrics, per-component provenance, the model
    binding and the completion marker. The run is selector-ineligible (a seed
@@ -84,6 +90,13 @@ from ..shared.zarr_run_completion import (
     require_runs_parent,
 )
 from .promptable_mask_prompt_recipes import effective_inference_parameters, prompt_recipe
+from .subject_mask_seed_crop_source import (
+    SEED_CROP_SOURCE_ATTR,
+    SeedCropSourceRefused,
+    parse_compression_record_json,
+    seed_crop_source,
+    seed_crop_source_record,
+)
 from .promptable_mask_seed_intermediate import (
     PROMPT_RECIPES,
     SeedIntermediate,
@@ -369,12 +382,20 @@ def seed_subject_masks_promptable(
     keypoint_group: str | None = None,
     keypoint_run: str | None = None,
     command: str | None = None,
+    crop_pixel_contract: str | None = None,
+    crop_source_compression: str | None = None,
 ) -> dict[str, Any]:
     """Write ``subject_mask_runs/<run_name>``; return a summary. Raises ``SeedRefused``.
 
     ``score_threshold`` and ``part_outside_body_max_fraction`` default to the
     prompt recipe's values; the effective values are recorded in the run's
     model binding either way.
+
+    ``crop_pixel_contract`` and ``crop_source_compression`` (canonical JSON)
+    are the sealed task's; given, the crop run must still have exactly that
+    contract name and compression record. The crop run's contract and
+    compression are read and recorded either way (``seed_crop_source``), and a
+    crop run they cannot be read from is refused.
     """
 
     started = time.perf_counter()
@@ -402,6 +423,13 @@ def seed_subject_masks_promptable(
         raise SeedRefused("part outside-body max fraction must be in [0, 1)")
     if (keypoint_group is None) != (keypoint_run is None):
         raise SeedRefused("--keypoint-group and --keypoint-run go together")
+    if (crop_pixel_contract is None) != (crop_source_compression is None):
+        raise SeedRefused("--crop-pixel-contract and --crop-source-compression go together")
+    if crop_source_compression is not None:
+        try:
+            parse_compression_record_json(crop_source_compression)
+        except SeedCropSourceRefused as exc:
+            raise SeedRefused(f"the sealed {exc}") from exc
     if not (store / "zarr.json").is_file():
         raise SeedRefused(f"store is absent: {store}")
     if (store / STAGE / str(run_name)).exists():
@@ -446,6 +474,26 @@ def seed_subject_masks_promptable(
     rows = intermediate.row_count
     height, width = intermediate.roi_shape
 
+    # The crop run's pixel contract and compression, read as the sealer read them.
+    try:
+        crop_source = seed_crop_source(crop, run_id=str(crop_run))
+    except SeedCropSourceRefused as exc:
+        raise SeedRefused(str(exc)) from exc
+    if crop_source_compression is not None:
+        for label, now, sealed in (
+            ("pixel contract", crop_source["pixel_contract"], str(crop_pixel_contract)),
+            ("source compression", crop_source["compression_json"], crop_source_compression),
+        ):
+            if now != sealed:
+                raise SeedRefused(
+                    f"crop_runs/{crop_run} {label} is now {now}; the task sealed {sealed} "
+                    "(the crop run changed between sealing and seeding)"
+                )
+    crop_source_record = seed_crop_source_record(
+        crop_source, crop_run=str(crop_run),
+        compared_to_sealed_task=crop_source_compression is not None,
+    )
+
     eye_keypoints = None
     keypoint_summary: dict[str, Any] | None = None
     if keypoint_group is not None:
@@ -465,6 +513,7 @@ def seed_subject_masks_promptable(
             run_name=str(run_name), crop_run=str(crop_run), intermediate=intermediate,
             rows=rows, height=height, width=width, eye_keypoints=eye_keypoints,
             keypoint_summary=keypoint_summary,
+            crop_source_record=crop_source_record,
             binding={
                 "registered_run_id": str(model_run_id),
                 "weights_sha256": weights_sha256,
@@ -509,6 +558,7 @@ def _write_run(
     width: int,
     eye_keypoints: tuple[np.ndarray, np.ndarray] | None,
     keypoint_summary: Mapping[str, Any] | None,
+    crop_source_record: Mapping[str, Any],
     binding: Mapping[str, Any],
     started: float,
     command: str | None,
@@ -639,6 +689,7 @@ def _write_run(
         "source_crop_run": crop_run,
         **crop_snapshot,
         "source_crop_binding_digest": crop_binding_digest,
+        SEED_CROP_SOURCE_ATTR: dict(crop_source_record),
         "input_format": "gray",
         SEED_MODEL_BINDING_ATTR: dict(binding),
         "model_info": dict(binding),
@@ -705,6 +756,7 @@ def _write_run(
             "crop_run": crop_run,
             "run_name": run_name,
             "model_binding": dict(binding),
+            "crop_source": dict(crop_source_record),
             "keypoint_source": dict(keypoint_summary) if keypoint_summary else None,
         },
         input_run_ids={"crop_runs": crop_run, **(
@@ -729,6 +781,7 @@ def _write_run(
         },
         "seed_reason_counts": reason_counts,
         "payload_sha256": run.attrs[SEED_PAYLOAD_DIGEST_ATTR],
+        "crop_source": dict(crop_source_record),
     }
 
 
@@ -764,6 +817,12 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("store", type=Path)
     parser.add_argument("--crop-run", required=True)
+    parser.add_argument("--crop-pixel-contract", required=True,
+                        help="the crop run's pixel contract name, as the task sealed it")
+    parser.add_argument("--crop-source-compression", required=True,
+                        help="the compression record of the crop run's source crops, as the "
+                             "task sealed it (canonical JSON); refused if the crop run now "
+                             "records another")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--intermediate", type=Path, required=True)
     parser.add_argument("--intermediate-sha256")
@@ -804,6 +863,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             part_outside_body_max_fraction=args.part_outside_body_max_fraction,
             keypoint_group=args.keypoint_group,
             keypoint_run=args.keypoint_run,
+            crop_pixel_contract=args.crop_pixel_contract,
+            crop_source_compression=args.crop_source_compression,
             command=" ".join(["python -m fisheye.segmentation.seed_subject_masks_promptable", *arguments]),
         )
     except SeedRefused as exc:

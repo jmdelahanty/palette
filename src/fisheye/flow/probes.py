@@ -269,6 +269,8 @@ def subject_mask_seed_run(values: Mapping[str, str]) -> str:
             environment_identity_sha256=values["sam3_identity_sha256"],
             prompt_recipe_id=values["prompt_recipe_id"],
             intermediate_path=values["seed_intermediate"],
+            crop_pixel_contract=values["crop_pixel_contract"],
+            crop_source_compression=values["crop_source_compression"],
         )
     except (SubjectMaskSeedValidationError, ValueError) as exc:
         raise ProbeNotSatisfied(f"not a valid seed run: {exc}") from exc

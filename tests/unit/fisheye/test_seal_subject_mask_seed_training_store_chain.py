@@ -10,6 +10,7 @@ evidence verdict in the message.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from fisheye.registry import promptable_mask_models as models
 from fisheye.registry.db import Registry
 from fisheye.utils import seal_subject_mask_seed_tasks as sealer
 from tests.unit.fisheye import _promptable_model_fixtures as mfx
+from tests.unit.fisheye import _promptable_seed_fixtures as sfx
 from tests.unit.fisheye import test_training_store_chain as chain_fixtures
 from tests.unit.fisheye.test_seal_subject_mask_seed_tasks import DEFINITION_PATH, _seed_store
 from tests.unit.fisheye.test_training_store_chain import _node_scratch_outside_tmp  # noqa: F401
@@ -63,6 +65,37 @@ def test_a_lossless_acquisition_crop_store_seals_under_the_standard_contract(tmp
     assert sealed["crop_rows"] == facts["rows"]
     assert sealed["pixel_contract"] == STANDARD_CONTRACT
     assert sealed["crop_source_compression"] == "lossless"
+    # The current writer stamps source_crop_compression with the crop summary's
+    # sha256, so the record carries it (the November runs predate the stamp).
+    record = {**sfx.LOSSLESS_COMPRESSION, "summary_sha256": facts["compression"]["summary_sha256"]}
+    assert len(record["summary_sha256"]) == 64
+    assert sealed["crop_source_compression_record"] == facts["compression"] == record
+    assert sealed["compression_note"] == ""
+    task = json.loads(Path(sealed["task"]).read_text())
+    assert json.loads(task["values"]["crop_source_compression"]) == record
+    assert task["values"]["crop_pixel_contract"] == STANDARD_CONTRACT
+
+
+def test_a_constant_qp_acquisition_crop_store_seals_under_the_same_contract_with_its_qp(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(sealer, "DEFINITION_PATH", DEFINITION_PATH)
+    (tmp_path / "chain").mkdir()
+    built = build_acquisition_crop_training_store(tmp_path / "chain", monkeypatch, lossy_qp=29)
+    monkeypatch.delenv("PALETTE_DISABLE_REGISTRY_WRITES", raising=False)
+
+    facts = sealer.crop_run_facts(built.store, built.crop_run)
+
+    assert facts["pixel_contract"] == STANDARD_CONTRACT
+    assert facts["pixel_contract_source"] == "authoritative"
+    assert facts["source_compression"] == "constant_qp"
+    record = {**sfx.cqp_compression(29), "summary_sha256": facts["compression"]["summary_sha256"]}
+    assert len(record["summary_sha256"]) == 64 and facts["compression"] == record
+    sealed = _seal(tmp_path, built.store, built.crop_run, facts)["sealed"][0]
+    task = json.loads(Path(sealed["task"]).read_text())
+    assert json.loads(task["values"]["crop_source_compression"]) == record
+    assert sealed["compression_note"].startswith(
+        "store crops are constant QP 29 (palette.orange_crop_cqp_gop1.v1); ")
 
 
 def test_an_acquisition_crop_run_with_a_fallback_row_is_refused_with_its_verdict(tmp_path, monkeypatch) -> None:
