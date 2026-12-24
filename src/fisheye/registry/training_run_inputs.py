@@ -11,6 +11,13 @@ identical bytes and does not survive rechunking or recompression.
 An input that can no longer be found is recorded as ``absent``, with what was
 searched, rather than left out: a run whose training data is gone says so.
 
+``tree_sha256`` is the digest named by ``digest_schema_id``; not every schema
+is a content digest. ``palette.locator_only_sha256.v1`` holds only the hash of
+the resolved path (``file_count`` and ``byte_count`` 0) for a present input
+whose training-time digest was never recorded. Queries for identical bytes,
+including through ``idx_training_run_inputs_tree_sha256``, must filter on
+``digest_schema_id``.
+
 Rows are written once. A changed input is a different input, never an update
 of this row, so :func:`insert` refuses an existing ``(run_id, role,
 input_key)``.
@@ -24,14 +31,34 @@ import re
 import sqlite3
 from typing import Any, Mapping, Optional
 
+from fisheye.shared.training_selection_digest import TRAINING_SELECTION_DIGEST_SCHEMA_ID
 from fisheye.shared.zarr.benchmark_fixture import TREE_DIGEST_SCHEMA_ID
 
 TABLE = "training_run_inputs"
 ROLE_MERGED_TRAINING_ZARR = "merged_training_zarr"
-ROLES = frozenset({ROLE_MERGED_TRAINING_ZARR})
+# Promptable mask models (fisheye.registry.promptable_mask_models): the
+# checkpoint fine-tuning started from, one row per training-set dataset id,
+# and any training data that is not a registered per-recording store.
+ROLE_BASE_WEIGHTS = "base_weights"
+ROLE_TRAINING_STORE = "training_store"
+ROLE_TRAINING_DATA_EXPORT = "training_data_export"
+ROLES = frozenset({
+    ROLE_MERGED_TRAINING_ZARR, ROLE_BASE_WEIGHTS, ROLE_TRAINING_STORE, ROLE_TRAINING_DATA_EXPORT,
+})
 PRESENT = "present"
 ABSENT = "absent"
-DIGEST_SCHEMA_IDS = frozenset({TREE_DIGEST_SCHEMA_ID})
+# One file: tree_sha256 holds the SHA-256 of the file's bytes, file_count is 1
+# and byte_count its size.
+FILE_DIGEST_SCHEMA_ID = "palette.file_sha256.v1"
+# No content identity: tree_sha256 is the registry's canonical locator hash of
+# current_path (sha256 of the resolved path), file_count and byte_count are 0.
+# It records that the input exists at that path and nothing about its bytes;
+# used for an input whose training-time digest was never recorded.
+LOCATOR_ONLY_DIGEST_SCHEMA_ID = "palette.locator_only_sha256.v1"
+DIGEST_SCHEMA_IDS = frozenset({
+    TREE_DIGEST_SCHEMA_ID, FILE_DIGEST_SCHEMA_ID, LOCATOR_ONLY_DIGEST_SCHEMA_ID,
+    TRAINING_SELECTION_DIGEST_SCHEMA_ID,
+})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 CREATE_TABLE_SQL = f"""
@@ -58,6 +85,13 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     )
 );
 """
+# The index serves "which runs read these exact bytes?" lookups. Since the
+# locator-only schema, tree_sha256 holds two kinds of value: content digests
+# (tree, file, training-selection) and locator-only path hashes, which say
+# nothing about bytes. Any same-bytes query must also filter on
+# digest_schema_id (exclude palette.locator_only_sha256.v1, and compare only
+# digests of one schema). The SQL text is unchanged so existing registries and
+# new ones keep the same definition.
 CREATE_INDEX_SQL = (
     f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_tree_sha256 ON {TABLE}(tree_sha256);"
 )
@@ -97,6 +131,10 @@ class TrainingRunInput:
                 raise TrainingRunInputError("tree_sha256 must be 64 lowercase hex characters")
             if self.file_count is None or self.byte_count is None:
                 raise TrainingRunInputError("a present input needs file_count and byte_count")
+            if self.digest_schema_id == FILE_DIGEST_SCHEMA_ID and self.file_count != 1:
+                raise TrainingRunInputError(f"a {FILE_DIGEST_SCHEMA_ID} input is one file")
+            if self.digest_schema_id == LOCATOR_ONLY_DIGEST_SCHEMA_ID and (self.file_count, self.byte_count) != (0, 0):
+                raise TrainingRunInputError(f"a {LOCATOR_ONLY_DIGEST_SCHEMA_ID} input hashes no bytes")
         elif self.presence == ABSENT:
             if self.current_path is not None or self.tree_sha256 is not None:
                 raise TrainingRunInputError("an absent input has no current_path or digest")
@@ -160,9 +198,14 @@ __all__ = [
     "CREATE_INDEX_SQL",
     "CREATE_TABLE_SQL",
     "DIGEST_SCHEMA_IDS",
+    "FILE_DIGEST_SCHEMA_ID",
+    "LOCATOR_ONLY_DIGEST_SCHEMA_ID",
     "PRESENT",
     "ROLES",
+    "ROLE_BASE_WEIGHTS",
     "ROLE_MERGED_TRAINING_ZARR",
+    "ROLE_TRAINING_DATA_EXPORT",
+    "ROLE_TRAINING_STORE",
     "TABLE",
     "TrainingRunInput",
     "TrainingRunInputError",

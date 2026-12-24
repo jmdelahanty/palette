@@ -1,5 +1,5 @@
 {
-  "direct_read_count": 170,
+  "direct_read_count": 172,
   "entries": {
     "src/fisheye/analysis/chaser_metrics_loader.py::load_chaser_metrics::c5dd0b0e8341cb62fd88": 1,
     "src/fisheye/analysis/gaze_convention_validation.py::_resolve_roi_images::f0231681db7cea97e0e9": 1,
@@ -38,6 +38,7 @@
     "src/fisheye/registry/extractors/quality.py::_extract_keypoint_quality_rows::57f6fe74c955663cf534": 1,
     "src/fisheye/registry/maintenance.py::_extract_source_keypoints_run::469026bde1e6b881df82": 1,
     "src/fisheye/registry/maintenance.py::_extract_source_keypoints_run::a4c9dd0694d813056ae3": 1,
+    "src/fisheye/segmentation/subject_mask_seed_validation.py::validate_subject_mask_seed_run::2764eff9bedfd919d4c5": 1,
     "src/fisheye/shared/composite_subject_mask.py::_bound_run_keys::8cf7cdac7d46e6c8bcdc": 1,
     "src/fisheye/shared/composite_subject_mask.py::_keyless_target_keys_from_manifest::fc8a2ef6acb982962492": 1,
     "src/fisheye/shared/composite_subject_mask.py::_run_source_signatures::8cf7cdac7d46e6c8bcdc": 1,
@@ -50,6 +51,7 @@
     "src/fisheye/shared/subject_mask_registry_status.py::emit_subject_mask_stage_completion::06d5e3a96e8e61b209f8": 1,
     "src/fisheye/shared/subject_mask_registry_status.py::emit_subject_mask_stage_completion::2764eff9bedfd919d4c5": 1,
     "src/fisheye/shared/subject_mask_registry_status.py::emit_subject_mask_stage_completion::3d8d1a0d901ba3ebd767": 1,
+    "src/fisheye/shared/training_selection_digest.py::training_selection_digest::9e0510866b3092ef8407": 1,
     "src/fisheye/shared/zarr/training_crop_materialization.py::build_training_crop_materialization_binding::02c88417974f4bfa3a2e": 1,
     "src/fisheye/shared/zarr/training_keypoint_review_publication.py::publish_training_keypoint_review_candidate_chain::4438fb2ff20892fa338a": 1,
     "src/fisheye/training/train_pose.py::get_zarr_metadata::0f06897c2c9dfd95ea25": 1,

@@ -74,6 +74,11 @@ from ..shared.subject_mask_chunks import (
     refined_subject_mask_storage_chunks,
 )
 from ..shared.subject_mask_stale import sync_source_subject_mask_stale_payload
+from ..shared.subject_mask_seed_validity import (
+    EDITABLE_SEED_VALIDITY_ATTR,
+    SEED_VALID_ARRAY,
+    editable_run_seed_validity,
+)
 from ..shared.run_provenance import build_run_provenance_from_stage_record
 from ..shared.stage_provenance import build_stage_provenance, write_stage_provenance
 from ..shared.zarr_run_completion import (
@@ -1881,7 +1886,21 @@ def _create_refined_subject_run_from_component_seeds(
     stage_command: Optional[str] = None,
     extra_attrs: Optional[Mapping[str, object]] = None,
     provenance_inputs: Optional[Mapping[str, object]] = None,
+    seed_validity: Optional[tuple[np.ndarray, Mapping[str, object]]] = None,
+    publish_latest: bool = True,
 ) -> RefinedSubjectMaskRun:
+    """Create a refined run from per-component seeds.
+
+    ``publish_latest=False`` completes the run without moving the parent's
+    ``latest``/``latest_complete`` or ``refined_subject_mask_review_status_latest``
+    pointers to it, and records ``latest_publication`` on the run.
+
+    ``seed_validity`` (from ``editable_run_seed_validity``) is given only when
+    the source is a mask seed: its ``(N, C)`` per-row, per-component validity
+    is written as ``seed_valid`` with the ``seed_validity`` attr, so that the
+    training export can leave empty, unedited seed rows unsupervised.
+    """
+
     if reference_source.canonical_coordinates:
         raise RuntimeError(
             "Canonical coordinate-bound mask sources require an immutable refined "
@@ -1932,6 +1951,15 @@ def _create_refined_subject_run_from_component_seeds(
         overwrite=True,
     )
     run_group.create_array("edit_applied", data=edit_applied, chunks=metric_chunks, overwrite=True)
+    if seed_validity is not None:
+        seed_valid, seed_validity_attr = seed_validity
+        seed_valid = np.asarray(seed_valid, dtype=bool)
+        if seed_valid.shape != edit_applied.shape:
+            raise ValueError(
+                f"seed validity shape {tuple(seed_valid.shape)} != {tuple(edit_applied.shape)}"
+            )
+        run_group.create_array(SEED_VALID_ARRAY, data=seed_valid, chunks=metric_chunks, overwrite=False)
+        run_group.attrs[EDITABLE_SEED_VALIDITY_ATTR] = dict(seed_validity_attr)
     copy_row_lineage_arrays_from_sources(
         run_group,
         {
@@ -2112,13 +2140,17 @@ def _create_refined_subject_run_from_component_seeds(
         from ..shared.refined_subject_eye_geometry import write_refined_subject_eye_geometry
 
         write_refined_subject_eye_geometry(run_group)
+    if not publish_latest:
+        run_group.attrs["latest_publication"] = "withheld_by_writer"
     mark_run_complete(
         run_group,
         parent_group=refined_parent,
         run_name=target_run,
         run_provenance=build_run_provenance_from_stage_record(provenance),
+        publish_latest=publish_latest,
     )
-    refined_parent.attrs["refined_subject_mask_review_status_latest"] = target_run
+    if publish_latest:
+        refined_parent.attrs["refined_subject_mask_review_status_latest"] = target_run
     return RefinedSubjectMaskRun(
         run_name=target_run,
         parent=refined_parent,
@@ -2134,6 +2166,7 @@ def _open_or_create_refined_subject_run(
     source: SourceSubjectMaskRun,
     refined_run: Optional[str],
     components: Sequence[str],
+    publish_latest: bool = True,
 ) -> RefinedSubjectMaskRun:
     refined_parent = require_runs_parent(root, "refined_subject_masks_runs")
     target_run = refined_run
@@ -2287,6 +2320,13 @@ def _open_or_create_refined_subject_run(
 
     component_names = tuple(components)
     component_seeds = _build_single_source_component_seeds(source, component_names)
+    seed_validity = editable_run_seed_validity(
+        source.group,
+        source_run=source.run_name,
+        source_labels=source.mask_labels,
+        component_names=component_names,
+        rows=int(source.masks_roi.shape[0]),
+    )
     return _create_refined_subject_run_from_component_seeds(
         refined_parent=refined_parent,
         target_run=target_run,
@@ -2297,6 +2337,8 @@ def _open_or_create_refined_subject_run(
         coarse_source_subject_mask_method=source.source_method,
         source_keypoints_run=source.source_keypoints_run,
         source_keypoint_group=source.source_keypoint_group,
+        seed_validity=seed_validity,
+        publish_latest=publish_latest,
     )
 
 
@@ -2306,7 +2348,10 @@ def prepare_refined_subject_run(
     subject_run: Optional[str] = None,
     refined_run: Optional[str] = None,
     components: Optional[Sequence[str]] = None,
+    publish_latest: bool = True,
 ) -> tuple[SourceSubjectMaskRun, RefinedSubjectMaskRun]:
+    """Open or create an editable refined run; ``publish_latest`` applies only when one is created."""
+
     resolved_subject_run = subject_run
     if resolved_subject_run is None and refined_run is not None:
         refined_parent = root.get("refined_subject_masks_runs")
@@ -2373,6 +2418,7 @@ def prepare_refined_subject_run(
         source=source,
         refined_run=refined_run,
         components=normalized_components,
+        publish_latest=publish_latest,
     )
     return source, refined
 
@@ -2879,7 +2925,10 @@ def _finalize_refined_subject_apply(
 ) -> str:
     updated_at_utc = _utc_now()
     refined.group.attrs["updated_at_utc"] = updated_at_utc
-    refined.parent.attrs["latest"] = refined.run_name
+    # A run created with latest withheld (an editable seed run on a store that
+    # already has reviewed masks) does not take latest by being edited either.
+    if refined.group.attrs.get("latest_publication") != "withheld_by_writer":
+        refined.parent.attrs["latest"] = refined.run_name
     mark_derived_mask_caches_stale_attrs(
         refined.group,
         updated_at_utc=updated_at_utc,
