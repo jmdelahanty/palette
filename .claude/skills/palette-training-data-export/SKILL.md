@@ -77,6 +77,15 @@ Output tables: `training_sets.csv`, `models.csv`, `skeletons.csv`, `runs.csv`
 `subjects.csv` (fish metadata), and `catalog.json` (commit, registry schema,
 counts, metadata mode).
 
+Since catalogue schema v4 (2026-12-24) every crop run row gives the
+pixel-format name the run declares and what it records about the compression
+of its source crop video (`crop_source_compression_kind`: `lossless`,
+`constant_qp` with its QP, or `unknown`), from
+`crop_run_source_compression`, the one reader for it (#646). Lossless and
+constant-QP crops share one format name: when reporting or sharing a
+dataset, state the compression as well as the name, and never read
+`unknown` as lossless.
+
 Since catalogue schema v3 (2026-12-23) `runs.csv` also says, for each mask
 run, each component's review state and whether the run was started from a
 promptable-model seed (`mask_seed_validity_status`, `mask_seed_label_rows`).
