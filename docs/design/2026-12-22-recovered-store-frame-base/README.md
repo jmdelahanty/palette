@@ -185,6 +185,8 @@ The stores are already registered, so no registry schema change is needed. A res
 
 - It does not choose which box run the merged detector set reads. Today's export preparation finds a store's boxes through the store's selectors, and candidate training stores (November's as well as January's) have none. Naming the run per store belongs to the merged-set step.
 
+  **Done on 2026-12-24.** `prepare_detect_training --refined-run NAME` names the run for every store of a set, admits it only on its approval (and, for these selector-ineligible runs, on an acceptance receipt and frame-decision run that still match the store), refuses a store without the run by name, and records the run, its review and its box rule in the manifest. The merged export admits the run again, refuses a changed review, and writes the record into the set (`training_export.box_sources`). See "Which box run a store contributes" and "A detection set from recovered stores" in `docs/training_data_workflow.md`. The name applies to every store; a per-store mapping was not needed and is not built.
+
 - It does not recreate camera frames or claim a decode contract for January pixels.
 - It does not move January keypoints into `refined_keypoints_runs` or make new crops.
 - It does not build the merged detector set or train the detector.

@@ -6,6 +6,11 @@ Validates crop provenance, bbox integrity, and downsample frame availability.
 Optionally captures experiment provenance (arena/camera/calibration) for auditing.
 Current refined-detect training should point at the canonical curated surface
 on `refined_detect_runs/<run>/instances`.
+
+Which refined run a store contributes is chosen by the store's own selectors
+(`authoritative_run`, else a complete `latest`), or named with `--refined-run`.
+A named run is admitted by `fisheye.shared.zarr.detect_training_box_source`
+and recorded in the manifest (`datasets[].box_source`).
 """
 
 from __future__ import annotations
@@ -34,6 +39,13 @@ from ..shared.refined_detect_curation import (
     has_curated_refined_source_detections_projection,
     has_curated_refined_detect_surface,
 )
+from ..shared.zarr.detect_training_box_source import (
+    BOX_SOURCE_KEY,
+    BOX_SOURCE_SELECTION_KEY,
+    NamedRefinedRunMissingError,
+    admit_named_refined_detect_run,
+    manifest_box_source,
+)
 from ..shared.zarr_helpers import open_zarr_group_direct
 from ..shared.zarr_run_completion import resolve_authoritative_run_name
 from ..shared.system_metadata import build_invocation_record
@@ -41,6 +53,15 @@ from ..shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
+
+
+# Options added after manifests existed. The invocation record names one only
+# when it is used, so a manifest made without them is what it was before.
+_LATER_OPTION_DEFAULTS: Dict[str, Any] = {
+    "no_registry": False,
+    "refined_run": None,
+    "skip_stores_without_refined_run": False,
+}
 
 
 class CameraParameters(BaseModel):
@@ -781,6 +802,23 @@ def _print_summary(manifest: TrainingManifest) -> None:
             print(f"  Invalid bbox sample: {dataset.invalid_bbox_sample}")
         if dataset.detection_source_counts:
             print(f"  Detection source counts: {dataset.detection_source_counts}")
+        box_source = manifest_box_source(dataset)
+        if box_source is not None:
+            review = box_source.get("review", {})
+            print(
+                f"  Named refined run: {box_source.get('refined_run')} "
+                f"(review {review.get('state')}/{review.get('method')}, "
+                f"basis {review.get('review_basis') or 'review session'}, "
+                f"reviewer {review.get('reviewer')})"
+            )
+            rule = box_source.get("box_rule")
+            if isinstance(rule, dict):
+                described = {
+                    key: rule[key]
+                    for key in ("record", "anchor", "size_rule", "source_refined_run")
+                    if key in rule
+                }
+                print(f"  Box rule: {described}")
         if dataset.provenance and dataset.provenance.warnings:
             for warning in dataset.provenance.warnings:
                 print(f"  ⚠ {warning}")
@@ -849,6 +887,35 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         help="Write scanned datasets into the registry.",
     )
     parser.add_argument(
+        "--no-registry",
+        action="store_true",
+        help=(
+            "Never open a registry: no dataset is registered and no training_sets row "
+            "is written. With --set-name, also give --set-version and --out-config, so "
+            "no version is counted from, and nothing is written to, runs/ under the "
+            "current directory."
+        ),
+    )
+    parser.add_argument(
+        "--refined-run",
+        type=str,
+        help=(
+            "Take every store's boxes from this refined detect run instead of the run "
+            "the store's selectors choose. The run must be complete and approved for "
+            "training in every store; a selector-ineligible run must also carry a "
+            "complete acceptance receipt that matches the store. A store without the "
+            "run is refused unless --skip-stores-without-refined-run is given."
+        ),
+    )
+    parser.add_argument(
+        "--skip-stores-without-refined-run",
+        action="store_true",
+        help=(
+            "With --refined-run: leave out, and list, a store that does not hold the "
+            "named run. Such a store never contributes another run."
+        ),
+    )
+    parser.add_argument(
         "--allow-source-mismatch",
         action="store_true",
         help="Allow crop source type to differ from requested source_type.",
@@ -886,6 +953,25 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
 
     cli_argv = [str(token) for token in (list(argv) if argv is not None else list(sys.argv[1:]))]
     args = parser.parse_args(cli_argv)
+    if args.refined_run is not None:
+        args.refined_run = args.refined_run.strip()
+        if not args.refined_run:
+            parser.error("--refined-run needs a run name.")
+        if args.source_type != "refined":
+            parser.error("--refined-run names a refined detect run; use --source-type refined.")
+        if args.allow_unapproved:
+            parser.error("--refined-run admits approved runs only; drop --allow-unapproved.")
+    elif args.skip_stores_without_refined_run:
+        parser.error("--skip-stores-without-refined-run needs --refined-run.")
+    if args.no_registry:
+        if args.registry is not None or args.register:
+            parser.error("--no-registry cannot be combined with --registry or --register.")
+        if args.set_name and not args.dry_run and (
+            args.set_version is None or args.out_config is None
+        ):
+            parser.error(
+                "--no-registry with --set-name needs --set-version and --out-config."
+            )
     run_started = perf_counter()
 
     phase_started = perf_counter()
@@ -922,7 +1008,13 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     phase_started = perf_counter()
     invocation_payload = build_invocation_record(
         tool="fisheye.diagnostics.prepare_detect_training",
-        args=args,
+        args=argparse.Namespace(
+            **{
+                key: value
+                for key, value in vars(args).items()
+                if key not in _LATER_OPTION_DEFAULTS or value != _LATER_OPTION_DEFAULTS[key]
+            }
+        ),
         argv=cli_argv,
     )
     _log_timing(args.timing, "capture invocation metadata", phase_started)
@@ -938,7 +1030,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     skipped: List[str] = []
     registry: Optional[Registry] = None
     registry_path: Optional[str] = None
-    should_write_training_set = bool(set_id and not args.dry_run)
+    should_write_training_set = bool(set_id and not args.dry_run and not args.no_registry)
     should_open_registry = bool(args.register or args.registry or should_write_training_set)
     should_register_datasets = bool(args.register or args.registry)
     if should_open_registry:
@@ -949,6 +1041,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         _log_timing(args.timing, f"open registry ({resolved_path})", phase_started)
     seen_names: set = set()
     reference_shape: Optional[Tuple[int, int]] = None
+    stores_without_named_run: List[str] = []
 
     for idx, zarr_path in enumerate(args.zarr_paths, start=1):
         dataset_started = perf_counter()
@@ -969,6 +1062,31 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         phase_started = perf_counter()
         root = open_zarr_group_direct(zarr_path, mode="r")
         _log_timing(args.timing, f"{dataset_label}: open zarr group", phase_started)
+
+        # A named run is admitted before anything else is read from the store;
+        # a store without it never falls back to the run its selectors choose.
+        named_box_source: Optional[Dict[str, Any]] = None
+        if args.refined_run:
+            phase_started = perf_counter()
+            try:
+                named_box_source = admit_named_refined_detect_run(
+                    root, args.refined_run, archive_path=zarr_path
+                )
+            except NamedRefinedRunMissingError as exc:
+                if not args.skip_stores_without_refined_run:
+                    raise ValueError(
+                        f"{zarr_path}: {exc} Give --skip-stores-without-refined-run "
+                        "to leave such stores out."
+                    ) from exc
+                stores_without_named_run.append(str(zarr_path))
+                skipped.append(
+                    f"{zarr_path.name}: refined run '{args.refined_run}' not in the store"
+                )
+                _log_timing(args.timing, f"{dataset_label}: skipped (named run absent)", dataset_started)
+                continue
+            except ValueError as exc:
+                raise ValueError(f"{zarr_path}: {exc}") from exc
+            _log_timing(args.timing, f"{dataset_label}: admit named refined run", phase_started)
 
         array_path = get_downsample_array_path(root, format_hint=args.input_format)
         if array_path is None:
@@ -998,7 +1116,9 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         detection_source_present = False
         manual_edited_bboxes = 0
         source_detection_decision_counts: Dict[str, int] = {}
-        refined_group: Optional[zarr.Group] = None
+        refined_group: Optional[zarr.Group] = (
+            root["refined_detect_runs"][args.refined_run] if named_box_source is not None else None
+        )
 
         crop_run = (
             resolve_authoritative_run_name(root["crop_runs"])
@@ -1033,7 +1153,8 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
             bbox_array_path = f"detect_runs/{detect_run}/bbox_norm_coords"
             frame_indices_present = "frame_indices" in detect_group
         elif args.source_type == "refined":
-            refined_group = _resolve_refined_group(root, None)
+            if refined_group is None:
+                refined_group = _resolve_refined_group(root, None)
             if refined_group is None or not has_curated_refined_detect_surface(refined_group):
                 raise ValueError(f"No crop_runs, detect_runs, or curated refined detect surface found in {zarr_path.name}.")
             detection_source_type = "refined"
@@ -1193,6 +1314,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
                 frame_indices_present=frame_indices_present,
                 detection_source_present=detection_source_present,
                 provenance=provenance,
+                **({BOX_SOURCE_KEY: named_box_source} if named_box_source is not None else {}),
             )
         )
         _log_timing(args.timing, f"{dataset_label}: total preflight", dataset_started)
@@ -1235,6 +1357,21 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         set_version=set_version,
         selected_paths=args.zarr_paths,
     )
+    box_source_selection: Dict[str, Any] = {}
+    if args.refined_run:
+        query_filter_payload["refined_run"] = args.refined_run
+        query_filter_payload["skip_stores_without_refined_run"] = bool(
+            args.skip_stores_without_refined_run
+        )
+        box_source_selection = {
+            BOX_SOURCE_SELECTION_KEY: {
+                "refined_run": args.refined_run,
+                "stores_without_run": (
+                    "skipped" if args.skip_stores_without_refined_run else "refused"
+                ),
+                "skipped_stores": stores_without_named_run,
+            }
+        }
 
     if registry is not None and should_write_training_set and set_id:
         dataset_ids = [item.dataset_id for item in manifests if item.dataset_id]
@@ -1273,6 +1410,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         set_id=set_id,
         query_filter=query_filter_payload,
         invocation=invocation_payload,
+        **box_source_selection,
     )
 
     _print_summary(manifest)

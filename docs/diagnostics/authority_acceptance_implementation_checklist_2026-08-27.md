@@ -227,6 +227,16 @@ Primary tests:
       be proven.
 - [ ] Preserve selector-ineligible reviewed training candidates without
       mislabeling them production authority.
+  - 2026-12-24: detection training export can read such a candidate when it
+    is named (`prepare_detect_training --refined-run`). The run is admitted
+    only by the existing candidate checks
+    (`validate_training_detection_review_base`, and its receipt part
+    `validate_selector_ineligible_candidate_receipt` on a recovered frame
+    base), no selector is written, and a store without the named run never
+    falls back to another run. The manifest and merged-set record
+    (`palette.detect_training_box_source`) says what was read and on which
+    existing review; it is not an acceptance receipt and adds no acceptance
+    schema.
 
 Primary tests:
 

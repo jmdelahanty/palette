@@ -3,7 +3,7 @@
 version: 5
 status: active
 implementation: implemented
-last_verified: 2026-12-11
+last_verified: 2026-12-24
 -->
 
 Purpose: define the current contract for exporting one merged detection-training
@@ -157,6 +157,15 @@ Required keys:
   says what the check built on it does and does not cover). Added without a
   contract version bump; absent on exports made before it was added, and
   never added to them.
+- `box_sources`: present only when the source manifest names its box run
+  (`datasets[].box_source`, written by `prepare_detect_training
+  --refined-run`). `palette.detect_training_box_sources` version 1:
+  `sources`, one entry per source in source order, each `source_index`,
+  `dataset_id` and the manifest's box-source record (the refined run, the
+  review it was admitted on, the digests of its review status, acceptance
+  receipt, frame decisions and boxes, and the rule that placed the boxes when
+  a tool did). Added without a contract version bump; a manifest without the
+  record gives an export without the key, unchanged in every other respect.
 
 ## Box Space and Source Image Transforms (v5)
 
@@ -284,6 +293,18 @@ Behavior:
 - If RGB export is requested and any source lacks RGB downsample arrays, fail
   fast.
 - `--split` writes fixed index arrays in `splits/`.
+- The exporter takes each source's boxes from the array its manifest names
+  and reads no review status of its own. When a manifest dataset carries a
+  `box_source` record, the named run is admitted again from the source store
+  (`fisheye.shared.zarr.detect_training_box_source`): the export, and
+  `--dry-run`, are refused unless the run is still complete, approved for
+  training, holding unchanged boxes and, when it is selector-ineligible,
+  bound to an unchanged acceptance receipt and frame-decision run, and the
+  result equals the manifest's record. A
+  manifest that carries the record for some datasets and not for others is
+  refused. A manifest without the record is exported as before. The
+  per-dataset copy mode (no `--merge`) refuses a manifest that carries the
+  record: only the merged export checks and records it.
 
 ## Validation Checklist
 

@@ -1136,6 +1136,33 @@ frames.
 The archive must be a published sampled training base that is still a
 selector-ineligible candidate, as for `import_refined_detect_boxes`.
 
+#### A detection set from recovered stores
+
+A recovered store's two box runs are accepted and never selected, so a
+detection set names the run it wants (section 5, "Which box run a store
+contributes"). For a set of swim-bladder boxes:
+
+```bash
+scripts/py -m fisheye.diagnostics.prepare_detect_training \
+  /path/to/*_recovered_training.zarr \
+  --refined-run refined_swim_bladder_boxes_YYYYMMDD \
+  --skip-stores-without-refined-run \
+  --no-registry --set-name swim_bladder_trial --set-version 1 \
+  --out-config "$OUT/source/swim_bladder_trial_v001.yaml"
+
+scripts/py -m fisheye.utils.export_detect_training_zarr \
+  --manifest "$OUT/source/swim_bladder_trial_v001.manifest.json" \
+  --merge --out-dir "$OUT"
+```
+
+A store without a swim-bladder run (one with a frame that has no reviewed
+point) is refused by name, or left out and listed with
+`--skip-stores-without-refined-run`. It never contributes its head-centred
+`refined_recovered_boxes_*` run instead: that run enters a set only when it is
+the run named. The merged set records, per source, that its boxes are the
+swim-bladder run and the rule that placed them
+(`training_export.box_sources`).
+
 ### Detection boxes vs acquisition crop-video review
 
 Do not treat acquisition crop-video review readiness as detection-box review
@@ -1305,9 +1332,12 @@ scripts/py -m fisheye.diagnostics.prepare_detect_training \
   --register
 ```
 
-This writes:
+This writes, under the **current directory**:
 - `runs/configs/detect/detect_base_v###.yaml`
-- `runs/manifests/detect/detect_base_v###.manifest.json`
+- `runs/configs/detect/detect_base_v###.manifest.json` (beside the config)
+
+and records the set in the registry; see "Where the preflight and the export
+write" below before running it anywhere but a scratch folder.
 
 List versions:
 
@@ -1315,6 +1345,126 @@ List versions:
 scripts/py -m fisheye.utils.list_training_versions
 scripts/py -m fisheye.utils.list_training_versions --name detect_base
 ```
+
+#### Which box run a store contributes, and naming it (`--refined-run`)
+
+By default the preflight takes a store's boxes from the refined run the store
+itself selects: `refined_detect_runs` `authoritative_run`, else a complete
+`latest`. It then requires that run's `detect_review_status.state` to be
+`approved` (unless `--allow-unapproved`).
+
+A training store built for review holds box runs that are approved for
+training and deliberately never selected: runs accepted with
+`accept_detect_review --selector-ineligible-candidate`
+(`refined_detect_review_*` on a chain-built store; `refined_recovered_boxes_*`
+and `refined_<anchor>_boxes_*` on a recovered store). Nothing selects them, so
+the default route refuses such a store (`No crop_runs, detect_runs, or curated
+refined detect surface found`). Name the run instead:
+
+```bash
+scripts/py -m fisheye.diagnostics.prepare_detect_training \
+  "$STORE_A" "$STORE_B" \
+  --refined-run refined_swim_bladder_boxes_jan_20261223_v1 \
+  --out-config /path/to/out/train_detect.yaml
+```
+
+Rules, checked per store by `fisheye.shared.zarr.detect_training_box_source`
+before the store's frames or boxes are used:
+
+- The name applies to every store given. There is no per-store mapping; a set
+  whose stores name their run differently is not supported yet.
+- The run must exist, be marked complete, hold the refined `instances`
+  surface, and carry a review that is `approved` with intended use `training`
+  (`analysis_and_training` also counts, as at the crop gate).
+- A selector-ineligible run is admitted only on an acceptance made with
+  `--selector-ineligible-candidate`, and only while that acceptance still
+  holds: the receipt is `complete` and equal, field for field, to what the
+  store gives today (the bound `detect_frame_decision_runs/<run>` exists and
+  digests to the recorded value, every frame is decided, the store and the run
+  are still selector-ineligible, no selector names the run). On a store with
+  camera frames this is `validate_training_detection_review_base`, the crop
+  gate's own validator; on a recovered frame base, which has no camera frames
+  and no detector run, it is the receipt part of that validator.
+- A run accepted on a review basis (`recovered_historical_review`,
+  `derived_from_reviewed_keypoints`) must still hold the boxes its tool wrote.
+- A store that does not hold the run is **refused by name**. It never falls
+  back to another run or to the selectors. With
+  `--skip-stores-without-refined-run` such a store is left out, printed under
+  `Skipped`, and listed in the manifest
+  (`box_source_selection.skipped_stores`).
+- `--refined-run` needs `--source-type refined` (the default) and cannot be
+  combined with `--allow-unapproved`.
+
+Without `--refined-run` nothing changes: same route, same refusals, same
+manifest.
+
+What the manifest records when a run is named:
+
+- `box_source_selection`: the run name, whether stores without it were
+  `refused` or `skipped`, and the stores skipped. `query_filter` gains
+  `refined_run` and `skip_stores_without_refined_run`.
+- `datasets[].box_source`, per store: the run and its box array path; whether
+  it is selector-eligible; `review` (state, method, intended use, review basis,
+  reviewer, timestamp, authority scope, notes); `review_status_sha256`; for a
+  selector-ineligible run `candidate_receipt` (status and digest of the
+  receipt) and `frame_decision` (path, digest and frame counts of the bound
+  decision run, read from the store); `boxes` (a digest of the frame indices
+  and boxes as stored); `source_detect_run` when the run names one; and
+  `box_rule` when a tool placed the boxes: for a keypoint-anchor run the
+  anchor, the size rule and box size, the edge rule, the source run and the
+  keypoint source, from the run's `source_keypoint_anchor` record; for
+  recovered boxes that they are the recovered boxes unchanged, and from which
+  set.
+
+The merged export reads that record back (see "Which box run the set was made
+from" under "What a Merged Export Records About Its Sources").
+
+#### Where the preflight and the export write, and when a registry is opened
+
+`prepare_detect_training`:
+
+| Options | Files written | Registry |
+| --- | --- | --- |
+| `--out-config X` (optionally `--out-manifest Y`), no `--set-name` | `X`, the manifest beside it (`X` with `.manifest.json`) or `Y`, and empty `dummy_*.txt` files beside `X` when the base config names them | none opened |
+| `--dry-run` | nothing; config and manifest are printed | none opened, unless `--registry` or `--register` is given |
+| `--set-name N` | `runs/configs/detect/N_v###.yaml` and `.manifest.json` **under the current directory**, unless `--out-config` is given. Without `--set-version` the version is counted from `runs/configs/detect` and `runs/manifests/detect` under the current directory | opened (`--registry`, else `PALETTE_REGISTRY_PATH`, else the configured default) and a `training_sets` row is upserted |
+| `--registry P` or `--register` | as above | opened; every store is scanned into it |
+| `--no-registry` | as the row it is combined with | never opened: no `training_sets` row, no dataset scan. With `--set-name` it requires `--set-version` and `--out-config`, so nothing is counted from or written to `runs/` under the current directory. Refused with `--registry` or `--register` |
+
+A store that declares the current source-recording identity profile still
+needs a registry to verify its identity; `--no-registry` refuses it with that
+reason.
+
+`export_detect_training_zarr --merge`:
+
+- `--out-dir D` receives `D/zarr/<set_id>_merged.zarr`, its `.summary.json`,
+  `D/<set_id>.manifest.json`, `D/<set_id>.yaml`, `D/export_invocation.json`
+  and the config's empty `dummy_*.txt` files. `--out-zarr` moves the Zarr and
+  its summary only.
+- Without `--out-dir` the root is `PALETTE_TRAINING_DATASETS_ROOT`, else
+  `/nvme1/training/datasets` when that folder exists, else `datasets/detect`
+  under the current directory; the set gets `<root>/<set_id>`.
+- A registry is opened only with `--registry`.
+
+So a set built without any registry, with every output in one stated folder:
+
+```bash
+OUT=/path/to/out/detect_swim_bladder_trial_v001
+scripts/py -m fisheye.diagnostics.prepare_detect_training \
+  "$STORE_A" "$STORE_B" \
+  --refined-run refined_swim_bladder_boxes_jan_20261223_v1 \
+  --no-registry --set-name swim_bladder_trial --set-version 1 \
+  --out-config "$OUT/source/swim_bladder_trial_v001.yaml"
+
+scripts/py -m fisheye.utils.export_detect_training_zarr \
+  --manifest "$OUT/source/swim_bladder_trial_v001.manifest.json" \
+  --merge --out-dir "$OUT"
+```
+
+`fisheye.utils.prepare_detect_training_from_registry` and
+`run_detect_training_pipeline` select stores through the registry's reviewed
+view and do not take `--refined-run`. A set that names its run is prepared
+with `prepare_detect_training` directly.
 
 ### 6) Train + iterate
 - Train from the generated config + manifest.
@@ -1657,6 +1807,41 @@ Images, per source:
 
 No detection writer sets an edit revision today, so box sources record `null`
 there; the record above is what shows an edit.
+
+### Which box run the set was made from
+
+`source_run_digests` says what was read. It does not say why that run was
+allowed: the merged exporter itself reads no review status, and takes the box
+array its manifest names.
+
+When the manifest names its box run (`prepare_detect_training --refined-run`;
+`datasets[].box_source`), the merged exporter
+
+1. admits the run again from the store as it is at export, with the same code
+   the preflight used, and refuses the export unless the result equals the
+   manifest's record. A review that was withdrawn or redone, a frame-decision
+   run that changed or is gone, a box that was edited, or a record edited by
+   hand (another run's box array, another review) is refused, naming the store
+   and the fields that differ. `--dry-run` makes the same check;
+2. refuses a manifest that carries the record for some datasets and not for
+   others;
+3. copies the records into `training_export.box_sources`
+   (`palette.detect_training_box_sources` version 1): `sources`, one entry
+   per source in source order, each with `source_index`, `dataset_id` and the
+   manifest's record (run, review, receipt and frame-decision digests, box
+   digest, box rule).
+
+The check reads the review and the boxes; it adds nothing to
+`source_run_digests`, which is the same with and without the record.
+
+The exporter's per-dataset copy mode (its default without `--merge`) does not
+make this check, so it refuses a manifest that carries the record.
+
+A manifest without the record is exported exactly as before, and its set has
+no `box_sources`. That is also how a hand-built manifest shows: the set it
+makes does not say which reviewed run its boxes are. The exporter does not
+refuse it, because every manifest made before this record, and every manifest
+of the selector route, has none.
 
 ### Checking the sources of an export
 
