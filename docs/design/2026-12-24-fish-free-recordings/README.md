@@ -208,7 +208,9 @@ From Orange's read of its production code `59f4ea15` (2026-12-24). No contract c
 - **Not the local-control client.** It builds a v1 declaration; its `--blank-subjects` flag gives undeclared. A hand-written v2 declaration of kind `operator` sent over the local-control socket should be accepted as the code reads. Orange has not run that route on the rig.
 - **A start bound to Citrus needs the blank on both sides.** Orange refuses to arm unless its stated blank meets a blank in the Citrus plan for that camera, from an Orchard run plan. A blank stated by an operator cannot pass a Citrus-bound start today. A recording-only start has no such check.
 
-So, as things stand, a fish-free recording is made from an Orchard run plan or an experiment spec. Starting one from the GUI would need a new control in Orange.
+So, as things stand, a fish-free recording is made from an Orchard run plan or an experiment spec.
+
+**A GUI control is being scoped.** Jeremy said in Orange's session (2026-12-24, relayed by Orange) about a per-camera stated blank in the GUI: "Lets make this possible". One constraint from Palette's side: the confirmation schema Palette has pinned (`shared/contracts/orange_recording_subject_confirmation_v2.schema.json`) requires a GUI panel confirmation (`confirmed_by: gui_operator`) to carry no declaration, and allows a declaration of kind `operator` only when it is confirmed through the local-control socket. A GUI start that writes a v2 declaration confirmed by `gui_operator` would be refused at intake today. Either the GUI sends its declaration through the local-control route, which the pinned schema already admits, or the contract changes, Palette vendors the new schema and live intake is re-pinned before such a recording is staged.
 
 ### 10. A statement made after the recording
 
@@ -227,7 +229,9 @@ So, as things stand, a fish-free recording is made from an Orchard run plan or a
 - Each use changes a recorded fact about an existing recording, so each needs Jeremy's approval.
 - Per-frame review as negative stays the check, exactly as for a sealed blank.
 
-**What is not known about these four.** They were started as stimulus experiments bound to Citrus. What their H5 files say about the subject has not been read; the rig host cannot be reached from here. If an H5 names a dish or a fish, the rule above refuses the statement for that recording, and it would need the correction route.
+**What is known about these four.** They were started as stimulus experiments bound to Citrus. Orange read the sealed Citrus bindings of all 16 arenas on the rig (2026-12-24): the acceptance carries a subject declaration with dish, fish, count and type all null, and the receipt's subject reference is `not_collected` / `no_dish_declared` for both dish and fish. Orange's own declaration is v1 with no dish and no count. So the sealed record is silent on both sides, and the rule above would admit a statement. Orange did not open the H5 files themselves; intake reads them at import, and if one names a dish or a fish after all, the rule refuses the statement for that recording.
+
+**The copies Jeremy looked at.** The 16 videos were copied from the rig by the Orange session, with a checksum list beside them; the video checksums are in the tree at `evidence/pal-0vct/nofish_20261219_video_sha256.txt`. That they equal the rig's files rests on Orange's note. The checksum rule above settles it at the time a statement is recorded.
 
 **Staging them is a separate decision.** They are on the rig only. Making them usable means staging them and taking them in, and Jeremy told Orange on the same day that they should not be staged. That word is his to give where the staging happens. Until the statement command exists, a staged recording of these four would be an ordinary recording with an undeclared subject, on every "subject missing" list, kept out of analysis only by the count check.
 
@@ -292,13 +296,13 @@ Steps 5 and 6 do not wait for step 4. They do wait for steps 2 and 3.
 3. **Can a statement be withdrawn?** The draft says no stored value changes, and a wrong one is handled by a recorded correction. A lighter rule for the after-the-fact value is possible.
 4. **A declared purpose.** Should a fish-free recording say what it is for (detector negatives, gate test), so that gates and tests can be told from training material without relying on what was staged? It needs a contract change with Orange.
 5. **Bound to Citrus or recording-only.** A bound fish-free recording needs the blank in the Citrus plan as well, from an Orchard run plan (section 9), and shows the stimulus as in a real experiment. A recording-only one needs only Orange's declaration. Which should negatives be?
-6. **Starting one from the GUI.** Not possible today. Wanted, or are Orchard plans and experiment specs enough?
 
 Settled while drafting:
 
 - One value or three: two values are stored, and the plain three-way reading is computed in the views (registry API agent's advice; a value on every recording would need a backfill and could go stale).
 - One empty dish in an arena group: left out; Orange has it only as a draft of a later declaration version.
 - The session-wide statement: not stored; the consumer does not need it.
+- Starting one from the GUI: wanted (Jeremy, in Orange's session, relayed); Orange is scoping it (section 9).
 
 ## Decision log
 
@@ -306,3 +310,4 @@ Settled while drafting:
 - 2026-12-24, Jeremy (intake-workflow session): yes to this document as a draft.
 - 2026-12-24, reviews: the registry API agent (section 5), Orange (section 9) and the training-data agent (sections 6, 7 and 10).
 - 2026-12-24, Jeremy (training-data session, relayed, about the four recordings of 2026-12-19): "All the videos I double checked have no fish in them" and "We need to make them usable". Section 10 is the proposed rule. Not yet confirmed in the intake session.
+- 2026-12-24, Jeremy (Orange's session, relayed, about a per-camera stated blank in the GUI): "Lets make this possible". Orange is scoping it; section 9 records what Palette's pinned schema admits.
