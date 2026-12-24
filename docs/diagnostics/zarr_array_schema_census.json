@@ -2241,7 +2241,7 @@
       "array_name": "detection_indices",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 9,
+      "signature_count": 8,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -2256,13 +2256,6 @@
             "schema-writer-7b4d481afc730db1"
           ],
           "shape": "shape(_column_np(table, 'roi_row_index', np.int64))"
-        },
-        {
-          "dtype": "<unresolved>",
-          "occurrence_ids": [
-            "schema-writer-239e65ab03eb034e"
-          ],
-          "shape": "shape(interp_idx)"
         },
         {
           "dtype": "<unresolved>",
@@ -3587,7 +3580,7 @@
       "array_name": "frame_indices",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 31,
+      "signature_count": 30,
       "signatures": [
         {
           "dtype": "<unresolved>",
@@ -3646,13 +3639,6 @@
             "schema-writer-8a590b50f8f7db8a"
           ],
           "shape": "shape(frame_indices)"
-        },
-        {
-          "dtype": "<unresolved>",
-          "occurrence_ids": [
-            "schema-writer-330fed89b04280c7"
-          ],
-          "shape": "shape(frame_indices[interp_idx])"
         },
         {
           "dtype": "<unresolved>",
@@ -6899,43 +6885,11 @@
       ]
     },
     {
-      "array_name": "roi_coordinates_ds",
-      "review_question": "same semantics, different semantics, or legacy variation?",
-      "review_status": "unresolved",
-      "signature_count": 2,
-      "signatures": [
-        {
-          "dtype": "<unresolved>",
-          "occurrence_ids": [
-            "schema-writer-8adaed1243a6793a"
-          ],
-          "shape": "(interp_idx.size, 2)"
-        },
-        {
-          "dtype": "int32",
-          "occurrence_ids": [
-            "schema-aa4c8d2c8853ed87"
-          ],
-          "shape": [
-            "n_rois",
-            2
-          ]
-        }
-      ]
-    },
-    {
       "array_name": "roi_coordinates_full",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 7,
+      "signature_count": 6,
       "signatures": [
-        {
-          "dtype": "<unresolved>",
-          "occurrence_ids": [
-            "schema-writer-5b9c30c2b9f33040"
-          ],
-          "shape": "(interp_idx.size, 2)"
-        },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
@@ -6991,15 +6945,8 @@
       "array_name": "roi_images",
       "review_question": "same semantics, different semantics, or legacy variation?",
       "review_status": "unresolved",
-      "signature_count": 6,
+      "signature_count": 5,
       "signatures": [
-        {
-          "dtype": "<unresolved>",
-          "occurrence_ids": [
-            "schema-writer-339e3174de91958b"
-          ],
-          "shape": "(interp_idx.size, roi_h, roi_w)"
-        },
         {
           "dtype": "<unresolved>",
           "occurrence_ids": [
@@ -11227,6 +11174,7 @@
       "reason",
       "refined_row_ids",
       "resultant_vector_length",
+      "roi_coordinates_ds",
       "separation_delta",
       "separation_keypoint",
       "separation_refined",
@@ -41029,181 +40977,6 @@
       "write_lifecycle": "append_or_build_then_publish",
       "write_lifecycle_basis": "production output; exact write mode unverified",
       "writer_site_id": "writer-f4ed87a450a35e18"
-    },
-    {
-      "access_pattern": "windowed",
-      "access_pattern_basis": "row/timeline/coordinate naming",
-      "array_name": "detection_indices",
-      "array_name_expression": "'detection_indices'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "declaring_stage": null,
-      "declaring_stage_basis": "stage is not statically bound at this writer call",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": null,
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "occurrence_id": "schema-writer-239e65ab03eb034e",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/detection_indices",
-      "required": null,
-      "shape_expression": "shape(interp_idx)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c1dd8102afe1bb79"
-    },
-    {
-      "access_pattern": "windowed",
-      "access_pattern_basis": "row/timeline/coordinate naming",
-      "array_name": "frame_indices",
-      "array_name_expression": "'frame_indices'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "declaring_stage": null,
-      "declaring_stage_basis": "stage is not statically bound at this writer call",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": null,
-      "dtype_expression": null,
-      "dynamic_name": false,
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "occurrence_id": "schema-writer-330fed89b04280c7",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/frame_indices",
-      "required": null,
-      "shape_expression": "shape(frame_indices[interp_idx])",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-c468877bc78f0935"
-    },
-    {
-      "access_pattern": "windowed",
-      "access_pattern_basis": "row/timeline/coordinate naming",
-      "array_name": "roi_coordinates_ds",
-      "array_name_expression": "'roi_coordinates_ds'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "declaring_stage": null,
-      "declaring_stage_basis": "stage is not statically bound at this writer call",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": null,
-      "dtype_expression": "'i4'",
-      "dynamic_name": false,
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "occurrence_id": "schema-writer-8adaed1243a6793a",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/roi_coordinates_ds",
-      "required": null,
-      "shape_expression": "(interp_idx.size, 2)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-d11745c22bb7e2d2"
-    },
-    {
-      "access_pattern": "windowed",
-      "access_pattern_basis": "row/timeline/coordinate naming",
-      "array_name": "roi_coordinates_full",
-      "array_name_expression": "'roi_coordinates_full'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "declaring_stage": null,
-      "declaring_stage_basis": "stage is not statically bound at this writer call",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": null,
-      "dtype_expression": "'i4'",
-      "dynamic_name": false,
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "occurrence_id": "schema-writer-5b9c30c2b9f33040",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/roi_coordinates_full",
-      "required": null,
-      "shape_expression": "(interp_idx.size, 2)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-5fb020384389441d"
-    },
-    {
-      "access_pattern": "per_row",
-      "access_pattern_basis": "pixel payload name",
-      "array_name": "roi_images",
-      "array_name_expression": "'roi_images'",
-      "canonical_contract_id": null,
-      "canonical_contract_version": null,
-      "consumer": "unclassified",
-      "consumer_basis": "consumer is not provable from static creation/declaration",
-      "contract_mapping_basis": "no initial catalog candidate for this leaf name",
-      "contract_mapping_status": "unmapped",
-      "declaration_symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "declaring_stage": null,
-      "declaring_stage_basis": "stage is not statically bound at this writer call",
-      "description": "Schema evidence recovered from a physical writer call site.",
-      "dtype": null,
-      "dtype_expression": "'uint8'",
-      "dynamic_name": false,
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "occurrence_id": "schema-writer-339e3174de91958b",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/roi_images",
-      "required": null,
-      "shape_expression": "(interp_idx.size, roi_h, roi_w)",
-      "shape_template": null,
-      "source_kind": "writer_observed_schema",
-      "stage_spec_symbol": null,
-      "status": "current",
-      "status_basis": "packaged Palette module without a maintenance marker",
-      "subgroup": null,
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "write_lifecycle": "append_or_build_then_publish",
-      "write_lifecycle_basis": "production output; exact write mode unverified",
-      "writer_site_id": "writer-0e51f73d701c5342"
     },
     {
       "access_pattern": "windowed",

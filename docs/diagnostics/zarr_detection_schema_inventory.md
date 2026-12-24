@@ -271,7 +271,7 @@ Canonical detection bounding boxes and centers use exact `float32` in the first 
 | Leaf | Occurrences | Observed dtypes | Declared stages |
 | --- | --- | --- | --- |
 | artifact_row_id | 1 | ["uint64"] | [] |
-| detection_indices | 17 | ["int32","int64"] | ["crop","eye_masks","keypoints","refined_eye_masks","refined_keypoints","refined_subject_masks","subject_masks"] |
+| detection_indices | 16 | ["int32","int64"] | ["crop","eye_masks","keypoints","refined_eye_masks","refined_keypoints","refined_subject_masks","subject_masks"] |
 | detection_source | 31 | ["int8"] | ["crop","eye_masks","keypoints","refined_keypoints","refined_subject_masks","subject_masks"] |
 | instance_key | 20 | ["uint64"] | ["crop","eye_masks","keypoints","refined_eye_masks","refined_keypoints","refined_subject_masks","subject_masks","tracking"] |
 | source_detect_row_index | 14 | ["int32"] | ["crop","eye_masks","keypoints","refined_eye_masks","refined_keypoints","refined_subject_masks","subject_masks","tracking"] |

@@ -121,10 +121,10 @@ directories, otherwise Ultralytics falls back to `/tmp/Ultralytics`.
   the RHEL 10 `rhel10` queue are all untested.
 - Shell launchers that re-check `git rev-parse HEAD` against a checkout path on the node must be
   pointed at `/opt/palette`; no launcher does that yet.
-- `tracking/crop.py` GPU crop decode, GPU live ROI reads in `shared/crop_image_source.py`, and
-  `refinement/regenerate_interpolated_crops.py` need `decord`. Without it the first falls back to
-  OpenCV on the CPU. On a `color_range=tv` recording OpenCV does not return raw luma (max
-  difference 20 against PyNvVideoCodec luma), so that fallback changes crop pixels.
+- GPU crop decode in `tracking/crop.py` and GPU live ROI reads in `shared/crop_image_source.py`
+  use PyNvVideoCodec luma since #534, and `refinement/regenerate_interpolated_crops.py` was
+  retired. Other modules still import `decord` (detection decode backends, benchmarks, the
+  CPU external-frame reader in `crop_image_source.py`); removing it is pending.
 - `scripts/validate_cluster_palette_env.sh` imports `decord` unguarded and fails against this image.
 - The apt `ffmpeg` has not been checked against the three jobs that call `ffmpeg` itself (review
   proxy videos, keyframe median background, Orange-style clips).

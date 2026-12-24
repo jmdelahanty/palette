@@ -3225,9 +3225,8 @@
         "int32",
         "int64"
       ],
-      "occurrence_count": 17,
+      "occurrence_count": 16,
       "path_patterns": [
-        "<_ensure_target_group(refined_group, target_group_name, overwrite)>/detection_indices",
         "<crop_group>/detection_indices",
         "<require_runs_parent(root, 'crop_runs')>/<crop_run_name>/detection_indices",
         "<require_runs_parent(root, 'crop_runs')>/<resolved_proxy_run>/detection_indices",
@@ -5689,24 +5688,6 @@
       "shape_template": null,
       "status": "current",
       "symbol": "fisheye.refinement.refine_keypoints:create_refined_keypoint_run"
-    },
-    {
-      "affiliation_basis": "shared detection identity/lineage leaf",
-      "affiliation_role": "downstream_detection_lineage",
-      "array_name": "detection_indices",
-      "array_name_expression": "'detection_indices'",
-      "declaring_stage": null,
-      "dtype": null,
-      "dtype_expression": null,
-      "evidence_id": "schema-writer-239e65ab03eb034e",
-      "evidence_kind": "writer_observed_schema",
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/detection_indices",
-      "shape_expression": "shape(interp_idx)",
-      "shape_template": null,
-      "status": "current",
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois"
     },
     {
       "affiliation_basis": "shared detection identity/lineage leaf",
@@ -12449,32 +12430,6 @@
       "status": "current",
       "symbol": "fisheye.refinement.refine_keypoints:create_refined_keypoint_run",
       "writer_symbol": "fisheye.refinement.refine_keypoints:create_refined_keypoint_run",
-      "zarr_format_expression": null
-    },
-    {
-      "affiliation_basis": "shared detection identity/lineage leaf",
-      "affiliation_role": "downstream_detection_lineage",
-      "array_name": "detection_indices",
-      "array_name_expression": "'detection_indices'",
-      "call_kind": "direct_zarr_api",
-      "chunks_expression": "(chunk,)",
-      "compressor_expression": null,
-      "compressors_expression": null,
-      "declaring_stage": null,
-      "dtype": null,
-      "dtype_expression": null,
-      "evidence_id": "writer-c1dd8102afe1bb79",
-      "evidence_kind": "writer_site",
-      "file": "src/fisheye/refinement/regenerate_interpolated_crops.py",
-      "ordinal": 0,
-      "path_pattern": "<_ensure_target_group(refined_group, target_group_name, overwrite)>/detection_indices",
-      "serializer_expression": null,
-      "shape_expression": "shape(interp_idx)",
-      "shape_template": null,
-      "shards_expression": null,
-      "status": "current",
-      "symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
-      "writer_symbol": "fisheye.refinement.regenerate_interpolated_crops:_regenerate_interpolated_rois",
       "zarr_format_expression": null
     },
     {

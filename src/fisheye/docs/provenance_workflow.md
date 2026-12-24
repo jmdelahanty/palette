@@ -140,30 +140,29 @@ For run-level derived metric semantics and boolean/status gates, prefer
 
 See `docs/derived_metrics_schema_contract.md`.
 
-## Legacy: Regenerating Interpolated Crops
+## Legacy: Interpolated Crop Overrides
 
-This section is for legacy archives that still carry interpolated detect boxes.
-It is not part of the normal current detect-refinement workflow.
+`fisheye.refinement.regenerate_interpolated_crops` was retired on 2026-12-11.
+It patched an existing crop run in place with crops for the rows in a legacy
+`refined_detect_runs/<run>/interpolated` group, and needed `decord`. No
+recording in the live recordings store carried its output.
 
-1. **Regenerate crops** (GPU decode will be used when available):
-   ```bash
-   scripts/py -m fisheye.refinement.regenerate_interpolated_crops \
-     <archive>.zarr \
-     --video-path /path/to/video.mp4 \
-     --source-crop-run <existing_crop_run> \
-     --overwrite
-   ```
-   * `--source-crop-run` identifies which crop run to augment. If omitted, the script now attempts to infer the crop run based on `detection_source_path`.
+Archives it already wrote stay readable:
 
-2. Inspect linkage:
-   ```bash
-   scripts/py -m fisheye.diagnostics.check_refined_roi_links <archive>.zarr
-   ```
-   Confirms `interpolated_roi_path`, counts, decoder, and crop metadata stay in sync.
+* `detect_keypoints_yolo` still applies a crop run's `refined_roi_path`
+  overrides.
+* Inspect the linkage with:
+  ```bash
+  scripts/py -m fisheye.diagnostics.check_refined_roi_links <archive>.zarr
+  ```
+* Crop pixel work packages refuse a crop run that carries `refined_roi_path`.
+
+Crops for rows a refined run adds (interpolated or manual) on current runs are
+the open problem in `docs/manual_add_row_propagation_design.md`.
 
 ## Re-running Dependent Stages
 
-After new ROIs exist, rerun stages that depend on them:
+After the crop run changes, rerun stages that depend on it:
 
 1. YOLO keypoints:
    ```bash
@@ -220,17 +219,16 @@ Two diagnostics help verify alignment:
 * `scripts/py -m fisheye.diagnostics.check_provenance_consistency <archive>.zarr`
   * Compares row counts across detect, refined detect, crop, keypoint, arena-assignment, and tracking runs.
 * `scripts/py -m fisheye.diagnostics.check_refined_roi_links <archive>.zarr`
-  * Audits refined detection runs and ensures regenerated ROIs are discoverable from the crop side.
+  * Audits legacy refined ROI overrides and ensures they are discoverable from the crop side.
 
 Expected healthy output shows consistent row counts (e.g., refined detections = crop ROIs = keypoint headings = arena-assignment rows = tracking rows) and no reported issues.
 
 ## Summary Checklist
 
-1. `regenerate_interpolated_crops` with correct crop run.
-2. Rerun YOLO keypoints and keypoint refinement.
-3. Rerun arena assignment / tracking.
-4. Rerun track kinematics or other downstream analysis.
-5. Confirm with diagnostics.
+1. Rerun YOLO keypoints and keypoint refinement.
+2. Rerun arena assignment / tracking.
+3. Rerun track kinematics or other downstream analysis.
+4. Confirm with diagnostics.
 
 ## Detection Training Preflight
 
