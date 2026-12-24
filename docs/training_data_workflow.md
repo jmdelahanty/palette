@@ -882,9 +882,12 @@ Three ways out:
   `native_mask_tail_review` or `recover_merged_subject_masks` with
   `--refined-mask-run <the corrected mask edit run>` and a new `--version`.
   Remaking re-derives the labels, so hand-placed labels on mask-derived points
-  are lost.
+  are lost; a masks-head version starts fresh, losing hand-placed points (fins
+  included) and hand corrections too.
 - Approve the labels again against the corrected masks (re-approval), which
-  keeps the existing labels. This is done in the labeling web app.
+  keeps the existing labels. This is done in the labeling web app, on an
+  approved version; a version still being labeled is finished and approved
+  first, then re-approved.
 - Give the outdated run another review state, so it is not the approved run.
 
 **Re-approval record.** A re-approval adds a `mask_reapproval` entry to the
@@ -933,8 +936,57 @@ correction of a re-approved row makes that row outdated again. A record with
 an unknown schema version or digest rule, or a malformed one, makes the
 version unverifiable. Any ordinary review-status change (including approving
 again) rebuilds the status without the record, so the version is refused
-again until it is re-approved. The web app side (showing the corrected masks
-and writing the record) is a separate change.
+again until it is re-approved.
+
+**Re-approval in the labeling web app**
+(`fisheye.labeling.web_keypoint_mask_reapproval`):
+
+- The keypoint editor says when a version is outdated (or unverifiable),
+  lists the outdated rows, and says that approving as usual does not make it
+  exportable. On an outdated row it draws the corrected mask outline of the
+  derivation channels in the stored point convention (`continuous`: pixel i is
+  centred at i + 0.5), so the points are judged against the corrected mask,
+  and names any derivation channel whose corrected mask is empty.
+- Each outdated row shown with its outline is recorded once per reviewer, keypoint run, row,
+  digest rule and digests as a `mask_reapproval_row_served` task event, in
+  any task or session. A row whose outline could not be drawn is not
+  recorded. "Re-approve against corrected masks"
+  (`POST /api/sessions/<id>/keypoints/mask-reapproval`) is accepted only for an
+  approved, outdated version every outdated row of which this reviewer was
+  shown at its current digests; a row whose masks changed after it was shown
+  must be viewed again. The refusal names the rows still to view. The record
+  is written by `reapprove_mask_derived_rows`; the route never goes through the
+  ordinary review-status write.
+- The ordinary review control does not re-approve, and the editor says so next
+  to it before it is pressed. In a task naming only some rows of the run
+  (a re-approval task, for instance) the state is recorded for those rows and
+  the version's review status is not written, so a re-approval record stays.
+  Anywhere else (a whole-run session, or a task naming every row) any state
+  change, approving again included, rewrites the status without the record.
+- A mask Apply that leaves an approved version outdated without publishing a
+  successor (a mask-head version) opens one keypoint task per such version,
+  scoped to its outdated rows (`target_roi_indices`, scope key
+  `mask_reapproval`), and offers it in the mask editor's notice. A retried
+  Apply finds the same task; a later Apply that changes the outdated rows
+  supersedes it with a new one. An outdated version that is not approved yet
+  gets no task, because re-approval keeps an existing approval. Labeling goes
+  on: finish the labels and approve the version, then re-approve its outdated
+  rows against the corrected masks. The keypoint editor lists those rows and
+  draws the corrected outlines before the approval too, and rows viewed then
+  still count. Regenerating the version from the corrected masks is the
+  alternative, at a cost: a masks-head version starts fresh, so hand-placed
+  points (fins included) and hand corrections are lost. Opening the tasks never fails the
+  mask Apply: an error is recorded once per Apply
+  (`mask_reapproval_task_error`), the Apply's effects still complete, and the
+  notice says the re-approval task could not be created. That Apply's effects
+  are complete and are not run again, so no retry follows: the tasks are
+  opened by the next mask Apply on the run (its task covers every row
+  outdated then), or by an administrator importing the task.
+- `scripts/make_outdated_mask_derived_smoke_fixture.py` builds such a version
+  in a scratch copy of a training store, for walking this path on a spare
+  server; it approves the new version first unless `--leave-unapproved`. It
+  refuses the live recordings tree, `/nvme1`, the live labeling
+  store and any registry access.
 
 A remade version is current until its own masks, or the run it was taken
 from, are corrected again. The check is

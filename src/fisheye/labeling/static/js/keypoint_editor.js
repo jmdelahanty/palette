@@ -195,6 +195,11 @@
       }
       if (reviewSelect) reviewSelect.disabled = foregroundBusy || pendingGuard;
       if (completeButton) completeButton.disabled = foregroundBusy || pendingGuard;
+      const reapprovalButton = document.getElementById("mask-reapproval-button");
+      if (reapprovalButton) {
+        reapprovalButton.disabled = foregroundBusy || pendingGuard
+          || payload?.state?.mask_derivation?.reapproval_available !== true;
+      }
       const applyButton = document.getElementById("apply-button");
       if (applyButton) applyButton.disabled = foregroundBusy || applyBusy || !canStartApply();
       const notVisibleButton = document.getElementById("not-visible-button");
@@ -303,11 +308,42 @@
       };
     }
 
+    // The corrected mask outline of an outdated mask-derived row. Its points
+    // are continuous ROI coordinates (pixel i is centred at i + 0.5), the
+    // same convention as the keypoints, so both go through imageToCanvas.
+    function drawMaskOutlines(layer) {
+      const row = payload?.mask_reapproval_row;
+      const outlines = Array.isArray(row?.outlines) ? row.outlines : [];
+      const g = layer.ctx;
+      outlines.forEach((outline) => {
+        const outlinePoints = Array.isArray(outline?.points) ? outline.points : [];
+        if (!outlinePoints.length) return;
+        const canvasPoints = outlinePoints.map((point) => {
+          const [canvasX, canvasY] = imageToCanvas(Number(point[0]), Number(point[1]));
+          return [canvasX * layer.sx, canvasY * layer.sy];
+        });
+        g.beginPath();
+        if (canvasPoints.length === 1) {
+          g.arc(canvasPoints[0][0], canvasPoints[0][1], layer.thin * 2, 0, Math.PI * 2);
+        } else {
+          canvasPoints.forEach(([px, py], index) => {
+            if (index === 0) g.moveTo(px, py);
+            else g.lineTo(px, py);
+          });
+          g.closePath();
+        }
+        g.lineWidth = layer.thin;
+        g.strokeStyle = outline.changed ? "#ff2bd6" : "#00e5ff";
+        g.stroke();
+      });
+    }
+
     function draw() {
       if (!payload || !viewport.hasImage()) return;
       viewport.drawImage();
       const layer = markerLayer();
       const g = layer.ctx;
+      drawMaskOutlines(layer);
       const labelOffset = layer.radius + layer.ring + 2;
       g.font = `${layer.font}px "IBM Plex Sans", system-ui, sans-serif`;
       g.textBaseline = "alphabetic";
@@ -452,7 +488,89 @@
         <p><b>Edit storage</b> ${editStorage}</p>
         <p><b>Reason</b> ${payload.reason || ""}</p>
       `;
+      renderMaskReapproval(state);
       refreshControls();
+    }
+
+    // Labels derived from masks that were corrected afterwards: say so, and
+    // offer re-approval against the corrected masks where it applies.
+    function renderMaskReapproval(state) {
+      const controls = document.getElementById("mask-reapproval-controls");
+      if (!controls) return;
+      const notice = state?.mask_derivation;
+      // Said next to the ordinary review control before it is pressed.
+      const approveWarning = document.getElementById("ordinary-approve-warning");
+      if (approveWarning) {
+        approveWarning.textContent = String(notice?.ordinary_approve_warning || "");
+        approveWarning.hidden = !notice?.ordinary_approve_warning;
+      }
+      controls.hidden = !notice;
+      if (!notice) return;
+      const row = payload?.mask_reapproval_row;
+      const emptyChannels = Array.isArray(row?.empty_channels) ? row.empty_channels : [];
+      const rowLine = !row ? ""
+        : row.error
+          ? " This row could not be compared with its corrected masks: " + String(row.error)
+          : " This row is outdated (" + (Array.isArray(row.channels) ? row.channels.join(", ") : "")
+            + "); the corrected mask outline is drawn"
+            + (emptyChannels.length ? "; corrected mask empty (erased) for " + emptyChannels.join(", ") : "")
+            + (row.outline_unavailable
+              ? ". The outline could not be drawn (" + String(row.outline_unavailable)
+                + "), so this row is not counted as viewed"
+              : "")
+            + (row.served ? ". Viewing it records that you were shown these masks." : ".");
+      // The state is built before this row is recorded as shown.
+      const shownNow = row?.served ? Number(row.roi_idx) : null;
+      const toView = Array.isArray(notice.rows_to_view)
+        ? notice.rows_to_view.filter((item) => Number(item) !== shownNow) : null;
+      const changedSince = Array.isArray(notice.rows_changed_since_viewed)
+        ? notice.rows_changed_since_viewed.filter((item) => Number(item) !== shownNow) : [];
+      const viewLine = !toView || notice.status !== "outdated" ? ""
+        : (toView.length ? " Rows still to view (ROI): " + toView.join(", ") + "." : " You have viewed every outdated row.")
+          + (changedSince.length ? " Masks changed since you viewed (ROI): " + changedSince.join(", ") + "; view them again." : "");
+      const text = document.getElementById("mask-reapproval-notice");
+      if (text) text.textContent = String(notice.message || "") + viewLine + rowLine;
+      const button = document.getElementById("mask-reapproval-button");
+      if (button) button.hidden = notice.status !== "outdated";
+      const help = document.getElementById("mask-reapproval-help");
+      if (help) {
+        help.textContent = notice.status !== "outdated" ? ""
+          : notice.reapproval_available
+            ? "Re-approve after viewing every outdated row; the server refuses until you have seen each at its current masks."
+            : "Available once the version is approved (now " + String(notice.review_state || "unset") + "): keep labeling, approve the version, then re-approve here.";
+      }
+    }
+
+    async function reapproveAgainstMasks() {
+      if (hasPendingCheckpointWork()) {
+        setStatus(checkpointGuardMessage(), true);
+        return;
+      }
+      if (!beginForeground()) return;
+      try {
+        const result = await api("/mask-reapproval", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({target_token: payload?.state?.target_token})
+        });
+        await loadCurrent();
+        const count = Array.isArray(result.result?.reapproved_rows) ? result.result.reapproved_rows.length : 0;
+        setStatus("Re-approved " + count + " row(s) against the corrected masks." + mutationStatusSuffix(result));
+      } catch (error) {
+        showOperatorSupport(error, "session_request_failed");
+        const data = error?.apiData || {};
+        const pending = [
+          ...(Array.isArray(data.rows_not_viewed) ? data.rows_not_viewed : []),
+          ...(Array.isArray(data.rows_changed_since_viewed) ? data.rows_changed_since_viewed : []),
+        ].map((item) => item.roi_idx);
+        if (pending.length) {
+          setStatus("View these rows with the corrected mask outline first: ROI " + pending.join(", ") + ".", true);
+        } else if (data.details) {
+          setStatus(String(data.details), true);
+        }
+      } finally {
+        endForeground();
+      }
     }
 
     function adoptRoi(roi, responseState=null) {
@@ -668,7 +786,13 @@
         });
         reviewSelectTouched = false;
         await loadCurrent();
-        setStatus(scopedReviewMessage(result) || (`Review state set to ${reviewState}.` + mutationStatusSuffix(result)));
+        // An ordinary approval of outdated mask-derived labels is recorded,
+        // but export still refuses them; say so instead of a plain success.
+        const derivation = result?.state?.mask_derivation;
+        const outdated = reviewState === "approved" && derivation && derivation.status !== "current"
+          ? derivation : null;
+        const outdatedNote = outdated ? " " + String(outdated.message || "") : "";
+        setStatus((scopedReviewMessage(result) || (`Review state set to ${reviewState}.` + mutationStatusSuffix(result))) + outdatedNote, Boolean(outdated));
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
       } finally {
