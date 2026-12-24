@@ -377,6 +377,7 @@ from .web_keypoint_checkpoint_routes import (
     apply_keypoint_request,
     save_keypoint_request,
 )
+from .web_keypoint_mask_reapproval import handle_mask_reapproval_post
 from .web_signed_links import (
     _effective_signed_link_ttl_seconds,
     _signed_invite_path,
@@ -1843,6 +1844,8 @@ def _make_handler(state: ServerState):
                 self._write_json(response, status=status)
                 return True
 
+            if keypoint_path == "/mask-reapproval":
+                return handle_mask_reapproval_post(self, state, session, body, runtime, backend_module, user)
             if keypoint_path == "/review-status":
                 if self._reject_browser_mutation_preflight(session, body, runtime):
                     return True

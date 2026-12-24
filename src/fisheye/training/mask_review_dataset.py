@@ -523,6 +523,14 @@ def build_dataset(plan, output_path, *, parts=1, assignees=None):
                 data=data,
                 chunks=(1, *data.shape[1:]) if data.ndim == 4 else data.shape,
             )
+        # A seed's empty rows stay unsupervised in the copy (review finding S1).
+        from fisheye.shared.subject_mask_seed_validity import copy_seed_validity
+
+        copy_seed_validity(
+            source["raw"], source_stage="subject_mask_runs", source_labels=source["labels"],
+            rows=rows, components=source["labels"], dest_group=raw,
+            label=f"subject_mask_runs/{source['identity']['subject_run']}",
+        )
         bound_detection_values = copy_bound_detection_context(
             source, root, crop_rows, local_frames
         )

@@ -84,6 +84,12 @@
             </select>
             <button id="set-review-button" type="button" class="btn btn-outline" onclick="setReviewStatus()">Set review</button>
           </div>
+          <p id="ordinary-approve-warning" class="status error" hidden></p>
+        </div>
+        <div id="mask-reapproval-controls" hidden>
+          <p id="mask-reapproval-notice" class="status error"></p>
+          <button id="mask-reapproval-button" type="button" class="btn btn-outline" onclick="reapproveAgainstMasks()">Re-approve against corrected masks</button>
+          <p id="mask-reapproval-help" class="meta"></p>
         </div>
         <p id="immutable-delta-review-note" class="meta" hidden>
           Edits are being recorded in a task-bound delta generation. Complete the task when review is finished; an operator will freeze, validate, and compact those edits into a new immutable candidate before approval.

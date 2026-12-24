@@ -79,6 +79,20 @@ async function summaryFor(tailRefresh, editRevision) {
   assert(!shown.includes("Refreshed tail review"));
   const older = await summaryFor(refusal, 4);
   assert(!older.includes("Tail review not refreshed"), "an older revision's refusal must not show");
+  assert(!shown.includes("re-approve them in"), "no task, no re-approval line");
+  const withTask = await summaryFor({...refusal, tail_refresh_tasks: [
+    {task_id: "native-mask-reapproval-pose-r3", workflow_kind: "keypoints", title: "Re-approve"},
+  ]}, 3);
+  assert(withTask.includes("re-approve them in [native-mask-reapproval-pose-r3]"));
+  const unapproved = await summaryFor({...refusal, tail_refresh_outdated_unapproved: [
+    {refined_run: "pose_m1", review_state: "pending", outdated_row_count: 2},
+  ]}, 3);
+  assert(unapproved.includes("1 version(s) not approved yet ([pose_m1]) are outdated against the corrected masks. Keep labeling: finish and approve each version, then re-approve its outdated rows against the corrected masks in the keypoint editor, which lists them and draws the corrected outlines. Regenerating instead starts fresh: hand-placed points and hand corrections are lost."));
+  assert(!unapproved.includes("cannot be re-approved") && !unapproved.includes("must be regenerated"));
+  assert(!unapproved.includes("re-approve them in"));
+  const failed = await summaryFor({...refusal, tail_refresh_reapproval_task_error: "ValueError: no <b>"}, 3);
+  assert(failed.includes("the re-approval task could not be created ([ValueError: no &lt;b&gt;]). Tell the administrator."));
+  assert(!shown.includes("could not be created"));
   const none = await summaryFor({}, 3);
   assert(!none.includes("Tail review not refreshed"));
   const complete = await summaryFor({

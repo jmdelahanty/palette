@@ -1006,6 +1006,26 @@ def current_keypoint_payload(
                 "This keypoint row is currently being applied or recovered; reload after apply completes."
             )
         canonical = overlay_keypoint_checkpoint(canonical, checkpoint)
+    from .web_keypoint_mask_reapproval import (
+        is_mask_derived_runtime,
+        keypoint_mask_reapproval_row,
+    )
+
+    if is_mask_derived_runtime(runtime):
+        # Only an outdated row of an outdated mask-derived version gets this
+        # key; serving it records the row as shown to this reviewer.
+        image = canonical.get("roi_image")
+        try:
+            reapproval_row = keypoint_mask_reapproval_row(
+                store,
+                runtime,
+                roi_idx=roi_idx,
+                image_shape=image.get("shape") if isinstance(image, Mapping) else None,
+            )
+        except Exception as exc:  # the row still opens; re-approval will refuse it
+            reapproval_row = {"roi_idx": roi_idx, "error": str(exc)}
+        if reapproval_row is not None:
+            canonical["mask_reapproval_row"] = reapproval_row
     canonical["state"] = dict(state_payload)
     canonical["ok"] = True
     return canonical

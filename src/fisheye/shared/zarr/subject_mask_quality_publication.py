@@ -190,6 +190,36 @@ class SubjectMaskQualityComposableSourceExpectation:
         )
 
 
+def _composable_expectation_is_manifest_declaration(
+    expectation: SubjectMaskQualityComposableSourceExpectation,
+    source_manifest: Mapping[str, Any],
+) -> bool:
+    """Whether the expectation is exactly the named refined manifest's arrays.
+
+    The manifest digest names the refined member; this binds the per-array
+    identities the publisher verifies pixels against to that member's own
+    ``payload.logical_content.document.arrays`` declarations.
+    """
+
+    payload = source_manifest.get("payload")
+    logical = payload.get("logical_content") if isinstance(payload, Mapping) else None
+    document = logical.get("document") if isinstance(logical, Mapping) else None
+    arrays = document.get("arrays") if isinstance(document, Mapping) else None
+    return (
+        canonical_json_sha256(source_manifest) == expectation.manifest_digest
+        and isinstance(arrays, Mapping)
+        and {
+            path: dict(arrays[path])
+            for path in expectation.source_array_logical_identities
+            if path in arrays and isinstance(arrays[path], Mapping)
+        }
+        == {
+            path: dict(record)
+            for path, record in expectation.source_array_logical_identities.items()
+        }
+    )
+
+
 def _validate_receipt_bound_composable_quality_source(
     *,
     expectation: SubjectMaskQualityComposableSourceExpectation,
@@ -207,9 +237,6 @@ def _validate_receipt_bound_composable_quality_source(
         quality_recipe=quality_recipe,
     )
     payload = source_manifest.get("payload")
-    logical = payload.get("logical_content") if isinstance(payload, Mapping) else None
-    document = logical.get("document") if isinstance(logical, Mapping) else None
-    arrays = document.get("arrays") if isinstance(document, Mapping) else None
     dependencies = (
         payload.get("coordinate_dependencies") if isinstance(payload, Mapping) else None
     )
@@ -223,17 +250,9 @@ def _validate_receipt_bound_composable_quality_source(
     )
     assembly_payload = worker_assembly.get("payload")
     if (
-        canonical_json_sha256(source_manifest) != expectation.manifest_digest
-        or not isinstance(arrays, Mapping)
-        or {
-            path: dict(arrays[path])
-            for path in expectation.source_array_logical_identities
-            if path in arrays
-        }
-        != {
-            path: dict(record)
-            for path, record in expectation.source_array_logical_identities.items()
-        }
+        not _composable_expectation_is_manifest_declaration(
+            expectation, source_manifest
+        )
         or not isinstance(recording_assembly, Mapping)
         or not isinstance(assembly_payload, Mapping)
         or recording_assembly.get("producer_evidence_digest")
@@ -719,6 +738,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     raw_source_arrays: Mapping[str, Any] | None = None,
     raw_source_manifest: Mapping[str, Any] | None = None,
     run_provenance: Mapping[str, Any] | None = None,
+    seal_verified_composable_source: bool = False,
 ) -> SubjectMaskQualityShadowPublication:
     """Compute, write, consolidate, and gate one immutable QC snapshot.
 
@@ -733,6 +753,18 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
     the sealed manifest's metadata-declarations digest binds it; editing or
     removing it afterwards fails validation.  Omitted (every existing caller),
     no attribute is written and the run's bytes are unchanged.
+
+    A composable source expectation must be exactly the named refined
+    manifest's ``logical_content`` array declarations, on every path.  Inline
+    (no worker partitions), every ``masks_roi`` block is verified against its
+    per-row-unit identity.  By default such a run then records a whole-array
+    source with its observed ``masks_roi`` sha256 (the form the recording
+    bundle's inline quality and presentation cache bind).  With
+    ``seal_verified_composable_source`` it records instead the composable
+    source those verified identities define, the same kind the receipt-bound
+    path records, and the whole-array ``masks_roi`` hash is not computed.
+    The option changes nothing for a whole-array source or for adopted
+    partitions.
     """
 
     output_path = require_safe_subject_mask_quality_shadow_destination(
@@ -789,6 +821,25 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         source
         if isinstance(source, SubjectMaskQualityComposableSourceExpectation)
         else None
+    )
+    if (
+        composable_expectation is not None
+        and not adopting_partitions
+        and not _composable_expectation_is_manifest_declaration(
+            composable_expectation, source_manifest
+        )
+    ):
+        # The receipt-bound path binds the expectation to the refined
+        # manifest below; the inline path must bind it the same way, or a
+        # caller could verify other pixels while naming the real member.
+        raise ValueError(
+            "Composable quality source identities do not bind the published "
+            "refined manifest's array declarations."
+        )
+    inline_composable_seal = bool(
+        seal_verified_composable_source
+        and composable_expectation is not None
+        and not adopting_partitions
     )
     dimensions = SubjectMaskQualityDimensions(
         n_frames=base_dimensions.n_frames,
@@ -1011,12 +1062,15 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                 masks = np.ascontiguousarray(
                     _read_rows(source_mask_arrays["masks_roi"], start, stop)
                 )
-                pending_source_digests.append(
-                    digest_executor.submit(
-                        source_digest.update, masks.view(np.uint8)
+                if not inline_composable_seal:
+                    # A sealed composable source is the verified per-unit
+                    # identity; it needs no second whole-array hash pass.
+                    pending_source_digests.append(
+                        digest_executor.submit(
+                            source_digest.update, masks.view(np.uint8)
+                        )
                     )
-                )
-                drain_source_digests(keep=_MAX_PENDING_SOURCE_DIGEST_BLOCKS)
+                    drain_source_digests(keep=_MAX_PENDING_SOURCE_DIGEST_BLOCKS)
                 if composable_mask_verifier is not None:
                     composable_mask_verifier.append(start, masks)
                 keys = _read_rows(source_mask_arrays["instance_key"], start, stop)
@@ -1132,7 +1186,7 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
         observed_source_digests = {
             **(
                 {}
-                if receipt_bound_composable
+                if receipt_bound_composable or inline_composable_seal
                 else {"masks_roi": source_digest.hexdigest()}
             ),
             **{path: digest.hexdigest() for path, digest in identity_digests.items()},
@@ -1188,10 +1242,18 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                     "Exact refined composable source-array mismatch for: "
                     + ", ".join(sorted(mismatches))
                 )
-            resolved_source: SubjectMaskQualityAnySourceReference = (
-                receipt_bound_source
-                if receipt_bound_source is not None
-                else SubjectMaskQualitySourceReference(
+            resolved_source: SubjectMaskQualityAnySourceReference
+            if receipt_bound_source is not None:
+                resolved_source = receipt_bound_source
+            elif inline_composable_seal:
+                # Every masks_roi row was verified against these unit
+                # identities above, the five narrow arrays against their
+                # declared sha256, and the identities are the named refined
+                # manifest's own declarations.
+                assert composable_mask_verifier is not None
+                resolved_source = composable_expectation.as_source_reference()
+            else:
+                resolved_source = SubjectMaskQualitySourceReference(
                     run_name=composable_expectation.run_name,
                     manifest_digest=composable_expectation.manifest_digest,
                     dense_array_values_sha256=observed_source_digests["masks_roi"],
@@ -1200,7 +1262,6 @@ def publish_selector_ineligible_subject_mask_quality_snapshot(
                     ),
                     source_array_values_sha256=observed_source_digests,
                 )
-            )
         else:
             assert isinstance(source, SubjectMaskQualitySourceReference)
             resolved_source = source

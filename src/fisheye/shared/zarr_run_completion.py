@@ -267,8 +267,14 @@ def mark_run_complete(
     run_provenance: Optional[Mapping[str, Any]] = None,
     allow_missing_run_provenance: bool = False,
     missing_run_provenance_reason: Optional[str] = None,
+    publish_latest: bool = True,
 ) -> None:
-    """Mark a run as complete and then publish it as latest when requested."""
+    """Mark a run as complete and then publish it as latest when requested.
+
+    ``publish_latest=False`` completes the run under ``parent_group`` (with the
+    parent's provenance enforcement and pending-pointer cleanup) without moving
+    ``latest`` or ``latest_complete`` to it.
+    """
 
     try:
         _validate_or_record_run_provenance(
@@ -302,7 +308,7 @@ def mark_run_complete(
     run_group.attrs.update(updates)
     if parent_group is not None and run_name is not None:
         name = str(run_name)
-        if is_run_selector_eligible(run_group):
+        if publish_latest and is_run_selector_eligible(run_group):
             parent_group.attrs[RUN_LATEST_COMPLETE_ATTR] = name
             parent_group.attrs["latest"] = name
         if parent_group.attrs.get(RUN_LATEST_PENDING_ATTR) == name:

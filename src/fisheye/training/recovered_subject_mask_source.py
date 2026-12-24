@@ -276,4 +276,34 @@ def use_refined_mask_snapshot(archive, run_name, arrays, labels, binding):
         },
         "derivation_mask_sha256": digest,
     }
-    return {**arrays, "masks_roi": values}, binding
+    arrays = {**arrays, "masks_roi": values}
+    # Supervision of the corrected masks: the earlier version's snapshot, plus
+    # every row/component a person applied an edit to in its editable run.
+    snapshot_name = attrs_before.get("source_subject_mask_run")
+    snapshot = root.get(f"subject_mask_runs/{snapshot_name}") if snapshot_name else None
+    if (
+        native
+        and "target_valid_channels" in arrays
+        and snapshot is not None
+        and "target_valid_channels" in snapshot
+        and "edit_applied" in group
+    ):
+        from fisheye.training.mask_tail_keypoints import supervision_after_edits
+
+        if tuple(snapshot.attrs.get("mask_labels") or ()) != labels:
+            raise ValueError("Refined masks and their snapshot label order differ")
+        valid, record = supervision_after_edits(
+            np.asarray(snapshot["target_valid_channels"][:], dtype=bool),
+            np.asarray(group["edit_applied"][:], dtype=bool),
+            values, labels, binding=binding,
+            row_identity=lambda row: {
+                "source_crop_row_id": int(arrays["source_training_crop_row_ids"][row]),
+                "frame_index": int(arrays["frame_indices"][row]),
+            },
+            snapshot_run=f"subject_mask_runs/{snapshot_name}",
+            editable_run=f"refined_subject_masks_runs/{run_name}",
+        )
+        if record is not None:
+            arrays["target_valid_channels"] = valid
+            binding["supervision_from_edits"] = record
+    return arrays, binding

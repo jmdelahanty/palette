@@ -94,7 +94,7 @@ from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
 )
-from . import identity as registry_identity, run_inventory, training_set_counts
+from . import identity as registry_identity, promptable_mask_models, run_inventory, training_set_counts
 from .stimulus_protocol_storage import (
     RECORDING_STIMULUS_RUN_INSERT_SQL,
     RECORDING_STIMULUS_RUN_SEMANTIC_COLUMNS,
@@ -329,7 +329,7 @@ def _normalize_task_type(value: Any) -> Optional[str]:
         "subjectmasks": "subject_masks",
         "segmentation": "subject_masks",
     }
-    return alias.get(norm)
+    return alias.get(norm) or (norm if norm == promptable_mask_models.TASK_TYPE else None)
 
 
 def _infer_task_type_from_text(value: Any) -> Optional[str]:
@@ -346,7 +346,7 @@ def _infer_task_type_from_text(value: Any) -> Optional[str]:
     if norm.startswith("eye_mask_") or "eye_mask" in norm or "eyemask" in norm:
         return "eye_masks"
     if norm.startswith("subject_mask_") or "subject_mask" in norm or "subjectmask" in norm:
-        return "subject_masks"
+        return promptable_mask_models.TASK_TYPE if promptable_mask_models.TASK_TYPE in norm else "subject_masks"
     return None
 
 
@@ -1946,7 +1946,7 @@ class Registry(
                 tm.input_shape_source,
                 tm.input_shape_status
             FROM training_models tm
-            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id;
+            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id WHERE COALESCE(tm.task_type, tr.task_type, '') <> 'subject_masks_promptable';
             """).fetchall()
         for row in rows:
             final_payload = _json_loads(row["final_metrics_json"])
@@ -2259,7 +2259,7 @@ class Registry(
                 tm.task_type AS model_task_type,
                 tr.task_type AS run_task_type
             FROM training_models tm
-            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id;
+            LEFT JOIN training_runs tr ON tr.run_id = tm.run_id WHERE COALESCE(tm.task_type, tr.task_type, '') <> 'subject_masks_promptable';
             """).fetchall()
         for row in rows:
             final_metrics = _json_loads(row["final_metrics_json"]) or {}
@@ -6871,6 +6871,7 @@ class Registry(
             model_path=model_path,
             invocation=invocation,
         )
+        promptable_mask_models.refuse_generic_write(self.conn, run_id, inferred_task_type, "record_training_run")
         payload = {
             "run_id": run_id,
             "set_id": set_id,
@@ -6918,7 +6919,7 @@ class Registry(
                 status=excluded.status,
                 final_metrics_json=excluded.final_metrics_json,
                 invocation_json=excluded.invocation_json,
-                created_utc=excluded.created_utc;
+                created_utc=excluded.created_utc WHERE training_runs.task_type IS NOT 'subject_masks_promptable';
             """,
             payload,
         )
@@ -6965,7 +6966,7 @@ class Registry(
         skeleton_id: Optional[str] = None,
         invocation: Optional[Dict[str, Any]] = None,
     ) -> None:
-        dataset_ids_norm = sorted({str(dataset_id) for dataset_id in dataset_ids if dataset_id})
+        dataset_ids_norm = promptable_mask_models.require_set_ids_unchanged(self.conn, str(set_id), sorted({str(dataset_id) for dataset_id in dataset_ids if dataset_id}))
         inferred_task_type = _infer_task_type(
             explicit=task_type,
             set_id=set_id,
@@ -7571,6 +7572,7 @@ class Registry(
                 model_path=model_path,
             )
         )
+        promptable_mask_models.refuse_generic_write(self.conn, run_id, resolved_task_type, "record_training_model")
         metadata_payload = _training_model_discovery_metadata(
             task_type=resolved_task_type,
             final_metrics=final_metrics,
@@ -7678,7 +7680,7 @@ class Registry(
                 input_shape_status=excluded.input_shape_status,
                 final_metrics_json=excluded.final_metrics_json,
                 metadata_json=excluded.metadata_json,
-                created_utc=excluded.created_utc;
+                created_utc=excluded.created_utc WHERE training_models.task_type IS NOT 'subject_masks_promptable';
             """,
             payload,
         )

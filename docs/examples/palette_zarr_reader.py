@@ -11,7 +11,8 @@ Two entry points:
   tail samples/curvature and body frame from ``analysis/subject_shape_runs``.
 * ``LabelRun(zarr_path, run_path)``: labelled keypoints in one recording's
   ``*_training.zarr`` with their crop images (every skeleton, including ones
-  with no merged set). Filter on ``review_state``.
+  with no merged set). Use ``lr.usable_rows``, and for a mask-derived version
+  (``lr.mask_derived``) check the catalogue first: see ``LabelRun``.
 * ``read_detections`` / ``read_keypoints`` / ``read_masks``: one recording's
   model outputs. Pass the Zarr path and the read path that the catalogue's
   ``recording_reads.csv`` gives for it. This module never chooses a run itself:
@@ -21,7 +22,9 @@ Coordinate conventions returned here:
 
 * detection boxes ``bbox_img_xyxy``: source-camera pixels, x0, y0, x1, y1 (half-open);
 * training-set detect boxes: normalised cx, cy, w, h on the stored image;
-* keypoints ``keypoints_img``: source-camera pixels (x, y); ``keypoints_roi``: crop pixels;
+* keypoints ``keypoints_img``: source-camera pixels (x, y); ``keypoints_roi``: crop pixels,
+  with pixel (i, j) centred at (i + 0.5, j + 0.5). Exception: the mask-derived tail and
+  snout points of an older mask-derived version (``LabelRun.point_convention``);
 * masks: ``(C, H, W)`` uint8 {0, 1} in crop pixels, placed at ``crop_xywh`` in the frame.
 
 Command line::
@@ -167,13 +170,42 @@ class TrainingSet:
 # ---------------------------------------------------------------------------
 
 
+# Keypoint versions whose tail and snout points were computed from masks.
+MASK_DERIVED_SCHEMA_IDS = (
+    "palette.training.recovered_mask_tail_review.v1",
+    "palette.training.native_mask_tail_review.v1",
+)
+# The eleven tail landmarks and the snout tip: the points a mask-derived
+# version computes from the body mask.
+MASK_DERIVED_TAIL_AND_SNOUT = (
+    "tail_base", *(f"tail_point_{i:02d}" for i in range(1, 10)), "tail_tip", "snout_tip",
+)
+
+
 class LabelRun:
     """One labelled keypoint run in a per-recording ``*_training.zarr``, with the
     crop images it was drawn on. This is where skeletons without a merged set
     (10-point ``traditional_v3``, 19-point ``head_tail11_fins``) live.
 
-    Check ``review_state`` before use: ``approved`` runs were accepted by a
-    reviewer; ``needs_review`` runs are seeds awaiting completion.
+    Which rows are labels: ``usable_rows``. It is empty unless ``review_state``
+    is ``approved`` (a reviewer accepted the run), and then holds the rows whose
+    ``usable_keypoints`` is true. ``needs_review`` runs and runs with no review
+    state are seeds or unfinished labelling.
+
+    Mask-derived versions (``mask_derived`` is true) need two more checks that
+    this reader cannot make on its own:
+
+    * **Was a mask corrected after the points were computed?** The store keeps
+      the old points and marks nothing. Read ``mask_derivation_status`` for
+      this run in the catalogue's ``runs.csv`` and use the version only when it
+      is ``current``. That answer is Palette's own and holds for the day the
+      catalogue was built.
+    * **Point convention.** ``point_convention`` is ``continuous_pixel_edge``
+      when every stored point follows the usual convention (pixel (i, j)
+      centred at (i + 0.5, j + 0.5)). ``raster_index`` means the points this
+      version computed from the body mask and nobody moved since are 0.5 px up
+      and left of that: ``raster_index_points()`` marks them. Nothing is
+      shifted here.
     """
 
     def __init__(self, zarr_path: str, run_path: str):
@@ -181,6 +213,15 @@ class LabelRun:
         group = self.root[run_path]
         attrs = dict(group.attrs)
         self.run_path = run_path
+        self.schema_id = attrs.get("schema_id")
+        self.mask_derived = self.schema_id in MASK_DERIVED_SCHEMA_IDS
+        recipe = attrs.get("derivation_recipe")
+        self.point_convention = (
+            (recipe.get("stored_point_convention") if isinstance(recipe, dict) else None) or "raster_index"
+        ) if self.mask_derived else None
+        codes = attrs.get("keypoint_origin_codes")
+        # Origin name -> code, as this run declares it (for ``extra["keypoint_origin"]``).
+        self.origin_codes = dict(codes) if isinstance(codes, dict) else None
         self.skeleton_id, self.keypoint_names = _skeleton(attrs)
         review = attrs.get("keypoint_review_status") or attrs.get("review_status")
         self.review = review if isinstance(review, dict) else None
@@ -199,6 +240,44 @@ class LabelRun:
 
     def __len__(self) -> int:
         return self.n
+
+    @property
+    def usable_rows(self) -> np.ndarray:
+        """Row indices that are labels: an approved run's ``usable_keypoints`` rows.
+
+        Empty for a run that is not approved or stores no ``usable_keypoints``.
+        For a mask-derived version, also check the catalogue's
+        ``mask_derivation_status`` (see the class docstring).
+        """
+
+        usable = self.extra.get("usable_keypoints")
+        if self.review_state != "approved" or usable is None:
+            return np.zeros(0, dtype=np.int64)
+        return np.flatnonzero(np.asarray(usable).astype(bool))
+
+    def raster_index_points(self) -> np.ndarray:
+        """Boolean (rows, K): points stored 0.5 px up and left of the usual convention.
+
+        True where this is a mask-derived version with ``point_convention ==
+        "raster_index"``, the landmark is a tail landmark or the snout tip, and
+        its ``keypoint_origin`` is still ``mask_derived`` (a point a person
+        placed or moved is in the usual convention). All False otherwise.
+        Raises when such a version does not record what is needed to tell.
+        """
+
+        out = np.zeros(self.keypoints_roi.shape[:2], dtype=bool)
+        if self.point_convention != "raster_index":
+            return out
+        origin = self.extra.get("keypoint_origin")
+        code = (self.origin_codes or {}).get("mask_derived")
+        if origin is None or code is None or not self.keypoint_names_complete:
+            raise ValueError(
+                f"{self.run_path}: mask-derived version without keypoint_origin, its codes or "
+                "landmark names; cannot tell which points are in the raster-index convention"
+            )
+        columns = [k for k, name in enumerate(self.keypoint_names) if name in MASK_DERIVED_TAIL_AND_SNOUT]
+        out[:, columns] = np.asarray(origin)[:, columns] == code
+        return out
 
     def image(self, i: int) -> np.ndarray:
         """The uint8 crop that ``keypoints_roi[i]`` is drawn on."""
@@ -272,7 +351,23 @@ def read_keypoints(zarr_path: str, read_path: str) -> dict[str, Any]:
 
 def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
     """Dense masks for the given row indices (a slice or an index array).
-    Masks are large: always read a subset."""
+    Masks are large: always read a subset.
+
+    ``component_review_states`` maps each channel to its review state when the
+    run records one (review is per component for the whole run, not per row).
+
+    ``label_valid`` matters for label runs in a ``*_training.zarr``. A run
+    made from a promptable-model seed (SAM 3) stores ``seed_valid``: False
+    where the model found nothing. Approving a component does not turn those
+    rows into labels, so there an empty mask means "unknown", never "nothing
+    there". ``label_valid`` is (n, C) bool, True where the mask is a label:
+    ``seed_valid`` on the seed run itself (``subject_mask_runs``), and
+    ``seed_valid | edit_applied`` on an editable run (a person who drew and
+    applied a row makes it a label). It is ``None`` when the run stores no
+    seed validity; ``mask_seed_validity_status`` in the catalogue's
+    ``runs.csv`` then says whether that is because the run is not from a seed
+    or because a seed-derived run lost it (``refused``: use none of its rows).
+    """
 
     root = open_root(zarr_path)
     group = root[read_path]
@@ -290,6 +385,13 @@ def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
     for name in ("frame_indices", "source_acquisition_frame_index", "instance_key", "source_crop_row_ids"):
         if name in group:
             out[name] = np.asarray(group[name].get_orthogonal_selection((sel,)))
+    statuses = group.attrs.get("component_review_statuses")
+    out["component_review_states"] = (
+        {str(k): (v.get("state") if isinstance(v, dict) else None) for k, v in statuses.items()}
+        if isinstance(statuses, dict)
+        else None
+    )
+    out["label_valid"] = _seed_label_validity(group, read_path, sel, out["channel_names"], out)
     if "source_crop_xywh" in group:
         out["crop_xywh"] = np.asarray(group["source_crop_xywh"].get_orthogonal_selection((sel,)))
     elif "source_crop_row_ids" in out and group.attrs.get("source_crop_run"):
@@ -302,6 +404,32 @@ def read_masks(zarr_path: str, read_path: str, rows: Any) -> dict[str, Any]:
             wh = np.tile(out["masks"].shape[-1:-3:-1], (len(sel), 1))
         out["crop_xywh"] = np.concatenate([xy, wh], axis=1)
     return out
+
+
+def _seed_label_validity(group: zarr.Group, read_path: str, sel: np.ndarray, channels: list, out: dict) -> Any:
+    """``label_valid`` for ``read_masks``; also stores the arrays it was made from in ``out``."""
+
+    if "seed_valid" not in group:
+        return None
+    seed_run = read_path.strip("/").split("/")[0] == "subject_mask_runs"
+    record = group.attrs.get("seed_validity_contract" if seed_run else "seed_validity")
+    if not isinstance(record, dict):
+        raise ValueError(f"{read_path} stores seed_valid without its record; do not read it as labels")
+    if not seed_run and list(record.get("components") or []) != list(channels):
+        raise ValueError(f"{read_path}: seed validity components differ from the mask channels")
+    seed_valid = np.asarray(group["seed_valid"].get_orthogonal_selection((sel,))).astype(bool)
+    if seed_valid.ndim != 2 or seed_valid.shape[1] != len(channels):
+        raise ValueError(f"{read_path}: seed_valid has shape {seed_valid.shape}, not (rows, {len(channels)})")
+    out["seed_valid"] = seed_valid
+    if seed_run:
+        return seed_valid
+    if "edit_applied" not in group:
+        raise ValueError(f"{read_path} stores seed_valid but no edit_applied; do not read it as labels")
+    edited = np.asarray(group["edit_applied"].get_orthogonal_selection((sel,))).astype(bool)
+    if edited.shape != seed_valid.shape:
+        raise ValueError(f"{read_path}: edit_applied has shape {edited.shape}, not {seed_valid.shape}")
+    out["edit_applied"] = edited
+    return seed_valid | edited
 
 
 SHAPE_FIELDS = (

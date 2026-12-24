@@ -332,3 +332,40 @@ def test_command_fails_when_no_run_is_selected(training_zarr, tmp_path):
         ["--skeleton-id", "absent", "--zarr", str(training_zarr), "--out-dir", str(out_dir)]
     )
     assert code == 2 and not out_dir.exists()
+
+
+def _selection_with_code_map(tmp_path, *, version, code_map):
+    path = tmp_path / f"v{version}_training.zarr"
+    root = _open(path, mode="w")
+    crop = _add_crop(root, "crop", 2, anchored=True)
+    crop.attrs["pixel_source_code_map"] = code_map
+    if version is not None:
+        crop.attrs["pixel_source_code_map_version"] = version
+    points = np.arange(12, dtype=np.float64).reshape(2, 3, 2)
+    _add_run(root, "cand", crop="crop", state="approved", usable=(True, True),
+             origin_names=("missing", "manual", "model_prediction", "manual_not_visible"),
+             origins=[[5, 6, 3], [5, 5, 0]], points=points)
+    root = _open(path)
+    chosen, _ = select_reviewed_keypoint_run(root, skeleton_id=TAIL)
+    return build_reviewed_run_selection(root, zarr_path=path, run=chosen)
+
+
+def test_both_code_map_versions_list_rows_and_an_unknown_one_is_refused(tmp_path):
+    v1 = _selection_with_code_map(
+        tmp_path, version=None,
+        code_map={"0": "acquisition_crop_video_lossless", "1": "sampled_images_full_fallback"},
+    )
+    v2 = _selection_with_code_map(
+        tmp_path, version=2,
+        code_map={"0": "acquisition_crop_video", "1": "sampled_images_full_fallback"},
+    )
+    # The same codes, each version's own labels; a v1 record is unchanged.
+    assert v1["rows"]["pixel_source"] == ["acquisition_crop_video_lossless", "sampled_images_full_fallback"]
+    assert v2["rows"]["pixel_source"] == ["acquisition_crop_video", "sampled_images_full_fallback"]
+    assert "pixel_source_code_map_version" not in v1["run"]
+    assert v2["run"]["pixel_source_code_map_version"] == 2
+    with pytest.raises(ReviewedKeypointSelectionError, match="pixel_source_code_map_version 3"):
+        _selection_with_code_map(
+            tmp_path, version=3,
+            code_map={"0": "acquisition_crop_video", "1": "sampled_images_full_fallback"},
+        )

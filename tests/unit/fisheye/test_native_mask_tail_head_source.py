@@ -536,10 +536,22 @@ def test_http_mask_apply_on_mask_sourced_payload_reports_the_refusal_after_reloa
             status, state = _http(base, route + "/state")
             assert status == 200, state
             assert state["state"]["edit_revision"] == revision
+            # The edit changed a derivation channel of row 1 of a version
+            # that was never approved, so the refused refresh opens no
+            # re-approval task; the offer names the version, which is to be
+            # approved and then re-approved (2026-12-23;
+            # web_keypoint_mask_reapproval). The refusal itself
+            # is unchanged.
             assert state["state"]["tail_refresh"] == {
                 key: applied["state"]["tail_refresh"][key]
-                for key in ("tail_refresh_status", "tail_refresh_detail", "tail_refresh_mask_revision")
+                for key in (
+                    "tail_refresh_status", "tail_refresh_detail",
+                    "tail_refresh_mask_revision", "tail_refresh_outdated_unapproved",
+                )
             }
+            (unapproved,) = state["state"]["tail_refresh"]["tail_refresh_outdated_unapproved"]
+            assert unapproved["refined_run"] == pose_run and unapproved["outdated_row_count"] == 1
+            assert len(store.list_tasks(recording_id="native")) == 2  # no task added
             status, row = _http(base, route + "/roi/status")
             assert status == 200, row
             status, replay = _http(base, route + "/apply", {

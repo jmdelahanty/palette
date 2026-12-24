@@ -134,11 +134,21 @@ numbering and proves it; each refusal names what is missing or differs:
 
 The clipped-collection layout is sealed without this check.
 
-The crop run's pixels are named `orange_mono_pynvvc_luma_uint8_v1` only when
-the crop video is lossless and every reviewed row came from it (no full-frame
-fallback row). New runs then carry `roi_pixel_contract_name`; runs made before
-2026-12-23 resolve to the same name from their recorded evidence. A run with a
-fallback row, or from a constant-QP crop video, has no pixel contract name. See
+Compressed crop video is a valid training source. The maintainer's decision
+(2026-12-23): "So long as the compression is part of the provenance, we need it
+to be able to be used for seeding, training models, etc." The crop run's pixels
+are named `orange_mono_pynvvc_luma_uint8_v1` when every reviewed row came from
+the crop video (no full-frame fallback row) and the crop video is lossless or
+constant QP under `palette.orange_crop_cqp_gop1.v1`. The name describes the
+pixels; the compression is recorded beside it in `source_crop_compression` and
+read with `crop_run_source_compression`. Runs made before 2026-12-23 resolve to
+the same name and compression from their recorded encoder contract. A run with a
+fallback row, or with a compression outside both rules, has no pixel contract
+name. Each row's `pixel_source_codes` entry says whether its pixels came from
+the crop video or the full-frame fallback; since 2026-12-23 the labels are
+version 2 of the code map (`pixel_source_code_map_version = 2`), which make no
+compression claim. Older runs keep the version 1 labels, whose
+`acquisition_crop_video_lossless` is historical. See
 `docs/training_crop_materialization_providers_20260805.md`.
 
 Operator steps, all on the workstation:
@@ -823,50 +833,67 @@ Both are dry runs unless `--apply` is given.
   corrected masks. A version's corrected masks seed only a version with the
   same head source.
 
-### Pixel convention of mask-derived tail points
+### Native tail review on chain-built stores and seeded masks
 
-Stored keypoints are `continuous` ROI points: pixel `i` is centred at
-`i + 0.5` (coordinate-spaces contract, section 2). The subject-shape geometry
-that derives the tail works on mask rasters, where pixel `i` is centred at
-`i`. Versions made before 2026-12-23 stored that geometry's output unshifted,
-so their untouched mask-derived points (tail stations, snout tip; origin
-`mask_derived`) are half a pixel up and to the left of where the same point
-would be stored by a person. Points a person placed (origin `manual`) and
-head points carried from keypoints (`existing_keypoint`) are where they were
-put.
+The generator also runs on stores built by the training-store chain
+(`workflows/chains/training_store.json`) and on mask runs made from a
+promptable mask seed:
 
-New versions use recipes that convert at the boundary, and say so in their
-`derivation_recipe`: `stored_point_convention: continuous_pixel_edge`, with
-`geometry_input` (head points minus 0.5 px into the raster geometry) and
-`geometry_output` (mask-derived points plus 0.5 px out of it). Each
-historical recipe id has a named successor:
+- Crop runs written by the chain's crop providers have no
+  `detection_source`. The generator then derives each row's legacy code from
+  the refined detection review row the crop binds (`source_refined_detect_run`,
+  `source_refined_row_ids`): 1 for a row whose review source kind is
+  `interpolated`, 0 for any other kind, as the detection review backend
+  derives it. The rule and the review run are recorded in the version's
+  binding as `detection_source_derivation`. A crop run with neither is
+  refused. Crop runs that store `detection_source` are read as before.
+- A mask run made from a mask seed carries `seed_valid` and the
+  `seed_validity` record. A row and component counts as supervised only where
+  the seed was valid or a person drew and applied it (`seed_valid |
+  edit_applied`). Any row the model left empty and nobody drew is refused
+  ("Partially supervised mask rows are not accepted", with the components and
+  first rows). The rule and the digests are recorded in the binding as
+  `mask_supervision`. A mask run that came from a seed but carries no
+  validity is refused.
+- Every mask component must still be approved with method `manual` for
+  training; the labeling web app records `manual` by default.
+- `--keep-partially-supervised-rows` (off by default) keeps every row of the
+  mask run instead of refusing when a row has an unsupervised component (a
+  seed row nobody drew, or `target_valid_channels` false). It works like the
+  pectoral fins and failed tails: the crop stays labelable and the points that
+  need the unsupervised part start missing (NaN, origin `missing`) for the
+  labeler to place.
+  - The snapshot's `target_valid_channels` is false exactly there. The
+    snapshot keeps the source pixels, but no point is ever computed from an
+    unsupervised channel, even stray pixels.
+  - Mask-sourced heads: a head point needs its own component; the tail and
+    snout need all three head components plus `subject_body` (and
+    `swim_bladder` for the tail). Keypoint heads: the tail needs
+    `subject_body` and `swim_bladder`, the snout `subject_body`; an
+    unsupervised eye changes nothing.
+  - The tail and snout reasons read
+    `mask_component_unsupervised:<components>`, so the editor and the mask
+    task list the row like any failed tail.
+  - The binding's `partial_supervision` lists, per affected row, its row in
+    the mask run, source crop row id, frame index, the unsupervised components
+    and the points not derived. The plan reports
+    `partially_supervised_row_count` and `points_not_derived_count`.
+  - Drawing the part later in the version's editable mask run and applying
+    it is a mask correction of that row: the version becomes outdated on it
+    (export refuses it). A version derived from that editable run counts the
+    part as supervised, by the rule
+    `supervised_where_snapshot_target_valid_or_editable_run_edit_applied_v1`
+    (supervised in the snapshot, or `edit_applied` in the editable run):
+    a mask-Apply successor (keypoint heads) and a version made with
+    `--refined-mask-run` (mask heads) then derive the points for that row.
+    The successor's refresh proof, or the new version's binding, lists each
+    such row and component as `supervision_from_edits` (with `by` and
+    `pixels_present`). An edit that only erases a part supervises an empty
+    part: nothing is derived from it, and the points that need it stay
+    missing with the ordinary derivation reason. Points a person already
+    placed by hand are kept over the newly derived ones.
 
-| Historical recipe id | New recipe id |
-|---|---|
-| `recovered_head_oriented_subject_shape_tail11_arclength_v1` | `recovered_head_oriented_subject_shape_tail11_arclength_continuous_px_v1` |
-| `recovered_head_oriented_subject_shape_snout_tail11_arclength_v2` | `recovered_head_oriented_subject_shape_snout_tail11_arclength_continuous_px_v2` |
-| `recovered_head_oriented_subject_shape_visible_endpoint_tail11_v3` | `recovered_head_oriented_subject_shape_visible_endpoint_tail11_continuous_px_v3` |
-| `recovered_head_anchored_subject_shape_tail11_v4` | `recovered_head_anchored_subject_shape_tail11_continuous_px_v4` |
-
-The orientation names change with them
-(`existing_head3_minus_half_pixel_raster_camera_y_down_axes_in_roi`, and the
-mask-sourced one above). `tail_base_polyline_xy` and `swim_caudal_anchor_xy`
-are shifted the same way; lengths and spline parameters do not change. The
-inside-body and inside-crop tests run on the raster values, so they test the
-same pixels as before.
-
-- `native_mask_tail_review` and `recover_merged_subject_masks` make new
-  versions with the new recipes. A `--resume` of a recovered version whose seed
-  was already published keeps that version's recipes.
-- A mask-Apply successor (and a geometry upgrade) keeps its source version's
-  convention, so no version mixes conventions among its mask-derived points
-  and existing successors resume and validate unchanged. An older lineage
-  therefore stays in the older convention. To move it, generate a fresh
-  version from its latest corrected masks (`--refined-mask-run`); keypoint
-  edits made in the older lineage are not carried into it.
-- Existing versions are not rewritten, and export does not shift them. Their
-  recipe id says which convention their mask-derived points are in.
-
+### Training export refuses tail labels whose masks were corrected
 
 A 19-point tail version (`refined_keypoints_runs/head_tail11_fins_edit_<version>`,
 from `native_mask_tail_review`, `recover_merged_subject_masks` or a mask-Apply
@@ -888,14 +915,126 @@ outdated rows are never dropped silently. A version whose sealed pixels or
 editable run cannot be found (or that matches more than one editable run) is
 refused as unverifiable.
 
-Two ways out:
+Three ways out:
 
 - Remake the version from the corrected masks. A mask Apply in the labeling
   web app publishes a successor for a keypoint-sourced version
   (`fisheye.training.mask_tail_apply_refresh`); otherwise run
   `native_mask_tail_review` or `recover_merged_subject_masks` with
   `--refined-mask-run <the corrected mask edit run>` and a new `--version`.
+  Remaking re-derives the labels, so hand-placed labels on mask-derived points
+  are lost; a masks-head version starts fresh, losing hand-placed points (fins
+  included) and hand corrections too.
+- Approve the labels again against the corrected masks (re-approval), which
+  keeps the existing labels. This is done in the labeling web app, on an
+  approved version; a version still being labeled is finished and approved
+  first, then re-approved.
 - Give the outdated run another review state, so it is not the approved run.
+
+**Re-approval record.** A re-approval adds a `mask_reapproval` entry to the
+run's approved `keypoint_review_status` and changes nothing else:
+
+```json
+"mask_reapproval": {
+  "schema_id": "palette.keypoint_review.mask_reapproval",
+  "schema_version": 1,
+  "digest_rule": "palette.mask_derivation_row_pixels.v1",
+  "head_source": "keypoints",
+  "channels": ["subject_body", "swim_bladder"],
+  "sealed_mask_run": "subject_mask_runs/mask_tail_snapshot_v1",
+  "rows": [
+    {
+      "roi_idx": 2,
+      "runs": {"refined_subject_masks_runs/mask_tail_edit_v1": "<sha256>"},
+      "reapproved_by": "<reviewer>",
+      "reapproved_at_utc": "2026-12-23T17:43:52+00:00"
+    }
+  ]
+}
+```
+
+`rows` lists only re-approved outdated rows, each with who re-approved it and
+when. A later re-approval of other rows carries the earlier rows unchanged
+(digests, reviewer and time); a carried row whose masks changed again is
+outdated and is recorded under whoever re-approves it then. Each digest covers that row's
+derivation channels in one compared editable run, as the reviewer was shown
+them: sha256 over a header naming the digest rule, the channels and the array
+shape, then the uint8 pixels (`ROW_PIXEL_DIGEST_RULE` in
+`mask_derivation_currency`, the only definition). The record is written only
+for an approved run (`keypoint_review_state.write_keypoint_mask_reapproval`),
+and only by `mask_derivation_currency.reapprove_mask_derived_rows`, which
+refuses unless the version is outdated, the re-approved rows are exactly its
+outdated rows, and every row's current digest still equals the one shown.
+
+Export accepts a differing row when the record has a known schema version and
+digest rule, the same head source, channels and sealed run, lists the row,
+and the row's current digest in every compared run equals the recorded one.
+If every differing row is accepted, the version is exportable and the check
+reports `current; N row(s) re-approved against corrected masks` with the rows
+in `reapproved_rows`. Otherwise the version stays outdated, lists only the
+rows not accepted, and says how many others were re-approved. A later
+correction of a re-approved row makes that row outdated again. A record with
+an unknown schema version or digest rule, or a malformed one, makes the
+version unverifiable. Any ordinary review-status change (including approving
+again) rebuilds the status without the record, so the version is refused
+again until it is re-approved.
+
+**Re-approval in the labeling web app**
+(`fisheye.labeling.web_keypoint_mask_reapproval`):
+
+- The keypoint editor says when a version is outdated (or unverifiable),
+  lists the outdated rows, and says that approving as usual does not make it
+  exportable. On an outdated row it draws the corrected mask outline of the
+  derivation channels in the stored point convention (`continuous`: pixel i is
+  centred at i + 0.5), so the points are judged against the corrected mask,
+  and names any derivation channel whose corrected mask is empty.
+- Each outdated row shown with its outline is recorded once per reviewer, keypoint run, row,
+  digest rule and digests as a `mask_reapproval_row_served` task event, in
+  any task or session. A row whose outline could not be drawn is not
+  recorded. "Re-approve against corrected masks"
+  (`POST /api/sessions/<id>/keypoints/mask-reapproval`) is accepted only for an
+  approved, outdated version every outdated row of which this reviewer was
+  shown at its current digests; a row whose masks changed after it was shown
+  must be viewed again. The refusal names the rows still to view. The record
+  is written by `reapprove_mask_derived_rows`; the route never goes through the
+  ordinary review-status write.
+- The ordinary review control does not re-approve, and the editor says so next
+  to it before it is pressed. In a task naming only some rows of the run
+  (a re-approval task, for instance) the state is recorded for those rows and
+  the version's review status is not written, so a re-approval record stays.
+  Anywhere else (a whole-run session, or a task naming every row) any state
+  change, approving again included, rewrites the status without the record.
+- A mask Apply that leaves an approved version outdated without publishing a
+  successor (a mask-head version) opens one keypoint task per such version,
+  scoped to its outdated rows (`target_roi_indices`, scope key
+  `mask_reapproval`), and offers it in the mask editor's notice. A retried
+  Apply finds the same task; a later Apply that changes the outdated rows
+  supersedes it with a new one. An outdated version that is not approved yet
+  gets no task, because re-approval keeps an existing approval. Labeling goes
+  on: finish the labels and approve the version, then re-approve its outdated
+  rows against the corrected masks. The keypoint editor lists those rows and
+  draws the corrected outlines before the approval too, and rows viewed then
+  still count. Regenerating the version from the corrected masks is the
+  alternative, at a cost: a masks-head version starts fresh, so hand-placed
+  points (fins included) and hand corrections are lost. To keep the Apply
+  quick, this step compares only rows the mask editor marked edited
+  (`edit_applied`) plus the rows of an open re-approval task
+  (`check_mask_derivation_rows`), and falls back to the full check when that
+  cannot be trusted; the offer event records which comparison ran and why.
+  A row changed outside the editor is missed there but still found by the
+  keypoint editor, the re-approval and export, which always check every row.
+  Opening the tasks never fails the
+  mask Apply: an error is recorded once per Apply
+  (`mask_reapproval_task_error`), the Apply's effects still complete, and the
+  notice says the re-approval task could not be created. That Apply's effects
+  are complete and are not run again, so no retry follows: the tasks are
+  opened by the next mask Apply on the run (its task covers every row
+  outdated then), or by an administrator importing the task.
+- `scripts/make_outdated_mask_derived_smoke_fixture.py` builds such a version
+  in a scratch copy of a training store, for walking this path on a spare
+  server; it approves the new version first unless `--leave-unapproved`. It
+  refuses the live recordings tree, `/nvme1`, the live labeling
+  store and any registry access.
 
 A remade version is current until its own masks, or the run it was taken
 from, are corrected again. The check is
