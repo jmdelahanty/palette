@@ -76,8 +76,8 @@ second observation may need to be added.
 
 ### Building a recording's training store on the cluster
 
-For a unified recording (one video per camera), the whole store is built by
-one chain on the Snakemake runner, `training_store`
+For a recording with one video per camera (in either layout below), the
+whole store is built by one chain on the Snakemake runner, `training_store`
 (`workflows/chains/training_store.json`). There is one store per recording,
 `<recording>/zarr/<recording>_training.zarr`, and every step writes into it:
 
@@ -92,6 +92,47 @@ one chain on the Snakemake runner, `training_store`
 `publish_crops` is gated on the accepted review. The runner never waits on a
 person: a recording whose review is not accepted is listed as awaiting review
 and picked up by a later run.
+
+The sealing command recognises two layouts of the recording's analysis Zarr
+and refuses anything else; it reports the one it found as `video_layout`:
+
+- `clipped_video_collection`, unified recordings (2026-11-05 onward): the full
+  video is the one member of `source_video_metadata.collection`, and the crop
+  video and metadata are the one member of the crop ledger's
+  `source_media_members`.
+- `single_video`, earlier recordings such as the 2026-08 goodbatbadbat ones:
+  `source_video_metadata` is `palette.source_video_metadata.v2` with layout
+  `single_video`, a recording-relative locator (resolved by
+  `fisheye.shared.source_video_metadata`) and no collection. The crop ledger is
+  a `single_video_v1` ledger naming its crop video and metadata inside the
+  recording, and its row count must equal the video's frame count.
+
+In both, the chain takes frame `i` of the full video to be acquisition frame
+`i` (`recording_frame_id - 1`): the base's `original_frame_indices` are joined
+to the crop metadata on it, and swim-bout runs count frames the same way. The
+crop summary is `<crop video stem>_summary.json` beside the crop video.
+
+A `single_video` recording is sealed only when its analysis Zarr declares that
+numbering and proves it; each refusal names what is missing or differs:
+
+- The acquisition frame domain,
+  `analysis/acquisition_camera_frames/<camera>@acquisition_camera_frame`
+  (digest and live source metadata verified by
+  `load_persisted_acquisition_camera_authority`), is
+  `external_video_sequential_frame_index_v1` from frame 0, and its
+  `frame_count`, `source_total_frames` and last frame + 1 all equal
+  `source_video_metadata.total_frames` and the crop ledger's row count.
+- The detection run `detect_runs` selects (`latest`/`latest_complete`) or,
+  for a canonical successor, the legacy run its `source_evidence` names, is
+  complete and carries a digest-verified `detection_acquisition_frame_mapping`:
+  operation `full_untrimmed_video_decode_identity_to_acquisition_v1`, bound to
+  that frame-domain record and to this video's locator and fingerprint, with
+  `source_total_frames` equal to the video's frame count. Its
+  `decode_domain_proof` is an exact-count proof (for these recordings
+  `pynvvc_exact_count_and_eof_probe_v1`) and `timing_summary.frames_processed`
+  equals the frame count.
+
+The clipped-collection layout is sealed without this check.
 
 Compressed crop video is a valid training source. The maintainer's decision
 (2026-12-23): "So long as the compression is part of the provenance, we need it
