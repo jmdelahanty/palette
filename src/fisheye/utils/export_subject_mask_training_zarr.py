@@ -931,6 +931,13 @@ def _selection_sources_before_reading(
         if _as_text(spec.crop_run) is not None and _as_text(spec.crop_run) != own_crop_run:
             raise ValueError(f"{path.name}: --crop-run {spec.crop_run!r} is not the run's own crop run "
                              f"{own_crop_run!r}, which the selection digest covers.")
+        if registered is None and _as_text(root.attrs.get("dataset_id")) is None:
+            # The fallback id (the bare session id) is not the registered one, and the
+            # mismatch would show only at registration, after training.
+            raise ValueError(
+                f"{path.name}: record_source_selection needs --registry for a store with no dataset_id "
+                "attribute, so that its registered dataset id is recorded."
+            )
         sources.append(_SelectionSource(
             source_zarr=path,
             dataset_id=(registered[position] if registered is not None
@@ -2100,7 +2107,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--record-source-selection",
         action="store_true",
         help="Record each source's palette.training_selection_sha256.v2 digest in the export and its "
-        "receipt inside it (needs approved refined sources and an explicit --subject-label-schema).",
+        "receipt inside it (needs approved refined sources, an explicit --subject-label-schema, and "
+        "--registry for stores with no dataset_id attribute, which is every per-recording store).",
     )
     parser.add_argument("--run-name", type=str, help="Optional merged run name.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing output zarr.")

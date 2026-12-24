@@ -826,6 +826,20 @@ def _registry_with(tmp_path: Path, stores: dict[str, Path]) -> Path:
     return path
 
 
+def test_a_recorded_selection_without_a_registry_refuses_a_store_with_no_dataset_id(tmp_path, stores) -> None:
+    """Without --registry the bare session id would be recorded, which is not the registered id."""
+
+    group = _rw(stores["recB"])
+    del group.attrs["dataset_id"]
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    with pytest.raises(ValueError, match="needs --registry for a store with no dataset_id"):
+        rx.export(stores, out)
+    assert not out.exists()
+    rx.export(stores, out, registry=_registry_with(tmp_path, stores))
+    assert [entry["dataset_id"] for entry in _open(out).attrs["training_export"][EXPORT_SOURCE_DIGESTS_KEY]] == [
+        "registered_recA", "registered_recB", "registered_recC"]
+
+
 def test_a_registered_store_that_scan_zarr_refuses_exports_with_its_registered_id(tmp_path, stores) -> None:
     """Like the RedScare store: NaN in its root metadata, so Registry.scan_zarr refuses it."""
 
