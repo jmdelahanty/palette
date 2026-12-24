@@ -19,7 +19,6 @@ import pytest
 import zarr
 from zarr.storage import MemoryStore
 
-from fisheye.flow import probes
 from fisheye.shared.crop_image_source import CropImageSource
 from fisheye.shared.crop_pixel_work_package import (
     build_crop_pixel_work_package,
@@ -44,7 +43,6 @@ from fisheye.shared.zarr.crop_consumer import (
 )
 from fisheye.shared.zarr.training_crop_materialization import (
     TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE,
-    bind_training_crop_materialization,
     build_training_crop_materialization_binding,
     acquisition_crop_pixel_contract_evidence,
     sampled_acquisition_crop_roi_pixel_contract,
@@ -52,70 +50,29 @@ from fisheye.shared.zarr.training_crop_materialization import (
     PixelSourceCodeMapError,
     declared_pixel_source_code_map,
 )
-from fisheye.shared.zarr.training_dataset_composition import (
-    bind_training_dataset_composition,
-)
 
+# The helpers and the evidence-gap table live in the shared fixture module so
+# other test modules can use them; the names below are this module's own.
 from tests.unit.fisheye.training_acquisition_crop_store_fixture import (
     CROP_RUN,
+    EVIDENCE_ENCODER_PIECE as _ENC_E,
+    EVIDENCE_GAPS as _GAPS,
+    EVIDENCE_SOURCE_PIXEL_PIECE as _ENC_P,
+    REAL_CQP_SUMMARY,
+    assert_store_validates as _assert_store_validates,
     build_acquisition_crop_training_store,
     crop_video_frame,
+    memory_crop_run as _memory_run,
+    open_crop_run as _run,
+    real_crop_run_attributes as _real_attrs,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-REAL_ATTRS_PATH = (
-    REPO_ROOT
-    / "tests"
-    / "fixtures"
-    / "nov_2026_acquisition_crop_run_attrs_v1"
-    / "crop_run_attributes.json"
-)
 STAMPED_ATTRS = ("roi_pixel_contract", "roi_pixel_contract_name")
 # Stamped by the writer since 2026-12-23 on every run, named or not.
 COMPRESSION_ATTR = "source_crop_compression"
-REAL_CQP_SUMMARY = json.loads(
-    (REPO_ROOT / "tests" / "fixtures" / "orange_crop_summary_cqp29_2026_12_07_v1"
-     / "crop_external_summary.json").read_text(encoding="utf-8")
-)
 CANONICAL = orange_mono_pynvvc_luma_pixel_contract(
     source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO
 )
-
-
-def _real_attrs() -> dict:
-    return json.loads(REAL_ATTRS_PATH.read_text(encoding="utf-8"))
-
-
-def _run(built) -> zarr.Group:
-    root = zarr.open_group(str(built.store), mode="r", use_consolidated=False)
-    return root[f"crop_runs/{built.crop_run}"]
-
-
-def _assert_store_validates(built) -> None:
-    run = _run(built)
-    validate_sampled_acquisition_crop_hybrid_materialization(run)
-    bound = bind_training_crop_materialization(built.store, run_id=built.crop_run)
-    assert dict(bound.binding) == build_training_crop_materialization_binding(run)
-    composition = bind_training_dataset_composition(
-        built.store,
-        crop_run_id=built.crop_run,
-        detect_run_id=built.detect_run,
-        refined_run_id=built.refined_run,
-    )
-    assert composition.crop.binding == bound.binding
-    gate_values = {**built.values, probes.GATE_EVIDENCE_KEY: built.gate}
-    assert probes.training_store_crop_run(gate_values) == composition.binding["payload_digest"]
-
-
-def _memory_run(attrs: dict, *, codes: list[int], with_roi_images: bool = True) -> zarr.Group:
-    """An in-memory crop run carrying ``attrs`` and the arrays the rule reads."""
-
-    group = zarr.open_group(store=MemoryStore(), mode="w", zarr_format=3)
-    group.attrs.update(attrs)
-    if with_roi_images:
-        group.create_array("roi_images", shape=(len(codes), 4, 4), dtype="uint8")
-    group.create_array("pixel_source_codes", data=np.asarray(codes, dtype=np.uint8))
-    return group
 
 
 # --- runs written by the real writer, through the chain's publish_crops command ----
@@ -422,101 +379,6 @@ def test_a_fallback_run_keeps_the_materialized_reader_contract(
 
 
 # --- missing or contradicting evidence -----------------------------------------------
-
-
-def _drop(path: tuple[str, ...]):
-    def edit(attrs: dict) -> None:
-        node = attrs
-        for key in path[:-1]:
-            node = node[key]
-        node.pop(path[-1])
-
-    return edit
-
-
-def _set(path: tuple[str, ...], value):
-    def edit(attrs: dict) -> None:
-        node = attrs
-        for key in path[:-1]:
-            node = node[key]
-        node[path[-1]] = value
-
-    return edit
-
-
-_ENCODER = ("acquisition_encoder_contract", "encoder")
-_PIXEL = ("acquisition_encoder_contract", "source_pixel_contract")
-
-_M, _C = "missing", "conflicting"
-_NOT_ADMITTED, _MISSING, _CONFLICTING = (
-    "compression_not_admitted", "evidence_missing", "evidence_conflicting"
-)
-_ENC = "acquisition_encoder_contract"
-_ENC_E = f"{_ENC}.encoder"
-_ENC_P = f"{_ENC}.source_pixel_contract"
-
-# case: (edit, piece that must be named, its status, verdict)
-_GAPS = {
-    "schema missing": (_drop(("training_materialization_schema",)),
-                       "training_materialization_schema", _M, _MISSING),
-    "artifact class differs": (_set(("artifact_class",), "materialized_crops"),
-                               "artifact_class", _C, _CONFLICTING),
-    "not materialized": (_set(("crop_storage_mode",), "geometry_only"),
-                         "crop_storage_mode", _C, _CONFLICTING),
-    "storage mode missing": (_drop(("crop_storage_mode",)), "crop_storage_mode", _M, _MISSING),
-    "source_pixels missing": (_drop(("source_pixels",)), "source_pixels", _M, _MISSING),
-    "source_pixels is the lossy value": (
-        _set(("source_pixels",), "cqp_acquisition_crop_or_explicit_full_frame_fallback"),
-        "source_pixels", _C, _CONFLICTING),
-    "source_pixels unknown": (_set(("source_pixels",), "acquisition_crop_or_something"),
-                              "source_pixels", _C, _CONFLICTING),
-    "range missing": (_drop(("source_pixel_range",)), "source_pixel_range", _M, _MISSING),
-    "range limited": (_set(("source_pixel_range",), "16_235"), "source_pixel_range", _C, _CONFLICTING),
-    "decode backend missing": (_drop(("decode_backend",)), "decode_backend", _M, _MISSING),
-    "decode backend not pynvvc": (_set(("decode_backend",), "fake_exact_gop1"),
-                                  "decode_backend", _C, _CONFLICTING),
-    "no crop rows decoded": (_set(("decode_backend",), "not_run_no_acquisition_rows"),
-                             "decode_backend", _C, _CONFLICTING),
-    "decode evidence differs": (
-        _set(("decode_evidence", "backend"), "pynvvc_luma_exact_gop1_seek_cupy"),
-        "decode_evidence.backend", _C, _CONFLICTING),
-    "decode evidence missing": (_drop(("decode_evidence",)), "decode_evidence.backend", _M, _MISSING),
-    "encoder contract missing": (_drop((_ENC,)), f"{_ENC}.schema_id", _M, _MISSING),
-    "encoder schema differs": (_set((_ENC, "schema_id"), "other"), f"{_ENC}.schema_id", _C, _CONFLICTING),
-    "crop compression declared": (_set((_ENC, "crop_compression"), {"qp": 29}),
-                                  "compression", _C, _NOT_ADMITTED),
-    "codec differs": (_set((*_ENCODER, "codec"), "h264"), f"{_ENC_E}.codec", _C, _NOT_ADMITTED),
-    "codec missing": (_drop((*_ENCODER, "codec")), f"{_ENC_E}.codec", _M, _NOT_ADMITTED),
-    "encoder tuning lossy": (_set((*_ENCODER, "tuning"), "hq"), f"{_ENC_E}.tuning", _C, _NOT_ADMITTED),
-    "rate control cqp": (_set((*_ENCODER, "rate_control_strategy"), "cqp"),
-                         f"{_ENC_E}.rate_control_strategy", _C, _NOT_ADMITTED),
-    "profile differs": (_set((*_ENCODER, "profile_name"), "external_crop_hevc_cqp_gop1"),
-                        f"{_ENC_E}.profile_name", _C, _NOT_ADMITTED),
-    "encoder qp nonzero": (_set((*_ENCODER, "qp"), 29), f"{_ENC_E}.qp", _C, _NOT_ADMITTED),
-    "encoder qp missing": (_drop((*_ENCODER, "qp")), f"{_ENC_E}.qp", _M, _NOT_ADMITTED),
-    "encoder qp as bool": (_set((*_ENCODER, "qp"), False), f"{_ENC_E}.qp", _C, _NOT_ADMITTED),
-    "encoder gop not 1": (_set((*_ENCODER, "resolved_gop_length"), 25),
-                          f"{_ENC_E}.resolved_gop_length", _C, _NOT_ADMITTED),
-    "encoder gop missing": (_drop((*_ENCODER, "resolved_gop_length")),
-                            f"{_ENC_E}.resolved_gop_length", _M, _NOT_ADMITTED),
-    "encoder resizes": (_set((*_ENCODER, "resize_enabled"), True),
-                        f"{_ENC_E}.resize_enabled", _C, _CONFLICTING),
-    "encoder source format differs": (_set((*_ENCODER, "source_format"), "mono16"),
-                                      f"{_ENC_E}.source_format", _C, _CONFLICTING),
-    "pixel contract id differs": (_set((*_PIXEL, "id"), "orange.crop.mono16.v1"),
-                                  f"{_ENC_P}.id", _C, _CONFLICTING),
-    "pixel contract id missing": (_drop((*_PIXEL, "id")), f"{_ENC_P}.id", _M, _MISSING),
-    "pixel value range differs": (_set((*_PIXEL, "value_range"), "16_235"),
-                                  f"{_ENC_P}.value_range", _C, _CONFLICTING),
-    "pixel verification missing": (_drop(("pixel_verification",)), "pixel_verification", _M, _MISSING),
-    "pixel verification differs": (_set(("pixel_verification",), "sampled_rows_v1"),
-                                   "pixel_verification", _C, _CONFLICTING),
-    "code map missing": (_drop(("pixel_source_code_map",)), "pixel_source_code_map", _M, _MISSING),
-    "code map differs": (
-        _set(("pixel_source_code_map",),
-             {"0": "acquisition_crop_video", "1": "sampled_images_full_fallback"}),
-        "pixel_source_code_map", _C, _CONFLICTING),
-}
 
 
 @pytest.mark.parametrize("case", sorted(_GAPS))

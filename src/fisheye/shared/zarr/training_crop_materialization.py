@@ -139,6 +139,24 @@ _ACQUISITION_HYBRID_IDENTITY_ARRAYS = (
 )
 
 
+# What each row of an acquisition-hybrid run records beside its pixel source
+# code: why it fell back (0 = it did not) and where in the crop video it came
+# from (-1 = nowhere).  Array name and exact dtype, one entry per stored row.
+ACQUISITION_HYBRID_ROW_EVIDENCE_ARRAYS = (
+    ("fallback_reason_codes", np.dtype(np.uint8)),
+    ("source_crop_meta_row_indices", np.dtype(np.int64)),
+    ("source_crop_video_frame_indices", np.dtype(np.int64)),
+    ("source_crop_local_frame_ids", np.dtype(np.int64)),
+)
+ACQUISITION_HYBRID_NO_FALLBACK_REASON_CODE = 0
+# Reasons a row of a run with fallback rows is unnamed on its own evidence
+# (crop_consumer.crop_run_row_pixel_sources).  The two array-level reasons are
+# followed by ":" and the array names, comma-separated, in the order above.
+ROW_EVIDENCE_CONFLICT = "row_evidence_conflict"
+ROW_EVIDENCE_MISSING = "row_evidence_missing"
+ROW_EVIDENCE_MALFORMED = "row_evidence_malformed"
+
+
 class TrainingCropMaterializationError(RuntimeError):
     """Raised when training pixels are not exactly bound to crop geometry."""
 
@@ -197,6 +215,26 @@ class BoundTrainingCropMaterialization:
     @property
     def roi_shape(self) -> tuple[int, int]:
         return (int(self.roi_images.shape[1]), int(self.roi_images.shape[2]))
+
+
+def _crop_video_row_evidence(
+    reason_codes: np.ndarray,
+    meta_rows: np.ndarray,
+    video_rows: np.ndarray,
+    local_crop_rows: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per row, what a crop-video row must record: ``(no fallback reason, crop-video lineage)``.
+
+    A row whose pixels came from the acquisition crop video records fallback
+    reason 0 and a nonnegative crop metadata row, crop-video frame index and
+    recorder-local crop frame id.  The publication validator requires both of
+    every crop-video row, and the by-row pixel naming names a crop-video row
+    only when both hold; this is the one statement of the two conditions.
+    """
+
+    no_fallback_reason = reason_codes == ACQUISITION_HYBRID_NO_FALLBACK_REASON_CODE
+    lineage = (meta_rows >= 0) & (video_rows >= 0) & (local_crop_rows >= 0)
+    return no_fallback_reason, lineage
 
 
 def _array_declaration(array: Any) -> dict[str, Any]:
@@ -572,15 +610,16 @@ def validate_sampled_acquisition_crop_hybrid_materialization(
         )
     acquisition = source_codes == 0
     fallback = source_codes == 1
-    if np.any(acquisition & (reason_codes != 0)) or np.any(
+    no_fallback_reason, crop_video_lineage = _crop_video_row_evidence(
+        reason_codes, meta_rows, video_rows, local_crop_rows
+    )
+    if np.any(acquisition & ~no_fallback_reason) or np.any(
         fallback & (reason_codes == 0)
     ):
         raise TrainingCropMaterializationError(
             "Acquisition rows require reason 0 and fallback rows require a reason."
         )
-    if np.any(
-        acquisition & ((meta_rows < 0) | (video_rows < 0) | (local_crop_rows < 0))
-    ):
+    if np.any(acquisition & ~crop_video_lineage):
         raise TrainingCropMaterializationError(
             "Acquisition rows require exact nonnegative crop-video lineage."
         )
@@ -1072,11 +1111,12 @@ def sampled_acquisition_crop_row_pixel_contract(run: Any) -> dict[str, Any] | No
       the every-row one, that is, when the evidence report lists no reason
       other than ``fallback_row`` (maintainer decision 2026-12-24: rows from
       the crop video carry the shared name, fallback rows stay unnamed), else
-      ``None``.  It is the contract of the rows ``crop_video_rows`` marks, and
-      of no other row.
+      ``None``.  It can be the contract only of rows ``crop_video_rows`` marks.
     - ``crop_video_rows``: one bool per stored row, in ``roi_images`` row
       order, true where ``pixel_source_codes`` is the crop-video code; ``None``
-      when ``row_contract`` is ``None``.
+      when ``row_contract`` is ``None``.  The code alone does not name a row
+      of a run with fallback rows: :func:`sampled_acquisition_crop_named_rows`
+      also requires the row's own fallback reason and crop-video lineage.
     - ``other_row_sources``: the count of rows of every other code, keyed by
       the label the run's own code map gives that code
       (``sampled_images_full_fallback``); empty when ``row_contract`` is
@@ -1140,6 +1180,67 @@ def sampled_acquisition_crop_row_pixel_contract(run: Any) -> dict[str, Any] | No
         "crop_video_rows": crop_video_rows,
         "other_row_sources": other_row_sources,
         "unnamed_reasons": list(report["unnamed_reasons"]),
+    }
+
+
+def sampled_acquisition_crop_named_rows(
+    run: Any,
+    crop_video_rows: np.ndarray,
+) -> dict[str, Any]:
+    """Which crop-video rows of a run with fallback rows their own evidence supports.
+
+    ``crop_video_rows`` is :func:`sampled_acquisition_crop_row_pixel_contract`'s
+    mask of the rows whose ``pixel_source_codes`` entry is the crop-video code.
+    A row is named on more than its code: it must also record what the
+    publication validator
+    (:func:`validate_sampled_acquisition_crop_hybrid_materialization`) requires
+    of a crop-video row, through the same check (``_crop_video_row_evidence``):
+    ``fallback_reason_codes`` 0, and ``source_crop_meta_row_indices``,
+    ``source_crop_video_frame_indices`` and ``source_crop_local_frame_ids`` all
+    nonnegative.  Returns:
+
+    - ``named_rows``: one bool per stored row, true for a crop-video row that
+      meets both conditions; ``None`` when ``refusal`` is set;
+    - ``conflict_row_count``: crop-video rows that fail either condition.  They
+      are unnamed (``row_evidence_conflict``), never named and never raised on;
+    - ``refusal``: ``None``, or why no row can be judged:
+      ``row_evidence_missing:<arrays>`` when any of the four arrays is absent,
+      else ``row_evidence_malformed:<arrays>`` when any is not its exact dtype
+      with one entry per stored row.
+
+    A published run always passes: the validator refuses a run in any of these
+    states.  Only the four arrays are read.
+    """
+
+    row_count = int(crop_video_rows.shape[0])
+    missing = [name for name, _ in ACQUISITION_HYBRID_ROW_EVIDENCE_ARRAYS if name not in run]
+    if missing:
+        return {
+            "named_rows": None,
+            "conflict_row_count": 0,
+            "refusal": f"{ROW_EVIDENCE_MISSING}:{','.join(missing)}",
+        }
+    malformed = [
+        name
+        for name, dtype in ACQUISITION_HYBRID_ROW_EVIDENCE_ARRAYS
+        if getattr(run[name], "dtype", None) is None
+        or np.dtype(run[name].dtype) != dtype
+        or tuple(int(value) for value in run[name].shape) != (row_count,)
+    ]
+    if malformed:
+        return {
+            "named_rows": None,
+            "conflict_row_count": 0,
+            "refusal": f"{ROW_EVIDENCE_MALFORMED}:{','.join(malformed)}",
+        }
+    no_fallback_reason, crop_video_lineage = _crop_video_row_evidence(
+        *(np.asarray(run[name][:], dtype=dtype) for name, dtype in ACQUISITION_HYBRID_ROW_EVIDENCE_ARRAYS)
+    )
+    named_rows = crop_video_rows & no_fallback_reason & crop_video_lineage
+    return {
+        "named_rows": named_rows,
+        "conflict_row_count": int(np.count_nonzero(crop_video_rows & ~named_rows)),
+        "refusal": None,
     }
 
 
@@ -1478,8 +1579,13 @@ __all__ = [
     "SAMPLED_ACQUISITION_CROP_HYBRID_LOSSLESS_SOURCE_PIXELS",
     "SAMPLED_ACQUISITION_CROP_HYBRID_PYNVVC_LUMA_DECODE_BACKENDS",
     "acquisition_crop_pixel_contract_evidence",
+    "sampled_acquisition_crop_named_rows",
     "sampled_acquisition_crop_roi_pixel_contract",
     "sampled_acquisition_crop_row_pixel_contract",
+    "ACQUISITION_HYBRID_ROW_EVIDENCE_ARRAYS",
+    "ROW_EVIDENCE_CONFLICT",
+    "ROW_EVIDENCE_MALFORMED",
+    "ROW_EVIDENCE_MISSING",
     "TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE",
     "TRAINING_CROP_MATERIALIZATION_BINDING_SCHEMA_ID",
     "TRAINING_CROP_MATERIALIZATION_BINDING_SCHEMA_VERSION",

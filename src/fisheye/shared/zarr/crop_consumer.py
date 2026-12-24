@@ -37,6 +37,8 @@ from fisheye.shared.zarr.crop_pixel_authority import (
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_bytes
 from fisheye.shared.zarr.training_crop_materialization import (
+    ROW_EVIDENCE_CONFLICT,
+    sampled_acquisition_crop_named_rows,
     sampled_acquisition_crop_row_pixel_contract,
 )
 
@@ -452,6 +454,9 @@ def _crop_run_pixel_source_and_rows(
 
 
 _ROW_AXIS_ARRAYS = ("roi_images", "roi_coordinates_full", "pixel_source_codes")
+# ``unnamed_reason`` of a run that stores no row: nothing can be named, whatever
+# the run-level reader says of the run.
+UNNAMED_REASON_NO_ROWS = "no_rows"
 
 
 def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
@@ -460,14 +465,21 @@ def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
     The rows are those of ``roi_images`` when the run stores pixels and of
     ``roi_coordinates_full`` (one crop window per row in every crop layout)
     otherwise.  ``pixel_source_codes``, when present, must have one entry per
-    row.  Only shapes are read.
+    row.  Any of the three that is present must be an array with a row axis.
+    Only shapes are read.
     """
 
     lengths: dict[str, int] = {}
     for name in _ROW_AXIS_ARRAYS:
-        shape = getattr(crop_group[name], "shape", None) if name in crop_group else None
-        if shape:
-            lengths[name] = int(shape[0])
+        if name not in crop_group:
+            continue
+        shape = getattr(crop_group[name], "shape", None)
+        if shape is None or len(shape) < 1:
+            raise ValueError(
+                f"Crop run {run_id!r} {name} is not an array with a row axis; "
+                "its rows cannot be counted."
+            )
+        lengths[name] = int(shape[0])
     row_axis = [name for name in ("roi_images", "roi_coordinates_full") if name in lengths]
     if not row_axis:
         raise ValueError(
@@ -504,28 +516,49 @@ def crop_run_row_pixel_sources(
     - ``unnamed_row_reasons``: unnamed rows counted by reason, summing to
       ``unnamed_row_count``.  A full-frame fallback row is counted under the
       label the run's own code map gives it (``sampled_images_full_fallback``);
-      when the whole run is unnamed for a run-level reason, every row is
-      counted under that reason.  Empty when every row is named;
-    - ``unnamed_reason``: ``None`` when at least one row is named, otherwise
+      a crop-video row whose own evidence contradicts its code under
+      ``row_evidence_conflict``; when the whole run is unnamed for one reason,
+      every row is counted under that reason.  Empty when every row is named
+      and when the run stores no row;
+    - ``unnamed_reason``: ``None`` when at least one row is named.  Otherwise
+      ``no_rows`` for a run that stores no row,
+      ``row_evidence_missing:<arrays>`` or ``row_evidence_malformed:<arrays>``
+      for a run with fallback rows whose per-row evidence arrays cannot be
+      read (see below), and in every other case
       :func:`crop_run_pixel_source`'s reason for the run;
     - ``evidence_unnamed_reasons``: for a training crop run of the
       acquisition-hybrid provider, the ``unnamed_reasons`` of
       ``acquisition_crop_pixel_contract_evidence``; ``None`` for other runs.
 
+    ``contract`` and ``contract_name`` are ``None`` whenever no row is named,
+    a run with no stored row included, even when
+    :func:`crop_run_pixel_source` names the run.
+
     A run :func:`crop_run_pixel_source` names has every row named, with that
     contract.  A training crop run of the acquisition-hybrid provider that is
-    unnamed only because it has full-frame fallback rows has its crop-video
-    rows (``pixel_source_codes`` 0) named ``orange_mono_pynvvc_luma_uint8_v1``,
-    under every other condition of the run-level rule: the same evidence, an
-    admitted and recorded compression, a known code map version, and no
-    whole-run declaration.  Its fallback rows carry no pixel format name.
-    Every other unnamed run has no named row; nothing is inferred.  Whatever
-    :func:`crop_run_pixel_source` refuses is refused here, and so is a run
-    whose per-row arrays differ in length.
+    unnamed only because it has full-frame fallback rows is named row by row.
+    Every other condition of the run-level rule must hold for the run: the
+    same evidence, an admitted and recorded compression, a known code map
+    version, and no whole-run declaration.  Then a row is named
+    ``orange_mono_pynvvc_luma_uint8_v1`` when its ``pixel_source_codes`` entry
+    is 0 (crop video) and the row itself records what the publication
+    validator requires of a crop-video row
+    (``sampled_acquisition_crop_named_rows``): ``fallback_reason_codes`` 0,
+    and ``source_crop_meta_row_indices``, ``source_crop_video_frame_indices``
+    and ``source_crop_local_frame_ids`` all nonnegative.  A crop-video row
+    that fails either is unnamed (``row_evidence_conflict``); it is never
+    named and never raised on.  When one of those four arrays is absent, or is
+    not its exact dtype with one entry per row, no row is named and
+    ``unnamed_reason`` names the arrays.  Fallback rows carry no pixel format
+    name.  Every other unnamed run has no named row; nothing is inferred.
+    Whatever :func:`crop_run_pixel_source` refuses is refused here, and so is
+    a run whose row-axis arrays (``roi_images``, ``roi_coordinates_full``,
+    ``pixel_source_codes``) differ in length or have no row axis.
     """
 
-    run_source, by_row = _crop_run_pixel_source_and_rows(crop_group, run_id=run_id)
+    # Counted first, so a run whose rows cannot be counted is refused by name.
     row_count = _stored_row_count(crop_group, run_id=run_id)
+    run_source, by_row = _crop_run_pixel_source_and_rows(crop_group, run_id=run_id)
     compression = run_source["compression"]
     contract = run_source["contract"]
     unnamed_reason = run_source["unnamed_reason"]
@@ -538,16 +571,32 @@ def crop_run_row_pixel_sources(
         # The acquisition-hybrid rule holds except for its every-row
         # condition: the crop-video rows take the name the run would have,
         # beside the same recorded compression; the other rows take none.
+        # A crop-video row is named only when its own fallback reason and
+        # crop-video lineage agree with its code.
         row_contract = None if by_row is None else by_row["row_contract"]
         row_contract, _ = _contract_with_recorded_compression(row_contract, compression)
         if row_contract is not None:
-            named_rows = np.array(by_row["crop_video_rows"], dtype=bool)
-            if named_rows.shape != (row_count,):  # pragma: no cover
+            crop_video_rows = np.array(by_row["crop_video_rows"], dtype=bool)
+            if crop_video_rows.shape != (row_count,):  # pragma: no cover
                 raise AssertionError("Crop-video rows must be one per stored row.")
-            unnamed_row_reasons = dict(by_row["other_row_sources"])
-            if named_rows.any():
-                contract, unnamed_reason = row_contract, None
+            rows = sampled_acquisition_crop_named_rows(crop_group, crop_video_rows)
+            if rows["refusal"] is not None:
+                unnamed_reason = str(rows["refusal"])
+                unnamed_row_reasons = {unnamed_reason: row_count}
+            else:
+                named_rows = np.array(rows["named_rows"], dtype=bool)
+                unnamed_row_reasons = dict(by_row["other_row_sources"])
+                if rows["conflict_row_count"]:
+                    unnamed_row_reasons[ROW_EVIDENCE_CONFLICT] = int(rows["conflict_row_count"])
+                if named_rows.any():
+                    contract, unnamed_reason = row_contract, None
     named_row_count = int(np.count_nonzero(named_rows))
+    if named_row_count == 0:
+        # No named row, no contract: a run that stores no row has nothing the
+        # run-level name could apply to.
+        contract = None
+        if unnamed_reason is None:
+            unnamed_reason = UNNAMED_REASON_NO_ROWS
     if sum(unnamed_row_reasons.values()) != row_count - named_row_count:  # pragma: no cover
         raise AssertionError("Unnamed row reasons must account for every unnamed row.")
     return {
@@ -568,6 +617,7 @@ __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
     "crop_run_pixel_source",
     "crop_run_row_pixel_sources",
+    "UNNAMED_REASON_NO_ROWS",
     "CROP_RUN_REFERENCE_SCHEMA_ID",
     "CROP_RUN_REFERENCE_SCHEMA_VERSION",
     "CROP_RUN_REFERENCE_SIGNED_PROFILE",

@@ -160,7 +160,9 @@ and seeding takes only the named rows": "I agree with this". A run with fallback
 rows therefore still has no pixel contract name as a run, and
 `crop_run_row_pixel_sources` (in `fisheye.shared.zarr.crop_consumer`) says row by
 row which rows are named: the crop-video rows, under the same conditions as the
-run-level rule, with the compression record beside them. He also agreed that
+run-level rule, with the compression record beside them. A row counts as a
+crop-video row only when its own record agrees: crop-video code, no fallback
+reason, and a crop-video frame it came from. He also agreed that
 unnamed rows stay out of merged training exports until their pixels have a named
 format. As of 2026-12-24 that reader exists but seeding and the exports do not
 call it yet.

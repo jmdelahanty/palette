@@ -136,29 +136,56 @@ return for it what they returned before. Its rows are named one by one with
 `crop_run_row_pixel_sources(crop_group, run_id=...)` (in
 `fisheye.shared.zarr.crop_consumer`):
 
-- A row whose `pixel_source_codes` entry is 0 (crop video) is named
-  `orange_mono_pynvvc_luma_uint8_v1`, with the run's compression record beside
-  it. Every other condition of the run-level rule above must hold: the same
-  evidence, an admitted and recorded compression, and a code map of a known
-  version. The contract is the one the run would get if it had no fallback row.
-- A row whose entry is 1 (full-frame fallback) is not named.
-- If any other condition fails (an unknown or mismatched code map, a
-  compression outside both rules, missing or contradicting evidence), no row is
-  named. Nothing is inferred.
-- A run the run-level reader names has every row named with that contract. A
-  run it leaves unnamed for any other reason has no named row.
+- First the run as a whole must meet every other condition of the run-level
+  rule above: the same evidence, an admitted and recorded compression, and a
+  code map of a known version. If any of these fails (an unknown or mismatched
+  code map, a compression outside both rules, missing or contradicting
+  evidence), no row is named. Nothing is inferred.
+- Then a row is named `orange_mono_pynvvc_luma_uint8_v1`, with the run's
+  compression record beside it, when all of these hold for that row:
+  its `pixel_source_codes` entry is 0 (crop video); its `fallback_reason_codes`
+  entry is 0 (`none`); and its `source_crop_meta_row_indices`,
+  `source_crop_video_frame_indices` and `source_crop_local_frame_ids` entries
+  are all 0 or greater. These are the conditions the publication validator
+  (`validate_sampled_acquisition_crop_hybrid_materialization`) requires of
+  every crop-video row, and the reader and the validator use one check. The
+  contract is the one the run would get if it had no fallback row.
+- A row whose code is 0 but which fails one of those conditions is not named.
+  It is counted under `row_evidence_conflict`. The reader does not raise on
+  it. A published run has no such row, because the validator refuses the run.
+- A row whose code is 1 (full-frame fallback) is not named, whatever else it
+  records. It is counted under the run's own label,
+  `sampled_images_full_fallback`.
+- If one of the four arrays above is absent, no row is named and the reason is
+  `row_evidence_missing:` followed by the absent array names. If one is present
+  but is not its exact dtype (`uint8` for the reason codes, `int64` for the
+  other three) with one entry per stored row, no row is named and the reason is
+  `row_evidence_malformed:` followed by the array names.
+- A run the run-level reader names has every row named with that contract; the
+  per-row conditions above are applied only to a run with fallback rows. A run
+  the run-level reader leaves unnamed for any other reason has no named row.
 - A `roi_pixel_contract` or `roi_pixel_contract_name` attribute speaks for the
   whole run, so a run with fallback rows must not carry one; both readers
   refuse it. The writer does not stamp one on such a run.
 
 The reader returns `named_rows` (one true or false per stored row, in stored
 row order), `row_count`, `named_row_count`, `unnamed_row_count`,
-`unnamed_row_reasons` (unnamed rows counted by reason: fallback rows under the
-run's own label `sampled_images_full_fallback`, or every row under the
-run-level reason when the whole run is unnamed), `contract`, `contract_name`,
-`compression`, `unnamed_reason` (set only when no row is named) and
-`evidence_unnamed_reasons`. It refuses a run whose `pixel_source_codes`,
-`roi_images` and `roi_coordinates_full` differ in length.
+`unnamed_row_reasons` (unnamed rows counted by reason, as above; every row
+under one reason when the whole run is unnamed for that reason), `contract`,
+`contract_name`, `compression`, `unnamed_reason` and
+`evidence_unnamed_reasons`.
+
+`contract` and `contract_name` are empty whenever no row is named, and
+`unnamed_reason` then says why. That includes a run that stores no row at all:
+its reason is `no_rows`, even when the run-level reader names the run. The
+other reasons are the two `row_evidence_...` reasons above and the run-level
+reader's own (`no_authoritative_pixel_contract`, `compression_not_recorded`,
+`compression_not_admitted`). `compression` is always what the run-level reader
+returns.
+
+The reader refuses a run whose `pixel_source_codes`, `roi_images` and
+`roi_coordinates_full` differ in length, or where one of them is not an array
+with a row axis.
 
 This reader only reports. As of 2026-12-24 no seeding, export or catalogue code
 calls it yet; those consumers still decide by the run-level readers.
