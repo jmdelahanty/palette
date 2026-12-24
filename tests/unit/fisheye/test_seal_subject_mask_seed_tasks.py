@@ -374,15 +374,29 @@ def test_compression_records_that_contradict_each_other_are_refused(world) -> No
     assert not (world["campaign"] / "tasks").exists()
 
 
-def test_a_declared_contract_run_with_an_unadmitted_record_is_sealed_as_before_and_says_so(world) -> None:
-    # No authoritative contract, so nothing is withheld: the declared name is
-    # sealed, as before this change, and the record says what the run holds.
+def test_a_declared_contract_run_with_an_unadmitted_record_is_refused(world) -> None:
+    # Review of PR #667 (S4): sealed, its record would be all nulls, so a change of the
+    # crops' compression between sealing and seeding could not be seen.
     _crop(world["store_a"]).attrs["source_crop_compression"] = {"rule": "someone_elses_rule"}
-    report = _seal(world)["sealed"][0]
-    record = json.loads(_task(world)["values"]["crop_source_compression"])
-    assert report["pixel_contract_source"] == "declared_roi_pixel_contract"
-    assert (record["status"], record["kind"]) == ("not_admitted", "unknown")
-    assert "not an admitted rule" in report["compression_note"]
+    with pytest.raises(sealer.SealRefused, match="not an admitted rule"):
+        _seal(world)
+    assert not (world["campaign"] / "tasks").exists()
+
+
+def test_adding_a_consistent_compression_record_to_a_crop_run_does_not_change_the_sealed_value(world) -> None:
+    """Review of PR #667 (S3): a backfill of ``source_crop_compression`` must not strand a task or a seed."""
+
+    sfx.stamp_acquisition_crop_attrs(world["store_a"])
+    before = sealer.crop_run_facts(world["store_a"], sfx.CROP_RUN)
+    crop = _crop(world["store_a"])
+    assert "source_crop_compression" not in crop.attrs
+    summary_sha256 = crop.attrs["acquisition_crop_summary_sha256"]  # what a backfill would stamp
+    crop.attrs["source_crop_compression"] = {
+        "rule": "palette.orange_crop_lossless.v1", "tuning": "lossless", "lossless": True,
+        "summary_path": crop.attrs["acquisition_crop_summary_path"], "summary_sha256": summary_sha256}
+    after = sealer.crop_run_facts(world["store_a"], sfx.CROP_RUN)
+    assert after["compression"] == before["compression"] and "summary_sha256" not in after["compression"]
+    assert after["compression_json"] == before["compression_json"]
 
 
 def _run_chain_to_seed(world: dict, values: dict) -> list[str]:

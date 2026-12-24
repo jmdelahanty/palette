@@ -65,10 +65,8 @@ def test_a_lossless_acquisition_crop_store_seals_under_the_standard_contract(tmp
     assert sealed["crop_rows"] == facts["rows"]
     assert sealed["pixel_contract"] == STANDARD_CONTRACT
     assert sealed["crop_source_compression"] == "lossless"
-    # The current writer stamps source_crop_compression with the crop summary's
-    # sha256, so the record carries it (the November runs predate the stamp).
-    record = {**sfx.LOSSLESS_COMPRESSION, "summary_sha256": facts["compression"]["summary_sha256"]}
-    assert len(record["summary_sha256"]) == 64
+    # The crop summary's sha256 is not part of the record (the November runs do not carry it).
+    record = dict(sfx.LOSSLESS_COMPRESSION)
     assert sealed["crop_source_compression_record"] == facts["compression"] == record
     assert sealed["compression_note"] == ""
     task = json.loads(Path(sealed["task"]).read_text())
@@ -89,8 +87,8 @@ def test_a_constant_qp_acquisition_crop_store_seals_under_the_same_contract_with
     assert facts["pixel_contract"] == STANDARD_CONTRACT
     assert facts["pixel_contract_source"] == "authoritative"
     assert facts["source_compression"] == "constant_qp"
-    record = {**sfx.cqp_compression(29), "summary_sha256": facts["compression"]["summary_sha256"]}
-    assert len(record["summary_sha256"]) == 64 and facts["compression"] == record
+    record = dict(sfx.cqp_compression(29))
+    assert facts["compression"] == record
     sealed = _seal(tmp_path, built.store, built.crop_run, facts)["sealed"][0]
     task = json.loads(Path(sealed["task"]).read_text())
     assert json.loads(task["values"]["crop_source_compression"]) == record

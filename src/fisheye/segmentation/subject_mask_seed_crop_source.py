@@ -17,8 +17,10 @@ together from ``crop_consumer.crop_run_pixel_source``:
   (``unnamed_reason`` ``compression_...``): refused;
 - the crop run has no authoritative contract but declares
   ``roi_pixel_contract`` (or only ``roi_pixel_contract_name``): accepted under
-  the declared name, as before, with the compression as the reader returns it
-  (``not_recorded`` when the run records none);
+  the declared name, as before, when it records no compression
+  (``not_recorded``) or an admitted one; refused when it records a
+  compression that is not an admitted rule (``not_admitted``), because the
+  record would then say nothing about what the crops are;
 - no contract at all, or records that contradict each other: refused.
 
 A constant-QP crop run is not refused for being lossy. The compression record
@@ -41,12 +43,12 @@ from ..shared.zarr.training_crop_materialization import (
 SEED_CROP_SOURCE_ATTR = "seed_crop_source"
 SEED_CROP_SOURCE_SCHEMA = "palette.subject_mask_seed_crop_source.v1"
 # The reader's fields that do not depend on where a file lives or on which
-# attribute recorded them. ``summary_sha256`` is added only when the reader
-# gives one.
+# attribute recorded them. The crop summary's sha256 is left out: the reader
+# gives it only when the run carries ``source_crop_compression``, so adding
+# that (consistent) record to an older run would change a sealed value.
 COMPRESSION_RECORD_FIELDS = (
     "status", "kind", "rule", "codec", "profile_name", "tuning", "qp", "resolved_gop_length",
 )
-COMPRESSION_RECORD_SUMMARY_FIELD = "summary_sha256"
 PIXEL_CONTRACT_SOURCE_AUTHORITATIVE = "authoritative"
 PIXEL_CONTRACT_SOURCE_DECLARED = "declared_roi_pixel_contract"
 PIXEL_CONTRACT_SOURCE_DECLARED_NAME = "declared_roi_pixel_contract_name"
@@ -62,11 +64,7 @@ class SeedCropSourceRefused(ValueError):
 def compression_record(compression: Mapping[str, Any]) -> dict[str, Any]:
     """The stable fields of ``crop_run_source_compression``'s result."""
 
-    record = {key: compression.get(key) for key in COMPRESSION_RECORD_FIELDS}
-    summary = compression.get(COMPRESSION_RECORD_SUMMARY_FIELD)
-    if summary is not None:
-        record[COMPRESSION_RECORD_SUMMARY_FIELD] = summary
-    return record
+    return {key: compression.get(key) for key in COMPRESSION_RECORD_FIELDS}
 
 
 def compression_record_json(record: Mapping[str, Any]) -> str:
@@ -82,12 +80,11 @@ def parse_compression_record_json(text: str) -> dict[str, Any]:
         record = json.loads(text)
     except (TypeError, ValueError) as exc:
         raise SeedCropSourceRefused(f"crop source compression is not JSON: {exc}") from exc
-    allowed = {*COMPRESSION_RECORD_FIELDS, COMPRESSION_RECORD_SUMMARY_FIELD}
-    if (not isinstance(record, dict) or not set(COMPRESSION_RECORD_FIELDS) <= set(record)
-            or not set(record) <= allowed or compression_record_json(record) != text):
+    if (not isinstance(record, dict) or set(record) != set(COMPRESSION_RECORD_FIELDS)
+            or compression_record_json(record) != text):
         raise SeedCropSourceRefused(
-            "crop source compression must be the canonical JSON of a record with the fields "
-            f"{list(COMPRESSION_RECORD_FIELDS)} (and optionally {COMPRESSION_RECORD_SUMMARY_FIELD!r})"
+            "crop source compression must be the canonical JSON of a record with exactly the fields "
+            f"{list(COMPRESSION_RECORD_FIELDS)}"
         )
     return record
 
@@ -101,7 +98,7 @@ def compression_note(record: Mapping[str, Any]) -> str:
         crops = f"store crops are constant QP {record.get('qp')} ({record.get('rule')})"
     elif record.get("status") == "not_recorded":
         crops = "the store's crop run records no compression for its crops"
-    else:
+    else:  # not reachable through seed_crop_source, which refuses it
         crops = (f"the store's crop run records a compression that is not an admitted rule "
                  f"(status {record.get('status')}, kind {record.get('kind')})")
     return f"{crops}; the model registration records no compression for its training crops"
@@ -130,10 +127,19 @@ def seed_crop_source(crop_group: Any, *, run_id: str) -> dict[str, Any]:
         detail = f": {compression['refusal']}" if compression.get("refusal") else ""
         raise SeedCropSourceRefused(
             f"{label}: the crop run's pixel contract is withheld ({reason}): the compression of "
-            f"its source crops has status {compression['status']!r}{detail}. A contract name "
-            "without an admitted compression record beside it is not sealed"
+            f"its source crops has status {compression['status']!r}{detail}. A mask seed is not made "
+            "from a contract name without an admitted compression record beside it. What to do: "
+            "have the crop run's compression recorded (`source_crop_compression`, from the "
+            "recording's crop recorder summary, by the training crop materialization owner), or "
+            "build a new crop run with the current writer"
         )
     attrs = crop_group.attrs
+    if contract is None and compression["status"] == "not_admitted":
+        detail = f": {compression['refusal']}" if compression.get("refusal") else ""
+        raise SeedCropSourceRefused(
+            f"{label}: the crop run records a compression that is not an admitted rule{detail}. "
+            "A mask seed is not made from crops whose recorded compression cannot be read"
+        )
     if contract is None:
         contract = normalize_pixel_contract(attrs.get("roi_pixel_contract"))
         origin = PIXEL_CONTRACT_SOURCE_DECLARED

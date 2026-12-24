@@ -44,4 +44,5 @@ else. Design: `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generi
   `docs/design/2026-12-24-seed-crop-compression/README.md`). A task sealed
   before these two keys existed does not load under this definition: its
   finished steps stay done (sentinels), `plan` lists it as skipped, and a new
-  store is sealed into a new campaign.
+  store is sealed into a new campaign. An unfinished step of such a task
+  cannot be finished by the chain under this definition.

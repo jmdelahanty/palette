@@ -455,8 +455,7 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   (the name), `pixel_contract_source` (`authoritative`,
   `declared_roi_pixel_contract` or `declared_roi_pixel_contract_name`),
   `crop_source_compression` (`status`, `kind`, `rule`, `codec`,
-  `profile_name`, `tuning`, `qp`, `resolved_gop_length`, and `summary_sha256`
-  when the crop run records one; from
+  `profile_name`, `tuning`, `qp`, `resolved_gop_length`; from
   `crop_consumer.crop_run_pixel_source`), `model_trained_on_compression`
   (`not_recorded_by_model_registration`: a model registration records crop
   sizes and contract names, no compression), `compression_note` (empty for
