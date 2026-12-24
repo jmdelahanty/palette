@@ -10,6 +10,11 @@ from typing import Any, Mapping
 import numpy as np
 import zarr
 
+from fisheye.shared.detect_review_box_binding import (
+    BoxBindingError,
+    check_box_binding,
+    read_box_binding,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.training_crop_materialization import (
     BoundTrainingCropMaterialization,
@@ -303,7 +308,8 @@ def validate_selector_ineligible_candidate_receipt(
 
     The receipt holds the frame decisions' digest and the row and frame
     counts. It does not hold box coordinates, so this check does not show
-    that a box is as it was when the run was approved.
+    that a box is as it was when the run was approved; that is
+    ``require_bound_boxes_if_bound``.
     """
 
     refined_parent = root["refined_detect_runs"]
@@ -387,6 +393,40 @@ def validate_selector_ineligible_candidate_receipt(
                     "Selector-ineligible review receipt conflicts with a parent selector."
                 )
     return supervision
+
+
+def require_bound_boxes_if_bound(
+    refined_run: Any,
+    *,
+    run_name: str,
+    review_status: Mapping[str, Any],
+    frame_indices: np.ndarray,
+    bbox_norm_coords: np.ndarray,
+) -> str | None:
+    """Hold the run's boxes against its box binding, when it carries one.
+
+    A run accepted since ``accept_detect_review`` records a box binding, or
+    bound later on crop-run evidence, carries
+    ``fisheye.shared.detect_review_box_binding``. Its boxes must then be the
+    bound boxes and the binding must be of the current review status. A run
+    without a binding passes, as every run accepted before bindings existed
+    must: for such a run this check shows nothing about its boxes. Returns
+    how the binding was made, or ``None`` when there is none.
+    """
+
+    try:
+        binding = read_box_binding(refined_run)
+        if binding is None:
+            return None
+        return check_box_binding(
+            binding,
+            run_name=run_name,
+            status=review_status,
+            frame_indices=frame_indices,
+            bbox_norm_coords=bbox_norm_coords,
+        )
+    except BoxBindingError as exc:
+        raise TrainingDatasetCompositionError(str(exc)) from exc
 
 
 def validate_training_detection_review_base(
@@ -522,6 +562,13 @@ def validate_training_detection_review_base(
             instance_count=int(refined_frames.shape[0]),
             detect_run_id=detect_id,
         )
+    require_bound_boxes_if_bound(
+        refined_parent[refined_id],
+        run_name=refined_id,
+        review_status=review_status,
+        frame_indices=refined_frames,
+        bbox_norm_coords=refined_boxes,
+    )
     return TrainingDetectionReviewBase(
         archive_path=path,
         frame_count=frame_count,
@@ -741,6 +788,7 @@ __all__ = [
     "build_training_dataset_composition",
     "SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE",
     "read_reviewed_box_table",
+    "require_bound_boxes_if_bound",
     "validate_selector_ineligible_candidate_receipt",
     "validate_training_detection_review_base",
     "validate_training_crop_source_join",

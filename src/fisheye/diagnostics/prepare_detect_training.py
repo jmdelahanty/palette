@@ -908,7 +908,8 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
             "the store's selectors choose. Only a reviewed training candidate can be "
             "named: a complete, selector-ineligible run of a training store, approved "
             "for training with accept_detect_review --selector-ineligible-candidate, "
-            "whose acceptance receipt still matches the store. A run the selectors may "
+            "whose acceptance receipt still matches the store and whose boxes are the "
+            "ones bound to that approval. A run the selectors may "
             "choose is refused; it goes through the default route. A store without the "
             "run is refused unless --skip-stores-without-refined-run is given."
         ),

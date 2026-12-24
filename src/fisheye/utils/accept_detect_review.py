@@ -12,6 +12,7 @@ import numpy as np
 import zarr
 
 from fisheye.registry.db import Registry, RegistryPaths
+from fisheye.shared.detect_review_box_binding import write_box_binding_at_acceptance
 from fisheye.shared.detect_review_basis import (
     REVIEW_BASES,
     REVIEW_BASIS_EVIDENCE_KEY,
@@ -634,6 +635,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 }
                 payload["authoritative_approval"] = authoritative_approval
             refined_run.attrs["detect_review_status"] = payload
+            # Beside the status, never inside it: which boxes this approval is of.
+            write_box_binding_at_acceptance(refined_run, refined_run_name)
             recovered_base = RECOVERED_BASE_PUBLICATION_ATTR in root.attrs
             if args.selector_ineligible_candidate and not recovered_base:
                 # A recovered store keeps the status its recovery published

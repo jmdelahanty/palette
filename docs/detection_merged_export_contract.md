@@ -165,12 +165,17 @@ Required keys:
   review it was admitted on, the digests of its review status, acceptance
   receipt, frame decisions and boxes, `boxes_bound_to_approval`, and the rule
   that placed the boxes when a tool did). `boxes_bound_to_approval` is
-  `compared_with_boxes_at_acceptance` for a run accepted on a review basis and
-  `not_bound_no_box_digest_at_acceptance` for a run accepted after a review
-  session, whose acceptance holds no box digest: for such a source the record
-  does not show that the boxes are the ones that were approved. Added without
-  a contract version bump; a manifest without the record gives an export
-  without the key, unchanged in every other respect.
+  `compared_with_boxes_at_acceptance` when the boxes equal the digest the
+  acceptance recorded (in the status of a review-basis run, or in the run's
+  `detect_review_box_binding` made at acceptance), and
+  `compared_with_boxes_bound_from_crop_run_evidence` when they equal a
+  binding added later on the proof of a crop run cut from that review; the
+  record's `box_binding` then cites the crop run. A session-reviewed run with
+  no binding is not exported. The box digest covers the instance
+  `frame_indices` and `bbox_norm_coords` (as `<i8` and `<f4`, in row order);
+  reviewed-negative frames are covered by the frame-decision digest. Added
+  without a contract version bump; a manifest without the record gives an
+  export without the key, unchanged in every other respect.
 
 ## Box Space and Source Image Transforms (v5)
 
@@ -314,9 +319,11 @@ Behavior:
   exported as before. The per-dataset copy mode (no `--merge`) refuses a
   manifest that carries a record: only the merged export checks and records
   it.
-- What the admission does not show: for a run accepted after a review
-  session, that its boxes are as they were when it was approved (see
-  `boxes_bound_to_approval` above).
+- What the admission shows about the boxes is what `boxes_bound_to_approval`
+  says, and no more: a binding added on crop-run evidence shows the boxes are
+  the ones the crops were cut from, not that no box changed between the
+  approval and the crop step; and no binding is signed (maintainer's decision
+  of 2026-12-24, "The box binding" in `docs/training_data_workflow.md`).
 
 ## Validation Checklist
 

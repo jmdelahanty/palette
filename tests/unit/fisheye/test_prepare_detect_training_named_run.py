@@ -22,11 +22,11 @@ from fisheye.shared.detect_review_basis import (
     REVIEW_BASIS_DERIVED_FROM_KEYPOINTS,
     REVIEW_BASIS_RECOVERED_HISTORICAL,
 )
+from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR
 from fisheye.shared.training_export_source_digest import SOURCE_RUN_DIGESTS_KEY
 from fisheye.shared.zarr.detect_frame_decisions import DETECT_FRAME_DECISION_FAMILY
 from fisheye.shared.zarr.detect_training_box_source import (
     BOXES_COMPARED_WITH_ACCEPTANCE,
-    BOXES_NOT_BOUND,
     BOX_SOURCES_KEY,
     BOX_SOURCE_KEY,
     BOX_SOURCE_SELECTION_KEY,
@@ -115,7 +115,8 @@ def _session_reviewed_recovered_store(tmp_path: Path, monkeypatch, capsys) -> Pa
     """A recovered store whose anchor run was accepted after a review session.
 
     No review basis is recorded, so nothing compares its boxes with what a
-    tool wrote: only the box-table checks and the receipt stand behind it.
+    tool wrote. What ties its boxes to its approval is the box binding the
+    acceptance wrote.
     """
 
     store = _recovered_store(tmp_path, capsys, accept_anchor=False)
@@ -211,6 +212,7 @@ def test_a_selector_ineligible_approved_run_is_named_exported_and_recorded(
         # A review-basis run: its boxes are the ones acceptance recorded.
         assert record["boxes"] == status["review_basis_evidence"]["boxes_at_acceptance"]
         assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+        assert record["box_binding"]["bound_by"] == "acceptance"
         rule = record["box_rule"]
         assert (rule["record"], rule["anchor"]) == ("source_keypoint_anchor", "swim_bladder")
         assert rule["size_rule"] == anchor_seed.SIZE_RULE
@@ -285,8 +287,9 @@ def test_a_run_reviewed_on_a_sampled_training_base_is_admitted_by_the_crop_gates
 
     record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
     assert record["review"]["method"] == "manual" and "review_basis" not in record["review"]
-    # Accepted after a review session: the acceptance holds no box digest.
-    assert record["boxes_bound_to_approval"] == BOXES_NOT_BOUND
+    # Accepted after a review session: the acceptance bound the boxes.
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+    assert record["box_binding"]["bound_by"] == "acceptance"
     assert record["source_detect_run"] == chain_fixtures.DETECT_RUN
     assert "box_rule" not in record
     merged = _export(tmp_path, manifest_path)
@@ -495,6 +498,16 @@ def _move_a_box(root: zarr.Group) -> None:
     boxes[0] = row
 
 
+def _accepted_before_bindings(change):
+    """The same change on a run as it was accepted before box bindings existed."""
+
+    def _change(root: zarr.Group) -> None:
+        del root[f"refined_detect_runs/{ANCHOR_RUN}"].attrs[BOX_BINDING_ATTR]
+        change(root)
+
+    return _change
+
+
 def _mark_running(root: zarr.Group) -> None:
     root[f"refined_detect_runs/{ANCHOR_RUN}"].attrs["palette_run_completion_status"] = "running"
 
@@ -511,8 +524,14 @@ def _mark_running(root: zarr.Group) -> None:
         (_receipt_flag_not_boolean, "must be boolean"),
         (_store_made_selectable, "must remain ineligible"),
         (_store_purpose_analysis, "zarr_purpose is 'analysis'"),
-        (_move_a_box, "not the boxes its tool placed"),
-        (_boxes_at_acceptance_rewritten, "not the boxes recorded when it was accepted"),
+        (_move_a_box, "boxes are not the boxes bound to its approval: 1 of 4 rows differ"),
+        (_boxes_at_acceptance_rewritten, "box binding was made for another review"),
+        # A review-basis run accepted before bindings: the status evidence still binds it.
+        (_accepted_before_bindings(_move_a_box), "not the boxes its tool placed"),
+        (
+            _accepted_before_bindings(_boxes_at_acceptance_rewritten),
+            "not the boxes recorded when it was accepted",
+        ),
         (_mark_running, "is not marked complete"),
     ],
 )
@@ -576,12 +595,13 @@ def test_a_box_table_that_is_not_a_reviewed_table_is_refused_on_a_recovered_stor
     tmp_path: Path, monkeypatch, capsys, change, reason: str
 ) -> None:
     # Accepted after a review session, so no review basis compares the boxes
-    # with what a tool wrote: the table checks are what refuses these.
+    # with what a tool wrote. The table checks come before the box binding
+    # and are what refuses these.
     store = _session_reviewed_recovered_store(tmp_path, monkeypatch, capsys)
     manifest_path = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="before")
     record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
     assert "review_basis" not in record["review"]
-    assert record["boxes_bound_to_approval"] == BOXES_NOT_BOUND
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
 
     change(_open(store, "r+"))
 
@@ -592,30 +612,52 @@ def test_a_box_table_that_is_not_a_reviewed_table_is_refused_on_a_recovered_stor
     _refused_at_export(tmp_path, manifest_path, reason)
 
 
-def test_a_session_reviewed_runs_approval_is_not_bound_to_its_box_coordinates(
+def test_a_box_moved_after_a_session_approval_is_refused(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """What admission does not show, stated as a test until acceptance records a box digest.
+    """The gap the first version of this route had, closed by the box binding.
 
     A valid box moved after approval leaves the frame decisions and the
-    counts as they were, so the acceptance still matches the store and the
-    run is admitted. The record says the approval is not bound to the boxes.
+    counts as they were, so the receipt still matches the store. The box
+    binding written at acceptance does not.
     """
 
     store = _session_reviewed_recovered_store(tmp_path, monkeypatch, capsys)
     before = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="before")
+    record = json.loads(before.read_text())["datasets"][0][BOX_SOURCE_KEY]
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+
     _move_a_box(_open(store, "r+"))
 
-    after = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="after")
+    with pytest.raises(ValueError, match="boxes are not the boxes bound to its approval: 1 of 4 rows differ"):
+        _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="after")
+    assert not (tmp_path / "after").exists()
+    _refused_at_export(tmp_path, before, "1 of 4 rows differ")
 
-    old, new = (
-        json.loads(path.read_text())["datasets"][0][BOX_SOURCE_KEY] for path in (before, after)
-    )
-    assert new["boxes_bound_to_approval"] == BOXES_NOT_BOUND
-    assert new["review_status_sha256"] == old["review_status_sha256"]
-    assert new["boxes"] != old["boxes"]
-    # A change made between the manifest and the export is still caught.
-    _refused_at_export(tmp_path, before, r"differs in \['boxes'\]")
+
+def test_a_session_approval_without_a_box_binding_is_refused(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # The state of every run accepted after a review session before
+    # acceptance recorded the boxes: nothing says which boxes were approved.
+    store = _session_reviewed_recovered_store(tmp_path, monkeypatch, capsys)
+    del _open(store, "r+")[f"refined_detect_runs/{ANCHOR_RUN}"].attrs[BOX_BINDING_ATTR]
+
+    with pytest.raises(ValueError, match="carries no box binding") as refused:
+        _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
+
+    message = str(refused.value)
+    assert "Accept it again with accept_detect_review" in message
+    assert "bind_detect_review_boxes_from_crop_run" in message
+    assert not (tmp_path / "set").exists()
+
+    # Accepted again, the run is bound and admitted.
+    code, out = recovered._accept(store, ANCHOR_RUN, basis=None, method="manual", capsys=capsys)
+    assert code == 0, out
+    capsys.readouterr()
+    manifest_path = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
+    record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
 
 
 # --------------------------------------------------------------------------
@@ -754,7 +796,7 @@ def test_a_review_changed_after_the_manifest_was_made_is_refused_at_export(
     _refused_at_export(tmp_path, manifest_path, "is not approved for training")
     # The review is approved again by someone else: still approved, not the same review.
     _edit_status(store, ANCHOR_RUN, state="approved", reviewer="someone_else")
-    _refused_at_export(tmp_path, manifest_path, r"differs in \['review', 'review_status_sha256'\]")
+    _refused_at_export(tmp_path, manifest_path, "box binding was made for another review")
 
 
 def test_frame_decisions_or_boxes_changed_after_the_manifest_are_refused_at_export(
@@ -768,7 +810,7 @@ def test_frame_decisions_or_boxes_changed_after_the_manifest_are_refused_at_expo
     }
 
     _move_a_box(_open(edited, "r+"))
-    _refused_at_export(tmp_path, manifests[edited], "not the boxes its tool placed")
+    _refused_at_export(tmp_path, manifests[edited], "1 of 4 rows differ")
     _drop_decision_run(_open(undecided, "r+"))
     _refused_at_export(tmp_path, manifests[undecided], "receipt is stale or malformed")
 

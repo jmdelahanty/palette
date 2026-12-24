@@ -479,11 +479,17 @@ def test_crops_stop_being_valid_when_the_review_is_reopened(
         )
     assert not (store / "crop_runs" / "crop_nov_v2").exists()
 
-    # Approved again with different boxes accepted: a new review, so new evidence.
-    # The crops cut for the earlier approval are not valid for it.
+    # Approved again by writing the status, without accept_detect_review: the
+    # run's box binding still names the first approval, so the gate does not
+    # take the new status for an approval of these boxes.
     status["state"] = "approved"
     status["notes"] = "second approval"
     root["refined_detect_runs"][REFINED_RUN].attrs["detect_review_status"] = status
+    with pytest.raises(probes.ProbeNotSatisfied, match="box binding was made for another review"):
+        probes.detection_review_approved(values)
+    # Accepted again with the command: a new review, so new evidence.
+    # The crops cut for the earlier approval are not valid for it.
+    _review_and_accept(store, monkeypatch)
     second_gate = probes.detection_review_approved(values)
     assert second_gate != gate
     with pytest.raises(probes.ProbeNotSatisfied):

@@ -34,29 +34,45 @@ A named run is admitted only if
   checks (``read_reviewed_box_table``) are applied, except the rule that a
   whole box lies on the frame, which the reviewed boxes of a recovered store
   do not all meet;
-- its boxes are the boxes that were approved, as far as the acceptance
-  recorded them (next section).
+- its boxes are the boxes bound to that approval (next section).
 
 What "approved" covers
 ----------------------
 
 The acceptance receipt binds the frame decisions and the row and frame
 counts. It does not hold the box coordinates. What ties the coordinates to
-the approval depends on how the run was accepted, and
-``_boxes_bound_to_approval`` is the one place that checks it:
+the approval is one of three things, ``_boxes_bound_to_approval`` is the one
+place that checks them, and the record's ``boxes_bound_to_approval`` says
+which:
 
 - A run accepted on a review basis (``recovered_historical_review``,
   ``derived_from_reviewed_keypoints``): acceptance compared the boxes with
-  what the run's tool wrote and recorded their digest
+  what the run's tool wrote and recorded their digest in the status
   (``review_basis_evidence.boxes_at_acceptance``). Admission makes the
   comparison again and requires the recorded digest to equal the boxes now.
-  A changed, added, removed or reordered row is refused.
-- A run accepted after a review session: acceptance records no box digest,
-  and saving a box does not reset the review. So the approval is **not bound
-  to the box coordinates**: a box changed after approval, with the frame
-  decisions and the counts unchanged, is admitted. The record says so
-  (``boxes_bound_to_approval``). The record's own ``boxes`` digest still
-  shows a change made between the manifest and the export.
+  ``compared_with_boxes_at_acceptance``.
+- A run that carries a box binding made at acceptance
+  (``fisheye.shared.detect_review_box_binding``, written by
+  ``accept_detect_review`` beside the status): the binding must be of the
+  review status on the run now, and its digest must equal the boxes now.
+  ``compared_with_boxes_at_acceptance``.
+- A run accepted before bindings existed, whose binding was added by
+  ``bind_detect_review_boxes_from_crop_run`` on the proof of a crop run cut
+  from that review: checked the same way.
+  ``compared_with_boxes_bound_from_crop_run_evidence``. This shows the boxes
+  are the ones the crops were cut from; it cannot show that no box changed
+  between the approval and the crop step.
+
+A run accepted after a review session with no binding is refused: its
+approval does not say which boxes it is of. The digest covers the instance
+frame indices and box coordinates only; a frame reviewed as negative is
+covered by the receipt's frame-decision digest. No binding is signed: a box
+changed together with a recomputed binding is not detected.
+
+Decision: maintainer, 2026-12-24 ("record a fingerprint of the boxes at
+approval, backfill existing sets only where the crop version proves the
+boxes, and put a set back to 'needs review' when a box is edited." "I
+agree").
 
 The result is a record: the run, the review it was admitted on, the digests
 of its review status and acceptance receipt, its frame decisions, a digest of
@@ -84,6 +100,12 @@ from fisheye.shared.detect_review_basis import (
     SOURCE_RECOVERED_BOXES_ATTR,
     review_basis_evidence,
     written_boxes_record,
+)
+from fisheye.shared.detect_review_box_binding import (
+    BOUND_BY_ACCEPTANCE,
+    BoxBindingError,
+    check_box_binding,
+    read_box_binding,
 )
 from fisheye.shared.refined_detect_curation import has_curated_refined_detect_surface
 from fisheye.shared.zarr.detection_frame_supervision import (
@@ -115,7 +137,7 @@ SELECTION_NAMED_REFINED_RUN = "named_refined_run"
 
 # ``boxes_bound_to_approval`` of a record (module docstring, "What approved covers").
 BOXES_COMPARED_WITH_ACCEPTANCE = "compared_with_boxes_at_acceptance"
-BOXES_NOT_BOUND = "not_bound_no_box_digest_at_acceptance"
+BOXES_COMPARED_WITH_CROP_RUN_EVIDENCE = "compared_with_boxes_bound_from_crop_run_evidence"
 
 REFINED_FAMILY = "refined_detect_runs"
 _REVIEW_FIELDS = (
@@ -270,36 +292,69 @@ def _candidate_frame_plan(
 
 
 def _boxes_bound_to_approval(
-    root: Any, run: Any, status: Mapping[str, Any], boxes_now: Mapping[str, Any]
-) -> str:
+    root: Any,
+    run: Any,
+    name: str,
+    status: Mapping[str, Any],
+    *,
+    frame_indices: np.ndarray,
+    bbox_norm_coords: np.ndarray,
+) -> tuple[str, Mapping[str, Any] | None]:
     """Compare the run's boxes with what was approved; say how they are bound.
 
     The one place where box coordinates are held against the approval.
-    ``boxes_now`` is ``written_boxes_record`` of the run's rows as stored.
+    Returns the record's ``boxes_bound_to_approval`` and the run's box
+    binding, if it carries one. Three cases:
+
+    - the run was accepted on a review basis: its boxes must be the ones its
+      tool wrote and the ones acceptance recorded in the status;
+    - the run carries a box binding (``fisheye.shared.detect_review_box_binding``)
+      made at acceptance or added later on crop-run evidence: the binding
+      must be of the current review status and its boxes the run's boxes;
+    - neither: refused. An approval made after a review session, before
+      acceptance recorded a box digest, does not say which boxes it is of.
     """
 
+    binding = read_box_binding(run)
+    bound_by = None
+    if binding is not None:
+        bound_by = check_box_binding(
+            binding,
+            run_name=name,
+            status=status,
+            frame_indices=frame_indices,
+            bbox_norm_coords=bbox_norm_coords,
+        )
     basis = status.get(REVIEW_BASIS_KEY)
-    if basis is None:
-        # Accepted after a review session. That acceptance records the frame
-        # decisions and the counts, not the boxes, so nothing shows whether a
-        # box was changed after approval. When acceptance records a box
-        # digest, compare it with ``boxes_now`` here.
-        return BOXES_NOT_BOUND
-    if status.get("method") != REVIEW_BASIS_METHOD.get(str(basis)):
+    if basis is not None:
+        if status.get("method") != REVIEW_BASIS_METHOD.get(str(basis)):
+            raise NamedRefinedRunError(
+                f"review basis {basis!r} is not recorded with method {status.get('method')!r}."
+            )
+        # The boxes are still the ones the run's tool wrote ...
+        review_basis_evidence(run, str(basis), root=root)
+        # ... and the ones acceptance recorded.
+        evidence = status.get(REVIEW_BASIS_EVIDENCE_KEY)
+        recorded = evidence.get("boxes_at_acceptance") if isinstance(evidence, Mapping) else None
+        if not isinstance(recorded, Mapping) or dict(recorded) != written_boxes_record(
+            frame_indices, bbox_norm_coords
+        ):
+            raise NamedRefinedRunError(
+                "its boxes are not the boxes recorded when it was accepted "
+                f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance)."
+            )
+        return BOXES_COMPARED_WITH_ACCEPTANCE, binding
+    if binding is None:
         raise NamedRefinedRunError(
-            f"review basis {basis!r} is not recorded with method {status.get('method')!r}."
+            "it was accepted after a review session and carries no box binding "
+            "(detect_review_box_binding), so its approval does not say which boxes it "
+            "is of. Accept it again with accept_detect_review, which records the "
+            "boxes; or, if a crop run of the store was cut from this review, add the "
+            "binding with fisheye.utils.bind_detect_review_boxes_from_crop_run."
         )
-    # The boxes are still the ones the run's tool wrote ...
-    review_basis_evidence(run, str(basis), root=root)
-    # ... and the ones acceptance recorded.
-    evidence = status.get(REVIEW_BASIS_EVIDENCE_KEY)
-    recorded = evidence.get("boxes_at_acceptance") if isinstance(evidence, Mapping) else None
-    if not isinstance(recorded, Mapping) or dict(recorded) != dict(boxes_now):
-        raise NamedRefinedRunError(
-            "its boxes are not the boxes recorded when it was accepted "
-            f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance)."
-        )
-    return BOXES_COMPARED_WITH_ACCEPTANCE
+    if bound_by == BOUND_BY_ACCEPTANCE:
+        return BOXES_COMPARED_WITH_ACCEPTANCE, binding
+    return BOXES_COMPARED_WITH_CROP_RUN_EVIDENCE, binding
 
 
 def admit_named_refined_detect_run(
@@ -313,10 +368,9 @@ def admit_named_refined_detect_run(
     run twice gives equal records.
 
     Admission shows that the run is a reviewed training candidate whose
-    acceptance still matches the store. Whether that acceptance is bound to
-    the box coordinates is a separate fact, recorded as
-    ``boxes_bound_to_approval``; for a run accepted after a review session it
-    is not (module docstring, "What approved covers").
+    acceptance still matches the store, and that its boxes are the boxes
+    bound to that acceptance. How they are bound is recorded as
+    ``boxes_bound_to_approval`` (module docstring, "What approved covers").
     """
 
     name = _run_component(run_name)
@@ -369,14 +423,19 @@ def admit_named_refined_detect_run(
             f"{scope or None!r}); accept it with accept_detect_review "
             "--selector-ineligible-candidate."
         )
-    boxes_now = written_boxes_record(
-        np.asarray(instances["frame_indices"][:]), np.asarray(instances["bbox_norm_coords"][:])
-    )
+    frame_indices = np.asarray(instances["frame_indices"][:])
+    bbox_norm_coords = np.asarray(instances["bbox_norm_coords"][:])
     try:
         plan = _candidate_frame_plan(root, run, name, status, archive_path=Path(archive_path))
         if plan.source_decision_run_path is None or plan.source_decision_digest is None:
             raise NamedRefinedRunError("its frame-decision run is absent.")
-        boxes_bound = _boxes_bound_to_approval(root, run, status, boxes_now)
+        boxes_bound, binding = _boxes_bound_to_approval(
+            root, run, name, status,
+            frame_indices=frame_indices, bbox_norm_coords=bbox_norm_coords,
+        )
+    except BoxBindingError as exc:
+        # The message already names the run.
+        raise NamedRefinedRunError(str(exc)) from exc
     except (ValueError, KeyError) as exc:
         raise NamedRefinedRunError(f"{path}: its approval does not hold: {exc}") from exc
     receipt = status["selector_ineligible_candidate_receipt"]
@@ -401,9 +460,18 @@ def admit_named_refined_detect_run(
             "positive_frame_count": int(plan.positive_frame_count),
             "negative_frame_count": int(plan.negative_frame_count),
         },
-        "boxes": boxes_now,
+        "boxes": written_boxes_record(frame_indices, bbox_norm_coords),
         "boxes_bound_to_approval": boxes_bound,
     }
+    if binding is not None:
+        record["box_binding"] = {
+            "bound_by": binding["bound_by"],
+            "bound_at_utc": binding.get("bound_at_utc"),
+            "sha256": canonical_json_sha256(dict(binding)),
+        }
+        evidence = binding.get("evidence")
+        if isinstance(evidence, Mapping) and evidence.get("crop_run"):
+            record["box_binding"]["crop_run"] = evidence["crop_run"]
     source_detect_run = run.attrs.get("source_detect_run")
     if source_detect_run:
         record["source_detect_run"] = str(source_detect_run)
@@ -564,7 +632,7 @@ def training_export_box_sources(
 
 __all__ = [
     "BOXES_COMPARED_WITH_ACCEPTANCE",
-    "BOXES_NOT_BOUND",
+    "BOXES_COMPARED_WITH_CROP_RUN_EVIDENCE",
     "BOX_SOURCES_KEY",
     "BOX_SOURCES_SCHEMA_ID",
     "BOX_SOURCES_SCHEMA_VERSION",
