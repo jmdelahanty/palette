@@ -1552,6 +1552,67 @@ Notes:
 For a pose/keypoint-focused operator runbook (query -> prepare -> pipeline -> validate),
 see `docs/keypoint_training_workflow.md`.
 
+### Points without a position in a merged keypoint export
+
+A merged keypoint export says, for every point of every row, whether the
+point has a position. The array is inside the export Zarr, beside the
+coordinates: `keypoints_runs/<run>/keypoint_visibility`, uint8, shape
+(rows, points).
+
+- `2`: the point was placed. `keypoints_roi` holds its x and y.
+- `0`: the point has no position. `keypoints_roi` holds the placeholder 0 for
+  x and y, which is not a label.
+
+A point is 0 in two cases only:
+
+- every point of a box-only row (`keypoint_box_only` true);
+- a point a person marked not visible in the editor. In the source store that
+  point is NaN in `keypoints_roi` and `manual_not_visible` in the run's
+  `keypoint_origin`. The mark counts only when the run declares
+  `manual_not_visible` in `keypoint_origin_codes`. The export reads the origin
+  array from the run it reads the keypoints from.
+
+The box of a row with marked points (`bbox_norm_coords`) is computed from its
+placed points with the same formula as every other row: the envelope of the
+points plus half its span.
+
+The export still refuses a source, and names the source crop rows and the
+reason, when a selected row that keeps its keypoints has:
+
+- a point without a finite position that is not marked not visible. This
+  includes a NaN point in a run with no `keypoint_origin` array, and in a run
+  that does not declare the code;
+- a point marked not visible that still has coordinates;
+- points marked not visible and fewer than two placed points.
+
+Pose-crop sources (`materialized_pose_crop`, `recovered_pose_crop`) keep only
+rows with every point visible, as before. Their exports carry the array too,
+with 2 everywhere, so a reader does not need to know which path made an
+export.
+
+Versions. The array arrived on 2026-12-24 with storage version 4 of
+`palette.merged_keypoint_training` (the immutable publication) and version 2
+of `palette.legacy_merged_keypoint_training_storage`
+(`training_export.storage.schema_version`). An export that declares one of
+those versions must carry the array, and
+`validate_merged_keypoint_training_zarr` checks it: uint8, shape
+(rows, points), values 0 or 2, the placeholder under every 0, a finite
+position under every 2, 0 at every point of a box-only row, at least two
+placed points in any other row that has a 0, and 2 everywhere on pose-crop
+rows. An export made before that date declares version 3 or 1 and has no
+array. It is still valid and reads as "every point of a row with keypoints is
+placed", which is what it holds. No other array changed dtype, shape, layout
+or bytes, and `logical_dataset_hash` does not include the new array.
+
+Two tools that read the per-recording stores still refuse a row with a marked
+point: `materialize_pose_head_crops` refuses the archive, and
+`export_acquisition_crop_pose_training_zarr` rejects the row as non-finite.
+`census_keypoint_training_sources` counts marked points on their own
+(`rows.not_visible_points`, `rows.usable_with_not_visible_points`), so a
+marked point alone does not make a source unsafe to merge; it reports what
+the export would refuse as `not_visible_points_with_coordinates` and
+`not_visible_rows_with_fewer_than_two_placed_points`.
+
 ## What a Merged Export Records About Its Sources
 
 Label runs in a per-recording `<recording>_training.zarr` are edited in place
@@ -1687,7 +1748,7 @@ Labels, per source:
 
   | Source kind | At the exported rows | Whole |
   |---|---|---|
-  | `legacy_crop_keypoints` | the keypoint array that was exported (the raw run's, a manifest-named one, or the refined run's when the row gate chose it); the crop run's `bbox_norm_coords` and `detection_source`; the row-identity arrays used (`source_refined_row_ids`, `source_detect_row_index`: the label run's, else the crop run's); `frame_indices` and `source_acquisition_frame_index` when present | the array that decided the rows (`detection_success` or `pose_success`, or the refined run's `usable_keypoints`); the refined run's reason column (`reason_bytes`, else `reason`, else `detection_source`) when the `raw_success_plus_box_only` policy read it; `raw_video/original_frame_indices` when it supplied the acquisition frames; a row-identity array of the label run that was read and set aside for its length (its content decided the fallback to the crop run) |
+  | `legacy_crop_keypoints` | the keypoint array that was exported (the raw run's, a manifest-named one, or the refined run's when the row gate chose it); `keypoint_origin` of the same run when it has one (it says which points a person marked not visible); the crop run's `bbox_norm_coords` and `detection_source`; the row-identity arrays used (`source_refined_row_ids`, `source_detect_row_index`: the label run's, else the crop run's); `frame_indices` and `source_acquisition_frame_index` when present | the array that decided the rows (`detection_success` or `pose_success`, or the refined run's `usable_keypoints`); the refined run's reason column (`reason_bytes`, else `reason`, else `detection_source`) when the `raw_success_plus_box_only` policy read it; `raw_video/original_frame_indices` when it supplied the acquisition frames; a row-identity array of the label run that was read and set aside for its length (its content decided the fallback to the crop run) |
   | `materialized_pose_crop` | `keypoints_roi`, `bbox_img_xyxy`, `roi_coordinates_full`, `source_keypoint_row_ids`, `source_crop_row_ids`, `source_training_row_indices`, `source_frame_indices` (every row is exported) | `keypoint_visibility` |
   | `recovered_pose_crop` | `keypoints_roi`, `source_bbox_norm_coords`, `roi_origin_xy_in_pose_512`, `source_pose_local_row`, `source_detect_local_row`, `source_frame_idx`, `source_pose_merged_row`, `source_detect_merged_row` | `keypoint_visibility` (it chooses the fully visible rows) |
 
@@ -1704,7 +1765,9 @@ Labels, per source:
   place; `detection_success` when `pose_success` was used; the chosen refined
   run's `keypoints_roi` when the raw run's keypoints were exported for lack
   of it; `frame_indices`, `source_acquisition_frame_index` and
-  `raw_video/original_frame_indices`; the crop run's `detection_source`; and
+  `raw_video/original_frame_indices`; the crop run's `detection_source`;
+  `keypoint_origin` of the run the keypoints were read from, when it has
+  none (an origin array added later could mark points not visible); and
   each row-identity array a group does not hold. For the materialized kind,
   `raw_video/original_frame_indices`.
 - `attributes`, legacy kind: on the label run after the row gate,
@@ -1717,7 +1780,9 @@ Labels, per source:
   so the gate listed the refined runs and took the newest bound one; and,
   only where the manifest leaves the choice to the source, `keypoints_runs`
   `latest`, the label run's `source_crop_run` and the crop run's
-  `detection_source_type`.
+  `detection_source_type`. When the run the keypoints were read from has a
+  `keypoint_origin` array, its `keypoint_origin_codes`: a mark counts only
+  when the run declares `manual_not_visible` there.
 - `attributes`, materialized kinds: the run's `schema_id`, `schema_version`,
   `crop_storage_mode`, `stage_selector_eligible`, `roi_size`, `pose_schema`,
   `source_bindings`, `keypoint_skeleton`, `skeleton_id`; for a materialized

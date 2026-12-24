@@ -24,6 +24,12 @@ from fisheye.registry.db import RegistryPaths
 from fisheye.registry.keypoint_quality_skeleton import BY_SKELETON_VIEW
 from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.training_leakage_groups import resolve_training_leakage_group
+from fisheye.shared.zarr.merged_keypoint_visibility import (
+    MIN_PLACED_POINTS,
+    SOURCE_ORIGIN_ARRAY,
+    SOURCE_ORIGIN_CODES_ATTR,
+    not_visible_points_from_origin,
+)
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.utils.export_keypoint_training_zarr import _resolve_roi_pixel_contract
 
@@ -292,6 +298,63 @@ def _direct_int_array(
     return np.asarray(_open_array_direct(zarr_path, relative_path)[:], dtype=dtype)
 
 
+def _usable_point_census(
+    keypoints: np.ndarray,
+    marked: np.ndarray,
+    *,
+    roi_height: int,
+    roi_width: int,
+) -> tuple[dict[str, int], list[str]]:
+    """Row counts and problems of a source's usable rows, by what the merged export does with them.
+
+    ``keypoints`` (rows, points, 2) and ``marked`` (rows, points) are the
+    usable rows. A point a person marked not visible has no position by
+    design: the export gives it visibility 0, so it is counted on its own and
+    is neither a non-finite nor an out-of-bounds point. The export refuses a
+    source for a point without a position that carries no mark, a marked
+    point that also has coordinates, and a marked row with fewer than
+    ``MIN_PLACED_POINTS`` placed points; each is a problem here.
+    """
+
+    counts = {
+        "usable_finite": 0,
+        "usable_in_bounds": 0,
+        "usable_with_not_visible_points": 0,
+        "not_visible_points": 0,
+    }
+    problems: list[str] = []
+    if keypoints.shape[0] == 0:
+        return counts, problems
+    has_position = np.isfinite(keypoints).all(axis=2)
+    finite_rows = (has_position | marked).all(axis=1)
+    in_bounds = (
+        (keypoints[:, :, 0] >= 0)
+        & (keypoints[:, :, 0] < roi_width)
+        & (keypoints[:, :, 1] >= 0)
+        & (keypoints[:, :, 1] < roi_height)
+    )
+    in_bounds_rows = (in_bounds | (marked & ~has_position)).all(axis=1)
+    marked_rows = marked.any(axis=1)
+    counts.update(
+        {
+            "usable_finite": int(finite_rows.sum()),
+            "usable_in_bounds": int(in_bounds_rows.sum()),
+            "usable_with_not_visible_points": int(marked_rows.sum()),
+            "not_visible_points": int(marked.sum()),
+        }
+    )
+    if not bool(finite_rows.all()):
+        problems.append("usable_keypoints_nonfinite")
+    if not bool(in_bounds_rows.all()):
+        problems.append("usable_keypoints_out_of_roi_bounds")
+    if bool((marked & has_position).any()):
+        problems.append("not_visible_points_with_coordinates")
+    placed = (has_position & ~marked).sum(axis=1)
+    if bool((marked_rows & finite_rows & (placed < MIN_PLACED_POINTS)).any()):
+        problems.append("not_visible_rows_with_fewer_than_two_placed_points")
+    return counts, problems
+
+
 def _source_record(
     row: Mapping[str, Any],
     *,
@@ -508,27 +571,30 @@ def _source_record(
         )
 
     usable_keypoints = keypoints[usable]
-    finite_rows = (
-        np.isfinite(usable_keypoints).all(axis=(1, 2))
-        if usable_keypoints.size
-        else np.ones(0, dtype=np.bool_)
+    # Points a person marked not visible, read as the merged export reads them.
+    origin = (
+        np.asarray(_open_array_direct(zarr_path, f"{refined_path}/{SOURCE_ORIGIN_ARRAY}")[:])
+        if _node_array_exists(zarr_path, f"{refined_path}/{SOURCE_ORIGIN_ARRAY}")
+        else None
     )
-    roi_height = int(roi_shape[1])
-    roi_width = int(roi_shape[2])
-    in_bounds_rows = (
-        (
-            (usable_keypoints[:, :, 0] >= 0)
-            & (usable_keypoints[:, :, 0] < roi_width)
-            & (usable_keypoints[:, :, 1] >= 0)
-            & (usable_keypoints[:, :, 1] < roi_height)
-        ).all(axis=1)
-        if usable_keypoints.size
-        else np.ones(0, dtype=np.bool_)
+    try:
+        marked = not_visible_points_from_origin(
+            origin,
+            attrs.get(SOURCE_ORIGIN_CODES_ATTR),
+            rows=shape[0],
+            points=shape[1],
+            where=f"{zarr_path}:{refined_path}",
+        )
+    except ValueError:
+        problems.append("keypoint_origin_shape_mismatch")
+        marked = np.zeros((shape[0], shape[1]), dtype=np.bool_)
+    point_counts, point_problems = _usable_point_census(
+        usable_keypoints,
+        marked[usable],
+        roi_height=int(roi_shape[1]),
+        roi_width=int(roi_shape[2]),
     )
-    if not bool(finite_rows.all()):
-        problems.append("usable_keypoints_nonfinite")
-    if not bool(in_bounds_rows.all()):
-        problems.append("usable_keypoints_out_of_roi_bounds")
+    problems.extend(point_problems)
     if int(usable.sum()) != int(row["usable_keypoints"] or 0):
         problems.append("registry_usable_count_mismatch")
     if int(shape[0]) != int(row["total_keypoints"] or 0):
@@ -609,8 +675,7 @@ def _source_record(
                 "total": int(shape[0]),
                 "usable": int(usable.sum()),
                 "unusable": int(shape[0] - int(usable.sum())),
-                "usable_finite": int(finite_rows.sum()),
-                "usable_in_bounds": int(in_bounds_rows.sum()),
+                **point_counts,
             },
             "problems": sorted(set(problems)),
             "safe_for_pose_merge": not problems,

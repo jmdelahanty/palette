@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -276,3 +277,62 @@ def test_recovered_edits_are_reported_by_part(recovered) -> None:
     run["keypoint_visibility"][2, 0] = 0
     run["roi_images"][0, 0, 0] = 77
     assert _statuses(export) == ["images_changed"]
+
+
+# --- keypoint_visibility of the export ------------------------------------------------------
+
+
+def _export_run(export: Path) -> tuple[zarr.Group, str]:
+    root = _open(export)
+    return root, str(root["keypoints_runs"].attrs["latest"])
+
+
+@pytest.mark.parametrize("kind", ["materialized", "recovered"])
+def test_pose_crop_exports_place_every_point_and_keep_their_logical_hash(kind: str, request) -> None:
+    """Both pose-crop paths keep only rows with every point visible: the export says 2 everywhere.
+
+    The array is not part of ``logical_dataset_hash``: the recorded digest is
+    the digest of the export with the array taken away.
+    """
+
+    export = request.getfixturevalue(kind)[0]
+    root, run = _export_run(export)
+    visibility = np.asarray(root[f"keypoints_runs/{run}/keypoint_visibility"][:])
+    rows = int(root[f"keypoints_runs/{run}/keypoints_roi"].shape[0])
+    assert visibility.dtype == np.uint8 and np.array_equal(visibility, np.full((rows, 3), 2, dtype=np.uint8))
+    training_export = root.attrs["training_export"]
+    assert training_export["storage"]["schema_version"] == 4
+    assert training_export["materialized_pose_source_contract"]["source_keypoint_visibility"] == (
+        "all_2_verified_at_export")
+    mod.validate_merged_keypoint_training_zarr(export, expected_total_samples=rows)
+    # Nothing new was looked for in a pose-crop source.
+    for source in _record(export)["sources"]:
+        assert source["labels"]["absent"] == []
+        assert not [entry for entry in source["labels"]["arrays"] if entry["path"].endswith("keypoint_origin")]
+
+    recorded = training_export["logical_dataset_hash"]
+
+    def logical_hash() -> str:
+        return mod._logical_materialized_pose_dataset_sha256(
+            _open(export), run_name=run, manifest_sha256=str(training_export["manifest_sha256"]),
+            skeleton_id=str(training_export["skeleton_id"]), labels=list(training_export["keypoint_labels"]),
+            lineage_schema_version=int(recorded["schema_version"]),
+        )
+
+    assert logical_hash() == recorded["digest"]
+    shutil.rmtree(export / "keypoints_runs" / run / "keypoint_visibility")
+    assert logical_hash() == recorded["digest"]
+
+
+def test_a_pose_crop_row_with_a_point_without_a_position_fails_validation(materialized) -> None:
+    export, _paths = materialized
+    root, run = _export_run(export)
+    writable = _open(export, "r+")[f"keypoints_runs/{run}"]
+    values = np.asarray(writable["keypoint_visibility"][:])
+    values[0, 1] = 0
+    writable["keypoint_visibility"][:] = values
+    points = np.asarray(writable["keypoints_roi"][:])
+    points[0, 1] = 0.0
+    writable["keypoints_roi"][:] = points
+    with pytest.raises(ValueError, match="keypoint_visibility must be 2 for every point of a materialized pose-crop row"):
+        mod.validate_merged_keypoint_training_zarr(export, expected_total_samples=4)

@@ -612,6 +612,8 @@ def test_the_record_lists_what_was_absent_and_the_attributes_read(tmp_path: Path
     assert source["labels"]["absent"] == [
         f"{CROP}/detection_source",
         "keypoints_refined_runs",
+        # Looked for, to learn which points a person marked not visible.
+        f"{RAW}/keypoint_origin",
         f"{RAW}/source_acquisition_frame_index",
         f"{RAW}/source_detect_row_index",
         f"{RAW}/source_refined_row_ids",
@@ -890,6 +892,7 @@ def test_absent_paths_and_attributes_in_the_annotation_store_are_checked_there(t
     assert source["labels"]["absent"] == [
         f"{CROP}/detection_source",
         {"path": f"{EXTERNAL}/frame_indices", "store": "annotation"},
+        {"path": f"{EXTERNAL}/keypoint_origin", "store": "annotation"},
         {"path": f"{EXTERNAL}/source_acquisition_frame_index", "store": "annotation"},
         {"path": f"{EXTERNAL}/source_detect_row_index", "store": "annotation"},
         {"path": f"{EXTERNAL}/source_refined_row_ids", "store": "annotation"},

@@ -1,4 +1,16 @@
-"""Exact logical arrays and byte-planned storage for merged keypoint training v2."""
+"""Exact logical arrays and byte-planned storage for merged keypoint training.
+
+``SCHEMA_VERSION`` history:
+
+- 3: the immutable merged export (leakage-grouped splits, frame mapping v3).
+- 4 (2026-12-24): adds ``keypoints_runs/<run>/keypoint_visibility`` (uint8
+  (N, K); 2 = placed, 0 = no position, coordinates placeholder 0). No other
+  array changes dtype, shape, layout or bytes; ``keypoints_roi`` and
+  ``bbox_norm_coords`` differ from version 3 only on rows with a point marked
+  not visible, which version 3 refused to export. A version 3 export has no
+  such array and reads as "every point of a full row placed"
+  (``fisheye.shared.zarr.merged_keypoint_visibility``).
+"""
 
 from __future__ import annotations
 
@@ -31,7 +43,7 @@ from fisheye.shared.zarr.storage_profiles import (
 )
 
 SCHEMA_ID = "palette.merged_keypoint_training"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -206,6 +218,21 @@ def plan_merged_keypoint_training_arrays(
             (n_samples,),
             AccessPattern.WINDOWED,
             False,
+        ),
+        (
+            f"keypoints_runs/{run_name}/keypoint_visibility",
+            _contract(
+                "keypoints_runs.keypoint_visibility",
+                dtype=UINT8,
+                shape_template=("N", "K"),
+                axis_names=("sample", "keypoint"),
+                description=(
+                    "Per point: 2 placed, 0 no position (coordinates are placeholder 0)."
+                ),
+            ),
+            (n_samples, int(keypoint_shape[0])),
+            AccessPattern.WINDOWED,
+            0,
         ),
     ]
     for name, dtype, description in (

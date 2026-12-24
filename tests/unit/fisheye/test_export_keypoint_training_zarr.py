@@ -1054,7 +1054,8 @@ def test_immutable_v3_publication_is_consolidated_and_selector_ineligible(
     assert direct.attrs["training_artifact_mutability"] == "immutable"
     assert direct.attrs["stage_selector_eligible"] is False
     assert direct.attrs["registry_activation"] == "deferred"
-    assert direct.attrs["training_export"]["storage"]["schema_version"] == 3
+    # 4: the export carries keypoints_runs/<run>/keypoint_visibility.
+    assert direct.attrs["training_export"]["storage"]["schema_version"] == 4
     assert direct["splits"].attrs["strategy"] == "biological_acquisition_grouped_v1"
     assert "source_frame_idx" not in direct["source_index"]
     assert np.asarray(
