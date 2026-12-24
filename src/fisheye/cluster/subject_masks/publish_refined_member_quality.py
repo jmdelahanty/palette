@@ -397,6 +397,15 @@ def _within(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
+def _enclosing_zarr_store(path: Path) -> str | None:
+    """The outermost-first ``*.zarr`` among ``path`` and its parents, if any."""
+
+    inside_store = [
+        str(item) for item in (path, *path.parents) if item.suffix == ".zarr"
+    ]
+    return inside_store[0] if inside_store else None
+
+
 def _require_output(
     recording: Path, output_root: Path, output_run: str
 ) -> tuple[Path, Path]:
@@ -419,12 +428,10 @@ def _require_output(
             f"Output run {output_run!r} ends with a recording-store purpose suffix "
             f"{list(RESERVED_STORE_SUFFIXES)!r}; choose another name."
         )
-    inside_store = [
-        str(item) for item in (root, *root.parents) if item.suffix == ".zarr"
-    ]
-    if inside_store:
+    inside_store = _enclosing_zarr_store(root)
+    if inside_store is not None:
         raise _refuse(
-            f"The output root must not be inside a Zarr store: {inside_store[0]}"
+            f"The output root must not be inside a Zarr store: {inside_store}"
         )
     if root.exists() and not root.is_dir():
         raise _refuse(f"The output root is not a directory: {root}")
@@ -1042,6 +1049,14 @@ def apply_refined_member_quality(**kwargs: Any) -> dict[str, Any]:
 
     started = time.perf_counter()
     plan = plan_refined_member_quality(**kwargs)
+    return _apply_planned_quality(plan, started=started)
+
+
+def _apply_planned_quality(
+    plan: RefinedMemberQualityPlan, *, started: float
+) -> dict[str, Any]:
+    """``apply`` after its plan: publish inline, read back, summarize."""
+
     planned = time.perf_counter()
     member = zarr.open_group(
         str(plan.recording / plan.refined_run_path), mode="r", use_consolidated=False
@@ -1252,7 +1267,7 @@ def _import_paths(recording: Path, output_root: Path, output_run: str) -> _Impor
         )
     if not standalone.is_dir() or not (standalone / "zarr.json").is_file():
         raise _refuse(f"Standalone store is not a Zarr v3 store: {standalone}")
-    run_path = f"{QUALITY_FAMILY}/{output_run}"
+    run_path = _recording_run_path(output_run)
     local_run = standalone / QUALITY_FAMILY / output_run
     if not local_run.is_dir() or local_run.is_symlink():
         raise _refuse(f"Standalone run {local_run} does not exist.")
@@ -1267,27 +1282,40 @@ def _import_paths(recording: Path, output_root: Path, output_run: str) -> _Impor
         run_name=output_run,
         run_path=run_path,
         local_run=local_run,
-        target_run=recording / QUALITY_FAMILY / output_run,
+        target_run=_recording_target_run(recording, output_run),
     )
 
 
-def _target_presence(paths: _ImportPaths) -> list[str]:
-    """Where the target run name is already present (disk, direct or consolidated)."""
+def _recording_run_path(run_name: str) -> str:
+    return f"{QUALITY_FAMILY}/{run_name}"
 
+
+def _recording_target_run(recording: Path, run_name: str) -> Path:
+    return recording / QUALITY_FAMILY / run_name
+
+
+def _run_name_presence(recording: Path, run_name: str) -> list[str]:
+    """Where a quality run name is already present in the recording.
+
+    On disk, in direct metadata or in consolidated metadata.  Needs no
+    standalone store, so ``materialize`` can refuse a spent name before it
+    computes anything and can inspect the recording after a failure.
+    """
+
+    target_run = _recording_target_run(recording, run_name)
+    run_path = _recording_run_path(run_name)
     found: list[str] = []
-    if paths.target_run.exists() or paths.target_run.is_symlink():
-        found.append(f"directory {paths.target_run}")
+    if target_run.exists() or target_run.is_symlink():
+        found.append(f"directory {target_run}")
     for consolidated in (False, True):
         try:
-            root = open_zarr_root(
-                paths.recording, mode="r", use_consolidated=consolidated
-            )
+            root = open_zarr_root(recording, mode="r", use_consolidated=consolidated)
         except Exception:
             if consolidated:
                 continue  # no consolidated metadata generation yet
             raise
         try:
-            node = root.get(paths.run_path)
+            node = root.get(run_path)
         except Exception:
             node = None
         if node is not None:
@@ -1295,13 +1323,28 @@ def _target_presence(paths: _ImportPaths) -> list[str]:
     return found
 
 
-def _refuse_existing_target(paths: _ImportPaths) -> None:
-    present = _target_presence(paths)
+def _refuse_existing_run_name(recording: Path, run_name: str) -> None:
+    present = _run_name_presence(recording, run_name)
     if present:
         raise _refuse(
-            f"{paths.run_path} already exists in {paths.recording} "
+            f"{_recording_run_path(run_name)} already exists in {recording} "
             f"({', '.join(present)}); an import never replaces a run."
         )
+
+
+def _target_presence(paths: _ImportPaths) -> list[str]:
+    """Where the target run name is already present (disk, direct or consolidated)."""
+
+    return _run_name_presence(paths.recording, paths.run_name)
+
+
+def _refuse_existing_target(paths: _ImportPaths) -> None:
+    _refuse_existing_run_name(paths.recording, paths.run_name)
+
+
+def _require_copy_backend(copy_backend: object) -> None:
+    if copy_backend not in ("python", "rsync"):
+        raise _refuse(f"Unsupported copy backend {copy_backend!r}.")
 
 
 def _file_digests(root: Path) -> dict[str, str]:
@@ -1594,8 +1637,7 @@ def import_refined_member_quality(
         output_root=output_root,
     )
     _refuse_existing_target(paths)
-    if copy_backend not in ("python", "rsync"):
-        raise _refuse(f"Unsupported copy backend {copy_backend!r}.")
+    _require_copy_backend(copy_backend)
     created_family = (
         open_zarr_root(paths.recording, mode="r").get(QUALITY_FAMILY) is None
     )
