@@ -12,7 +12,8 @@ Refresh from the newest successful CI runs (needs an authenticated ``gh``)::
         --skip-missing --source-ref "$(git rev-parse HEAD)" \
         --recorded-at-utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-Report coverage of the current checkout (never fails; no network)::
+Report coverage of the current checkout (no network; low coverage never
+fails, a corrupt baseline does, as it does in the shards)::
 
     scripts/py scripts/ci_pytest_timings.py --report
 """
@@ -335,7 +336,12 @@ def report_coverage(
     repository_root: Path,
     baseline: Mapping[str, object],
 ) -> str:
-    """Describe how much of the checkout the baseline covers; never fails."""
+    """Describe how much of the checkout the baseline covers.
+
+    Low coverage is reported, never raised. ``--report`` still exits nonzero
+    on a baseline that ``load_duration_baseline`` rejects (unreadable JSON,
+    wrong schema, an invalid record), exactly as the test shards do.
+    """
 
     coverage = baseline_coverage(
         test_files, repository_root=repository_root, baseline=baseline
@@ -391,7 +397,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--report",
         action="store_true",
-        help="Print baseline coverage of this checkout and exit 0.",
+        help="Print baseline coverage of this checkout; fails only on a "
+        "corrupt baseline.",
     )
     return parser
 

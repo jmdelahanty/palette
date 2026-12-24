@@ -211,8 +211,9 @@ jobs:
         run: |
           python -m pytest --collect-only -q tests/
 
-      # Never fails. Warns when too many test files have no recorded runtime
-      # for shard balancing; scripts/ci_pytest_timings.py says how to refresh.
+      # Warns, without failing, when too many test files have no recorded
+      # runtime for shard balancing; scripts/ci_pytest_timings.py says how to
+      # refresh. Fails only on a corrupt baseline, as every test shard would.
       - name: Report pytest duration baseline coverage
         run: python scripts/ci_pytest_timings.py --report
 

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import scripts.ci_pytest_timings as timings
 from scripts.ci_pytest_junit_summary import summarize_junit_reports
 from scripts.ci_pytest_timings import (
     baseline_coverage,
@@ -285,6 +286,21 @@ def test_duration_baseline_can_skip_timed_files_absent_from_the_checkout(
         }""",
         encoding="utf-8",
     )
+    second_summary_path = tmp_path / "second-summary.json"
+    second_summary_path.write_text(
+        """{
+          "schema_id": "palette.ci_pytest_file_durations",
+          "schema_version": 1,
+          "files": {
+            "tests/unit/test_alpha.py": {
+              "duration_seconds": 4.0,
+              "testcase_count": 1
+            }
+          }
+        }""",
+        encoding="utf-8",
+    )
+    summaries = [summary_path, second_summary_path]
     arguments = {
         "repository_root": tmp_path,
         "source_ref": "local-test",
@@ -292,12 +308,111 @@ def test_duration_baseline_can_skip_timed_files_absent_from_the_checkout(
     }
 
     with pytest.raises(FileNotFoundError, match="test_only_in_a_pull_request"):
-        build_duration_baseline([summary_path], **arguments)
-    baseline = build_duration_baseline(
-        [summary_path], skip_missing=True, **arguments
-    )
+        build_duration_baseline(summaries, **arguments)
+    baseline = build_duration_baseline(summaries, skip_missing=True, **arguments)
     assert list(baseline["files"]) == ["tests/unit/test_alpha.py"]
-    assert baseline["generated_from"]["minimum_file_sample_count"] == 1
+    assert baseline["files"]["tests/unit/test_alpha.py"]["sample_count"] == 2
+    # The skipped file was timed once; only written files count.
+    assert baseline["generated_from"]["minimum_file_sample_count"] == 2
+
+
+def test_recorded_runtime_has_a_floor_of_fifty_milliseconds(tmp_path: Path) -> None:
+    test_file = tmp_path / "tests/unit/test_alpha.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_alpha():\n    assert True\n", encoding="utf-8")
+    arguments = {"repository_root": tmp_path}
+    for recorded, expected in ((0.0, 0.05), (0.049, 0.05), (0.051, 0.051)):
+        baseline = {
+            "files": {
+                "tests/unit/test_alpha.py": {
+                    "duration_seconds_p75": recorded,
+                    "source_sha256": runtime_source_sha256(test_file, **arguments),
+                }
+            }
+        }
+        assert (
+            measured_duration_seconds(test_file, baseline=baseline, **arguments)
+            == expected
+        )
+        assert (
+            recorded_duration_seconds(test_file, baseline=baseline, **arguments)
+            == expected
+        )
+
+
+def test_report_exits_zero_on_coverage_and_fails_only_on_a_corrupt_baseline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert timings.main(["--report"]) == 0
+    assert "test files" in capsys.readouterr().out
+
+    # No baseline at all is a coverage finding, not an error.
+    assert timings.main(["--report", "--output", str(tmp_path / "absent.json")]) == 0
+    assert "0 current, 0 stale" in capsys.readouterr().out
+
+    truncated = tmp_path / "truncated.json"
+    truncated.write_text('{"schema_id": "palette.ci_pytest_duration_baseline",')
+    with pytest.raises(ValueError):
+        timings.main(["--report", "--output", str(truncated)])
+    wrong_schema = tmp_path / "wrong-schema.json"
+    wrong_schema.write_text('{"schema_id": "other", "schema_version": 1, "files": {}}')
+    with pytest.raises(ValueError, match="Invalid pytest duration baseline schema"):
+        timings.main(["--report", "--output", str(wrong_schema)])
+
+
+def test_latest_successful_run_ids_asks_gh_for_successful_ci_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_gh(arguments: list[str]) -> str:
+        calls.append(list(arguments))
+        return '[{"databaseId": 22}, {"databaseId": 11}]'
+
+    monkeypatch.setattr(timings, "_gh", fake_gh)
+
+    assert timings.latest_successful_run_ids(2) == ["22", "11"]
+    (call,) = calls
+    assert call[:2] == ["run", "list"]
+    assert call[call.index("--workflow") + 1] == "ci.yml"
+    assert call[call.index("--status") + 1] == "success"
+    assert call[call.index("--limit") + 1] == "2"
+    with pytest.raises(ValueError, match="count must be positive"):
+        timings.latest_successful_run_ids(0)
+    assert len(calls) == 1
+
+
+def test_download_run_summaries_collects_each_run_and_refuses_empty_ones(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_gh(arguments: list[str]) -> str:
+        assert arguments[:2] == ["run", "download"]
+        assert arguments[arguments.index("--pattern") + 1] == "pytest-duration-shard-*"
+        run_id = arguments[2]
+        target = Path(arguments[arguments.index("--dir") + 1])
+        if run_id != "30":
+            for shard in (1, 0):
+                artifact = target / f"pytest-duration-shard-{shard}"
+                artifact.mkdir(parents=True)
+                (artifact / f"pytest-shard-{shard}.json").write_text("{}")
+                (artifact / f"pytest-shard-{shard}.xml").write_text("<x/>")
+        return ""
+
+    monkeypatch.setattr(timings, "_gh", fake_gh)
+
+    summaries = timings.download_run_summaries(["10", "20"], tmp_path)
+    assert [path.relative_to(tmp_path).as_posix() for path in summaries] == [
+        "10/pytest-duration-shard-0/pytest-shard-0.json",
+        "10/pytest-duration-shard-1/pytest-shard-1.json",
+        "20/pytest-duration-shard-0/pytest-shard-0.json",
+        "20/pytest-duration-shard-1/pytest-shard-1.json",
+    ]
+    with pytest.raises(FileNotFoundError, match="CI run 30 has no duration summaries"):
+        timings.download_run_summaries(["30"], tmp_path)
+    with pytest.raises(ValueError, match="Invalid CI run ID"):
+        timings.download_run_summaries(["../x"], tmp_path)
 
 
 def test_refine_collector_runtime_identity_includes_shared_case_source(
