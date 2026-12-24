@@ -56,6 +56,10 @@ from fisheye.shared.zarr.merged_keypoint_training_storage import (
     storage_plan_manifest,
     validate_merged_keypoint_training_storage,
 )
+from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
+from fisheye.shared.zarr.training_crop_materialization import (
+    SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
+)
 from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     consolidate_metadata_capture_expected_warnings,
@@ -269,6 +273,20 @@ def _resolve_roi_pixel_contract(
     )
     if contract_name is not None:
         return contract, contract_name
+
+    # A reviewed acquisition-hybrid training crop run written before its
+    # writer stamped roi_pixel_contract resolves from its own evidence, so it
+    # exports under the same name as a stamped run of the same provider.
+    # Runs of every other provider keep the resolution below unchanged.
+    if (
+        crop_group.attrs.get("training_materialization_provider")
+        == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
+    ):
+        authoritative = authoritative_crop_roi_pixel_contract(
+            crop_group, run_id=str(crop_group.basename)
+        )
+        if authoritative is not None:
+            return dict(authoritative), str(authoritative["name"])
 
     binding = crop_group.attrs.get("training_crop_materialization_binding")
     binding_payload = binding.get("payload") if isinstance(binding, Mapping) else None

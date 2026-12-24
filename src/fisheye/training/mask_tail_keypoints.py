@@ -96,6 +96,107 @@ MASK_HEAD_POINT_METHOD = "mask_pixel_centroid_plus_half_pixel_continuous_edge_v1
 PIXEL_CENTER_TO_CONTINUOUS_EDGE_PX = 0.5
 
 
+# Partial supervision (2026-12-23). A row's mask component can be unsupervised
+# (``target_valid_channels`` false: a seed row nobody drew). Its pixels, even
+# stray ones, are never read for a point, and the points that need it start
+# missing with this reason, as failed tails do.
+UNSUPERVISED_COMPONENT_REASON = "mask_component_unsupervised"
+
+
+def supervised_mask_pixels(masks, target_valid):
+    """``masks`` with every unsupervised row/channel zeroed; the input when all are supervised."""
+    valid = np.asarray(target_valid, dtype=bool)
+    if valid.all():
+        return masks
+    cleared = np.array(masks, copy=True)
+    cleared[~valid] = 0
+    return cleared
+
+
+def unsupervised_derivation_blocks(unsupervised_components, *, head_source):
+    """Which derivations an unsupervised set blocks: (head labels, tail, snout).
+
+    ``head_source`` ``"masks"``: a head point needs its own component; the
+    body frame needs all three, so the tail (also ``subject_body`` and
+    ``swim_bladder``) and the snout (also ``subject_body``) need them too.
+    Otherwise head points come from keypoints: the tail needs ``subject_body``
+    and ``swim_bladder``, the snout ``subject_body``; eye masks are not read.
+    """
+    missing = set(unsupervised_components)
+    body = "subject_body" in missing
+    if head_source == "masks":
+        heads = {label for label in HEAD_POINT_LABELS if label in missing}
+        frame = bool(heads)
+        return heads, frame or body or "swim_bladder" in missing, frame or body
+    return set(), body or "swim_bladder" in missing, body
+
+
+# A version derived from another version's editable mask run (a mask-Apply
+# successor, or --refined-mask-run) counts a row and component as supervised
+# where that version's snapshot did, or where a person applied an edit to it
+# in the editable run (``edit_applied``: the pixels differ from the snapshot).
+SUPERVISION_FROM_EDITS_RULE = (
+    "supervised_where_snapshot_target_valid_or_editable_run_edit_applied_v1"
+)
+
+
+def supervision_after_edits(
+    snapshot_valid, edit_applied, masks, labels, *, binding, row_identity,
+    snapshot_run, editable_run,
+):
+    """Effective ``target_valid_channels``, and the record of what edits supervised.
+
+    The record lists every row and component that the version's original
+    source left unsupervised (``partial_supervision`` in ``binding``, or the
+    snapshot's own false entries) and that is supervised now, saying whether
+    this step's ``edit_applied`` or an earlier version's snapshot made it so
+    and whether the channel has pixels (an erase-only edit supervises an
+    empty part: nothing is derived from it). ``None`` when there is nothing to
+    record.
+    """
+    snapshot_valid = np.asarray(snapshot_valid, dtype=bool)
+    edit_applied = np.asarray(edit_applied, dtype=bool)
+    if edit_applied.shape != snapshot_valid.shape:
+        raise ValueError("Editable run edit_applied does not match the snapshot's supervision")
+    valid = snapshot_valid | edit_applied
+    partial = binding.get("partial_supervision") if isinstance(binding, dict) else None
+    if isinstance(partial, dict):
+        baseline = sorted(
+            (int(row["mask_row"]), list(labels).index(component))
+            for row in partial.get("rows") or []
+            for component in row["unsupervised_components"]
+        )
+    else:
+        baseline = [tuple(int(v) for v in pair) for pair in np.argwhere(~snapshot_valid)]
+    rows = [
+        {
+            "mask_row": row,
+            **row_identity(row),
+            "component": str(labels[column]),
+            "by": (
+                "edit_applied_in_editable_run"
+                if edit_applied[row, column] and not snapshot_valid[row, column]
+                else "earlier_version_snapshot"
+            ),
+            "pixels_present": bool(np.asarray(masks[row, column]).any()),
+        }
+        for row, column in baseline
+        if valid[row, column]
+    ]
+    if not rows:
+        return valid, None
+    return valid, {
+        "rule": SUPERVISION_FROM_EDITS_RULE,
+        "snapshot_run": snapshot_run,
+        "editable_run": editable_run,
+        "rows": rows,
+    }
+
+
+def unsupervised_reason(unsupervised_components):
+    return UNSUPERVISED_COMPONENT_REASON + ":" + "+".join(unsupervised_components)
+
+
 def mask_centroid_head_points(masks, mask_labels) -> np.ndarray:
     """Head points (N, 3, 2) from each row's swim_bladder/eye_left/eye_right masks.
 

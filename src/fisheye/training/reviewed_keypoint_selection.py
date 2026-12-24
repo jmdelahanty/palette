@@ -39,6 +39,11 @@ from fisheye.shared.keypoint_review_state import (
     require_keypoint_review_state,
 )
 from fisheye.shared.type_conversions import normalize_attr as _decode_attr
+from fisheye.shared.zarr.training_crop_materialization import (
+    ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR,
+    PixelSourceCodeMapError,
+    declared_pixel_source_code_map,
+)
 from fisheye.training.mask_derivation_currency import (
     OutdatedMaskDerivationError,
     require_current_mask_derivation,
@@ -303,6 +308,15 @@ def build_reviewed_run_selection(
         raise ReviewedKeypointSelectionError(
             f"crop run '{crop_name}' has pixel_source_codes but no pixel_source_code_map."
         )
+    pixel_source_map_version: Optional[int] = None
+    if pixel_source_codes is not None:
+        # The map's version decides its labels (v1 or v2); an unknown version
+        # is refused.  Labels are passed on as declared: they say where a row's
+        # pixels came from, never its compression.
+        try:
+            pixel_source_map_version, _ = declared_pixel_source_code_map(crop.attrs)
+        except PixelSourceCodeMapError as exc:
+            raise ReviewedKeypointSelectionError(f"crop run '{crop_name}': {exc}") from exc
     roi_origin: Optional[np.ndarray] = None
     roi_origin_array: Optional[str] = None
     for name in _ROI_ORIGIN_ARRAYS:
@@ -467,6 +481,13 @@ def build_reviewed_run_selection(
         ),
         "pixel_source_code_map": (
             dict(pixel_source_names) if isinstance(pixel_source_names, Mapping) else None
+        ),
+        # Present only for a run that declares its map version (v2 onward), so
+        # a v1 run's record is unchanged.
+        **(
+            {ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR: pixel_source_map_version}
+            if ACQUISITION_HYBRID_PIXEL_SOURCE_CODE_MAP_VERSION_ATTR in crop.attrs
+            else {}
         ),
         "pixel_declarations": {
             "crop_run": _picked_attrs(crop.attrs, _CROP_PIXEL_ATTRS),
