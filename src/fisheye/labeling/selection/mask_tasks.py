@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .record import SELECTION_RECORD_SCHEMA_ID, validate_selection_record
 from .task_split import split_rows_into_parts, split_task
@@ -18,6 +18,8 @@ def mask_task_manifest(
     priority: int = 0,
     parts: int = 1,
     assignees: list[str] | None = None,
+    empty_seed_rows: Sequence[int] | None = None,
+    empty_seed_priority: int = 70,
 ) -> dict[str, Any]:
     """Return ``{"tasks": [...]}`` for ``labeling_work import-tasks``.
 
@@ -29,6 +31,13 @@ def mask_task_manifest(
     ``parts`` splits the selection into that many row-disjoint tasks, keeping
     each whole swim bout in one task. ``assignees`` gives each part its own
     labeler, so several labelers can share the one store.
+
+    ``empty_seed_rows`` are rows of the selection whose seed left this
+    component empty and that nobody has drawn (store row numbers). When any is
+    given, those rows become their own task, "Draw missing ...", at
+    ``empty_seed_priority``, and the other rows keep the ordinary task, so the
+    labeler meets the rows that need drawing first. The two tasks share no row
+    and together hold the whole selection. Not combined with ``parts``.
     """
 
     record = validate_selection_record(record)
@@ -42,7 +51,9 @@ def mask_task_manifest(
         )
     rows = [int(row["source_row"]) for row in record["rows"]]
     digest = str(record["selection_digest"])
-    recording_id = str(source["recording_id"])
+    # Tasks are filed under the name labeling uses for the recording; a record
+    # written before ``recording_name`` existed has only ``recording_id``.
+    recording_id = str(source.get("recording_name") or source["recording_id"])
     component = str(record["component"])
     scope: dict[str, Any] = {
         "zarr_path": str(source["path"]),
@@ -76,6 +87,36 @@ def mask_task_manifest(
     }
     if assignees is not None and parts != len(assignees):
         parts = len(assignees)
+    if empty_seed_rows is not None:
+        missing = sorted({int(row) for row in empty_seed_rows})
+        if parts != 1:
+            raise ValueError("The empty-seed split is not combined with a split into parts.")
+        unknown = [row for row in missing if row not in set(rows)]
+        if unknown:
+            raise ValueError(f"Empty-seed rows are not in the selection: {unknown[:10]}")
+        if missing:
+            rest = [row for row in rows if row not in set(missing)]
+            draw = dict(task)
+            draw["task_id"] = f"{task['task_id']}-missing"
+            draw["title"] = f"Draw missing {component} · {len(missing)} rows · {recording_id}"
+            draw["priority"] = int(empty_seed_priority)
+            draw["notes"] = (
+                f"The model left {component} empty on these rows. Draw it, or save without "
+                "drawing if the part cannot be seen; a row saved without drawing is not "
+                "used as a label."
+            )
+            draw["scope"] = {**scope, "target_roi_indices": missing}
+            tasks = [draw]
+            if rest:
+                other = dict(task)
+                other["task_id"] = f"{task['task_id']}-seeded"
+                other["title"] = f"{component} masks · {len(rest)} seeded rows · {recording_id}"
+                other["scope"] = {**scope, "target_roi_indices": rest}
+                tasks.append(other)
+            if assignees is not None:
+                for item in tasks:
+                    item["assignee_user"] = str(assignees[0])
+            return {"tasks": tasks}
     groups = [
         [rows[position] for position in group]
         for group in split_rows_into_parts(record["rows"], parts)

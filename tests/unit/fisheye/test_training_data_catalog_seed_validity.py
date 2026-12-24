@@ -79,7 +79,7 @@ def test_catalogue_records_which_rows_of_a_seeded_run_are_labels(tmp_path, chain
     n = _rows(chain_store)
 
     meta, rows = _catalogue(tmp_path, [chain_store, plain], "seeded")
-    assert meta["schema"] == "palette.training_data_catalog.v3"
+    assert meta["schema"] == "palette.training_data_catalog.v4"
     assert meta["resolvers"]["mask_seed_validity"].endswith("training_row_validity")
     seed, edit = rows[("rec0", SEED_PATH)], rows[("rec0", EDIT_PATH)]
     full = {name: n for name in SEED_LABELS}

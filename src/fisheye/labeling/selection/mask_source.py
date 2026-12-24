@@ -214,6 +214,17 @@ def open_mask_selection_source(
                 "_training.zarr"
             )
         ),
+        # The name labeling tasks use for this recording. A store built by the
+        # training_store chain carries an opaque ``recording_id`` (a source
+        # hash) next to the readable ``recording_name``; every other task on
+        # such a store is filed under the name.
+        "recording_name": str(
+            root.attrs.get("recording_name")
+            or root.attrs.get("recording_id")
+            or resolved.name.removesuffix("_analysis.zarr").removesuffix(
+                "_training.zarr"
+            )
+        ),
         "row_count": row_count,
         "frame_array": frame_name,
         "root_attrs_digest": canonical_json_sha256(dict(root.attrs)),
