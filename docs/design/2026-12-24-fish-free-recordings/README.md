@@ -106,7 +106,7 @@ The start declaration states a blank per camera, and a Palette recording is one 
 
 With arena groups, one camera records several dishes and each arena is its own recording. A stated blank for the camera then makes every arena of that camera fish-free. One empty dish beside three with fish cannot be stated today; that would need a per-arena entry in the declaration, which is a change in the agent-contracts repository. It is left out of the first version (open question 3).
 
-A session-wide statement, "every camera of this session was stated blank", is not stored. It can be derived from the session's recordings when a consumer needs it.
+A session-wide statement, "every camera of this session was stated blank", is not stored. It can be derived from the session's recordings when a consumer needs it. The training-data agent has said it does not: a training store is one recording, one camera.
 
 ### 5. The registry
 
@@ -165,7 +165,7 @@ Jeremy's standing rule is that fish-free gates and tests are never staged. This 
 
 Proposed for the first version: no new field says what a fish-free recording is for. Staging one is a choice made at the rig, recording by recording, as it is for every recording. A declared purpose (for example "detector negatives" against "gate test") would be a contract change and is left for later (open question 2).
 
-The six fish-free recordings on the rig are not part of this design. Jeremy said in Orange's session that they are not to be staged. Four of them carry a v1 declaration with no subject information, so Palette could not treat them as fish-free in any case.
+The six fish-free recordings on the rig are not part of this design. Jeremy said in Orange's session that they are not to be staged. Four of them (2026-12-19) carry a v1 declaration with no subject information, so under this design they can never be sources of negatives, whatever is decided about staging. Making them usable would need a rule for a statement made after the recording. That is a different fact from the one here, with a different author and time, and it is not mixed into `declared_absent`.
 
 ### 9. What Orange has to do
 
