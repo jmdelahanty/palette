@@ -76,7 +76,10 @@ from fisheye.shared.eye_geometry_source import (
     resolve_eye_geometry_source,
     resolve_subject_shape_assignment_keypoint_authority_pointer,
 )
-from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID
+from fisheye.shared.mask_geometry import (
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+)
 from fisheye.shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE,
@@ -277,8 +280,12 @@ EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS = frozenset(
 # Closed set of eye-geometry recipes whose ellipses v7 admits.  A recipe
 # parameter change is a new recipe digest (a new eye-geometry run identity and
 # therefore a new eye-angle source contract), never a new method version.
+# v2 differs from v1 only in the ruler of the stored ellipse centre (+0.5 px);
+# v7 reads only the axes, angle and success of an ellipse (eye_angle_kernel
+# ``_process_chunk_with_body_frame``), never its centre, so both are admitted
+# and give identical angles.
 EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS = frozenset(
-    {DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID}
+    {DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID, DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID}
 )
 # v7 refuses an eye-geometry run whose crop pixels were not verified against
 # the digest mask inference recorded (``pixels_unverified_candidate``) unless
