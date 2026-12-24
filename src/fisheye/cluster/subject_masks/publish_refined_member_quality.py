@@ -64,13 +64,27 @@ Verbs:
     standalone run, ``import --apply`` and ``validate`` in the recording,
     stopping at the first failure; ``--admission-receipt`` refuses unless a
     fresh plan equals every bound field.  A refusal or failure reports
-    ``failed_step`` and ``recording_state``, found by inspecting the
-    recording: ``unchanged`` (the name is absent), ``run_name_spent`` (the
-    name is present but not a valid run, e.g. the import's failed tombstone;
-    retry under a new name) or ``run_published`` (present and valid; a later
-    step failed).  The staging store is never deleted, on success or
-    failure: it is the evidence of what was computed (a node-local staging
-    root disappears with the job).
+    ``failed_step``, ``recording_state`` and ``run_name_in_recording``,
+    found by inspecting the recording after the failure, plus
+    ``staging_store_exists``.  The states, and what a caller should do:
+
+    - ``unchanged``: the name is absent from disk, direct and consolidated
+      metadata (or there is no recording / no valid run name); the same
+      name may be retried.
+    - ``run_name_already_present``: the name was present before this
+      invocation started and it published nothing; use a new name.
+    - ``run_name_spent``: the name is present and is not a valid run (e.g.
+      the import's failed tombstone); use a new name.
+    - ``run_published``: the run is present and valid in the recording and a
+      later step failed; the run is there, do not recompute.
+    - ``unknown``: the recording could not be read to check; inspect by
+      hand.
+
+    The staging destination is created exclusively, so when
+    ``staging_store_exists`` is true the same name cannot be reused under
+    that staging root either.  The staging store is never deleted, on
+    success or failure: it is the evidence of what was computed (a
+    node-local staging root disappears with the job).
 
 Every run records its producing code and environment as the run group's
 ``run_provenance`` attribute (``palette.run_provenance.v1``: commit, dirty
@@ -1859,9 +1873,18 @@ MATERIALIZE_STEPS = (
     "validate_in_recording",
 )
 RECORDING_STATE_UNCHANGED = "unchanged"
+RECORDING_STATE_RUN_NAME_ALREADY_PRESENT = "run_name_already_present"
 RECORDING_STATE_RUN_NAME_SPENT = "run_name_spent"
 RECORDING_STATE_RUN_PUBLISHED = "run_published"
 RECORDING_STATE_UNKNOWN = "unknown"
+# Whether the run name is present anywhere in the recording, per state.
+_RUN_NAME_IN_RECORDING = {
+    RECORDING_STATE_UNCHANGED: False,
+    RECORDING_STATE_RUN_NAME_ALREADY_PRESENT: True,
+    RECORDING_STATE_RUN_NAME_SPENT: True,
+    RECORDING_STATE_RUN_PUBLISHED: True,
+    RECORDING_STATE_UNKNOWN: None,
+}
 _ADMISSION_RECEIPT_ENVELOPE_FIELDS = frozenset(
     {"schema_id", "schema_version", "payload", "payload_digest"}
 )
@@ -1890,8 +1913,19 @@ class RefinedMemberQualityMaterializeFailure(Exception):
 
     ``cause`` is the original refusal or error; ``failed_step`` is one of
     :data:`MATERIALIZE_STEPS`; ``recording_state`` is what an inspection of
-    the recording found after the failure (see
-    :func:`materialize_refined_member_quality`).
+    the recording found after the failure
+    (:func:`inspect_materialize_recording_state`), and what a caller should
+    do:
+
+    - ``unchanged``: the same name may be retried;
+    - ``run_name_already_present``: use a new name;
+    - ``run_name_spent``: use a new name;
+    - ``run_published``: the run is there, do not recompute;
+    - ``unknown``: inspect by hand.
+
+    ``run_name_in_recording`` is derived from that state (true, false, or
+    ``None`` for ``unknown``); ``staging_store_exists`` says whether
+    ``<staging-root>/<output-run>.zarr`` exists after the failure.
     """
 
     def __init__(
@@ -1902,6 +1936,7 @@ class RefinedMemberQualityMaterializeFailure(Exception):
         recording_state: str,
         recording_state_evidence: Sequence[str],
         staging_store: Path | None,
+        staging_store_exists: bool = False,
     ) -> None:
         super().__init__(str(cause))
         self.cause = cause
@@ -1909,6 +1944,11 @@ class RefinedMemberQualityMaterializeFailure(Exception):
         self.recording_state = recording_state
         self.recording_state_evidence = list(recording_state_evidence)
         self.staging_store = staging_store
+        self.staging_store_exists = bool(staging_store_exists)
+
+    @property
+    def run_name_in_recording(self) -> bool | None:
+        return _RUN_NAME_IN_RECORDING[self.recording_state]
 
     @property
     def refused(self) -> bool:
@@ -1925,9 +1965,11 @@ class RefinedMemberQualityMaterializeFailure(Exception):
             "failed_step": self.failed_step,
             "recording_state": self.recording_state,
             "recording_state_evidence": self.recording_state_evidence,
+            "run_name_in_recording": self.run_name_in_recording,
             "staging_store": (
                 None if self.staging_store is None else str(self.staging_store)
             ),
+            "staging_store_exists": self.staging_store_exists,
         }
 
 
@@ -2110,6 +2152,16 @@ def _name_presence_or_none(analysis_zarr: Path, output_run: object) -> list[str]
         return None
 
 
+def _staging_destination(staging_root: Path, output_run: object) -> Path | None:
+    """``<staging-root>/<output-run>.zarr`` as ``plan`` resolves it, if nameable."""
+
+    try:
+        name = require_explicit_run_name(output_run, role="Output run")
+        return Path(staging_root).expanduser().resolve() / f"{name}.zarr"
+    except Exception:  # noqa: BLE001 - no valid name, no store
+        return None
+
+
 def inspect_materialize_recording_state(
     *,
     analysis_zarr: Path,
@@ -2121,14 +2173,21 @@ def inspect_materialize_recording_state(
 ) -> tuple[str, list[str]]:
     """What the recording holds under the output run name, by inspection.
 
-    ``unchanged``: the name is absent from disk, direct and consolidated
-    metadata (or it was already present before this invocation, which then
-    refused before writing; or there is no recording store / no valid run
-    name to publish under).  ``run_published``: present and the full
-    in-recording validation passes in both metadata views.
-    ``run_name_spent``: present and not a valid published run (the atomic
-    publisher's failed tombstone, or anything else at the name).
-    ``unknown``: the presence check itself could not read the recording.
+    - ``unchanged``: the name is absent from disk, direct and consolidated
+      metadata, or there is no recording store / no valid run name to
+      publish under.  The same name may be retried.
+    - ``run_name_already_present``: the name was present before this
+      invocation started (``present_before``) and is present now; this
+      invocation refused before writing.  Use a new name.
+    - ``run_name_spent``: present, not present before (or not checkable
+      then), and not a valid published run (the atomic publisher's failed
+      tombstone, or anything else at the name).  Use a new name.
+    - ``run_published``: present, not present before, and the full
+      in-recording validation passes in both metadata views.  The run is
+      there; do not recompute.
+    - ``unknown``: the presence check itself could not read the recording.
+      Inspect by hand.
+
     The second value lists where the name was found.
     """
 
@@ -2144,7 +2203,7 @@ def inspect_materialize_recording_state(
     if not present:
         return RECORDING_STATE_UNCHANGED, []
     if present_before:
-        return RECORDING_STATE_UNCHANGED, present
+        return RECORDING_STATE_RUN_NAME_ALREADY_PRESENT, present
     try:
         refined_name = require_explicit_run_name(refined_run, role="Refined run")
         _run, source_manifest, _dimensions, _components = _open_refined_member(
@@ -2298,12 +2357,18 @@ def materialize_refined_member_quality(
             quality_recipe_version=quality_recipe_version,
             present_before=present_before,
         )
+        if staging_store is None:
+            staging_store = _staging_destination(staging_root, output_run)
         raise RefinedMemberQualityMaterializeFailure(
             exc,
             failed_step=step,
             recording_state=state,
             recording_state_evidence=evidence,
             staging_store=staging_store,
+            staging_store_exists=(
+                staging_store is not None
+                and (staging_store.exists() or staging_store.is_symlink())
+            ),
         ) from exc
     durations["total"] = time.perf_counter() - started
     publication = imported["publication"]
@@ -2456,8 +2521,12 @@ def build_parser() -> argparse.ArgumentParser:
         "receipt). With --apply: compute and seal the standalone run in "
         "<staging-root>/<output-run>.zarr, validate it, import it into the "
         "recording and validate it there, stopping at the first failure. The "
-        "staging store is never deleted. A failure reports failed_step and "
-        "recording_state (unchanged, run_name_spent or run_published)."
+        "staging store is never deleted. A failure reports failed_step, "
+        "recording_state, run_name_in_recording and staging_store_exists. "
+        "recording_state: unchanged (the same name may be retried), "
+        "run_name_already_present (use a new name), run_name_spent (use a new "
+        "name), run_published (the run is there, do not recompute) or unknown "
+        "(inspect by hand)."
     )
     materializer = commands.add_parser(
         "materialize", help=materialize_help, description=materialize_help
@@ -2637,6 +2706,11 @@ __all__ = [
     "MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID",
     "MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION",
     "MATERIALIZE_STEPS",
+    "RECORDING_STATE_RUN_NAME_ALREADY_PRESENT",
+    "RECORDING_STATE_RUN_NAME_SPENT",
+    "RECORDING_STATE_RUN_PUBLISHED",
+    "RECORDING_STATE_UNCHANGED",
+    "RECORDING_STATE_UNKNOWN",
     "RefinedMemberQualityMaterializeFailure",
     "RefinedMemberQualityPlan",
     "RefinedMemberQualityRefusal",

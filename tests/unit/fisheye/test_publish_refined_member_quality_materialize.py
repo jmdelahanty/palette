@@ -423,14 +423,53 @@ def _valid_in_both_views(case: dict[str, Any], run: str = RUN) -> None:
         )
 
 
+FAILURE_REPORT_KEYS = [
+    "command",
+    "error",
+    "failed_step",
+    "recording_state",
+    "recording_state_evidence",
+    "run_name_in_recording",
+    "schema_id",
+    "schema_version",
+    "staging_store",
+    "staging_store_exists",
+    "status",
+]
+# What the consumer reads: is the run name present anywhere in the recording?
+NAME_IN_RECORDING = {
+    "unchanged": False,
+    "run_name_already_present": True,
+    "run_name_spent": True,
+    "run_published": True,
+    "unknown": None,
+}
+
+
 def _assert_failure(
-    err: dict[str, Any] | None, *, status: str, step: str, state: str
+    err: dict[str, Any] | None,
+    *,
+    status: str,
+    step: str,
+    state: str,
+    staging_exists: bool,
 ) -> dict[str, Any]:
     assert err is not None
+    assert sorted(err) == FAILURE_REPORT_KEYS
     assert err["schema_id"] == driver.REPORT_SCHEMA_ID
     assert (err["command"], err["status"]) == ("materialize", status)
     assert err["failed_step"] == step
     assert err["recording_state"] == state
+    assert err["run_name_in_recording"] is NAME_IN_RECORDING[state]
+    assert err["staging_store_exists"] is staging_exists
+    if staging_exists:
+        assert Path(err["staging_store"]).is_dir()
+    elif err["staging_store"] is not None:
+        assert not Path(err["staging_store"]).exists()
+    if state in ("unchanged",):
+        assert err["recording_state_evidence"] == []
+    elif state != "unknown":
+        assert err["recording_state_evidence"]
     assert isinstance(err["error"], str) and err["error"]
     return err
 
@@ -675,7 +714,13 @@ def test_happy_path_on_an_activated_bundle_recording(
     # Re-running the same job refuses the spent name before computing.
     code, _out, err = _run(_materialize_argv(case, "--apply"), capsys)
     assert code == 2
-    _assert_failure(err, status="refused", step="plan", state="unchanged")
+    _assert_failure(
+        err,
+        status="refused",
+        step="plan",
+        state="run_name_already_present",
+        staging_exists=True,
+    )
 
 
 # --- refusals -------------------------------------------------------------------
@@ -706,9 +751,15 @@ def test_run_name_already_in_the_recording_is_refused_read_only_and_apply(
     for extra in ((), ("--apply",)):
         code, out, err = _run(_materialize_argv(plain, *extra), capsys)
         assert code == 2 and out is None
-        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        refused = _assert_failure(
+            err,
+            status="refused",
+            step="plan",
+            state="run_name_already_present",
+            staging_exists=False,
+        )
         assert "already exists" in refused["error"] and expected in refused["error"]
-        assert refused["recording_state_evidence"]
+        assert any(expected in item for item in refused["recording_state_evidence"])
     assert _tree(recording) == before
     assert not plain["staging"].exists()
 
@@ -743,7 +794,13 @@ def test_plan_refusals_report_unchanged(
     for extra in ((), ("--apply",)):
         code, out, err = _run(_materialize_argv(case, *extra, **argv_kwargs), capsys)
         assert code == 2 and out is None
-        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        refused = _assert_failure(
+            err,
+            status="refused",
+            step="plan",
+            state="unchanged",
+            staging_exists=case_name == "staging_exists",
+        )
         assert expected in refused["error"]
     assert _tree(plain["recording"]) == recording_before
     assert _tree(plain["staging"]) == staging_before
@@ -781,7 +838,9 @@ def test_failure_in_compute(
     )
     code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
     assert code == 1 and out is None
-    failed = _assert_failure(err, status="failed", step="compute", state="unchanged")
+    failed = _assert_failure(
+        err, status="failed", step="compute", state="unchanged", staging_exists=True
+    )
     assert "forced gate failure" in failed["error"]
     assert failed["recording_state_evidence"] == []
     assert _tree(plain["recording"]) == before
@@ -807,7 +866,11 @@ def test_failure_in_standalone_validation(
     code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
     assert code == 1 and out is None
     failed = _assert_failure(
-        err, status="failed", step="validate_standalone", state="unchanged"
+        err,
+        status="failed",
+        step="validate_standalone",
+        state="unchanged",
+        staging_exists=True,
     )
     assert "injected standalone validation failure" in failed["error"]
     assert _tree(plain["recording"]) == before
@@ -837,7 +900,9 @@ def test_failure_in_import_before_the_rename(
     monkeypatch.setattr(publisher, "_copy_tree", corrupting_copy)
     code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
     assert code == 1 and out is None
-    failed = _assert_failure(err, status="failed", step="import", state="unchanged")
+    failed = _assert_failure(
+        err, status="failed", step="import", state="unchanged", staging_exists=True
+    )
     assert "content digest differs" in failed["error"]
     # Identical bytes, no hidden sibling, no family group left behind.
     assert _tree(plain["recording"]) == before
@@ -874,7 +939,11 @@ def test_failure_in_import_after_the_rename(
     code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
     assert code == 1 and out is None
     failed = _assert_failure(
-        err, status="failed", step="import", state="run_name_spent"
+        err,
+        status="failed",
+        step="import",
+        state="run_name_spent",
+        staging_exists=True,
     )
     assert "injected visibility failure" in failed["error"]
     assert any("directory" in item for item in failed["recording_state_evidence"])
@@ -908,7 +977,11 @@ def test_failure_in_in_recording_validation(
     code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
     assert code == 1 and out is None
     failed = _assert_failure(
-        err, status="failed", step="validate_in_recording", state="run_published"
+        err,
+        status="failed",
+        step="validate_in_recording",
+        state="run_published",
+        staging_exists=True,
     )
     assert "injected in-recording read failure" in failed["error"]
     monkeypatch.undo()
@@ -966,7 +1039,9 @@ def test_receipt_written_then_applied(
         _materialize_argv(plain, "--write-admission-receipt", str(receipt)), capsys
     )
     assert code == 2
-    refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+    refused = _assert_failure(
+        err, status="refused", step="plan", state="unchanged", staging_exists=False
+    )
     assert "Refusing to replace admission receipt" in refused["error"]
     assert receipt.read_bytes() == receipt_bytes
 
@@ -1009,7 +1084,9 @@ def _apply_refused_with(
         capsys,
     )
     assert code == 2 and out is None
-    refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+    refused = _assert_failure(
+        err, status="refused", step="plan", state="unchanged", staging_exists=False
+    )
     assert _tree(case["recording"]) == before
     assert not (case["staging"] / f"{argv_kwargs.get('output_run', RUN)}.zarr").exists()
     return refused
@@ -1080,7 +1157,9 @@ def test_receipt_flag_misuse_is_refused(
     ):
         code, out, err = _run(argv, capsys)
         assert code == 2 and out is None
-        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        refused = _assert_failure(
+            err, status="refused", step="plan", state="unchanged", staging_exists=False
+        )
         assert message in refused["error"]
     assert not receipt.exists()
     assert not plain["staging"].exists()
@@ -1098,7 +1177,9 @@ def test_receipt_inside_the_recording_or_a_zarr_store_is_refused(
             _materialize_argv(plain, "--write-admission-receipt", str(path)), capsys
         )
         assert code == 2 and out is None
-        refused = _assert_failure(err, status="refused", step="plan", state="unchanged")
+        refused = _assert_failure(
+            err, status="refused", step="plan", state="unchanged", staging_exists=False
+        )
         assert message in refused["error"]
         assert not path.exists()
         code, out, err = _run(
@@ -1132,3 +1213,65 @@ def test_materialize_cli_options(plain: dict[str, Any]) -> None:
         parser.parse_args([*full, "--output-root", "/x"])
     with pytest.raises(SystemExit):
         parser.parse_args([*full, "--copy-backend", "cp"])
+
+
+# --- state from the post-failure inspection alone ------------------------------
+
+
+def test_unreadable_pre_check_leaves_the_state_to_the_post_failure_inspection(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``present_before`` is None: the pre-check (the first presence call)
+    could not read the recording; every later presence check works."""
+
+    real = driver._run_name_presence  # noqa: SLF001
+    calls: list[int] = []
+
+    def first_call_unreadable(recording: Path, run_name: str) -> list[str]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("injected unreadable recording (pre-check)")
+        return real(recording, run_name)
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("injected visibility failure")
+
+    monkeypatch.setattr(driver, "_run_name_presence", first_call_unreadable)
+    monkeypatch.setattr(driver, "validate_direct_consolidated_subtree", broken)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    # Not "already present": nothing was known before, so the tombstone this
+    # invocation left is classified by inspection as a spent name.
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="import",
+        state="run_name_spent",
+        staging_exists=True,
+    )
+    assert "injected visibility failure" in failed["error"]
+    assert len(calls) > 1
+
+
+def test_unreadable_recording_reports_unknown(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreadable(recording: Path, run_name: str) -> list[str]:
+        raise OSError("injected unreadable recording")
+
+    before = _tree(plain["recording"])
+    monkeypatch.setattr(driver, "_run_name_presence", unreadable)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err, status="failed", step="plan", state="unknown", staging_exists=False
+    )
+    assert failed["run_name_in_recording"] is None
+    assert failed["recording_state_evidence"] == [
+        "presence check failed: injected unreadable recording"
+    ]
+    assert _tree(plain["recording"]) == before
