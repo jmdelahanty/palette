@@ -173,6 +173,23 @@ def test_reader_pose_and_mask_sets(tmp_path):
     assert sample["valid_channels"].tolist() == [True, False]
 
 
+def test_reader_gives_each_pose_point_its_visibility(tmp_path):
+    reader = _reader()
+    # A set exported before the array existed: every point of a row with
+    # keypoints is placed; a box-only row has none.
+    make_pose_set(tmp_path / "old_merged.zarr")
+    old = reader.TrainingSet(str(tmp_path / "old_merged.zarr"))
+    assert old.labels(0)["keypoint_visibility"].tolist() == [2, 2, 2]
+    assert old.labels(1)["keypoint_visibility"].tolist() == [0, 0, 0]
+
+    make_pose_set(tmp_path / "new_merged.zarr")
+    root = zarr.open_group(str(tmp_path / "new_merged.zarr"), mode="r+", use_consolidated=False)
+    _arr(root["keypoints_runs/m"], "keypoint_visibility", np.array([[2, 0, 2], [0, 0, 0]], dtype=np.uint8))
+    new = reader.TrainingSet(str(tmp_path / "new_merged.zarr"))
+    assert new.labels(0)["keypoint_visibility"].tolist() == [2, 0, 2]
+    assert new.labels(1)["keypoint_visibility"].tolist() == [0, 0, 0]
+
+
 def test_reader_flags_unnamed_keypoint_columns(tmp_path):
     make_pose_set(tmp_path / "p_merged.zarr", columns=5)
     pose = _reader().TrainingSet(str(tmp_path / "p_merged.zarr"))

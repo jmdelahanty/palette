@@ -33,6 +33,10 @@ from fisheye.shared.pose_network_geometry_measurement import (
     sha256_array_bytes,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+from fisheye.shared.zarr.merged_keypoint_visibility import (
+    VISIBILITY_NO_POSITION,
+    read_keypoint_visibility,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -194,6 +198,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows = [int(r) for r in np.sort(rng.choice(val, size=count, replace=False))]
     images = [np.asarray(rois[r], dtype=np.uint8) for r in rows]
     labels = [np.asarray(keypoints[r], dtype=np.float64)[:, :2] for r in rows]
+    # A point with no position stores the placeholder 0; as NaN it is not
+    # measured against. An export without keypoint_visibility is unchanged.
+    visibility = read_keypoint_visibility(
+        group[keypoints_path.rpartition("/")[0]],
+        rows=int(keypoints.shape[0]),
+        points=int(keypoints.shape[1]),
+        where=f"{zarr_path}: {keypoints_path}",
+    )
+    if visibility is not None:
+        for label, row in zip(labels, rows, strict=True):
+            label[visibility[row] == VISIBILITY_NO_POSITION] = np.nan
     source_shape = tuple(int(v) for v in images[0].shape[:2])
     if any(tuple(image.shape) != source_shape for image in images):
         raise SystemExit("Training crops do not share one ROI shape.")

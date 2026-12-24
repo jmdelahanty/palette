@@ -36,7 +36,8 @@ computes the row's box from its placed points. Every point of a
 A selected row that keeps its keypoints refuses the whole source when it has
 a point without a position that is not marked `manual_not_visible` in a run
 that declares the code, a marked point that still has coordinates, or marked
-points and fewer than two placed points.
+points and fewer than two placed points. The loader takes each point's
+visibility from the array and must not drop the row.
 
 Exports made before the array existed have none; every point of their full
 rows is placed. Details: `docs/training_data_workflow.md`, "Points without a

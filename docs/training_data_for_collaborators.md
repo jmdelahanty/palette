@@ -221,7 +221,7 @@ ts.source(0)            # source recording and frame (see caveats)
 | Task | `image(i)` | `labels(i)` |
 | --- | --- | --- |
 | detect | (640, 640) uint8 | `boxes_cxcywh_norm`: normalised centre-x, centre-y, width, height on that image; 0 rows = a reviewed empty frame |
-| pose | (512, 512) or (192, 192) uint8 crop | `keypoints_xy_roi_px` (K, 2) in crop pixels, `keypoint_names`, `box_only` (a crop with a box and no keypoints) |
+| pose | (512, 512) or (192, 192) uint8 crop | `keypoints_xy_roi_px` (K, 2) in crop pixels, `keypoint_visibility` (K,): 2 = placed, 0 = no position, `keypoint_names`, `box_only` (a crop with a box and no keypoints) |
 | subject_masks | (512, 512) uint8 crop | `masks` (C, H, W) uint8 {0, 1}, `valid_channels` (C,), `channel_names` |
 
 Check `ts.keypoint_names_complete` on pose sets:
@@ -229,6 +229,23 @@ Check `ts.keypoint_names_complete` on pose sets:
 names only 3, and the unnamed columns must not be guessed. For
 masks, a channel with `valid_channels = False` was not labelled for that crop.
 Treat it as unknown, not as background.
+
+A pose point can have no position. Use only the points whose
+`keypoint_visibility` is 2. Where it is 0, `keypoints_xy_roi_px` holds the
+placeholder (0, 0), which is not a label: the point is not at the corner of
+the crop. There are two cases. In a `box_only` row every point is 0. In a row
+with keypoints, a point is 0 when a person marked it not visible in the
+editor (occluded, or outside the crop); the row's other points are labels,
+and at least two of them are placed. A row's box
+(`crop_runs/<run>/bbox_norm_coords`) is computed from its placed points only.
+
+In the Zarr the values are `keypoints_runs/<run>/keypoint_visibility`, uint8,
+shape (rows, K), inside the merged set beside `keypoints_roi`. Sets exported
+before 2026-12-24 do not have this array. They hold no marked points, and
+`TrainingSet` reports 2 for every point of a row with keypoints and 0 for
+every point of a `box_only` row, which is what those sets contain. A point
+with visibility 2 can itself be at (0, 0), so do not infer visibility from
+the coordinates.
 
 From the command line: `python palette_zarr_reader.py summary <zarr>`.
 

@@ -169,6 +169,27 @@ def _read_rows(array: zarr.Array, rows: np.ndarray) -> np.ndarray:
     return np.stack([np.asarray(array[int(i)]) for i in rows], axis=0)
 
 
+def _require_every_pose_point_placed(
+    pose_merged: Path, *, pose_run: str, rows: np.ndarray
+) -> None:
+    """Refuse merged pose rows that carry a point with no position.
+
+    An export with ``keypoint_visibility`` stores the placeholder 0 at such a
+    point (a box-only row, or a point marked not visible); recovering it would
+    invent a point at the crop's corner. An export without the array has no
+    such marks and passes, as before.
+    """
+
+    visibility_path = f"keypoints_runs/{pose_run}/keypoint_visibility"
+    if not (pose_merged / visibility_path / "zarr.json").is_file():
+        return
+    if np.any(_read_small(pose_merged, visibility_path)[rows] != 2):
+        raise ValueError(
+            "Surviving merged pose rows include points with no position "
+            "(keypoint_visibility 0); they cannot be recovered as placed points"
+        )
+
+
 def _sha256_array(array: np.ndarray) -> str:
     value = np.ascontiguousarray(array)
     digest = hashlib.sha256()
@@ -399,6 +420,9 @@ def recover_recording(
             join.pose_merged_rows,
         )
         pose_boxes = _read_small(pose_merged, pose_box_path)[join.pose_merged_rows]
+        _require_every_pose_point_placed(
+            pose_merged, pose_run=pose_run, rows=join.pose_merged_rows
+        )
         if (
             pose_pixels.dtype != np.uint8
             or pose_pixels.ndim != 3

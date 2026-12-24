@@ -101,6 +101,14 @@ class TrainingSet:
             self._images = self._crop["roi_images"]
             self._keypoints = np.asarray(self._kp["keypoints_roi"][:])
             self._box_only = np.asarray(self._kp["keypoint_box_only"][:])
+            # Per point: 2 placed, 0 no position (the stored x, y are then the
+            # placeholder 0, not a label). Sets exported before 2026-12-24 have
+            # no such array: every point of a row with keypoints is placed.
+            self._visibility = (
+                np.asarray(self._kp["keypoint_visibility"][:])
+                if "keypoint_visibility" in self._kp
+                else None
+            )
             # Some older sets name fewer landmarks than they store columns
             # (e.g. pose_cedar_shadow_pose_traditional_v2_v002: 5 columns, 3 names).
             # Unnamed columns must not be guessed.
@@ -139,8 +147,16 @@ class TrainingSet:
         if self.task == "detect":
             return {"boxes_cxcywh_norm": self._boxes[_rows_for(self._offsets, i)]}
         if self.task == "pose":
+            if self._visibility is not None:
+                visibility = self._visibility[i]
+            else:
+                visibility = np.full(
+                    self._keypoints.shape[1], 0 if self._box_only[i] else 2, dtype=np.uint8
+                )
             return {
                 "keypoints_xy_roi_px": self._keypoints[i],
+                # Use only the points whose visibility is 2.
+                "keypoint_visibility": visibility,
                 "keypoint_names": self.keypoint_names,
                 "box_only": bool(self._box_only[i]),
             }

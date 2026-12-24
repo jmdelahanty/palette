@@ -102,3 +102,28 @@ def test_centered_crop_keeps_only_fully_visible_head_rows() -> None:
     assert kept.tolist() == [0]
     assert excluded.tolist() == [1]
     np.testing.assert_array_equal(translated[0], points[0] - 160)
+
+
+def test_pose_rows_with_a_point_without_a_position_are_not_recovered(tmp_path) -> None:
+    import zarr
+
+    from fisheye.training.recover_merged_training_recording import (
+        _require_every_pose_point_placed,
+    )
+
+    merged = tmp_path / "pose_merged.zarr"
+    run = zarr.open_group(str(merged), mode="w").create_group("keypoints_runs/merged_run")
+    rows = np.array([0, 2], dtype=np.int64)
+    # An export from before the array existed has no such points: it passes.
+    _require_every_pose_point_placed(merged, pose_run="merged_run", rows=rows)
+
+    run.create_array(
+        "keypoint_visibility",
+        data=np.array([[2, 2, 2], [2, 0, 2], [2, 2, 2]], dtype=np.uint8),
+    )
+    # The marked point is in a row that is not recovered.
+    _require_every_pose_point_placed(merged, pose_run="merged_run", rows=rows)
+    with pytest.raises(ValueError, match="points with no position"):
+        _require_every_pose_point_placed(
+            merged, pose_run="merged_run", rows=np.array([1, 2], dtype=np.int64)
+        )

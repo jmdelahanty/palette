@@ -31,6 +31,11 @@ from ..shared.refined_detect_curation import (
     has_curated_refined_detect_surface,
     has_sparse_curated_refined_detect_instances_arrays,
 )
+from ..shared.zarr.merged_keypoint_visibility import (
+    MIN_PLACED_POINTS,
+    VISIBILITY_PLACED,
+    read_keypoint_visibility,
+)
 from ..shared.zarr_run_completion import resolve_authoritative_run_name
 from ..shared.zarr_metadata import get_downsample_array_path, get_downsample_formats
 from .detection_frame_supervision import (
@@ -1575,6 +1580,15 @@ class ZarrYOLODataset(Dataset):
                 else:
                     kp_box_only = np.zeros(kp_roi.shape[0], dtype=bool)
                 self.kp_box_only_cache[zarr_path] = kp_box_only
+                # Per point: 2 placed, 0 no position (stored x, y are the
+                # placeholder 0). None for a run without the array: every
+                # point of a full row is placed, as before the array existed.
+                kp_visibility = read_keypoint_visibility(
+                    kp_group,
+                    rows=int(kp_roi.shape[0]),
+                    points=int(kp_roi.shape[1]),
+                    where=f"{Path(zarr_path).name}: keypoints_runs/{kp_run_name}",
+                )
 
                 finite_mask = np.isfinite(kp_roi).all(axis=(1, 2))
                 full_supervision_mask = ~kp_box_only
@@ -1611,6 +1625,22 @@ class ZarrYOLODataset(Dataset):
                 full_idx = np.where(valid_full_mask)[0]
                 if full_idx.size > 0:
                     kpts_valid = kpts[full_idx]
+                    if kp_visibility is not None:
+                        # The box is the envelope of the placed points, as the
+                        # exporter computed it.
+                        placed = kp_visibility[full_idx] == VISIBILITY_PLACED
+                        short = full_idx[
+                            (~placed).any(axis=1)
+                            & (placed.sum(axis=1) < MIN_PLACED_POINTS)
+                        ]
+                        if short.size > 0:
+                            raise ValueError(
+                                f"{Path(zarr_path).name}: rows {short[:20].tolist()} have "
+                                f"fewer than {MIN_PLACED_POINTS} placed points in "
+                                "keypoint_visibility; no box can be computed for them."
+                            )
+                        kpts_valid = kpts_valid.copy()
+                        kpts_valid[~placed] = np.nan
                     min_xy = np.nanmin(kpts_valid, axis=1)
                     max_xy = np.nanmax(kpts_valid, axis=1)
                     span = max_xy - min_xy
@@ -1625,6 +1655,8 @@ class ZarrYOLODataset(Dataset):
                 self.kp_bbox_cache[zarr_path] = bboxes
 
                 visibility = np.full((kp_roi_norm.shape[0], kp_roi_norm.shape[1], 1), 2.0, dtype=np.float32)
+                if kp_visibility is not None:
+                    visibility[..., 0] = kp_visibility.astype(np.float32)
                 if np.any(kp_box_only):
                     visibility[kp_box_only, :, :] = 0.0
                 kp_for_labels = kp_roi_norm.copy()

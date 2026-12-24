@@ -1604,6 +1604,15 @@ array. It is still valid and reads as "every point of a row with keypoints is
 placed", which is what it holds. No other array changed dtype, shape, layout
 or bytes, and `logical_dataset_hash` does not include the new array.
 
+The trainer's loader (`fisheye.training.zarr_yolo_dataset_loader`) reads the
+array when it is present: a point with 0 is given visibility 0 in the label
+with its placeholder coordinates, and a row's box is computed from its placed
+points, so it equals the exported box. Without the array the loader behaves
+as before. `view_merged_pose_training_zarr` and
+`measure_pose_network_geometry` treat a point with 0 as missing, not as a
+point at (0, 0). `recover_merged_training_recording` refuses rows that carry
+one.
+
 Two tools that read the per-recording stores still refuse a row with a marked
 point: `materialize_pose_head_crops` refuses the archive, and
 `export_acquisition_crop_pose_training_zarr` rejects the row as non-finite.

@@ -19,6 +19,10 @@ import numpy as np
 import zarr
 from matplotlib.widgets import Button, Slider
 
+from fisheye.shared.zarr.merged_keypoint_visibility import (
+    keypoints_with_no_position_as_nan,
+)
+
 
 def _resolve_run(parent: zarr.Group, explicit: Optional[str]) -> str:
     if explicit:
@@ -188,7 +192,13 @@ def main() -> int:
             "WARNING: merged crop run missing crop_bbox_norm_coords; "
             "continuing in legacy-compat mode."
         )
-    keypoints_all = np.asarray(kp_group["keypoints_roi"][:], dtype=np.float32)
+    # A point with no position (keypoint_visibility 0) stores the placeholder
+    # 0; as NaN it is not drawn. An export without the array is unchanged.
+    keypoints_all = keypoints_with_no_position_as_nan(
+        kp_group,
+        np.asarray(kp_group["keypoints_roi"][:], dtype=np.float32),
+        where=f"{args.zarr_path}: keypoints_runs/{kp_run}",
+    )
     detection_success = (
         np.asarray(kp_group["detection_success"][:], dtype=bool)
         if "detection_success" in kp_group
