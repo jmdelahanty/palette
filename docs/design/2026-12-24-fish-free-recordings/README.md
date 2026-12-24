@@ -96,7 +96,7 @@ Where it is written, once, by the intake module:
 - a receipt, which binds the value: the import receipt for a sealed blank, the statement command's receipt for a later statement;
 - the registry row (section 5).
 
-A stored value cannot be changed. A wrong declaration is corrected the way any wrong sealed fact is: by a recorded correction with its own approval, not by editing the value.
+A stored value cannot be changed. A wrong declaration, of either kind, is corrected or withdrawn by a separate recorded correction with its own approval. The stored value stays as written, and readers are given the effective state (section 5). Agreed by Jeremy, 2026-12-24.
 
 ### 3. A contradiction refuses
 
@@ -150,7 +150,7 @@ Two points of order:
 
 - **No fish-free recording is imported before the registry step is live.** Live intake at `cf3d1b64` already accepts a stated blank and would register the recording with no fact. Once step 1 of the rollout is deployed, the store root would carry the fact and the registry would not. Step 4 of the rollout comes after step 2 for this reason, and Jeremy's no-staging rule protects it meanwhile. With that order there is nothing to backfill.
 - **Registry sync.** A registry rebuilt from the stores needs the fact, and `data_origin` already reaches the registry from the store root that way (`registry/db.py:792`). The proposal is that a sync may set the column from the store root. With the trigger, a sync writing the same value passes and a different value aborts. The sync has to write the checksum with the value, so the store root carries both and the extractor reads both. If the statement command stops between the root write and the registry write, the next sync finishes it.
-- **Corrections and withdrawals.** A frozen column cannot show a correction. The registry's existing pattern is proposed here too: the stored value stays as written, a correction or withdrawal is an append-only record, and the never-null view column reads the effective state, as `recording_subjects_effective` does for fish. Clients are then told to filter on the view column, not the stored one. This has to be settled with open question 1 before the migration is written.
+- **Corrections and withdrawals.** A frozen column cannot show a correction. The registry's existing pattern is used here too (agreed by Jeremy, 2026-12-24): the stored value stays as written, a correction or withdrawal is an append-only record, and the never-null view column reads the effective state, as `recording_subjects_effective` does for fish. Clients filter on the view column, not the stored one. The shared function of section 6 reads the effective state as well, so a withdrawn statement stops admitting a recording as a source of negatives.
 - **Who and when.** Only the checksum is in the registry as drafted. For a statement after the recording a client will want who stated it and when without opening the store; the append-only record above carries them, or two more nullable columns do.
 
 If the other-Orange `intake_class` column is built, both can go in one migration: two nullable columns on `recordings` plus the checksum, the four view rebuilds, the immutability trigger and the `recording_subjects` trigger. The migration's number is agreed with the registry API agent before one is picked. Live intake needs a re-pin before the new registration can run.
@@ -198,7 +198,7 @@ How a negative frame is recorded today, for reference: the only reviewed-negativ
 
 Jeremy's standing rule is that fish-free gates and tests are never staged. This design does not lift it. It makes a fish-free recording safe to take in when Jeremy chooses to stage one.
 
-Proposed for the first version: no new field says what a fish-free recording is for. Staging one is a choice made at the rig, recording by recording, as it is for every recording. A declared purpose (for example "detector negatives" against "gate test") would be a contract change and is left for later (open question 4).
+Decided by Jeremy (2026-12-24, "for now, no"): no new field says what a fish-free recording is for. Staging one is a choice made at the rig, recording by recording, as it is for every recording. A declared purpose (for example "detector negatives" against "gate test") would be a contract change and can be taken up later.
 
 The six fish-free recordings on the rig are not staged by this design. Jeremy said in Orange's session that they are not to be staged. The two of 2026-12-06 carry a v2 declaration with every camera stated blank, from an Orchard plan. The four of 2026-12-19 carry a v1 declaration with no subject information; section 10 is about them.
 
@@ -212,6 +212,8 @@ From Orange's read of its production code `59f4ea15` (2026-12-24). No contract c
 - **A start bound to Citrus needs the blank on both sides.** Orange refuses to arm unless its stated blank meets a blank in the Citrus plan for that camera, from an Orchard run plan. A blank stated by an operator cannot pass a Citrus-bound start today. A recording-only start has no such check.
 
 So, as things stand, a fish-free recording is made from an Orchard run plan or an experiment spec.
+
+**Recording-only is enough for negatives.** Decided by Jeremy (2026-12-24): the cameras cannot see the projected images, so a fish-free recording made for negatives does not need Citrus running. A recording-only start needs only Orange's declaration with each camera stated blank, and the pairing with a Citrus plan does not arise.
 
 **A GUI control is being scoped.** Jeremy said in Orange's session (2026-12-24, relayed by Orange) about a per-camera stated blank in the GUI: "Lets make this possible". One constraint from Palette's side: the confirmation schema Palette has pinned (`shared/contracts/orange_recording_subject_confirmation_v2.schema.json`) requires a GUI panel confirmation (`confirmed_by: gui_operator`) to carry no declaration, and allows a declaration of kind `operator` only when it is confirmed through the local-control socket. A GUI start that writes a v2 declaration confirmed by `gui_operator` would be refused at intake today. Either the GUI sends its declaration through the local-control route, which the pinned schema already admits, or the contract changes, Palette vendors the new schema and live intake is re-pinned before such a recording is staged.
 
@@ -311,13 +313,14 @@ Steps 5 and 6 do not wait for step 4. They do wait for steps 2 and 3.
 
 ## Open questions
 
-1. **Can a statement be withdrawn, and how does a correction show?** The draft freezes the stored value. The registry API agent recommends an append-only record for corrections and withdrawals, with the view column reading the effective state (section 5). Agreed?
-2. **A declared purpose.** Should a fish-free recording say what it is for (detector negatives, gate test), so that gates and tests can be told from training material without relying on what was staged? It needs a contract change with Orange.
-3. **Bound to Citrus or recording-only.** A bound fish-free recording needs the blank in the Citrus plan as well, from an Orchard run plan (section 9), and shows the stimulus as in a real experiment. A recording-only one needs only Orange's declaration. Which should negatives be?
+None at the design level. Each rollout step still needs Jeremy's go.
 
 Settled:
 
 - The rule for a statement after the recording (section 10): agreed by Jeremy, 2026-12-24.
+- Corrections and withdrawals: the stored value is frozen, a correction is a separate append-only record, and views show the effective state. Agreed by Jeremy, 2026-12-24.
+- A declared purpose for a fish-free recording: no, for now. Jeremy, 2026-12-24.
+- Bound to Citrus or recording-only: recording-only is sufficient for negatives, because the cameras cannot see the projected images. Jeremy, 2026-12-24.
 - Staging the four recordings of 2026-12-19: yes, Jeremy, 2026-12-24.
 - One value or three: two values are stored, and the plain reading is computed in the views (registry API agent's advice; a value on every recording would need a backfill and could go stale).
 - One empty dish in an arena group: left out; Orange has it only as a draft of a later declaration version.
@@ -333,3 +336,4 @@ Settled:
 - 2026-12-24, Jeremy (Orange's session, relayed, about a per-camera stated blank in the GUI): "Lets make this possible". Orange is scoping it; section 9 records what Palette's pinned schema admits.
 - 2026-12-24, Jeremy (intake-workflow session): "I agree" to the rule of section 10; the 16 copies he looked at "match the originals"; yes to staging the four recordings of 2026-12-19, replacing his earlier word to Orange.
 - 2026-12-24, registry API agent, second review: checks on the empty-to-value step, the sync carrying the checksum, corrections as append-only records read through the view, and the list of things the statement command checks first.
+- 2026-12-24, Jeremy (intake-workflow session): agreed to corrections and withdrawals as separate records with views showing the effective state; no declared purpose "for now"; "Recording only is sufficient, remember, the cameras cannot see the projected images".
