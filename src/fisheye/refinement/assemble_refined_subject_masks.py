@@ -995,6 +995,14 @@ def _collect_component_seeds(
             "source keypoint lineage so eyes_union assignment can run."
         )
 
+    not_assembled = sorted(set(seeds) - set(CANONICAL_COMPONENT_ORDER))
+    if not_assembled:
+        # Assembly writes the subject_v1_lr components only. Before this refusal a component of
+        # another schema (subject_v1_eyes_rostral_caudal) was dropped and a smaller run written.
+        raise ValueError(
+            f"assemble_refined_subject_masks writes only {list(CANONICAL_COMPONENT_ORDER)}; it cannot "
+            f"assemble {not_assembled}. A run of another label schema is not assembled by this command."
+        )
     component_names = [name for name in CANONICAL_COMPONENT_ORDER if name in seeds]
     if not component_names:
         raise ValueError("At least one source run is required to assemble refined subject masks.")

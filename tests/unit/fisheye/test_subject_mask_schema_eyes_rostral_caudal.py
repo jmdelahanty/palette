@@ -474,6 +474,35 @@ def test_the_finalizer_refuses_a_source_run_of_the_new_schema(tmp_path) -> None:
         "refined_subject_masks_runs"]
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_assembly_refuses_the_new_components_and_writes_nothing(tmp_path, dry_run) -> None:
+    """Review of PR #680: assembly kept ``subject_body`` and dropped the other three, without an error."""
+
+    from fisheye.refinement.assemble_refined_subject_masks import assemble_refined_subject_masks
+
+    store = _store(tmp_path)
+    _editable(store)
+    sources = {name: EDITABLE for name in LABELS}
+    with pytest.raises(ValueError, match="writes only .*cannot assemble .*eyes_both"):
+        assemble_refined_subject_masks(
+            store, refined_component_runs=sources, refined_run="assembled_001",
+            allow_unapproved_components=True, dry_run=dry_run,
+        )
+    # One new name beside the body is refused too.
+    with pytest.raises(ValueError, match="cannot assemble .*swim_bladder_caudal"):
+        assemble_refined_subject_masks(
+            store, refined_component_runs={"subject_body": EDITABLE, "swim_bladder_caudal": EDITABLE},
+            refined_run="assembled_001", allow_unapproved_components=True, dry_run=dry_run,
+        )
+    assert "assembled_001" not in _open(store)["refined_subject_masks_runs"]
+    # The body alone is still assembled, as before.
+    summary = assemble_refined_subject_masks(
+        store, refined_component_runs={"subject_body": EDITABLE}, refined_run="assembled_body",
+        allow_unapproved_components=True, dry_run=True,
+    )
+    assert list(summary["source_subject_mask_runs"]) == ["subject_body"]
+
+
 def test_the_finalizer_refuses_new_component_names_under_another_schema_id(tmp_path) -> None:
     store = _store(tmp_path, schema_id="something_else")
     source = review._load_source_subject_mask_run(_open(store), SEED)
