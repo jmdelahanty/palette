@@ -37,7 +37,12 @@ from fisheye.shared.detect_reason_codec import decode_reason_bytes
 from fisheye.shared.mask_geometry import (
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+    STORED_POINT_CONVENTION_KEY,
     measure_mask_ellipse_darkness_weighted,
+    raster_index_points_to_pixel_edge,
 )
 from fisheye.shared.mask_store import MaskStore, open_mask_store
 from fisheye.shared.roi_pixel_contract import ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME
@@ -357,6 +362,57 @@ def test_v1_run_identity_attrs_and_arrays_are_pinned(tmp_path: Path) -> None:
     }
     assert canonical_json_sha256(component_attrs) == _V1_RUN_COMPONENT_ATTRS_SHA256
     assert _arrays_sha256(_arrays(output_root)) == _V1_RUN_ARRAYS_SHA256
+
+
+def test_v2_run_is_the_v1_run_with_centres_on_the_pixel_edge_ruler(tmp_path: Path) -> None:
+    data = _synthetic_rows(12)
+    source_root, v1_root, _ = _produce(tmp_path, data, output_name="v1.zarr")
+    _, v2_root, summary = _produce(
+        tmp_path, data, output_name="v2.zarr", recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID
+    )
+    assert summary["status"] == "complete"
+    assert validate_eye_geometry_run(v2_root, RUN_NAME, source_root=source_root) == ()
+    assert producer.validate_standalone_eye_geometry_run(tmp_path / "source.zarr", tmp_path / "v2.zarr", RUN_NAME) == ()
+
+    v1, v2 = _arrays(v1_root), _arrays(v2_root)
+    params = {f"components/{component}/ellipse_params" for component in EYE_GEOMETRY_COMPONENT_ORDER}
+    # Success, reasons, QC and row identity: v1's bytes.
+    _assert_identical({k: v2[k] for k in set(v2) - params}, {k: v1[k] for k in set(v1) - params})
+    for index, component in enumerate(EYE_GEOMETRY_COMPONENT_ORDER):
+        path = f"components/{component}/ellipse_params"
+        success = v1[f"components/{component}/ellipse_success"]
+        assert success.sum() >= 4
+        # Axes and angle unchanged; NaN rows stay NaN.
+        assert v2[path][:, 2:].tobytes() == v1[path][:, 2:].tobytes()
+        assert np.isnan(v2[path][~success]).all()
+        # The ROI centre is the v1 ROI centre through raster_index_points_to_pixel_edge,
+        # then translated by the same crop offsets (never shifted themselves).
+        local = np.full((len(success), 5), np.nan, np.float32)
+        for row in np.flatnonzero(success):
+            local[row] = measure_mask_ellipse_darkness_weighted(
+                data["pixels"][row],
+                data["masks"][row, 1 + index],
+                data["masks"][row, 2 - index],
+                data["in_frame"][row],
+            ).ellipse
+        local[:, :2] = raster_index_points_to_pixel_edge(local[:, :2])
+        expected = project_subject_shape_ellipses(local, data["offsets"], success)
+        assert v2[path].tobytes() == expected.tobytes()
+        # In source-camera pixels too: exactly v1's stored centre + 0.5 px per axis.
+        np.testing.assert_array_equal(
+            v2[path][success, :2], raster_index_points_to_pixel_edge(v1[path][success, :2])
+        )
+
+    run = v2_root[eye_geometry_run_path(RUN_NAME)]
+    recipe = dict(run.attrs)["eye_geometry_scientific_identity"]["recipe"]
+    assert recipe["recipe_id"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID
+    assert recipe["recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest
+    assert recipe["record"][STORED_POINT_CONVENTION_KEY] == STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    for component in EYE_GEOMETRY_COMPONENT_ORDER:
+        attrs = dict(run[f"components/{component}"].attrs)
+        assert attrs["ellipse_method"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID
+        assert attrs["ellipse_recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest
+        assert attrs["ellipse_descriptor"] == contract.EYE_GEOMETRY_ELLIPSE_DESCRIPTOR
 
 
 def test_standalone_run_cannot_validate_from_output_store_alone(tmp_path: Path) -> None:
