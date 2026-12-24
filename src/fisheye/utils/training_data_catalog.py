@@ -26,6 +26,13 @@ export applies). Nothing in a store marks a row whose mask was corrected
 later, so a reader without Palette can only learn it from ``runs.csv``; the
 answer holds for the day the catalogue was built.
 
+The same goes for mask runs made from a promptable-model seed (SAM 3): an
+approved component covers rows the model left empty and nobody drew, so a row
+is a label only where Palette's seed-validity rule says so
+(``training_row_validity``). ``runs.csv`` records whether each mask run is
+from a seed, how many rows per component are labels, and a refusal when a
+seed-derived run lost its validity.
+
 Usage::
 
     scripts/py -m fisheye.utils.training_data_catalog --out-dir DIR [--limit N]
@@ -50,8 +57,10 @@ from fisheye.shared.keypoint_motion_authority import (
     keypoint_source_crop_run_from_attributes,
 )
 
-# v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; nothing else changed.
-CATALOG_SCHEMA = "palette.training_data_catalog.v2"
+# v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; v3 (same day)
+# adds the MASK_SEED_COLUMNS. Nothing else changed.
+CATALOG_SCHEMA = "palette.training_data_catalog.v3"
+MASK_RUN_FAMILIES = ("subject_mask_runs", "refined_subject_masks_runs")
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
 DEFAULT_TRAINING_ROOTS = (
@@ -279,6 +288,7 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                 skeleton_id, labels = _keypoint_skeleton(attrs)
             run_path = f"{family}/{run}"
             review = attrs.get("review_status") or attrs.get("keypoint_review_status")
+            components = attrs.get("component_review_statuses")
             rows.append(
                 {
                     "family": family,
@@ -304,6 +314,15 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                     "mask_labels": attrs.get("mask_labels"),
                     "label_schema_id": attrs.get("label_schema_id"),
                     "run_schema_id": attrs.get("schema_id"),
+                    # Mask review is per component per run, not per row.
+                    "component_review_states": (
+                        {
+                            str(name): (status.get("state") if isinstance(status, Mapping) else None)
+                            for name, status in components.items()
+                        }
+                        if family in MASK_RUN_FAMILIES and isinstance(components, Mapping)
+                        else None
+                    ),
                     "artifact_mutability": attrs.get("artifact_mutability"),
                     "review_status": review,
                     "review_state": review.get("state") if isinstance(review, Mapping) else None,
@@ -404,6 +423,67 @@ def resolve_mask_derivation(zarr_path: Path, runs: Sequence[str]) -> dict[str, d
         except Exception as exc:
             row["stored_point_convention"] = f"error: {type(exc).__name__}: {exc}"[:300]
         out[run] = row
+    return out
+
+
+def resolve_mask_seed_validity(
+    zarr_path: Path, runs: Sequence[Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Per mask run: is it from a promptable-model seed, and which rows are labels?
+
+    Review state is per component per run, so approving a component of a
+    seeded run also "approves" rows the model left empty and nobody drew.
+    Those rows are unknown, not absent. The rule is
+    ``fisheye.shared.subject_mask_seed_validity.training_row_validity``, the
+    one training export applies; this function records its answer per run and
+    never recomputes or repairs it:
+
+    * ``not_from_a_seed``: the run carries no seed validity and no seed in its
+      provenance; the seed rule restricts no row;
+    * ``from_a_seed``: a row and component is a label only where the rule says
+      so (``seed_valid`` on the seed run, ``seed_valid | edit_applied`` on an
+      editable or assembled run); ``mask_seed_label_rows`` counts those rows
+      per component;
+    * ``refused``: a seed-derived run without usable validity. Export refuses
+      it; none of its rows may be read as labels.
+
+    ``runs`` are ``scan_runs`` rows of the mask families.
+    """
+
+    def failed(status: str, exc: Exception) -> dict[str, Any]:
+        return {"mask_seed_validity_status": status, "mask_seed_validity_reason": f"{type(exc).__name__}: {exc}"[:300]}
+
+    keys = [str(row["run_path"]) for row in runs]
+    try:
+        import zarr
+
+        from fisheye.shared.subject_mask_seed_validity import SeedValidityError, training_row_validity
+
+        root = zarr.open_group(str(zarr_path), mode="r", use_consolidated=False)
+    except Exception as exc:  # recorded per run, never repaired
+        return {key: failed("error", exc) for key in keys}
+    out: dict[str, dict[str, Any]] = {}
+    for row in runs:
+        key = str(row["run_path"])
+        labels = [str(name) for name in row.get("mask_labels") or []]
+        try:
+            valid = training_row_validity(
+                root[key], stage_group=str(row["family"]), mask_labels=labels,
+                rows=int(row["n_rows"] or 0), label=key,
+            )
+        except SeedValidityError as exc:
+            out[key] = failed("refused", exc)
+            continue
+        except Exception as exc:
+            out[key] = failed("error", exc)
+            continue
+        if valid is None:
+            out[key] = {"mask_seed_validity_status": "not_from_a_seed"}
+        else:
+            out[key] = {
+                "mask_seed_validity_status": "from_a_seed",
+                "mask_seed_label_rows": {name: int(valid[:, index].sum()) for index, name in enumerate(labels)},
+            }
     return out
 
 
@@ -677,6 +757,12 @@ MASK_DERIVATION_COLUMNS = (
     "run_schema_id", "stored_point_convention", "mask_derivation_status",
     "mask_derivation_outdated_rows", "mask_derivation_reason",
 )
+# component_review_states is read from the run's own attrs for every mask run;
+# the other three are filled by resolve_mask_seed_validity.
+MASK_SEED_COLUMNS = (
+    "component_review_states", "mask_seed_validity_status", "mask_seed_label_rows",
+    "mask_seed_validity_reason",
+)
 RUN_COLUMNS = (
     "recording_dir", "recording_id", "dataset_id", "zarr_kind", "zarr_path", "family", "run",
     "run_path", "legacy_family", "primary_array", "n_rows", "array_shape", "completion_status",
@@ -685,6 +771,7 @@ RUN_COLUMNS = (
     "label_schema_id", "artifact_mutability", "review_state", "review_reviewer", "review_status",
     "edit_revision", "method", "source_run", "point_coordinate_space",
     *MASK_DERIVATION_COLUMNS,
+    *MASK_SEED_COLUMNS,
 )
 READ_COLUMNS = (
     "recording_dir", "recording_id", "dataset_id", "zarr_kind", "zarr_path",
@@ -786,6 +873,10 @@ def build_catalog(
             for row in runs:
                 if row["family"] == "refined_keypoints_runs" and row["run"] in answers:
                     row.update(answers[row["run"]])
+            mask_runs = [row for row in runs if row["family"] in MASK_RUN_FAMILIES]
+            seed_answers = resolve_mask_seed_validity(zarr_path, mask_runs) if mask_runs else {}
+            for row in mask_runs:
+                row.update(seed_answers.get(row["run_path"], {}))
         run_rows.extend({**base, **row} for row in runs)
         if not runs:
             continue
@@ -850,6 +941,7 @@ def build_catalog(
             "keypoints": "fisheye.analysis_workflows.availability.discover_stage_availability('refined_keypoints')",
             "masks": "fisheye.analysis_workflows.availability.discover_stage_availability('refined_subject_masks')",
             "mask_derivation": "fisheye.training.mask_derivation_currency.check_mask_derivation",
+            "mask_seed_validity": "fisheye.shared.subject_mask_seed_validity.training_row_validity",
         }
         if resolve
         else None,
@@ -857,6 +949,12 @@ def build_catalog(
             "recording_zarrs_scanned": len(recording_zarrs),
             "recording_zarrs_with_runs": len(read_rows),
             "runs": len(run_rows) + len(merged_run_rows),
+            "mask_runs_by_seed_validity": dict(
+                sorted(
+                    (status, sum(1 for row in run_rows if row.get("mask_seed_validity_status") == status))
+                    for status in {row.get("mask_seed_validity_status") for row in run_rows} - {None}
+                )
+            ),
             "mask_derived_keypoint_versions": dict(
                 sorted(
                     (status, sum(1 for row in run_rows if row.get("mask_derivation_status") == status))

@@ -107,7 +107,7 @@ def test_catalogue_records_whether_each_mask_derived_version_is_current(tmp_path
     recordings, path, (old, old_run), (new, new_run) = store
 
     meta, rows = _catalogue(tmp_path, recordings)
-    assert meta["schema"] == "palette.training_data_catalog.v2"
+    assert meta["schema"] == "palette.training_data_catalog.v3"
     assert meta["resolvers"]["mask_derivation"].endswith("check_mask_derivation")
     assert meta["counts"]["mask_derived_keypoint_versions"] == {"current": 2}
     for run, convention in ((old_run, RASTER_INDEX_POINTS), (new_run, CONTINUOUS_PIXEL_EDGE_POINTS)):
