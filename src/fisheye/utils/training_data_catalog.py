@@ -56,10 +56,12 @@ from fisheye.shared.keypoint_motion_authority import (
     KeypointMotionAuthorityError,
     keypoint_source_crop_run_from_attributes,
 )
+from fisheye.shared.orange_crop_compression import crop_run_source_compression
 
 # v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; v3 (same day)
-# adds the MASK_SEED_COLUMNS. Nothing else changed.
-CATALOG_SCHEMA = "palette.training_data_catalog.v3"
+# adds the MASK_SEED_COLUMNS; v4 (2026-12-24) adds the CROP_COMPRESSION_COLUMNS.
+# Nothing else changed.
+CATALOG_SCHEMA = "palette.training_data_catalog.v4"
 MASK_RUN_FAMILIES = ("subject_mask_runs", "refined_subject_masks_runs")
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
@@ -263,6 +265,45 @@ def _source_run(family: str, attrs: Mapping[str, Any]) -> str | None:
     return None
 
 
+class _AttrsOnly:
+    """A run's attrs as read from its ``zarr.json``, for readers that take a group."""
+
+    def __init__(self, attrs: Mapping[str, Any]):
+        self.attrs = attrs
+
+
+def crop_compression_columns(attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """What a crop run records about the compression of the crop video its pixels came from.
+
+    Lossless and constant-QP crops share one pixel-format name, so the name
+    alone does not say whether the pixels were compressed. The answer is
+    ``fisheye.shared.orange_crop_compression.crop_run_source_compression``'s
+    (the one reader every consumer uses; it reads the run's attrs only):
+    ``recorded`` with kind ``lossless`` or ``constant_qp`` and the QP,
+    ``not_recorded`` (kind ``unknown``) when the run says nothing, or
+    ``not_admitted`` when what it records is not an admitted rule. Nothing is
+    inferred from dates, file names or videos.
+    """
+
+    try:
+        read = crop_run_source_compression(_AttrsOnly(attrs))
+    except Exception as exc:  # the run's two records disagree; recorded, never repaired
+        return {
+            "declared_roi_pixel_contract_name": attrs.get("roi_pixel_contract_name"),
+            "crop_source_compression_status": "error",
+            "crop_source_compression_reason": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    return {
+        # The name the run itself declares; lossless and constant-QP runs can share it.
+        "declared_roi_pixel_contract_name": attrs.get("roi_pixel_contract_name"),
+        "crop_source_compression_status": read["status"],
+        "crop_source_compression_kind": read["kind"],
+        "crop_source_compression_qp": read["qp"],
+        "crop_source_compression_rule": read["rule"],
+        "crop_source_compression_reason": read["refusal"],
+    }
+
+
 def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
     """One row per run in every prediction/label family of one Zarr root."""
 
@@ -331,6 +372,7 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                     "method": attrs.get("method"),
                     "source_run": _source_run(family, attrs),
                     "point_coordinate_space": attrs.get("point_coordinate_space") or attrs.get("coordinate_system"),
+                    **(crop_compression_columns(attrs) if family == "crop_runs" else {}),
                 }
             )
     return rows
@@ -763,6 +805,11 @@ MASK_SEED_COLUMNS = (
     "component_review_states", "mask_seed_validity_status", "mask_seed_label_rows",
     "mask_seed_validity_reason",
 )
+# Filled for every crop run from its own attrs (see crop_compression_columns).
+CROP_COMPRESSION_COLUMNS = (
+    "declared_roi_pixel_contract_name", "crop_source_compression_status", "crop_source_compression_kind", "crop_source_compression_qp",
+    "crop_source_compression_rule", "crop_source_compression_reason",
+)
 RUN_COLUMNS = (
     "recording_dir", "recording_id", "dataset_id", "zarr_kind", "zarr_path", "family", "run",
     "run_path", "legacy_family", "primary_array", "n_rows", "array_shape", "completion_status",
@@ -772,6 +819,7 @@ RUN_COLUMNS = (
     "edit_revision", "method", "source_run", "point_coordinate_space",
     *MASK_DERIVATION_COLUMNS,
     *MASK_SEED_COLUMNS,
+    *CROP_COMPRESSION_COLUMNS,
 )
 READ_COLUMNS = (
     "recording_dir", "recording_id", "dataset_id", "zarr_kind", "zarr_path",
@@ -949,6 +997,12 @@ def build_catalog(
             "recording_zarrs_scanned": len(recording_zarrs),
             "recording_zarrs_with_runs": len(read_rows),
             "runs": len(run_rows) + len(merged_run_rows),
+            "crop_runs_by_source_compression": dict(
+                sorted(
+                    (kind, sum(1 for row in run_rows if row.get("crop_source_compression_kind") == kind))
+                    for kind in {row.get("crop_source_compression_kind") for row in run_rows} - {None}
+                )
+            ),
             "mask_runs_by_seed_validity": dict(
                 sorted(
                     (status, sum(1 for row in run_rows if row.get("mask_seed_validity_status") == status))

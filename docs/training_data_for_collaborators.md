@@ -351,6 +351,19 @@ Useful tables: `training_runs`, `training_models`, `onnx_models`,
   builds) makes them too bright. Sleepyfish 2026-05-05 frames inside detect
   v004 (16.6% of rows) and pose v2 (7.7%) were range-expanded by an older
   decoder: they look brighter, with clipped blacks.
+- **Crop compression.** Since November 2026 the rigs can record the crop
+  video that crops are cut from with lossy compression (HEVC, one constant
+  quality setting, QP) instead of losslessly. Both kinds carry the same
+  pixel-format name, so the name alone does not tell them apart. For every
+  crop run, `runs.csv` gives the name the run declares
+  (`declared_roi_pixel_contract_name`) and, beside it, what the run records
+  about compression: `crop_source_compression_kind` is `lossless`,
+  `constant_qp` (with `crop_source_compression_qp`) or `unknown`. `unknown`
+  means the run does not say; it is not a statement that the pixels are
+  lossless. When you describe or pass on data built from crops, give the
+  compression as well as the format name. On 2026-12-24, 28 crop runs
+  recorded `lossless`, none recorded `constant_qp`, and the rest recorded
+  nothing. Merged training sets do not yet carry this per row.
 - **Splits.** Most sets split rows at random, so frames from the same fish fall
   in both train and val. The pose-head and five-point v3 sets split by fish and
   acquisition.
