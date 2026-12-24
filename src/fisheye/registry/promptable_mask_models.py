@@ -29,7 +29,10 @@ never written by the generic training paths:
   registered path; the export's contents are compared with every source row
   by row (``_check_merged_source_selections``). A failure, or a source whose
   selection changed since export or that is no longer registered at the same
-  path at promotion, blocks promotion. A declared ``training_data_export``
+  path at promotion, blocks promotion. **No promptable model can be promoted
+  in this version** (``NO_PROMOTION_YET``): a merged input must be named by a
+  declared, verified COCO conversion, and that declaration blocks promotion. A
+  declared ``training_data_export``
   that is a verified COCO conversion (``conversion_manifest.json``) must name
   a merged input of the registration by tree digest (recorded as
   ``names_merged_input``), and like every ``training_data_export`` it blocks
@@ -118,6 +121,15 @@ PER_RECORDING_STORE_KINDS = frozenset({
     ("recovered_training_derivative", "recovered_training"),
 })
 MERGED_EXPORT_TOOL = "fisheye.utils.export_subject_mask_training_zarr"
+# Why promote_promptable_mask_model cannot succeed on a real model in this
+# version: a merged export input must be named by a declared COCO conversion
+# (the trainer reads the conversion), and every declared conversion blocks
+# promotion until a later change compares the conversion's content with the
+# export. The promotion function and its other checks stay.
+NO_PROMOTION_YET = (
+    "no promptable model is promotable yet: a merged export input must be named by its declared COCO "
+    "conversion, and a declared conversion blocks promotion until its content is compared with the export"
+)
 # What a merged export records for a promotable merged input (written by
 # export_subject_mask_training_zarr with record_source_selection).
 MERGED_SOURCE_DIGESTS_KEY = EXPORT_SOURCE_DIGESTS_KEY
@@ -1054,6 +1066,37 @@ def per_recording_store(conn: sqlite3.Connection, dataset_id: str) -> Optional[d
     return {"dataset_id": dataset_id, "zarr_path": zarr_path, "artifact_kind": kind, "zarr_use": use}
 
 
+def registered_per_recording_store(
+    conn: sqlite3.Connection, *, path: Optional[Path], dataset_id: Optional[str]
+) -> dict[str, Any]:
+    """The one registered per-recording store at ``path`` (or with ``dataset_id``). Reads only.
+
+    By path, exactly one ``datasets`` row must have that canonical path hash or
+    that ``zarr_path``; the dataset must be a registered per-recording store
+    (:func:`per_recording_store`) registered at ``path``. Refuses otherwise.
+    Shared by the seed sealing command and the training export's
+    ``--record-source-selection``; neither ever calls ``Registry.scan_zarr``.
+    """
+
+    from .recording_identity_authority import canonical_dataset_path_hash
+
+    if dataset_id is None:
+        rows = conn.execute(
+            "SELECT dataset_id FROM datasets WHERE path_hash = ? OR zarr_path = ? ORDER BY dataset_id",
+            (canonical_dataset_path_hash(path), str(path)),
+        ).fetchall()
+        if len(rows) != 1:
+            _fail(f"{path} is registered as {len(rows)} datasets; it must be exactly one")
+        dataset_id = str(rows[0][0])
+    store = per_recording_store(conn, dataset_id)
+    if store is None:
+        _fail(f"dataset {dataset_id!r} is not a registered per-recording training store")
+    resolved = Path(store["zarr_path"]).expanduser().resolve()
+    if path is not None and resolved != path:
+        _fail(f"dataset {dataset_id!r} is registered at {resolved}, not {path}")
+    return {"dataset_id": dataset_id, "path": resolved}
+
+
 def _require_unregistered(conn: sqlite3.Connection, run_id: str) -> None:
     for table in ("training_runs", "training_models", inputs.TABLE):
         if conn.execute(f"SELECT 1 FROM {table} WHERE run_id = ? LIMIT 1", (run_id,)).fetchone():
@@ -1073,6 +1116,14 @@ def _promotability(
     """
 
     reasons: list[str] = []
+    # Merged inputs named by a declared, verified COCO conversion of this registration.
+    converted = {
+        _evidence(item)[COCO_CONVERSION_KEY].get("names_merged_input")
+        for item in rows
+        if item.role == inputs.ROLE_TRAINING_DATA_EXPORT and item.presence == inputs.PRESENT
+        and isinstance(_evidence(item).get(COCO_CONVERSION_KEY), Mapping)
+        and _evidence(item)[COCO_CONVERSION_KEY].get("verified") is True
+    }
     for item in rows:
         evidence = _evidence(item)
         training_time = evidence.get("digest_basis") == DIGEST_BASIS_TRAINING_TIME
@@ -1107,6 +1158,14 @@ def _promotability(
                 reasons.append(f"dataset {item.input_key!r}: {STORE_RECEIPT_NOT_EXPORT_BOUND}")
             continue
         # merged_training_zarr: the export is the trained input, its sources are lineage.
+        # Rule (i): a promptable model is trained from the COCO conversion of its
+        # merged export, so the conversion must be declared; rule (ii) above makes
+        # that declaration block promotion. Together: no promptable model is
+        # promotable in this version (NO_PROMOTION_YET).
+        if item.input_key not in converted:
+            reasons.append(f"merged export {item.input_key!r}: no declared, verified COCO conversion "
+                           f"({inputs.ROLE_TRAINING_DATA_EXPORT} input) names it by tree digest; a model trained "
+                           "through the conversion must record it")
         merged = conn.execute("SELECT artifact_kind, zarr_path FROM datasets WHERE dataset_id = ?",
                               (item.input_key,)).fetchone()
         if merged is None or merged[0] != "derived_training_merge":

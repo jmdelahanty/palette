@@ -101,11 +101,13 @@ must not name the recording behind any training dataset.
 Promotion. Registration only ever creates ``awaiting_promotion``; a manifest
 asking for ``success`` is refused. ``success`` is reached only through
 ``fisheye.registry.promptable_mask_models.promote_promptable_mask_model``,
-a separate step that re-checks promotability against the registry. Today
-only a merged export whose own record holds one training-selection digest
-per registered source store can be promoted; a ``training_store`` input
-whose digest was checked against an operator-named receipt cannot, until an
-export writes the receipt itself.
+a separate step that re-checks promotability against the registry. In this
+version no promptable model can be promoted
+(``promptable_mask_models.NO_PROMOTION_YET``): a merged export input must be
+named by its declared, verified COCO conversion, and a declared conversion
+blocks promotion until its content is compared with the export. A
+``training_store`` input whose digest was checked against an operator-named
+receipt is never promotable.
 
 The receipt. Before the registry is published, an intent record
 (``register_<run>_<stamp>.intent.json``) is written in ``--receipt-dir`` with

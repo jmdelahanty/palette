@@ -226,16 +226,48 @@ def _merged_evidence(world: dict) -> dict:
         conn.close()
 
 
-def test_a_model_trained_from_the_export_registers_and_is_promoted(tmp_path, stores, merged) -> None:
-    world = rx.registry_world(tmp_path, stores, merged)
-    assert _register(world)["status"] == "awaiting_promotion"
+NO_CONVERSION_REASON = (
+    "merged export 'set_merged': no declared, verified COCO conversion (training_data_export input) names it "
+    "by tree digest; a model trained through the conversion must record it")
+CONVERSION_REASON = (
+    "training_data_export/coco_conversion is the COCO conversion of merged export 'set_merged': a model trained "
+    "through the conversion cannot be promoted yet (its content is not compared with the export)")
+
+
+def _not_promotable_because(world: dict) -> list[str]:
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        metadata = json.loads(conn.execute(
+            "SELECT metadata_json FROM training_models WHERE run_id = ?", (mfx.RUN_ID,)).fetchone()[0])
+    finally:
+        conn.close()
+    return metadata["not_promotable_because"]
+
+
+def _assert_every_check_verified(world: dict) -> None:
     evidence = _merged_evidence(world)
     check = evidence[models.SOURCE_SELECTION_CHECK_KEY]
     assert check["verified"] is True and check["problems"] == []
+    assert check["content"]["compared"] is True and check["content"]["equal"] is True
     assert [item["unchanged_since_export"] for item in check["sources"]] == [True, True, True]
-    assert evidence["lineage"]["test_only_source_dataset_ids"] == ["ds_recC"]
-    result = _promote(world)
-    assert result["status"] == "success"
+    lineage = evidence["lineage"]
+    assert lineage["splits_partition_rows"] and lineage["splits_match_records"] and lineage["splits_match_strategy"]
+    assert len(lineage["test_only_source_dataset_ids"]) == 1  # recC: held out, not a trained input
+
+
+@pytest.mark.parametrize("convert", [False, True])
+def test_a_model_trained_from_the_export_registers_verified_and_is_refused_only_by_the_conversion_rule(
+        tmp_path, stores, merged, convert) -> None:
+    """No promptable model is promotable in this version (models.NO_PROMOTION_YET)."""
+
+    world = rx.registry_world(tmp_path, stores, merged, convert=convert)
+    assert _register(world)["status"] == "awaiting_promotion"
+    _assert_every_check_verified(world)
+    expected = CONVERSION_REASON if convert else NO_CONVERSION_REASON
+    assert _not_promotable_because(world) == [expected]
+    with pytest.raises(models.PromptableMaskModelError) as refused:
+        _promote(world)
+    assert str(refused.value) == f"model {mfx.RUN_ID!r} cannot be promoted: {expected}"
 
 
 def test_a_source_store_changed_after_export_blocks_promotion(tmp_path, stores, merged) -> None:
@@ -705,17 +737,22 @@ def test_the_reviewers_window_approval_withdrawn_at_the_first_digest_is_refused(
 # --- review of PR #653, second round ----------------------------------------------------
 
 
-def test_stores_shaped_like_the_real_ones_export_register_and_promote(tmp_path) -> None:
+def test_stores_shaped_like_the_real_ones_export_register_verified_and_are_refused_only_by_the_conversion_rule(
+        tmp_path) -> None:
     """Must-fix 1: no dataset_id attribute; the registry's ids are '<session_uuid>:z<hash>'."""
 
-    world = rx.registry_shaped_world(tmp_path)
+    world = rx.registry_shaped_world(tmp_path, convert=True)
     ids = models.merged_export_lineage(world["merged"])["source_dataset_ids"]
     assert ids == [world["dataset_ids"][rec] for rec in rx.RECORDINGS]
     assert all(":z" in dataset_id for dataset_id in ids)
     assert _register(world)["status"] == "awaiting_promotion"
-    check = _merged_evidence(world)[models.SOURCE_SELECTION_CHECK_KEY]
-    assert check["problems"] == [] and check["content"]["equal"] is True
-    assert _promote(world)["status"] == "success"
+    _assert_every_check_verified(world)
+    merged_id = world["document"]["inputs"][1]["input_key"]
+    assert _not_promotable_because(world) == [
+        f"training_data_export/coco_conversion is the COCO conversion of merged export {merged_id!r}: a model "
+        "trained through the conversion cannot be promoted yet (its content is not compared with the export)"]
+    with pytest.raises(models.PromptableMaskModelError, match="cannot be promoted yet"):
+        _promote(world)
 
 
 def test_stored_splits_that_differ_from_the_receipt_are_not_promotable(tmp_path, stores, merged) -> None:
@@ -774,3 +811,61 @@ def test_the_validator_refuses_a_corrupt_mask_chunk(tmp_path, stores, merged) ->
     chunk.write_bytes(b"\x00\x01garbage")
     with pytest.raises(ValueError, match="masks_roi rows 0.. cannot be read"):
         export_mod.validate_merged_subject_mask_training_zarr(merged)
+
+
+# --- the registered id under --record-source-selection (real-data dry run, RedScare) ----
+
+
+def _registry_with(tmp_path: Path, stores: dict[str, Path]) -> Path:
+    from tests.unit.fisheye.registry_test_fixtures import registry_from_empty_template
+
+    path = tmp_path / "registry.sqlite"
+    registry_from_empty_template(path).close()
+    for rec, store in stores.items():
+        mfx.insert_dataset(path, f"registered_{rec}", store, kind="source_recording", use="training")
+    return path
+
+
+def test_a_registered_store_that_scan_zarr_refuses_exports_with_its_registered_id(tmp_path, stores) -> None:
+    """Like the RedScare store: NaN in its root metadata, so Registry.scan_zarr refuses it."""
+
+    from fisheye.registry.db import Registry
+
+    for store in stores.values():
+        group = _rw(store)
+        del group.attrs["dataset_id"]
+        group.attrs["metrics_summary"] = {"centroid_error_mean": float("nan")}
+    registry_path = _registry_with(tmp_path, stores)
+    probe = Registry(tmp_path / "probe.sqlite")
+    try:
+        with pytest.raises(Exception, match="strict JSON|NaN"):
+            probe.scan_zarr(stores["recA"])
+    finally:
+        probe.close()
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    rx.export(stores, out, registry=registry_path)
+    export = _open(out).attrs["training_export"]
+    assert [entry["dataset_id"] for entry in export[EXPORT_SOURCE_DIGESTS_KEY]] == [
+        "registered_recA", "registered_recB", "registered_recC"]
+    assert models.merged_export_lineage(out)["source_dataset_ids"] == [
+        "registered_recA", "registered_recB", "registered_recC"]
+    assert export["registry_registration"]["source_dataset_ids"] == [
+        "registered_recA", "registered_recB", "registered_recC"]
+
+
+def test_an_unregistered_store_is_refused_under_the_option(tmp_path, stores) -> None:
+    registry_path = _registry_with(tmp_path, {rec: path for rec, path in stores.items() if rec != "recB"})
+    out = tmp_path / "datasets" / "set_merged.zarr"
+    with pytest.raises(ValueError, match="registered per-recording stores only: .*registered as 0 datasets"):
+        rx.export(stores, out, registry=registry_path)
+    assert not out.exists() or not (out / SELECTION_RECEIPT_FILENAME).exists()
+
+
+def test_a_store_registered_as_another_kind_is_refused_under_the_option(tmp_path, stores) -> None:
+    registry_path = _registry_with(tmp_path, stores)
+    conn = sqlite3.connect(str(registry_path))
+    conn.execute("UPDATE datasets SET artifact_kind = 'derived_analysis' WHERE dataset_id = 'registered_recB'")
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="'registered_recB' is not a registered per-recording training store"):
+        rx.export(stores, tmp_path / "o.zarr", registry=registry_path)

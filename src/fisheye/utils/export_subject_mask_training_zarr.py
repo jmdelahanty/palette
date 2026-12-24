@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -727,6 +727,7 @@ def _register_merged_dataset_in_registry(
     set_id: Optional[str],
     set_name: Optional[str],
     training_summary: Dict[str, Any],
+    registered_source_dataset_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     registry = Registry(registry_path)
     try:
@@ -735,10 +736,14 @@ def _register_merged_dataset_in_registry(
             raise RuntimeError(f"Failed to register merged zarr: {merged_zarr}")
 
         source_dataset_ids: List[str] = []
-        for source_path in source_zarr_paths:
-            source_dataset_id = registry.scan_zarr(source_path)
-            if source_dataset_id:
-                source_dataset_ids.append(str(source_dataset_id))
+        if registered_source_dataset_ids is not None:
+            # --record-source-selection: the sources' registered ids, looked up read-only; no rescan.
+            source_dataset_ids = [str(item) for item in registered_source_dataset_ids]
+        else:
+            for source_path in source_zarr_paths:
+                source_dataset_id = registry.scan_zarr(source_path)
+                if source_dataset_id:
+                    source_dataset_ids.append(str(source_dataset_id))
         source_dataset_ids = sorted(set(source_dataset_ids))
 
         training_set_linked = False
@@ -873,6 +878,36 @@ class _SelectionSource:
     row_count: int
 
 
+def _registered_source_ids(source_specs: Sequence[SubjectMergeSourceSpec], registry_path: Path) -> List[str]:
+    """Each source's registered per-recording dataset id, by a read-only registry lookup.
+
+    Under ``--record-source-selection`` with ``--registry`` the id is the one
+    registry row for the store's path (``registered_per_recording_store``),
+    never a ``Registry.scan_zarr`` rescan; an unregistered store is refused.
+    """
+
+    import sqlite3
+
+    from fisheye.registry.promptable_mask_models import PromptableMaskModelError, registered_per_recording_store
+
+    if not Path(registry_path).is_file():
+        raise ValueError(f"registry does not exist: {registry_path}")
+    conn = sqlite3.connect(f"file:{Path(registry_path)}?mode=ro", uri=True)
+    try:
+        ids = []
+        for spec in source_specs:
+            path = Path(spec.source_zarr).expanduser().resolve()
+            try:
+                ids.append(registered_per_recording_store(conn, path=path, dataset_id=None)["dataset_id"])
+            except PromptableMaskModelError as exc:
+                raise ValueError(
+                    f"record_source_selection takes registered per-recording stores only: {exc}"
+                ) from None
+        return ids
+    finally:
+        conn.close()
+
+
 def _selection_sources_before_reading(
     source_specs: Sequence[SubjectMergeSourceSpec], *, registry_path: Optional[Path]
 ) -> List[_SelectionSource]:
@@ -883,8 +918,9 @@ def _selection_sources_before_reading(
     approval, channel availability, seed validity or edits are read.
     """
 
+    registered = _registered_source_ids(source_specs, registry_path) if registry_path is not None else None
     sources: List[_SelectionSource] = []
-    for spec in source_specs:
+    for position, spec in enumerate(source_specs):
         path = Path(spec.source_zarr).expanduser().resolve()
         root = zarr.open_group(str(path), mode="r", use_consolidated=False)
         stage_group = _normalize_subject_stage_group(spec.stage_group)
@@ -897,7 +933,8 @@ def _selection_sources_before_reading(
                              f"{own_crop_run!r}, which the selection digest covers.")
         sources.append(_SelectionSource(
             source_zarr=path,
-            dataset_id=_resolve_source_dataset_id(source_root=root, source_path=path, registry_path=registry_path),
+            dataset_id=(registered[position] if registered is not None
+                        else _resolve_source_dataset_id(source_root=root, source_path=path, registry_path=None)),
             subject_run=str(run),
             row_count=int(group["masks_roi"].shape[0]),
         ))
@@ -1094,13 +1131,18 @@ def export_merged_subject_mask_training_zarr_from_sources(
     resolved_sources = [
         _resolve_source_spec(
             spec,
-            registry_path=registry_path,
+            # A recorded selection names its sources by the ids resolved first
+            # (read-only registry lookup), never by a rescan of each store.
+            registry_path=None if selection_sources is not None else registry_path,
             target_schema_id=target_schema_id,
             requested_input_format=input_format,
             allow_unapproved_refined=allow_unapproved_refined,
         )
         for spec in source_specs
     ]
+    if selection_sources is not None:
+        resolved_sources = [replace(source, dataset_id=first.dataset_id)
+                            for source, first in zip(resolved_sources, selection_sources)]
 
     ref_source = resolved_sources[0]
     total_samples = int(sum(item.row_count for item in resolved_sources))
@@ -1506,6 +1548,8 @@ def export_merged_subject_mask_training_zarr_from_sources(
             set_id=_as_text(training_set_id),
             set_name=_as_text(training_set_name),
             training_summary=training_summary,
+            registered_source_dataset_ids=(
+                [source.dataset_id for source in resolved_sources] if selection_sources is not None else None),
         )
         training_export["registry_registration"] = registry_summary
         root.attrs["training_export"] = training_export

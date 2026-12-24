@@ -68,7 +68,6 @@ from fisheye.flow.chain import (
 )
 from fisheye.flow.config import FlowConfigError
 from fisheye.registry import promptable_mask_models as models
-from fisheye.registry.recording_identity_authority import canonical_dataset_path_hash
 from fisheye.segmentation.promptable_mask_prompt_recipes import effective_inference_parameters
 from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
 from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
@@ -101,21 +100,10 @@ def _read_only(registry: Path) -> sqlite3.Connection:
 
 
 def _registered_store(conn: sqlite3.Connection, *, path: Path | None, dataset_id: str | None) -> dict[str, Any]:
-    if dataset_id is None:
-        row = conn.execute(
-            "SELECT dataset_id FROM datasets WHERE path_hash = ? OR zarr_path = ? ORDER BY dataset_id",
-            (canonical_dataset_path_hash(path), str(path)),
-        ).fetchall()
-        if len(row) != 1:
-            raise SealRefused(f"{path} is registered as {len(row)} datasets; it must be exactly one")
-        dataset_id = str(row[0][0])
-    store = models.per_recording_store(conn, dataset_id)
-    if store is None:
-        raise SealRefused(f"dataset {dataset_id!r} is not a registered per-recording training store")
-    resolved = Path(store["zarr_path"]).expanduser().resolve()
-    if path is not None and resolved != path:
-        raise SealRefused(f"dataset {dataset_id!r} is registered at {resolved}, not {path}")
-    return {"dataset_id": dataset_id, "path": resolved}
+    try:
+        return models.registered_per_recording_store(conn, path=path, dataset_id=dataset_id)
+    except models.PromptableMaskModelError as exc:
+        raise SealRefused(str(exc)) from None
 
 
 def crop_run_facts(store: Path, crop_run: str) -> dict[str, Any]:

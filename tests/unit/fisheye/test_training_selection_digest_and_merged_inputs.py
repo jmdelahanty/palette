@@ -232,12 +232,24 @@ def _export_with_records(world: dict) -> None:
             subject_run=RUN, subject_label_schema="subject_v1_lr", record_source_selection=True)
 
 
-def test_a_merged_export_with_per_source_digests_of_registered_stores_is_promotable(merged_world) -> None:
+def test_a_merged_export_with_per_source_digests_is_refused_only_by_the_conversion_rule(merged_world) -> None:
+    """Every check of the merged export verifies; only the missing COCO conversion declaration remains."""
+
     _export_with_records(merged_world)
-    result = _register_and_promote(merged_world, merged_world["document"])
-    assert result["status"] == "success"
-    assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
-    assert result["re_verified"]
+    _register(merged_world, merged_world["document"])
+    conn = sqlite3.connect(str(merged_world["registry"]))
+    try:
+        evidence = json.loads(conn.execute(f"SELECT evidence_json FROM {inputs.TABLE} "
+                                           "WHERE role = 'merged_training_zarr'").fetchone()[0])
+    finally:
+        conn.close()
+    assert evidence[models.SOURCE_SELECTION_CHECK_KEY]["verified"] is True
+    with pytest.raises(models.PromptableMaskModelError) as refused:
+        _promote(merged_world)
+    assert str(refused.value) == (
+        f"model {mfx.RUN_ID!r} cannot be promoted: merged export 'set_merged': no declared, verified COCO "
+        "conversion (training_data_export input) names it by tree digest; a model trained through the "
+        "conversion must record it")
 
 
 def test_per_source_digests_written_by_hand_into_an_export_are_not_promotable(merged_world) -> None:
@@ -262,15 +274,20 @@ def _row(registry_path: Path, table: str) -> dict:
         conn.close()
 
 
-def test_promotion_changes_only_the_status_and_lookups_follow_it(merged_world) -> None:
+def test_promotion_changes_only_the_status_and_lookups_follow_it(merged_world, monkeypatch) -> None:
+    """The promotion mechanics, with promotability forced: no real model is promotable in this version."""
+
     _export_with_records(merged_world)
     _register(merged_world, merged_world["document"])
+    monkeypatch.setattr(models, "_promotability", lambda conn, rows: (True, []))
     before = (_row(merged_world["registry"], "training_runs"), _row(merged_world["registry"], "training_models"))
     conn = sqlite3.connect(str(merged_world["registry"]))
     try:
         with pytest.raises(models.PromptableMaskModelError, match="unattended use takes only 'success'"):
             models.resolve_unattended_promptable_mask_model(conn, mfx.RUN_ID)
-        assert models.promote_promptable_mask_model(conn, mfx.RUN_ID)["status"] == "success"
+        result = models.promote_promptable_mask_model(conn, mfx.RUN_ID)
+        assert result["status"] == "success" and result["re_verified"]
+        assert any("nothing is re-hashed" in item for item in result["not_re_verified"])
         assert models.resolve_unattended_promptable_mask_model(conn, mfx.RUN_ID).status == "success"
         with pytest.raises(models.PromptableMaskModelError, match="only 'awaiting_promotion'"):
             models.promote_promptable_mask_model(conn, mfx.RUN_ID)
