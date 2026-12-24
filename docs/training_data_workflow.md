@@ -975,7 +975,14 @@ again until it is re-approved.
   draws the corrected outlines before the approval too, and rows viewed then
   still count. Regenerating the version from the corrected masks is the
   alternative, at a cost: a masks-head version starts fresh, so hand-placed
-  points (fins included) and hand corrections are lost. Opening the tasks never fails the
+  points (fins included) and hand corrections are lost. To keep the Apply
+  quick, this step compares only rows the mask editor marked edited
+  (`edit_applied`) plus the rows of an open re-approval task
+  (`check_mask_derivation_rows`), and falls back to the full check when that
+  cannot be trusted; the offer event records which comparison ran and why.
+  A row changed outside the editor is missed there but still found by the
+  keypoint editor, the re-approval and export, which always check every row.
+  Opening the tasks never fails the
   mask Apply: an error is recorded once per Apply
   (`mask_reapproval_task_error`), the Apply's effects still complete, and the
   notice says the re-approval task could not be created. That Apply's effects

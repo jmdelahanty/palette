@@ -59,7 +59,9 @@ from fisheye.training.mask_derivation_currency import (
     UNVERIFIABLE,
     MaskReapprovalError,
     check_mask_derivation,
+    check_mask_derivation_rows,
     mask_derivation_compared_runs,
+    mask_derivation_edited_rows,
     mask_derivation_row_digests,
     mask_derivation_row_pixels,
     reapprove_mask_derived_rows,
@@ -180,6 +182,21 @@ def _runtime_outdated_digests(runtime: Any, check) -> dict[int, dict[str, str]] 
     return digests
 
 
+ROW_LIST_TEXT_LIMIT = 20
+
+
+def capped_row_list(rows: Any, limit: int = ROW_LIST_TEXT_LIMIT) -> str:
+    """Row numbers for human-readable text: the first ``limit``, then "and N more".
+
+    Structured fields keep the full lists; only prose is capped. The editor's
+    ``cappedRowList`` (keypoint_editor.js) renders the same way.
+    """
+    values = [str(int(row)) for row in rows]
+    shown = ", ".join(values[:limit])
+    more = len(values) - limit
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
 def regeneration_cost(head_source: str | None) -> str:
     """What regenerating a mask-derived version from the corrected masks loses."""
     if head_source == "masks":
@@ -192,7 +209,7 @@ def regeneration_cost(head_source: str | None) -> str:
 
 def _outdated_message(check, state, rows) -> tuple[str, list[str]]:
     """The notice for an outdated version, and its next steps in order."""
-    listed = ", ".join(str(row["roi_idx"]) for row in rows)
+    listed = capped_row_list(row["roi_idx"] for row in rows)
     head = (
         f"These labels were derived from masks that have since been corrected "
         f"({', '.join(check.changed_channels)}) in {len(rows)} row(s): ROI {listed}. "
@@ -842,6 +859,57 @@ def _ensure_reapproval_task(store, runtime, *, archive, zarr_path, run, check, a
 
 
 NO_TASK_NOT_APPROVED = "not_approved_yet_reapprove_after_approval"
+# How the Apply effect decided which rows are outdated (``comparison_path``).
+EDITED_ROWS_PATH = "edited_rows"
+FULL_PATH = "full"
+
+
+def _open_task_rows(store: Any, *, recording_id: str, archive: str, run: str) -> set[int]:
+    """Rows of the open re-approval tasks of one version."""
+    rows: set[int] = set()
+    for task in store.list_tasks(recording_id=str(recording_id)):
+        if is_reapproval_task(task, archive=archive, run=run) and str(
+            task.get("state") or ""
+        ) in OPEN_TASK_STATES:
+            rows.update(int(value) for value in task["scope"].get("target_roi_indices") or ())
+    return rows
+
+
+def apply_effect_mask_derivation(store: Any, root: Any, run: str, *, recording_id: str, archive: str):
+    """The Apply effect's currency answer for one version, and how it was reached.
+
+    Compares only candidate rows (``check_mask_derivation_rows``): rows with
+    ``edit_applied`` in any compared editable run
+    (``mask_derivation_edited_rows``) plus the rows of the version's open
+    re-approval task. When that premise cannot be established the full
+    check runs instead and the reason is kept. Returns ``(check, comparison)``
+    where ``comparison`` is ``{comparison_path, candidate_row_count, row_count,
+    fallback_reason}``. Only the Apply effect uses this; the editor, the
+    re-approval POST and export use the full check, so a row this misses (a
+    write that bypassed ``edit_applied``) is still found and required there.
+    """
+    pose = root[_keypoint_run_path(run)]
+    rows_total = int(pose["keypoints_roi"].shape[0]) if "keypoints_roi" in pose else None
+    edited, reason = mask_derivation_edited_rows(root, run)
+    if edited is None:
+        check = check_mask_derivation(root, run)
+        return check, {
+            "comparison_path": FULL_PATH,
+            "candidate_row_count": rows_total,
+            "row_count": rows_total,
+            "fallback_reason": reason,
+        }
+    candidates = set(edited) | _open_task_rows(
+        store, recording_id=recording_id, archive=archive, run=run
+    )
+    candidates = sorted(row for row in candidates if rows_total is None or 0 <= row < rows_total)
+    check = check_mask_derivation_rows(root, run, candidates)
+    return check, {
+        "comparison_path": EDITED_ROWS_PATH,
+        "candidate_row_count": len(candidates),
+        "row_count": rows_total,
+        "fallback_reason": None,
+    }
 
 
 def mask_reapproval_tasks_after_refused_refresh(
@@ -850,7 +918,10 @@ def mask_reapproval_tasks_after_refused_refresh(
     """Open re-approval tasks for approved versions a mask Apply left outdated; once per Apply.
 
     Covers every mask-derived keypoint version compared with the applied mask
-    run that is outdated now. Re-approval keeps an existing approval, so only
+    run that is outdated now, judged on candidate rows only
+    (``apply_effect_mask_derivation``; each version entry records the
+    comparison path, candidate and total row counts and any fallback
+    reason). Re-approval keeps an existing approval, so only
     an approved version gets a task; an outdated version in any other review
     state gets none and is listed in the event's ``versions`` with
     ``task_opened: false`` and ``no_task_reason``: labeling goes on, the
@@ -880,15 +951,20 @@ def mask_reapproval_tasks_after_refused_refresh(
             continue
         if mask_run not in mask_derivation_compared_runs(root, name):
             continue
-        check = check_mask_derivation(root, name)
+        check, comparison = apply_effect_mask_derivation(
+            store, root, name, recording_id=runtime.recording_id, archive=archive
+        )
         state = _review_state(pose.attrs)
         version = {
             "refined_run": name,
             "status": check.status,
+            # From the comparison named in ``comparison_path`` (the task's
+            # rows and, for a version not approved, the offered count).
             "outdated_row_count": len(check.outdated_rows),
             "review_state": state,
             "head_source": check.head_source,
             "task_opened": False,
+            **comparison,
         }
         if check.status == OUTDATED and state != APPROVED:
             version["no_task_reason"] = NO_TASK_NOT_APPROVED

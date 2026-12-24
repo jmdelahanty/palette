@@ -492,6 +492,14 @@
       refreshControls();
     }
 
+    // Row numbers in prose: the first 20, then "and N more" (the server's
+    // capped_row_list renders the same way; the structured lists stay whole).
+    function cappedRowList(rows, limit=20) {
+      const values = (Array.isArray(rows) ? rows : []).map((item) => String(item));
+      const more = values.length - limit;
+      return values.slice(0, limit).join(", ") + (more > 0 ? " and " + more + " more" : "");
+    }
+
     // Labels derived from masks that were corrected afterwards: say so, and
     // offer re-approval against the corrected masks where it applies.
     function renderMaskReapproval(state) {
@@ -526,8 +534,8 @@
       const changedSince = Array.isArray(notice.rows_changed_since_viewed)
         ? notice.rows_changed_since_viewed.filter((item) => Number(item) !== shownNow) : [];
       const viewLine = !toView || notice.status !== "outdated" ? ""
-        : (toView.length ? " Rows still to view (ROI): " + toView.join(", ") + "." : " You have viewed every outdated row.")
-          + (changedSince.length ? " Masks changed since you viewed (ROI): " + changedSince.join(", ") + "; view them again." : "");
+        : (toView.length ? " Rows still to view (ROI): " + cappedRowList(toView) + "." : " You have viewed every outdated row.")
+          + (changedSince.length ? " Masks changed since you viewed (ROI): " + cappedRowList(changedSince) + "; view them again." : "");
       const text = document.getElementById("mask-reapproval-notice");
       if (text) text.textContent = String(notice.message || "") + viewLine + rowLine;
       const button = document.getElementById("mask-reapproval-button");
@@ -564,7 +572,7 @@
           ...(Array.isArray(data.rows_changed_since_viewed) ? data.rows_changed_since_viewed : []),
         ].map((item) => item.roi_idx);
         if (pending.length) {
-          setStatus("View these rows with the corrected mask outline first: ROI " + pending.join(", ") + ".", true);
+          setStatus("View these rows with the corrected mask outline first: ROI " + cappedRowList(pending) + ".", true);
         } else if (data.details) {
           setStatus(String(data.details), true);
         }

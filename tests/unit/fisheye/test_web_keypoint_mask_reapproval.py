@@ -72,6 +72,25 @@ def _paint(path, run_path, row, channel, y, x):
     masks[row, channel] = current
 
 
+def _apply_paint(path, run_path, row, channel, y, x):
+    """``_paint`` plus what the mask Apply records with it.
+
+    The Apply's writer sets ``edit_applied[row, channel]`` to whether the
+    row's channel now differs from its seed, the sealed masks. The Apply
+    effect judges only such rows, so tests of the effect edit this way.
+    """
+    _paint(path, run_path, row, channel, y, x)
+    root = _root(path, "a")
+    group = root[run_path]
+    sealed = root[f"subject_mask_runs/{group.attrs['source_subject_mask_run']}"]
+    sealed_channel = list(sealed.attrs["mask_labels"]).index(list(group.attrs["mask_labels"])[channel])
+    differs = not np.array_equal(
+        np.asarray(group["masks_roi"][row, channel]),
+        np.asarray(sealed["masks_roi"][row, sealed_channel]),
+    )
+    group["edit_applied"][row, channel] = differs
+
+
 def _stamp_revision(path, run_path, revision, apply_id):
     """What a mask Apply stamps on the run it wrote (commit_mask_edit_revision)."""
     _root(path, "a")[run_path].attrs.update(
@@ -407,7 +426,7 @@ def test_refused_refresh_opens_one_reapproval_task_per_version_and_revision(mask
     assert set(offer) == {"tail_refresh_status", "tail_refresh_detail", "tail_refresh_mask_revision"}
     assert _reapproval_tasks(store) == []
 
-    _paint(path, edit, 0, LEFT, 26, 58)
+    _apply_paint(path, edit, 0, LEFT, 26, 58)
     _stamp_revision(path, edit, 1, "apply-1")
     runtime = _mask_runtime(store, path, result)
     offer = refresh_training_tail_after_mask_apply(
@@ -431,7 +450,7 @@ def test_refused_refresh_opens_one_reapproval_task_per_version_and_revision(mask
     assert tail_successor_offer(store, runtime) == offer
 
     # A later edit changes the outdated rows: the older task is superseded.
-    _paint(path, edit, 2, LEFT, 26, 58)
+    _apply_paint(path, edit, 2, LEFT, 26, 58)
     _stamp_revision(path, edit, 2, "apply-2")
     runtime = _mask_runtime(store, path, result)
     later = refresh_training_tail_after_mask_apply(
@@ -442,7 +461,7 @@ def test_refused_refresh_opens_one_reapproval_task_per_version_and_revision(mask
     assert store.get_task(offered["task_id"])["state"] == "superseded"
     assert store.get_task(newer["task_id"])["scope"]["target_roi_indices"] == [0, 2]
     # An edit that leaves the same rows outdated keeps the open task.
-    _paint(path, edit, 2, LEFT, 27, 58)
+    _apply_paint(path, edit, 2, LEFT, 27, 58)
     _stamp_revision(path, edit, 3, "apply-3")
     runtime = _mask_runtime(store, path, result)
     same = refresh_training_tail_after_mask_apply(
@@ -463,7 +482,7 @@ def test_whole_recording_assignment_leaves_the_task_to_the_assignee(mask_version
         run_name=mask_run, component_name="eye_left",
         scope={"zarr_path": str(path), "refined_run": mask_run},
     )
-    _paint(path, result["paths"]["mask_edit"], 1, BODY, 60, 64)
+    _apply_paint(path, result["paths"]["mask_edit"], 1, BODY, 60, 64)
     runtime = _mask_runtime(store, path, result, user="alice")
     offer = refresh_training_tail_after_mask_apply(
         store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=1
@@ -669,7 +688,7 @@ def test_an_unapproved_outdated_version_gets_no_task_until_it_is_approved(mask_v
     edit = result["paths"]["mask_edit"]
     _set_state(path, run, "needs_review")
     store = _store(tmp_path, "alice")
-    _paint(path, edit, 0, LEFT, 26, 58)
+    _apply_paint(path, edit, 0, LEFT, 26, 58)
     _stamp_revision(path, edit, 1, "apply-1")
     runtime = _mask_runtime(store, path, result)
     offer = refresh_training_tail_after_mask_apply(
@@ -700,7 +719,7 @@ def test_one_apply_opens_a_task_for_the_approved_version_only(mask_version, tmp_
     )
     other = second["paths"]["pose_edit"].split("/")[1]  # snapshotted from it; not reviewed
     store = _store(tmp_path, "alice")
-    _paint(path, edit, 1, SWIM, 43, 64)
+    _apply_paint(path, edit, 1, SWIM, 43, 64)
     _stamp_revision(path, edit, 1, "apply-1")
     runtime = _mask_runtime(store, path, result)
     offer = refresh_training_tail_after_mask_apply(
@@ -850,7 +869,7 @@ def test_a_failing_task_write_is_recorded_once_per_apply(mask_version, tmp_path)
     edit = result["paths"]["mask_edit"]
     store = _failing_store(tmp_path)
     store.fail_upsert = True
-    _paint(path, edit, 0, LEFT, 26, 58)
+    _apply_paint(path, edit, 0, LEFT, 26, 58)
     _stamp_revision(path, edit, 1, "apply-1")
     runtime = _mask_runtime(store, path, result)
     for _ in range(2):  # a failing effect run twice
@@ -869,14 +888,14 @@ def test_a_failing_supersede_is_handled_like_a_failing_task_write(mask_version, 
     path, result, run = mask_version
     edit = result["paths"]["mask_edit"]
     store = _failing_store(tmp_path)
-    _paint(path, edit, 0, LEFT, 26, 58)
+    _apply_paint(path, edit, 0, LEFT, 26, 58)
     _stamp_revision(path, edit, 1, "apply-1")
     runtime = _mask_runtime(store, path, result)
     (first,) = refresh_training_tail_after_mask_apply(
         store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=1
     )["tail_refresh_tasks"]
     store.fail_supersede = True
-    _paint(path, edit, 2, LEFT, 26, 58)
+    _apply_paint(path, edit, 2, LEFT, 26, 58)
     _stamp_revision(path, edit, 2, "apply-2")
     runtime = _mask_runtime(store, path, result)
     offer = refresh_training_tail_after_mask_apply(
@@ -901,14 +920,14 @@ def test_a_replacement_task_that_cannot_be_created_restores_the_older_task(mask_
     path, result, run = mask_version
     edit = result["paths"]["mask_edit"]
     store = _failing_store(tmp_path)
-    _paint(path, edit, 0, LEFT, 26, 58)
+    _apply_paint(path, edit, 0, LEFT, 26, 58)
     _stamp_revision(path, edit, 1, "apply-1")
     runtime = _mask_runtime(store, path, result)
     (first,) = refresh_training_tail_after_mask_apply(
         store=store, runtime=runtime, apply_id="apply-1", expected_mask_revision=1
     )["tail_refresh_tasks"]
     store.fail_upsert = True
-    _paint(path, edit, 2, LEFT, 26, 58)
+    _apply_paint(path, edit, 2, LEFT, 26, 58)
     _stamp_revision(path, edit, 2, "apply-2")
     runtime = _mask_runtime(store, path, result)
     offer = refresh_training_tail_after_mask_apply(
