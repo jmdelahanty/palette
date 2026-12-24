@@ -810,3 +810,146 @@ def measure_mask_ellipse_darkness_weighted(
     return DarknessWeightedEllipseResult(
         success=True, ellipse=ellipse, centroid=centroid, failure_reason=None, **qc
     )
+
+
+# ---------------------------------------------------------------------------
+# Edge-ruler variants (pixel-ruler plan step 1).
+#
+# The functions above return points on the raster-index ruler: pixel row ``r``,
+# column ``c`` is the point ``(c, r)``.  Palette's ``continuous`` label means
+# the pixel-edge ruler, on which that pixel's centre is ``(c + 0.5, r + 0.5)``
+# (docs/design/2026-10-12-coordinate-spaces-contract/README.md §2;
+# pixel_ruler_unification_2026-12-23.md beside it).
+#
+# Each ``*_edge`` function below calls its raster-index original unchanged and
+# adds 0.5 px to every returned point (centroids, ellipse centres, contour
+# points) through ``raster_index_points_to_pixel_edge``.  Lengths, angles, areas, boxes (already half-open pixel
+# edges), validity flags and failure reasons are returned as the original
+# returns them.  So every edge value equals
+# ``raster_index_points_to_pixel_edge(stored raster value)`` exactly, which is
+# the crosswalk for stored raster-index outputs.  The originals and their
+# goldens are not changed; producers adopt these only through a named
+# successor version that records ``stored_point_convention``.
+# ---------------------------------------------------------------------------
+
+STORED_POINT_CONVENTION_RASTER_INDEX = "raster_index"
+STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE = "continuous_pixel_edge"
+RASTER_INDEX_TO_PIXEL_EDGE_OFFSET_PX = 0.5
+
+
+def raster_index_points_to_pixel_edge(points: np.ndarray) -> np.ndarray:
+    """Return float32 raster-index points as pixel-edge points.
+
+    Adds 0.5 in float64 and rounds once to float32.  NaN stays NaN.  The last
+    axis holds ``(x, y)``, or more coordinates that are all positions, such as
+    a flattened contour.  Never pass a length, an angle or a box.
+    """
+
+    values = np.asarray(points, dtype=np.float64)
+    return (values + RASTER_INDEX_TO_PIXEL_EDGE_OFFSET_PX).astype(np.float32)
+
+
+def _ellipse_centre_to_pixel_edge(ellipse: np.ndarray) -> np.ndarray:
+    shifted = np.array(ellipse, dtype=np.float32, copy=True)
+    shifted[..., 0:2] = raster_index_points_to_pixel_edge(shifted[..., 0:2])
+    return shifted
+
+
+def mask_pixel_centroid_edge(mask: np.ndarray) -> np.ndarray:
+    """``mask_pixel_centroid`` on the pixel-edge ruler: ``[x, y]`` or NaNs if empty."""
+
+    return raster_index_points_to_pixel_edge(mask_pixel_centroid(mask))
+
+
+def batch_mask_spatial_metrics_edge(masks: np.ndarray) -> dict[str, np.ndarray]:
+    """``batch_mask_spatial_metrics`` with ``centroid_xy`` on the pixel-edge ruler.
+
+    Only ``centroid_xy`` differs: present masks gain 0.5 px per axis, and absent
+    masks keep the original's ``0.0`` with ``centroid_valid`` False.  Area,
+    validity flags and the half-open ``bbox_xyxy`` are the original's arrays.
+    """
+
+    metrics = batch_mask_spatial_metrics(masks)
+    centroid = metrics["centroid_xy"]
+    present = metrics["mask_present"]
+    shifted = raster_index_points_to_pixel_edge(centroid)
+    metrics["centroid_xy"] = np.where(present[..., None], shifted, centroid).astype(np.float32, copy=False)
+    return metrics
+
+
+def extract_mask_contour_edge(mask: np.ndarray, min_points: int) -> np.ndarray | None:
+    """``extract_mask_contour`` with points on the pixel-edge ruler.
+
+    The points are still boundary pixels' centres, not the pixel-edge outline.
+    """
+
+    contour = extract_mask_contour(mask, min_points)
+    return None if contour is None else raster_index_points_to_pixel_edge(contour)
+
+
+def measure_mask_ellipse_edge(
+    mask: np.ndarray,
+    min_contour_points: int = 5,
+    min_axis_length_px: float = 1.0,
+    min_foreground_pixels: int = DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS,
+) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray | None, str | None]:
+    """``measure_mask_ellipse`` with centre, centroid and contour on the pixel-edge ruler."""
+
+    success, ellipse, centroid, contour, reason = measure_mask_ellipse(
+        mask,
+        min_contour_points=min_contour_points,
+        min_axis_length_px=min_axis_length_px,
+        min_foreground_pixels=min_foreground_pixels,
+    )
+    return (
+        success,
+        _ellipse_centre_to_pixel_edge(ellipse),
+        raster_index_points_to_pixel_edge(centroid),
+        None if contour is None else raster_index_points_to_pixel_edge(contour),
+        reason,
+    )
+
+
+def measure_mask_ellipse_moments_edge(
+    mask: np.ndarray,
+    weights: np.ndarray | None = None,
+    min_foreground_pixels: int = DEFAULT_MIN_ELLIPSE_FOREGROUND_PIXELS,
+    min_axis_length_px: float = 1.0,
+) -> tuple[bool, np.ndarray, np.ndarray, None, str | None]:
+    """``measure_mask_ellipse_moments`` with centre and centroid on the pixel-edge ruler."""
+
+    success, ellipse, centroid, contour, reason = measure_mask_ellipse_moments(
+        mask,
+        weights,
+        min_foreground_pixels=min_foreground_pixels,
+        min_axis_length_px=min_axis_length_px,
+    )
+    return (
+        success,
+        _ellipse_centre_to_pixel_edge(ellipse),
+        raster_index_points_to_pixel_edge(centroid),
+        contour,
+        reason,
+    )
+
+
+def measure_mask_ellipse_darkness_weighted_edge(
+    image: np.ndarray | None,
+    mask: np.ndarray,
+    other_mask: np.ndarray | None = None,
+    in_frame: np.ndarray | None = None,
+    recipe: DarknessWeightedEyeGeometryRecipe = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+) -> DarknessWeightedEllipseResult:
+    """``measure_mask_ellipse_darkness_weighted`` with centre and centroid on the pixel-edge ruler.
+
+    QC values, success and failure reason are unchanged.  A recipe that stores
+    this output needs its own recipe id; the v1 recipe record describes
+    raster-index coordinates.
+    """
+
+    result = measure_mask_ellipse_darkness_weighted(image, mask, other_mask, in_frame, recipe)
+    return dataclasses.replace(
+        result,
+        ellipse=_ellipse_centre_to_pixel_edge(result.ellipse),
+        centroid=raster_index_points_to_pixel_edge(result.centroid),
+    )
