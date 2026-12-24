@@ -6,8 +6,11 @@ import pytest
 
 from scripts.ci_pytest_junit_summary import summarize_junit_reports
 from scripts.ci_pytest_timings import (
+    baseline_coverage,
     build_duration_baseline,
     measured_duration_seconds,
+    recorded_duration_seconds,
+    report_coverage,
     runtime_source_sha256,
 )
 from scripts.run_ci_pytest_shards_local import build_shard_command
@@ -224,6 +227,77 @@ def test_duration_baseline_is_hash_bound_and_falls_back_after_source_change(
         )
         is None
     )
+    # Scheduling keeps the recorded runtime of an edited file.
+    assert recorded_duration_seconds(
+        test_file,
+        repository_root=tmp_path,
+        baseline=baseline,
+    ) == 12.5
+    unrecorded = tmp_path / "tests/unit/test_beta.py"
+    unrecorded.write_text("def test_beta():\n    assert True\n", encoding="utf-8")
+    assert (
+        recorded_duration_seconds(
+            unrecorded,
+            repository_root=tmp_path,
+            baseline=baseline,
+        )
+        is None
+    )
+    assert baseline_coverage(
+        [test_file, unrecorded],
+        repository_root=tmp_path,
+        baseline=baseline,
+    ) == {
+        "current": [],
+        "stale": ["tests/unit/test_alpha.py"],
+        "unrecorded": ["tests/unit/test_beta.py"],
+    }
+    report = report_coverage(
+        [test_file, unrecorded],
+        repository_root=tmp_path,
+        baseline=baseline,
+    )
+    assert "2 test files, 0 current, 1 stale, 1 unrecorded" in report
+    assert "1 of 2 test files have no recorded runtime" in report
+
+
+def test_duration_baseline_can_skip_timed_files_absent_from_the_checkout(
+    tmp_path: Path,
+) -> None:
+    test_file = tmp_path / "tests/unit/test_alpha.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_alpha():\n    assert True\n", encoding="utf-8")
+    summary_path = tmp_path / "summary.json"
+    summary_path.write_text(
+        """{
+          "schema_id": "palette.ci_pytest_file_durations",
+          "schema_version": 1,
+          "files": {
+            "tests/unit/test_alpha.py": {
+              "duration_seconds": 2.0,
+              "testcase_count": 1
+            },
+            "tests/unit/test_only_in_a_pull_request.py": {
+              "duration_seconds": 9.0,
+              "testcase_count": 3
+            }
+          }
+        }""",
+        encoding="utf-8",
+    )
+    arguments = {
+        "repository_root": tmp_path,
+        "source_ref": "local-test",
+        "recorded_at_utc": "2026-12-24T00:00:00Z",
+    }
+
+    with pytest.raises(FileNotFoundError, match="test_only_in_a_pull_request"):
+        build_duration_baseline([summary_path], **arguments)
+    baseline = build_duration_baseline(
+        [summary_path], skip_missing=True, **arguments
+    )
+    assert list(baseline["files"]) == ["tests/unit/test_alpha.py"]
+    assert baseline["generated_from"]["minimum_file_sample_count"] == 1
 
 
 def test_refine_collector_runtime_identity_includes_shared_case_source(

@@ -1,5 +1,21 @@
 #!/usr/bin/env python3
-"""Build and consume hash-bound pytest per-file duration baselines."""
+"""Build and consume hash-bound pytest per-file duration baselines.
+
+Sharding costs a test file by its recorded p75 runtime. A file edited since the
+baseline was recorded keeps that runtime (see ``recorded_duration_seconds``);
+only a file with no entry falls back to the source-size proxy, and no proxy
+predicts those well, so refresh the baseline when ``--report`` shows many.
+
+Refresh from the newest successful CI runs (needs an authenticated ``gh``)::
+
+    scripts/py scripts/ci_pytest_timings.py --latest-successful-runs 6 \
+        --skip-missing --source-ref "$(git rev-parse HEAD)" \
+        --recorded-at-utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+Report coverage of the current checkout (never fails; no network)::
+
+    scripts/py scripts/ci_pytest_timings.py --report
+"""
 
 from __future__ import annotations
 
@@ -8,7 +24,10 @@ from collections import defaultdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
+import subprocess
+import tempfile
 from typing import Mapping, Sequence
 
 
@@ -18,6 +37,12 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE_PATH = Path(__file__).with_name(
     "ci_pytest_duration_baseline.json"
 )
+CI_WORKFLOW_FILE = "ci.yml"
+DURATION_ARTIFACT_PATTERN = "pytest-duration-shard-*"
+# Share of test files with no recorded runtime above which ``--report`` asks
+# for a refresh. On 2026-12-24 the 21% of files with no entry held 36% of the
+# measured test time and the longest shard ran 30 minutes instead of 19.
+UNRECORDED_WARNING_FRACTION = 0.05
 
 # Thin collector modules schedule unchanged cases from one non-collected helper.
 # Include that helper in their effective source identity so timing evidence goes
@@ -99,14 +124,12 @@ def load_duration_baseline(path: Path = DEFAULT_BASELINE_PATH) -> dict[str, obje
     return payload
 
 
-def measured_duration_seconds(
+def _baseline_record(
     path: Path,
     *,
     repository_root: Path,
     baseline: Mapping[str, object],
-) -> float | None:
-    """Return hash-current p75 runtime, or ``None`` for fallback scheduling."""
-
+) -> Mapping[str, object] | None:
     try:
         relative = path.resolve().relative_to(repository_root.resolve()).as_posix()
     except ValueError:
@@ -115,7 +138,19 @@ def measured_duration_seconds(
     if not isinstance(files, Mapping):
         return None
     record = files.get(relative)
-    if not isinstance(record, Mapping):
+    return record if isinstance(record, Mapping) else None
+
+
+def measured_duration_seconds(
+    path: Path,
+    *,
+    repository_root: Path,
+    baseline: Mapping[str, object],
+) -> float | None:
+    """Return hash-current p75 runtime, or ``None`` when stale or unrecorded."""
+
+    record = _baseline_record(path, repository_root=repository_root, baseline=baseline)
+    if record is None:
         return None
     if record.get("source_sha256") != runtime_source_sha256(
         path,
@@ -124,6 +159,47 @@ def measured_duration_seconds(
         return None
     duration = float(record["duration_seconds_p75"])
     return max(0.05, duration)
+
+
+def recorded_duration_seconds(
+    path: Path,
+    *,
+    repository_root: Path,
+    baseline: Mapping[str, object],
+) -> float | None:
+    """Return the recorded p75 runtime even when the source has since changed.
+
+    Scheduling only. Against six CI runs on 2026-12-24, the 129 files edited
+    since the 2026-09-24 baseline were mis-costed by 5,536 s in total by the
+    source-size proxy and by 392 s by their stale recorded runtime.
+    """
+
+    record = _baseline_record(path, repository_root=repository_root, baseline=baseline)
+    if record is None:
+        return None
+    return max(0.05, float(record["duration_seconds_p75"]))
+
+
+def baseline_coverage(
+    test_files: Sequence[Path],
+    *,
+    repository_root: Path,
+    baseline: Mapping[str, object],
+) -> dict[str, list[str]]:
+    """Classify test files as ``current``, ``stale`` or ``unrecorded``."""
+
+    repository_root = repository_root.resolve()
+    coverage: dict[str, list[str]] = {"current": [], "stale": [], "unrecorded": []}
+    for path in test_files:
+        relative = path.resolve().relative_to(repository_root).as_posix()
+        arguments = {"repository_root": repository_root, "baseline": baseline}
+        if measured_duration_seconds(path, **arguments) is not None:
+            coverage["current"].append(relative)
+        elif recorded_duration_seconds(path, **arguments) is not None:
+            coverage["stale"].append(relative)
+        else:
+            coverage["unrecorded"].append(relative)
+    return coverage
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
@@ -144,6 +220,7 @@ def build_duration_baseline(
     source_ref: str,
     recorded_at_utc: str,
     excluded_paths: Sequence[str] = (),
+    skip_missing: bool = False,
 ) -> dict[str, object]:
     """Build a deterministic p50/p75 baseline from shard summary artifacts."""
 
@@ -171,6 +248,9 @@ def build_duration_baseline(
             continue
         path = repository_root / relative
         if not path.is_file():
+            if skip_missing:
+                # Pull-request runs time files that are not in this checkout.
+                continue
             raise FileNotFoundError(f"Timed pytest collector is missing: {relative}")
         files[relative] = {
             "source_sha256": runtime_source_sha256(
@@ -195,31 +275,167 @@ def build_duration_baseline(
             "recorded_at_utc": recorded_at_utc,
             "source_ref": source_ref,
             "summary_count": len(summary_paths),
-            "minimum_file_sample_count": min(len(values) for values in durations.values()),
+            "minimum_file_sample_count": min(
+                (int(record["sample_count"]) for record in files.values()),
+                default=0,
+            ),
         },
         "files": files,
     }
 
 
+def _gh(arguments: Sequence[str]) -> str:
+    return subprocess.run(
+        ["gh", *arguments],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=REPOSITORY_ROOT,
+    ).stdout
+
+
+def latest_successful_run_ids(count: int) -> list[str]:
+    """Return the newest ``count`` successful CI run IDs of this repository."""
+
+    if count <= 0:
+        raise ValueError("count must be positive")
+    listing = _gh(
+        [
+            "run", "list", "--workflow", CI_WORKFLOW_FILE, "--status", "success",
+            "--limit", str(count), "--json", "databaseId",
+        ]
+    )
+    return [str(run["databaseId"]) for run in json.loads(listing)]
+
+
+def download_run_summaries(run_ids: Sequence[str], directory: Path) -> list[Path]:
+    """Download the per-shard duration summaries of the given CI runs."""
+
+    summaries: list[Path] = []
+    for run_id in run_ids:
+        if not run_id.isdigit():
+            raise ValueError(f"Invalid CI run ID: {run_id!r}")
+        target = directory / run_id
+        _gh(
+            [
+                "run", "download", run_id, "--pattern", DURATION_ARTIFACT_PATTERN,
+                "--dir", str(target),
+            ]
+        )
+        found = sorted(target.glob("*/pytest-shard-*.json"))
+        if not found:
+            raise FileNotFoundError(f"CI run {run_id} has no duration summaries")
+        summaries.extend(found)
+    return summaries
+
+
+def report_coverage(
+    test_files: Sequence[Path],
+    *,
+    repository_root: Path,
+    baseline: Mapping[str, object],
+) -> str:
+    """Describe how much of the checkout the baseline covers; never fails."""
+
+    coverage = baseline_coverage(
+        test_files, repository_root=repository_root, baseline=baseline
+    )
+    generated = baseline.get("generated_from")
+    recorded_at = (
+        generated.get("recorded_at_utc") if isinstance(generated, Mapping) else None
+    )
+    counts = ", ".join(f"{len(paths)} {name}" for name, paths in coverage.items())
+    lines = [
+        f"pytest duration baseline recorded {recorded_at}: "
+        f"{len(test_files)} test files, {counts}"
+    ]
+    unrecorded = len(coverage["unrecorded"])
+    if unrecorded > UNRECORDED_WARNING_FRACTION * len(test_files):
+        prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+        lines.append(
+            f"{prefix}{unrecorded} of {len(test_files)} test files have no recorded "
+            "runtime, so CI shards are balanced by source size for them; refresh "
+            "scripts/ci_pytest_duration_baseline.json (see scripts/ci_pytest_timings.py)"
+        )
+    return "\n".join(lines)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--summary", type=Path, action="append", required=True)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--summary", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--run-id",
+        action="append",
+        default=[],
+        help="CI run whose duration artifacts are downloaded with gh.",
+    )
+    parser.add_argument(
+        "--latest-successful-runs",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Also use the newest N successful CI runs.",
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_BASELINE_PATH)
-    parser.add_argument("--source-ref", required=True)
-    parser.add_argument("--recorded-at-utc", required=True)
+    parser.add_argument("--source-ref")
+    parser.add_argument("--recorded-at-utc")
     parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument(
+        "--skip-missing",
+        action="store_true",
+        help="Ignore timed files that are not in this checkout.",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="Print baseline coverage of this checkout and exit 0.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    payload = build_duration_baseline(
-        args.summary,
-        repository_root=REPOSITORY_ROOT,
-        source_ref=args.source_ref,
-        recorded_at_utc=args.recorded_at_utc,
-        excluded_paths=args.exclude,
-    )
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.report:
+        baseline = (
+            load_duration_baseline(args.output)
+            if args.output.is_file()
+            else {"files": {}}
+        )
+        test_files = sorted((REPOSITORY_ROOT / "tests").rglob("test_*.py"))
+        print(
+            report_coverage(
+                test_files, repository_root=REPOSITORY_ROOT, baseline=baseline
+            )
+        )
+        return 0
+    if not args.source_ref or not args.recorded_at_utc:
+        parser.error("--source-ref and --recorded-at-utc are required")
+    run_ids = list(args.run_id)
+    if args.latest_successful_runs:
+        run_ids.extend(
+            run_id
+            for run_id in latest_successful_run_ids(args.latest_successful_runs)
+            if run_id not in run_ids
+        )
+    if not args.summary and not run_ids:
+        parser.error("give --summary, --run-id or --latest-successful-runs")
+    with tempfile.TemporaryDirectory() as download_root:
+        summaries = [
+            *args.summary,
+            *download_run_summaries(run_ids, Path(download_root)),
+        ]
+        payload = build_duration_baseline(
+            summaries,
+            repository_root=REPOSITORY_ROOT,
+            source_ref=args.source_ref,
+            recorded_at_utc=args.recorded_at_utc,
+            excluded_paths=args.exclude,
+            skip_missing=args.skip_missing,
+        )
     args.output.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
