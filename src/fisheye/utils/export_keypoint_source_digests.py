@@ -4,7 +4,7 @@
 feeds ``training_export["source_run_digests"]`` in one
 :class:`KeypointSourceReads` per source: the shared
 ``SourceReadLog`` (arrays as read, paths looked for and absent, deciding
-attributes; ``fisheye.shared.training_export_source_digest``) with the four
+attributes; ``fisheye.shared.training_export_source_digest``) with the five
 things only this exporter needs:
 
 - which arrays are per crop row. Those are hashed at the rows exported
@@ -21,6 +21,10 @@ things only this exporter needs:
   (``arrays_reread_with_other_values``);
 - which store a path is in: the source store, or the annotation store of a
   source whose labels are kept apart (``"store": "annotation"``).
+- the mask-derivation check the legacy kind ran before exporting: its status,
+  the run it ran on and the attributes of that run it resolved on
+  (:meth:`KeypointSourceReads.note_mask_derivation`), so that
+  ``fisheye.utils.check_training_export_source_digests`` can run it again.
 
 :func:`keypoint_source_record` turns the log into the source's record.
 """
@@ -51,6 +55,7 @@ from fisheye.shared.training_export_source_digest import (
     strings_as_bytes,
 )
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
+from fisheye.training.mask_derivation_currency import NOT_APPLICABLE
 
 EXPORT_TOOL = "fisheye.utils.export_keypoint_training_zarr"
 LABELS = "labels"
@@ -87,6 +92,18 @@ ANNOTATION_SCHEMA_ATTRS = (
 REFINED_BINDING_ATTRS = ("source_keypoints_run", "source_keypoint_run", "source_bindings")
 # _resolve_row_gate_selection orders bound refined runs by the first of these:
 REFINED_ORDER_ATTRS = ("created_utc", "timestamp_utc")
+# check_mask_derivation (fisheye.training.mask_derivation_currency), on the run it is
+# given: ``schema_id`` says whether the run is a mask-derived version at all; for one
+# that is, the other two name its head source, its sealed derivation masks and the
+# editable mask runs those are compared with. The masks themselves and a mask
+# re-approval record are not recorded: the check command runs the check again.
+MASK_DERIVATION_RUN_ATTRS = ("schema_id",)
+MASK_DERIVATION_VERSION_ATTRS = ("schema_id", "source_bindings", "source_subject_mask_run")
+# The record keys of that check, as the legacy kind writes them. The store key is
+# written only for a checked run in the annotation store.
+MASK_DERIVATION_STATUS_KEY = "mask_derivation_status"
+MASK_DERIVATION_CHECKED_RUN_KEY = "mask_derivation_checked_run"
+MASK_DERIVATION_CHECKED_RUN_STORE_KEY = "mask_derivation_checked_run_store"
 # Read by both materialized inspectors and, for the skeleton edges, by discovery:
 _MATERIALIZED_COMMON_ATTRS = (
     "schema_id",
@@ -127,6 +144,14 @@ def _same_values(first: np.ndarray, second: np.ndarray) -> bool:
     if first.dtype.hasobject or first.dtype.kind == "T":
         return first.tolist() == second.tolist()
     return np.ascontiguousarray(first).tobytes() == np.ascontiguousarray(second).tobytes()
+
+
+def mask_derivation_attribute_names(status: Any) -> Tuple[str, ...]:
+    """The attributes of the checked run the mask-derivation check resolved on to answer ``status``."""
+
+    if str(status) == NOT_APPLICABLE:
+        return MASK_DERIVATION_RUN_ATTRS
+    return MASK_DERIVATION_VERSION_ATTRS
 
 
 class KeypointSourceReads(SourceReadLog):
@@ -198,6 +223,23 @@ class KeypointSourceReads(SourceReadLog):
         """The child groups of ``path`` that were listed to choose from (``@members``)."""
 
         self.note_attribute(path, NODE_MEMBERS, True, sorted(str(name) for name in names), store=store)
+
+    def note_mask_derivation(self, run_path: Any, attrs: Mapping[str, Any], status: Any, *,
+                             store: Optional[str] = None) -> None:
+        """The mask-derivation check as the export ran it on the run at ``run_path``.
+
+        Records its status, the run, the store when that is the annotation
+        store, and the attributes of the run the check resolved on
+        (``MASK_DERIVATION_RUN_ATTRS``, or ``MASK_DERIVATION_VERSION_ATTRS``
+        for a mask-derived version), each with its presence.
+        """
+
+        status_text = str(status)
+        self.extra[MASK_DERIVATION_STATUS_KEY] = status_text
+        self.extra[MASK_DERIVATION_CHECKED_RUN_KEY] = _relative(run_path)
+        if store is not None:
+            self.extra[MASK_DERIVATION_CHECKED_RUN_STORE_KEY] = store
+        self.note_attributes(run_path, attrs, mask_derivation_attribute_names(status_text), store=store)
 
 
 class _StoreRuns:
@@ -318,10 +360,16 @@ __all__ = [
     "IMAGES",
     "KeypointSourceReads",
     "LABELS",
+    "MASK_DERIVATION_CHECKED_RUN_KEY",
+    "MASK_DERIVATION_CHECKED_RUN_STORE_KEY",
+    "MASK_DERIVATION_RUN_ATTRS",
+    "MASK_DERIVATION_STATUS_KEY",
+    "MASK_DERIVATION_VERSION_ATTRS",
     "MATERIALIZED_RUN_ATTRS",
     "RECOVERED_RUN_ATTRS",
     "REFINED_BINDING_ATTRS",
     "REFINED_ORDER_ATTRS",
     "SELECTED_ROWS",
     "keypoint_source_record",
+    "mask_derivation_attribute_names",
 ]

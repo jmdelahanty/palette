@@ -2055,10 +2055,13 @@ def _discover_merge_sources(
             annotation_group,
             run_name=annotation_run,
         )
-        # The check ran on this run (the one resolved before the row gate).
-        reads.extra["mask_derivation_status"] = str(mask_derivation.status)
-        reads.extra["mask_derivation_checked_run"] = (
-            f"{annotation_parent_name}/{annotation_run}"
+        # The check ran on this run (the one resolved before the row gate); the
+        # record keeps the attributes of it that the check resolved on.
+        reads.note_mask_derivation(
+            f"{annotation_parent_name}/{annotation_run}",
+            annotation_group.attrs,
+            mask_derivation.status,
+            store=annotation_group_store,
         )
         dataset_id = (
             _as_text(dataset.get("dataset_id"))

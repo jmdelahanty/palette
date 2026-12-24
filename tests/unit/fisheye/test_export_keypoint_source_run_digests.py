@@ -628,6 +628,8 @@ def test_the_record_lists_what_was_absent_and_the_attributes_read(tmp_path: Path
         (RAW, "kpt_shape", True),
         (RAW, "pose_model_schema_binding", False),
         (RAW, "pose_schema", True),
+        # The mask-derivation check ran on this run and read its schema.
+        (RAW, "schema_id", False),
         (RAW, "skeleton_id", True),
         (RAW, "source_bindings", False),
     ]
