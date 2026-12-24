@@ -771,6 +771,19 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
     ``constant_qp`` keep them apart.  The run is only read.
     """
 
+    return _acquisition_crop_evidence_and_row_codes(run)[0]
+
+
+def _acquisition_crop_evidence_and_row_codes(
+    run: Any,
+) -> tuple[dict[str, Any], np.ndarray | None]:
+    """The evidence report and the per-row codes it was computed from.
+
+    The codes are returned, in stored row order, only when ``pixel_source_codes``
+    is one known ``uint8`` code per ``roi_images`` row (the report's
+    ``pixel_source_codes`` piece is ``present``); otherwise ``None``.
+    """
+
     attrs = run.attrs
     provider = attrs.get("training_materialization_provider", _ABSENT)
     report: dict[str, Any] = {
@@ -790,7 +803,7 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
                 "contract_name": None,
             }
         )
-        return report
+        return report, None
 
     pieces: dict[str, dict[str, Any]] = {}
 
@@ -944,6 +957,7 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
 
     row_count: int | None = None
     fallback_rows: int | None = None
+    row_codes: np.ndarray | None = None
     if "pixel_source_codes" not in run:
         add("pixel_source_codes", _ABSENT, "uint8, one code per roi_images row")
     else:
@@ -971,6 +985,7 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
                     int(code) for code in np.unique(codes[~np.isin(codes, known)])
                 )
             else:
+                row_codes = codes
                 row_count = int(codes.shape[0])
                 fallback_rows = int(
                     np.count_nonzero(
@@ -1027,7 +1042,7 @@ def acquisition_crop_pixel_contract_evidence(run: Any) -> dict[str, Any]:
             "contract_name": ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME if named else None,
         }
     )
-    return report
+    return report, row_codes
 
 
 def _describe_unnamed(report: Mapping[str, Any]) -> str:
@@ -1039,6 +1054,93 @@ def _describe_unnamed(report: Mapping[str, Any]) -> str:
     if report.get("fallback_row_count"):
         detail.append(f"{report['fallback_row_count']} full-frame fallback row(s)")
     return "; ".join(detail)
+
+
+def sampled_acquisition_crop_row_pixel_contract(run: Any) -> dict[str, Any] | None:
+    """What an acquisition-hybrid training crop run's evidence names, by run and by row.
+
+    The one implementation of the pixel-contract rule for this provider;
+    :func:`sampled_acquisition_crop_roi_pixel_contract` returns its
+    ``run_contract``.  Runs of any other provider return ``None``.  Otherwise:
+
+    - ``run_contract``: the canonical acquisition crop-video contract
+      (``orange_mono_pynvvc_luma_uint8_v1``) when
+      :func:`acquisition_crop_pixel_contract_evidence` returns the ``named``
+      verdict (an admitted compression, every piece of evidence present, and
+      no full-frame fallback row), else ``None``.
+    - ``row_contract``: that same contract when every condition holds except
+      the every-row one, that is, when the evidence report lists no reason
+      other than ``fallback_row`` (maintainer decision 2026-12-24: rows from
+      the crop video carry the shared name, fallback rows stay unnamed), else
+      ``None``.  It is the contract of the rows ``crop_video_rows`` marks, and
+      of no other row.
+    - ``crop_video_rows``: one bool per stored row, in ``roi_images`` row
+      order, true where ``pixel_source_codes`` is the crop-video code; ``None``
+      when ``row_contract`` is ``None``.
+    - ``other_row_sources``: the count of rows of every other code, keyed by
+      the label the run's own code map gives that code
+      (``sampled_images_full_fallback``); empty when ``row_contract`` is
+      ``None`` or every row is crop video.
+    - ``unnamed_reasons``: the evidence report's ``unnamed_reasons``.
+
+    A declared ``roi_pixel_contract`` or ``roi_pixel_contract_name`` speaks for
+    the whole run: it must equal ``run_contract``, and a declaration the
+    evidence does not support for every row (a run with a fallback row
+    included) is refused with the reason.
+    """
+
+    report, row_codes = _acquisition_crop_evidence_and_row_codes(run)
+    if report["verdict"] == EVIDENCE_VERDICT_NOT_THIS_PROVIDER:
+        return None
+    attrs = run.attrs
+    other_reasons = [
+        reason for reason in report["unnamed_reasons"] if reason != EVIDENCE_VERDICT_FALLBACK_ROW
+    ]
+    row_contract = (
+        orange_mono_pynvvc_luma_pixel_contract(
+            source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
+        )
+        if not other_reasons
+        else None
+    )
+    expected = row_contract if report["verdict"] == EVIDENCE_VERDICT_NAMED else None
+    raw_contract = attrs.get("roi_pixel_contract")
+    raw_name = attrs.get("roi_pixel_contract_name")
+    if expected is None:
+        if raw_contract is not None or raw_name is not None:
+            raise ValueError(
+                "Acquisition-hybrid training crop run declares a pixel contract "
+                f"its evidence does not establish ({_describe_unnamed(report)})."
+            )
+    else:
+        if raw_contract is not None and normalize_pixel_contract(raw_contract) != expected:
+            raise ValueError(
+                "Acquisition-hybrid training crop run declares roi_pixel_contract "
+                "that differs from the crop-video PyNvVC luma contract its "
+                "evidence establishes."
+            )
+        if raw_name is not None and raw_name != expected["name"]:
+            raise ValueError(
+                "Acquisition-hybrid training crop run declares roi_pixel_contract_name "
+                f"{raw_name!r}, which differs from the crop-video PyNvVC luma "
+                "contract its evidence establishes."
+            )
+    crop_video_rows: np.ndarray | None = None
+    other_row_sources: dict[str, int] = {}
+    if row_contract is not None:
+        if row_codes is None:  # pragma: no cover
+            raise AssertionError("Complete acquisition crop evidence must include the row codes.")
+        _, code_map = declared_pixel_source_code_map(attrs)
+        crop_video_rows = row_codes == ACQUISITION_HYBRID_CROP_VIDEO_PIXEL_SOURCE_CODE
+        for code in np.unique(row_codes[~crop_video_rows]).tolist():
+            other_row_sources[code_map[str(int(code))]] = int(np.count_nonzero(row_codes == code))
+    return {
+        "run_contract": expected,
+        "row_contract": row_contract,
+        "crop_video_rows": crop_video_rows,
+        "other_row_sources": other_row_sources,
+        "unnamed_reasons": list(report["unnamed_reasons"]),
+    }
 
 
 def sampled_acquisition_crop_roi_pixel_contract(run: Any) -> dict[str, Any] | None:
@@ -1058,41 +1160,14 @@ def sampled_acquisition_crop_roi_pixel_contract(run: Any) -> dict[str, Any] | No
     what the evidence establishes, and a declaration the evidence does not
     support is refused with the reason.  Runs of any other provider return
     ``None``.
+
+    A run with fallback rows is unnamed as a run; its crop-video rows are named
+    by row (:func:`sampled_acquisition_crop_row_pixel_contract`, the one
+    implementation this function also returns from).
     """
 
-    report = acquisition_crop_pixel_contract_evidence(run)
-    if report["verdict"] == EVIDENCE_VERDICT_NOT_THIS_PROVIDER:
-        return None
-    attrs = run.attrs
-    expected = (
-        orange_mono_pynvvc_luma_pixel_contract(
-            source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
-        )
-        if report["verdict"] == EVIDENCE_VERDICT_NAMED
-        else None
-    )
-    raw_contract = attrs.get("roi_pixel_contract")
-    raw_name = attrs.get("roi_pixel_contract_name")
-    if expected is None:
-        if raw_contract is not None or raw_name is not None:
-            raise ValueError(
-                "Acquisition-hybrid training crop run declares a pixel contract "
-                f"its evidence does not establish ({_describe_unnamed(report)})."
-            )
-        return None
-    if raw_contract is not None and normalize_pixel_contract(raw_contract) != expected:
-        raise ValueError(
-            "Acquisition-hybrid training crop run declares roi_pixel_contract "
-            "that differs from the crop-video PyNvVC luma contract its "
-            "evidence establishes."
-        )
-    if raw_name is not None and raw_name != expected["name"]:
-        raise ValueError(
-            "Acquisition-hybrid training crop run declares roi_pixel_contract_name "
-            f"{raw_name!r}, which differs from the crop-video PyNvVC luma "
-            "contract its evidence establishes."
-        )
-    return expected
+    by_row = sampled_acquisition_crop_row_pixel_contract(run)
+    return None if by_row is None else by_row["run_contract"]
 
 
 def build_training_crop_materialization_binding(
@@ -1404,6 +1479,7 @@ __all__ = [
     "SAMPLED_ACQUISITION_CROP_HYBRID_PYNVVC_LUMA_DECODE_BACKENDS",
     "acquisition_crop_pixel_contract_evidence",
     "sampled_acquisition_crop_roi_pixel_contract",
+    "sampled_acquisition_crop_row_pixel_contract",
     "TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE",
     "TRAINING_CROP_MATERIALIZATION_BINDING_SCHEMA_ID",
     "TRAINING_CROP_MATERIALIZATION_BINDING_SCHEMA_VERSION",

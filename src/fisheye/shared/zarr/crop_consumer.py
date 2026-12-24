@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+import numpy as np
+
 from fisheye.shared.orange_crop_compression import crop_run_source_compression
 from fisheye.shared.roi_pixel_contract import (
     SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
@@ -35,7 +37,7 @@ from fisheye.shared.zarr.crop_pixel_authority import (
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_bytes
 from fisheye.shared.zarr.training_crop_materialization import (
-    sampled_acquisition_crop_roi_pixel_contract,
+    sampled_acquisition_crop_row_pixel_contract,
 )
 
 
@@ -335,12 +337,28 @@ def authoritative_crop_roi_pixel_contract(
     contract together with the compression record.
     """
 
+    return _authoritative_contract_and_rows(crop_group, run_id=run_id)[0]
+
+
+def _authoritative_contract_and_rows(
+    crop_group: Any,
+    *,
+    run_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The run's authoritative contract and, for the one rule that has rows, its by-row result.
+
+    The second value is ``sampled_acquisition_crop_row_pixel_contract``'s
+    result when that rule decided the run (a training crop run of the
+    acquisition-hybrid provider that no earlier source profile claimed), and
+    ``None`` for every other run.
+    """
+
     strict_contract = strict_crop_required_roi_pixel_contract(
         crop_group,
         run_id=run_id,
     )
     if strict_contract is not None:
-        return strict_contract
+        return strict_contract, None
 
     source_pixels = str(
         crop_group.attrs.get("source_pixels") or crop_group.attrs.get("roi_pixel_provider") or ""
@@ -353,7 +371,7 @@ def authoritative_crop_roi_pixel_contract(
                 "Hybrid acquisition/full-frame crop run does not declare its "
                 "exact per-row pixel-source routing contract."
             )
-        return expected
+        return expected, None
     if source_pixels != SOURCE_PIXELS_ACQUISITION_CROP_VIDEO:
         # A reviewed training crop run written by the acquisition-hybrid
         # provider (sampled_acquisition_crop_video_hybrid) is named the
@@ -366,7 +384,10 @@ def authoritative_crop_roi_pixel_contract(
         # fallback row stays unnamed: the hybrid contract above routes rows
         # through ``source_pixel_kind_codes`` with another kind map, so it
         # does not describe that run.  Every other run returns None, as before.
-        return sampled_acquisition_crop_roi_pixel_contract(crop_group)
+        # The crop-video rows of a run with fallback rows are named by row
+        # (crop_run_row_pixel_sources; maintainer decision 2026-12-24).
+        by_row = sampled_acquisition_crop_row_pixel_contract(crop_group)
+        return (None if by_row is None else by_row["run_contract"]), by_row
     expected = orange_mono_pynvvc_luma_pixel_contract(
         source_pixels=SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
     )
@@ -376,7 +397,24 @@ def authoritative_crop_roi_pixel_contract(
             "Acquisition crop-video run declares a pixel contract that differs "
             "from its authoritative PyNvVC luma source profile."
         )
-    return expected
+    return expected, None
+
+
+def _contract_with_recorded_compression(
+    contract: dict[str, Any] | None,
+    compression: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Keep ``contract`` only beside a recorded, admitted compression.
+
+    Returns ``(contract, None)`` or ``(None, unnamed_reason)``.  The one place
+    the paired readers decide this, for a run and for its rows.
+    """
+
+    if contract is None:
+        return None, "no_authoritative_pixel_contract"
+    if compression["status"] != "recorded":
+        return None, f"compression_{compression['status']}"
+    return contract, None
 
 
 def crop_run_pixel_source(
@@ -394,25 +432,142 @@ def crop_run_pixel_source(
     resolver keeps its existing behaviour for existing callers.
     """
 
+    return _crop_run_pixel_source_and_rows(crop_group, run_id=run_id)[0]
+
+
+def _crop_run_pixel_source_and_rows(
+    crop_group: Any,
+    *,
+    run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     compression = crop_run_source_compression(crop_group)
-    contract = authoritative_crop_roi_pixel_contract(crop_group, run_id=run_id)
-    unnamed_reason: str | None = None
-    if contract is None:
-        unnamed_reason = "no_authoritative_pixel_contract"
-    elif compression["status"] != "recorded":
-        unnamed_reason = f"compression_{compression['status']}"
-        contract = None
+    contract, by_row = _authoritative_contract_and_rows(crop_group, run_id=run_id)
+    contract, unnamed_reason = _contract_with_recorded_compression(contract, compression)
     return {
         "contract": contract,
         "contract_name": None if contract is None else contract.get("name"),
         "compression": compression,
         "unnamed_reason": unnamed_reason,
+    }, by_row
+
+
+_ROW_AXIS_ARRAYS = ("roi_images", "roi_coordinates_full", "pixel_source_codes")
+
+
+def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
+    """The run's stored row count, refusing per-row arrays of different lengths.
+
+    The rows are those of ``roi_images`` when the run stores pixels and of
+    ``roi_coordinates_full`` (one crop window per row in every crop layout)
+    otherwise.  ``pixel_source_codes``, when present, must have one entry per
+    row.  Only shapes are read.
+    """
+
+    lengths: dict[str, int] = {}
+    for name in _ROW_AXIS_ARRAYS:
+        shape = getattr(crop_group[name], "shape", None) if name in crop_group else None
+        if shape:
+            lengths[name] = int(shape[0])
+    row_axis = [name for name in ("roi_images", "roi_coordinates_full") if name in lengths]
+    if not row_axis:
+        raise ValueError(
+            f"Crop run {run_id!r} stores neither roi_images nor roi_coordinates_full; "
+            "its rows cannot be counted."
+        )
+    row_count = lengths[row_axis[0]]
+    if any(length != row_count for length in lengths.values()):
+        raise ValueError(
+            f"Crop run {run_id!r} per-row arrays differ in length ({lengths}); "
+            "its rows cannot be named."
+        )
+    return row_count
+
+
+def crop_run_row_pixel_sources(
+    crop_group: Any,
+    *,
+    run_id: str,
+) -> dict[str, Any]:
+    """Which stored rows of a crop run have a named pixel format, and which do not.
+
+    The per-row companion of :func:`crop_run_pixel_source` (maintainer decision
+    2026-12-24, on "Name by row: rows from the crop video carry the shared
+    name with the compression record, fallback rows stay unnamed, and seeding
+    takes only the named rows": "I agree with this").  Returns:
+
+    - ``contract`` / ``contract_name``: the pixel contract of the named rows,
+      or ``None`` when no row is named;
+    - ``compression``: the run's compression record, exactly as
+      :func:`crop_run_pixel_source` returns it;
+    - ``named_rows``: one bool per stored row, in stored row order;
+    - ``row_count``, ``named_row_count``, ``unnamed_row_count``;
+    - ``unnamed_row_reasons``: unnamed rows counted by reason, summing to
+      ``unnamed_row_count``.  A full-frame fallback row is counted under the
+      label the run's own code map gives it (``sampled_images_full_fallback``);
+      when the whole run is unnamed for a run-level reason, every row is
+      counted under that reason.  Empty when every row is named;
+    - ``unnamed_reason``: ``None`` when at least one row is named, otherwise
+      :func:`crop_run_pixel_source`'s reason for the run;
+    - ``evidence_unnamed_reasons``: for a training crop run of the
+      acquisition-hybrid provider, the ``unnamed_reasons`` of
+      ``acquisition_crop_pixel_contract_evidence``; ``None`` for other runs.
+
+    A run :func:`crop_run_pixel_source` names has every row named, with that
+    contract.  A training crop run of the acquisition-hybrid provider that is
+    unnamed only because it has full-frame fallback rows has its crop-video
+    rows (``pixel_source_codes`` 0) named ``orange_mono_pynvvc_luma_uint8_v1``,
+    under every other condition of the run-level rule: the same evidence, an
+    admitted and recorded compression, a known code map version, and no
+    whole-run declaration.  Its fallback rows carry no pixel format name.
+    Every other unnamed run has no named row; nothing is inferred.  Whatever
+    :func:`crop_run_pixel_source` refuses is refused here, and so is a run
+    whose per-row arrays differ in length.
+    """
+
+    run_source, by_row = _crop_run_pixel_source_and_rows(crop_group, run_id=run_id)
+    row_count = _stored_row_count(crop_group, run_id=run_id)
+    compression = run_source["compression"]
+    contract = run_source["contract"]
+    unnamed_reason = run_source["unnamed_reason"]
+    if contract is not None:
+        named_rows = np.ones(row_count, dtype=bool)
+        unnamed_row_reasons: dict[str, int] = {}
+    else:
+        named_rows = np.zeros(row_count, dtype=bool)
+        unnamed_row_reasons = {str(unnamed_reason): row_count} if row_count else {}
+        # The acquisition-hybrid rule holds except for its every-row
+        # condition: the crop-video rows take the name the run would have,
+        # beside the same recorded compression; the other rows take none.
+        row_contract = None if by_row is None else by_row["row_contract"]
+        row_contract, _ = _contract_with_recorded_compression(row_contract, compression)
+        if row_contract is not None:
+            named_rows = np.array(by_row["crop_video_rows"], dtype=bool)
+            if named_rows.shape != (row_count,):  # pragma: no cover
+                raise AssertionError("Crop-video rows must be one per stored row.")
+            unnamed_row_reasons = dict(by_row["other_row_sources"])
+            if named_rows.any():
+                contract, unnamed_reason = row_contract, None
+    named_row_count = int(np.count_nonzero(named_rows))
+    if sum(unnamed_row_reasons.values()) != row_count - named_row_count:  # pragma: no cover
+        raise AssertionError("Unnamed row reasons must account for every unnamed row.")
+    return {
+        "contract": contract,
+        "contract_name": None if contract is None else contract.get("name"),
+        "compression": compression,
+        "named_rows": named_rows,
+        "row_count": row_count,
+        "named_row_count": named_row_count,
+        "unnamed_row_count": row_count - named_row_count,
+        "unnamed_row_reasons": unnamed_row_reasons,
+        "unnamed_reason": unnamed_reason,
+        "evidence_unnamed_reasons": None if by_row is None else list(by_row["unnamed_reasons"]),
     }
 
 
 __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
     "crop_run_pixel_source",
+    "crop_run_row_pixel_sources",
     "CROP_RUN_REFERENCE_SCHEMA_ID",
     "CROP_RUN_REFERENCE_SCHEMA_VERSION",
     "CROP_RUN_REFERENCE_SIGNED_PROFILE",

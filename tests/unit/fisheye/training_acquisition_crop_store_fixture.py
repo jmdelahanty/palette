@@ -170,6 +170,7 @@ def build_acquisition_crop_training_store(
     monkeypatch: Any,
     *,
     fallback_row: bool = False,
+    every_row_fallback: bool = False,
     lossy_qp: int | None = None,
     decode_backend: str = CROP_VIDEO_DECODE_BACKEND,
     crop_run: str = CROP_RUN,
@@ -178,7 +179,9 @@ def build_acquisition_crop_training_store(
 
     ``fallback_row=True`` marks the crop-video frame of the first reviewed row
     blank, so that row (and any other on the same frame) takes the full-frame
-    fallback.  ``lossy_qp`` makes the crop video a
+    fallback.  ``every_row_fallback=True`` marks the crop-video frame of every
+    reviewed row blank, so no row comes from the crop video.  ``lossy_qp``
+    makes the crop video a
     ``palette.orange_crop_cqp_gop1.v1`` constant-QP source whose recorder
     summary is the real 2026-12-07 QP-29 summary in tests/fixtures.  Registry writes are
     disabled for the duration of the test.
@@ -203,6 +206,8 @@ def build_acquisition_crop_training_store(
     blank_frames = (
         {acquisition_frames[int(reviewed_frames.min())]} if fallback_row else set()
     )
+    if every_row_fallback:
+        blank_frames = {acquisition_frames[int(frame)] for frame in reviewed_frames}
     recording = tmp_path / "recording"
     paths = _write_recording(
         recording,
@@ -230,6 +235,9 @@ def build_acquisition_crop_training_store(
         gpu_id: int,
     ) -> tuple[dict[int, np.ndarray], dict[str, Any]]:
         assert expected_shape_hw == ROI_HW
+        if not frame_indices:
+            # What the real decoder returns when no row comes from the crop video.
+            return {}, {"backend": "not_run_no_acquisition_rows", "seek_count": 0}
         frames = {int(index): crop_video_frame(int(index)) for index in sorted(set(frame_indices))}
         decoded.update(frames)
         return frames, {
