@@ -8,11 +8,17 @@ not find, and the attributes it read that decide what is exported
 ``fisheye.shared.training_export_source_digest``). This command re-reads each
 source and compares. A part is ``unchanged`` only when every recorded array
 re-reads to the recorded digest, no path recorded absent exists now, and
-every recorded attribute has the presence and value it had.
+every recorded attribute has the presence and value it had. A source whose
+labels were read from a second store (``annotation_store_path``) has that
+store opened too, and the arrays, absent paths, attributes and runs recorded
+with ``"store": "annotation"`` are looked up there.
 
 ``unchanged`` does not cover content the exporter never looked at, attributes
-it did not record, rows of per-row arrays it did not read (frames that were
-not exported), or edits made while the export was running.
+it did not record, rows of per-row arrays it did not read (frames or crop rows
+that were not exported), or edits made while the export was running. A source
+recorded with ``arrays_reread_with_other_values`` is reported with that fact
+whatever its status: the export read an array twice and the two reads
+differed, so the export itself may be internally inconsistent.
 
 Read-only: the export and every source store are opened with mode ``r``;
 nothing is written and no registry is opened or imported.
@@ -33,14 +39,19 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from fisheye.shared.training_export_source_digest import (
+    ANNOTATION_STORE_PATH_KEY,
+    ARRAYS_REREAD_KEY,
     COMPONENT_REVIEW_STATES_KEY,
     PARTS,
     ROWS_SELECTED,
     SOURCE_RUN_DIGESTS_KEY,
+    STORE_ANNOTATION,
+    STORE_KEY,
     SourceDigestError,
     component_review_states,
     recompute_source_part,
     run_reference_for_arrays,
+    source_uses_annotation_store,
     store_node,
     validate_source_run_digests,
 )
@@ -127,13 +138,18 @@ def _selected_rows(export_root: Any, part_record: Mapping[str, Any], source_inde
     return rows_values[member_values == int(source_index)].astype(np.int64, copy=False)
 
 
-def _run_reports(store_root: Any, source: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _run_reports(
+    store_root: Any, source: Mapping[str, Any], annotation_root: Any | None = None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     reports: list[dict[str, Any]] = []
     groups: dict[str, Any] = {}
     for role, key, part in (("label", "label_runs", "labels"), ("image", "image_runs", "images")):
         for reference in source[key]:
             path = str(reference["path"])
-            group = store_node(store_root, path)
+            # A run in the annotation store is looked up there, with the arrays read from that store.
+            store = reference.get(STORE_KEY)
+            root = annotation_root if store == STORE_ANNOTATION else store_root
+            group = store_node(root, path)
             present = group is not None and not hasattr(group, "dtype")
             report: dict[str, Any] = {
                 "role": role,
@@ -145,10 +161,13 @@ def _run_reports(store_root: Any, source: Mapping[str, Any]) -> tuple[list[dict[
                 "edit_revision_unparsed_now": None,
                 "edit_revision_changed": None,
             }
+            if store is not None:
+                report[STORE_KEY] = store
             if present:
                 groups[path] = group
                 now = run_reference_for_arrays(
-                    store_root, path, [entry["path"] for entry in source[part]["arrays"]]
+                    root, path,
+                    [entry["path"] for entry in source[part]["arrays"] if entry.get(STORE_KEY) == store],
                 )
                 report["edit_revision_now"] = now["edit_revision"]
                 report["edit_revision_unparsed_now"] = now.get(_UNPARSED)
@@ -160,6 +179,14 @@ def _run_reports(store_root: Any, source: Mapping[str, Any]) -> tuple[list[dict[
     return reports, groups
 
 
+def _reread_remark(entry: Mapping[str, Any]) -> str:
+    where = " (annotation store)" if entry.get(STORE_KEY) == STORE_ANNOTATION else ""
+    return (
+        f"the export read {entry.get('path')}{where} twice and the two reads differed, "
+        "so the export itself may be internally inconsistent"
+    )
+
+
 def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]:
     report: dict[str, Any] = {
         "source_index": int(source["source_index"]),
@@ -169,16 +196,35 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
         "detail": [],
         "runs": [],
     }
-    store_root, problem = _open_read_only(Path(source["store_path"]))
-    if store_root is None:
-        report["status"] = STATUS_STORE_MISSING
-        report["detail"].append(str(problem))
-        return report
-    report["runs"], groups = _run_reports(store_root, source)
-    missing = [run["path"] for run in report["runs"] if not run["present"]]
+    reread = source.get(ARRAYS_REREAD_KEY)
+    if isinstance(reread, list) and reread:
+        # Said whatever the status turns out to be: it is about the export, not about the source now.
+        report[ARRAYS_REREAD_KEY] = [
+            {**entry, "meaning": _reread_remark(entry)} for entry in reread if isinstance(entry, Mapping)
+        ]
+    # The source store, then the annotation store when the record names one that it read.
+    roots: dict[str, Any] = {}
+    stores = [("source store", source["store_path"])]
+    if ANNOTATION_STORE_PATH_KEY in source:
+        report[ANNOTATION_STORE_PATH_KEY] = source[ANNOTATION_STORE_PATH_KEY]
+        if source_uses_annotation_store(source):
+            stores.append(("annotation store", source[ANNOTATION_STORE_PATH_KEY]))
+    for name, recorded_path in stores:
+        roots[name], problem = _open_read_only(Path(recorded_path))
+        if roots[name] is None:
+            report["status"] = STATUS_STORE_MISSING
+            # A one-store record keeps the bare reason; with a second store, which one is said.
+            report["detail"].append(str(problem) if len(stores) == 1 else f"{name}: {problem}")
+            return report
+    store_root, annotation_root = roots["source store"], roots.get("annotation store")
+    report["runs"], groups = _run_reports(store_root, source, annotation_root)
+    missing = [run for run in report["runs"] if not run["present"]]
     if missing:
         report["status"] = STATUS_RUN_MISSING
-        report["detail"].extend(f"{path} is absent" for path in missing)
+        report["detail"].extend(
+            f"{run['path']} is absent" + (" from the annotation store" if run.get(STORE_KEY) else "")
+            for run in missing
+        )
         return report
     changed: dict[str, bool] = {}
     for part in PARTS:
@@ -186,6 +232,7 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
         now = recompute_source_part(
             store_root, recorded, part=part,
             selected_rows=_selected_rows(export_root, recorded, int(source["source_index"])),
+            annotation_store_root=annotation_root,
         )
         changed[part] = not now["unchanged"]
         report[part] = {
@@ -265,7 +312,10 @@ def _revision_text(value: Any, unparsed: Any = None) -> str:
 def _source_line(source: Mapping[str, Any]) -> str:
     fields = [f"source {source['source_index']}", str(source["dataset_id"] or "-"), source["status"],
               str(source["store_path"])]
+    if source.get(ANNOTATION_STORE_PATH_KEY):
+        fields.append(f"annotation store {source[ANNOTATION_STORE_PATH_KEY]}")
     remarks: list[str] = [str(item) for item in source.get("detail") or []]
+    remarks.extend(str(entry["meaning"]) for entry in source.get(ARRAYS_REREAD_KEY) or [])
     for part in PARTS:
         remarks.extend(str(item) for item in (source.get(part) or {}).get("differences") or [])
         remarks.extend(str(item) for item in (source.get(part) or {}).get("notes") or [])

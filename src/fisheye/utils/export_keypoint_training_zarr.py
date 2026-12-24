@@ -36,9 +36,16 @@ from fisheye.pose.schema import (
     resolve_skeleton_identity_from_attrs,
 )
 from fisheye.shared.batch_logging import utc_now
-from fisheye.shared.frame_flags import resolve_row_identity_arrays
+from fisheye.shared.frame_flags import ROW_IDENTITY_ARRAYS, resolve_row_identity_arrays
 from fisheye.shared.detect_reason_codec import read_reason_labels
 from fisheye.shared.run_provenance import build_writer_run_provenance
+from fisheye.shared.training_export_source_digest import (
+    ROWS_SELECTED,
+    SOURCE_RUN_DIGESTS_KEY,
+    SourceReadView,
+    SourceRowsHasher,
+    build_source_run_digests,
+)
 from fisheye.shared.type_conversions import normalize_attr as _shared_as_text
 from fisheye.shared.zarr_run_completion import (
     mark_run_complete,
@@ -72,6 +79,7 @@ from fisheye.shared.zarr.materialized_pose_training_source import (
     inspect_materialized_pose_crop_source,
     inspect_recovered_pose_crop_source,
 )
+from fisheye.utils import export_keypoint_source_digests as source_digests
 from fisheye.utils import prepare_keypoint_training_from_registry as prepare_pose
 from fisheye.shared.system_metadata import build_invocation_record
 from fisheye.training.config import PoseConfig
@@ -157,6 +165,9 @@ class PoseMergeSourceSpec:
     materialized_lineage_paths: Optional[Dict[str, str]] = None
     materialized_origin_coordinate_system: Optional[str] = None
     materialized_bbox_format: Optional[str] = None
+    # What discovery read from this source; the copy adds its reads
+    # (training_export.source_run_digests).
+    source_reads: Optional[source_digests.KeypointSourceReads] = None
 
 
 @dataclass
@@ -253,9 +264,11 @@ def _reason_has_tag(reason_value: object, tag: str) -> bool:
     return tag_norm in {token for token in tokens if token}
 
 
-def _read_reason_labels_safe(group: zarr.Group) -> Optional[np.ndarray]:
+def _read_reason_labels_safe(
+    group: zarr.Group, reads: Optional[SourceReadView] = None
+) -> Optional[np.ndarray]:
     try:
-        labels = read_reason_labels(group)
+        labels = read_reason_labels(group, reads=reads)
     except Exception:
         labels = None
     if labels is None:
@@ -746,14 +759,19 @@ def _copy_rows_indexed(
     *,
     batch_size: int = 128,
     on_copied: Optional[Callable[[int], None]] = None,
+    on_source_block: Optional[Callable[[np.ndarray], None]] = None,
 ) -> None:
+    """Copy rows; ``on_source_block`` receives each block as it was read from the source."""
     if indices.size <= 0:
         return
     batch_size = max(1, int(batch_size))
     for start in range(0, int(indices.size), batch_size):
         stop = min(start + batch_size, int(indices.size))
         idx_batch = indices[start:stop]
-        dest_array[dest_start + start : dest_start + stop] = src_array[idx_batch]
+        block = src_array[idx_batch]
+        if on_source_block is not None:
+            on_source_block(block)
+        dest_array[dest_start + start : dest_start + stop] = block
         if on_copied is not None:
             on_copied(stop - start)
 
@@ -768,7 +786,9 @@ def _copy_rows_indexed_with_padding(
     pad_after: Tuple[int, int],
     batch_size: int = 128,
     on_copied: Optional[Callable[[int], None]] = None,
+    on_source_block: Optional[Callable[[np.ndarray], None]] = None,
 ) -> None:
+    """Copy rows with padding; ``on_source_block`` receives each block before it is padded."""
     if indices.size <= 0:
         return
     top, left = (int(value) for value in pad_before)
@@ -779,6 +799,8 @@ def _copy_rows_indexed_with_padding(
     for start in range(0, int(indices.size), batch_size):
         stop = min(start + batch_size, int(indices.size))
         source = np.asarray(src_array[indices[start:stop]])
+        if on_source_block is not None:
+            on_source_block(source)
         pad_width = [(0, 0), (top, bottom), (left, right)]
         pad_width.extend((0, 0) for _ in range(max(0, source.ndim - 3)))
         transformed = np.pad(source, pad_width, mode="constant", constant_values=0)
@@ -1094,7 +1116,20 @@ def _resolve_row_gate_selection(
     row_gate_policy: str,
     source_zarr: Path,
     refined_root: Optional[zarr.Group] = None,
+    reads: Optional[source_digests.KeypointSourceReads] = None,
+    success_path: Optional[str] = None,
+    success_store: Optional[str] = None,
+    refined_store: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Which rows a legacy source exports.
+
+    ``reads``, when given, is told the arrays that decided the rows, as read
+    (``success_arr`` under ``success_path`` in ``success_store``; a refined
+    run's arrays under their paths in ``refined_store``; each store is
+    ``None`` for the source store or ``"annotation"``), what was looked for
+    and absent, the attributes that bind and order the refined runs, and the
+    refined runs listed when the newest bound one was taken (``@members``).
+    """
     policy = str(row_gate_policy).strip().lower()
     if policy not in {
         "auto",
@@ -1104,7 +1139,8 @@ def _resolve_row_gate_selection(
     }:
         raise ValueError(f"Unsupported row gate policy '{row_gate_policy}'.")
 
-    raw_success = np.asarray(success_arr[:], dtype=np.bool_)
+    raw_success_stored = np.asarray(success_arr[:])
+    raw_success = np.asarray(raw_success_stored, dtype=np.bool_)
     if int(raw_success.shape[0]) != int(sample_count):
         raise ValueError(
             f"{source_zarr}: detection_success/roi row mismatch "
@@ -1116,14 +1152,38 @@ def _resolve_row_gate_selection(
         "refined_keypoints_runs"
     ) or resolved_refined_root.get("keypoints_refined_runs")
     refined_candidates: List[Tuple[str, str, zarr.Group]] = []
+    # The raw_success policy never consults a refined run; nothing is noted for it.
+    note = reads if policy != "raw_success" else None
+    refined_parent_path = (
+        str(getattr(refined_parent, "path", "")).strip("/")
+        if refined_parent is not None
+        else None
+    )
+    if note is not None:
+        for parent_name in ("refined_keypoints_runs", "keypoints_refined_runs"):
+            if parent_name == refined_parent_path:
+                break
+            if parent_name not in resolved_refined_root:
+                note.note_absent(parent_name, store=refined_store)
     if refined_parent is not None:
         requested_refined = _as_text(
             dataset_payload.get("refined_keypoint_run")
             or dataset_payload.get("quality_registry_refined_run")
         )
+        if requested_refined and note is not None and requested_refined not in refined_parent:
+            note.note_absent(
+                f"{refined_parent_path}/{requested_refined}", store=refined_store
+            )
         if requested_refined and requested_refined in refined_parent:
             refined_group = refined_parent[requested_refined]
             source_run = _resolve_refined_source_keypoint_run(refined_group)
+            if note is not None:
+                note.note_attributes(
+                    f"{refined_parent_path}/{requested_refined}",
+                    refined_group.attrs,
+                    source_digests.REFINED_BINDING_ATTRS,
+                    store=refined_store,
+                )
             if source_run == keypoint_run:
                 ts = (
                     _as_text(
@@ -1135,11 +1195,28 @@ def _resolve_row_gate_selection(
                 refined_candidates.append((ts, requested_refined, refined_group))
 
         if not refined_candidates:
+            listed_runs: List[str] = []
             for run_name in refined_parent.group_keys():
+                listed_runs.append(str(run_name))
                 refined_group = refined_parent[run_name]
                 source_run = _resolve_refined_source_keypoint_run(refined_group)
+                if note is not None:
+                    note.note_attributes(
+                        f"{refined_parent_path}/{run_name}",
+                        refined_group.attrs,
+                        source_digests.REFINED_BINDING_ATTRS,
+                        store=refined_store,
+                    )
                 if source_run != keypoint_run:
                     continue
+                if note is not None:
+                    # Bound runs are tried newest first, by these attributes.
+                    note.note_attributes(
+                        f"{refined_parent_path}/{run_name}",
+                        refined_group.attrs,
+                        source_digests.REFINED_ORDER_ATTRS,
+                        store=refined_store,
+                    )
                 ts = (
                     _as_text(
                         refined_group.attrs.get("created_utc")
@@ -1149,19 +1226,30 @@ def _resolve_row_gate_selection(
                 )
                 refined_candidates.append((ts, str(run_name), refined_group))
             refined_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            if note is not None:
+                # A refined run added later would be a candidate of a re-export.
+                note.note_members(refined_parent_path, listed_runs, store=refined_store)
 
     selected_policy = "raw_success"
     selected_refined_run = None
     selected_mask = raw_success.copy()
     usable_true = None
     box_only_mask = np.zeros(int(sample_count), dtype=np.bool_)
+    # The refined run's usable array, as read, when it decided the rows.
+    usable_read: Optional[Tuple[str, np.ndarray]] = None
 
     if policy in {"auto", "refined_usable"}:
         for _ts, refined_run, refined_group in refined_candidates:
             usable_arr = refined_group.get("usable_keypoints")
             if usable_arr is None:
+                if note is not None:
+                    note.note_absent(
+                        f"{refined_parent_path}/{refined_run}/usable_keypoints",
+                        store=refined_store,
+                    )
                 continue
-            usable_mask = np.asarray(usable_arr[:], dtype=np.bool_)
+            usable_stored = np.asarray(usable_arr[:])
+            usable_mask = np.asarray(usable_stored, dtype=np.bool_)
             if int(usable_mask.shape[0]) != int(sample_count):
                 raise ValueError(
                     f"{source_zarr}: refined run '{refined_run}' usable_keypoints length mismatch "
@@ -1171,6 +1259,10 @@ def _resolve_row_gate_selection(
             selected_refined_run = refined_run
             selected_mask = usable_mask
             usable_true = int(np.sum(usable_mask))
+            usable_read = (
+                f"{refined_parent_path}/{refined_run}/usable_keypoints",
+                usable_stored,
+            )
             break
 
         if policy == "refined_usable" and selected_policy != "refined_usable":
@@ -1182,7 +1274,12 @@ def _resolve_row_gate_selection(
     if policy == "raw_success_plus_box_only":
         selected_policy = "raw_success_plus_box_only"
         for _ts, refined_run, refined_group in refined_candidates:
-            reason_values = _read_reason_labels_safe(refined_group)
+            # Told the reason column read (set aside or used) and each
+            # higher-priority column that was not there.
+            reason_values = _read_reason_labels_safe(
+                refined_group,
+                note.view(store=refined_store) if note is not None else None,
+            )
             if reason_values is None:
                 continue
             if int(reason_values.shape[0]) != int(sample_count):
@@ -1207,6 +1304,13 @@ def _resolve_row_gate_selection(
     selected_box_only_mask = box_only_mask[selected_indices].astype(
         np.bool_, copy=False
     )
+    if reads is not None:
+        # refined_usable takes the rows from the refined run alone; the other
+        # policies take them from the raw success array (plus tagged reasons).
+        if selected_policy != "refined_usable" and success_path:
+            reads.note_array(success_path, raw_success_stored, store=success_store)
+        if usable_read is not None:
+            reads.note_array(usable_read[0], usable_read[1], store=refined_store)
     stats = {
         "policy": selected_policy,
         "refined_run": selected_refined_run,
@@ -1273,6 +1377,8 @@ def _discover_materialized_pose_source(
         )
     run = _open_source_group_direct(source_zarr, run_path)
     inspected = inspect_materialized_pose_crop_source(run, run_id=run_id)
+    reads = source_digests.KeypointSourceReads(source_zarr)
+    reads.note_attributes(run_path, run.attrs, source_digests.MATERIALIZED_RUN_ATTRS)
     expected_content = dataset.get("materialized_content")
     actual_content = {
         "schema_id": inspected.schema_id,
@@ -1342,6 +1448,9 @@ def _discover_materialized_pose_source(
             f"Materialized pose source requires source_type_resolved='materialized_pose_crop': {source_type_resolved!r}"
         )
     bound_type = _as_text(bound_crop.attrs.get("detection_source_type"))
+    reads.note_attributes(
+        f"crop_runs/{source_crop_run}", bound_crop.attrs, ("detection_source_type",)
+    )
 
     roi = run["roi_images"]
     keypoints = run["keypoints_roi"]
@@ -1360,6 +1469,7 @@ def _discover_materialized_pose_source(
         if not np.array_equal(original_map[source_rows], acquisition_frames):
             raise ValueError("Materialized pose acquisition frame mapping disagrees")
     else:
+        reads.note_absent(original_map_path)
         original_map_path = ""
         if not np.array_equal(source_rows, acquisition_frames):
             raise ValueError(
@@ -1502,6 +1612,7 @@ def _discover_materialized_pose_source(
         },
         materialized_origin_coordinate_system="full_sensor_xy",
         materialized_bbox_format="full_sensor_xyxy",
+        source_reads=reads,
     )
 
 
@@ -1538,6 +1649,8 @@ def _discover_recovered_pose_crop_source(
         )
     run = _open_source_group_direct(source_zarr, run_path)
     inspected = inspect_recovered_pose_crop_source(run, run_id=run_id)
+    reads = source_digests.KeypointSourceReads(source_zarr)
+    reads.note_attributes(run_path, run.attrs, source_digests.RECOVERED_RUN_ATTRS)
     expected_content = dataset.get("materialized_content")
     actual_content = {
         "schema_id": inspected.schema_id,
@@ -1573,7 +1686,13 @@ def _discover_recovered_pose_crop_source(
 
     roi = run["roi_images"]
     keypoints = run["keypoints_roi"]
-    visibility = np.asarray(run["keypoint_visibility"][:], dtype=np.uint8)
+    # The rows exported are the fully visible ones: this read decides them.
+    visibility = np.asarray(
+        reads.take(
+            f"{run_path}/keypoint_visibility", run["keypoint_visibility"][:]
+        ),
+        dtype=np.uint8,
+    )
     selected_indices = np.flatnonzero(np.all(visibility == 2, axis=1)).astype(
         np.int64
     )
@@ -1707,6 +1826,7 @@ def _discover_recovered_pose_crop_source(
         materialized_lineage_paths=lineage_paths,
         materialized_origin_coordinate_system=inspected.source_coordinate_system,
         materialized_bbox_format="normalized_xywh_unknown_source_canvas",
+        source_reads=reads,
     )
 
 
@@ -1839,6 +1959,9 @@ def _discover_merge_sources(
             else zarr.open_group(str(annotation_zarr), mode="r", use_consolidated=False)
         )
 
+        reads = source_digests.KeypointSourceReads(source_zarr)
+        # None when the labels are in the source store, else "annotation".
+        annotation_store = reads.store_of(annotation_zarr)
         kp_parent = root.get("keypoints_runs")
         refined_parent_name: Optional[str] = None
         if "refined_keypoints_runs" in annotation_root:
@@ -1855,6 +1978,11 @@ def _discover_merge_sources(
                 if kp_parent is not None
                 else None
             )
+            if kp_parent is not None:
+                # The manifest names no keypoint run: the parent's ``latest`` picks it.
+                reads.note_attribute(
+                    "keypoints_runs", "latest", "latest" in kp_parent.attrs, latest
+                )
             if latest:
                 keypoint_run = latest
         if not keypoint_run:
@@ -1868,6 +1996,8 @@ def _discover_merge_sources(
         annotation_group: Optional[zarr.Group] = kp_group
         annotation_run = keypoint_run
         annotation_parent_name = "keypoints_runs" if kp_group is not None else None
+        # The store ``annotation_group`` was opened from.
+        annotation_group_store = None if kp_group is not None else annotation_store
         keypoints_path: Optional[str] = None
         success_path: Optional[str] = None
         if kp_group is not None:
@@ -1875,11 +2005,14 @@ def _discover_merge_sources(
             if "detection_success" in kp_group:
                 success_path = f"keypoints_runs/{keypoint_run}/detection_success"
             elif "pose_success" in kp_group:
+                reads.note_absent(f"keypoints_runs/{keypoint_run}/detection_success")
                 success_path = f"keypoints_runs/{keypoint_run}/pose_success"
             else:
                 # Retain the legacy path in the eventual fail-closed error.
                 success_path = f"keypoints_runs/{keypoint_run}/detection_success"
         else:
+            # The manifest-named annotation is used only while this run is absent.
+            reads.note_absent(f"keypoints_runs/{keypoint_run}")
             keypoints_path = _as_text(dataset.get("keypoints_array_path"))
             success_path = _as_text(dataset.get("detection_success_path"))
             annotation_parent_name = _as_text(dataset.get("annotation_source_parent"))
@@ -1906,10 +2039,15 @@ def _discover_merge_sources(
             annotation_group = annotation_root[group_path]
         # A mask-derived tail version is refused when its masks were since
         # corrected; every other run is not applicable and passes unchanged.
-        require_current_mask_derivation(
+        mask_derivation = require_current_mask_derivation(
             root if kp_group is not None else annotation_root,
             annotation_group,
             run_name=annotation_run,
+        )
+        # The check ran on this run (the one resolved before the row gate).
+        reads.extra["mask_derivation_status"] = str(mask_derivation.status)
+        reads.extra["mask_derivation_checked_run"] = (
+            f"{annotation_parent_name}/{annotation_run}"
         )
         dataset_id = (
             _as_text(dataset.get("dataset_id"))
@@ -1920,8 +2058,17 @@ def _discover_merge_sources(
         source_crop_run = _as_text(dataset.get("source_crop_run"))
         if not source_crop_run and kp_group is not None:
             source_crop_run = _as_text(kp_group.attrs.get("source_crop_run"))
+            reads.note_attributes(
+                f"keypoints_runs/{keypoint_run}", kp_group.attrs, ("source_crop_run",)
+            )
         if not source_crop_run and annotation_group is not None:
             source_crop_run = _as_text(annotation_group.attrs.get("source_crop_run"))
+            reads.note_attributes(
+                f"{annotation_parent_name}/{annotation_run}",
+                annotation_group.attrs,
+                ("source_crop_run",),
+                store=annotation_group_store,
+            )
         if not source_crop_run:
             raise ValueError(
                 f"{source_zarr}: keypoint run '{keypoint_run}' missing source_crop_run; "
@@ -1938,6 +2085,12 @@ def _discover_merge_sources(
         )
         roi_pixel_contract, roi_pixel_contract_name = _resolve_roi_pixel_contract(
             crop_group
+        )
+        reads.note_attributes(
+            f"crop_runs/{source_crop_run}",
+            crop_group.attrs,
+            source_digests.CROP_PIXEL_CONTRACT_ATTRS,
+            part=source_digests.IMAGES,
         )
         required_roi_pixel_contract_name = _resolve_required_roi_pixel_contract_name(
             manifest_payload=manifest_payload,
@@ -2024,6 +2177,10 @@ def _discover_merge_sources(
                 row_gate_policy=row_gate_policy,
                 source_zarr=source_zarr,
                 refined_root=annotation_root,
+                reads=reads,
+                success_path=success_path,
+                success_store=annotation_group_store,
+                refined_store=annotation_store,
             )
         )
 
@@ -2086,6 +2243,15 @@ def _discover_merge_sources(
             if "detection_source" in crop_group
             else None
         )
+        if detection_source_path is None:
+            reads.note_absent(f"crop_runs/{source_crop_run}/detection_source")
+        if not _as_text(dataset.get("source_type_resolved")):
+            # The crop run's own type is consulted only when the manifest gives none.
+            reads.note_attributes(
+                f"crop_runs/{source_crop_run}",
+                crop_group.attrs,
+                ("detection_source_type",),
+            )
         source_type_resolved = (
             _as_text(dataset.get("source_type_resolved"))
             or _as_text(crop_group.attrs.get("detection_source_type"))
@@ -2113,6 +2279,12 @@ def _discover_merge_sources(
         ):
             refined_run_name = str(gate_stats["refined_run"])
             refined_group = annotation_root[f"{refined_parent_name}/{refined_run_name}"]
+            if "keypoints_roi" not in refined_group:
+                # The raw run's keypoints are exported while the refined run has none.
+                reads.note_absent(
+                    f"{refined_parent_name}/{refined_run_name}/keypoints_roi",
+                    store=annotation_store,
+                )
             if "keypoints_roi" in refined_group:
                 refined_keypoints_arr = refined_group["keypoints_roi"]
                 if int(refined_keypoints_arr.shape[0]) != source_sample_count:
@@ -2130,6 +2302,7 @@ def _discover_merge_sources(
                 annotation_group = refined_group
                 annotation_run = refined_run_name
                 annotation_parent_name = refined_parent_name
+                annotation_group_store = annotation_store
             if "usable_keypoints" in refined_group:
                 refined_success_arr = refined_group["usable_keypoints"]
                 if int(refined_success_arr.shape[0]) != source_sample_count:
@@ -2141,6 +2314,10 @@ def _discover_merge_sources(
                     f"{refined_parent_name}/{refined_run_name}/usable_keypoints"
                 )
             elif "refined_success" in refined_group:
+                reads.note_absent(
+                    f"{refined_parent_name}/{refined_run_name}/usable_keypoints",
+                    store=annotation_store,
+                )
                 refined_success_arr = refined_group["refined_success"]
                 if int(refined_success_arr.shape[0]) != source_sample_count:
                     raise ValueError(
@@ -2168,6 +2345,26 @@ def _discover_merge_sources(
                 source_zarr, "raw_video/original_frame_indices"
             )
             else None
+        )
+        # Each of these is probed in the store named; a later arrival would
+        # change the frame identity a re-export writes.
+        if frame_indices_path is None:
+            reads.note_absent(
+                f"{annotation_path}/frame_indices", store=annotation_group_store
+            )
+        if source_acquisition_frame_index_path is None:
+            reads.note_absent(
+                f"{annotation_path}/source_acquisition_frame_index",
+                store=annotation_group_store,
+            )
+            if source_original_frame_map_path is None:
+                reads.note_absent("raw_video/original_frame_indices")
+        # The exported labels, skeleton and label names are read from this run's attrs.
+        reads.note_attributes(
+            annotation_path,
+            annotation_group.attrs,
+            source_digests.ANNOTATION_SCHEMA_ATTRS,
+            store=annotation_group_store,
         )
         if source_acquisition_frame_index_path is not None:
             frame_mapping_method = "direct_source_acquisition_frame_index"
@@ -2339,6 +2536,7 @@ def _discover_merge_sources(
                 canvas_name=canvas_name,
                 rig_id=rig_id,
                 box_only_selected_mask=selected_box_only_mask,
+                source_reads=reads,
             )
         )
 
@@ -2961,6 +3159,8 @@ def _export_merged(
     incomplete_detection_lineage_rows = 0
     keypoint_supervision_counts: Dict[str, int] = {"full": 0, "box_only": 0}
     detection_source_counts: Dict[str, int] = {}
+    # One training_export.source_run_digests entry per source, in source order.
+    source_digest_records: List[Dict[str, Any]] = []
     offset = 0
     try:
         for spec in source_specs:
@@ -2980,12 +3180,29 @@ def _export_merged(
             selected = np.asarray(spec.selected_indices, dtype=np.int64)
             materialized = spec.source_kind in MATERIALIZED_SOURCE_KINDS
             recovered_materialized = spec.source_kind == "recovered_pose_crop"
+            # Every label array below is noted as it was read (reads.take
+            # returns it); the source record is built once the source is copied.
+            reads = (
+                spec.source_reads
+                if spec.source_reads is not None
+                else source_digests.KeypointSourceReads(spec.source_zarr)
+            )
+            crop_run_path = f"crop_runs/{spec.source_crop_run}"
+            label_store = reads.store_of(spec.annotation_zarr)
             bbox_all = np.asarray(
-                _open_source_array_direct(spec.source_zarr, spec.bbox_path)[:],
+                reads.take(
+                    spec.bbox_path,
+                    _open_source_array_direct(spec.source_zarr, spec.bbox_path)[:],
+                    per_row=True,
+                ),
                 dtype=np.float32,
             )
-            keypoints_source = np.asarray(
-                _open_source_array_direct(spec.annotation_zarr, spec.keypoints_path)[:]
+            keypoints_source = reads.take(
+                spec.keypoints_path,
+                _open_source_array_direct(spec.annotation_zarr, spec.keypoints_path)[:],
+                store=label_store,
+                per_row=True,
+                keypoints=True,
             )
             if np.dtype(keypoints_source.dtype) != spec.keypoint_dtype:
                 raise ValueError(
@@ -3003,7 +3220,11 @@ def _export_merged(
             keypoint_cast_max_abs_error[spec.dataset_id] = float(cast_error)
             if materialized:
                 visibility = np.asarray(
-                    crop_source_group["keypoint_visibility"][:], dtype=np.uint8
+                    reads.take(
+                        f"{crop_run_path}/keypoint_visibility",
+                        crop_source_group["keypoint_visibility"][:],
+                    ),
+                    dtype=np.uint8,
                 )
                 expected_selected = np.flatnonzero(
                     np.all(visibility == 2, axis=1)
@@ -3024,18 +3245,32 @@ def _export_merged(
                 )
             else:
                 success_all = np.asarray(
-                    _open_source_array_direct(spec.annotation_zarr, spec.success_path)[
-                        :
-                    ],
+                    reads.take(
+                        spec.success_path,
+                        _open_source_array_direct(
+                            spec.annotation_zarr, spec.success_path
+                        )[:],
+                        store=label_store,
+                    ),
                     dtype=np.bool_,
                 )
+                # Told each array read (one set aside for its length too) and
+                # each one missing; the crop run only for what the label run
+                # did not supply.
                 source_refined_row_ids, source_detect_row_index = (
                     resolve_row_identity_arrays(
                         annotation_group,
                         crop_source_group,
                         total_rois=spec.source_sample_count,
+                        reads=reads.view(prefix=annotation_group_path, store=label_store),
+                        fallback_reads=reads.view(prefix=crop_run_path),
                     )
                 )
+                for identity_name in ROW_IDENTITY_ARRAYS:
+                    reads.mark_per_row(
+                        f"{annotation_group_path}/{identity_name}", store=label_store
+                    )
+                    reads.mark_per_row(f"{crop_run_path}/{identity_name}")
             keypoints = keypoints_all[selected]
             success = success_all[selected]
             if recovered_materialized:
@@ -3046,7 +3281,11 @@ def _export_merged(
             elif materialized:
                 crop_bbox = _materialized_crop_bbox_norm(
                     bbox_all[selected],
-                    np.asarray(crop_source_group["roi_coordinates_full"][:])[selected],
+                    reads.take(
+                        f"{crop_run_path}/roi_coordinates_full",
+                        crop_source_group["roi_coordinates_full"][:],
+                        per_row=True,
+                    )[selected],
                     roi_h=roi_h,
                     roi_w=roi_w,
                 )
@@ -3106,9 +3345,13 @@ def _export_merged(
 
             if spec.frame_indices_path:
                 source_sample_row_index = np.asarray(
-                    _open_source_array_direct(
-                        spec.source_zarr, spec.frame_indices_path
-                    )[:],
+                    reads.take(
+                        spec.frame_indices_path,
+                        _open_source_array_direct(
+                            spec.source_zarr, spec.frame_indices_path
+                        )[:],
+                        per_row=True,
+                    ),
                     dtype=np.int64,
                 )
             else:
@@ -3122,10 +3365,14 @@ def _export_merged(
                 )
             if spec.source_acquisition_frame_index_path is not None:
                 source_acquisition_frame_index = np.asarray(
-                    _open_source_array_direct(
-                        spec.source_zarr,
+                    reads.take(
                         spec.source_acquisition_frame_index_path,
-                    )[:],
+                        _open_source_array_direct(
+                            spec.source_zarr,
+                            spec.source_acquisition_frame_index_path,
+                        )[:],
+                        per_row=True,
+                    ),
                     dtype=np.int64,
                 )
                 if source_acquisition_frame_index.shape != (
@@ -3137,10 +3384,14 @@ def _export_merged(
                         f"({spec.source_sample_count},))."
                     )
             elif spec.source_original_frame_map_path is not None:
+                # A lookup table indexed by frame, not by crop row: kept whole.
                 original_frame_indices = np.asarray(
-                    _open_source_array_direct(
-                        spec.source_zarr, spec.source_original_frame_map_path
-                    )[:],
+                    reads.take(
+                        spec.source_original_frame_map_path,
+                        _open_source_array_direct(
+                            spec.source_zarr, spec.source_original_frame_map_path
+                        )[:],
+                    ),
                     dtype=np.int64,
                 )
                 if original_frame_indices.ndim != 1:
@@ -3166,9 +3417,13 @@ def _export_merged(
 
             if spec.detection_source_path:
                 detection_source = np.asarray(
-                    _open_source_array_direct(
-                        spec.source_zarr, spec.detection_source_path
-                    )[:],
+                    reads.take(
+                        spec.detection_source_path,
+                        _open_source_array_direct(
+                            spec.source_zarr, spec.detection_source_path
+                        )[:],
+                        per_row=True,
+                    ),
                     dtype=np.int8,
                 )
                 detection_source = _take_crop_or_source_rows(
@@ -3182,6 +3437,15 @@ def _export_merged(
             else:
                 detection_source = np.zeros(local_total, dtype=np.int8)
 
+            # The crops as the copy reads them, before any padding, in the
+            # order of ``selected`` (recorded in source_index/source_roi_idx).
+            images_hasher = SourceRowsHasher("images")
+            images_hasher.begin(
+                spec.roi_path,
+                roi_src.dtype,
+                (int(selected.shape[0]), *roi_src.shape[1:]),
+                rows=ROWS_SELECTED,
+            )
             if spec.roi_transform_mode == "pad_to_shape":
                 _copy_rows_indexed_with_padding(
                     roi_src,
@@ -3192,6 +3456,7 @@ def _export_merged(
                     pad_after=spec.roi_pad_after,
                     batch_size=copy_batch_size,
                     on_copied=_advance_copy,
+                    on_source_block=images_hasher.update,
                 )
             else:
                 _copy_rows_indexed(
@@ -3201,7 +3466,9 @@ def _export_merged(
                     selected,
                     batch_size=copy_batch_size,
                     on_copied=_advance_copy,
+                    on_source_block=images_hasher.update,
                 )
+            images_hasher.end()
             keypoints_dest[offset : offset + local_total] = keypoints_export
             _advance_copy(local_total)
             # Canonical pose bbox for training semantics.
@@ -3242,21 +3509,33 @@ def _export_merged(
                 if materialized:
                     assert spec.materialized_lineage_paths is not None
                     keypoint_rows = np.asarray(
-                        crop_source_group[
-                            spec.materialized_lineage_paths["keypoint_row"]
-                        ][:],
+                        reads.take(
+                            f"{crop_run_path}/{spec.materialized_lineage_paths['keypoint_row']}",
+                            crop_source_group[
+                                spec.materialized_lineage_paths["keypoint_row"]
+                            ][:],
+                            per_row=True,
+                        ),
                         dtype=np.int64,
                     )[selected]
                     crop_rows = np.asarray(
-                        crop_source_group[
-                            spec.materialized_lineage_paths["crop_row"]
-                        ][:],
+                        reads.take(
+                            f"{crop_run_path}/{spec.materialized_lineage_paths['crop_row']}",
+                            crop_source_group[
+                                spec.materialized_lineage_paths["crop_row"]
+                            ][:],
+                            per_row=True,
+                        ),
                         dtype=np.int64,
                     )[selected]
                     origins_xy = np.asarray(
-                        crop_source_group[
-                            spec.materialized_lineage_paths["roi_origin"]
-                        ][:],
+                        reads.take(
+                            f"{crop_run_path}/{spec.materialized_lineage_paths['roi_origin']}",
+                            crop_source_group[
+                                spec.materialized_lineage_paths["roi_origin"]
+                            ][:],
+                            per_row=True,
+                        ),
                         dtype=np.int32,
                     )[selected]
                     identity = np.column_stack(
@@ -3292,17 +3571,25 @@ def _export_merged(
                         recovered_pose_merged_row_dest[
                             offset : offset + local_total
                         ] = np.asarray(
-                            crop_source_group[
-                                spec.materialized_lineage_paths["pose_merged_row"]
-                            ][:],
+                            reads.take(
+                                f"{crop_run_path}/{spec.materialized_lineage_paths['pose_merged_row']}",
+                                crop_source_group[
+                                    spec.materialized_lineage_paths["pose_merged_row"]
+                                ][:],
+                                per_row=True,
+                            ),
                             dtype=np.int64,
                         )[selected]
                         recovered_detect_merged_row_dest[
                             offset : offset + local_total
                         ] = np.asarray(
-                            crop_source_group[
-                                spec.materialized_lineage_paths["detect_merged_row"]
-                            ][:],
+                            reads.take(
+                                f"{crop_run_path}/{spec.materialized_lineage_paths['detect_merged_row']}",
+                                crop_source_group[
+                                    spec.materialized_lineage_paths["detect_merged_row"]
+                                ][:],
+                                per_row=True,
+                            ),
                             dtype=np.int64,
                         )[selected]
                     else:
@@ -3351,6 +3638,20 @@ def _export_merged(
             row_gate_counts[spec.row_gate_policy] = row_gate_counts.get(
                 spec.row_gate_policy, 0
             ) + int(local_total)
+            source_digest_records.append(
+                source_digests.keypoint_source_record(
+                    source_index=int(spec.ordinal),
+                    dataset_id=spec.dataset_id,
+                    reads=reads,
+                    images=images_hasher,
+                    selected=selected,
+                    source_row_count=spec.source_sample_count,
+                    extra={
+                        "source_kind": spec.source_kind,
+                        "row_gate_policy": spec.row_gate_policy,
+                    },
+                )
+            )
 
             offset += local_total
     finally:
@@ -3769,6 +4070,11 @@ def _export_merged(
                 else None
             ),
         },
+        # What was read from each source, digested as it was read; no schema
+        # version bump (fisheye.shared.training_export_source_digest).
+        SOURCE_RUN_DIGESTS_KEY: build_source_run_digests(
+            source_digest_records, export_tool=source_digests.EXPORT_TOOL
+        ),
     }
     if has_materialized_sources:
         training_export["logical_dataset_hash"] = {

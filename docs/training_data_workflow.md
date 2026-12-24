@@ -1565,6 +1565,12 @@ export run's `run_provenance.params`.
 One entry per source store, in source order:
 
 - `source_index`, `dataset_id`, `store_path`;
+- `annotation_store_path`, only when something was read from a second store
+  (a keypoint source with `annotation_zarr_path`). Each array, run and
+  attribute read from that store then carries `"store": "annotation"`, an
+  absent path looked for there is written `{"path", "store": "annotation"}`
+  in place of the bare path, and the path is relative to that store; an entry
+  without the key is in `store_path`;
 - `label_runs` and `image_runs`: the runs read, each with its `edit_revision`.
   `null` means the run carries no revision attribute. A revision that is not
   an integer does not fail the export; it is recorded as `null` with
@@ -1578,10 +1584,15 @@ One entry per source store, in source order:
     frame-decision run);
   - `attributes`: the attributes it read that decide what is exported or how
     the values are interpreted, each with whether it was present and its
-    value. A name that starts with `@` is the array's own shape, not a zarr
-    attribute (`@row_count`, `@row_shape`).
+    value. A name that starts with `@` is the node's own metadata, not a zarr
+    attribute: an array's shape (`@row_count`, `@row_shape`), or the sorted
+    names of a group's child groups (`@members`), recorded when the exporter
+    listed the group to choose among its children.
 - exporter-specific keys (for boxes: `frame_supervision`, and
-  `frame_decision_digest` when a frame-decision run is bound).
+  `frame_decision_digest` when a frame-decision run is bound; for keypoints:
+  `source_kind`, `row_gate_policy`, for the legacy kind
+  `mask_derivation_status` with `mask_derivation_checked_run`, and
+  `arrays_reread_with_other_values` when it applies).
 
 The record is taken at export, from what the exporter read, as it read it;
 the source is not read a second time. Array values are digested in the source
@@ -1605,7 +1616,7 @@ Which exports carry the record:
 |---|---|
 | Boxes, merged (`fisheye.utils.export_detect_training_zarr --merge`) | yes |
 | Boxes, legacy copy mode (no `--merge`) | never: it is a per-source copy, not a merged export |
-| Keypoints (`export_keypoint_training_zarr`) | not yet |
+| Keypoints, merged (`fisheye.utils.export_keypoint_training_zarr --merge`, with or without `--immutable-publication`) | yes |
 | Masks (`export_subject_mask_training_zarr`) | not yet |
 
 An export made before its exporter wrote the record carries none, and none is
@@ -1658,6 +1669,99 @@ Images, per source:
 No detection writer sets an edit revision today, so box sources record `null`
 there; the record above is what shows an edit.
 
+### What the keypoint export records
+
+The rows of a source that are exported are the export's own
+`source_index/source_roi_idx` where `source_index/source_dataset_idx` is the
+source: the row of the crop run's `roi_images`, which is also the row of the
+keypoint array. This holds for all three source kinds and both storage
+layouts.
+
+Labels, per source:
+
+- arrays: the keypoint array first, then every other label array the export
+  read, in path order, each in its stored dtype (before the keypoint dtype
+  conversion and the padding shift). Arrays with one row per crop row are
+  digested at the exported rows; arrays that decide which rows are exported,
+  lookup tables and arrays that were read and set aside are digested whole:
+
+  | Source kind | At the exported rows | Whole |
+  |---|---|---|
+  | `legacy_crop_keypoints` | the keypoint array that was exported (the raw run's, a manifest-named one, or the refined run's when the row gate chose it); the crop run's `bbox_norm_coords` and `detection_source`; the row-identity arrays used (`source_refined_row_ids`, `source_detect_row_index`: the label run's, else the crop run's); `frame_indices` and `source_acquisition_frame_index` when present | the array that decided the rows (`detection_success` or `pose_success`, or the refined run's `usable_keypoints`); the refined run's reason column (`reason_bytes`, else `reason`, else `detection_source`) when the `raw_success_plus_box_only` policy read it; `raw_video/original_frame_indices` when it supplied the acquisition frames; a row-identity array of the label run that was read and set aside for its length (its content decided the fallback to the crop run) |
+  | `materialized_pose_crop` | `keypoints_roi`, `bbox_img_xyxy`, `roi_coordinates_full`, `source_keypoint_row_ids`, `source_crop_row_ids`, `source_training_row_indices`, `source_frame_indices` (every row is exported) | `keypoint_visibility` |
+  | `recovered_pose_crop` | `keypoints_roi`, `source_bbox_norm_coords`, `roi_origin_xy_in_pose_512`, `source_pose_local_row`, `source_detect_local_row`, `source_frame_idx`, `source_pose_merged_row`, `source_detect_merged_row` | `keypoint_visibility` (it chooses the fully visible rows) |
+
+  A box or `detection_source` array whose rows are detect rows (gathered
+  through `source_detect_row_index`) is digested whole, because
+  `source_roi_idx` names crop rows. The crop run's row-identity arrays are
+  recorded only for what the label run did not supply.
+- `absent` (legacy kind; the other kinds require every array): the refined
+  parent groups (`refined_keypoints_runs`, `keypoints_refined_runs`) when the
+  policy consults refined runs and there are none; a manifest-named refined
+  run that is not there; a bound refined run that was passed over because it
+  has no `usable_keypoints`, or no reason column under the box-only policy;
+  `keypoints_runs/<run>` when the manifest-named annotation was used in its
+  place; `detection_success` when `pose_success` was used; the chosen refined
+  run's `keypoints_roi` when the raw run's keypoints were exported for lack
+  of it; `frame_indices`, `source_acquisition_frame_index` and
+  `raw_video/original_frame_indices`; the crop run's `detection_source`; and
+  each row-identity array a group does not hold. For the materialized kind,
+  `raw_video/original_frame_indices`.
+- `attributes`, legacy kind: on the label run after the row gate,
+  `keypoint_labels`, `pose_schema`, `skeleton_id`, `kpt_shape`,
+  `keypoint_skeleton`, `source_bindings`, `pose_model_schema_binding`; on
+  each refined run the gate inspected, `source_keypoints_run`,
+  `source_keypoint_run`, `source_bindings` (which raw run it is bound to),
+  and on each bound one `created_utc` and `timestamp_utc` (their order); the
+  refined parent's `@members` when the manifest names no bound refined run,
+  so the gate listed the refined runs and took the newest bound one; and,
+  only where the manifest leaves the choice to the source, `keypoints_runs`
+  `latest`, the label run's `source_crop_run` and the crop run's
+  `detection_source_type`.
+- `attributes`, materialized kinds: the run's `schema_id`, `schema_version`,
+  `crop_storage_mode`, `stage_selector_eligible`, `roi_size`, `pose_schema`,
+  `source_bindings`, `keypoint_skeleton`, `skeleton_id`; for a materialized
+  run its three content digests and the bound crop run's
+  `detection_source_type`; for a recovered run
+  `sensor_pixel_origin_available`, `source_coordinate_system`,
+  `source_roi_size`, `array_sha256`, `crop_recipe`.
+
+Images, per source:
+
+- arrays: `crop_runs/<crop run>/roi_images` at the exported rows, in export
+  order, as read (before any padding).
+- `attributes` (legacy kind), on the crop run: `roi_pixel_contract`,
+  `roi_pixel_contract_name`, `training_materialization_provider`,
+  `training_crop_materialization_binding`, `source_pixels`,
+  `roi_pixel_provider`.
+
+`label_runs` names the run the keypoints were actually read from first, then
+every other run a label array came from: the refined run when the row gate
+switched the labels to it (this is the only place a merged keypoint export
+records which refined run it read), the raw `keypoints_runs/<run>` when the
+labels or the deciding success array came from it, the crop run for the boxes
+and row identity, and for the materialized kinds the crop run alone. Under
+`refined_usable` the raw run's success array decides nothing and is not
+recorded. `image_runs` names the crop run whose `roi_images` were copied.
+
+`mask_derivation_status` is the result of the mask-derivation currency check
+as the export ran it, on `mask_derivation_checked_run`: the run resolved
+before the row gate, which is not the refined run when the gate switched. It
+is a statement about the export, and the check command does not recompute it.
+
+`arrays_reread_with_other_values`. For the legacy kind the row gate reads the
+deciding array when it chooses the rows and the copy reads it again, without
+comparing. The digest is of the first read, the one that chose the rows. If
+the second read gave other values the entry lists the array
+(`{"path"}`, with `"store": "annotation"` where it applies): the export read
+this array twice and the two reads differed, so the export itself may be
+internally inconsistent. The check command says so for such a source whatever
+its status.
+
+Keypoint and crop runs carry an `edit_revision` only where their writer sets
+one; a run without one records `null`, and the record above is what shows an
+edit.
+
 ### Checking the sources of an export
 
 ```bash
@@ -1665,8 +1769,9 @@ scripts/py -m fisheye.utils.check_training_export_source_digests \
   --export /nvme1/datasets/detect/detect_build_merged.zarr
 ```
 
-It opens the export and every source store read-only, opens no registry and
-writes nothing. It prints one line per source (`unchanged`, `labels_changed`,
+It opens the export and every source store read-only (the annotation store
+too, for a source that names one), opens no registry and writes nothing. It
+prints one line per source (`unchanged`, `labels_changed`,
 `images_changed`, `labels_and_images_changed`, `source_store_missing`,
 `source_run_missing`) with the reasons in plain words, and a total. `--json`
 prints one JSON document; per part it keeps the three kinds of difference
@@ -1691,21 +1796,58 @@ cover:
   frames without a box in a source that has neither a decision run nor the
   frame-review contract: such frames can change or be appended and the
   source still reads `unchanged` (a re-export would not read them either,
-  except that it refuses a source whose gray and RGB frame counts differ);
+  except that it refuses a source whose gray and RGB frame counts differ).
+  For keypoints these are the keypoints, boxes, lineage values and crops of
+  rows the row gate left out; the arrays that decide the rows are digested
+  whole, so a row that would newly pass or fail the gate does show;
 - a path that exists but is not what was looked for (a group where an array
   was looked for);
 - edits made while the export was running. The box export compares its boxes
   and its frame plan before and after copying a source and refuses if they
-  moved; the other arrays are read once;
+  moved; the other arrays are read once. The keypoint export does not
+  refuse; it records `arrays_reread_with_other_values` for an array it read
+  twice with differing values, and reads every other array once;
 - anything that is not in the source: the manifest (its sha256 is in
   `training_export.manifest_sha256`), the options given, the exporter's code
   and its registry of image recipes.
 
+For keypoint exports it also does not cover:
+
+- a mask-derived label version whose masks are corrected after the export.
+  The export records only the status of the currency check as it ran
+  (`mask_derivation_status`); a re-export would refuse, and the check
+  command does not compare mask pixels;
+- the raw run's success array when the rows were taken from a refined run
+  (`refined_usable`). It decides nothing in the export; only a count in the
+  sidecar manifest and summary is taken from it. The raw run itself is not
+  recorded then either: a re-export still needs it to be there with the crop
+  run's row count, and refuses otherwise;
+- the checks a materialized or recovered run must pass before it is exported
+  at all, beyond the attributes listed above: its run-completion attributes,
+  the presence and row counts of the runs it is bound to, the
+  `raw_video/original_frame_indices` and source image array it is validated
+  against, and the content digests pinned in the manifest. A change there
+  makes a re-export refuse; it does not change what an export holds;
+- for a crop run of the acquisition-hybrid provider, the further evidence
+  its pixel contract is resolved from (the run's strict contract and its
+  per-row pixel-source kinds); only the six attributes listed above are
+  recorded;
+- a row-identity array (`source_refined_row_ids`, `source_detect_row_index`)
+  that could not be read at all: it is treated as missing and neither
+  digested nor recorded as absent;
+- the chunking of the source `roi_images`, which only sets the chunking of
+  an export in the legacy storage layout.
+
 The check errs towards `changed`: a path recorded absent that exists now, or
 a recorded attribute that differs, is reported even where a re-export would
 come out the same (RGB images that appear without an image transform, for
-example). A changed edit revision is reported beside the status and is not
-itself a change; an unchanged revision proves nothing.
+example). For keypoints: a refined run added under the refined parent is
+reported through `@members` even when it is bound to another raw run and
+would not be a candidate; the keypoints of a box-only row are digested
+although the export writes zeros for them; and an edit to a row-identity
+array that was set aside for its length is reported although only a change
+of its length would matter. A changed edit revision is reported beside the
+status and is not itself a change; an unchanged revision proves nothing.
 
 Exit codes:
 

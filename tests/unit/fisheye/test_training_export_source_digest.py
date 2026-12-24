@@ -872,3 +872,340 @@ def test_attribute_text_leaves_colons_and_commas_inside_string_values_alone() ->
     assert sd._attribute_text(True, "2026-02-27T00:00:00+00:00") == '"2026-02-27T00:00:00+00:00"'
     assert sd._attribute_text(True, {"b": [1, 2], "a": "x,y:z"}) == '{"a": "x,y:z", "b": [1, 2]}'
     assert sd._attribute_text(False, None) == "absent"
+
+
+# --- a second (annotation) store -------------------------------------------------
+
+
+KEYPOINTS = "refined_keypoints_runs/run_a/keypoints_roi"
+
+
+def _two_store_record(**overrides) -> dict:
+    labels = sd.SourceRowsHasher("labels")
+    labels.add(KEYPOINTS, _values(shape=(4, 3, 2), dtype=np.float32), rows="all", store="annotation")
+    labels.add("crop_runs/crop_a/bbox_norm_coords", _values(shape=(4, 4), dtype=np.float32, seed=5), rows="all")
+    _, images = _hashers()
+    arguments = dict(
+        label_runs=[{"path": "refined_keypoints_runs/run_a", "edit_revision": 2, "store": "annotation"},
+                    {"path": "crop_runs/crop_a", "edit_revision": None}],
+        labels=labels, images=images, annotation_store_path="/data/rec_0_annotations.zarr",
+    )
+    arguments.update(overrides)
+    return _record(**arguments)
+
+
+def test_the_store_of_an_array_is_recorded_and_not_hashed() -> None:
+    values = _values(shape=(4, 3, 2), dtype=np.float32)
+    plain = sd.SourceRowsHasher("labels")
+    plain.add(KEYPOINTS, values, rows="all")
+    marked = sd.SourceRowsHasher("labels")
+    marked.add(KEYPOINTS, values, rows="all", store="annotation")
+    assert marked.result()["sha256"] == plain.result()["sha256"]
+    assert "store" not in plain.result()["arrays"][0]
+    assert marked.result()["arrays"][0] == {
+        "path": KEYPOINTS, "dtype": "<f4", "shape": [4, 3, 2], "rows": "all", "read": "stored",
+        "store": "annotation"}
+    # The same path may be read from each store once.
+    marked.add(KEYPOINTS, values, rows="all")
+    with pytest.raises(sd.SourceDigestError, match="already hashed"):
+        marked.add(KEYPOINTS, values, rows="all", store="annotation")
+    with pytest.raises(sd.SourceDigestError, match="store must be 'annotation' or absent"):
+        sd.SourceRowsHasher("labels").add(KEYPOINTS, values, rows="all", store="source")
+
+
+def test_a_run_reference_names_the_annotation_store(tmp_path: Path) -> None:
+    root = zarr.open_group(str(tmp_path / "annotations.zarr"), mode="w", use_consolidated=False)
+    run = root.create_group("refined_keypoints_runs").create_group("run_a")
+    run.attrs["edit_revision"] = 2
+    assert sd.run_reference(run, "refined_keypoints_runs/run_a", store="annotation") == {
+        "path": "refined_keypoints_runs/run_a", "edit_revision": 2, "store": "annotation"}
+    assert sd.run_reference_for_arrays(root, "refined_keypoints_runs/run_a", [KEYPOINTS], store="annotation") == {
+        "path": "refined_keypoints_runs/run_a", "edit_revision": 2, "store": "annotation"}
+    unparsed = sd.run_reference(SimpleNamespace(attrs={"edit_revision": "x"}), "a/b", store="annotation")
+    assert unparsed == {"path": "a/b", "edit_revision": None, "edit_revision_unparsed": "'x'", "store": "annotation"}
+    assert "store" not in sd.run_reference(run, "refined_keypoints_runs/run_a")
+    with pytest.raises(sd.SourceDigestError, match="store must be 'annotation' or absent"):
+        sd.run_reference(run, "refined_keypoints_runs/run_a", store="other")
+
+
+def test_a_two_store_record_validates_and_names_its_annotation_store() -> None:
+    record = _two_store_record()
+    assert record["annotation_store_path"] == "/data/rec_0_annotations.zarr"
+    assert sd.source_uses_annotation_store(record)
+    assert not sd.source_uses_annotation_store(_record())
+    payload = sd.build_source_run_digests([record], export_tool="tests.exporter")
+    assert sd.validate_source_run_digests(payload) == payload
+    # A one-store record never carries the key.
+    assert "annotation_store_path" not in _record()
+
+
+def _two_store_mutations():
+    def at_source(key, value):
+        return lambda source: source.__setitem__(key, value)
+
+    return {
+        "entries without the store path": (lambda source: source.pop("annotation_store_path"),
+                                           "no annotation_store_path"),
+        "empty annotation store path": (at_source("annotation_store_path", " "), "annotation_store_path is empty"),
+        "annotation store path not text": (at_source("annotation_store_path", 3), "annotation_store_path is empty"),
+        "unknown array store": (lambda source: source["labels"]["arrays"][0].__setitem__("store", "source"),
+                                "store must be 'annotation' or absent"),
+        "null array store": (lambda source: source["labels"]["arrays"][0].__setitem__("store", None),
+                             "store must be 'annotation' or absent"),
+        "unknown run store": (lambda source: source["label_runs"][0].__setitem__("store", "source"),
+                              "store must be 'annotation' or absent"),
+        "null run store": (lambda source: source["label_runs"][0].__setitem__("store", None),
+                           "store must be 'annotation' or absent"),
+        "unknown array key": (lambda source: source["labels"]["arrays"][0].__setitem__("stores", "annotation"),
+                              "an array entry has exactly"),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_two_store_mutations()))
+def test_validate_refuses_a_malformed_two_store_record(name: str) -> None:
+    mutate, message = _two_store_mutations()[name]
+    payload = copy.deepcopy(sd.build_source_run_digests([_two_store_record()], export_tool="tests.exporter"))
+    mutate(payload["sources"][0])
+    with pytest.raises(sd.SourceDigestError, match=message):
+        sd.validate_source_run_digests(payload)
+
+
+def test_validate_accepts_a_path_once_in_each_store_and_refuses_it_twice_in_one() -> None:
+    payload = copy.deepcopy(sd.build_source_run_digests([_two_store_record()], export_tool="tests.exporter"))
+    part = payload["sources"][0]["labels"]
+    twin = {key: value for key, value in part["arrays"][0].items() if key != "store"}
+    part["arrays"].append(twin)  # the same path, in the source store
+    part["byte_count"] += 4 * 3 * 2 * 4
+    sd.validate_source_run_digests(payload)
+    part["arrays"].append(dict(part["arrays"][0]))
+    part["byte_count"] += 4 * 3 * 2 * 4
+    with pytest.raises(sd.SourceDigestError, match="twice"):
+        sd.validate_source_run_digests(payload)
+
+
+def test_recompute_reads_annotation_arrays_from_the_annotation_store(tmp_path: Path) -> None:
+    keypoints = _values(shape=(5, 3, 2), dtype=np.float32)
+    boxes = _values(shape=(5, 4), dtype=np.float32, seed=8)
+    source = zarr.open_group(str(tmp_path / "source.zarr"), mode="w", use_consolidated=False)
+    source.create_group("crop_runs").create_group("crop_a").create_array("bbox_norm_coords", data=boxes)
+    # The source store holds another array at the annotation path: it must not be the one read.
+    source.create_group("refined_keypoints_runs").create_group("run_a").create_array(
+        "keypoints_roi", data=keypoints + 1)
+    annotation = zarr.open_group(str(tmp_path / "annotation.zarr"), mode="w", use_consolidated=False)
+    annotation.create_group("refined_keypoints_runs").create_group("run_a").create_array(
+        "keypoints_roi", data=keypoints)
+    rows = [4, 0, 2]
+    hasher = sd.SourceRowsHasher("labels")
+    hasher.add(KEYPOINTS, keypoints[rows], rows="selected", store="annotation")
+    hasher.add("crop_runs/crop_a/bbox_norm_coords", boxes[rows], rows="selected")
+    part = {**hasher.result(), "selected_rows": {"export_array": "a", "source_member_array": "b"},
+            "absent": [], "attributes": []}
+
+    def now(**kwargs):
+        return sd.recompute_source_part(_open(tmp_path / "source.zarr"), part, part="labels", selected_rows=rows,
+                                        **kwargs)
+
+    assert now(annotation_store_root=_open(tmp_path / "annotation.zarr"))["sha256"] == part["sha256"]
+    with pytest.raises(sd.SourceDigestError, match="pass annotation_store_root"):
+        now()
+    # Reading the source store's array of the same path gives another digest.
+    assert now(annotation_store_root=_open(tmp_path / "source.zarr"))["sha256"] != part["sha256"]
+
+    _open(tmp_path / "annotation.zarr", "r+")[KEYPOINTS][1, 0, 0] += 1  # not a selected row
+    assert now(annotation_store_root=_open(tmp_path / "annotation.zarr"))["sha256"] == part["sha256"]
+    _open(tmp_path / "annotation.zarr", "r+")[KEYPOINTS][2, 0, 0] += 1
+    assert now(annotation_store_root=_open(tmp_path / "annotation.zarr"))["sha256"] != part["sha256"]
+
+    del _open(tmp_path / "annotation.zarr", "r+")["refined_keypoints_runs/run_a"]["keypoints_roi"]
+    gone = now(annotation_store_root=_open(tmp_path / "annotation.zarr"))
+    assert gone["sha256"] is None
+    assert gone["differences"] == [f"{KEYPOINTS} (annotation store): array is absent"]
+
+
+def test_the_read_log_keeps_the_store_of_what_it_is_told() -> None:
+    log = sd.SourceReadLog()
+    log.note_array("runs/a/keypoints", np.arange(3), store="annotation")
+    log.note_array("runs/a/keypoints", np.arange(4))  # the same path in the source store
+    log.note_absent("runs/a/frame_indices", store="annotation")
+    log.note_absent("runs/a/frame_indices")
+    log.note_absent("crop_runs/c/detection_source")
+    log.note_attribute("runs/a", "labels", True, ["x"], store="annotation")
+    log.note_attribute("runs/a", "labels", False, None)
+    assert list(log.arrays()) == ["runs/a/keypoints"] and log.arrays()["runs/a/keypoints"].shape == (4,)
+    assert log.arrays("annotation")["runs/a/keypoints"].shape == (3,)
+    # Sorted by path, the source store before the annotation store.
+    assert log.absent("labels") == [
+        "crop_runs/c/detection_source",
+        "runs/a/frame_indices",
+        {"path": "runs/a/frame_indices", "store": "annotation"},
+    ]
+    assert log.attributes("labels") == [
+        {"path": "runs/a", "name": "labels", "present": False, "value": None},
+        {"path": "runs/a", "name": "labels", "present": True, "value": ["x"], "store": "annotation"},
+    ]
+    # An array noted in one store does not clear an absence noted in the other.
+    log.note_array("runs/a/frame_indices", np.arange(2), store="annotation")
+    assert log.absent("labels") == ["crop_runs/c/detection_source", "runs/a/frame_indices"]
+    with pytest.raises(sd.SourceDigestError, match="store must be 'annotation' or absent"):
+        log.note_absent("runs/a/x", store="source")
+    log.release_arrays()
+    assert log.arrays() == {} and log.arrays("annotation") == {}
+    assert len(log.absent("labels")) == 2 and len(log.attributes("labels")) == 2
+
+
+def test_a_view_adds_the_group_path_and_the_store() -> None:
+    log = sd.SourceReadLog()
+    view = log.view(prefix="/refined_keypoints_runs/run_a/", store="annotation")
+    # A helper that notes "<group.path>/<name>" for a group opened on its own notes "/<name>".
+    view.note_array("/usable_keypoints", np.asarray([True, False]))
+    view.note_absent("frame_indices")
+    view.note_attribute("", "created_utc", True, "2026-01-01", part="labels")
+    log.view().note_absent("crop_runs/c/detection_source", part="images")
+    assert list(log.arrays("annotation")) == ["refined_keypoints_runs/run_a/usable_keypoints"]
+    assert log.arrays() == {}
+    assert log.absent("labels") == [{"path": "refined_keypoints_runs/run_a/frame_indices", "store": "annotation"}]
+    assert log.absent("images") == ["crop_runs/c/detection_source"]
+    assert log.attributes("labels") == [{
+        "path": "refined_keypoints_runs/run_a", "name": "created_utc", "present": True, "value": "2026-01-01",
+        "store": "annotation"}]
+
+
+def _two_store_part(tmp_path: Path) -> tuple[dict, Path, Path]:
+    """A labels part with an array, an absent path and two attributes in each of two stores."""
+
+    source = tmp_path / "source.zarr"
+    annotation = tmp_path / "annotation.zarr"
+    for path, labels in ((source, ["a"]), (annotation, ["b"])):
+        root = zarr.open_group(str(path), mode="w", use_consolidated=False)
+        parent = root.create_group("refined_keypoints_runs")
+        run = parent.create_group("run_a")
+        run.attrs["keypoint_labels"] = labels
+        run.create_array("keypoints_roi", data=_values(shape=(4, 3, 2), dtype=np.float32))
+    log = sd.SourceReadLog()
+    hasher = sd.SourceRowsHasher("labels")
+    for store, path in ((None, source), ("annotation", annotation)):
+        run = _open(path)["refined_keypoints_runs/run_a"]
+        hasher.add(KEYPOINTS, np.asarray(run["keypoints_roi"][:]), rows="all", store=store)
+        log.note_absent("refined_keypoints_runs/run_a/frame_indices", store=store)
+        log.note_attribute("refined_keypoints_runs/run_a", "keypoint_labels", True,
+                           run.attrs["keypoint_labels"], store=store)
+        log.note_attribute("refined_keypoints_runs", sd.NODE_MEMBERS, True, ["run_a"], store=store)
+    part = {**hasher.result(), "selected_rows": None, "absent": log.absent("labels"),
+            "attributes": log.attributes("labels")}
+    return part, source, annotation
+
+
+def test_absent_paths_and_attributes_are_looked_up_in_the_store_they_name(tmp_path: Path) -> None:
+    part, source, annotation = _two_store_part(tmp_path)
+    assert part["absent"] == [
+        "refined_keypoints_runs/run_a/frame_indices",
+        {"path": "refined_keypoints_runs/run_a/frame_indices", "store": "annotation"},
+    ]
+
+    def now() -> dict:
+        return sd.recompute_source_part(_open(source), part, part="labels",
+                                        annotation_store_root=_open(annotation))
+
+    assert now()["unchanged"] is True
+    with pytest.raises(sd.SourceDigestError, match="pass annotation_store_root"):
+        sd.recompute_source_part(_open(source), part, part="labels")
+
+    run = _open(annotation, "r+")["refined_keypoints_runs/run_a"]
+    run.create_array("frame_indices", data=np.arange(4))
+    changed = now()
+    assert changed["unchanged"] is False and changed["array_differences"] == []
+    assert changed["absent_now_present"] == [
+        "refined_keypoints_runs/run_a/frame_indices (annotation store) is now present; it was absent at export"]
+    del run["frame_indices"]
+    _open(source, "r+")["refined_keypoints_runs/run_a"].create_array("frame_indices", data=np.arange(4))
+    assert now()["absent_now_present"] == [
+        "refined_keypoints_runs/run_a/frame_indices is now present; it was absent at export"]
+    del _open(source, "r+")["refined_keypoints_runs/run_a"]["frame_indices"]
+
+    run.attrs["keypoint_labels"] = ["c"]
+    assert now()["attribute_differences"] == [
+        'refined_keypoints_runs/run_a (annotation store) keypoint_labels was ["b"], is ["c"]']
+    run.attrs["keypoint_labels"] = ["b"]
+    assert now()["unchanged"] is True
+
+
+def test_members_is_the_sorted_child_groups_of_a_group_now(tmp_path: Path) -> None:
+    part, source, annotation = _two_store_part(tmp_path)
+
+    def now() -> dict:
+        return sd.recompute_source_part(_open(source), part, part="labels",
+                                        annotation_store_root=_open(annotation))
+
+    # An array added to the group is not a member; a child group is.
+    _open(source, "r+")["refined_keypoints_runs"].create_array("index", data=np.arange(2))
+    assert now()["unchanged"] is True
+    _open(annotation, "r+")["refined_keypoints_runs"].create_group("run_0")
+    assert now()["attribute_differences"] == [
+        'refined_keypoints_runs (annotation store) @members was ["run_a"], is ["run_0", "run_a"]']
+    _open(source, "r+")["refined_keypoints_runs"].create_group("run_b")
+    assert now()["attribute_differences"] == [
+        'refined_keypoints_runs @members was ["run_a"], is ["run_a", "run_b"]',
+        'refined_keypoints_runs (annotation store) @members was ["run_a"], is ["run_0", "run_a"]',
+    ]
+    # A group that is gone, or an array in its place, has no members.
+    missing = {**part, "attributes": [
+        {"path": "no_such_runs", "name": "@members", "present": True, "value": []},
+        {"path": KEYPOINTS, "name": "@members", "present": True, "value": []},
+    ], "absent": []}
+    assert sd.recompute_source_part(_open(source), missing, part="labels",
+                                    annotation_store_root=_open(annotation))["attribute_differences"] == [
+        "no_such_runs @members was [], is absent",
+        f"{KEYPOINTS} @members was [], is absent",
+    ]
+
+
+def _two_store_part_mutations():
+    return {
+        "absent entry with another store": (
+            lambda part: part["absent"].__setitem__(1, {"path": "a/b", "store": "source"}),
+            "store must be 'annotation' or absent"),
+        "absent entry with a null store": (
+            lambda part: part["absent"].__setitem__(1, {"path": "z/z", "store": None}),
+            "store must be 'annotation' or absent"),
+        "absent entry with other keys": (
+            lambda part: part["absent"].__setitem__(1, {"path": "z/z", "stores": "annotation"}),
+            "absent must be a sorted list"),
+        "absent entries out of order": (lambda part: part["absent"].reverse(), "absent must be a sorted list"),
+        "absent entry twice": (lambda part: part["absent"].append(dict(part["absent"][1])),
+                               "absent must be a sorted list"),
+        "attribute with another store": (
+            lambda part: part["attributes"][-1].__setitem__("store", "source"),
+            "store must be 'annotation' or absent"),
+        "attribute with an unknown key": (
+            lambda part: part["attributes"][0].__setitem__("stores", "annotation"),
+            "an attribute entry has exactly"),
+        "attributes out of order": (lambda part: part["attributes"].reverse(), "attributes must be sorted"),
+        "unknown node metadata name": (
+            lambda part: part["attributes"][0].__setitem__("name", "@children"), "is not one of"),
+        "read and absent in one store": (
+            lambda part: part["absent"].__setitem__(1, {"path": KEYPOINTS, "store": "annotation"}),
+            "both read and absent"),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_two_store_part_mutations()))
+def test_a_malformed_two_store_part_is_refused(tmp_path: Path, name: str) -> None:
+    part, source, annotation = _two_store_part(tmp_path)
+    mutate, message = _two_store_part_mutations()[name]
+    part = copy.deepcopy(part)
+    mutate(part)
+    with pytest.raises(sd.SourceDigestError, match=message):
+        sd.recompute_source_part(_open(source), part, part="labels", annotation_store_root=_open(annotation))
+
+
+def test_a_record_with_only_an_absent_path_in_the_annotation_store_needs_its_path() -> None:
+    log = sd.SourceReadLog()
+    log.note_absent("refined_keypoints_runs/run_a/frame_indices", store="annotation")
+    labels, images = _hashers()
+    record = _record(labels=labels, images=images, reads=log)
+    assert sd.source_uses_annotation_store(record)
+    with pytest.raises(sd.SourceDigestError, match="no annotation_store_path"):
+        sd.build_source_run_digests([record], export_tool="tests.exporter")
+    labels, images = _hashers()
+    record = _record(labels=labels, images=images, reads=log, annotation_store_path="/data/annotations.zarr")
+    sd.build_source_run_digests([record], export_tool="tests.exporter")
