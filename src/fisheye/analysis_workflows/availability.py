@@ -38,6 +38,7 @@ STAGE_RUN_PARENTS: Mapping[str, tuple[str, ...]] = {
     "tracks": ("tracking_runs",),
     **DERIVED_ANALYSIS_AVAILABILITY_RUN_PARENTS,
 }
+EYE_GEOMETRY_PARENT = "analysis/eye_geometry_runs"
 TRACK_KINEMATICS_VISUALIZATION_STAGE = "track_kinematics_visualization"
 TRACK_KINEMATICS_PARENT = "analysis/track_kinematics_runs/offline"
 PROVIDER_TRACK_KINEMATICS_PARENT = "analysis/track_kinematics_runs/provider"
@@ -90,9 +91,12 @@ class StageAvailability:
     run_name: str | None = None
     reason: str = ""
     completion_status: str | None = None
+    # Set when the workflow's declared stage method cannot be satisfied: the
+    # planner then blocks the stage instead of scheduling a new run of it.
+    refusal: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "stage_id": self.stage_id,
             "available": self.available,
             "artifact_path": self.artifact_path,
@@ -100,6 +104,9 @@ class StageAvailability:
             "reason": self.reason,
             "completion_status": self.completion_status,
         }
+        if self.refusal is not None:
+            payload["refusal"] = self.refusal
+        return payload
 
 
 def _attrs(path: Path) -> dict[str, object]:
@@ -962,6 +969,84 @@ def _subject_mask_authority_availability(
     )
 
 
+def selected_refined_subject_mask_run(root: Path, selected_run: str) -> str | None:
+    """Return the refined run behind one resolved ``refined_subject_masks`` run.
+
+    The resolved name is either a refined run or ``bundle/<id>`` naming the
+    active subject-mask bundle.  None means it no longer names one.
+    """
+
+    if not selected_run.startswith("bundle/"):
+        return _safe_run_name(selected_run)
+    active = _active_subject_mask_bundle_selection(root)
+    if active is None or selected_run != f"bundle/{active[0]}":
+        return None
+    return PurePosixPath(active[1]).name
+
+
+def _eye_geometry_availability(
+    root: Path,
+    *,
+    requested_run: str | None,
+    dependency_runs: Mapping[str, str] | None,
+    execution_profile_id: str,
+) -> StageAvailability:
+    """Resolve one exact named eye-geometry candidate, never a selection.
+
+    Every eye-geometry run is a selector-ineligible candidate and the family
+    has no selection contract, so a production workflow cannot use one yet and
+    ``latest`` never resolves, whatever the parent's attributes say.
+    """
+
+    def refused(reason: str, run_name: str | None = None) -> StageAvailability:
+        return StageAvailability(
+            stage_id="eye_geometry",
+            available=False,
+            artifact_path=(
+                f"{EYE_GEOMETRY_PARENT}/{run_name}" if run_name else EYE_GEOMETRY_PARENT
+            ),
+            run_name=run_name,
+            reason=reason,
+        )
+
+    profile = resolve_workflow_execution_profile(execution_profile_id)
+    if profile.expected_selector_eligible:
+        return refused(
+            f"{EYE_GEOMETRY_PARENT} has no selection contract: every run is a "
+            "selector-ineligible candidate, so neither 'latest' nor a named run "
+            f"can satisfy execution profile {profile.profile_id!r}"
+        )
+    parent = root / EYE_GEOMETRY_PARENT
+    run_name, selection_error = _resolve_metadata_run_name(
+        parent,
+        _attrs(parent),
+        requested_run,
+        parent_relative_path=EYE_GEOMETRY_PARENT,
+        expected_selector_eligible=False,
+    )
+    if run_name is None or selection_error is not None:
+        return refused(selection_error or "run selection failed", run_name)
+    run_attrs = _attrs(parent / run_name)
+    selected_masks = (dependency_runs or {}).get("refined_subject_masks")
+    if selected_masks:
+        refined_run = selected_refined_subject_mask_run(root, selected_masks)
+        measured_run = run_attrs.get("source_refined_subject_masks_run")
+        if refined_run is None or measured_run != refined_run:
+            return refused(
+                f"eye-geometry run measured refined masks {measured_run!r}, not the "
+                f"selected {refined_run!r}",
+                run_name,
+            )
+    return StageAvailability(
+        stage_id="eye_geometry",
+        available=True,
+        artifact_path=f"{EYE_GEOMETRY_PARENT}/{run_name}",
+        run_name=run_name,
+        reason="explicit complete selector-ineligible eye-geometry run is available",
+        completion_status=_completion_status(run_attrs),
+    )
+
+
 def _track_kinematics_visualization_availability(
     root: Path,
     *,
@@ -1197,6 +1282,13 @@ def discover_stage_availability(
                 selected_keypoint_run=selected_keypoints,
                 execution_profile_id=execution_profile.profile_id,
             )
+    if canonical == "eye_geometry":
+        return _eye_geometry_availability(
+            root,
+            requested_run=requested_run,
+            dependency_runs=dependency_runs,
+            execution_profile_id=execution_profile.profile_id,
+        )
     if canonical == TRACK_KINEMATICS_VISUALIZATION_STAGE:
         return _track_kinematics_visualization_availability(
             root,
@@ -1267,5 +1359,6 @@ __all__ = [
     "STAGE_RUN_PARENTS",
     "StageAvailability",
     "discover_stage_availability",
+    "selected_refined_subject_mask_run",
     "stage_run_relative_path",
 ]

@@ -153,7 +153,12 @@ def plan_analysis_workflow(
             for dependency in node.depends_on
             if planned[dependency].action == "blocked"
         ]
-        if is_available:
+        refusal = getattr(stage_status, "refusal", None)
+        if refusal:
+            # The declared method cannot be satisfied: neither reuse nor run.
+            action = "blocked"
+            reason = str(refusal)
+        elif is_available:
             action = "reuse"
             reason = str(getattr(stage_status, "reason", "persisted stage is available"))
         elif blocked_dependencies:
