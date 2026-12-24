@@ -16,6 +16,7 @@ that was not exported, is covered below.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -720,3 +721,446 @@ def test_a_recorded_selection_keeps_its_own_digests_and_gains_the_record(tmp_pat
     # This writer leaves the run's edit revision and review states as they were: the digest is what shows the edit.
     assert changed["runs"][0]["edit_revision_changed"] is False
     assert changed["component_review_states"]["changed"] is False
+
+
+# --- a source that can no longer be read ------------------------------------------------
+
+
+def _chunk_files(store: Path, array_path: str) -> list[Path]:
+    return [path for path in sorted((store / array_path).rglob("*")) if path.is_file() and path.name != "zarr.json"]
+
+
+def _garbage_chunks(store: Path, array_path: str) -> None:
+    files = _chunk_files(store, array_path)
+    assert files
+    for path in files:
+        path.write_bytes(b"\0garbage")
+
+
+def _delete_chunks(store: Path, array_path: str) -> None:
+    files = _chunk_files(store, array_path)
+    assert files
+    for path in files:
+        path.unlink()
+
+
+def _garbage_metadata(store: Path, node_path: str) -> None:
+    metadata = store / node_path / "zarr.json"
+    assert metadata.is_file()
+    metadata.write_text("{not json", encoding="utf-8")
+
+
+RLE = f"{REFINED}/mask_rle"
+RLE_BODY = f"{RLE}/components/00_subject_body"
+PACKED = f"{REFINED}/mask_bitpacked/masks_packed"
+
+
+def _edit_one_run_length(store: Path) -> None:
+    counts = _open(store, "r+")[f"{RLE_BODY}/counts"]
+    counts[0] = int(counts[0]) + 1
+
+
+def _shorten_indptr(store: Path) -> None:
+    component = _open(store, "r+")[f"{RLE}/components/01_eye_left"]
+    values = np.asarray(component["indptr"][:])
+    del component["indptr"]
+    component.create_array("indptr", data=values[:-2])
+
+
+def _remove_counts(store: Path) -> None:
+    del _open(store, "r+")[f"{RLE}/components/02_eye_right"]["counts"]
+
+
+def _remove_component(store: Path) -> None:
+    del _open(store, "r+")[f"{RLE}/components"]["03_swim_bladder"]
+
+
+def _shape_attribute_without_a_width(store: Path) -> None:
+    _open(store, "r+")[RLE].attrs["encoded_shape_hw"] = [16, None]
+
+
+DECODED = "the run's masks can no longer be decoded ("
+OPENED = "the run's masks cannot be read ("
+UNDECODABLE = [
+    # (surface, what happens to the source after the export, what the difference says)
+    pytest.param("mask_rle", _edit_one_run_length, DECODED + "ValueError: RLE counts sum to 257, expected 256",
+                 id="rle-one-run-length-edited"),
+    pytest.param("mask_rle", lambda store: _delete_chunks(store, f"{RLE_BODY}/counts"),
+                 DECODED + "ValueError: RLE counts sum to 0, expected 256", id="rle-counts-chunk-missing"),
+    pytest.param("mask_rle", lambda store: _garbage_chunks(store, f"{RLE_BODY}/counts"), DECODED,
+                 id="rle-counts-chunk-corrupt"),
+    pytest.param("mask_rle", lambda store: _garbage_chunks(store, f"{RLE_BODY}/indptr"), DECODED,
+                 id="rle-indptr-chunk-corrupt"),
+    pytest.param("mask_rle", _shorten_indptr, DECODED, id="rle-indptr-shorter"),
+    pytest.param("mask_rle", _remove_counts, DECODED + "KeyError: 'counts'", id="rle-counts-array-gone"),
+    pytest.param("mask_rle", _remove_component, DECODED + "MaskStoreError: ", id="rle-component-gone"),
+    pytest.param("mask_rle", lambda store: _garbage_metadata(store, f"{RLE_BODY}/counts"), DECODED,
+                 id="rle-counts-metadata-corrupt"),
+    pytest.param("mask_rle", _shape_attribute_without_a_width, OPENED + "TypeError: ", id="rle-shape-attribute-broken"),
+    pytest.param("mask_bitpacked", lambda store: _garbage_chunks(store, PACKED), DECODED,
+                 id="bitpacked-chunk-corrupt"),
+    pytest.param("mask_bitpacked", lambda store: _garbage_metadata(store, PACKED), OPENED,
+                 id="bitpacked-metadata-corrupt"),
+    pytest.param("masks_roi", lambda store: _garbage_chunks(store, f"{REFINED}/masks_roi"), DECODED,
+                 id="dense-chunk-corrupt"),
+    pytest.param("masks_roi", lambda store: _garbage_metadata(store, f"{REFINED}/masks_roi"), OPENED,
+                 id="dense-metadata-corrupt"),
+]
+
+
+@pytest.mark.parametrize(("surface", "damage", "reason"), UNDECODABLE)
+def test_masks_that_can_no_longer_be_decoded_are_a_label_change_not_a_crash(
+    tmp_path: Path, refined: Path, capsys, surface: str, damage, reason: str
+) -> None:
+    """Whatever the mask store raises while the check re-reads it is reported, in words, as a change."""
+
+    if surface == "mask_rle":
+        _replace_refined_masks_with_rle(refined)
+    elif surface == "mask_bitpacked":
+        _bitpacked_only(refined)
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    assert _statuses(export) == ["unchanged"]
+    damage(refined)
+    report = _report(export)
+    source = report["sources"][0]
+    assert (report["status"], report["exit_code"], source["status"]) == ("changed", 1, "labels_changed")
+    (difference,) = source["labels"]["array_differences"]
+    assert difference.startswith(f"{REFINED}/{surface}: {reason}"), difference
+    assert source["labels"]["sha256_now"] is None
+    assert source["images"]["changed"] is False
+    # The command says so in its lines and in its JSON, and exits 1.
+    capsys.readouterr()
+    assert check.main(["--export", str(export)]) == 1
+    lines = capsys.readouterr().out
+    assert "labels_changed" in lines and difference in lines and "Traceback" not in lines
+    assert check.main(["--export", str(export), "--json"]) == 1
+    document = json.loads(capsys.readouterr().out)
+    assert document["sources"][0]["labels"]["array_differences"] == [difference]
+
+
+@pytest.mark.parametrize("surface", ["masks_roi", "mask_bitpacked"])
+def test_a_missing_mask_chunk_reads_as_empty_masks_and_is_a_label_change(
+    tmp_path: Path, refined: Path, surface: str
+) -> None:
+    """A chunk that is gone reads as the fill value: the digest shows it, nothing is raised."""
+
+    if surface == "mask_bitpacked":
+        _bitpacked_only(refined)
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    _delete_chunks(refined, PACKED if surface == "mask_bitpacked" else f"{REFINED}/masks_roi")
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed"
+    assert source["labels"]["array_differences"] == ["the labels values read differ from the digest taken at export"]
+
+
+@pytest.mark.parametrize(
+    ("array", "damage", "status"),
+    [
+        (f"{REFINED}/available_channels", _garbage_chunks, "labels_changed"),
+        (f"{CROP}/bbox_norm_coords", _garbage_metadata, "labels_changed"),
+        (f"{CROP}/roi_images", _garbage_chunks, "images_changed"),
+        (f"{CROP}/roi_images", _garbage_metadata, "images_changed"),
+    ],
+)
+def test_a_stored_array_that_can_no_longer_be_read_is_a_change_not_a_crash(
+    tmp_path: Path, refined: Path, capsys, array: str, damage, status: str
+) -> None:
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    damage(refined, array)
+    source = _report(export)["sources"][0]
+    assert source["status"] == status
+    part = "images" if status == "images_changed" else "labels"
+    (difference,) = source[part]["array_differences"]
+    assert difference.startswith(f"{array}: the array can no longer be read (")
+    assert check.main(["--export", str(export), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["sources"][0][part]["array_differences"] == [difference]
+
+
+@pytest.mark.parametrize("run", [REFINED, CROP])
+def test_a_run_whose_metadata_can_no_longer_be_read_is_reported_with_the_missing_runs(
+    tmp_path: Path, refined: Path, capsys, run: str
+) -> None:
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    _garbage_metadata(refined, run)
+    source = _report(export)["sources"][0]
+    assert source["status"] == "source_run_missing"
+    (detail,) = source["detail"]  # the crop run is a label run and the image run: said once
+    assert detail.startswith(f"{run} can no longer be read (")
+    assert check.main(["--export", str(export)]) == 1
+    assert detail in capsys.readouterr().out
+
+
+def test_a_run_whose_edit_revision_can_no_longer_be_read_is_reported_too(tmp_path: Path, refined: Path, monkeypatch) -> None:
+    """The groups inside a run that are asked for its revision can fail to read as well."""
+
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    reference = check.run_reference_for_arrays
+
+    def unreadable(root, path, arrays, **kwargs):
+        if path == REFINED:
+            raise RuntimeError("group metadata cannot be read")
+        return reference(root, path, arrays, **kwargs)
+
+    monkeypatch.setattr(check, "run_reference_for_arrays", unreadable)
+    source = _report(export)["sources"][0]
+    assert source["status"] == "source_run_missing"
+    assert source["detail"] == [f"{REFINED} can no longer be read (RuntimeError: group metadata cannot be read)"]
+
+
+def test_an_absent_path_that_appears_unreadable_is_a_label_change(tmp_path: Path, refined: Path) -> None:
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    for name in ("target_valid_channels", "components"):
+        (refined / REFINED / name).mkdir()
+        (refined / REFINED / name / "zarr.json").write_text("{not json", encoding="utf-8")
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed"
+    present = source["labels"]["absent_now_present"]
+    assert any(line.startswith(f"{REFINED}/target_valid_channels is now present but cannot be read (")
+               for line in present)
+    # Nothing is at components/<label>/provenance, but the group above it cannot be read.
+    assert any(line.startswith(f"{REFINED}/components/eye_left/provenance was absent at export; "
+                               f"{REFINED}/components above it can no longer be read (") for line in present)
+
+
+def test_an_attribute_of_a_node_that_can_no_longer_be_read_is_a_label_change(tmp_path: Path, refined: Path) -> None:
+    root = _open(refined, "r+")
+    provenance = root[REFINED].create_group("components").create_group("eye_left").create_group("provenance")
+    provenance.attrs["source_method"] = "unet_subject_masks"
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+    assert _statuses(export) == ["unchanged"]
+    _garbage_metadata(refined, f"{REFINED}/components/eye_left/provenance")
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed"
+    assert any(line.startswith(f'{REFINED}/components/eye_left/provenance source_method was "unet_subject_masks", '
+                               "can no longer be read (") for line in source["labels"]["attribute_differences"])
+
+
+def test_running_out_of_memory_while_re_reading_is_raised_not_reported(tmp_path: Path, refined: Path, monkeypatch) -> None:
+    export = _export(refined, tmp_path / "out.zarr", **REFINED_OPTIONS)
+
+    def exhausted(self, rows=None, channels=None):
+        raise MemoryError("no memory for the block")
+
+    monkeypatch.setattr(MaskStore, "read_dense", exhausted)
+    with pytest.raises(MemoryError):
+        _report(export)
+
+
+# --- guard: nothing is read from a source without being recorded ------------------------
+
+
+class _SourceAccess:
+    """What is read from, and looked for in, zarr stores while it is installed.
+
+    ``read``: ``(store root, array path)`` of every array whose values are
+    read, through any of the ``zarr.Array`` read methods. ``missing``:
+    ``(store root, path)`` of every path looked up in a group (``in``,
+    ``get``, ``[]``) that is not there.
+    """
+
+    _ARRAY_READS = ("__getitem__", "get_basic_selection", "get_orthogonal_selection", "get_mask_selection",
+                    "get_coordinate_selection", "get_block_selection")
+
+    def __init__(self, monkeypatch) -> None:
+        self.read: set[tuple[str, str]] = set()
+        self.missing: set[tuple[str, str]] = set()
+        access = self
+
+        def where(node, name: str | None = None) -> tuple[str, str]:
+            parts = [str(node.path).strip("/"), *([str(name).strip("/")] if name is not None else [])]
+            return str(getattr(node.store, "root", "")), "/".join(part for part in parts if part)
+
+        def reading(original):
+            def wrapper(self, *args, **kwargs):
+                access.read.add(where(self))
+                return original(self, *args, **kwargs)
+            return wrapper
+
+        for name in self._ARRAY_READS:
+            monkeypatch.setattr(zarr.Array, name, reading(getattr(zarr.Array, name)))
+
+        getitem, contains, get = zarr.Group.__getitem__, zarr.Group.__contains__, zarr.Group.get
+
+        def traced_getitem(self, path):
+            try:
+                return getitem(self, path)
+            except KeyError:
+                access.missing.add(where(self, path))
+                raise
+
+        def traced_contains(self, member):
+            found = contains(self, member)
+            if not found:
+                access.missing.add(where(self, member))
+            return found
+
+        def traced_get(self, path, default=None):
+            found = get(self, path, default)
+            if found is default:
+                access.missing.add(where(self, path))
+            return found
+
+        monkeypatch.setattr(zarr.Group, "__getitem__", traced_getitem)
+        monkeypatch.setattr(zarr.Group, "__contains__", traced_contains)
+        monkeypatch.setattr(zarr.Group, "get", traced_get)
+
+    def of(self, store: str) -> tuple[set[str], set[str]]:
+        return ({path for root, path in self.read if root == store},
+                {path for root, path in self.missing if root == store})
+
+
+def _unrecorded_access(source: dict, read: set[str], missing: set[str]) -> dict[str, list[str]]:
+    """What was read from or looked for in a source and is not in its record, and the reverse.
+
+    A read under a ``mask_store_dense`` path (the arrays of a compact
+    surface) belongs to that entry. A path looked for and missing is
+    accounted for by an ``absent`` entry at it or below it (``components``
+    by ``components/<label>/provenance``).
+    """
+
+    entries = [entry for part in sd.PARTS for entry in source[part]["arrays"]]
+    recorded = {entry["path"] for entry in entries}
+    surfaces = [entry["path"] for entry in entries if entry["read"] == "mask_store_dense"]
+    absent = {path for part in sd.PARTS for path in source[part]["absent"]}
+
+    def entry_of(path: str) -> str:
+        return next((surface for surface in surfaces if path.startswith(f"{surface}/")), path)
+
+    read_entries = {entry_of(path) for path in read}
+    return {
+        "read_but_not_recorded": sorted(read_entries - recorded),
+        "recorded_but_not_seen_read": sorted(recorded - read_entries),
+        "looked_for_missing_and_not_recorded": sorted(
+            path for path in missing
+            if path not in absent and not any(other.startswith(f"{path}/") for other in absent)
+        ),
+        "recorded_absent_but_not_seen_looked_for": sorted(
+            path for path in absent
+            if path not in missing and not any(path.startswith(f"{parent}/") for parent in missing)
+        ),
+    }
+
+
+def _guard_cases(tmp_path: Path) -> dict[str, tuple[list[Path], dict]]:
+    def refined_store(name: str, **options) -> Path:
+        (tmp_path / name).mkdir()
+        return _refined_source(tmp_path / name / "refined.zarr", **options)
+
+    def seeded_store(name: str) -> Path:
+        (tmp_path / name).mkdir()
+        store = _seeded_store(tmp_path / name)
+        _editable(store)
+        _approve_all(store)
+        return store
+
+    seeded_options = dict(source_stage_group="refined_subject_masks_runs", subject_run="refined_seed_001",
+                          subject_label_schema="subject_v1_lr")
+    cases: dict[str, tuple[list[Path], dict]] = {
+        "raw_latest": ([refined_store("raw_latest")], dict(subject_label_schema="subject_v1_lr")),
+        "refined_dense": ([refined_store("refined_dense")], REFINED_OPTIONS),
+        "refined_union": ([refined_store("refined_union")], {**REFINED_OPTIONS,
+                                                             "subject_label_schema": "subject_v1_union"}),
+        "refined_unapproved": ([refined_store("refined_unapproved", review_state="pending")],
+                               {**REFINED_OPTIONS, "allow_unapproved_refined": True}),
+        "seeded_editable": ([seeded_store("seeded_editable")], seeded_options),
+        "seed_run": ([seeded_store("seed_run")], dict(source_stage_group="subject_mask_runs",
+                                                      subject_run="seed_001", subject_label_schema="subject_v1_lr")),
+    }
+    rle = refined_store("rle")
+    _replace_refined_masks_with_rle(rle)
+    cases["rle"] = ([rle], REFINED_OPTIONS)
+    bitpacked = refined_store("bitpacked")
+    _bitpacked_only(bitpacked)
+    cases["bitpacked"] = ([bitpacked], REFINED_OPTIONS)
+    first = _export(seeded_store("export_as_source"), tmp_path / "export_as_source" / "first.zarr", **seeded_options)
+    cases["export_as_source"] = ([first], dict(source_stage_group="subject_mask_runs", subject_run="export_run",
+                                               crop_run="export_run", subject_label_schema="subject_v1_lr"))
+    (tmp_path / "selection").mkdir()
+    cases["selection"] = (list(rx.reviewed_stores(tmp_path / "selection").values()), dict(
+        source_stage_group="refined_subject_masks_runs", subject_run=rx.REFINED_RUN,
+        subject_label_schema="subject_v1_lr", split_strategy="by_recording", test_recordings=["recC"],
+        record_source_selection=True))
+    return cases
+
+
+GUARD_CASES = ["raw_latest", "refined_dense", "refined_union", "refined_unapproved", "seeded_editable", "seed_run",
+               "rle", "bitpacked", "export_as_source", "selection"]
+# Paths the export looks for in a source run that decide nothing in that case, with why.
+# Anything else it looks for and does not find must be in the record's ``absent``.
+UNDECIDING_LOOKUPS = {
+    # open_mask_store looks at all three surfaces before it chooses; with dense masks there,
+    # the compact ones are not read whether or not they exist.
+    "mask_bitpacked": "dense masks were read",
+    "mask_rle": "dense masks or bitpacked masks were read",
+}
+
+
+@pytest.mark.parametrize("case", GUARD_CASES)
+def test_everything_the_export_reads_from_a_source_is_in_its_record(tmp_path: Path, monkeypatch, case: str) -> None:
+    """Fails when the exporter, or anything it calls, reads or looks for something it does not note.
+
+    Every array of a source store whose values are read during the export
+    must be a recorded array (or part of the recorded mask surface), and
+    every path looked for and not found must be recorded ``absent``. So a
+    new per-row array read by ``training_row_validity`` or at source
+    resolution, present or not, fails here until it is noted. The reverse
+    is asserted too, so that the guard cannot pass by seeing nothing.
+    """
+
+    stores, options = _guard_cases(tmp_path)[case]
+    out = tmp_path / "guard_out.zarr"
+    with monkeypatch.context() as patched:
+        access = _SourceAccess(patched)
+        mod.export_merged_subject_mask_training_zarr_from_sources(
+            source_specs=[mod.SubjectMergeSourceSpec(
+                store, subject_run=options.get("subject_run"), crop_run=options.get("crop_run"),
+                stage_group=options.get("source_stage_group", "subject_mask_runs"),
+                allow_unapproved_refined=bool(options.get("allow_unapproved_refined", False)),
+            ) for store in stores],
+            out_zarr=out, run_name="export_run",
+            **{key: value for key, value in options.items()
+               if key not in {"subject_run", "crop_run", "source_stage_group", "allow_unapproved_refined"}},
+        )
+    sources = _record(out)["sources"]
+    assert len(sources) == len(stores)
+    for source in sources:
+        read, missing = access.of(source["store_path"])
+        run = source["label_runs"][0]["path"]
+        surface = source["mask_storage_surface"]
+        undeciding = {f"{run}/{name}" for name in UNDECIDING_LOOKUPS
+                      if (name, surface) in {("mask_bitpacked", "masks_roi"), ("mask_rle", "masks_roi"),
+                                             ("mask_rle", "mask_bitpacked")}}
+        assert _unrecorded_access(source, read, missing - undeciding) == {
+            "read_but_not_recorded": [], "recorded_but_not_seen_read": [],
+            "looked_for_missing_and_not_recorded": [], "recorded_absent_but_not_seen_looked_for": [],
+        }
+
+
+def test_the_guard_sees_an_unrecorded_read_and_an_unrecorded_lookup(tmp_path: Path, refined: Path, monkeypatch) -> None:
+    """The guard itself: an array read, or looked for, behind the record's back is reported."""
+
+    root = _open(refined, "r+")
+    root[REFINED].create_array("marked_absent", data=np.zeros((4, 4), dtype=np.bool_))
+    validity = mod.training_row_validity
+
+    def also_reads_unrecorded_arrays(group, **kwargs):
+        if "marked_absent" in group:
+            np.asarray(group["marked_absent"][:])
+        _ = "another_optional_array" in group
+        return validity(group, **kwargs)
+
+    out = tmp_path / "out.zarr"
+    with monkeypatch.context() as patched:
+        patched.setattr(mod, "training_row_validity", also_reads_unrecorded_arrays)
+        access = _SourceAccess(patched)
+        _export(refined, out, **REFINED_OPTIONS)
+    (source,) = _record(out)["sources"]
+    # The record does not show it: a test that pins the recorded arrays passes with or without such a read.
+    assert f"{REFINED}/marked_absent" not in _paths(source["labels"])
+    assert f"{REFINED}/another_optional_array" not in source["labels"]["absent"]
+    read, missing = access.of(source["store_path"])
+    undeciding = {f"{REFINED}/mask_bitpacked", f"{REFINED}/mask_rle"}
+    found = _unrecorded_access(source, read, missing - undeciding)
+    assert found["read_but_not_recorded"] == [f"{REFINED}/marked_absent"]
+    assert found["looked_for_missing_and_not_recorded"] == [f"{REFINED}/another_optional_array"]
+    assert found["recorded_but_not_seen_read"] == [] and found["recorded_absent_but_not_seen_looked_for"] == []

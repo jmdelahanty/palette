@@ -1856,10 +1856,29 @@ A changed state is itself a change of the source only where the gate ran,
 through the `component_review_statuses` attribute.
 
 `--record-source-selection` still writes
-`training_export.source_training_selection_digests` and the receipt, exactly
-as before; that digest (`palette.training_selection_sha256.v2`) is a separate
-record with its own reader (promptable-model registration), taken before and
-after the copy. `source_run_digests` is written beside it, by every export.
+`training_export.source_training_selection_digests` and the receipt, under the
+same conditions and with the same content as before `source_run_digests`
+existed: the selections are equal. The receipt file is not byte-identical
+between two exports of the same sources, and never was: it carries its own
+`created_at_utc`, so its bytes and `training_export.selection_receipt.sha256`
+differ from one export to the next. That digest
+(`palette.training_selection_sha256.v2`) is a separate record with its own
+reader (promptable-model registration), taken before and after the copy.
+`source_run_digests` is written beside it, by every export.
+
+A compact source that is later materialised to dense. When the export read
+`mask_bitpacked` or `mask_rle`, it recorded `<run>/masks_roi` as absent. If
+dense `masks_roi` is written into that run afterwards, with exactly the same
+masks, the check reports the source as `labels_changed`: the path recorded
+absent exists now. The digest of the masks is still the recorded one, and the
+report carries the note `masks are now read from <run>/masks_roi`. This is
+deliberate and errs towards changed: a re-export would read the dense surface
+and record another surface and encoding (`source_mask_storage_surface`,
+`source_mask_store_encoding`), so it would not be the same export, although
+its masks would be. The record mechanism on its own treats another surface
+with the same masks as a note and not a change; it is the `absent` entry the
+mask export writes that makes it a change. No mask export reads `unchanged`
+in that situation.
 
 ### Checking the sources of an export
 
@@ -1882,6 +1901,32 @@ A part (labels or images) of a source is `unchanged` only when all three hold:
    digest (same dtype, same shape, same values);
 2. no path recorded as `absent` exists now;
 3. every recorded attribute has the presence and the value it had.
+
+A source that can no longer be read is a change, not a failure of the
+command. Whatever goes wrong while a recorded array is re-read is listed
+under `array_differences` with the error in words, in the lines and in
+`--json`, and the command goes on to the other parts and sources:
+
+- masks that no longer decode (`<run>/<surface>: the run's masks can no
+  longer be decoded (<error>)`): run lengths of a `mask_rle` component that do
+  not add up to the mask, a component, `counts` or `indptr` that is gone or
+  too short, a chunk of any surface that does not decompress;
+- a mask run that cannot be opened (`the run's masks cannot be read
+  (<error>)`): no readable surface, a stale `mask_rle`, shape attributes that
+  do not parse;
+- any other recorded array whose chunk does not decompress or whose metadata
+  does not parse (`the array can no longer be read (<error>)`);
+- a chunk that is simply missing reads as the array's fill value, so it
+  shows as a digest difference (for `mask_rle` run lengths, as masks that no
+  longer decode).
+
+A path recorded `absent` that is there but cannot be read, or that lies under
+a group that cannot be read, counts as present; an attribute of a node that
+cannot be read counts as differing. A recorded run whose own metadata cannot
+be read is reported as `source_run_missing` with the reason, as an unreadable
+store root is reported as `source_store_missing`. The digest of a part with
+an unreadable array is not given (`sha256_now` is null). Only running out of
+memory is raised.
 
 `unchanged` therefore means: what this export read from the source, the
 source still gives. It does not mean the source is untouched, and it does not
@@ -1943,8 +1988,10 @@ For keypoint exports it also does not cover:
 For mask exports it also does not cover:
 
 - the stored mask value. Masks are digested as `MaskStore` returns them
-  (binarised), so a stored 1 rewritten as 255 is not a change; nor is a
-  compact surface re-encoded to the same masks;
+  (binarised), so a stored 1 rewritten as 255 is not a change; nor is the
+  same compact surface re-encoded to the same masks (masks written to another
+  surface of the run are a different matter: see "A compact source that is
+  later materialised to dense" above);
 - other runs of the same store. Every row of the run that was read is
   covered (there are no rows that were not exported), but a run that was not
   read is not: another mask run, the raw run a refined run was made from, a
@@ -1985,9 +2032,10 @@ of its length would matter. For masks: `component_review_statuses` is
 compared whole, so a review that is re-stamped with the same state (another
 reviewer or time) is reported although a re-export would pass the gate; a
 pixel of one eye that lies under the other eye is reported although a union
-export would come out the same; dense `masks_roi` materialized beside a
-compact surface with the same masks is reported, because a re-export reads
-the dense surface and records it; and for a source without a root
+export would come out the same; dense `masks_roi` materialised beside a
+compact surface with the same masks is reported as `labels_changed`, because
+a re-export reads the dense surface and records it; and for a source without
+a root
 `dataset_id` whose id came from the registry, a changed root `session_uuid`
 or `session_id` is reported although the registry decides. A changed edit
 revision is reported beside the status and is not itself a change; an

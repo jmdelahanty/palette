@@ -583,8 +583,11 @@ every export records since 2026-12-24
 (`tests/unit/fisheye/test_export_subject_mask_training_zarr_golden.py`).
 `source_run_digests` is a separate record from
 `source_training_selection_digests` and is written with or without these
-options; the selection digests, the receipt and the conditions under which
-they are written are as they were.
+options; the selection digests, the content of the receipt and the conditions
+under which they are written are as they were. The receipt is equal in
+content, not in bytes, between two exports of the same sources: it carries
+its own `created_at_utc`, so the file and `selection_receipt.sha256` differ
+from one export to the next, as they always did.
 
 ## COCO conversion for promptable (SAM 3) training
 

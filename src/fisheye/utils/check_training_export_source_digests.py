@@ -8,7 +8,11 @@ not find, and the attributes it read that decide what is exported
 ``fisheye.shared.training_export_source_digest``). This command re-reads each
 source and compares. A part is ``unchanged`` only when every recorded array
 re-reads to the recorded digest, no path recorded absent exists now, and
-every recorded attribute has the presence and value it had. A source whose
+every recorded attribute has the presence and value it had. Something
+recorded that can no longer be read at all (a chunk that does not decode, a
+compact mask surface whose parts are gone or inconsistent, metadata that does
+not parse) is a change with the error in words, in the lines and in
+``--json``; the command does not stop on it. A source whose
 labels were read from a second store (``annotation_store_path``) has that
 store opened too, and the arrays, absent paths, attributes and runs recorded
 with ``"store": "annotation"`` are looked up there.
@@ -49,6 +53,8 @@ from fisheye.shared.training_export_source_digest import (
     STORE_KEY,
     SourceDigestError,
     component_review_states,
+    error_text,
+    probe_node,
     recompute_source_part,
     run_reference_for_arrays,
     source_uses_annotation_store,
@@ -149,7 +155,7 @@ def _run_reports(
             # A run in the annotation store is looked up there, with the arrays read from that store.
             store = reference.get(STORE_KEY)
             root = annotation_root if store == STORE_ANNOTATION else store_root
-            group = store_node(root, path)
+            group, unreadable = probe_node(root, path)
             present = group is not None and not hasattr(group, "dtype")
             report: dict[str, Any] = {
                 "role": role,
@@ -163,12 +169,21 @@ def _run_reports(
             }
             if store is not None:
                 report[STORE_KEY] = store
+            now = None
             if present:
                 groups[path] = group
-                now = run_reference_for_arrays(
-                    root, path,
-                    [entry["path"] for entry in source[part]["arrays"] if entry.get(STORE_KEY) == store],
-                )
+                try:
+                    now = run_reference_for_arrays(
+                        root, path,
+                        [entry["path"] for entry in source[part]["arrays"] if entry.get(STORE_KEY) == store],
+                    )
+                except Exception as exc:  # noqa: BLE001 - a group inside the run that cannot be read
+                    unreadable = error_text(exc)
+            if unreadable is not None:
+                # There, but its metadata cannot be read: reported with the runs that are missing.
+                report["present"] = False
+                report["unreadable"] = unreadable
+            elif now is not None:
                 report["edit_revision_now"] = now["edit_revision"]
                 report["edit_revision_unparsed_now"] = now.get(_UNPARSED)
                 report["edit_revision_changed"] = (
@@ -177,6 +192,15 @@ def _run_reports(
                 )
             reports.append(report)
     return reports, groups
+
+
+def _missing_run_remark(run: Mapping[str, Any]) -> str:
+    """Why a recorded run counts as missing: it is absent, or it is there and cannot be read."""
+
+    if run.get("unreadable"):
+        where = " (annotation store)" if run.get(STORE_KEY) else ""
+        return f"{run['path']}{where} can no longer be read ({run['unreadable']})"
+    return f"{run['path']} is absent" + (" from the annotation store" if run.get(STORE_KEY) else "")
 
 
 def _reread_remark(entry: Mapping[str, Any]) -> str:
@@ -221,10 +245,8 @@ def _check_source(export_root: Any, source: Mapping[str, Any]) -> dict[str, Any]
     missing = [run for run in report["runs"] if not run["present"]]
     if missing:
         report["status"] = STATUS_RUN_MISSING
-        report["detail"].extend(
-            f"{run['path']} is absent" + (" from the annotation store" if run.get(STORE_KEY) else "")
-            for run in missing
-        )
+        # A run read for both parts (a crop run) is said once.
+        report["detail"].extend(dict.fromkeys(_missing_run_remark(run) for run in missing))
         return report
     changed: dict[str, bool] = {}
     for part in PARTS:
