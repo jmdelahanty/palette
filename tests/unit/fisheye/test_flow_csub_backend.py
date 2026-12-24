@@ -353,7 +353,8 @@ def test_a_container_step_is_refused(tmp_path, settings):
 # --- the job script ----------------------------------------------------------------
 
 
-def _run_job(tmp_path, settings, *, scratch: bool = True, py_exit: int = 0):
+def _run_job(tmp_path, settings, *, scratch: bool = True, py_exit: int = 0,
+             attempt_name: str = "attempt-1"):
     repo = tmp_path / "lsf-repo"
     (repo / "scripts" / "py").write_text(
         "#!/usr/bin/env bash\n"
@@ -361,7 +362,7 @@ def _run_job(tmp_path, settings, *, scratch: bool = True, py_exit: int = 0):
         '\\"mpl\\": \\"$MPLCONFIGDIR\\", \\"path0\\": \\"${PATH%%:*}\\", \\"args\\": \\"$*\\"}"\n'
         f"exit {py_exit}\n")
     (repo / "scripts" / "py").chmod(0o755)
-    attempt = tmp_path / "flow" / "attempt-1"
+    attempt = tmp_path / "flow" / attempt_name
     attempt.mkdir(parents=True)
     (attempt / "job.sh").write_text(csub_backend.job_script(
         remote_repo=repo, attempt_dir=attempt, argv=["-m", "x", "y z"], csub=settings.csub))
@@ -393,12 +394,10 @@ def test_the_job_runs_nothing_without_node_scratch_or_with_a_changed_environment
     assert "no node scratch" in (attempt / "payload.err").read_text()
     assert not (attempt / "result.json").exists()
 
-    for path in (attempt / "exit_code", attempt / "payload.err", attempt / "job.sh"):
-        path.unlink()
-    (attempt / "heartbeat").unlink()
-    attempt.rmdir()
+    # A second attempt folder, not the first one emptied: the first job's heartbeat loop can
+    # still write its file a moment after that job has exited.
     (tmp_path / "env" / "IDENTITY.json").write_text("{}")
-    attempt, completed = _run_job(tmp_path, settings)
+    attempt, completed = _run_job(tmp_path, settings, attempt_name="attempt-2")
     assert completed.returncode == csub_backend.EXIT_ENV_MISMATCH == 78
     assert "does not match the configured" in (attempt / "payload.err").read_text()
     assert not (attempt / "result.json").exists()
