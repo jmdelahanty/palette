@@ -640,11 +640,13 @@ def test_real_november_attrs_get_the_canonical_name_and_json() -> None:
 def test_constant_qp_provider_run_stays_unnamed_through_the_extractor(
     tmp_path: Path, monkeypatch
 ) -> None:
-    # The registry has no compression column yet, so a constant-QP run of the
-    # provider must not be named here even if the resolver later names it.
+    # An admitted constant-QP run is named by the writer and the resolver, under
+    # the name lossless runs carry; its compression is what tells them apart.
+    # The registry has no compression beside the name yet, so the extractor
+    # records no name for it, although the run itself declares one.
     built = build_acquisition_crop_training_store(tmp_path, monkeypatch, lossy_qp=29)
-    for attr in STAMPED_ATTRS:
-        assert attr not in built.crop_run_attributes  # never stamped by the writer
+    assert built.crop_run_attributes["roi_pixel_contract_name"] == CANONICAL["name"]
+    assert built.crop_run_attributes["source_crop_compression"]["lossless"] is False
 
     row = _built_store_rows(built)[built.crop_run]
 

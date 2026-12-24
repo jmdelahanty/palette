@@ -13,6 +13,7 @@ import zarr
 from fisheye.shared.batch_logging import utc_now
 from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
 from fisheye.shared.type_conversions import normalize_attr as _decode_attr
+from fisheye.shared.orange_crop_compression import crop_run_source_compression
 from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
 from fisheye.shared.zarr.training_crop_materialization import (
     SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
@@ -176,6 +177,30 @@ def _declared_crop_pixel_contract(
     return contract, str(contract_name) if contract_name else None
 
 
+def _hybrid_run_is_lossless(
+    crop_group: zarr.Group, crop_run: str, zarr_path: Optional[Path]
+) -> bool:
+    """Whether an acquisition-hybrid training crop run records a lossless source.
+
+    Uses the one compression reader.  A run whose compression is constant QP,
+    not recorded, not admitted, or unreadable is not lossless.
+    """
+
+    try:
+        compression = crop_run_source_compression(crop_group)
+    except Exception as exc:  # noqa: BLE001 - one run must not fail the dataset.
+        _LOGGER.warning(
+            "crop_quality: the source compression of crop run %r in %s could not "
+            "be read (%s: %s); its row is recorded with no contract name.",
+            crop_run,
+            zarr_path,
+            type(exc).__name__,
+            exc,
+        )
+        return False
+    return compression.get("kind") == "lossless"
+
+
 def _resolve_crop_pixel_contract(
     crop_group: zarr.Group,
     *,
@@ -193,9 +218,12 @@ def _resolve_crop_pixel_contract(
     (``sampled_acquisition_crop_video_hybrid``) that declares nothing takes the
     contract ``authoritative_crop_roi_pixel_contract`` resolves from its
     evidence, with the name and the JSON both taken from that one contract.
-    That resolver branch names only lossless runs with no full-frame fallback
-    row, so a constant-QP run stays unnamed: the registry has no compression
-    column to tell the two apart.  When the resolver returns ``None`` the run
+    Lossless and admitted constant-QP runs of that provider share one contract
+    name (the compression is recorded beside it on the run).  This table has
+    no compression beside the name yet, so the name is recorded only for a run
+    whose recorded source compression is lossless, declared or not; a
+    constant-QP run stays unnamed here until the registry carries its
+    compression.  When the resolver returns ``None`` the run
     stays unnamed; when it refuses the run, the run stays unnamed, the refusal
     is logged, and the dataset's other runs are still extracted.
 
@@ -206,10 +234,17 @@ def _resolve_crop_pixel_contract(
     separate registry decision.
     """
 
+    provider = _decode_attr(crop_group.attrs.get("training_materialization_provider"))
+    is_hybrid_provider = provider == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
+    if is_hybrid_provider and not _hybrid_run_is_lossless(crop_group, crop_run, zarr_path):
+        # Lossless and admitted constant-QP runs of this provider share one
+        # contract name, and the compression is what tells them apart.  This
+        # table has no compression beside the name yet, so only a lossless
+        # run's name is recorded here, whether the run declares it or not.
+        return None, None
     if _declares_pixel_contract(crop_group):
         return _declared_crop_pixel_contract(crop_group)
-    provider = _decode_attr(crop_group.attrs.get("training_materialization_provider"))
-    if provider != SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER:
+    if not is_hybrid_provider:
         return None, None
     try:
         resolved = authoritative_crop_roi_pixel_contract(crop_group, run_id=crop_run)

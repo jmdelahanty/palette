@@ -428,6 +428,148 @@ def test_the_plan_refuses_a_training_set_changed_since_planning(world) -> None:
     assert fx.counts(world["registry"]) == (0, 0, 0)
 
 
+# --- the training set registered with the model -----------------------------------
+
+
+def _set_row(registry_path: Path, set_id: str = fx.SET_ID) -> dict:
+    conn = sqlite3.connect(str(registry_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM training_sets WHERE set_id = ?", (set_id,)).fetchone()
+        return dict(row) if row is not None else {}
+    finally:
+        conn.close()
+
+
+def _without_set(world: dict) -> dict:
+    """The world's manifest carrying the set's definition, and no such set in the registry."""
+
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        conn.execute("DELETE FROM training_sets WHERE set_id = ?", (fx.SET_ID,))
+        conn.commit()
+    finally:
+        conn.close()
+    document = fx.manifest_copy(world)
+    document["training_set"] = {"name": "promptable test set", "dataset_ids": ["ds_b", "ds_a"]}
+    return document
+
+
+def test_a_manifest_that_defines_its_set_registers_the_set_and_the_model_together(world) -> None:
+    document = _without_set(world)
+    assert _set_row(world["registry"]) == {}
+    _register(world, document)
+    row = _set_row(world["registry"])
+    assert row["task_type"] == models.TASK_TYPE and row["name"] == "promptable test set"
+    assert json.loads(row["dataset_ids_json"]) == ["ds_a", "ds_b"]
+    assert json.loads(row["invocation_json"])["registered_with_run_id"] == fx.RUN_ID
+    assert fx.counts(world["registry"]) == (1, 3, 1)
+    # The set is then held to its ids like any set a registered model names.
+    registry = Registry(world["registry"])
+    try:
+        with pytest.raises(models.PromptableMaskModelError, match="dataset ids do not change"):
+            registry.upsert_training_set(set_id=fx.SET_ID, name="x", task_type=models.TASK_TYPE,
+                                         query_filter=None, dataset_ids=["ds_a"])
+    finally:
+        registry.close()
+
+
+def test_a_failure_after_the_set_was_inserted_leaves_neither_the_set_nor_the_model(world, monkeypatch) -> None:
+    document = _without_set(world)
+
+    def broken(conn, plan):
+        raise models.PromptableMaskModelError("check failed after every insert")
+
+    monkeypatch.setattr(models, "_check_written", broken)
+    with pytest.raises(models.PromptableMaskModelError, match="check failed"):
+        _register(world, document)
+    assert _set_row(world["registry"]) == {}
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_without_a_set_definition_an_unregistered_set_is_still_refused(world) -> None:
+    document = _without_set(world)
+    del document["training_set"]
+    with pytest.raises(models.PromptableMaskModelError, match="is not registered"):
+        _register(world, document)
+    assert _set_row(world["registry"]) == {}
+
+
+def test_a_set_already_registered_is_left_as_it_is_and_must_match_the_definition(world) -> None:
+    before = _set_row(world["registry"])
+    document = fx.manifest_copy(world)
+    document["training_set"] = {"name": "another name", "dataset_ids": ["ds_a"]}
+    with pytest.raises(models.PromptableMaskModelError, match="other dataset ids"):
+        _register(world, document)
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+    document["training_set"] = {"name": "another name", "dataset_ids": ["ds_a", "ds_b"]}
+    _register(world, document)
+    assert _set_row(world["registry"]) == before
+    assert fx.counts(world["registry"]) == (1, 3, 1)
+
+
+def test_a_set_definition_must_cover_exactly_the_trained_inputs(world) -> None:
+    document = _without_set(world)
+    document["training_set"]["dataset_ids"] = ["ds_a", "ds_b", "ds_c"]
+    with pytest.raises(models.PromptableMaskModelError):
+        _register(world, document)
+    assert _set_row(world["registry"]) == {}
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("definition", [
+    {"name": "s"}, {"dataset_ids": ["ds_a"]}, {"name": "s", "dataset_ids": []},
+    {"name": "s", "dataset_ids": ["ds_a", "ds_a"]}, {"name": "", "dataset_ids": ["ds_a"]},
+    {"name": "s", "dataset_ids": ["ds_a"], "task_type": "subject_masks"},
+])
+def test_a_malformed_set_definition_is_refused(world, definition) -> None:
+    document = _without_set(world)
+    document["training_set"] = definition
+    with pytest.raises(models.PromptableMaskModelError):
+        _register(world, document)
+    assert _set_row(world["registry"]) == {}
+
+
+def test_a_set_registered_between_plan_and_write_is_refused(world) -> None:
+    document = _without_set(world)
+    conn = sqlite3.connect(str(world["registry"]))
+    try:
+        plan = models.plan_registration(conn, document)
+        conn.execute("INSERT INTO training_sets (set_id, name, task_type, dataset_ids_json) VALUES (?, ?, ?, ?)",
+                     (fx.SET_ID, "raced", models.TASK_TYPE, '["ds_a", "ds_b"]'))
+        conn.commit()
+        with pytest.raises(models.PromptableMaskModelError, match="registered since the plan"):
+            models.register_promptable_mask_model(conn, plan)
+    finally:
+        conn.close()
+    assert _set_row(world["registry"])["name"] == "raced"
+    assert fx.counts(world["registry"]) == (0, 0, 0)
+
+
+def test_the_command_publishes_the_set_and_the_model_in_one_publication(world, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("LSB_JOBID", raising=False)
+    path = fx.write_manifest(world, _without_set(world))
+    before = fx.sha(world["registry"])
+    assert cli.main(["--registry", str(world["registry"]), "--manifest", str(path), "--dry-run"]) == 0
+    assert fx.sha(world["registry"]) == before
+    planned = json.loads(capsys.readouterr().out)["would_insert"]["training_sets"]
+    assert planned["set_id"] == fx.SET_ID and planned["task_type"] == models.TASK_TYPE
+    receipts = world["tmp"] / "receipts"
+    assert cli.main(["--registry", str(world["registry"]), "--manifest", str(path),
+                     "--backup", str(world["tmp"] / "backup.sqlite"), "--receipt-dir", str(receipts)]) == 0
+    assert _set_row(world["registry"])["task_type"] == models.TASK_TYPE
+    assert fx.counts(world["registry"]) == (1, 3, 1)
+    (receipt_path,) = [p for p in receipts.glob("register_*.json") if not p.name.endswith(".intent.json")]
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["publication"]["mutation_result"]["training_set_registered"] == fx.SET_ID
+    # The backup taken before the publication holds neither row.
+    backup = sqlite3.connect(str(world["tmp"] / "backup.sqlite"))
+    try:
+        assert backup.execute("SELECT COUNT(*) FROM training_sets WHERE set_id = ?", (fx.SET_ID,)).fetchone()[0] == 0
+    finally:
+        backup.close()
+
+
 # --- the generic paths refuse or skip the task type ---------------------------------
 
 

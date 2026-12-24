@@ -31,7 +31,11 @@ Manifest (every key required except ``metrics`` and ``final_metrics``)::
     {
       "schema": "palette.promptable_mask_model_registration.v1",
       "run_id": "subject_masks_promptable_<run>",
-      "set_id": "<registered training set, task type subject_masks_promptable>",
+      "set_id": "<training set, task type subject_masks_promptable>",
+      # Optional. Defines the set so that it is registered WITH the model, in the
+      # same transaction and publication, when the registry does not hold it yet.
+      # A set already registered must have exactly these dataset ids.
+      "training_set": {"name": "<name>", "dataset_ids": ["<dataset id>", "..."]},
       "status": "awaiting_promotion",  # the only status registration creates; see "Promotion" below
       "model": {"path": "/abs/finetuned_state.pt", "sha256": "<64 hex>"},
       "base_weights": {"path": "/abs/sam3.pt", "sha256": "<64 hex>"},
@@ -84,7 +88,9 @@ The trained inputs are ``training_store`` inputs (one per dataset id) and/or
 export-time ``palette.tree_sha256.path_size_content.v1`` as ``recorded_digest``,
 which is re-hashed and must match, or ``"training_time_digest": "not_recorded"``;
 its sources and their digests are read from the export itself). The training set's dataset ids
-must be exactly those keys plus the merged exports' recorded sources. Exactly
+must be exactly those keys plus the merged exports' recorded sources. Without
+``training_set`` the set must be registered already; no other command registers
+a set of this task type, so a new model's manifest normally carries it. Exactly
 one ``base_weights`` input. A training store is never hashed here. A
 ``training_data_export`` input (data that is not a registered per-recording
 store, such as a scratch COCO export) is digested now, says so in its
