@@ -2164,8 +2164,8 @@
       "duration_seconds_p50": 0.012,
       "duration_seconds_p75": 0.013,
       "sample_count": 8,
-      "source_bytes": 10190,
-      "source_sha256": "4d669a0e204d35b1ce361196f7e0e0bdd7330ebfba63f929841609281c61179d",
+      "source_bytes": 16653,
+      "source_sha256": "fef3ff9e7f110be2529d32cb8682e44b219f74168d5dd5b5503cca80b8eb8726",
       "testcase_count": 13
     },
     "tests/unit/fisheye/test_ci_pytest_shard.py": {
@@ -11570,6 +11570,16 @@
     }
   },
   "generated_from": {
+    "ci_run_ids": [
+      51475969119,
+      51481338726,
+      51483024247,
+      51483255531,
+      51485675846,
+      51486212186,
+      51666945802,
+      51672963398
+    ],
     "minimum_file_sample_count": 2,
     "recorded_at_utc": "2026-12-24T22:50:00Z",
     "source_ref": "1ab00cfa356a07f5349b379c9f197f2a1065b7ca",
