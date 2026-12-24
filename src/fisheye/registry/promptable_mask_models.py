@@ -109,9 +109,9 @@ _MANIFEST_KEYS = frozenset({
     "schema", "run_id", "set_id", "status", "model", "base_weights", "trainer_config",
     "metrics", "final_metrics", "sam3", "environment", "prompt_recipe_id",
     "eye_assignment_method", "held_out_recordings", "trained_on_crops",
-    "training_lineage", "inputs",
+    "training_lineage", "inputs", "training_set",
 })
-_REQUIRED_MANIFEST_KEYS = _MANIFEST_KEYS - {"metrics", "final_metrics"}
+_REQUIRED_MANIFEST_KEYS = _MANIFEST_KEYS - {"metrics", "final_metrics", "training_set"}
 
 
 class PromptableMaskModelError(ValueError):
@@ -231,6 +231,9 @@ class RegistrationManifest:
     trained_on_crops: tuple[Mapping[str, Any], ...]
     training_lineage: tuple[Mapping[str, Any], ...]
     inputs: tuple[InputDecl, ...]
+    # The set's definition, when the manifest carries it: registered with the
+    # model in the one transaction if the set is not in the registry yet.
+    training_set: Optional[Mapping[str, Any]] = None
 
 
 def _file_ref(raw: Mapping[str, Any], key: str) -> FileRef:
@@ -456,6 +459,18 @@ def parse_registration_manifest(document: Any) -> RegistrationManifest:
     keys = [(item.role, item.input_key) for item in declared]
     if len(set(keys)) != len(keys):
         _fail("manifest 'inputs' names one (role, input_key) twice")
+    training_set = None
+    if "training_set" in document:
+        raw_set = _mapping(document, "training_set", label="manifest")
+        set_keys = frozenset({"name", "dataset_ids"})
+        _only(raw_set, set_keys, set_keys, label="manifest 'training_set'")
+        set_ids = raw_set["dataset_ids"]
+        if (not isinstance(set_ids, list) or not set_ids
+                or not all(isinstance(item, str) and item for item in set_ids)
+                or len(set(set_ids)) != len(set_ids)):
+            _fail("manifest 'training_set' 'dataset_ids' must be a non-empty list of distinct dataset ids")
+        training_set = {"name": _text(raw_set, "name", label="manifest 'training_set'"),
+                        "dataset_ids": sorted(set_ids)}
     return RegistrationManifest(
         run_id=run_id,
         set_id=set_id,
@@ -474,6 +489,7 @@ def parse_registration_manifest(document: Any) -> RegistrationManifest:
         trained_on_crops=_crops(document["trained_on_crops"]),
         training_lineage=_lineage(document["training_lineage"]),
         inputs=declared,
+        training_set=training_set,
     )
 
 
@@ -495,6 +511,9 @@ class RegistrationPlan:
     input_rows: tuple[inputs.TrainingRunInput, ...]
     training_model_row: Mapping[str, Any]
     file_checks: Mapping[str, Any] = field(default_factory=dict)
+    # The ``training_sets`` row to insert with the model, or None when the set
+    # is already registered (with exactly these dataset ids).
+    training_set_row: Optional[Mapping[str, Any]] = None
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -503,6 +522,7 @@ class RegistrationPlan:
             "status": self.manifest.status,
             "promotable": self.promotable,
             "not_promotable_because": list(self.not_promotable_because),
+            "training_sets": dict(self.training_set_row) if self.training_set_row is not None else None,
             "training_runs": dict(self.training_run_row),
             "training_run_inputs": [item.as_row() for item in self.input_rows],
             "training_models": dict(self.training_model_row),
@@ -810,6 +830,47 @@ def _environment_identity_claims(identity_path: Path, manifest: RegistrationMani
             "checked": sorted(key for key in ("commit", "local_patch_sha256") if key in identity)}
 
 
+def _set_is_registered(conn: sqlite3.Connection, set_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM training_sets WHERE set_id = ?", (set_id,)).fetchone() is not None
+
+
+def _planned_set(
+    conn: sqlite3.Connection, manifest: RegistrationManifest, *, manifest_sha256: str,
+    recorded_by: str, recorded_utc: str,
+) -> tuple[tuple[str, ...], Optional[dict[str, Any]]]:
+    """The set's dataset ids, and the ``training_sets`` row to insert when the set is new.
+
+    Without ``training_set`` in the manifest the set must be registered
+    already. With it, a set that is not registered is planned for insertion
+    with the model; one that is registered must have this task type and
+    exactly these dataset ids, and is left as it is.
+    """
+
+    declared = manifest.training_set
+    if declared is None or _set_is_registered(conn, manifest.set_id):
+        ids = _set_dataset_ids(conn, manifest.set_id)
+        if declared is not None and list(ids) != list(declared["dataset_ids"]):
+            _fail(f"training set {manifest.set_id!r} is registered with other dataset ids than the "
+                  "manifest's 'training_set'; a set's dataset ids do not change")
+        return ids, None
+    ids = tuple(declared["dataset_ids"])
+    row = {
+        "set_id": manifest.set_id,
+        "name": declared["name"],
+        "task_type": TASK_TYPE,
+        "query_filter": None,
+        # The form Registry.upsert_training_set writes.
+        "dataset_ids_json": json.dumps(list(ids), sort_keys=True),
+        "skeleton_id": None,
+        "invocation_json": _canonical_json({
+            "tool": recorded_by, "manifest_sha256": manifest_sha256,
+            "registered_with_run_id": manifest.run_id,
+        }),
+        "created_utc": recorded_utc,
+    }
+    return ids, row
+
+
 def plan_registration(
     conn: sqlite3.Connection,
     document: Mapping[str, Any],
@@ -838,7 +899,9 @@ def plan_registration(
         _canonical_json(dict(document)).encode("utf-8")
     ).hexdigest()
     _require_unregistered(conn, manifest.run_id)
-    set_ids = _set_dataset_ids(conn, manifest.set_id)
+    set_ids, set_row = _planned_set(
+        conn, manifest, manifest_sha256=manifest_sha256, recorded_by=recorded_by, recorded_utc=recorded_utc,
+    )
 
     checks: dict[str, Any] = {
         "model": _check_file(manifest.model, label="fine-tuned weights"),
@@ -999,6 +1062,7 @@ def plan_registration(
         manifest=manifest, manifest_path=str(manifest_path) if manifest_path else None,
         manifest_sha256=manifest_sha256, recorded_by=recorded_by, recorded_utc=recorded_utc,
         set_dataset_ids=set_ids, promotable=promotable, not_promotable_because=tuple(reasons),
+        training_set_row=set_row,
         training_run_row=training_run_row, input_rows=tuple(rows),
         training_model_row=training_model_row, file_checks=checks,
     )
@@ -1061,8 +1125,10 @@ def _check_written(conn: sqlite3.Connection, plan: RegistrationPlan) -> None:
 def register_promptable_mask_model(conn: sqlite3.Connection, plan: RegistrationPlan) -> dict[str, Any]:
     """Write a planned registration in one transaction, or nothing.
 
-    ``training_runs``, then ``training_run_inputs``, then ``training_models``;
-    then the checks; commit only if all hold. Registry facts the plan relied
+    The ``training_sets`` row first when the plan carries one (a set the
+    manifest defines and the registry did not hold), then ``training_runs``,
+    ``training_run_inputs`` and ``training_models``; then the checks; commit
+    only if all hold, so a set is never left without its model. Registry facts the plan relied
     on (the run id is new, the training set's dataset ids, which inputs are
     registered per-recording stores) are read again inside the transaction.
     """
@@ -1073,6 +1139,10 @@ def register_promptable_mask_model(conn: sqlite3.Connection, plan: RegistrationP
     conn.execute("BEGIN IMMEDIATE")
     try:
         _require_unregistered(conn, plan.manifest.run_id)
+        if plan.training_set_row is not None:
+            if _set_is_registered(conn, plan.manifest.set_id):
+                _fail(f"training set {plan.manifest.set_id!r} was registered since the plan was made")
+            _insert(conn, "training_sets", plan.training_set_row)
         if _set_dataset_ids(conn, plan.manifest.set_id) != plan.set_dataset_ids:
             _fail(f"training set {plan.manifest.set_id!r} changed since the plan was made")
         promotable, reasons = _promotability(conn, plan.input_rows)
@@ -1087,8 +1157,11 @@ def register_promptable_mask_model(conn: sqlite3.Connection, plan: RegistrationP
     except BaseException:
         conn.rollback()
         raise
-    return {"registered": plan.manifest.run_id, "status": plan.manifest.status,
-            "training_run_inputs": len(plan.input_rows)}
+    result: dict[str, Any] = {"registered": plan.manifest.run_id, "status": plan.manifest.status,
+                              "training_run_inputs": len(plan.input_rows)}
+    if plan.training_set_row is not None:  # only then: the result for a set already registered is unchanged
+        result["training_set_registered"] = plan.manifest.set_id
+    return result
 
 
 def plan_and_register_promptable_mask_model(
