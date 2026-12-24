@@ -1552,6 +1552,168 @@ Notes:
 For a pose/keypoint-focused operator runbook (query -> prepare -> pipeline -> validate),
 see `docs/keypoint_training_workflow.md`.
 
+## What a Merged Export Records About Its Sources
+
+Label runs in a per-recording `<recording>_training.zarr` are edited in place
+under the same name, so the name of a source run does not say what an export
+read from it. A merged export therefore records, inside itself, what it read
+from each source store: root attr `training_export.source_run_digests`
+(schema `palette.training_export_source_run_digests.v1`, module
+`fisheye.shared.training_export_source_digest`). The same record is in the
+export run's `run_provenance.params`.
+
+One entry per source store, in source order:
+
+- `source_index`, `dataset_id`, `store_path`;
+- `label_runs` and `image_runs`: the runs read, each with its `edit_revision`.
+  `null` means the run carries no revision attribute. A revision that is not
+  an integer does not fail the export; it is recorded as `null` with
+  `edit_revision_unparsed` holding the stored value.
+- `labels` and `images`, each with:
+  - `sha256` and `arrays`: one digest over the arrays read for that part, and
+    the list of those arrays (store-relative path, dtype, shape, which rows,
+    how read);
+  - `absent`: the paths the exporter looked for while deciding what to read
+    and did not find (an optional array, a higher-priority column, a
+    frame-decision run);
+  - `attributes`: the attributes it read that decide what is exported or how
+    the values are interpreted, each with whether it was present and its
+    value. A name that starts with `@` is the array's own shape, not a zarr
+    attribute (`@row_count`, `@row_shape`).
+- exporter-specific keys (for boxes: `frame_supervision`, and
+  `frame_decision_digest` when a frame-decision run is bound).
+
+The record is taken at export, from what the exporter read, as it read it;
+the source is not read a second time. Array values are digested in the source
+dtype and before any conversion (schema
+`palette.training_export_source_rows_sha256.v1`). A digest does not survive a
+change of dtype; it survives rechunking. Each array's entry says how its
+values were read:
+
+- `stored`: the array's values as stored;
+- `mask_store_dense`: masks as `MaskStore.read_dense` returns them, which is
+  binarised (stored value > 0) uint8 for every mask surface, dense `masks_roi`
+  included. A stored 255 and a stored 1 give the same digest;
+- `strings_length_prefixed_utf8`: a variable-length string column (a legacy
+  `reason` column), hashed as the row count, then per row a tag and, for a
+  value, its UTF-8 length and bytes. A missing value and the text `None`
+  differ, as do a string with and without a trailing NUL.
+
+Which exports carry the record:
+
+| Export | Record |
+|---|---|
+| Boxes, merged (`fisheye.utils.export_detect_training_zarr --merge`) | yes |
+| Boxes, legacy copy mode (no `--merge`) | never: it is a per-source copy, not a merged export |
+| Keypoints (`export_keypoint_training_zarr`) | not yet |
+| Masks (`export_subject_mask_training_zarr`) | not yet |
+
+An export made before its exporter wrote the record carries none, and none is
+added later: what was read cannot be recovered afterwards.
+
+### What the box export records
+
+Labels, per source:
+
+- arrays, each whole (every instance row is exported): the box array;
+  `instance_key`; `class_ids`, `source_kind_codes`, `manual_edit_flags` and
+  the confidence array (`confidence_scores`, else `scores`) where present;
+  the reason column (`reason_bytes`, else `reason`, else `detection_source`);
+  the instance `frame_indices`; `detection_source`; the row-identity arrays
+  (`source_refined_row_ids`, else `refined_row_ids`; `source_detect_row_index`);
+  and, when a frame-decision run is bound, its four arrays and
+  `raw_video/original_frame_indices`. An array that was read and then set
+  aside (an optional array or reason column of the wrong length) is digested
+  too: its content decided the fallback.
+- `absent`: each of those that was looked for and not there, the earlier
+  candidates for `frame_indices` and `detection_source`,
+  `detect_frame_decision_runs/<run>` when no decision run is bound to a
+  refined run, `raw_video/images_ds` or `raw_video/images_ds_rgb` when
+  missing (either can carry an image transform), and `raw_video/images_full`.
+- `attributes`: `raw_video` `downsample_transform` and `original_resolution`;
+  `source_to_stored_transform` on `raw_video/images_ds` and `images_ds_rgb`;
+  root `height` and `width`; the row shape of `raw_video/images_full`;
+  the box group's `bbox_norm_reference_space`, `bbox_norm_reference_width`
+  and `bbox_norm_reference_height` when the boxes are moved (they are not read
+  otherwise); the refined run's `detect_frame_review_contract` when no
+  decision run is bound; the decision run's `schema_id`, `schema_version`,
+  `source_refined_detect_run`, `n_frames`, `decision_code_map`,
+  `reason_code_map`, `selector_eligible` and `lifecycle_state`; and the frame
+  count of the image array when every source frame is exported (a bound
+  decision run, or the frame-review contract).
+
+Images, per source:
+
+- arrays: the frames of `raw_video/images_ds` (and `images_ds_rgb` when
+  copied) that were exported, in export order. The rows are the export's own
+  `source_index/source_frame_idx` where `source_index/source_dataset_idx` is
+  the source.
+- `attributes`, for each image format copied, on the image array and on
+  `raw_video`: `pixel_contract_name`, `raw_pixel_contract_name`,
+  `source_pixel_contract_name`, `decode_backend`, `decode_backend_effective`,
+  `source_decode_backend`, `source_pixels`, `applied_range_semantics`,
+  `source_pixel_contract`, `source_pixel_range` (each as far as the lookup
+  went), and `raw_video` `fps`.
+
+No detection writer sets an edit revision today, so box sources record `null`
+there; the record above is what shows an edit.
+
+### Checking the sources of an export
+
+```bash
+scripts/py -m fisheye.utils.check_training_export_source_digests \
+  --export /nvme1/datasets/detect/detect_build_merged.zarr
+```
+
+It opens the export and every source store read-only, opens no registry and
+writes nothing. It prints one line per source (`unchanged`, `labels_changed`,
+`images_changed`, `labels_and_images_changed`, `source_store_missing`,
+`source_run_missing`) with the reasons in plain words, and a total. `--json`
+prints one JSON document; per part it keeps the three kinds of difference
+apart (`array_differences`, `absent_now_present`, `attribute_differences`).
+
+A part (labels or images) of a source is `unchanged` only when all three hold:
+
+1. every recorded array re-reads, at the recorded rows, to the recorded
+   digest (same dtype, same shape, same values);
+2. no path recorded as `absent` exists now;
+3. every recorded attribute has the presence and the value it had.
+
+`unchanged` therefore means: what this export read from the source, the
+source still gives. It does not mean the source is untouched, and it does not
+cover:
+
+- content the exporter never looked at: other arrays, groups and runs, and
+  attributes that are not in the recorded list (for boxes, for example, the
+  chunking of the image arrays, which only sets the export's chunking, and a
+  decision run's timestamps);
+- rows of per-row arrays that were not exported. For boxes these are the
+  frames without a box in a source that has neither a decision run nor the
+  frame-review contract: such frames can change or be appended and the
+  source still reads `unchanged` (a re-export would not read them either,
+  except that it refuses a source whose gray and RGB frame counts differ);
+- a path that exists but is not what was looked for (a group where an array
+  was looked for);
+- edits made while the export was running. The box export compares its boxes
+  and its frame plan before and after copying a source and refuses if they
+  moved; the other arrays are read once;
+- anything that is not in the source: the manifest (its sha256 is in
+  `training_export.manifest_sha256`), the options given, the exporter's code
+  and its registry of image recipes.
+
+The check errs towards `changed`: a path recorded absent that exists now, or
+a recorded attribute that differs, is reported even where a re-export would
+come out the same (RGB images that appear without an image transform, for
+example). A changed edit revision is reported beside the status and is not
+itself a change; an unchanged revision proves nothing.
+
+Exit codes:
+
+- `0`: every source is unchanged, in the sense above;
+- `1`: at least one source changed or is missing;
+- `2`: the export carries no record (it predates the record, so nothing can be
+  said), the record is malformed, or the export cannot be opened.
+
 ## Model Export CLI Choice
 
 Use `fisheye.training.export_detection` as the default export CLI for trained detect runs.
