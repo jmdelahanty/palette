@@ -142,7 +142,9 @@ def plan(
             )
         existing = inputs.recorded_keys(con)
         rows = con.execute(
-            "SELECT run_id, manifest_path, manifest_sha256 FROM training_runs ORDER BY run_id"
+            # Promptable mask models record their inputs when they are registered.
+            "SELECT run_id, manifest_path, manifest_sha256 FROM training_runs "
+            "WHERE COALESCE(task_type, '') <> 'subject_masks_promptable' ORDER BY run_id"
         ).fetchall()
     finally:
         con.close()

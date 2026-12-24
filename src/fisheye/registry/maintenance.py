@@ -2169,13 +2169,17 @@ def _delete_training_set_ids(registry: Registry, set_ids: Sequence[str], *, dry_
 
 
 def _backfill_model_tables(registry: Registry, *, dry_run: bool) -> Dict[str, int]:
+    # Promptable mask models (task type 'subject_masks_promptable') are written
+    # only by fisheye.registry.promptable_mask_models in one transaction with
+    # their inputs; a backfill never creates or completes one.
     detection_missing = int(
         registry.conn.execute(
             """
             SELECT COUNT(*)
             FROM training_runs tr
             LEFT JOIN training_models dm ON dm.run_id = tr.run_id
-            WHERE dm.run_id IS NULL;
+            WHERE dm.run_id IS NULL
+              AND COALESCE(tr.task_type, '') <> 'subject_masks_promptable';
             """
         ).fetchone()[0]
     )
@@ -2244,7 +2248,8 @@ def _backfill_model_tables(registry: Registry, *, dry_run: bool) -> Dict[str, in
             tr.created_utc
         FROM training_runs tr
         LEFT JOIN training_models dm ON dm.run_id = tr.run_id
-        WHERE dm.run_id IS NULL;
+        WHERE dm.run_id IS NULL
+          AND COALESCE(tr.task_type, '') <> 'subject_masks_promptable';
         """
     )
     detection_inserted = int(registry.conn.execute("SELECT changes();").fetchone()[0])
