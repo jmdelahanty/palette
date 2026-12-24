@@ -7,7 +7,7 @@ those side effects and verifies each completed run before advancing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
@@ -39,6 +39,7 @@ from .execution_profiles import (
     WorkflowExecutionProfile,
     resolve_workflow_execution_profile,
 )
+from .stage_method_admission import EYE_MASK_QUALITY_GATE_UNAVAILABLE
 
 EXECUTION_SCHEMA_ID = "palette.analysis_workflow_execution"
 EXECUTION_LEGACY_SCHEMA_VERSION = 1
@@ -63,6 +64,9 @@ class StageCommandContext:
     scratch_root: Path | None = None
     admission_receipt_path: Path | None = None
     execution_profile: WorkflowExecutionProfile | None = None
+    # The profile's ``stage_methods`` entry for this stage; empty when the
+    # profile leaves the method to the materializer's default (v1 profiles).
+    stage_method: Mapping[str, str] = field(default_factory=dict)
 
     def dependency_run(self, node_id: str) -> str:
         try:
@@ -488,7 +492,26 @@ def _eye_angle_base_command(context: StageCommandContext) -> list[str]:
             "rsync",
         )
     )
+    command.extend(_declared_eye_angle_method_arguments(context))
     return command
+
+
+def _declared_eye_angle_method_arguments(
+    context: StageCommandContext,
+) -> tuple[str, ...]:
+    """Render the eye-angle method the profile fixes; nothing when it does not."""
+
+    version = context.stage_method.get("method_version")
+    if version is None:
+        return ()
+    if context.stage_method.get("mask_quality_gate") is not None:
+        raise WorkflowExecutionError(EYE_MASK_QUALITY_GATE_UNAVAILABLE)
+    from fisheye.analysis.eye_angle_analysis import EYE_ANGLE_METHOD_VERSION_V7
+
+    arguments = ("--eye-angle-method-version", version)
+    if version == EYE_ANGLE_METHOD_VERSION_V7:
+        arguments += ("--eye-geometry-run", context.dependency_run("eye_geometry"))
+    return arguments
 
 
 def _eye_angle_admission_command(context: StageCommandContext) -> tuple[str, ...]:
@@ -980,7 +1003,14 @@ def build_workflow_execution_plan(
         blocked = [
             node.node_id for node in workflow_plan.nodes if node.action == "blocked"
         ]
-        raise WorkflowExecutionError("workflow plan is blocked: " + ", ".join(blocked))
+        message = "workflow plan is blocked: " + ", ".join(blocked)
+        if workflow.stage_methods:
+            message += "\n" + "\n".join(
+                f"  {node.node_id}: {node.reason}"
+                for node in workflow_plan.nodes
+                if node.action == "blocked"
+            )
+        raise WorkflowExecutionError(message)
 
     unsupported_producers = [
         node
@@ -1205,6 +1235,7 @@ def build_workflow_execution_plan(
                 else None
             ),
             execution_profile=execution_profile,
+            stage_method=workflow.stage_methods.get(node.stage_id, {}),
         )
         admission_builder = (
             STAGE_ADMISSION_COMMAND_BUILDERS.get(node.stage_id)
