@@ -1591,8 +1591,9 @@ One entry per source store, in source order:
 - exporter-specific keys (for boxes: `frame_supervision`, and
   `frame_decision_digest` when a frame-decision run is bound; for keypoints:
   `source_kind`, `row_gate_policy`, for the legacy kind
-  `mask_derivation_status` with `mask_derivation_checked_run`, and
-  `arrays_reread_with_other_values` when it applies).
+  `mask_derivation_status` with `mask_derivation_checked_run` (and
+  `mask_derivation_checked_run_store` when that run is in the annotation
+  store), and `arrays_reread_with_other_values` when it applies).
 
 The record is taken at export, from what the exporter read, as it read it;
 the source is not read a second time. Array values are digested in the source
@@ -1714,10 +1715,12 @@ Labels, per source:
   `source_keypoint_run`, `source_bindings` (which raw run it is bound to),
   and on each bound one `created_utc` and `timestamp_utc` (their order); the
   refined parent's `@members` when the manifest names no bound refined run,
-  so the gate listed the refined runs and took the newest bound one; and,
-  only where the manifest leaves the choice to the source, `keypoints_runs`
-  `latest`, the label run's `source_crop_run` and the crop run's
-  `detection_source_type`.
+  so the gate listed the refined runs and took the newest bound one; on the
+  run the mask-derivation check ran on, `schema_id`, and when that run is a
+  mask-derived version also `source_bindings` and `source_subject_mask_run`
+  (what the check resolved on); and, only where the manifest leaves the
+  choice to the source, `keypoints_runs` `latest`, the label run's
+  `source_crop_run` and the crop run's `detection_source_type`.
 - `attributes`, materialized kinds: the run's `schema_id`, `schema_version`,
   `crop_storage_mode`, `stage_selector_eligible`, `roi_size`, `pose_schema`,
   `source_bindings`, `keypoint_skeleton`, `skeleton_id`; for a materialized
@@ -1745,9 +1748,28 @@ and row identity, and for the materialized kinds the crop run alone. Under
 recorded. `image_runs` names the crop run whose `roi_images` were copied.
 
 `mask_derivation_status` is the result of the mask-derivation currency check
-as the export ran it, on `mask_derivation_checked_run`: the run resolved
-before the row gate, which is not the refined run when the gate switched. It
-is a statement about the export, and the check command does not recompute it.
+(`fisheye.training.mask_derivation_currency`) as the export ran it, on
+`mask_derivation_checked_run`: `not_applicable` for a run that is not a
+mask-derived version, `current` for one whose masks are as they were when
+its labels were derived (or whose differing rows were re-approved). The
+export refuses any other answer, so no other is recorded. The check reads,
+on the run it is given, `schema_id` (is this a mask-derived version at all)
+and, for a version, `source_bindings` (the head source, hence the derivation
+channels, and the editable run the version was taken from) and
+`source_subject_mask_run` (its sealed derivation masks). Those attributes
+are recorded with their presence among the `labels` attributes, for exactly
+the run the check ran on. The masks the check then compares, the editable
+mask runs it pairs with the version, and a mask re-approval record in the
+version's review status are not recorded: the check command runs the check
+again instead (below).
+
+The check runs on the run resolved before the row gate: the manifest's
+keypoint run, or the manifest-named annotation when that run is absent. When
+the row gate then switches the labels to a refined run, that refined run is
+not checked, at export or by the check command, and the attributes above are
+those of the run that was checked, not of the run the labels came from. So
+if the refined run the labels came from is itself a mask-derived version,
+neither the export nor the check command has compared it with its masks.
 
 `arrays_reread_with_other_values`. For the legacy kind the row gate reads the
 deciding array when it chooses the rows and the copy reads it again, without
@@ -1775,7 +1797,10 @@ prints one line per source (`unchanged`, `labels_changed`,
 `images_changed`, `labels_and_images_changed`, `source_store_missing`,
 `source_run_missing`) with the reasons in plain words, and a total. `--json`
 prints one JSON document; per part it keeps the three kinds of difference
-apart (`array_differences`, `absent_now_present`, `attribute_differences`).
+apart (`array_differences`, `absent_now_present`, `attribute_differences`),
+and for the labels of a keypoint source a fourth,
+`mask_derivation_differences`, with the source's `mask_derivation` (the
+recorded status, the status now, and the currency check's own report).
 
 A part (labels or images) of a source is `unchanged` only when all three hold:
 
@@ -1783,6 +1808,39 @@ A part (labels or images) of a source is `unchanged` only when all three hold:
    digest (same dtype, same shape, same values);
 2. no path recorded as `absent` exists now;
 3. every recorded attribute has the presence and the value it had.
+
+For the labels of a keypoint source that records `mask_derivation_status` a
+fourth must hold: the mask-derivation check, run again on
+`mask_derivation_checked_run` as the source is now, gives the recorded
+answer. It is the same read-only function the export calls
+(`check_mask_derivation`): for a mask-derived version it reads the sealed
+derivation masks and the editable mask runs again, in the derivation
+channels; for any other run it reads one attribute. The reason says what a
+re-export would do:
+
+- the version is outdated or unverifiable now (a mask its labels were
+  derived from was corrected after the export, or its sealed or editable
+  masks can no longer be found): `labels_changed`, with the refusal a
+  re-export would raise, which names the rows, frames and channels;
+- the answer is another one that passes (a run that was not mask-derived is
+  a current version now, or the reverse): `labels_changed`; a re-export
+  would pass the check with that other answer;
+- the run the check ran on is gone: `labels_changed`;
+- a correction to a channel the labels were not derived from, or pixels put
+  back as they were: the check still says `current`, and nothing is
+  reported;
+- a version whose corrected rows were re-approved is `current`: a re-export
+  passes and reads the same labels, so the source is `unchanged`, and the
+  re-approved rows and channels are said in a note. The note does not say
+  whether the masks were corrected before or after the export; that is not
+  recorded.
+
+A record written before the export recorded the check's attributes is still
+checked, and the check is run again for it too. For a recorded
+`not_applicable` that is the whole question, and the source can be
+`unchanged`. For a recorded `current` such a record cannot show whether the
+version still names the masks it named at export, so the source is reported
+`labels_changed` with that reason, never `unchanged`.
 
 `unchanged` therefore means: what this export read from the source, the
 source still gives. It does not mean the source is untouched, and it does not
@@ -1813,15 +1871,20 @@ cover:
 
 For keypoint exports it also does not cover:
 
-- a mask-derived label version whose masks are corrected after the export.
-  The export records only the status of the currency check as it ran
-  (`mask_derivation_status`); a re-export would refuse, and the check
-  command does not compare mask pixels;
+- a refined run that the row gate switched the labels to and that is itself
+  a mask-derived version: the mask-derivation check is run, at export and
+  here, only on the run resolved before the row gate (above);
+- the mask derivation of a materialized or recovered source: the merged
+  export runs the mask-derivation check for the legacy kind only, so those
+  records carry no `mask_derivation_status` and nothing is run again for
+  them;
 - the raw run's success array when the rows were taken from a refined run
   (`refined_usable`). It decides nothing in the export; only a count in the
-  sidecar manifest and summary is taken from it. The raw run itself is not
-  recorded then either: a re-export still needs it to be there with the crop
-  run's row count, and refuses otherwise;
+  sidecar manifest and summary is taken from it. The raw run is not among
+  the recorded runs then either: a re-export still needs it to be there with
+  the crop run's row count, and refuses otherwise. Its removal is reported
+  (the mask-derivation check ran on it and cannot be run again); a change of
+  its row count is not;
 - the checks a materialized or recovered run must pass before it is exported
   at all, beyond the attributes listed above: its run-completion attributes,
   the presence and row counts of the runs it is bound to, the
