@@ -13,8 +13,11 @@ import pytest
 from fisheye.analysis import megabouts_bout_segmentation as mod
 from fisheye.analysis.bout_segmentation_recipes import (
     MEGABOUTS_TRAJECTORY_RECIPE_V1,
+    MEGABOUTS_TRAJECTORY_SOURCE_FILES,
     SPEED_PEAK_EVENT_RECIPE_V1,
 )
+
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 RECIPE = MEGABOUTS_TRAJECTORY_RECIPE_V1
 
@@ -76,10 +79,12 @@ def _fake_runtime(
         traj_preprocessing_config_class=_FakePreprocessingConfig,
         traj_segmentation_class=_Segmentation,
         traj_segmentation_config_class=_FakeSegmentationConfig,
-        package_version="fake",
+        package_version=RECIPE.megabouts_version,
         package_path="/fake/megabouts/__init__.py",
         source_repo=None,
         git_commit=None,
+        source_sha256=RECIPE.megabouts_source_sha256,
+        source_file_sha256={},
     )
 
 
@@ -225,20 +230,105 @@ def test_unusable_series_are_refused() -> None:
         mod.segment_trajectory(np.full(n, np.nan), zeros, zeros, fps=100, recipe=RECIPE, runtime=runtime)
 
 
+def test_a_megabouts_other_than_the_one_the_recipe_names_is_refused() -> None:
+    activity = _two_humps()
+    n = activity.shape[0]
+    series = (np.linspace(0, 5, n), np.zeros(n), np.zeros(n))
+    sound = _fake_runtime(activity, [70, 190], [95, 214])
+    mod.segment_trajectory(*series, fps=100.0, recipe=RECIPE, runtime=sound)
+
+    other_version = dataclasses.replace(sound, package_version="0.3.0")
+    with pytest.raises(RuntimeError, match=r"means Megabouts 0\.1\.2.*is 0\.3\.0"):
+        mod.segment_trajectory(*series, fps=100.0, recipe=RECIPE, runtime=other_version)
+    # Same version string, other code: an edited checkout.
+    other_code = dataclasses.replace(sound, source_sha256="0" * 64)
+    with pytest.raises(RuntimeError, match="another recipe"):
+        mod.segment_trajectory(*series, fps=100.0, recipe=RECIPE, runtime=other_code)
+    with pytest.raises(RuntimeError, match="another recipe"):
+        mod.segment_trajectory(
+            *series, fps=100.0, recipe=RECIPE, runtime=dataclasses.replace(sound, source_sha256=None)
+        )
+
+
+def test_source_digest_changes_with_any_listed_file_and_a_missing_file_matches_nothing(
+    tmp_path: Path,
+) -> None:
+    for relative in MEGABOUTS_TRAJECTORY_SOURCE_FILES:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(relative.encode())
+    base = mod.megabouts_source_file_sha256(tmp_path)
+    assert sorted(base) == sorted(MEGABOUTS_TRAJECTORY_SOURCE_FILES)
+    (tmp_path / "megabouts/utils/math_utils.py").write_bytes(b"onset fraction changed")
+    edited = mod.megabouts_source_file_sha256(tmp_path)
+    assert [name for name in base if base[name] != edited[name]] == ["megabouts/utils/math_utils.py"]
+    assert canonical_json_sha256(base) != canonical_json_sha256(edited)
+    (tmp_path / "megabouts/segmentation/segmentation.py").unlink()
+    assert mod.megabouts_source_file_sha256(tmp_path)["megabouts/segmentation/segmentation.py"] == ""
+
+
+def test_track_rows_reach_megabouts_as_negated_yaw_on_the_dense_frame_grid() -> None:
+    # Frames start at 1000 and skip 1010..1014; rows 20..22 are not valid.
+    frames = np.concatenate([np.arange(1000, 1010), np.arange(1015, 1300)]).astype(np.int64)
+    n_rows = frames.shape[0]
+    positions = np.column_stack([np.linspace(5, 9, n_rows), np.linspace(2, 3, n_rows)])
+    heading = np.linspace(0.3, 2.9, n_rows)
+    sample_valid = np.ones(n_rows, dtype=bool)
+    sample_valid[20:23] = False
+    seen: dict[str, object] = {}
+    n_dense = 300
+    activity = np.zeros(n_dense)
+    activity[100:121] = 1.0 + np.sin(np.linspace(0, np.pi, 21))
+    runtime = _fake_runtime(activity, [100], [120], seen=seen)
+
+    result = mod.segment_track(
+        frames, positions, heading, sample_valid, fps=100.0, recipe=RECIPE, runtime=runtime
+    )
+
+    fed = seen["traj_df"]
+    assert len(fed) == n_dense  # one sample per frame, first to last
+    dense = frames - 1000
+    usable = sample_valid.copy()
+    # Yaw is the negated Palette heading (image y is down), not the heading.
+    np.testing.assert_array_equal(fed["yaw"].to_numpy()[dense[usable]], -heading[usable])
+    np.testing.assert_array_equal(fed["x"].to_numpy()[dense[usable]], positions[usable, 0])
+    np.testing.assert_array_equal(fed["y"].to_numpy()[dense[usable]], positions[usable, 1])
+    # Frames with no row, and rows that are not valid, are missing samples.
+    missing = np.ones(n_dense, dtype=bool)
+    missing[dense[usable]] = False
+    assert missing.sum() == 5 + 3
+    for column in ("x", "y", "yaw"):
+        assert np.isnan(fed[column].to_numpy()[missing]).all()
+        assert np.isfinite(fed[column].to_numpy()[~missing]).all()
+    # Megabouts' sample indices come back as acquisition frames.
+    assert result.onset_frame.tolist() == [1100]
+    assert result.offset_frame.tolist() == [1120]
+    assert result.peak_frame.tolist() == [1000 + int(np.argmax(activity))]
+    # Row interval of the segment in the track (five frames have no row).
+    assert frames[result.starts[0]] == 1100 and frames[result.ends_exclusive[0] - 1] == 1120
+    assert result.summary["first_frame"] == 1000 and result.summary["n_dense_samples"] == n_dense
+    assert result.summary["n_valid_track_rows"] == n_rows - 3
+    assert result.kinematic_activity_at_rows.shape == (n_rows,)
+    np.testing.assert_array_equal(result.kinematic_activity_at_rows, activity[dense].astype(np.float32))
+
+
 # --- the real package, when a checkout or an install is present ---------------
 
 
 def _real_runtime() -> mod.MegaboutsSegmentationRuntime:
-    raw = os.environ.get("MEGABOUTS_REPO") or "~/gitrepos/megabouts"
-    checkout = Path(raw).expanduser()
+    """The installed Megabouts (requirements-megabouts.txt).
+
+    Megabouts is a declared dependency: without it these tests fail.  Set
+    PALETTE_ALLOW_MISSING_MEGABOUTS=1 to skip them instead.  Whatever is
+    imported must hash to the source the recipe names, or the run is refused.
+    """
+
     try:
-        return mod.load_megabouts_segmentation_runtime(
-            checkout if (checkout / "megabouts").is_dir() else None
-        )
+        return mod.load_megabouts_segmentation_runtime(None)
     except RuntimeError as exc:
-        if os.environ.get("PALETTE_REQUIRE_MEGABOUTS") == "1":
-            raise
-        pytest.skip(f"Megabouts is not importable here: {exc}")
+        if os.environ.get("PALETTE_ALLOW_MISSING_MEGABOUTS") == "1":
+            pytest.skip(f"Megabouts is not importable here: {exc}")
+        raise
 
 
 def _swim(fps: int, starts_s: tuple[float, ...], *, seconds: float = 6.0) -> tuple[np.ndarray, ...]:
@@ -329,5 +419,22 @@ def test_runtime_execution_record_names_where_megabouts_came_from() -> None:
         "megabouts_package_path",
         "megabouts_source_repo",
         "megabouts_git_commit",
+        "megabouts_source_sha256",
+        "megabouts_source_file_sha256",
     }
+    # The imported package is the one both registered Megabouts recipes name.
+    assert record["megabouts_package_version"] == RECIPE.megabouts_version
+    assert record["megabouts_source_sha256"] == RECIPE.megabouts_source_sha256
+    assert sorted(record["megabouts_source_file_sha256"]) == sorted(
+        MEGABOUTS_TRAJECTORY_SOURCE_FILES
+    )
+    assert canonical_json_sha256(record["megabouts_source_file_sha256"]) == (
+        record["megabouts_source_sha256"]
+    )
+    # A checkout and its commit are named only when that checkout was imported.
+    package_parent = Path(record["megabouts_package_path"]).parent.parent
+    if record["megabouts_source_repo"] is not None:
+        assert Path(record["megabouts_source_repo"]).resolve() == package_parent
+    else:
+        assert record["megabouts_git_commit"] is None
     assert record["megabouts_package_version"] == runtime.package_version

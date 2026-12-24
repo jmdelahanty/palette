@@ -25,8 +25,14 @@ Two recipe families are registered, three recipes in all:
     recipe beside v1, not a replacement, and is used only when named.
 
 This module holds values only.  It imports neither the detector nor
-Megabouts, so either may import it.  Library versions are execution facts and
-are recorded by the producer beside the recipe, not inside it.
+Megabouts, so either may import it.
+
+A Megabouts recipe names the Megabouts it means: the package version and a
+digest of the source files its trajectory path imports.  The algorithm lives
+in that package, so the same values run by other code are another recipe.
+The producer refuses a Megabouts that is not the one named.  Versions of
+general libraries (numpy, scipy) stay execution facts recorded beside the
+recipe.
 """
 
 from __future__ import annotations
@@ -47,6 +53,35 @@ MEGABOUTS_TRAJECTORY_RECIPE_ID = "megabouts_trajectory_segmentation.v1"
 MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_ID = "megabouts_trajectory_prominence_0p1.v1"
 
 MEGABOUTS_PACKAGE_DEFAULTS_TUNING = "none_package_defaults"
+
+# Megabouts 0.1.2: every package file imported by its trajectory
+# preprocessing and segmentation (``megabouts.preprocessing``,
+# ``megabouts.segmentation`` and the two configuration modules), relative to
+# the directory that holds the package.
+MEGABOUTS_0_1_2_VERSION = "0.1.2"
+MEGABOUTS_TRAJECTORY_SOURCE_FILES = (
+    "megabouts/__init__.py",
+    "megabouts/config/__init__.py",
+    "megabouts/config/base_config.py",
+    "megabouts/config/preprocessing_config.py",
+    "megabouts/config/segmentation_config.py",
+    "megabouts/config/sparse_coding_config.py",
+    "megabouts/preprocessing/__init__.py",
+    "megabouts/preprocessing/tail_baseline.py",
+    "megabouts/preprocessing/tail_preprocessing.py",
+    "megabouts/preprocessing/traj_preprocessing.py",
+    "megabouts/segmentation/__init__.py",
+    "megabouts/segmentation/segmentation.py",
+    "megabouts/utils/__init__.py",
+    "megabouts/utils/data_utils.py",
+    "megabouts/utils/math_utils.py",
+    "megabouts/utils/plots_utils.py",
+    "megabouts/utils/smallestenclosingcircle.py",
+    "megabouts/utils/time_utils.py",
+)
+# canonical_json_sha256 of {file: sha256 of its bytes} over those files, as
+# published in the megabouts 0.1.2 wheel (requirements-megabouts.txt).
+MEGABOUTS_0_1_2_TRAJECTORY_SOURCE_SHA256 = "344521d566bdd86d32970c69e1cff4d989744d939f7003c2d85b93d6a3ed5de5"
 
 
 def _require_recipe_id(recipe_id: object) -> None:
@@ -169,6 +204,9 @@ class MegaboutsTrajectoryBoutRecipe:
     # How the values depart from the package defaults, in words; a recipe that
     # departs from them says which value and on what evidence.
     frame_rate_tuning: str
+    # The Megabouts this recipe means; the producer refuses any other.
+    megabouts_version: str = MEGABOUTS_0_1_2_VERSION
+    megabouts_source_sha256: str = MEGABOUTS_0_1_2_TRAJECTORY_SOURCE_SHA256
 
     family = MEGABOUTS_TRAJECTORY_FAMILY
     # The detection-method name a swim-bout run records (32 bytes at most).
@@ -192,6 +230,15 @@ class MegaboutsTrajectoryBoutRecipe:
             raise ValueError("peak_percentage must be in (0, 1).")
         if not isinstance(self.frame_rate_tuning, str) or not self.frame_rate_tuning:
             raise ValueError("frame_rate_tuning must be a non-empty string.")
+        if not isinstance(self.megabouts_version, str) or not self.megabouts_version:
+            raise ValueError("megabouts_version must be a non-empty string.")
+        digest = self.megabouts_source_sha256
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise ValueError("megabouts_source_sha256 must be 64 lowercase hex characters.")
 
     def preprocessing_config_kwargs(self) -> dict[str, float]:
         """Keyword arguments for ``TrajPreprocessingConfig`` (besides ``fps``)."""
@@ -246,6 +293,12 @@ class MegaboutsTrajectoryBoutRecipe:
             "producer": "fisheye.analysis.megabouts_bout_segmentation",
             "upstream": {
                 "package": "megabouts",
+                "package_version": self.megabouts_version,
+                "source_files": list(MEGABOUTS_TRAJECTORY_SOURCE_FILES),
+                "source_sha256": self.megabouts_source_sha256,
+                "source_sha256_rule": (
+                    "canonical_json_sha256_of_file_to_sha256_of_bytes_over_source_files"
+                ),
                 "preprocessing": "megabouts.preprocessing.TrajPreprocessing.preprocess_traj_df",
                 "segmentation": "megabouts.segmentation.TrajSegmentation.segment",
                 "classifier_applied": False,
@@ -413,7 +466,10 @@ __all__ = [
     "BOUT_SEGMENTATION_RECIPE_SCHEMA_ID",
     "BOUT_SEGMENTATION_RECIPE_SCHEMA_VERSION",
     "BoutSegmentationRecipe",
+    "MEGABOUTS_0_1_2_TRAJECTORY_SOURCE_SHA256",
+    "MEGABOUTS_0_1_2_VERSION",
     "MEGABOUTS_PACKAGE_DEFAULTS_TUNING",
+    "MEGABOUTS_TRAJECTORY_SOURCE_FILES",
     "MEGABOUTS_TRAJECTORY_FAMILY",
     "MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_ID",
     "MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_V1",

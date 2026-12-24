@@ -4063,11 +4063,17 @@ def detect_and_save_bouts(
 
         write_swim_bout_array_manifest(run_group)
 
+    if megabouts_recipe is not None:
+        # A Megabouts run is a named candidate beside the selected run. It has
+        # no speed-peak fields and no consumer declares the detection method
+        # it accepts, so this writer never makes it the selected run.
+        run_group.attrs["stage_selector_eligible"] = False
     mark_run_complete(
         run_group,
         parent_group=swim_bout_runs,
         run_name=run_name,
         run_provenance=build_run_provenance_from_stage_record(provenance),
+        publish_latest=megabouts_recipe is None,
     )
 
     print()

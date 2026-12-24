@@ -12,6 +12,11 @@
 # scikit-learn, pybaselines, matplotlib) Palette already requires. Megabouts'
 # sparse coding needs sporco, which Palette does not install or use.
 #
+# The registered Megabouts recipes name this version and a digest of the
+# package files the trajectory path imports; another Megabouts is refused.
+# The Megabouts tests fail when it is missing (PALETTE_ALLOW_MISSING_MEGABOUTS=1
+# skips them instead).
+#
 # Licence: non-commercial research and academic use (Fundação Champalimaud).
 megabouts==0.1.2 \
     --hash=sha256:90f3c14d08e024f2520111455a81e375400e2244c9c03e08283249b7914e0754

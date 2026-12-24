@@ -224,9 +224,6 @@ jobs:
       MPLBACKEND: Agg
       PALETTE_PYTHON: python
       PYTHONUNBUFFERED: "1"
-      # The Megabouts recipe tests fail here instead of skipping when
-      # Megabouts cannot be imported.
-      PALETTE_REQUIRE_MEGABOUTS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

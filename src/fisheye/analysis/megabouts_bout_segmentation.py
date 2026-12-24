@@ -19,7 +19,8 @@ not tracked.  Outputs are sample indices into that grid.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -29,12 +30,14 @@ from typing import Any, Mapping, Optional
 import numpy as np
 
 from fisheye.analysis.bout_segmentation_recipes import (
+    MEGABOUTS_TRAJECTORY_SOURCE_FILES,
     REGISTERED_BOUT_SEGMENTATION_RECIPES,
     MegaboutsTrajectoryBoutRecipe,
     bout_segmentation_recipe_identity,
 )
 from fisheye.shared.heading_convention import megabouts_trajectory_yaw_radians
 from fisheye.shared.zarr.columnar import store_array
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 # The detection-method name a swim-bout run records for this recipe family.
 MEGABOUTS_TRAJECTORY_METHOD = "megabouts_trajectory"
@@ -57,16 +60,59 @@ class MegaboutsSegmentationRuntime:
     package_path: str
     source_repo: Optional[str]
     git_commit: Optional[str]
+    # Digest of the package files the trajectory path imports, and each file's
+    # own sha256, read from the package that was actually imported.
+    source_sha256: Optional[str] = None
+    source_file_sha256: Mapping[str, str] = field(default_factory=dict)
 
     def execution_record(self) -> dict[str, Any]:
-        """Execution facts a run stores beside the recipe (not part of it)."""
+        """Where the Megabouts that ran came from, stored beside the recipe."""
 
         return {
             "megabouts_package_version": self.package_version,
             "megabouts_package_path": self.package_path,
             "megabouts_source_repo": self.source_repo,
             "megabouts_git_commit": self.git_commit,
+            "megabouts_source_sha256": self.source_sha256,
+            "megabouts_source_file_sha256": dict(self.source_file_sha256),
         }
+
+
+def megabouts_source_file_sha256(package_parent: str | Path) -> dict[str, str]:
+    """sha256 of each Megabouts file the trajectory path imports.
+
+    ``package_parent`` is the directory that holds the ``megabouts`` package.
+    A file that is missing is reported as the empty string, which matches no
+    recipe.
+    """
+
+    parent = Path(package_parent)
+    hashes: dict[str, str] = {}
+    for relative in MEGABOUTS_TRAJECTORY_SOURCE_FILES:
+        try:
+            hashes[relative] = hashlib.sha256((parent / relative).read_bytes()).hexdigest()
+        except OSError:
+            hashes[relative] = ""
+    return hashes
+
+
+def require_recipe_megabouts(
+    recipe: MegaboutsTrajectoryBoutRecipe, runtime: MegaboutsSegmentationRuntime
+) -> None:
+    """Refuse a Megabouts that is not the one the recipe names."""
+
+    if runtime.package_version != recipe.megabouts_version:
+        raise RuntimeError(
+            f"Recipe {recipe.recipe_id!r} means Megabouts {recipe.megabouts_version}; "
+            f"the loaded package at {runtime.package_path} is {runtime.package_version}."
+        )
+    if runtime.source_sha256 != recipe.megabouts_source_sha256:
+        raise RuntimeError(
+            f"Recipe {recipe.recipe_id!r} means Megabouts source "
+            f"{recipe.megabouts_source_sha256}; the files of the loaded package at "
+            f"{runtime.package_path} hash to {runtime.source_sha256}. The same values "
+            "run by other code are another recipe."
+        )
 
 
 def load_megabouts_segmentation_runtime(
@@ -95,15 +141,24 @@ def load_megabouts_segmentation_runtime(
             "but is not importable. Install it, or pass --megabouts-repo / set "
             f"MEGABOUTS_REPO to a checkout. Import failed with: {exc}"
         ) from exc
+    package_file = Path(getattr(megabouts, "__file__", "") or "").resolve()
+    # The checkout and its commit are recorded only when the imported package
+    # is that checkout: an already imported installed copy wins over the path.
+    from_repo = repo_path is not None and (
+        package_file.parent.parent == Path(repo_path).resolve()
+    )
+    file_hashes = megabouts_source_file_sha256(package_file.parent.parent)
     return MegaboutsSegmentationRuntime(
         traj_preprocessing_class=TrajPreprocessing,
         traj_preprocessing_config_class=TrajPreprocessingConfig,
         traj_segmentation_class=TrajSegmentation,
         traj_segmentation_config_class=TrajSegmentationConfig,
         package_version=str(getattr(megabouts, "__version__", "unknown")),
-        package_path=str(Path(getattr(megabouts, "__file__", "") or "").resolve()),
-        source_repo=None if repo_path is None else str(repo_path),
-        git_commit=_git_commit_for_repo(repo_path),
+        package_path=str(package_file),
+        source_repo=str(repo_path) if from_repo else None,
+        git_commit=_git_commit_for_repo(repo_path) if from_repo else None,
+        source_sha256=canonical_json_sha256(file_hashes),
+        source_file_sha256=file_hashes,
     )
 
 
@@ -210,6 +265,7 @@ def segment_trajectory(
 
     if not isinstance(recipe, MegaboutsTrajectoryBoutRecipe):
         raise TypeError("recipe must be a MegaboutsTrajectoryBoutRecipe.")
+    require_recipe_megabouts(recipe, runtime)
     rate = integer_fps(fps)
     x = _dense_series("x_mm", x_mm, None)
     y = _dense_series("y_mm", y_mm, x.shape[0])
@@ -524,6 +580,8 @@ def write_megabouts_arrays(run_group: Any, segments: MegaboutsTrackSegments) -> 
     )
 
 
+# Key of the frame rate in ``MegaboutsTrackSegments.summary``.
+_SUMMARY_RATE_KEY = "fps"
 _SEGMENT_ARRAYS = (
     "bout_id",
     "onset_frame",
@@ -535,14 +593,51 @@ _SEGMENT_ARRAYS = (
 )
 
 
-def megabouts_stored_run_errors(run_group: Any) -> list[str]:
+def _summary_rate(summary: Mapping[str, Any]) -> Optional[int]:
+    """The whole frame rate ``segment_track`` recorded in its own summary."""
+
+    rate = dict(summary).get(_SUMMARY_RATE_KEY)
+    if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+        return None
+    return rate
+
+
+def megabouts_arrays_without_method_errors(run_group: Any) -> list[str]:
+    """Megabouts arrays in a run that does not say it is a Megabouts run."""
+
+    attrs = dict(run_group.attrs)
+    if MEGABOUTS_TRAJECTORY_METHOD in (attrs.get("method"), attrs.get("detection_method")):
+        return []
+    present = [
+        path
+        for path in (MEGABOUTS_SEGMENT_GROUP, "signals/megabouts_kinematic_activity")
+        if run_group.get(path) is not None
+    ]
+    if present or "megabouts_execution" in attrs:
+        return [
+            "run carries Megabouts arrays or attributes but its method is "
+            f"{attrs.get('method')!r}"
+        ]
+    return []
+
+
+def megabouts_stored_run_errors(
+    run_group: Any, *, frame_axis: Optional[Any] = None
+) -> list[str]:
     """What is wrong with a stored ``megabouts_trajectory`` swim-bout run.
 
     Checks what the array manifest cannot: that the run names a registered
     Megabouts trajectory recipe and stores exactly that recipe's record and
-    digest, that it says where Megabouts came from, and that its segment
-    arrays agree with each other and with the bout table of every speed
-    level.  Returns an empty list for a sound run.
+    digest, that the Megabouts that ran is the one the recipe names, that the
+    recorded source and frame windows agree with the run's parameters, and
+    that its segment arrays agree with each other and with the bout table of
+    every speed level.
+
+    ``frame_axis`` is the acquisition frame of each track row (the run's frame
+    axis).  With it the checks also tie each table interval to the first and
+    last track row of its segment, the stored activity peak to the activity
+    signal, and the untracked-input flag to frames that have no row.  Returns
+    an empty list for a sound run.
     """
 
     errors: list[str] = []
@@ -553,11 +648,13 @@ def megabouts_stored_run_errors(run_group: Any) -> list[str]:
 
     identity = attrs.get("bout_segmentation_recipe")
     parameters = attrs.get("parameters") if isinstance(attrs.get("parameters"), dict) else {}
+    recipe = None
     if not isinstance(identity, dict):
         errors.append("missing bout_segmentation_recipe")
     else:
         recipe = REGISTERED_BOUT_SEGMENTATION_RECIPES.get(identity.get("recipe_id"))
         if not isinstance(recipe, MegaboutsTrajectoryBoutRecipe):
+            recipe = None
             errors.append(
                 "bout_segmentation_recipe does not name a registered Megabouts "
                 f"trajectory recipe: {identity.get('recipe_id')!r}"
@@ -577,9 +674,25 @@ def megabouts_stored_run_errors(run_group: Any) -> list[str]:
     execution = attrs.get("megabouts_execution")
     if not isinstance(execution, dict) or not execution.get("megabouts_package_version"):
         errors.append("missing megabouts_execution.megabouts_package_version")
+    elif recipe is not None:
+        if execution.get("megabouts_package_version") != recipe.megabouts_version:
+            errors.append(
+                "megabouts_execution names Megabouts "
+                f"{execution.get('megabouts_package_version')!r}; recipe "
+                f"{recipe.recipe_id!r} means {recipe.megabouts_version!r}"
+            )
+        if execution.get("megabouts_source_sha256") != recipe.megabouts_source_sha256:
+            errors.append(
+                "megabouts_execution source digest is not the one recipe "
+                f"{recipe.recipe_id!r} names"
+            )
     source = attrs.get("megabouts_trajectory_source")
     if not isinstance(source, dict) or source.get("heading_source") not in MEGABOUTS_HEADING_SOURCES:
         errors.append("missing or unknown megabouts_trajectory_source.heading_source")
+    elif parameters.get("megabouts_heading_source") != source.get("heading_source"):
+        errors.append(
+            "parameters.megabouts_heading_source disagrees with megabouts_trajectory_source"
+        )
 
     def _array(path: str) -> Optional[np.ndarray]:
         try:
@@ -612,6 +725,32 @@ def megabouts_stored_run_errors(run_group: Any) -> list[str]:
     summary = attrs.get("megabouts_segmentation_summary")
     if not isinstance(summary, dict) or summary.get("n_segments_written") != n:
         errors.append("megabouts_segmentation_summary.n_segments_written disagrees with the arrays")
+    elif recipe is not None:
+        # The frame rate the segmentation ran at is the one in its own summary
+        # (written by segment_track from the resolved track rate); the frame
+        # windows recorded twice must both be what the recipe resolves there.
+        rate = _summary_rate(summary)
+        if rate is None:
+            errors.append("megabouts_segmentation_summary has no positive integer frame rate")
+        elif not (
+            summary.get("resolved_frames")
+            == parameters.get("megabouts_resolved_frames")
+            == recipe.resolved_frames(rate)
+        ):
+            errors.append(
+                "recorded frame windows are not those recipe "
+                f"{recipe.recipe_id!r} resolves at the recorded frame rate {rate}"
+            )
+
+    activity = np.asarray(run_group["signals/megabouts_kinematic_activity"][:])
+    if n and not np.any(np.isfinite(activity) & (activity > 0)):
+        errors.append("signals/megabouts_kinematic_activity has no positive finite sample")
+    if recipe is not None and n:
+        peak_activity = segments["peak_kinematic_activity"]
+        if not (np.isfinite(peak_activity) & (peak_activity >= recipe.peak_prominence)).all():
+            errors.append(
+                "a stored activity peak is below the recipe's minimum peak prominence"
+            )
 
     signal_ids = np.unique(table["signal_id"])
     if signal_ids.size == 0 and n:
@@ -626,6 +765,47 @@ def megabouts_stored_run_errors(run_group: Any) -> list[str]:
             errors.append(
                 f"tables/bouts signal {signal_id} has an interval outside its Megabouts segment"
             )
+
+    if frame_axis is None:
+        return errors
+    axis = np.asarray(frame_axis, dtype=np.int64).reshape(-1)
+    if axis.shape[0] != activity.shape[0]:
+        errors.append("signals/megabouts_kinematic_activity does not have one sample per track row")
+        return errors
+    if n == 0:
+        return errors
+    first = np.searchsorted(axis, onset, side="left")
+    last = np.searchsorted(axis, offset, side="right") - 1
+    if np.any(first >= axis.shape[0]) or np.any(last < first):
+        errors.append("a Megabouts segment has no track row")
+        return errors
+    for signal_id in signal_ids.tolist():
+        rows = table["signal_id"] == signal_id
+        if int(rows.sum()) != n:
+            continue
+        if not (
+            np.array_equal(table["start_frame"][rows], axis[first])
+            and np.array_equal(table["end_frame"][rows], axis[last])
+        ):
+            errors.append(
+                f"tables/bouts signal {signal_id} is not the first and last track row "
+                "of each Megabouts segment"
+            )
+    peak_row = np.clip(np.searchsorted(axis, peak, side="left"), 0, axis.shape[0] - 1)
+    has_row = axis[peak_row] == peak
+    if not np.allclose(
+        activity[peak_row[has_row]],
+        segments["peak_kinematic_activity"][has_row],
+        rtol=1e-5,
+        atol=1e-7,
+    ):
+        errors.append("a stored activity peak is not the activity signal at its peak frame")
+    rows_inside = last - first + 1
+    missing_frames = rows_inside < (offset - onset + 1)
+    if np.any(missing_frames & ~segments["touches_untracked_input"].astype(bool)):
+        errors.append(
+            "a segment spans a frame with no track row but is not flagged touches_untracked_input"
+        )
     return errors
 
 
@@ -637,9 +817,12 @@ __all__ = [
     "MegaboutsSegmentationRuntime",
     "MegaboutsTrackSegments",
     "megabouts_active_detection_contract",
+    "megabouts_arrays_without_method_errors",
     "megabouts_run_attrs",
+    "megabouts_source_file_sha256",
     "megabouts_source_record",
     "megabouts_stored_run_errors",
+    "require_recipe_megabouts",
     "segment_track",
     "write_megabouts_arrays",
     "MegaboutsTrajectorySegmentation",

@@ -18,7 +18,11 @@ from fisheye.analysis.bout_segmentation_recipes import (
     SPEED_PEAK_EVENT_RECIPE_ID,
     bout_segmentation_recipe_identity,
 )
-from fisheye.analysis.swim_bout_io import load_swim_bout_events, resolve_swim_bout_candidate
+from fisheye.analysis.swim_bout_io import (
+    SwimBoutIOError,
+    load_swim_bout_events,
+    resolve_swim_bout_candidate,
+)
 from fisheye.analysis.swim_bout_schema import validate_swim_bout_array_manifest
 from fisheye.analysis_workflows.materializers import swim_bouts as materializer
 from fisheye.analysis.track_kinematics_io import (
@@ -33,16 +37,19 @@ TRACK_PATH = "analysis/track_kinematics_runs/offline/tk_1/tracks/id_0"
 
 
 def _real_runtime() -> megabouts_mod.MegaboutsSegmentationRuntime:
-    raw = os.environ.get("MEGABOUTS_REPO") or "~/gitrepos/megabouts"
-    checkout = Path(raw).expanduser()
+    """The installed Megabouts (requirements-megabouts.txt).
+
+    Megabouts is a declared dependency: without it these tests fail.  Set
+    PALETTE_ALLOW_MISSING_MEGABOUTS=1 to skip them instead.  Whatever is
+    imported must hash to the source the recipe names, or the run is refused.
+    """
+
     try:
-        return megabouts_mod.load_megabouts_segmentation_runtime(
-            checkout if (checkout / "megabouts").is_dir() else None
-        )
+        return megabouts_mod.load_megabouts_segmentation_runtime(None)
     except RuntimeError as exc:
-        if os.environ.get("PALETTE_REQUIRE_MEGABOUTS") == "1":
-            raise
-        pytest.skip(f"Megabouts is not importable here: {exc}")
+        if os.environ.get("PALETTE_ALLOW_MISSING_MEGABOUTS") == "1":
+            pytest.skip(f"Megabouts is not importable here: {exc}")
+        raise
 
 
 def _swim_track(
@@ -225,9 +232,23 @@ def test_megabouts_run_names_its_recipe_and_fills_the_common_bout_table(
     assert activity.dtype == np.float32 and activity.shape == (6 * FPS,)
     np.testing.assert_allclose(segments["peak_kinematic_activity"][:], activity[peak], rtol=1e-6)
 
-    # The maintained reader loads it like any other swim-bout run.
+    # Sound against its own frame axis, and never the selected run.
+    assert megabouts_mod.megabouts_stored_run_errors(run, frame_axis=np.arange(6 * FPS)) == []
+    assert attrs["stage_selector_eligible"] is False
     root = zarr.open_group(str(zarr_path), mode="r")
-    candidate = resolve_swim_bout_candidate(root)
+    assert "latest" not in root["analysis/swim_bout_runs"].attrs
+    assert "latest_complete" not in root["analysis/swim_bout_runs"].attrs
+    # As written, the maintained reader will not hand it out, even by name:
+    # nothing selects a Megabouts run until a consumer can ask for one.
+    with pytest.raises(SwimBoutIOError, match="not selector-eligible"):
+        resolve_swim_bout_candidate(root, run_name="megabouts_bouts")
+    # The stored grammar itself is one the maintained reader reads: with the
+    # eligibility marker flipped in this throwaway store, it loads by name.
+    zarr.open_group(str(zarr_path), mode="a")["analysis/swim_bout_runs/megabouts_bouts"].attrs[
+        "stage_selector_eligible"
+    ] = True
+    root = zarr.open_group(str(zarr_path), mode="r")
+    candidate = resolve_swim_bout_candidate(root, run_name="megabouts_bouts")
     signal = next(s for s in candidate.signals if s.signal_id == candidate.default_signal_id)
     events = load_swim_bout_events(root, candidate=candidate, signal=signal)
     np.testing.assert_array_equal(np.asarray(events.bouts)["start_frame"], reference[0])
@@ -275,6 +296,22 @@ def test_a_small_glide_is_written_only_under_the_lowered_prominence_recipe(
         default_run["signals/megabouts_kinematic_activity"][:],
         lowered_run["signals/megabouts_kinematic_activity"][:],
     )
+
+
+def test_direct_writer_leaves_the_selected_run_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch)
+    parent = zarr.open_group(str(zarr_path), mode="a")["analysis"].require_group("swim_bout_runs")
+    selectors = {"latest": "speed_bouts", "latest_complete": "speed_bouts"}
+    parent.attrs.update(selectors)
+    run = _write(zarr_path, runtime)
+    assert run.attrs["palette_run_completion_status"] == "complete"
+    assert run.attrs["stage_selector_eligible"] is False
+    parent = zarr.open_group(str(zarr_path), mode="r")["analysis/swim_bout_runs"]
+    assert {name: parent.attrs[name] for name in selectors} == selectors
+    assert "latest_pending" not in parent.attrs or parent.attrs["latest_pending"] is None
 
 
 def test_cli_writes_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,6 +438,88 @@ def test_workflow_materializer_publishes_a_megabouts_run_beside_the_selected_one
     assert not (tmp_path / "scratch").exists()
 
 
+@pytest.mark.parametrize(
+    "method_arguments",
+    [["--method", "megabouts_trajectory"], ["--method=megabouts_trajectory"]],
+)
+def test_workflow_materializer_never_promotes_a_megabouts_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method_arguments: list[str]
+) -> None:
+    zarr_path = _archive(tmp_path, monkeypatch)
+    parent = zarr.open_group(str(zarr_path), mode="a")["analysis"].require_group("swim_bout_runs")
+    selectors = {"latest": "speed_bouts", "latest_complete": "speed_bouts"}
+    parent.attrs.update(selectors)
+    scratch = tmp_path / "scratch"
+    writer_arguments = ["--track-kinematics-run", "tk_1", *method_arguments]
+
+    # The materializer's default is to promote: refused before anything runs,
+    # as a plan, as an applied call and from the command line.
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="cannot become the selected run"):
+            materializer.materialize_swim_bouts(
+                zarr_path, scratch_root=scratch, run_name="megabouts_default",
+                writer_arguments=writer_arguments, copy_backend="python", apply=apply,
+            )
+    with pytest.raises(ValueError, match="cannot become the selected run"):
+        materializer.main(
+            [str(zarr_path), "--run-name", "megabouts_default_cli", "--scratch-root", str(scratch),
+             "--copy-backend", "python", "--apply", "--", *writer_arguments]
+        )
+    assert not scratch.exists()
+    after = zarr.open_group(str(zarr_path), mode="r")["analysis/swim_bout_runs"]
+    assert {name: after.attrs[name] for name in selectors} == selectors
+    assert sorted(after.group_keys()) == []
+    # Selector-ineligible, the same request is a valid plan.
+    plan = materializer.materialize_swim_bouts(
+        zarr_path, scratch_root=scratch, run_name="megabouts_canary",
+        writer_arguments=writer_arguments, promote=False, apply=False,
+    )
+    assert plan["status"] == "planned" and plan["plan"]["selector_eligible"] is False
+
+
+def test_workflow_materializer_refuses_promotion_of_a_megabouts_run_however_it_was_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch)
+    real_main = mod.main
+
+    # The writer arguments do not say Megabouts, but the run that comes back is one.
+    def _megabouts_anyway(argv) -> int:
+        extra = ["--method", "megabouts_trajectory"]
+        if runtime.source_repo is not None:
+            extra += ["--megabouts-repo", runtime.source_repo]
+        return real_main([*argv, *extra])
+
+    monkeypatch.setattr(materializer.bout_writer, "main", _megabouts_anyway)
+    with pytest.raises(RuntimeError, match="cannot become the selected run"):
+        materializer.materialize_swim_bouts(
+            zarr_path, scratch_root=tmp_path / "scratch", run_name="megabouts_canary",
+            writer_arguments=["--track-kinematics-run", "tk_1"], copy_backend="python", apply=True,
+        )
+    assert "analysis/swim_bout_runs" not in zarr.open_group(str(zarr_path), mode="r")
+
+
+def test_workflow_materializer_refuses_megabouts_arrays_in_a_run_of_another_method(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch)
+    real_main = mod.main
+
+    def _relabelling_main(argv) -> int:
+        code = real_main(argv)
+        output = Path(argv[argv.index("--output-zarr-path") + 1])
+        run = zarr.open_group(str(output), mode="a")["analysis/swim_bout_runs/megabouts_canary"]
+        run.attrs.update({"method": "peak_event", "detection_method": "peak_event"})
+        return code
+
+    monkeypatch.setattr(materializer.bout_writer, "main", _relabelling_main)
+    with pytest.raises(RuntimeError, match="carries Megabouts arrays or attributes"):
+        _materialize(zarr_path, tmp_path / "scratch", runtime, RECIPE.recipe_id, promote=False)
+    assert "analysis/swim_bout_runs" not in zarr.open_group(str(zarr_path), mode="r")
+
+
 def test_workflow_materializer_refuses_a_megabouts_run_whose_recipe_is_not_the_registered_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -433,12 +552,28 @@ def test_stored_megabouts_run_validator_names_each_defect(
     assert megabouts_mod.megabouts_stored_run_errors(run) == []
     sound = json.loads(json.dumps(dict(run.attrs)))
 
+    axis = np.arange(6 * FPS)
+
+    def _errors() -> str:
+        return " | ".join(megabouts_mod.megabouts_stored_run_errors(run, frame_axis=axis))
+
     def _errors_with(**changes: object) -> str:
         run.attrs.update(changes)
         try:
-            return " | ".join(megabouts_mod.megabouts_stored_run_errors(run))
+            return _errors()
         finally:
             run.attrs.update({name: sound[name] for name in changes})
+
+    def _errors_with_array(path: str, values: np.ndarray) -> str:
+        array = run[path]
+        original = array[:]
+        array[:] = values.astype(original.dtype)
+        try:
+            return _errors()
+        finally:
+            array[:] = original
+
+    assert _errors() == ""
 
     identity = sound["bout_segmentation_recipe"]
     assert "does not name a registered Megabouts" in _errors_with(
@@ -459,6 +594,31 @@ def test_stored_megabouts_run_validator_names_each_defect(
         parameters={**sound["parameters"], "bout_segmentation_recipe_id": lowered["recipe_id"]}
     )
     assert "megabouts_execution" in _errors_with(megabouts_execution={})
+    execution = sound["megabouts_execution"]
+    assert "names Megabouts '0.3.0'" in _errors_with(
+        megabouts_execution={**execution, "megabouts_package_version": "0.3.0"}
+    )
+    assert "source digest is not the one recipe" in _errors_with(
+        megabouts_execution={**execution, "megabouts_source_sha256": "0" * 64}
+    )
+    assert "parameters.megabouts_heading_source disagrees" in _errors_with(
+        megabouts_trajectory_source={
+            **sound["megabouts_trajectory_source"], "heading_source": "smoothed_heading_radians"
+        }
+    )
+    summary = sound["megabouts_segmentation_summary"]
+    # Another frame rate in the summary: the recorded windows are not that rate's.
+    assert "frame windows are not those recipe" in _errors_with(
+        megabouts_segmentation_summary={**summary, "fps": 30}
+    )
+    assert "no positive integer frame rate" in _errors_with(
+        megabouts_segmentation_summary={**summary, "fps": 0}
+    )
+    assert "frame windows are not those recipe" in _errors_with(
+        megabouts_segmentation_summary={
+            **summary, "resolved_frames": {**summary["resolved_frames"], "limit_na_frames": 99}
+        }
+    )
     assert "heading_source" in _errors_with(
         megabouts_trajectory_source={**sound["megabouts_trajectory_source"], "heading_source": "x"}
     )
@@ -468,19 +628,64 @@ def test_stored_megabouts_run_validator_names_each_defect(
     )
     assert megabouts_mod.megabouts_stored_run_errors(run) == []
 
-    # Arrays that no longer agree with the bout table.
-    onset = run["megabouts_segments/onset_frame"]
-    original = onset[:]
-    onset[:] = original + 5
-    assert "interval outside its Megabouts segment" in " | ".join(
-        megabouts_mod.megabouts_stored_run_errors(run)
+    # Arrays that no longer agree with the bout table, the signal or each other.
+    onset = run["megabouts_segments/onset_frame"][:]
+    offset = run["megabouts_segments/offset_frame"][:]
+    peak = run["megabouts_segments/peak_frame"][:]
+    activity = run["signals/megabouts_kinematic_activity"][:]
+    assert "interval outside its Megabouts segment" in _errors_with_array(
+        "megabouts_segments/onset_frame", onset + 5
     )
-    onset[:] = original
-    peak = run["megabouts_segments/peak_frame"]
-    original = peak[:]
-    peak[:] = run["megabouts_segments/offset_frame"][:] + 1
-    assert "peak lies outside its segment" in " | ".join(
-        megabouts_mod.megabouts_stored_run_errors(run)
+    # Widened outwards: still contains the table interval, but is no longer
+    # the segment whose first and last rows the table holds.
+    assert "not the first and last track row" in _errors_with_array(
+        "megabouts_segments/onset_frame", onset - 100
     )
-    peak[:] = original
-    assert megabouts_mod.megabouts_stored_run_errors(run) == []
+    assert "not the first and last track row" in _errors_with_array(
+        "megabouts_segments/offset_frame", offset + 100
+    )
+    assert "peak lies outside its segment" in _errors_with_array(
+        "megabouts_segments/peak_frame", offset + 1
+    )
+    assert "not the activity signal at its peak frame" in _errors_with_array(
+        "megabouts_segments/peak_frame", onset
+    )
+    assert "not the activity signal at its peak frame" in _errors_with_array(
+        "megabouts_segments/peak_kinematic_activity", np.full(3, 7.5)
+    )
+    assert "below the recipe's minimum peak prominence" in _errors_with_array(
+        "megabouts_segments/peak_kinematic_activity", np.full(3, 0.01)
+    )
+    for emptied in (np.zeros_like(activity), np.full_like(activity, np.nan)):
+        assert "no positive finite sample" in _errors_with_array(
+            "signals/megabouts_kinematic_activity", emptied
+        )
+    assert "one sample per track row" in " | ".join(
+        megabouts_mod.megabouts_stored_run_errors(run, frame_axis=axis[:-1])
+    )
+    assert _errors() == ""
+
+    # A run of another method must not carry them at all.
+    assert megabouts_mod.megabouts_arrays_without_method_errors(run) == []
+    run.attrs.update({"method": "peak_event", "detection_method": "peak_event"})
+    assert "method is 'peak_event'" in " | ".join(
+        megabouts_mod.megabouts_arrays_without_method_errors(run)
+    )
+    run.attrs.update({"method": sound["method"], "detection_method": sound["detection_method"]})
+
+
+def test_stored_run_validator_ties_the_untracked_flag_to_frames_without_a_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch, missing_rows=slice(235, 239))
+    _write(zarr_path, runtime)
+    run = zarr.open_group(str(zarr_path), mode="a")["analysis/swim_bout_runs/megabouts_bouts"]
+    axis = np.delete(np.arange(6 * FPS), np.arange(235, 239))
+    assert megabouts_mod.megabouts_stored_run_errors(run, frame_axis=axis) == []
+    flag = run["megabouts_segments/touches_untracked_input"]
+    assert flag[:].tolist() == [False, True, False]
+    flag[:] = np.zeros(3, dtype=bool)
+    assert "not flagged touches_untracked_input" in " | ".join(
+        megabouts_mod.megabouts_stored_run_errors(run, frame_axis=axis)
+    )

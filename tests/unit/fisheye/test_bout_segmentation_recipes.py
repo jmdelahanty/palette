@@ -99,6 +99,25 @@ def test_prominence_0p1_recipe_is_v1_with_one_value_changed_and_says_so() -> Non
     assert recipes.MEGABOUTS_TRAJECTORY_RECIPE_ID == base.recipe_id
 
 
+def test_megabouts_recipes_name_the_megabouts_they_mean() -> None:
+    for recipe in (
+        recipes.MEGABOUTS_TRAJECTORY_RECIPE_V1,
+        recipes.MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_V1,
+    ):
+        upstream = recipe.record()["upstream"]
+        assert upstream["package_version"] == "0.1.2" == recipe.megabouts_version
+        assert upstream["source_sha256"] == recipe.megabouts_source_sha256
+        assert upstream["source_files"] == list(recipes.MEGABOUTS_TRAJECTORY_SOURCE_FILES)
+        # Another Megabouts under the same values is another recipe.
+        assert dataclasses.replace(recipe, megabouts_version="0.3.0").digest != recipe.digest
+        assert dataclasses.replace(recipe, megabouts_source_sha256="0" * 64).digest != recipe.digest
+    for bad in ("", "0" * 63, "G" * 64, None):
+        with pytest.raises(ValueError, match="megabouts_source_sha256"):
+            dataclasses.replace(recipes.MEGABOUTS_TRAJECTORY_RECIPE_V1, megabouts_source_sha256=bad)
+    with pytest.raises(ValueError, match="megabouts_version"):
+        dataclasses.replace(recipes.MEGABOUTS_TRAJECTORY_RECIPE_V1, megabouts_version="")
+
+
 def test_identity_block_names_the_recipe_and_carries_its_whole_record() -> None:
     recipe = recipes.MEGABOUTS_TRAJECTORY_RECIPE_V1
     identity = recipes.bout_segmentation_recipe_identity(recipe)
@@ -170,22 +189,14 @@ def test_megabouts_recipe_resolves_whole_frames_as_megabouts_does() -> None:
             recipe.resolved_frames(bad)  # type: ignore[arg-type]
 
 
-def _megabouts_checkout() -> Path | None:
-    raw = os.environ.get("MEGABOUTS_REPO") or "~/gitrepos/megabouts"
-    path = Path(raw).expanduser()
-    return path if (path / "megabouts").is_dir() else None
-
-
 def test_megabouts_recipe_equals_the_package_defaults_when_megabouts_is_present() -> None:
-    checkout = _megabouts_checkout()
-    if checkout is not None and str(checkout) not in sys.path:
-        sys.path.insert(0, str(checkout))
-    if os.environ.get("PALETTE_REQUIRE_MEGABOUTS") == "1":
-        preprocessing = importlib.import_module("megabouts.config.preprocessing_config")
-        segmentation = importlib.import_module("megabouts.config.segmentation_config")
-    else:
+    # A declared dependency: missing Megabouts fails unless explicitly allowed.
+    if os.environ.get("PALETTE_ALLOW_MISSING_MEGABOUTS") == "1":
         preprocessing = pytest.importorskip("megabouts.config.preprocessing_config")
         segmentation = pytest.importorskip("megabouts.config.segmentation_config")
+    else:
+        preprocessing = importlib.import_module("megabouts.config.preprocessing_config")
+        segmentation = importlib.import_module("megabouts.config.segmentation_config")
     recipe = recipes.MEGABOUTS_TRAJECTORY_RECIPE_V1
     for fps in (30, 100, 700):
         default_pre = preprocessing.TrajPreprocessingConfig(fps=fps)
@@ -216,6 +227,6 @@ def test_megabouts_recipe_equals_the_package_defaults_when_megabouts_is_present(
 
 _PINNED = {
     "palette_speed_peak_event.v1": "9fea8f03d372293af2fca759c0c10c36d0bb7fae346e4344079bf70f22b814ef",
-    "megabouts_trajectory_segmentation.v1": "0c14f85bbd23a40426d17f2a8a5e7a85b1d4cef7e7e2e1aea998d0bc755b9853",
-    "megabouts_trajectory_prominence_0p1.v1": "6e1504c29c46fb34152ef44028a1aea649652db19972a21f9c9a945395176322",
+    "megabouts_trajectory_segmentation.v1": "7e6f6c3ae7e1b3459f97e06c96ffc7aa6f9b0afd71768330d5ad70d14325c19c",
+    "megabouts_trajectory_prominence_0p1.v1": "6814b4b7c5edf1ff13ebf8662dcdf076ea50978e648a056f74485c06912e07ad",
 }

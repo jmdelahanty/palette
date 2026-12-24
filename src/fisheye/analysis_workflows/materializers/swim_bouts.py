@@ -18,6 +18,7 @@ import zarr
 from ...analysis import detect_bouts_multi_level as bout_writer
 from ...analysis.megabouts_bout_segmentation import (
     MEGABOUTS_TRAJECTORY_METHOD,
+    megabouts_arrays_without_method_errors,
     megabouts_stored_run_errors,
 )
 from ...analysis.swim_bout_frame_axis import (
@@ -133,6 +134,8 @@ def build_swim_bout_materialization_plan(
     if type(promote) is not bool:
         raise TypeError("promote must be the exact boolean.")
     forwarded = tuple(str(value) for value in writer_arguments)
+    if promote and _requests_megabouts(forwarded):
+        raise ValueError(MEGABOUTS_PROMOTION_REFUSAL)
     forbidden = sorted(
         argument.split("=", 1)[0]
         for argument in forwarded
@@ -161,6 +164,32 @@ def build_swim_bout_materialization_plan(
     )
 
 
+def _is_megabouts_run(attrs: Mapping[str, Any]) -> bool:
+    return MEGABOUTS_TRAJECTORY_METHOD in (
+        attrs.get("method"),
+        attrs.get("detection_method"),
+    )
+
+
+def _requests_megabouts(writer_arguments: Sequence[str]) -> bool:
+    arguments = [str(value) for value in writer_arguments]
+    return any(
+        argument == f"--method={MEGABOUTS_TRAJECTORY_METHOD}"
+        or (
+            argument == "--method"
+            and arguments[index + 1 : index + 2] == [MEGABOUTS_TRAJECTORY_METHOD]
+        )
+        for index, argument in enumerate(arguments)
+    )
+
+
+MEGABOUTS_PROMOTION_REFUSAL = (
+    "A megabouts_trajectory swim-bout run cannot become the selected run: no "
+    "consumer declares the detection method it accepts, and such a run has no "
+    "speed-peak fields. Publish it with --selector-ineligible."
+)
+
+
 def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
     errors: list[str] = []
     group = open_zarr_root(path, mode="r")
@@ -178,14 +207,10 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
     if str(attrs.get("row_axis")) != "swim_bout_rows":
         errors.append("invalid row_axis")
     errors.extend(validate_swim_bout_array_manifest(group))
-    # A Megabouts run must name a registered recipe and store exactly its
-    # record; runs of the speed methods are validated as before.
-    megabouts_recipe_id = None
-    if MEGABOUTS_TRAJECTORY_METHOD in (attrs.get("method"), attrs.get("detection_method")):
-        errors.extend(megabouts_stored_run_errors(group))
-        identity = attrs.get("bout_segmentation_recipe")
-        if isinstance(identity, dict):
-            megabouts_recipe_id = identity.get("recipe_id")
+    # Megabouts arrays belong to Megabouts runs only; a speed run that
+    # carries none is validated exactly as before.
+    is_megabouts_run = _is_megabouts_run(attrs)
+    errors.extend(megabouts_arrays_without_method_errors(group))
     if not isinstance(attrs.get("parameters"), dict):
         errors.append("missing parameters")
     if not isinstance(attrs.get("source_refs"), dict):
@@ -253,6 +278,7 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
         errors.append("invalid frame_axis_contract schema")
 
     axis_count = None
+    axis = None
     if frame_count is not None and isinstance(contract, dict):
         try:
             source_root = open_zarr_root(source_zarr, mode="r")
@@ -269,6 +295,15 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
         except Exception as exc:
             errors.append(f"frame-axis validation failed: {type(exc).__name__}: {exc}")
 
+    megabouts_recipe_id = None
+    if is_megabouts_run:
+        # A Megabouts run must name a registered recipe, store exactly its
+        # record, come from the Megabouts that recipe names, and agree with
+        # the frame axis it was resolved against.
+        errors.extend(megabouts_stored_run_errors(group, frame_axis=axis))
+        identity = attrs.get("bout_segmentation_recipe")
+        if isinstance(identity, dict):
+            megabouts_recipe_id = identity.get("recipe_id")
     result = {
         "valid": not errors,
         "errors": errors,
@@ -477,6 +512,9 @@ def materialize_swim_bouts(
         )
         if not validation["valid"]:
             raise RuntimeError(f"Local swim-bout run is invalid: {validation}")
+        if plan.promote and "bout_segmentation_recipe_id" in validation:
+            # However the writer was asked, a Megabouts run is never promoted.
+            raise RuntimeError(MEGABOUTS_PROMOTION_REFUSAL)
         payload = {
             "source_access": "authoritative_zarr_read_only",
             "compute_output": "node_local_zarr",
