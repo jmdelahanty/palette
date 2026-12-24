@@ -482,6 +482,13 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   `seed_valid` is true. Assembly carries the validity of seed-derived source
   components into the assembled run (same section of the refined contract)
   and refuses a seed-derived source that carries none.
+- Retraining a promptable model from reviewed seeds goes through the export
+  with `--record-source-selection` and `--split-strategy by_recording`, then
+  `fisheye.training.subject_mask_training_zarr_to_coco`, which emits an
+  annotation only where the export marks the row valid and never lists an
+  unsupervised part as supervised (see "Per-source selection records" and
+  "COCO conversion for promptable (SAM 3) training" in
+  `docs/subject_mask_training_artifact_contract.md`).
 
 ### U-Net subject-mask inference attrs
 

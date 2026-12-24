@@ -1,9 +1,9 @@
 # Subject Mask Training Artifact Contract (Draft v1)
 <!-- contract-meta
-version: 2
+version: 3
 status: active
 implementation: implemented
-last_verified: 2026-09-30
+last_verified: 2026-12-23
 -->
 
 Purpose: define the merged training artifact for a generalized ROI-local
@@ -504,6 +504,93 @@ All split arrays must:
 - be pairwise disjoint
 - exactly cover all `N` rows across train/val/test
 
+`training_export.split` records how they were made. `strategy =
+"global_random"` (the default): rows are permuted with `seed` and cut by
+`train_ratio`/`val_ratio`/`test_ratio`. `strategy = "by_recording"` (export
+option `--split-strategy by_recording` with `--test-recording NAME` and
+`--val-recording NAME`, added 2026-12-23): every row of a source goes to the
+split named for its recording, and every other recording to train; the ratios
+and seed are not used and `split_seed` is not written. The record holds
+`recording_rule` (`recording_dir_of_zarr_folder_v1`: a store's recording is
+the folder holding its `zarr` folder, `<recording>/zarr/<store>.zarr`, the
+rule promptable-model registration uses for held-out recordings; other
+layouts are refused), `train_recordings`, `val_recordings`,
+`test_recordings`, and per source `source_recordings` and `source_splits`.
+The export refuses a named recording that no source belongs to, a recording
+named for both test and val, and a split that leaves nothing in train.
+Cameras recorded as separate recordings are separate units: holding out a
+fish seen by four cameras means naming all four.
+
+## Per-source selection records
+
+With `--record-source-selection` (added 2026-12-23; design
+`docs/design/2026-12-23-sam3-retrain-export/README.md`) the export records
+what it read from each source so a model trained from it can be promoted:
+
+- `training_export.source_training_selection_digests`: one record per source,
+  in source order: `dataset_id`, `store_path`, and the
+  `palette.training_selection_sha256.v2` digest
+  (`fisheye.shared.training_selection_digest`) of every row of the source's
+  refined run with that source's split membership: `digest_schema_id`,
+  `tree_sha256`, `file_count`, `byte_count`, `coverage`.
+- `training_export_selection_receipt.json` inside the export
+  (`palette.training_export_selection_receipt.v2`, the same selections), with
+  `training_export.selection_receipt = {path, schema, sha256}`. Being inside
+  the export, the receipt is covered by the export's tree digest.
+- The digests are taken before the copy and again after it; a difference
+  refuses the export, which is left without completion markers or receipt.
+- It needs `refined_subject_masks_runs` sources with every available
+  component approved, an explicit `--subject-label-schema`, one source per
+  dataset, and source runs whose `source_crop_row_ids` are `0..N-1` with
+  frame indices equal to the crop run's (the export pairs mask row `i` with
+  crop row `i`).
+- The command's summary carries `export_tree_digest`
+  (`palette.tree_sha256.path_size_content.v1` of the finished export): the
+  digest a registration records for the merged input and the COCO
+  conversion takes as its expected input digest.
+
+Promptable-model registration (`fisheye.registry.promptable_mask_models`)
+checks these records against the receipt and the export's rows, recomputes
+each source's selection on the store, and blocks promotion when a source
+changed since export.
+
+Without these options the export is unchanged, byte for byte apart from
+timestamps and run provenance
+(`tests/unit/fisheye/test_export_subject_mask_training_zarr_golden.py`).
+
+## COCO conversion for promptable (SAM 3) training
+
+`scripts/py -m fisheye.training.subject_mask_training_zarr_to_coco EXPORT OUT
+--expected-tree-sha256 HEX` converts one `subject_v1_lr` export into
+`OUT/coco/<split>/_annotations.coco.json` plus PNG crops (`row_<export
+row>.png`, pixel for pixel), and `OUT/conversion_manifest.json`
+(`palette.subject_mask_coco_conversion.v1`). It refuses an existing `OUT`, an
+input not written by this export, a union-schema export, and a digest
+mismatch. Rules (version 1):
+
+- categories are the prompts of `sam3_text_prompts_v1`: 1 `fish`
+  (`subject_body`), 2 `eye` (`eye_left` and `eye_right`), 3 `swim bladder`;
+- a category is supervised for an image only where every label of it is
+  `target_valid_channels` true (eye needs both eyes); the image lists them in
+  `labelled_category_ids` (what a partial-label loader queries), with
+  `supervised_labels` and `supervised_empty_labels`;
+- one annotation per supervised non-empty (row, label): the export's mask
+  exactly, as uncompressed COCO RLE, `palette_label` naming the label;
+- a supervised empty label is "supervised, no instance" (listed, not
+  annotated); a row with no supervised category is not written;
+- each image carries `export_row`, `source_dataset_id`, `source_recording`
+  (by-recording exports), `source_zarr_path`, `source_run`,
+  `source_crop_run`, `source_roi_idx`, `source_frame_idx`,
+  `source_refined_row_ids`, `source_detect_row_index`;
+- no repetition or sampling.
+
+The manifest carries the input path and tree digest, the export's split
+record, per-source selection digests and receipt reference, the rules above,
+per-split image/annotation counts, per-label counts (`rows`,
+`target_valid`, `supervised`, `annotated`, `supervised_empty`,
+`valid_but_category_unsupervised`), the producing commit, and the tree digest
+of `OUT/coco`. `verify_subject_mask_coco_conversion(OUT)` re-hashes it.
+
 ## Source Projection Rules
 
 ### 1. Identity projection from subject-mask stage families
@@ -678,6 +765,7 @@ Implemented:
 
 - `scripts/py -m fisheye.utils.validate_subject_mask_training_zarr <merged>.zarr`
 - `scripts/py -m fisheye.utils.export_subject_mask_training_zarr <source>.zarr <merged>.zarr`
+- `scripts/py -m fisheye.training.subject_mask_training_zarr_to_coco <merged>.zarr <out> --expected-tree-sha256 <hex>`
 - `scripts/py -m fisheye.utils.prepare_subject_mask_training_from_registry --registry <registry.sqlite> --out-manifest <manifest.json>`
 - `scripts/py -m fisheye.utils.run_subject_mask_training_pipeline --manifest <manifest.json> --config <config.yaml> --export-merged --train`
 - `scripts/py -m fisheye.segmentation.train_unet_subject_masks <config.yaml> --manifest <manifest.json> --registry <registry.sqlite>`
