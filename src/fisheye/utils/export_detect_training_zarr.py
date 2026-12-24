@@ -54,6 +54,16 @@ from fisheye.shared.training_export_source_digest import (
     run_reference_for_arrays,
     strings_as_bytes,
 )
+from fisheye.shared.training_zarr_helpers import (
+    RECORDING_RULE,
+    SPLIT_NAMES,
+    SPLIT_STRATEGY_BY_RECORDING,
+    SPLIT_STRATEGY_CHOICES,
+    SPLIT_STRATEGY_GLOBAL_RANDOM,
+    check_split_by_recording,
+    split_by_recording,
+    split_recording_row_counts,
+)
 from fisheye.shared.zarr_metadata import get_downsample_array_name, get_downsample_array_path
 from fisheye.shared.zarr.training_image_storage import (
     direct_resize_preserves_aspect,
@@ -108,6 +118,12 @@ SOURCE_INDEX_MAPPING_VERSION = 3
 # image's aspect ratio: a plain resize, so stored and source boxes are equal.
 UNDECLARED_SAME_ASPECT_TRANSFORM_KIND = "undeclared_same_aspect"
 MERGED_EXPORT_WRITER = "Merged detect export"
+# A split by recording (``--split-strategy by_recording``) records, beside what
+# the shared rule records, the frames each recording gives its split.
+SPLIT_RECORDING_FRAME_COUNTS_KEY = "recording_frame_counts"
+# The detection trainer validates on val and never reads test, so a split by
+# recording must name a val recording.
+SPLIT_BY_RECORDING_REQUIRED_SPLIT = "val"
 
 
 @dataclass(frozen=True)
@@ -184,6 +200,8 @@ class MergeResult:
     downsample_formats: List[str]
     training_input_format: str
     total_instances: int = 0
+    # ``training_export.split`` of a split by recording; None for the default split.
+    split_record: Optional[Dict[str, Any]] = None
 
 
 _utc_now = utc_now
@@ -475,6 +493,43 @@ def _compute_split_indices(
     val_idx = order[train_count : train_count + val_count]
     test_idx = order[train_count + val_count : train_count + val_count + test_count]
     return train_idx, val_idx, test_idx
+
+
+def _split_merge_sources_by_recording(
+    source_specs: Sequence["MergeSourceSpec"],
+    *,
+    val_recordings: Sequence[str],
+    test_recordings: Sequence[str],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
+    """The split by recording of the merged frame axis, and its record.
+
+    The rule is the shared one (``split_by_recording``): every frame of a
+    source, reviewed negatives included, goes to the split its recording was
+    named for, and to train otherwise. Ratios and a seed play no part. The
+    record adds the frames each recording gives its split.
+    """
+
+    frame_counts = [int(spec.sample_count) for spec in source_specs]
+    train_idx, val_idx, test_idx, record, _names = split_by_recording(
+        [(spec.source_zarr, count) for spec, count in zip(source_specs, frame_counts)],
+        test_recordings=test_recordings,
+        val_recordings=val_recordings,
+        required=SPLIT_BY_RECORDING_REQUIRED_SPLIT,
+    )
+    recording_frame_counts = split_recording_row_counts(
+        record["source_recordings"], record["source_splits"], frame_counts
+    )
+    empty = [
+        name
+        for name in SPLIT_NAMES
+        if record[f"{name}_recordings"] and sum(recording_frame_counts[name].values()) == 0
+    ]
+    if empty:
+        raise ValueError(
+            f"split by recording leaves {empty} with no frames: the recordings named for it "
+            "have no supervised frame."
+        )
+    return train_idx, val_idx, test_idx, {**record, SPLIT_RECORDING_FRAME_COUNTS_KEY: recording_frame_counts}
 
 
 def _normalize_input_format(value: Optional[str]) -> Optional[str]:
@@ -1087,6 +1142,28 @@ def validate_merged_training_zarr(
             if require_nonnegative and opt_i64.size > 0 and int(opt_i64.min()) < 0:
                 errors.append(f"{opt_path} contains negative indices.")
 
+    # A split by recording: the record, the stored indices and the source index must agree.
+    split_record = training_export.get("split")
+    recorded_strategy = split_record.get("strategy") if isinstance(split_record, dict) else None
+    stored_strategy = root["splits"].attrs.get("strategy")
+    if SPLIT_STRATEGY_BY_RECORDING in (recorded_strategy, stored_strategy):
+        if recorded_strategy != stored_strategy:
+            errors.append(
+                f"split strategy disagrees: training_export.split records {recorded_strategy!r}, "
+                f"splits attrs record {stored_strategy!r}."
+            )
+        elif not errors:
+            errors.extend(
+                check_split_by_recording(
+                    split_record,
+                    source_paths=[str(value) for value in np.asarray(root[src_zarr_path_path][:]).tolist()],
+                    row_source_index=np.asarray(root[src_dataset_idx_path][:]),
+                    split_indices={"train": train_idx, "val": val_idx, "test": test_idx},
+                    row_counts_key=SPLIT_RECORDING_FRAME_COUNTS_KEY,
+                    required=SPLIT_BY_RECORDING_REQUIRED_SPLIT,
+                )
+            )
+
     errors.extend(_validate_source_image_transforms(root, raw, training_export))
 
     if errors:
@@ -1106,6 +1183,12 @@ def validate_merged_training_zarr(
             "test": int(test_idx.shape[0]),
         },
         "source_count": int(np.asarray(root[src_dataset_id_path][:]).shape[0]),
+        # Present only for a split by recording, whose extra checks then ran.
+        **(
+            {"split_strategy": SPLIT_STRATEGY_BY_RECORDING}
+            if recorded_strategy == SPLIT_STRATEGY_BY_RECORDING
+            else {}
+        ),
     }
 
 
@@ -2273,7 +2356,25 @@ def _export_merged(
     copy_batch_size: int,
     invocation: Dict[str, Any],
     required_pixel_contract_name: Optional[str] = None,
+    split_strategy: str = SPLIT_STRATEGY_GLOBAL_RANDOM,
+    val_recordings: Sequence[str] = (),
+    test_recordings: Sequence[str] = (),
 ) -> MergeResult:
+    """Write one merged detection training Zarr.
+
+    ``split_strategy="by_recording"`` with ``val_recordings`` and
+    ``test_recordings`` (added 2026-12-24): every frame of a recording goes to
+    the split named for it, every other recording to train; ``train_ratio``,
+    ``val_ratio``, ``test_ratio`` and ``seed`` are not used. Without it the
+    export is what it was.
+    """
+
+    if split_strategy not in SPLIT_STRATEGY_CHOICES:
+        raise ValueError(
+            f"Unsupported split_strategy {split_strategy!r}; expected one of {SPLIT_STRATEGY_CHOICES}."
+        )
+    if split_strategy != SPLIT_STRATEGY_BY_RECORDING and (val_recordings or test_recordings):
+        raise ValueError("val_recordings and test_recordings need split_strategy='by_recording'.")
     train_input_format = str(manifest.input_format).strip().lower()
     if train_input_format not in {"gray", "rgb"}:
         raise ValueError(f"Unsupported manifest.input_format '{manifest.input_format}'. Expected gray or rgb.")
@@ -2288,6 +2389,12 @@ def _export_merged(
     )
     total_samples = int(sum(spec.sample_count for spec in source_specs))
     total_instances = int(sum(spec.instance_count for spec in source_specs))
+    # A split by recording is settled, or refused, before the destination is touched.
+    recording_split: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]] = None
+    if split_strategy == SPLIT_STRATEGY_BY_RECORDING:
+        recording_split = _split_merge_sources_by_recording(
+            source_specs, val_recordings=val_recordings, test_recordings=test_recordings
+        )
 
     _ensure_writable_destination(out_zarr, overwrite=overwrite)
     out_root = zarr.open_group(str(out_zarr), mode="w")
@@ -2724,13 +2831,17 @@ def _export_merged(
         },
     )
 
-    train_idx, val_idx, test_idx = _compute_split_indices(
-        total_samples,
-        train_ratio=train_ratio,
-        val_ratio=val_ratio,
-        test_ratio=test_ratio,
-        seed=seed,
-    )
+    split_record: Optional[Dict[str, Any]] = None
+    if recording_split is not None:
+        train_idx, val_idx, test_idx, split_record = recording_split
+    else:
+        train_idx, val_idx, test_idx = _compute_split_indices(
+            total_samples,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+        )
 
     split_group.require_array(
         "train_indices",
@@ -2949,6 +3060,9 @@ def _export_merged(
             source_digest_records, export_tool=SOURCE_DIGEST_EXPORT_TOOL
         ),
     }
+    # A split by recording replaces the ratio-and-seed record; nothing else changes.
+    if split_record is not None:
+        training_export["split"] = split_record
     out_root.attrs.update(
         {
             "zarr_purpose": "training",
@@ -2966,6 +3080,13 @@ def _export_merged(
 
     split_group.attrs.update(
         {
+            "split_mode": "fixed_indices",
+            "strategy": SPLIT_STRATEGY_BY_RECORDING,
+            "recording_rule": RECORDING_RULE,
+            "created_at_utc": _utc_now(),
+        }
+        if split_record is not None
+        else {
             "split_mode": "fixed_indices",
             "train_ratio": float(train_ratio),
             "val_ratio": float(val_ratio),
@@ -3003,6 +3124,7 @@ def _export_merged(
         source_specs=source_specs,
         downsample_formats=downsample_formats,
         training_input_format=train_input_format,
+        split_record=split_record,
     )
 
 
@@ -3181,7 +3303,9 @@ def _build_merged_manifest_payload(
         "sample_axis": "frame",
         "zero_instance_frame_semantics": "explicit_reviewed_negative",
         "interpolation_policy": "forbidden_for_merged_training_export",
-        "split": {
+        "split": merge_result.split_record
+        if merge_result.split_record is not None
+        else {
             "train_ratio": float(train_ratio),
             "val_ratio": float(val_ratio),
             "test_ratio": float(test_ratio) if test_ratio > 0.0 else None,
@@ -3214,10 +3338,17 @@ def _write_merged_config(
     dataset_name: str,
     source_type: str,
     input_format: str,
-    train_ratio: float,
-    val_ratio: float,
+    train_ratio: Optional[float],
+    val_ratio: Optional[float],
     random_seed: int,
 ) -> List[Path]:
+    """Write the training config for a merged export.
+
+    ``train_ratio`` and ``val_ratio`` are None for a split by recording: the
+    dataset entry then carries no ``split`` ratios, because none made the
+    split. The trainer reads the export's stored ``splits`` either way.
+    """
+
     cfg: Dict[str, Any] = {}
     if source_config_path and source_config_path.exists():
         loaded = yaml.safe_load(source_config_path.read_text(encoding="utf-8"))
@@ -3229,10 +3360,11 @@ def _write_merged_config(
             "zarr_path": str(merged_zarr),
             "source_type": source_type,
             "input_format": input_format,
-            "split": {
-                "train": float(train_ratio),
-                "val": float(val_ratio),
-            },
+            **(
+                {"split": {"train": float(train_ratio), "val": float(val_ratio)}}
+                if train_ratio is not None and val_ratio is not None
+                else {}
+            ),
         }
     }
     cfg["random_seed"] = int(random_seed)
@@ -3298,7 +3430,9 @@ def _write_merge_summary(
             "val": int(merge_result.val_indices.shape[0]),
             "test": int(merge_result.test_indices.shape[0]),
         },
-        "split": {
+        "split": merge_result.split_record
+        if merge_result.split_record is not None
+        else {
             "train_ratio": float(train_ratio),
             "val_ratio": float(val_ratio),
             "test_ratio": float(test_ratio) if test_ratio > 0.0 else None,
@@ -3363,6 +3497,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=42,
         help="Random seed for merged split generation.",
     )
+    # The three options below default to argparse.SUPPRESS: an invocation that
+    # does not use them records the same arguments as before they existed.
+    parser.add_argument(
+        "--split-strategy",
+        choices=list(SPLIT_STRATEGY_CHOICES),
+        default=argparse.SUPPRESS,
+        help="global_random (default): frames split at random by --split and --seed, so frames of one "
+        "recording land on both sides. by_recording: every frame of a recording goes to the split named "
+        "for it with --val-recording/--test-recording, every other recording to train; --split is refused "
+        "and --seed plays no part in the split (it is still written to the training config).",
+    )
+    parser.add_argument(
+        "--val-recording",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="With --split-strategy by_recording: a recording put whole in val (repeatable; at least one). "
+        "A source's recording is the folder holding its zarr folder: <recording>/zarr/<store>.zarr.",
+    )
+    parser.add_argument(
+        "--test-recording",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="With --split-strategy by_recording: a recording held out whole in test (repeatable; optional).",
+    )
     parser.add_argument(
         "--copy-batch-size",
         type=int,
@@ -3392,6 +3550,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Skip merged-zarr post-export validation checks.",
     )
     args = parser.parse_args(argv)
+    split_strategy = getattr(args, "split_strategy", SPLIT_STRATEGY_GLOBAL_RANDOM)
+    val_recordings = list(getattr(args, "val_recording", []))
+    test_recordings = list(getattr(args, "test_recording", []))
+    by_recording = split_strategy == SPLIT_STRATEGY_BY_RECORDING
+    if not by_recording and (val_recordings or test_recordings):
+        parser.error("--val-recording and --test-recording need --split-strategy by_recording")
+    if by_recording:
+        if not args.merge:
+            parser.error("--split-strategy by_recording needs --merge")
+        # --split keeps its default so that other invocations record what they
+        # did before; a second parse tells whether it was given here.
+        parser.set_defaults(split=None)
+        if parser.parse_args(argv).split is not None:
+            parser.error("--split-strategy by_recording does not use --split: no ratio makes the split")
+        args.split = None
 
     manifest_payload = json.loads(args.manifest.read_text(encoding="utf-8"))
     manifest = TrainingManifest.model_validate(manifest_payload)
@@ -3411,23 +3584,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if args.merge:
-        train_ratio, val_ratio, test_ratio = _parse_split_spec(args.split)
+        if by_recording:
+            # Not used: the recordings named decide the split.
+            train_ratio = val_ratio = test_ratio = 0.0
+        else:
+            train_ratio, val_ratio, test_ratio = _parse_split_spec(args.split)
         merged_zarr = args.out_zarr or (out_dir / "zarr" / f"{set_id}_merged.zarr")
         merged_dataset_name = _ensure_suffix(str(manifest.set_name or "merged"), "_merged")
         merged_dataset_id_base = str(manifest.set_id).strip() if manifest.set_id else merged_zarr.stem
         merged_dataset_id_base = _normalize_manifest_stem(merged_dataset_id_base)
         merged_dataset_id = _ensure_suffix(merged_dataset_id_base, "_merged")
-        if train_ratio + val_ratio <= 0.0:
-            raise ValueError(
-                f"Invalid --split '{args.split}': train+val must be > 0 for training config generation."
-            )
-        config_train_ratio = train_ratio / (train_ratio + val_ratio)
-        config_val_ratio = val_ratio / (train_ratio + val_ratio)
+        config_train_ratio: Optional[float] = None
+        config_val_ratio: Optional[float] = None
+        if not by_recording:
+            if train_ratio + val_ratio <= 0.0:
+                raise ValueError(
+                    f"Invalid --split '{args.split}': train+val must be > 0 for training config generation."
+                )
+            config_train_ratio = train_ratio / (train_ratio + val_ratio)
+            config_val_ratio = val_ratio / (train_ratio + val_ratio)
 
         print(f"Manifest: {args.manifest}")
         print(f"Merged output: {merged_zarr}")
         print(f"Datasets: {len(manifest.datasets)}")
-        print(f"Split: train={train_ratio:.3f} val={val_ratio:.3f} test={test_ratio:.3f} seed={args.seed}")
+        if by_recording:
+            print(f"Split: by recording ({RECORDING_RULE}) val={val_recordings} test={test_recordings}")
+        else:
+            print(f"Split: train={train_ratio:.3f} val={val_ratio:.3f} test={test_ratio:.3f} seed={args.seed}")
         print(f"Copy batch size: {int(args.copy_batch_size)}")
         print(f"Training input format: {manifest.input_format}")
         print(f"Also export RGB array: {bool(args.include_rgb)}")
@@ -3435,12 +3618,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"- {dataset.name}: {dataset.zarr_path}")
 
         if args.dry_run:
-            _discover_merge_sources(
+            dry_run_specs, _layout = _discover_merge_sources(
                 manifest,
                 need_gray=str(manifest.input_format).strip().lower() == "gray",
                 need_rgb=str(manifest.input_format).strip().lower() == "rgb" or bool(args.include_rgb),
                 required_pixel_contract_name=args.required_pixel_contract_name,
             )
+            if by_recording:
+                dry_run_split = _split_merge_sources_by_recording(
+                    dry_run_specs, val_recordings=val_recordings, test_recordings=test_recordings
+                )[3]
+                print(f"Split by recording: {json.dumps(dry_run_split[SPLIT_RECORDING_FRAME_COUNTS_KEY])}")
             print("Dry run: validation passed, no files written.")
             return 0
 
@@ -3458,6 +3646,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             copy_batch_size=int(args.copy_batch_size),
             invocation=invocation,
             required_pixel_contract_name=args.required_pixel_contract_name,
+            split_strategy=split_strategy,
+            val_recordings=val_recordings,
+            test_recordings=test_recordings,
         )
 
         if not args.skip_validate:
