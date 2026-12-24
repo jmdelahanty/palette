@@ -32,8 +32,11 @@ export time and record the results in a receipt
 (``palette.training_export_selection_receipt.v2``, :func:`build_selection_receipt`):
 ``{"schema", "export_tool", "created_at_utc", "selections": [{"dataset_id",
 "store_path", "digest_schema_id", "tree_sha256", "file_count", "byte_count",
-"coverage"}]}``, ``coverage`` being the digest's own header. Nothing writes
-receipts yet.
+"coverage"}]}``, ``coverage`` being the digest's own header.
+``export_subject_mask_training_zarr`` with ``record_source_selection`` writes
+one at ``<export>/training_export_selection_receipt.json``
+(:data:`SELECTION_RECEIPT_FILENAME`) and the same selections in
+``training_export.source_training_selection_digests``.
 """
 
 from __future__ import annotations
@@ -216,6 +219,12 @@ def training_selection_digest(
 # the export receipt
 
 SELECTION_RECEIPT_SCHEMA = "palette.training_export_selection_receipt.v2"
+# Where ``export_subject_mask_training_zarr --record-source-selection`` writes
+# its receipt: a fixed file inside the export, so the export's tree digest
+# covers it and a reader finds it from the export alone.
+SELECTION_RECEIPT_FILENAME = "training_export_selection_receipt.json"
+# The ``training_export`` attribute holding the receipt's selections.
+EXPORT_SOURCE_DIGESTS_KEY = "source_training_selection_digests"
 _SELECTION_KEYS = ("dataset_id", "store_path", "digest_schema_id", "tree_sha256", "file_count",
                    "byte_count", "coverage")
 
@@ -273,6 +282,8 @@ def receipt_selection(receipt: Mapping[str, Any], dataset_id: str) -> Mapping[st
 
 
 __all__ = [
+    "EXPORT_SOURCE_DIGESTS_KEY",
+    "SELECTION_RECEIPT_FILENAME",
     "SELECTION_RECEIPT_SCHEMA",
     "build_selection_receipt",
     "receipt_selection",
