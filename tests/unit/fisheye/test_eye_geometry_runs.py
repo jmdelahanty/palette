@@ -42,6 +42,7 @@ from fisheye.shared.mask_geometry import (
 from fisheye.shared.mask_store import MaskStore, open_mask_store
 from fisheye.shared.roi_pixel_contract import ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME
 from fisheye.shared.subject_shape_coordinate_publication import project_subject_shape_ellipses
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from tests.unit.fisheye.eye_geometry_run_fixture import (
     FIXTURE_RAW_RUN,
     FIXTURE_REFINED_RUN,
@@ -321,6 +322,41 @@ def test_standalone_run_validates_and_matches_direct_calculation(tmp_path: Path)
     assert RUN_NAME not in {parent_attrs.get("latest"), parent_attrs.get("latest_complete")}
     # Nothing was written into the source archive.
     assert "analysis" not in source_root
+
+
+# A v1 run of ``_synthetic_rows(12)``, captured on origin/main 36004437a before
+# the v2 (pixel-edge) recipe was added: v1 output must never move.  The
+# scientific identity digest is taken without ``numerical_environment`` (the
+# installed library versions); the array digest covers every stored array's
+# path, dtype, shape and bytes.
+_V1_RUN_IDENTITY_WITHOUT_ENVIRONMENT_SHA256 = "f7d0e1d40ec27c181a40ab4135bf6547fbb28fcfa0e362cfc5c6638b1b633880"
+_V1_RUN_COMPONENT_ATTRS_SHA256 = "c14623848cbea8c5c0982965a536033a467a415538eef447987e4d03bcf16ffb"
+_V1_RUN_ARRAYS_SHA256 = "f75c23b4d3da54b5cbabd78f897a023099caa59b9efaae47e8adda6f2de4fd27"
+
+
+def _arrays_sha256(arrays: dict[str, np.ndarray]) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(arrays):
+        values = arrays[path]
+        digest.update(path.encode())
+        digest.update(values.dtype.str.encode())
+        digest.update(repr(values.shape).encode())
+        digest.update(values.tobytes())
+    return digest.hexdigest()
+
+
+def test_v1_run_identity_attrs_and_arrays_are_pinned(tmp_path: Path) -> None:
+    _source_root, output_root, _summary = _produce(tmp_path, _synthetic_rows(12))
+    run = output_root[eye_geometry_run_path(RUN_NAME)]
+    identity = dict(dict(run.attrs)["eye_geometry_scientific_identity"])
+    identity.pop("numerical_environment")
+    assert canonical_json_sha256(identity) == _V1_RUN_IDENTITY_WITHOUT_ENVIRONMENT_SHA256
+    assert "stored_point_convention" not in identity["recipe"]["record"]
+    component_attrs = {
+        component: dict(run[f"components/{component}"].attrs) for component in EYE_GEOMETRY_COMPONENT_ORDER
+    }
+    assert canonical_json_sha256(component_attrs) == _V1_RUN_COMPONENT_ATTRS_SHA256
+    assert _arrays_sha256(_arrays(output_root)) == _V1_RUN_ARRAYS_SHA256
 
 
 def test_standalone_run_cannot_validate_from_output_store_alone(tmp_path: Path) -> None:

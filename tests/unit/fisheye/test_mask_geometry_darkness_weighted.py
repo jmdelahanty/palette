@@ -27,6 +27,7 @@ from fisheye.shared.mask_geometry import (
     opencv_uint8_gaussian_kernel_size,
     registered_eye_geometry_recipe,
 )
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
 RECIPE_V1_SHA256 = "925523db534f6e025ccd0701ef3989c9c7cf1a1d0835a03d6a4db5ae7f1f8a7f"
 
@@ -105,6 +106,38 @@ def test_v1_record_values_and_digest_are_pinned() -> None:
     }
     assert recipe.digest == RECIPE_V1_SHA256
     assert registered_eye_geometry_recipe(DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID) is recipe
+
+
+def test_v1_record_names_the_raster_kernel_and_declares_no_point_convention() -> None:
+    """The v1 record keeps its exact key set and its raster-index wording."""
+
+    record = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.record()
+    assert list(record) == [
+        "schema_id",
+        "schema_version",
+        "recipe_id",
+        "kernel",
+        "pixel_input",
+        "blur",
+        "weighted_region",
+        "reference_level",
+        "weight",
+        "moments",
+        "out_of_frame_padding",
+        "validity",
+        "failure_policy",
+        "failure_reasons",
+        "uncalibrated_parameters",
+    ]
+    assert "stored_point_convention" not in record
+    assert record["kernel"] == "fisheye.shared.mask_geometry.measure_mask_ellipse_moments(weights=...)"
+    assert record["moments"] == {
+        "coordinates": "pixel_index_pixel_row_r_col_c_at_x_c_y_r_as_measure_mask_ellipse",
+        "accumulation_dtype": "float64",
+        "axes": "4_sqrt_covariance_eigenvalues_full_length_px",
+        "theta": "major_axis_degrees_0_to_180_y_down",
+    }
+    assert canonical_json_sha256(record) == RECIPE_V1_SHA256
 
 
 def test_opencv_kernel_size_rule_matches_opencv() -> None:
