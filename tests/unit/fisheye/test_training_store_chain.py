@@ -603,6 +603,38 @@ def test_an_acceptance_that_no_longer_matches_the_store_fails_the_review_gate(
     capsys.readouterr()
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "accept_detect_review sets the store's training_artifact_status through a handle "
+        "opened without consolidated metadata; zarr then rewrites the root zarr.json "
+        "without its consolidated metadata, and bind_training_crop_materialization, which "
+        "reads the crop run through consolidated metadata, refuses the store. The first "
+        "acceptance comes before the crops and is not affected; an acceptance on a store "
+        "that already has crops is. Reported with PR #674; not fixed there."
+    ),
+)
+def test_accepting_on_a_store_that_has_crops_leaves_the_crop_run_readable(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from fisheye.shared.zarr.training_crop_materialization import bind_training_crop_materialization
+
+    store, _ = _store_with_detector_run(tmp_path, monkeypatch)
+    _seed_review(store)
+    _review_and_accept(store, monkeypatch)
+    _add_crops(store, tmp_path)
+    binding = bind_training_crop_materialization(store, run_id=CROP_RUN).binding
+    assert json.loads((store / "zarr.json").read_text())["consolidated_metadata"]
+
+    # The review is accepted again, as it is after a reopened review.
+    _review_and_accept(store, monkeypatch)
+    capsys.readouterr()
+
+    # The crop run was not touched, so whatever binds it still can.
+    assert json.loads((store / "zarr.json").read_text()).get("consolidated_metadata")
+    assert bind_training_crop_materialization(store, run_id=CROP_RUN).binding == binding
+
+
 def test_the_base_check_passes_on_a_published_base_and_follows_the_sealed_frame_list(
     tmp_path: Path, monkeypatch
 ) -> None:
