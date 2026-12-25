@@ -1002,6 +1002,20 @@ names a mask seed (directly as `source_method`, or in any nested
 by the export. The owner of these rules is
 `fisheye.shared.subject_mask_seed_validity`.
 
+Rows without named crop pixels. On top of what was written, a row that the
+run's crop run (`crop_runs/<source_crop_run>`) excludes for unnamed pixels
+(`crop_consumer.crop_run_rows_excluded_for_unnamed_pixels`: a row not named
+in a crop run that names at least one row) is never supervised, on any
+component, whatever was drawn, applied or marked on it later. This holds for
+runs without `seed_valid` too: such a run then exports every row but those.
+A crop run with no named row excludes nothing, so runs on older crop runs
+export exactly as before. `refined_run_row_validity_terms` reports what was
+written and does not apply this; `refined_run_row_validity` and the export
+do. A run made from a `promptable_subject_mask_seed_v4` seed whose crop run
+cannot be resolved (no `source_crop_run`, or the crop run is absent) is
+refused. Design: `docs/design/2026-12-24-seed-crop-compression/README.md`,
+"Row validity excludes rows without named crop pixels".
+
 Assembly (`fisheye.refinement.assemble_refined_subject_masks`) carries the
 validity of every source component that came from a seed: the assembled
 run's `seed_valid[:, c]` is the source's export validity for that component
@@ -1033,7 +1047,9 @@ editable run may also carry:
   pixel, and every writer that rewrites a row without flags clears the cell.
 - For a run that carries seed validity the supervision rule is
   `seed_valid | edit_applied | marked_absent`. For a run without seed
-  validity (unrestricted) a mark changes nothing about validity.
+  validity (unrestricted) a mark changes nothing about validity. A mark on a
+  row whose crop pixels are not named does not make it supervised (see
+  "`seed_valid` semantics").
 - The export refuses a run holding a marked cell whose mask has pixels,
   seeded or not.
 - Assembly carries the marks of components copied from an editable run as

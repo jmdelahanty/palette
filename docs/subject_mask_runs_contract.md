@@ -581,6 +581,13 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   `seed_valid` is true. Assembly carries the validity of seed-derived source
   components into the assembled run (same section of the refined contract)
   and refuses a seed-derived source that carries none.
+- A row that the run's crop run excludes for unnamed pixels
+  (`crop_consumer.crop_run_rows_excluded_for_unnamed_pixels`) is never
+  supervised, for a seed run, an editable run and a run that is not from a
+  seed alike; a crop run with no named row excludes nothing. A
+  `promptable_subject_mask_seed_v4` run whose `source_crop_run` cannot be
+  resolved is refused by `training_row_validity`. See "`seed_valid`
+  semantics" in `docs/refined_subject_masks_runs_contract.md`.
 - Retraining a promptable model from reviewed seeds goes through the export
   with `--record-source-selection` and `--split-strategy by_recording`, then
   `fisheye.training.subject_mask_training_zarr_to_coco`, which emits an

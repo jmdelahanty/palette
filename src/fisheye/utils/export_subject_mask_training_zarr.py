@@ -21,8 +21,7 @@ from fisheye.shared.subject_mask_chunks import refined_subject_mask_storage_chun
 from fisheye.shared.subject_mask_seed_validity import (
     SeedValidityError,
     refuse_marked_nonempty_masks,
-    training_row_validity,
-    validity_export_rule,
+    training_row_validity_detail,
 )
 
 # A source that is itself a merged training export supervises only where its
@@ -334,6 +333,8 @@ class SubjectResolvedSource:
     row_valid_rule: Optional[str] = None
     # Rows and source channels a person marked absent (checked empty); None without any mark.
     marked_absent: Optional[np.ndarray] = None
+    # The crop run's rows excluded for unnamed pixels (rule, crop run, count, reasons); None without any.
+    unnamed_crop_rows: Optional[Dict[str, Any]] = None
 
 
 def _resolve_source_spec(
@@ -384,13 +385,14 @@ def _resolve_source_spec(
         )
     projection_mode = _projection_mode(source_schema_id, target_schema_id)
     try:
-        row_valid = training_row_validity(
+        row_validity = training_row_validity_detail(
             subject_group,
             stage_group=stage_group,
             mask_labels=source_labels,
             rows=int(mask_store.n_rows),
             label=f"{source_path.name}: {stage_group}/{subject_run}",
         )
+        row_valid = row_validity.valid
         # A marked cell with pixels is neither a part nor an absent: refused, seeded or not.
         marked_absent = refuse_marked_nonempty_masks(
             subject_group, stage_group=stage_group, mask_labels=source_labels, rows=int(mask_store.n_rows),
@@ -399,7 +401,7 @@ def _resolve_source_spec(
         )
     except SeedValidityError as exc:
         raise ValueError(str(exc)) from exc
-    seed_rule = validity_export_rule(marked_absent)
+    seed_rule = row_validity.export_rule(marked_absent)  # the same string unless crop rows are excluded
     row_valid_rule = seed_rule if row_valid is not None else None
     if "target_valid_channels" in subject_group:
         # A merged training export used as a source (review finding N2): its rows
@@ -472,6 +474,7 @@ def _resolve_source_spec(
         row_valid=row_valid,
         row_valid_rule=row_valid_rule,
         marked_absent=marked_absent,
+        unnamed_crop_rows=row_validity.exclusion.record() or None,
     )
 
 
@@ -1491,6 +1494,9 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 for channel, label in enumerate(source.source_mask_labels)
                 if bool(source.available_channels[channel])
             }} if source.marked_absent is not None else {}),
+            # Only for a source whose crop run excludes rows, so other exports are unchanged.
+            **({"rows_excluded_for_unnamed_crop_pixels": source.unnamed_crop_rows}
+               if source.unnamed_crop_rows else {}),
         }
         for index, source in enumerate(resolved_sources)
         if source.row_valid is not None
