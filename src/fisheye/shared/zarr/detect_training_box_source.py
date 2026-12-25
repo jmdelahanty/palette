@@ -67,10 +67,23 @@ which:
   between the approval and the crop step.
 
 A run accepted after a review session with no binding is refused: its
-approval does not say which boxes it is of. The digest covers the instance
-frame indices and box coordinates only; a frame reviewed as negative is
-covered by the receipt's frame-decision digest. No binding is signed: a box
-changed together with a recomputed binding is not detected.
+approval does not say which boxes it is of. The refusal says what to do,
+from what the store holds. If crop runs were cut from the run, the binding
+is added from one of them (``bind_detect_review_boxes_from_crop_run``), which
+changes neither the approval nor the crops; accepting the run again would
+write a new review status, and the crop runs cut from the present one would
+no longer bind to it. If the store holds no crop run cut from the run, it is
+accepted again.
+
+A run whose review status says its approval was made with a binding
+(``box_binding_schema_version``, written by ``accept_detect_review`` since
+bindings exist) and which carries none is refused whatever its basis: the
+binding was removed (``read_box_binding_for_status``).
+
+The digest covers the instance frame indices and box coordinates only; a
+frame reviewed as negative is covered by the receipt's frame-decision
+digest. No binding is signed: a box changed together with a recomputed
+binding is not detected.
 
 Decision: maintainer, 2026-12-24 ("record a fingerprint of the boxes at
 approval, backfill existing sets only where the crop version proves the
@@ -106,7 +119,7 @@ from fisheye.shared.detect_review_basis import (
 from fisheye.shared.detect_review_box_binding import (
     BOUND_BY_ACCEPTANCE,
     check_box_binding,
-    read_box_binding,
+    read_box_binding_for_status,
 )
 from fisheye.shared.refined_detect_curation import has_curated_refined_detect_surface
 from fisheye.shared.zarr.detection_frame_supervision import (
@@ -334,6 +347,55 @@ def _candidate_frame_plan(
     )
 
 
+def _crop_runs_cut_from(root: Any, name: str) -> list[str] | None:
+    """The store's crop runs that name this box run as their source.
+
+    ``None`` when the store's crop runs cannot be listed. Read from each crop
+    run's ``source_refined_detect_run``, the attribute the crop-run backfill
+    itself requires; whether one of them proves the boxes is that tool's to say.
+    """
+
+    try:
+        parent = root.get("crop_runs")
+        if parent is None:
+            return []
+        return sorted(
+            str(key)
+            for key in parent.group_keys()
+            if parent[key].attrs.get("source_refined_detect_run") == name
+        )
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        return None
+
+
+def _no_binding_advice(root: Any, name: str) -> str:
+    """What to do about a session-reviewed run without a box binding."""
+
+    backfill = "fisheye.utils.bind_detect_review_boxes_from_crop_run"
+    stale = (
+        "a new approval is a new review status, and crop runs cut from the present "
+        "one, with everything made from them, no longer bind to it"
+    )
+    crops = _crop_runs_cut_from(root, name)
+    if crops:
+        return (
+            f"The store holds crop runs cut from this run ({', '.join(crops)}): add the "
+            f"binding with {backfill}, which writes it only if a crop run proves the "
+            "boxes and changes neither the approval nor the crops. Do not accept the "
+            f"run again to get a binding: {stale}."
+        )
+    if crops is not None:
+        return (
+            "The store holds no crop run cut from this run: accept it again with "
+            "accept_detect_review, which records the boxes."
+        )
+    return (
+        f"If a crop run of the store was cut from this run, add the binding with "
+        f"{backfill}, which changes neither the approval nor the crops. Otherwise "
+        f"accept it again with accept_detect_review, which records the boxes; {stale}."
+    )
+
+
 def _boxes_bound_to_approval(
     root: Any,
     run: Any,
@@ -356,9 +418,12 @@ def _boxes_bound_to_approval(
       must be of the current review status and its boxes the run's boxes;
     - neither: refused. An approval made after a review session, before
       acceptance recorded a box digest, does not say which boxes it is of.
+
+    Before any of them: a run whose status says its approval was made with a
+    binding, and which carries none, is refused.
     """
 
-    binding = read_box_binding(run)
+    binding = read_box_binding_for_status(run, status, run_name=name)
     bound_by = None
     if binding is not None:
         bound_by = check_box_binding(
@@ -377,9 +442,7 @@ def _boxes_bound_to_approval(
         raise NamedRefinedRunError(
             "it was accepted after a review session and carries no box binding "
             "(detect_review_box_binding), so its approval does not say which boxes it "
-            "is of. Accept it again with accept_detect_review, which records the "
-            "boxes; or, if a crop run of the store was cut from this review, add the "
-            "binding with fisheye.utils.bind_detect_review_boxes_from_crop_run."
+            f"is of. {_no_binding_advice(root, name)}"
         )
     if bound_by == BOUND_BY_ACCEPTANCE:
         return BOXES_COMPARED_WITH_ACCEPTANCE, binding

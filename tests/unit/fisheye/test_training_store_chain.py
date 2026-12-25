@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -204,6 +205,31 @@ def _review_and_accept(store: Path, monkeypatch) -> None:
         "--intended-use", "training", "--reviewer", "tester",
         "--selector-ineligible-candidate", "--json",
     ]) == 0
+
+
+# What accept_detect_review wrote in a training candidate's status before box
+# bindings existed (origin/main at e2fe70c7f): nothing about a binding.
+CANDIDATE_STATUS_KEYS_BEFORE_BOX_BINDINGS = {
+    "state", "method", "intended_use", "timestamp_utc", "timestamp", "resolved_group",
+    "preference_chain", "reviewer", "authority_scope",
+    "selector_ineligible_candidate_receipt", "authoritative_approval",
+}
+
+
+@contextmanager
+def accepting_as_before_box_bindings():
+    """Inside this, accept_detect_review accepts as it did before box bindings existed.
+
+    That code wrote the same status without ``box_binding_schema_version``
+    and wrote no ``detect_review_box_binding``. Nothing else of an acceptance
+    differs, so a store accepted inside this context is a store as every
+    store accepted before 2026-12-24 is.
+    """
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(accept_detect_review, "acceptance_binds_boxes", lambda *_a, **_k: False)
+        patch.setattr(accept_detect_review, "write_box_binding_at_acceptance", lambda *_a, **_k: None)
+        yield
 
 
 def _add_crops(store: Path, tmp_path: Path) -> None:

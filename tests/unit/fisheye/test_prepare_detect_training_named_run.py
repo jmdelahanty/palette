@@ -22,7 +22,7 @@ from fisheye.shared.detect_review_basis import (
     REVIEW_BASIS_DERIVED_FROM_KEYPOINTS,
     REVIEW_BASIS_RECOVERED_HISTORICAL,
 )
-from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR
+from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR, BOX_BINDING_STATUS_KEY
 from fisheye.shared.training_export_source_digest import SOURCE_RUN_DIGESTS_KEY
 from fisheye.shared.zarr.detect_frame_decisions import DETECT_FRAME_DECISION_FAMILY
 from fisheye.shared.zarr import detect_training_box_source as box_source
@@ -83,10 +83,24 @@ def _open(store: Path, mode: str = "r") -> zarr.Group:
 
 
 def _recovered_store(
-    tmp_path: Path, capsys, name: str = "rec_a", *, anchor: bool = True, accept_anchor: bool = True
+    tmp_path: Path, capsys, name: str = "rec_a", *, anchor: bool = True, accept_anchor: bool = True,
+    before_box_bindings: bool = False,
 ) -> Path:
-    """A recovered store with its accepted boxes and, by default, accepted anchor boxes."""
+    """A recovered store with its accepted boxes and, by default, accepted anchor boxes.
 
+    ``before_box_bindings`` accepts both runs as acceptance did before box
+    bindings existed: no binding, and nothing about one in the status.
+    """
+
+    if before_box_bindings:
+        with chain_fixtures.accepting_as_before_box_bindings():
+            store = _recovered_store(
+                tmp_path, capsys, name, anchor=anchor, accept_anchor=accept_anchor
+            )
+        for _name, run in _open(store)["refined_detect_runs"].groups():
+            assert BOX_BINDING_ATTR not in run.attrs
+            assert BOX_BINDING_STATUS_KEY not in run.attrs.get("detect_review_status", {})
+        return store
     with pytest.MonkeyPatch.context() as patch:
         if name != "rec_a":
             patch.setattr(recovered, "FISH_XY", OTHER_FISH_XY)
@@ -112,18 +126,25 @@ def _recovered_store(
     return store
 
 
-def _session_reviewed_recovered_store(tmp_path: Path, monkeypatch, capsys) -> Path:
+def _session_reviewed_recovered_store(
+    tmp_path: Path, monkeypatch, capsys, *, before_box_bindings: bool = False
+) -> Path:
     """A recovered store whose anchor run was accepted after a review session.
 
     No review basis is recorded, so nothing compares its boxes with what a
     tool wrote. What ties its boxes to its approval is the box binding the
-    acceptance wrote.
+    acceptance wrote. ``before_box_bindings`` accepts the anchor run as
+    acceptance did before box bindings existed.
     """
 
     store = _recovered_store(tmp_path, capsys, accept_anchor=False)
     monkeypatch.setattr(backend.detect_review_mod, "get_environment_info", lambda **_kwargs: {})
     backend.resolve_review_context(str(store), refined_run=ANCHOR_RUN, include_all=True)
-    code, out = recovered._accept(store, ANCHOR_RUN, basis=None, method="manual", capsys=capsys)
+    if before_box_bindings:
+        with chain_fixtures.accepting_as_before_box_bindings():
+            code, out = recovered._accept(store, ANCHOR_RUN, basis=None, method="manual", capsys=capsys)
+    else:
+        code, out = recovered._accept(store, ANCHOR_RUN, basis=None, method="manual", capsys=capsys)
     assert code == 0, out
     capsys.readouterr()
     return store
@@ -499,14 +520,8 @@ def _move_a_box(root: zarr.Group) -> None:
     boxes[0] = row
 
 
-def _accepted_before_bindings(change):
-    """The same change on a run as it was accepted before box bindings existed."""
-
-    def _change(root: zarr.Group) -> None:
-        del root[f"refined_detect_runs/{ANCHOR_RUN}"].attrs[BOX_BINDING_ATTR]
-        change(root)
-
-    return _change
+def _binding_removed(root: zarr.Group) -> None:
+    del root[f"refined_detect_runs/{ANCHOR_RUN}"].attrs[BOX_BINDING_ATTR]
 
 
 def _mark_running(root: zarr.Group) -> None:
@@ -527,12 +542,9 @@ def _mark_running(root: zarr.Group) -> None:
         (_store_purpose_analysis, "zarr_purpose is 'analysis'"),
         (_move_a_box, "boxes are not the boxes bound to its approval: 1 of 4 rows differ"),
         (_boxes_at_acceptance_rewritten, "box binding was made for another review"),
-        # A review-basis run accepted before bindings: the status evidence still binds it.
-        (_accepted_before_bindings(_move_a_box), "not the boxes its tool placed"),
-        (
-            _accepted_before_bindings(_boxes_at_acceptance_rewritten),
-            "not the boxes recorded when it was accepted",
-        ),
+        # The status says the approval was made with a binding: a basis run
+        # is refused without it, although its basis still holds.
+        (_binding_removed, "records that the approval was made with a box binding"),
         (_mark_running, "is not marked complete"),
     ],
 )
@@ -540,6 +552,31 @@ def test_an_acceptance_that_no_longer_matches_the_store_is_refused(
     tmp_path: Path, capsys, change, reason: str
 ) -> None:
     store = _recovered_store(tmp_path, capsys)
+    change(_open(store, "r+"))
+
+    with pytest.raises(ValueError, match=reason):
+        _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
+    assert not (tmp_path / "set").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_move_a_box, "not the boxes its tool placed"),
+        (_boxes_at_acceptance_rewritten, "not the boxes recorded when it was accepted"),
+    ],
+)
+def test_a_basis_run_accepted_before_box_bindings_is_held_to_its_status_evidence(
+    tmp_path: Path, capsys, change, reason: str
+) -> None:
+    # No binding and nothing about one in the status: the basis evidence in
+    # the status is what binds the boxes, and the run is admitted on it.
+    store = _recovered_store(tmp_path, capsys, before_box_bindings=True)
+    manifest_path = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN, out="before")
+    record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+    assert "box_binding" not in record
+
     change(_open(store, "r+"))
 
     with pytest.raises(ValueError, match=reason):
@@ -641,15 +678,24 @@ def test_a_session_approval_without_a_box_binding_is_refused(
 ) -> None:
     # The state of every run accepted after a review session before
     # acceptance recorded the boxes: nothing says which boxes were approved.
-    store = _session_reviewed_recovered_store(tmp_path, monkeypatch, capsys)
-    del _open(store, "r+")[f"refined_detect_runs/{ANCHOR_RUN}"].attrs[BOX_BINDING_ATTR]
+    store = _session_reviewed_recovered_store(
+        tmp_path, monkeypatch, capsys, before_box_bindings=True
+    )
+    anchor = _open(store)[f"refined_detect_runs/{ANCHOR_RUN}"]
+    assert BOX_BINDING_ATTR not in anchor.attrs
+    assert BOX_BINDING_STATUS_KEY not in anchor.attrs["detect_review_status"]
 
     with pytest.raises(ValueError, match="carries no box binding") as refused:
         _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
 
+    # A recovered store has no crop run to add a binding from, and the
+    # refusal says so instead of naming the crop-run tool.
     message = str(refused.value)
-    assert "Accept it again with accept_detect_review" in message
-    assert "bind_detect_review_boxes_from_crop_run" in message
+    assert (
+        "The store holds no crop run cut from this run: accept it again with "
+        "accept_detect_review, which records the boxes."
+    ) in message
+    assert "bind_detect_review_boxes_from_crop_run" not in message
     assert not (tmp_path / "set").exists()
 
     # Accepted again, the run is bound and admitted.

@@ -18,6 +18,7 @@ from fisheye.flow import probes
 from fisheye.shared import detect_review_basis
 from fisheye.shared.detect_review_box_binding import (
     BOX_BINDING_ATTR,
+    BOX_BINDING_STATUS_KEY,
     write_box_binding_at_acceptance,
 )
 from fisheye.shared.zarr import training_dataset_composition as composition
@@ -277,10 +278,21 @@ def test_the_command_is_a_dry_run_unless_told_to_apply(
 # the basis is checked again by everything that takes the run for training
 
 
-def _accepted_on_the_keypoints(tmp_path: Path, monkeypatch, capsys) -> Path:
+def _accepted_on_the_keypoints(
+    tmp_path: Path, monkeypatch, capsys, *, before_box_bindings: bool = False
+) -> Path:
+    """The anchor run accepted on the keypoints; optionally as before box bindings existed."""
+
     store = _store(tmp_path, monkeypatch)
     _seed(store, apply=True)
-    code, out = _accept_on_the_keypoints(store, capsys)
+    if before_box_bindings:
+        with chain_fixtures.accepting_as_before_box_bindings():
+            code, out = _accept_on_the_keypoints(store, capsys)
+        run = _open(store)["refined_detect_runs"][NEW_RUN]
+        assert BOX_BINDING_ATTR not in run.attrs
+        assert BOX_BINDING_STATUS_KEY not in run.attrs["detect_review_status"]
+    else:
+        code, out = _accept_on_the_keypoints(store, capsys)
     assert code == 0, out
     return store
 
@@ -302,22 +314,34 @@ def _move_a_box(store: Path) -> None:
     boxes[1] = row
 
 
-def _as_accepted_before_box_bindings(store: Path) -> None:
-    del _open(store, "r+")["refined_detect_runs"][NEW_RUN].attrs[BOX_BINDING_ATTR]
-
-
-def test_the_crop_gate_checks_the_keypoints_basis_again(
+def test_a_basis_run_accepted_with_a_binding_is_refused_once_the_binding_is_removed(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
     store = _accepted_on_the_keypoints(tmp_path, monkeypatch, capsys)
     _crop_gate(store)
     assert _admit(store)["boxes_bound_to_approval"] == "compared_with_boxes_at_acceptance"
 
+    # The basis still holds, and the status says the approval was made with a
+    # binding: without it the run is refused, basis or not.
+    del _open(store, "r+")["refined_detect_runs"][NEW_RUN].attrs[BOX_BINDING_ATTR]
+
+    removed = "records that the approval was made with a box binding"
+    with pytest.raises(composition.TrainingDatasetCompositionError, match=removed):
+        _crop_gate(store)
+    with pytest.raises(NamedRefinedRunError, match=removed):
+        _admit(store)
+    capsys.readouterr()
+
+
+def test_the_crop_gate_checks_the_keypoints_basis_again(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
     # A run accepted before acceptance bound its boxes has only its basis to
     # say its boxes are the ones placed on the reviewed keypoints. The crop
     # gate used to pass such a run after a box was moved; the admission did not.
-    _as_accepted_before_box_bindings(store)
+    store = _accepted_on_the_keypoints(tmp_path, monkeypatch, capsys, before_box_bindings=True)
     _crop_gate(store)
+    assert _admit(store)["boxes_bound_to_approval"] == "compared_with_boxes_at_acceptance"
     _move_a_box(store)
 
     refused = "its review basis no longer holds: The run's boxes are not the boxes its tool placed"
@@ -340,32 +364,68 @@ def test_the_crop_gate_checks_the_keypoints_basis_again(
 def _rewrite_status(store: Path, **changes) -> None:
     run = _open(store, "r+")["refined_detect_runs"][NEW_RUN]
     run.attrs["detect_review_status"] = {**dict(run.attrs["detect_review_status"]), **changes}
-    # The box binding names the status it was made for; these cases are about the basis.
-    del run.attrs[BOX_BINDING_ATTR]
+
+
+NO_BOXES_RECORDED = (
+    "its review status records no boxes for its acceptance "
+    "\\(review_basis_evidence.boxes_at_acceptance is absent\\)"
+)
+
+
+def _evidence_without_boxes(store: Path) -> None:
+    # What an acceptance on this basis recorded before it recorded the boxes.
+    run = _open(store, "r+")["refined_detect_runs"][NEW_RUN]
+    status = dict(run.attrs["detect_review_status"])
+    evidence = dict(status["review_basis_evidence"])
+    del evidence["boxes_at_acceptance"]
+    run.attrs["detect_review_status"] = {**status, "review_basis_evidence": evidence}
+
+
+def _record_without_written_boxes(store: Path) -> None:
+    # What the anchor tool wrote before it recorded a digest of its boxes.
+    run = _open(store, "r+")["refined_detect_runs"][NEW_RUN]
+    record = dict(run.attrs[detect_review_basis.SOURCE_KEYPOINT_ANCHOR_ATTR])
+    del record[WRITTEN_BOXES_KEY]
+    run.attrs[detect_review_basis.SOURCE_KEYPOINT_ANCHOR_ATTR] = record
 
 
 @pytest.mark.parametrize(
-    ("changes", "reason"),
+    ("change", "reason"),
     [
-        ({"review_basis": "derived_from_something_else"},
+        # Three kinds of run accepted on this basis by earlier code. The crop
+        # gate did not check a basis before 2026-12-24 and passed them; none
+        # of them carries what the check compares.
+        (_evidence_without_boxes, NO_BOXES_RECORDED),
+        (lambda store: _rewrite_status(store, review_basis_evidence=None), NO_BOXES_RECORDED),
+        (_record_without_written_boxes,
+         "The run's record holds no digest of the boxes its tool wrote \\(written_boxes\\)"),
+        (lambda store: _rewrite_status(store, review_basis="derived_from_something_else"),
          "Unknown review basis 'derived_from_something_else'; expected one of"),
-        ({"method": "manual"},
+        # A status that is no longer as the acceptance wrote it.
+        (lambda store: _rewrite_status(store, method="manual"),
          "review basis 'derived_from_reviewed_keypoints' is not recorded with method 'manual'"),
-        ({"review_basis_evidence": {"boxes_at_acceptance": {"row_count": 3}}},
-         "not the boxes recorded when it was accepted"),
-        ({"review_basis_evidence": None}, "not the boxes recorded when it was accepted"),
+        (lambda store: _rewrite_status(
+            store, review_basis_evidence={"boxes_at_acceptance": {"row_count": 3}}),
+         "its boxes are not the boxes recorded when it was accepted"),
     ],
 )
 def test_a_basis_that_is_unknown_or_no_longer_as_recorded_is_refused_by_gate_and_admission(
-    tmp_path: Path, monkeypatch, capsys, changes: dict, reason: str
+    tmp_path: Path, monkeypatch, capsys, change, reason: str
 ) -> None:
-    store = _accepted_on_the_keypoints(tmp_path, monkeypatch, capsys)
-    _rewrite_status(store, **changes)
+    # Accepted as before box bindings existed, so these cases are about the basis.
+    store = _accepted_on_the_keypoints(tmp_path, monkeypatch, capsys, before_box_bindings=True)
+    _crop_gate(store)
+    change(store)
 
-    with pytest.raises(composition.TrainingDatasetCompositionError, match=reason):
+    with pytest.raises(composition.TrainingDatasetCompositionError, match=reason) as gate:
         _crop_gate(store)
-    with pytest.raises(NamedRefinedRunError, match=reason):
+    with pytest.raises(NamedRefinedRunError, match=reason) as named:
         _admit(store)
+    # Nothing was recorded, so the refusal does not say the boxes differ.
+    if reason == NO_BOXES_RECORDED:
+        for refusal in (gate, named):
+            assert "not the boxes recorded" not in str(refusal.value)
+            assert "accept_detect_review --review-basis derived_from_reviewed_keypoints" in str(refusal.value)
     capsys.readouterr()
 
 
@@ -390,7 +450,8 @@ def test_a_basis_added_to_the_table_is_checked_without_any_caller_changing(
         store, review_basis="derived_from_a_new_source",
         review_basis_evidence={"run_record": "a_record_of_the_new_tool"},
     )
-    # Bound again, as an acceptance on the new basis would bind it.
+    # Bound again, as an acceptance on the new basis would bind it: the
+    # earlier binding names the status as it was.
     write_box_binding_at_acceptance(_open(store, "r+")["refined_detect_runs"][NEW_RUN], NEW_RUN)
 
     _crop_gate(store)

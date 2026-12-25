@@ -24,6 +24,11 @@ from fisheye.shared.detect_review_basis import (
     review_basis_evidence,
     written_boxes_record,
 )
+from fisheye.shared.detect_review_box_binding import (
+    BOX_BINDING_ATTR,
+    BOX_BINDING_SCHEMA_VERSION,
+    BOX_BINDING_STATUS_KEY,
+)
 from fisheye.shared.mask_geometry import mask_pixel_centroid
 from fisheye.training import mask_centroid_anchor
 from fisheye.shared.mask_row_pixel_digest import ROW_PIXEL_DIGEST_RULE, read_row_pixel_digests
@@ -1076,14 +1081,55 @@ def test_a_mask_basis_run_with_its_basis_removed_from_the_status_is_not_an_ordin
     with pytest.raises(TrainingDatasetCompositionError, match="made for another review"):
         _crop_gate(store)
 
-    # And with the binding removed as well: a session approval that says
-    # nothing of which boxes it is of.
-    from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR
-
+    # And with the binding removed as well: the status still says the
+    # approval was made with a binding, so the run is one whose binding was
+    # removed, to the admission and to the crop gate.
     del run.attrs[BOX_BINDING_ATTR]
+    removed = "records that the approval was made with a box binding"
+    with pytest.raises(ValueError, match=removed):
+        named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN)
+    with pytest.raises(NamedRefinedRunError, match=removed):
+        admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store)
+    with pytest.raises(TrainingDatasetCompositionError, match=removed):
+        _crop_gate(store)
+
+    # With that field removed from the status too, it reads as a session
+    # approval made before bindings existed, which says nothing of which
+    # boxes it is of.
+    status.pop(BOX_BINDING_STATUS_KEY)
+    run.attrs["detect_review_status"] = status
     with pytest.raises(ValueError, match="carries no box binding"):
         named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN)
     with pytest.raises(NamedRefinedRunError, match="carries no box binding"):
+        admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store)
+
+
+def test_an_acceptance_on_the_masks_says_it_was_made_with_a_box_binding(
+    chain_store, capsys
+) -> None:
+    from fisheye.shared.zarr.detect_training_box_source import (
+        NamedRefinedRunError,
+        admit_named_refined_detect_run,
+    )
+    from fisheye.shared.zarr.training_dataset_composition import TrainingDatasetCompositionError
+
+    store = _accepted(chain_store, capsys)
+    run = _open(store, "r+")["refined_detect_runs"][NEW_RUN]
+    status = run.attrs["detect_review_status"]
+    binding = run.attrs[BOX_BINDING_ATTR]
+    assert status["review_basis"] == REVIEW_BASIS_DERIVED_FROM_MASKS
+    assert status[BOX_BINDING_STATUS_KEY] == BOX_BINDING_SCHEMA_VERSION == binding["schema_version"]
+    assert binding["bound_by"] == "acceptance"
+    assert binding["boxes"] == status["review_basis_evidence"]["boxes_at_acceptance"]
+    _crop_gate(store)
+
+    # The masks, their review and the boxes are as accepted, so the basis
+    # holds; without the binding the run is refused all the same.
+    del run.attrs[BOX_BINDING_ATTR]
+    removed = "records that the approval was made with a box binding"
+    with pytest.raises(TrainingDatasetCompositionError, match=removed):
+        _crop_gate(store)
+    with pytest.raises(NamedRefinedRunError, match=removed):
         admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store)
 
 
