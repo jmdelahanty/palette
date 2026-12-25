@@ -1,6 +1,7 @@
 """Recording discovery: the ``recording_discovery`` view and protocol assay families.
 
-Migration 085 adds two registry objects, both owned here:
+Migration 085 adds two registry objects, both owned here; migration 088
+replaces the view (see the end of this docstring):
 
 ``protocol_assay_assignments``
     One row per exact ``protocol_name``: the assay family it belongs to and
@@ -39,11 +40,42 @@ Migration 085 adds two registry objects, both owned here:
 
 The view adds no rule of its own beyond the column choices documented on each
 column below; a value it cannot determine stays NULL.
+
+Migration 088 (the intake class) replaces the 085 definition
+(:data:`RECORDING_DISCOVERY_V1_SQL`) with :func:`recording_discovery_sql`.
+Every earlier column keeps its position and, for a recording whose
+``intake_class`` is not ``'external_unsealed_v1'``, its value. The new
+definition:
+
+- appends ``intake_class`` and the never-null ``intake_class_label``
+  (``'not_recorded'`` for NULL), read from ``recording_overview``;
+- for an ``'external_unsealed_v1'`` recording, shows the subject columns it
+  reads from ``dataset_context_current`` only when that view's
+  ``subject_identity_status`` is ``'explicit'`` or ``'partial'``, that is
+  when the recording has ``recording_subjects`` rows. Otherwise they are NULL
+  and ``subject_identity_status`` reads ``'missing'``: ``dataset_context_current``
+  falls back to ``provenance`` for species, dpf, line, genotype, sex and
+  subject count, and a value some stage wrote there must not read as a
+  declared subject (docs/design/2026-12-24-external-orange-intake, section 8).
+  Rig, arena, camera, canvas, dish and protocol are closed the same way in
+  ``recording_overview``.
+
+As in :mod:`fisheye.registry.recording_overview_view`, each definition is
+frozen text for the migration that created it: 085 executes
+:data:`RECORDING_DISCOVERY_V1_SQL` and only 088 executes
+:func:`recording_discovery_sql`.
 """
 
 from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Tuple
+
+from .recording_intake_class import (
+    INTAKE_CLASS_COLUMN,
+    INTAKE_CLASS_LABEL_COLUMN,
+    is_external_sql,
+    is_not_external_sql,
+)
 
 ASSAY_ASSIGNMENTS_TABLE = "protocol_assay_assignments"
 RECORDING_DISCOVERY_VIEW = "recording_discovery"
@@ -214,9 +246,36 @@ def _stream_cte(alias: str, output_kind: str) -> str:
             )"""
 
 
-def recording_discovery_sql() -> str:
-    """CREATE VIEW statement of ``recording_discovery``."""
+# ``dataset_context_current.subject_identity_status`` values that mean the
+# recording has ``recording_subjects`` rows.
+DECLARED_SUBJECT_STATUSES: Tuple[str, ...] = ("explicit", "partial")
+MISSING_SUBJECT_STATUS = "missing"
 
+
+def _discovery_sql(*, intake_class: bool) -> str:
+    # ``intake_class=False`` must keep returning the migration-085 text byte
+    # for byte: it is what every registry at schema 85..87 stores.
+    declared = ", ".join(f"'{status}'" for status in DECLARED_SUBJECT_STATUSES)
+
+    def subject(expression: str, name: str) -> str:
+        """A subject column read from ``dataset_context_current``."""
+
+        if not intake_class:
+            return f"{expression} AS {name}"
+        return (
+            f"CASE WHEN {is_not_external_sql('ro.' + INTAKE_CLASS_COLUMN)}"
+            f" OR dcc.subject_identity_status IN ({declared})"
+            f" THEN {expression} END AS {name}"
+        )
+
+    subject_identity_status = "dcc.subject_identity_status AS subject_identity_status"
+    if intake_class:
+        subject_identity_status = (
+            f"CASE WHEN {is_external_sql('ro.' + INTAKE_CLASS_COLUMN)}"
+            f" AND dcc.subject_identity_status NOT IN ({declared})"
+            f" THEN '{MISSING_SUBJECT_STATUS}' ELSE dcc.subject_identity_status END"
+            " AS subject_identity_status"
+        )
     started_iso = (
         "CASE WHEN ro.started_utc GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'"
         " THEN substr(ro.started_utc, 1, 13) || ':' || substr(ro.started_utc, 15, 2) || ':'"
@@ -253,21 +312,21 @@ def recording_discovery_sql() -> str:
         "CASE WHEN COALESCE(sm.has_chaser_mode, 0) = 1 OR COALESCE(ch.chaser_count, 0) > 0"
         " THEN 1 ELSE 0 END AS chaser_stimulus_recorded",
         # Subject.
-        "dcc.species_effective AS species",
-        "dcc.dpf_at_acquisition_effective AS dpf_at_acquisition",
-        "dcc.line_strain_effective AS line_strain",
-        "dcc.genotype_effective AS genotype",
-        "dcc.sex_effective AS sex",
-        "dcc.subject_count_effective AS subject_count",
-        "dcc.subject_identity_status AS subject_identity_status",
-        "dcc.subject_id AS subject_id",
-        "dcc.subject_ids_json AS subject_ids_json",
+        subject("dcc.species_effective", "species"),
+        subject("dcc.dpf_at_acquisition_effective", "dpf_at_acquisition"),
+        subject("dcc.line_strain_effective", "line_strain"),
+        subject("dcc.genotype_effective", "genotype"),
+        subject("dcc.sex_effective", "sex"),
+        subject("dcc.subject_count_effective", "subject_count"),
+        subject_identity_status,
+        subject("dcc.subject_id", "subject_id"),
+        subject("dcc.subject_ids_json", "subject_ids_json"),
         "fish.effective_subject_ids_json AS effective_subject_ids_json",
         "COALESCE(fish.fish_correction_count, 0) AS fish_correction_count",
-        "dcc.dish_id AS dish_id",
-        "dcc.cross_id AS cross_id",
-        "dcc.species_values_json AS species_values_json",
-        "dcc.dpf_values_json AS dpf_values_json",
+        subject("dcc.dish_id", "dish_id"),
+        subject("dcc.cross_id", "cross_id"),
+        subject("dcc.species_values_json", "species_values_json"),
+        subject("dcc.dpf_values_json", "dpf_values_json"),
         # Files.
         "ro.recording_path AS recording_path",
         "dcc.zarr_path AS analysis_zarr_path",
@@ -277,6 +336,12 @@ def recording_discovery_sql() -> str:
     ]
     columns += _stream_columns("fs", "full")
     columns += _stream_columns("cs", "crop")
+    if intake_class:
+        # Appended last, so every earlier column keeps its position.
+        columns += [
+            f"ro.{INTAKE_CLASS_COLUMN} AS {INTAKE_CLASS_COLUMN}",
+            f"ro.{INTAKE_CLASS_LABEL_COLUMN} AS {INTAKE_CLASS_LABEL_COLUMN}",
+        ]
     joined = ",\n                ".join(columns)
     return f"""
             CREATE VIEW recording_discovery AS
@@ -370,13 +435,26 @@ def recording_discovery_sql() -> str:
             """
 
 
+# The migration-085 definition, frozen: no ``intake_class`` reference.
+RECORDING_DISCOVERY_V1_SQL = _discovery_sql(intake_class=False)
+
+
+def recording_discovery_sql() -> str:
+    """CREATE VIEW statement of the current ``recording_discovery`` (migration 088)."""
+
+    return _discovery_sql(intake_class=True)
+
+
 __all__ = [
     "ASSIGNMENT_COLUMNS",
     "ASSAY_ASSIGNMENTS_INDEX_SQL",
     "ASSAY_ASSIGNMENTS_TABLE",
     "ASSAY_ASSIGNMENTS_TABLE_SQL",
     "ASSAY_ROLES",
+    "DECLARED_SUBJECT_STATUSES",
+    "MISSING_SUBJECT_STATUS",
     "NO_PROTOCOL_ASSAY",
+    "RECORDING_DISCOVERY_V1_SQL",
     "RECORDING_DISCOVERY_VIEW",
     "RESERVED_ASSAY_FAMILIES",
     "RegistryProtocolAssayAssignmentsMixin",
