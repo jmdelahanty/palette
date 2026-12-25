@@ -19,6 +19,8 @@
     "model_base_weights",
     "model_base_weights_sha256",
     "prompt_recipe_id",
+    "seed_recipe_id",
+    "trained_on_override",
     "score_threshold",
     "part_outside_body_max_fraction",
     "sam3_python",
@@ -76,6 +78,8 @@
         "--environment-identity-sha256", "{task.sam3_identity_sha256}",
         "--model-status-at-seal", "{task.model_status_at_seal}",
         "--prompt-recipe-id", "{task.prompt_recipe_id}",
+        "--seed-recipe-id", "{task.seed_recipe_id}",
+        "--trained-on-override", "{task.trained_on_override}",
         "--score-threshold", "{task.score_threshold}",
         "--part-outside-body-max-fraction", "{task.part_outside_body_max_fraction}"
       ],
@@ -85,7 +89,8 @@
           "training_zarr", "seed_run", "crop_run", "model_run_id", "model_weights_sha256",
           "model_status_at_seal", "score_threshold", "part_outside_body_max_fraction",
           "model_base_weights_sha256", "sam3_identity_sha256", "prompt_recipe_id", "seed_intermediate",
-          "crop_pixel_contract", "crop_source_compression", "crop_row_naming"
+          "crop_pixel_contract", "crop_source_compression", "crop_row_naming",
+          "seed_recipe_id", "trained_on_override"
         ]
       }
     },

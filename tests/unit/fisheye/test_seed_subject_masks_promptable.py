@@ -285,6 +285,7 @@ def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded, int
               "model_status_at_seal": "awaiting_promotion", "score_threshold": "0.5",
               "part_outside_body_max_fraction": "0.2", "model_base_weights_sha256": fx.BASE_SHA,
               "sam3_identity_sha256": fx.ENV_SHA, "prompt_recipe_id": fx.RECIPE,
+              "seed_recipe_id": fx.RECIPE, "trained_on_override": '{"used":false}',
               "seed_intermediate": str(intermediate)}
     # This run was written without sealed values, so a task cannot claim it.
     sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT,

@@ -58,7 +58,25 @@ task under ``<campaign-dir>/tasks/``:
   this campaign's task for the store already exists (then the task must be
   byte for byte what this command would write).
 - The prompt recipe is the model's; the score threshold and the outside-body
-  fraction are the recipe's defaults unless given.
+  fraction are the seed recipe's defaults unless given.
+- The seed recipe (the rules, schema and labels the seed is written with) is
+  the model's prompt recipe unless ``--seed-recipe`` names another. Another
+  recipe is taken only when it calls the model with exactly the prompts of
+  the model's registered recipe (the same model inputs, other
+  post-processing); both ids are sealed (``prompt_recipe_id``,
+  ``seed_recipe_id``) and the seed run's model binding names both. The model
+  registration is not changed.
+- A crop run whose size or pixel contract name is not in the model's
+  ``trained_on_crops`` is refused, unless
+  ``--allow-crops-the-model-was-not-trained-on REASON`` is given. Then such a
+  store is sealed and the override is recorded in the task
+  (``trained_on_override``: the model's ``trained_on_crops``, the store's
+  crop size, contract name and compression status, the reason, and that it
+  was used), in this command's report and on stderr; the seed run carries the
+  same record. A store whose crops the model was trained on seals with the
+  fixed value ``{"used":false}`` whether or not the option was given. A crop
+  run with no pixel contract at all is still refused (design:
+  docs/design/2026-12-25-mask-seed-recipe-eyes-rostral-caudal/README.md).
 - Human edits are never re-seeded without a decision (design, "Re-seeding
   masks that have not been reviewed"). Every existing
   ``refined_subject_masks_runs/<run>`` of the store, except the editable run
@@ -100,7 +118,16 @@ from fisheye.flow.chain import (
 )
 from fisheye.flow.config import FlowConfigError
 from fisheye.registry import promptable_mask_models as models
-from fisheye.segmentation.promptable_mask_prompt_recipes import effective_inference_parameters
+from fisheye.segmentation.promptable_mask_prompt_recipes import (
+    UnknownPromptRecipe,
+    effective_inference_parameters,
+    prompt_recipe,
+)
+from fisheye.segmentation.subject_mask_seed_validation import (
+    TRAINED_ON_OVERRIDE_NOT_USED_JSON,
+    check_trained_on_override_record,
+    trained_on_override_json,
+)
 from fisheye.segmentation.subject_mask_seed_crop_source import SeedCropSourceRefused, seed_crop_source
 from fisheye.shared.subject_mask_seed_validity import SeedValidityError, marked_absent_matrix
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
@@ -218,15 +245,58 @@ def refined_component_inventory(store: Path, *, exclude_run: str | None = None) 
     return inventory
 
 
-def _require_trained_on(model: models.PromptableMaskModel, facts: Mapping[str, Any], *, label: str) -> None:
+def _require_trained_on(
+    model: models.PromptableMaskModel, facts: Mapping[str, Any], *, label: str,
+    override_reason: str | None = None,
+) -> dict[str, Any] | None:
+    """Refuse crops the model was not trained on, or return the record of the override used.
+
+    None when the crops are ones the model was trained on (no override is
+    used, whether or not a reason was given). Without ``override_reason`` the
+    refusal is what it always was.
+    """
+
     wanted = {"roi_height": facts["roi_height"], "roi_width": facts["roi_width"],
               "pixel_contract": facts["pixel_contract"]}
-    if wanted not in [dict(item) for item in model.trained_on_crops]:
+    trained_on = [dict(item) for item in model.trained_on_crops]
+    if wanted in trained_on:
+        return None
+    if override_reason is None:
         raise SealRefused(
             f"{label}: crops of {facts['roi_height']}x{facts['roi_width']} px with pixel contract "
             f"{facts['pixel_contract']!r} are not ones model {model.run_id!r} was trained on "
             f"({[dict(item) for item in model.trained_on_crops]})"
         )
+    record = {
+        "used": True,
+        "reason": str(override_reason).strip(),
+        "model_trained_on_crops": trained_on,
+        "store_crop": {**wanted, "compression_status": str(facts["compression"]["status"])},
+    }
+    try:
+        check_trained_on_override_record(record)
+    except ValueError as exc:
+        raise SealRefused(f"{label}: {exc}") from exc
+    return record
+
+
+def resolve_seed_recipe(model: models.PromptableMaskModel, seed_recipe: str | None) -> str:
+    """The recipe a seed is written with: the model's, or a named one with the same prompts."""
+
+    if seed_recipe is None or str(seed_recipe) == model.prompt_recipe_id:
+        return model.prompt_recipe_id
+    try:
+        chosen, registered = prompt_recipe(str(seed_recipe)), prompt_recipe(model.prompt_recipe_id)
+    except UnknownPromptRecipe as exc:
+        raise SealRefused(str(exc)) from None
+    if chosen.prompts != registered.prompts:
+        raise SealRefused(
+            f"seed recipe {chosen.recipe_id!r} calls the model with prompts "
+            f"{[list(item) for item in chosen.prompts]}; model {model.run_id!r} is registered for recipe "
+            f"{registered.recipe_id!r} with prompts {[list(item) for item in registered.prompts]}. A seed "
+            "recipe other than the model's must have the same prompts"
+        )
+    return chosen.recipe_id
 
 
 def resolve_model(registry: Path, *, run_id: str, weights_sha256: str) -> models.PromptableMaskModel:
@@ -270,6 +340,8 @@ def seal_store(
     environment: ResolvedEnvironment,
     parameters: Mapping[str, float],
     task_keys: Sequence[str],
+    seed_recipe_id: str | None = None,
+    trained_on_override_reason: str | None = None,
 ) -> dict[str, Any]:
     task_id = store.name[: -len(".zarr")] if store.name.endswith(".zarr") else store.name
     if not _TASK_ID.fullmatch(task_id):
@@ -280,7 +352,8 @@ def seal_store(
     if facts["row_naming"]["row_count"] != facts["rows"]:
         raise SealRefused(f"{store}: crop_runs/{crop_run} names {facts['row_naming']['row_count']} "
                           f"rows; roi_images stores {facts['rows']}")
-    _require_trained_on(model, facts, label=str(store))
+    override = _require_trained_on(model, facts, label=str(store), override_reason=trained_on_override_reason)
+    seed_recipe_id = model.prompt_recipe_id if seed_recipe_id is None else str(seed_recipe_id)
     inventory = refined_component_inventory(store, exclude_run=editable_run)
     edited = [item for item in inventory if item["status"] == "pending_with_edits"]
     if edited:
@@ -317,6 +390,9 @@ def seal_store(
         "model_base_weights": str(model.base_weights.path),
         "model_base_weights_sha256": model.base_weights.sha256,
         "prompt_recipe_id": model.prompt_recipe_id,
+        "seed_recipe_id": seed_recipe_id,
+        "trained_on_override": (TRAINED_ON_OVERRIDE_NOT_USED_JSON if override is None
+                                else trained_on_override_json(override)),
         "score_threshold": repr(float(parameters["score_threshold"])),
         "part_outside_body_max_fraction": repr(float(parameters["part_outside_body_max_fraction"])),
         "sam3_python": str(environment.python),
@@ -342,6 +418,15 @@ def seal_store(
             "compression_note": facts["compression_note"],
             "crop_row_naming": facts["row_naming"],
             "crop_row_naming_note": facts["row_naming_note"],
+            "prompt_recipe_id": model.prompt_recipe_id,
+            "seed_recipe_id": seed_recipe_id,
+            "seed_label_schema_id": prompt_recipe(seed_recipe_id).label_schema_id,
+            "trained_on_override": {"used": False} if override is None else override,
+            "trained_on_override_note": "" if override is None else (
+                f"crops of {facts['roi_height']}x{facts['roi_width']} px with pixel contract "
+                f"{facts['pixel_contract']!r} (compression status {facts['compression']['status']!r}) are "
+                f"not ones model {model.run_id!r} was trained on ({override['model_trained_on_crops']}); "
+                f"sealed with the recorded override, reason: {override['reason']}"),
             "refined_component_inventory": inventory,
             "labeling_store_unapplied_saves": "not_checked_query_not_agreed_with_labeling_owner"}
 
@@ -360,7 +445,12 @@ def seal(
     editable_run: str,
     score_threshold: Optional[float] = None,
     part_outside_body_max_fraction: Optional[float] = None,
+    seed_recipe: Optional[str] = None,
+    allow_crops_the_model_was_not_trained_on: Optional[str] = None,
 ) -> dict[str, Any]:
+    if allow_crops_the_model_was_not_trained_on is not None and not str(
+            allow_crops_the_model_was_not_trained_on).strip():
+        raise SealRefused("--allow-crops-the-model-was-not-trained-on needs a reason")
     for label, name in (("crop run", crop_run), ("seed run", seed_run), ("editable run", editable_run)):
         if not _RUN_NAME.fullmatch(name):
             raise SealRefused(f"{label} name {name!r} must match {_RUN_NAME.pattern}")
@@ -381,19 +471,23 @@ def seal(
         raise SealRefused("a training store is named twice")
     files = models.verify_promptable_mask_model_files(model)
     environment = model_environment(model)
+    seed_recipe_id = resolve_seed_recipe(model, seed_recipe)
     parameters = effective_inference_parameters(
-        model.prompt_recipe_id, score_threshold=score_threshold,
+        seed_recipe_id, score_threshold=score_threshold,
         part_outside_body_max_fraction=part_outside_body_max_fraction,
     )
     sealed = [
         seal_store(target["path"], dataset_id=target["dataset_id"], campaign_dir=campaign_dir,
                    intermediate_dir=intermediate_dir, crop_run=crop_run, seed_run=seed_run,
                    editable_run=editable_run, model=model, environment=environment,
-                   parameters=parameters, task_keys=task_keys)
+                   parameters=parameters, task_keys=task_keys, seed_recipe_id=seed_recipe_id,
+                   trained_on_override_reason=allow_crops_the_model_was_not_trained_on)
         for target in targets
     ]
     return {"chain_id": CHAIN_ID, "campaign_dir": str(campaign_dir), "model_run_id": model.run_id,
             "model_status_at_seal": model.status, "verified_files": files,
+            "prompt_recipe_id": model.prompt_recipe_id, "seed_recipe_id": seed_recipe_id,
+            "seed_recipe": prompt_recipe(seed_recipe_id).as_record(),
             "inference_parameters": dict(parameters), "sealed": sealed}
 
 
@@ -419,6 +513,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="default: the model's prompt recipe's")
     parser.add_argument("--part-outside-body-max-fraction", type=float, default=None,
                         help="default: the model's prompt recipe's")
+    parser.add_argument("--seed-recipe", default=None,
+                        help="Write the seed with this recipe's rules, schema and labels in place of "
+                             "the model's registered recipe's. Allowed only when its prompts are "
+                             "exactly the registered recipe's. Both ids are sealed.")
+    parser.add_argument("--allow-crops-the-model-was-not-trained-on", metavar="REASON", default=None,
+                        help="Seal a store whose crop size or pixel contract name is not in the "
+                             "model's trained_on_crops, and record that, with this reason, in the "
+                             "task, the report and the seed run. A crop run with no pixel contract "
+                             "is still refused.")
     args = parser.parse_args(argv)
     from fisheye.registry.write_policy import running_inside_lsf_job
 
@@ -435,11 +538,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed_run=args.seed_run, editable_run=args.editable_run,
             score_threshold=args.score_threshold,
             part_outside_body_max_fraction=args.part_outside_body_max_fraction,
+            seed_recipe=args.seed_recipe,
+            allow_crops_the_model_was_not_trained_on=args.allow_crops_the_model_was_not_trained_on,
         )
     except (SealRefused, models.PromptableMaskModelError, FlowConfigError, FileExistsError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 65
     for item in result["sealed"]:
+        if item["trained_on_override_note"]:
+            print(f"note: {item['task_id']}: OVERRIDE USED: {item['trained_on_override_note']}. The task "
+                  "is sealed with this record; the seed run will carry it.", file=sys.stderr)
         if item["compression_note"]:
             print(f"note: {item['task_id']}: {item['compression_note']}. The task is sealed; the seed "
                   "run will record this.", file=sys.stderr)

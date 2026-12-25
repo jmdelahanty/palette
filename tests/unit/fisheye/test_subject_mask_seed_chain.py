@@ -130,6 +130,8 @@ def _values(tmp_path: Path, store: Path) -> dict[str, str]:
         "model_base_weights": "/models/sam3.pt",
         "model_base_weights_sha256": fx.BASE_SHA,
         "prompt_recipe_id": fx.RECIPE,
+        "seed_recipe_id": fx.RECIPE,
+        "trained_on_override": '{"used":false}',
         "score_threshold": "0.5",
         "part_outside_body_max_fraction": "0.2",
         "sam3_python": str(env / "bin" / "python"),
