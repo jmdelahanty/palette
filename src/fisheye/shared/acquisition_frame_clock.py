@@ -1802,6 +1802,21 @@ def _publish_acquisition_frame_clock_locked(
             source, schema_version=int(selected.record["schema_version"])
         ):
             return selected
+        # A clock stated from a producer profile and one stated from the lab
+        # Orange's own files describe different producers. A later import by
+        # the other route must not replace the selected clock as a side
+        # effect: the sealed loader would restate an external recording's
+        # start-up counter as a wall clock.
+        if selected is not None:
+            selected_kind = (selected.record.get("source") or {}).get("kind")
+            if (selected_kind == EXTERNAL_FRAME_TABLE_SOURCE_KIND) != (
+                source.source_kind == EXTERNAL_FRAME_TABLE_SOURCE_KIND
+            ):
+                raise AcquisitionFrameClockError(
+                    f"The selected frame clock was published from {selected_kind!r} and "
+                    f"this source is {source.source_kind!r}: a producer-profile clock "
+                    "and a sealed-route clock never replace each other."
+                )
 
     owner = str(uuid.uuid4())
     run_name = f"acquisition_frame_clock_{digest[:16]}"

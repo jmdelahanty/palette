@@ -467,6 +467,54 @@ def test_the_sealed_route_without_a_profile_still_states_a_wall_clock(tmp_path: 
     assert published.record["clock_surfaces"]["system_timestamp_ns"]["clock_role"] == "host_wall_clock"
 
 
+# ------------------------------------------------------------ neither route replaces the other
+
+
+def test_a_sealed_route_import_cannot_replace_a_published_external_clock(tmp_path: Path) -> None:
+    """Without this refusal a later sealed-route import of the same recording
+    (the recording importer, or the training-store base publisher) would select
+    a second clock stating the start-up counter as a wall clock."""
+
+    recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
+    _fix_mtimes(recording)
+    table = video.with_name(f"{video.stem}_meta.csv")
+    first = publish_acquisition_frame_clock(
+        _root(recording), _load(recording, table, frames=frames, camera_id=camera_id)
+    )
+
+    with pytest.raises(AcquisitionFrameClockError, match="never replace each other"):
+        import_acquisition_frame_clock(
+            _root(recording), recording_dir=recording, camera_id=camera_id, video_path=video,
+            expected_frame_count=frames,
+        )
+
+    selected = resolve_acquisition_frame_clock(_root(recording))
+    assert selected.record_sha256 == first.record_sha256
+    assert selected.record["source"]["kind"] == EXTERNAL_FRAME_TABLE_SOURCE_KIND
+    assert selected.record["clock_surfaces"]["system_timestamp_ns"] == SYSTEM_SURFACE
+    # The same external source still replays read-only.
+    again = publish_acquisition_frame_clock(
+        _root(recording), _load(recording, table, frames=frames, camera_id=camera_id)
+    )
+    assert again.record_sha256 == first.record_sha256
+
+
+def test_an_external_source_cannot_replace_a_published_sealed_route_clock(tmp_path: Path) -> None:
+    recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
+    _fix_mtimes(recording)
+    table = video.with_name(f"{video.stem}_meta.csv")
+    sealed = import_acquisition_frame_clock(
+        _root(recording), recording_dir=recording, camera_id=camera_id, video_path=video,
+        expected_frame_count=frames,
+    )
+
+    with pytest.raises(AcquisitionFrameClockError, match="never replace each other"):
+        publish_acquisition_frame_clock(
+            _root(recording), _load(recording, table, frames=frames, camera_id=camera_id)
+        )
+    assert resolve_acquisition_frame_clock(_root(recording)).record_sha256 == sealed.record_sha256
+
+
 # ------------------------------------------------------------ imports stay light
 
 
