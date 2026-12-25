@@ -393,6 +393,63 @@ how the frames were chosen:
   its frames were chosen. A version 1 list has no such entry, and its record is
   written exactly as before.
 
+#### Reaching the frames: sequential or exact seek
+
+The publisher reaches the chosen frames in one of two ways, set with
+`--decode-mode`. Both use the same PyNvVideoCodec decoder and store the same
+NV12 Y plane; row `i` of the base is the `i`-th chosen acquisition frame in
+both.
+
+| `--decode-mode` | What it decodes | Use it for |
+|---|---|---|
+| `sequential` (default) | Every frame from 0 through the last chosen frame. | A dense sample, or any video `exact_seek` refuses. |
+| `exact_seek` | For each chosen frame, its preceding keyframe through that frame (at most one keyframe interval, 25 frames in the lab full-frame videos measured, plus the decoder's few frames of latency). | A sparse sample of a long video, where decoding everything in between takes hours. |
+
+```bash
+scripts/py -m fisheye.utils.publish_sampled_training_base \
+  --destination /path/to/<recording>_training.zarr \
+  --scratch-root /scratch/$USER/job \
+  --video-path /path/to/camera.mp4 \
+  --source-frame-count 1588695 \
+  --frame-list /path/to/frames.json \
+  --recording-dir /path/to/recording \
+  --decode-mode exact_seek
+```
+
+- There is no automatic choice and no fallback. `exact_seek` either reads
+  every chosen frame with a proof that it is that frame, or refuses, names the
+  video and the reason, and says to use `sequential`.
+- It refuses, before a decoder opens, a video whose MP4 index has composition
+  offsets (B-frames, so presentation order differs from decode order), an
+  edit list that shifts the track, frame durations that are not constant from
+  time zero (variable frame rate or a gap), fewer frames than the selection
+  reaches, no keyframe at or before a chosen frame, or a chosen frame more
+  than 256 packets after its keyframe. The index is read by
+  `fisheye.diagnostics.video.container.video_track_sync_samples`.
+- It refuses, during decode, a seek whose keyframe packet, target packet or
+  packet count is not what the index names for that frame number, packet times
+  that go backwards, and a seek that passes 256 packets. Nothing is published.
+- The decoder is `fisheye.shared.pynvvc_exact_seek`, the one the acquisition
+  crop materialization and the arena geometry audit already use. Each frame
+  gets a new decoder.
+- A `sequential` base is written exactly as before the option existed: no new
+  attribute anywhere. An `exact_seek` base adds, on `raw_video`,
+  `decode_mode_requested`, `decode_mode_effective` and `exact_seek_decode`
+  (the decoder function and version, the proof, the packet limit, the number
+  of seeks, the total and the per-frame maximum of packets decoded, the
+  largest distance from a keyframe, the decoder latency seen, how many frames
+  needed the end-of-stream flush, and the container's timescale, frame
+  duration, frame count, keyframe count and largest keyframe interval), and
+  `decode_mode` in the publication record's `run_provenance.params`.
+  `decode_backend`, `import_method` and the pixel-contract attributes are the
+  same in both modes.
+- The `training_store` chain's `publish_base` step does not pass
+  `--decode-mode`, so chain-built bases are `sequential`.
+- That the two modes store byte-equal pixels on real NVDEC is asserted by the
+  GPU-marked test
+  `tests/unit/fisheye/test_sampled_training_exact_seek_decode.py::test_real_exact_seek_pixels_equal_real_sequential_pixels`.
+  Run it on the GPU node type you will use before the first production base.
+
 #### Frames that favour a moving fish
 
 A fixed step mostly lands on a resting larva. For a recording with an

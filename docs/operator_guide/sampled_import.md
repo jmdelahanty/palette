@@ -58,6 +58,7 @@ require it explicitly so an incomplete decode cannot masquerade as success.
 | `--config PATH` | Import config YAML (controls resolution, format, chunking) |
 | `--skip-tail-frames N` | Skip the last N frames (default: 0). See [below](#tail-frame-issues) |
 | `--gpu-id N` | CUDA device visible to PyNvVC |
+| `--decode-mode MODE` | `sequential` (default) decodes from frame 0 through the last selected frame. `exact_seek` decodes each selected frame from its preceding keyframe: the same stored pixels, much less decoding for a sparse sample of a long video. It refuses a video it cannot prove frame numbers for (B-frames, variable frame rate, a keyframe interval over 256 frames) instead of falling back, and records `decode_mode_requested`, `decode_mode_effective` and `exact_seek_decode` on `raw_video`. See [Reaching the frames](../training_data_workflow.md#reaching-the-frames-sequential-or-exact-seek). |
 
 Direct construction into the destination and overwrite-in-place are retired.
 The low-level PyNvVideoCodec importer is used only inside the atomic publisher.
