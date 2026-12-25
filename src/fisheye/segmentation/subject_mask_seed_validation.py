@@ -119,6 +119,38 @@ SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
 CROP_PIXELS_NOT_NAMED_REASON = "crop_pixels_not_named"
 # Arrays covered by the sealed payload digest, in this order.
 SEED_PAYLOAD_ARRAYS = ("masks_roi", "mask_probs_roi", SEED_VALID_ARRAY, SEED_REASON_ARRAY)
+
+
+def rows_without_named_crop_pixels(root: Any, refined_run: str) -> list[int]:
+    """Rows of an editable run whose seed wrote them as ``crop_pixels_not_named``. Reads only.
+
+    ``root`` is the store's root group and ``refined_run`` the name of a run
+    under ``refined_subject_masks_runs``. The editable run names the seed it
+    was made from (its ``seed_validity`` record); the seed stores a reason per
+    row and component, and a row without named crop pixels carries this reason
+    on every component. Such a row is not seeded, is not offered to a labeler
+    and cannot be exported, so the task builder leaves it out of every task
+    and the labeling review does not wait for it. One function for both, so
+    the two cannot disagree. Empty for a run that is absent, was not made from
+    a seed, or whose seed stores no reasons.
+    """
+
+    try:
+        refined = root["refined_subject_masks_runs"][str(refined_run)]
+    except KeyError:
+        return []
+    record = refined.attrs.get("seed_validity")
+    if not isinstance(record, Mapping) or record.get("source_stage") != "subject_mask_runs":
+        return []
+    try:
+        seed = root["subject_mask_runs"][str(record.get("source_run"))]
+    except KeyError:
+        return []
+    if SEED_REASON_ARRAY not in seed:
+        return []
+    reasons = np.asarray(seed[SEED_REASON_ARRAY][:])
+    code = SEED_REASON_CODES[CROP_PIXELS_NOT_NAMED_REASON]
+    return [int(row) for row in np.flatnonzero((reasons == code).any(axis=1))]
 _PROVENANCE_REQUIRED = (
     "source_stage", "source_run", "source_method", "source_channels", "source_crop_run",
 )
@@ -578,5 +610,6 @@ __all__ = [
     "SubjectMaskSeedValidationError",
     "require_published_run_view",
     "seed_payload_sha256",
+    "rows_without_named_crop_pixels",
     "validate_subject_mask_seed_run",
 ]

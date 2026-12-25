@@ -141,7 +141,7 @@ Both stores opened with `zarr.open_group(path, mode="r", use_consolidated=False)
 
 ## Labeling tasks leave the unnamed rows out
 
-The mask task builder (`fisheye.labeling.selection plan-masks`, with `--refined-run` and `--tasks-output`) reads the reasons of the seed the editable run was made from and puts no row with `crop_pixels_not_named` into any task (the user's decision, 2026-12-25: a mask drawn on such a row could not be exported, so it is not offered to a labeler). The rows stay in the selection record, whose digest is unchanged; each task's note names them and the reason; the command's summary lists them as `rows_without_named_crop_pixels`. A store with no such row, and a run not made from a seed, get the tasks they got before. Not combined with a split into parts.
+The mask task builder (`fisheye.labeling.selection plan-masks`, with `--refined-run` and `--tasks-output`) reads the reasons of the seed the editable run was made from (`fisheye.segmentation.subject_mask_seed_validation.rows_without_named_crop_pixels`, the one function the labeling review coverage also uses) and puts no row with `crop_pixels_not_named` into any task (the user's decision, 2026-12-25: a mask drawn on such a row could not be exported, so it is not offered to a labeler). The rows stay in the selection record, whose digest is unchanged; each task's note names them and the reason; the command's summary lists them as `rows_without_named_crop_pixels`. A store with no such row, and a run not made from a seed, get the tasks they got before. Not combined with a split into parts.
 
 ## Not done
 

@@ -103,42 +103,6 @@ ROWS_LEFT_OUT_REASON = (
 )
 
 
-def _rows_without_named_crop_pixels(source_path: str, refined_run: str, rows: list[int]) -> list[int]:
-    """Selected rows the mask seed wrote as ``crop_pixels_not_named``. Reads only.
-
-    The editable run names the seed it was made from (``seed_validity``); the
-    seed stores a reason per row and component. A run not made from a seed, or
-    a seed without reasons, leaves no row out.
-    """
-
-    from fisheye.segmentation.subject_mask_seed_validation import (
-        CROP_PIXELS_NOT_NAMED_REASON,
-        SEED_REASON_ARRAY,
-        SEED_REASON_CODES,
-    )
-    from fisheye.shared.zarr_helpers import open_zarr_group_direct
-
-    root = open_zarr_group_direct(source_path, mode="r")
-    try:
-        refined = root["refined_subject_masks_runs"][str(refined_run)]
-    except KeyError:
-        return []
-    record = refined.attrs.get("seed_validity")
-    seed_name = record.get("source_run") if isinstance(record, dict) else None
-    if not seed_name or record.get("source_stage") != "subject_mask_runs":
-        return []
-    try:
-        seed = root["subject_mask_runs"][str(seed_name)]
-    except KeyError:
-        return []
-    if SEED_REASON_ARRAY not in seed:
-        return []
-    reasons = seed[SEED_REASON_ARRAY][:]
-    code = SEED_REASON_CODES[CROP_PIXELS_NOT_NAMED_REASON]
-    unnamed = (reasons == code).any(axis=1)
-    return [row for row in rows if 0 <= row < len(unnamed) and bool(unnamed[row])]
-
-
 def _plan_masks(args: argparse.Namespace) -> int:
     output = Path(args.output).expanduser().resolve()
     tasks_output = (
@@ -160,9 +124,13 @@ def _plan_masks(args: argparse.Namespace) -> int:
     selected_rows = [int(row["source_row"]) for row in record["rows"]]
     rows_left_out: list[int] = []
     if tasks_output is not None and args.refined_run:
-        rows_left_out = _rows_without_named_crop_pixels(
-            str(record["source"]["path"]), args.refined_run, selected_rows
-        )
+        from fisheye.segmentation.subject_mask_seed_validation import rows_without_named_crop_pixels
+        from fisheye.shared.zarr_helpers import open_zarr_group_direct
+
+        unnamed = set(rows_without_named_crop_pixels(
+            open_zarr_group_direct(str(record["source"]["path"]), mode="r"), args.refined_run
+        ))
+        rows_left_out = [row for row in selected_rows if row in unnamed]
     empty_seed_rows = None
     if args.split_empty_seed:
         if tasks_output is None or not args.refined_run:
