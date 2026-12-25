@@ -112,6 +112,40 @@ Refined eye-authoring policy:
 - operator, geometry, and training consumers that require refined eye identity
   should consume `eye_left` / `eye_right`, not `eyes_union`
 
+Adult Danionella refined schema (added 2026-12-24; design:
+`docs/design/2026-12-24-mask-schema-eyes-rostral-caudal/README.md`):
+
+- `label_schema_id = "subject_v1_eyes_rostral_caudal"`
+- `mask_labels = ["subject_body", "eyes_both", "swim_bladder_rostral",
+  "swim_bladder_caudal"]`, all required
+- this is a second refined authoring target beside `subject_v1_lr`, and a
+  distinct schema: `eyes_both` (both eyes in one channel, no left/right) is the
+  refined eye component of this schema, and the swim bladder is its rostral
+  and caudal chambers. The eye-authoring policy above is unchanged for the v1
+  schemas: `eyes_union` is still not a refined eye authority, and
+  `subject_v1_union` is still not a refined target.
+- an editable run gets this id only when its components are exactly these four
+  in this order (`_infer_refined_label_schema_id`); any other set of these
+  names is `refined_subject_v1_custom`, as before.
+- the editable-run writer copies the four components from a
+  `subject_mask_runs` source of this schema. A component that source does not
+  have (`swim_bladder`, `eyes_union`, `eye_left`, `eye_right`) is refused. For
+  v1 sources an absent component still seeds an empty channel, as before.
+- no eye geometry, eye contours or eye-pair relation are written for
+  `eyes_both`; those exist only for the `eye_left` / `eye_right` pair.
+- `validate_refined_subject_mask_contract` takes the required components from
+  the declared schema: a run that declares `subject_v1_eyes_rostral_caudal`
+  must have exactly these labels, all available and each with a component
+  review status. Every other run (declaring `subject_v1_lr`, a partial or
+  custom id, or none) is held to the fixed `subject_body`, `eye_left`,
+  `eye_right`, `swim_bladder` set, exactly as before. The report names the
+  set it used (`required_components`, `required_components_basis`).
+- mask-local QC policy (`_component_metric_qc_policy`): each chamber is gated
+  with the `swim_bladder` values; `eyes_both` uses the single-eye values with
+  two pieces allowed and a largest-piece floor of 0.45.
+- the smart finalizer (`finalize_subject_masks`) refuses a source run of this
+  schema; the training export refuses it until a projection is defined.
+
 Writers must always persist:
 
 - `label_schema_id`
