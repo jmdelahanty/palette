@@ -481,6 +481,9 @@ def _plan_seed_masks(
         else np.zeros(kept.size, dtype=np.int32)
     )
     mask_path = f"{MASK_FAMILY}/{mask_run}"
+    mask_rows = mask_rows_record(
+        anchor, used_rows.tolist(), [source["row_digests"][int(row)] for row in used_rows]
+    )
     record = {
         "schema_id": MASK_ANCHOR_BOXES_SCHEMA_ID,
         "schema_version": MASK_ANCHOR_BOXES_SCHEMA_VERSION,
@@ -492,9 +495,10 @@ def _plan_seed_masks(
         "mask_component_review_status": source["review_status"],
         "mask_row_validity_rule": source["validity_rule"],
         "centroid_rule": MASK_HEAD_POINT_METHOD,
-        "mask_rows": mask_rows_record(
-            anchor, used_rows.tolist(), [source["row_digests"][int(row)] for row in used_rows]
-        ),
+        "mask_rows": mask_rows,
+        # The same digest as mask_rows.rows_sha256, at the top of the record
+        # where a training set's box rule copies it from.
+        "mask_rows_sha256": mask_rows["rows_sha256"],
         "crop_run": f"crop_runs/{crop_name}",
         "crop_origin_array": MASK_CROP_ORIGIN_ARRAY,
         "source_refined_run": f"{REFINED_FAMILY}/{source_run}",

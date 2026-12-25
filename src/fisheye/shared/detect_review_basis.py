@@ -15,11 +15,10 @@ and this module reads the evidence from the run's record or refuses.
   centre of a mask a person reviewed. Recorded with method ``algorithmic``.
   Its run carries its own record (``source_mask_anchor``), so a mask-derived
   run has no keypoint record to be accepted on and a keypoint-derived run has
-  no mask record. Its evidence needs the mask pixels as they are now, read
-  under the row digest rule of ``fisheye.training.mask_derivation_currency``,
-  which this layer cannot import: the check is
-  ``fisheye.training.mask_centroid_anchor.mask_anchor_basis_evidence``, and
-  ``review_basis_evidence`` here refuses the basis and names it.
+  no mask record. Its check reads the mask run as it is now
+  (``fisheye.shared.reviewed_mask_rows``): the component must still be
+  approved, and every mask row a box was placed on must still be a reviewed
+  row with the pixel digest the tool recorded.
 
 None claims that a person looked at the run's frames. The review method
 vocabulary (``manual``, ``algorithmic``, ``hybrid``, ``spotcheck``) is not
@@ -51,6 +50,17 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
+from fisheye.shared.mask_row_pixel_digest import ROW_PIXEL_DIGEST_RULE, read_row_pixel_digests
+from fisheye.shared.reviewed_mask_rows import (
+    MASK_ANCHOR_COMPONENTS,
+    MASK_CENTROID_POINT_RULE,
+    MASK_FAMILY,
+    approved_mask_run,
+    dense_masks,
+    row_supervision,
+    rows_sha256,
+    valid_mask_rows,
+)
 from fisheye.shared.zarr.materialized_pose_training_source import _sha256_recovered_array
 from fisheye.shared.zarr.training_detection_producer_artifact import array_payload_sha256
 
@@ -89,6 +99,7 @@ WRITTEN_BOXES_KEY = "written_boxes"
 WRITTEN_BOXES_DIGEST_RULE = "palette.ndarray_payload.v1"
 
 _TRAINING_USES = {"training", "analysis_and_training"}
+_REPORTED_ROWS = 10
 
 
 class ReviewBasisError(ValueError):
@@ -314,13 +325,107 @@ class ReviewBasis:
     check: Callable[[Any, Any], dict[str, Any]]
 
 
-def _derived_from_masks(refined_run: Any, root: Any = None) -> dict[str, Any]:
-    raise ReviewBasisError(
-        f"Review basis {REVIEW_BASIS_DERIVED_FROM_MASKS!r} is checked against the mask "
-        "pixels as they are now, by "
-        "fisheye.training.mask_centroid_anchor.mask_anchor_basis_evidence; "
-        "this reader cannot see them and accepts nothing on that basis."
+def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
+    """Evidence for ``derived_from_reviewed_masks``, or refuse.
+
+    The run must carry the mask record of the anchor tool with a box for every
+    frame. Its boxes must still be the ones the tool wrote, the mask run it
+    names must still have the component approved, and every mask row a box
+    was placed on must still be a reviewed row with the pixels the tool read.
+    A run seeded from keypoints carries no mask record and is refused.
+    """
+
+    record = _record(refined_run, SOURCE_MASK_ANCHOR_ATTR, MASK_ANCHOR_BOXES_SCHEMA_ID)
+    component = record.get("mask_component")
+    mask_path = str(record.get("mask_run") or "")
+    used = valid_mask_rows(record)
+    if (
+        record.get("schema_version") != MASK_ANCHOR_BOXES_SCHEMA_VERSION
+        or record.get("anchor_source_kind") != ANCHOR_SOURCE_KIND_MASK_CENTROID
+        or component not in MASK_ANCHOR_COMPONENTS
+        or record.get("anchor") != component
+        or record.get("centroid_rule") != MASK_CENTROID_POINT_RULE
+        or not mask_path.startswith(f"{MASK_FAMILY}/")
+        or used is None
+        or used[0] == []
+        or record.get("mask_rows_sha256") != rows_sha256(used[0], used[1])
+        or record.get("box_count") != len(used[0])
+    ):
+        raise ReviewBasisError(
+            "The run's record does not show boxes placed on the centres of a "
+            "reviewed mask, one recorded mask row per box."
+        )
+    without = record.get("frames_without_anchor")
+    if without != []:
+        count = len(without) if isinstance(without, list) else "some"
+        raise ReviewBasisError(
+            f"The run was written without a box for {count} frame(s) whose mask gave "
+            "no centre. Those frames need a person's decision in the box app, and "
+            "the run is then accepted after that review session, not on the masks' "
+            "review."
+        )
+    current = _require_written_boxes_unchanged(
+        refined_run, record, placed_on="reviewed mask centres"
     )
+    mask_name = mask_path.split("/", 1)[1]
+    mask, labels, status = approved_mask_run(
+        root, mask_name, str(component), error=ReviewBasisError
+    )
+    masks = dense_masks(mask, labels, label=mask_path, error=ReviewBasisError)
+    total = int(masks.shape[0])
+    rows, digests = used
+    if max(rows) >= total:
+        raise ReviewBasisError(
+            f"{mask_path} now has {total} rows; the record names row {max(rows)}."
+        )
+    supervised, rule = row_supervision(
+        mask, labels, str(component), total, label=mask_path, error=ReviewBasisError
+    )
+    if rule != record.get("mask_row_validity_rule"):
+        raise ReviewBasisError(
+            f"Which rows of {mask_path} count as reviewed is now decided by {rule}, "
+            f"not by {record.get('mask_row_validity_rule')} as when the boxes were placed."
+        )
+    unreviewed = [row for row in rows if not supervised[row]]
+    if unreviewed:
+        raise ReviewBasisError(
+            f"{len(unreviewed)} mask row(s) the boxes were placed on are no longer "
+            f"reviewed rows of {mask_path} (rule {rule}), starting with rows "
+            f"{unreviewed[:_REPORTED_ROWS]}."
+        )
+    now = read_row_pixel_digests(masks, tuple(labels), (str(component),), rows)
+    changed = [row for row, digest in zip(rows, digests) if now[row] != digest]
+    if changed:
+        raise ReviewBasisError(
+            f"{len(changed)} of {len(rows)} {component!r} mask rows of {mask_path} were "
+            "changed after the boxes were placed on them: rows "
+            f"{changed[:_REPORTED_ROWS]}{' and more' if len(changed) > _REPORTED_ROWS else ''}. "
+            "The boxes are centred on the masks as they were. Seed the run again "
+            "from the corrected masks, or accept it after a review session."
+        )
+    return {
+        "run_record": SOURCE_MASK_ANCHOR_ATTR,
+        "anchor": record.get("anchor"),
+        "anchor_source_kind": record.get("anchor_source_kind"),
+        "mask_run": mask_path,
+        "mask_component": component,
+        "mask_component_review_status_when_seeded": record.get("mask_component_review_status"),
+        "mask_component_review_status_at_acceptance": status,
+        "mask_row_validity_rule": rule,
+        "centroid_rule": record.get("centroid_rule"),
+        "crop_run": record.get("crop_run"),
+        "mask_rows_compared_at_acceptance": "equal to the record's mask_rows digests",
+        "mask_rows_at_acceptance": {
+            "digest_rule": ROW_PIXEL_DIGEST_RULE,
+            "channels": [component],
+            "row_count": len(rows),
+            "rows_sha256": rows_sha256(rows, [now[row] for row in rows]),
+        },
+        "box_count": record.get("box_count"),
+        "boxes_compared_at_acceptance": "equal to the record's " + WRITTEN_BOXES_KEY,
+        "boxes_at_acceptance": current,
+        "frames_reviewed_at_acceptance": False,
+    }
 
 
 # Every basis, by name. To add one, add an entry; no caller changes.

@@ -26,10 +26,7 @@ from fisheye.shared.detect_review_basis import (
 )
 from fisheye.shared.mask_geometry import mask_pixel_centroid
 from fisheye.training import mask_centroid_anchor
-from fisheye.training.mask_derivation_currency import (
-    ROW_PIXEL_DIGEST_RULE,
-    mask_run_row_pixel_digests,
-)
+from fisheye.shared.mask_row_pixel_digest import ROW_PIXEL_DIGEST_RULE, read_row_pixel_digests
 from fisheye.training.mask_tail_keypoints import (
     MASK_HEAD_POINT_METHOD,
     mask_centroid_head_points,
@@ -251,8 +248,8 @@ def test_boxes_are_centred_on_the_swim_bladder_mask_centre_on_the_camera_frame(
     assert record["size_rule"] == seed.SIZE_RULE and record["edge_rule"] == seed.EDGE_RULE
     # One digest per mask row used, under the mask derivation row digest rule.
     mask = root[f"refined_subject_masks_runs/{MASK_RUN}"]
-    digests = mask_run_row_pixel_digests(
-        mask["masks_roi"], mask_fx.SEED_LABELS, ("swim_bladder",), [0, 1, 2]
+    digests = read_row_pixel_digests(
+        mask["masks_roi"], tuple(mask_fx.SEED_LABELS), ("swim_bladder",), [0, 1, 2]
     )
     assert record["mask_rows"]["digest_rule"] == ROW_PIXEL_DIGEST_RULE
     assert record["mask_rows"]["channels"] == ["swim_bladder"]
@@ -515,10 +512,12 @@ def test_a_mask_run_is_never_accepted_on_the_keypoints_nor_a_keypoint_run_on_the
     assert "carries no palette.refined_detect_keypoint_anchor_boxes record" in out["error"]
     assert _status(store) is None
 
-    # The shared reader accepts nothing on the mask basis: it cannot see the pixels.
+    # The basis is one entry of the shared table: the shared reader checks it.
     run = _open(store)["refined_detect_runs"][NEW_RUN]
-    with pytest.raises(ReviewBasisError, match="mask_anchor_basis_evidence"):
-        review_basis_evidence(run, REVIEW_BASIS_DERIVED_FROM_MASKS, root=_open(store))
+    evidence = review_basis_evidence(run, REVIEW_BASIS_DERIVED_FROM_MASKS, root=_open(store))
+    assert evidence["run_record"] == SOURCE_MASK_ANCHOR_ATTR
+    with pytest.raises(ReviewBasisError, match="carries no palette.refined_detect_keypoint"):
+        review_basis_evidence(run, REVIEW_BASIS_DERIVED_FROM_KEYPOINTS, root=_open(store))
 
     other = tmp_path / "keypoints"
     other.mkdir()
@@ -555,3 +554,534 @@ def test_the_command_takes_the_mask_source_and_is_a_dry_run_unless_told_to_apply
         "would_write", "masks", "swim_bladder", 3
     )
     assert NEW_RUN not in _open(store)["refined_detect_runs"]
+
+
+# --------------------------------------------------------------------------
+# the centre must be on the swim bladder
+
+def _draw_pixels(store: Path, row: int, pixels: np.ndarray) -> None:
+    """A person redraws one row's swim bladder as these pixels and applies it."""
+
+    edit = _open(store, "r+")[f"refined_subject_masks_runs/{MASK_RUN}"]
+    edit["masks_roi"][row, SWIM] = pixels.astype(np.uint8)
+    applied = np.asarray(edit["edit_applied"][:])
+    applied[row, SWIM] = True
+    edit["edit_applied"][:] = applied
+
+
+def _blobs(*centres_xy, half: int = 3) -> np.ndarray:
+    pixels = np.zeros((mask_fx.ROI, mask_fx.ROI), dtype=np.uint8)
+    for x, y in centres_xy:
+        pixels[y - half:y + half, x - half:x + half] = 1
+    return pixels
+
+
+def _ring() -> np.ndarray:
+    yy, xx = np.mgrid[: mask_fx.ROI, : mask_fx.ROI]
+    distance = np.hypot(xx - 73, yy - 63)
+    return ((distance >= 5) & (distance <= 8)).astype(np.uint8)
+
+
+def _edge_blob() -> np.ndarray:
+    pixels = np.zeros((mask_fx.ROI, mask_fx.ROI), dtype=np.uint8)
+    pixels[60:66, 0:6] = 1  # cut off by the left edge of the crop
+    return pixels
+
+
+SHAPE_CASES = [
+    # Two pieces: the mean of their pixels, (48.0, 43.0), is on water.
+    (_blobs((73, 63), (23, 23)), "mask_not_one_component"),
+    # One piece that is cut off by the crop's edge.
+    (_edge_blob(), "mask_touches_crop_border"),
+    # One whole piece whose centre falls in its hole.
+    (_ring(), "mask_centre_not_on_mask"),
+]
+
+
+@pytest.mark.parametrize(("pixels", "reason"), SHAPE_CASES, ids=[case[1] for case in SHAPE_CASES])
+def test_a_mask_whose_centre_is_not_on_the_swim_bladder_gives_no_anchor(
+    chain_store, pixels: np.ndarray, reason: str
+) -> None:
+    store = _mask_store(chain_store)
+    _draw_pixels(store, 1, pixels)
+    source = mask_centroid_anchor.read_mask_anchors(
+        _open(store), mask_run=MASK_RUN, component="swim_bladder"
+    )
+    assert source["no_anchor_reason"] == [None, reason, None]
+    assert np.isnan(source["points_roi"][1]).all() and np.isfinite(source["points_roi"][[0, 2]]).all()
+    before = _tree_bytes(store)
+
+    with pytest.raises(ValueError, match=rf"{reason}: frames \[1\]"):
+        _seed(store, apply=True)
+    assert _tree_bytes(store) == before
+
+    # Left for the box app like the other reasons.
+    report = _seed(store, apply=True, leave_frames_without_anchor=True)
+    assert (report["boxes"], report["frames_with_boxes"]) == (2, 2)
+    assert report["frames_without_anchor"] == [
+        {"source_box_row": 1, "frame_index": 1, "mask_row": 1, "reason": reason}
+    ]
+    record = _open(store)["refined_detect_runs"][NEW_RUN].attrs[SOURCE_MASK_ANCHOR_ATTR]
+    assert record["mask_rows"]["rows"] == [0, 2]
+
+
+def test_the_two_blob_centre_would_have_been_on_water() -> None:
+    pixels = _blobs((73, 63), (23, 23))
+    centre = mask_pixel_centroid(pixels) + 0.5
+    np.testing.assert_allclose(centre, [48.0, 43.0])
+    assert pixels[int(centre[1]), int(centre[0])] == 0
+    # A whole, single piece away from the edge keeps its anchor.
+    assert mask_centroid_anchor._mask_shape_reason(_blobs((73, 63)), np.array([73.0, 63.0])) is None
+    # The pixel that holds the centre is the one tested, not a neighbour: a
+    # single pixel (50, 40) has its centre at (50.5, 40.5), inside itself.
+    one = np.zeros((mask_fx.ROI, mask_fx.ROI), dtype=np.uint8)
+    one[40, 50] = 1
+    np.testing.assert_allclose(mask_pixel_centroid(one) + 0.5, [50.5, 40.5])
+    assert mask_centroid_anchor._mask_shape_reason(one, mask_pixel_centroid(one) + 0.5) is None
+    assert mask_centroid_anchor._mask_shape_reason(one, np.array([51.5, 41.5])) == "mask_centre_not_on_mask"
+    # Pieces that touch only at a corner are one 8-connected piece.
+    diagonal = _blobs((70, 60), (76, 66))
+    assert mask_centroid_anchor._mask_shape_reason(diagonal, mask_pixel_centroid(diagonal) + 0.5) is None
+
+
+# --------------------------------------------------------------------------
+# refusals of the mask source
+
+def _mask_group(store: Path):
+    return _open(store, "r+")[f"refined_subject_masks_runs/{MASK_RUN}"]
+
+
+def _incomplete(store: Path) -> None:
+    _mask_group(store).attrs["palette_run_completion_status"] = "running"
+
+
+def _channel_unavailable(store: Path) -> None:
+    group = _mask_group(store)
+    available = np.asarray(group["available_channels"][:])
+    available[SWIM] = False
+    group["available_channels"][:] = available
+
+
+def _value_two(store: Path) -> None:
+    _mask_group(store)["masks_roi"][0, SWIM, 62, 72] = 2
+
+
+def _frames_of_other_rows(store: Path) -> None:
+    group = _mask_group(store)
+    group["frame_indices"][:] = np.asarray(group["frame_indices"][:])[::-1]
+
+
+def _crop_row_twice(store: Path) -> None:
+    group = _mask_group(store)
+    rows = np.asarray(group["source_crop_row_ids"][:])
+    rows[1] = rows[0]
+    group["source_crop_row_ids"][:] = rows
+
+
+def _crop_row_twice_with_its_frame(store: Path) -> None:
+    # Two mask rows that both claim crop row 0, frame and all.
+    group = _mask_group(store)
+    rows = np.asarray(group["source_crop_row_ids"][:])
+    frames = np.asarray(group["frame_indices"][:])
+    rows[1], frames[1] = rows[0], frames[0]
+    group["source_crop_row_ids"][:] = rows
+    group["frame_indices"][:] = frames
+
+
+def _crop_origin_off_the_frame(store: Path) -> None:
+    origin = _open(store, "r+")["crop_runs"][chain_fx.CROP_RUN]["roi_coordinates_full"]
+    values = np.asarray(origin[:])
+    values[0] = (200, 0)
+    origin[:] = values
+
+
+def _crops_not_at_camera_scale(store: Path) -> None:
+    sizes = _open(store, "r+")["crop_runs"][chain_fx.CROP_RUN]["roi_sizes_full"]
+    sizes[:] = np.full(sizes.shape, mask_fx.ROI // 2, dtype=sizes.dtype)
+
+
+def _no_crop_origins(store: Path) -> None:
+    del _open(store, "r+")["crop_runs"][chain_fx.CROP_RUN]["roi_coordinates_full"]
+
+
+SOURCE_REFUSALS = [
+    (_incomplete, "is not a complete run"),
+    (_channel_unavailable, "does not declare its 'swim_bladder' channel available"),
+    (_value_two, "masks must hold only 0 and 1"),
+    (_frames_of_other_rows, "rows do not match the rows of crop run"),
+    (_crop_row_twice, "rows do not match the rows of crop run"),
+    (_crop_row_twice_with_its_frame, "rows do not match the rows of crop run"),
+    (_crop_origin_off_the_frame, "1 reviewed mask row.s. put 'swim_bladder' outside the camera frame"),
+    (_crops_not_at_camera_scale, "is not stored at camera scale as one square size"),
+    (_no_crop_origins, "does not record where its crops sit in the camera frame"),
+]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"), SOURCE_REFUSALS, ids=[case[0].__name__.strip("_") for case in SOURCE_REFUSALS]
+)
+def test_a_mask_run_that_cannot_place_a_reviewed_centre_on_the_frame_is_refused(
+    chain_store, change, message: str
+) -> None:
+    store = _mask_store(chain_store)
+    change(store)
+    before = _tree_bytes(store)
+    with pytest.raises(ValueError, match=message):
+        _seed(store, apply=True)
+    assert _tree_bytes(store) == before
+
+
+def test_the_mask_source_is_not_offered_on_a_recovered_store(tmp_path: Path, capsys) -> None:
+    from tests.unit.fisheye import test_recovered_training_frame_base as recovered
+
+    store = recovered._store_with_accepted_boxes(tmp_path, capsys)
+    with pytest.raises(ValueError, match="not offered on a recovered store"):
+        seed.seed_refined_detect_from_keypoint_anchor(
+            store, anchor="swim_bladder", run_name=NEW_RUN, anchor_source="masks",
+            mask_run=MASK_RUN,
+        )
+
+
+def _add_target_valid(store: Path, valid: np.ndarray) -> None:
+    _mask_group(store).create_array("target_valid_channels", data=valid)
+
+
+def test_a_runs_own_target_valid_channels_is_not_ignored(chain_store) -> None:
+    store = _mask_store(chain_store)
+    valid = np.ones((3, len(mask_fx.SEED_LABELS)), dtype=bool)
+    valid[1, SWIM] = False
+    _add_target_valid(store, valid)
+
+    with pytest.raises(ValueError, match=r"mask_row_not_reviewed: frames \[1\]"):
+        _seed(store, apply=True)
+
+    report = _seed(store, apply=True, leave_frames_without_anchor=True)
+    record = _open(store)["refined_detect_runs"][NEW_RUN].attrs[SOURCE_MASK_ANCHOR_ATTR]
+    assert report["boxes"] == 2
+    assert record["mask_row_validity_rule"] == (
+        "supervised_where_seed_valid_or_edit_applied+target_valid_channels"
+    )
+
+
+def test_target_valid_channels_of_another_shape_is_refused(chain_store) -> None:
+    store = _mask_store(chain_store)
+    _add_target_valid(store, np.ones((3, 2), dtype=bool))
+    with pytest.raises(ValueError, match="target_valid_channels is not .rows, channels."):
+        _seed(store, apply=True)
+
+
+def _unequal_boxes(store: Path, sizes_px) -> None:
+    """The accepted boxes get unequal sizes, as a review in the box app can leave them."""
+
+    boxes = _open(store, "r+")["refined_detect_runs"][chain_fx.REFINED_RUN]["instances"]["bbox_norm_coords"]
+    values = np.asarray(boxes[:])
+    values[:, 2:] = np.asarray(sizes_px, dtype=np.float64) / [FRAME_W, FRAME_H]
+    boxes[:] = values
+
+
+def test_the_size_is_the_median_of_the_accepted_boxes_not_the_first_or_the_mean(chain_store) -> None:
+    store = _mask_store(chain_store)
+    # Widths 12, 30, 18 and heights 26, 10, 14: medians 18 and 14, first box
+    # 12 x 26, means 20 x 16.67.
+    _unequal_boxes(store, [(12, 26), (30, 10), (18, 14)])
+
+    report = _seed(store, apply=True)
+
+    assert report["box_size_px"] == pytest.approx([18.0, 14.0], abs=1e-4)
+    boxes = np.asarray(
+        _open(store)["refined_detect_runs"][NEW_RUN]["instances"]["bbox_norm_coords"][:], dtype=np.float64
+    )
+    assert boxes[:, 2:] * [FRAME_W, FRAME_H] == pytest.approx(np.tile([18.0, 14.0], (3, 1)), abs=1e-4)
+    assert boxes[:, :2] * [FRAME_W, FRAME_H] == pytest.approx(_expected_centres(store), abs=1e-4)
+
+
+def test_the_size_reads_every_accepted_box_also_one_left_without_an_anchor(chain_store) -> None:
+    store = _mask_store(chain_store, empty=[(1, "swim_bladder")])
+    _unequal_boxes(store, [(12, 26), (30, 10), (18, 14)])
+    report = _seed(store, apply=True, leave_frames_without_anchor=True)
+    # The median of all three, not of the two boxes written (15 x 20).
+    assert report["box_size_px"] == pytest.approx([18.0, 14.0], abs=1e-4)
+
+
+# --------------------------------------------------------------------------
+# refusals of the acceptance basis
+
+def _seeded(chain_store) -> Path:
+    store = _mask_store(chain_store)
+    _seed(store, apply=True)
+    return store
+
+
+def _record(store: Path) -> dict:
+    return dict(_open(store)["refined_detect_runs"][NEW_RUN].attrs[SOURCE_MASK_ANCHOR_ATTR])
+
+
+def _write_record(store: Path, record: dict) -> None:
+    _open(store, "r+")["refined_detect_runs"][NEW_RUN].attrs[SOURCE_MASK_ANCHOR_ATTR] = record
+
+
+def test_a_row_validity_rule_that_changed_since_seeding_is_refused(chain_store, capsys) -> None:
+    store = _seeded(chain_store)
+    # Every row still reviewed, but now by another rule than the one recorded.
+    _add_target_valid(store, np.ones((3, len(mask_fx.SEED_LABELS)), dtype=bool))
+
+    code, out = _accept(store, capsys)
+
+    assert code == 1 and _status(store) is None
+    assert "is now decided by supervised_where_seed_valid_or_edit_applied+target_valid_channels" in out["error"]
+
+
+def test_an_incomplete_or_unavailable_mask_run_is_refused_at_acceptance(chain_store, capsys) -> None:
+    store = _seeded(chain_store)
+    _incomplete(store)
+    code, out = _accept(store, capsys)
+    assert code == 1 and "is not a complete run" in out["error"]
+    _mask_group(store).attrs["palette_run_completion_status"] = "complete"
+
+    masks = _mask_group(store)["masks_roi"]
+    del _open(store, "r+")[f"refined_subject_masks_runs/{MASK_RUN}"]["masks_roi"]
+    code, out = _accept(store, capsys)
+    assert code == 1 and "has no dense masks_roi" in out["error"]
+    assert _status(store) is None and masks is not None
+
+
+def test_a_record_whose_row_digests_were_edited_is_refused(chain_store, capsys) -> None:
+    store = _seeded(chain_store)
+    masks = _mask_group(store)["masks_roi"]
+    masks[2, SWIM, 62, 97] = 1 - int(masks[2, SWIM, 62, 97])
+    record = _record(store)
+    new_digest = read_row_pixel_digests(
+        masks, tuple(mask_fx.SEED_LABELS), ("swim_bladder",), [2]
+    )[2]
+
+    # The row's digest replaced by the corrected mask's, and nothing else.
+    rows = dict(record["mask_rows"])
+    rows["row_sha256"] = [*rows["row_sha256"][:2], new_digest]
+    _write_record(store, {**record, "mask_rows": rows})
+    code, out = _accept(store, capsys)
+    assert code == 1 and "does not show boxes placed on the centres" in out["error"]
+
+    # The digest over the rows recomputed too, but not the record's own copy of it.
+    from fisheye.shared.reviewed_mask_rows import mask_rows_record
+
+    rebuilt = mask_rows_record("swim_bladder", rows["rows"], rows["row_sha256"])
+    _write_record(store, {**record, "mask_rows": rebuilt})
+    code, out = _accept(store, capsys)
+    assert code == 1 and "does not show boxes placed on the centres" in out["error"]
+    assert _status(store) is None
+
+    # The record's own copy recomputed, but not the digest inside mask_rows.
+    stale = {**rows, "rows_sha256": record["mask_rows"]["rows_sha256"]}
+    _write_record(store, {**record, "mask_rows": stale, "mask_rows_sha256": rebuilt["rows_sha256"]})
+    code, out = _accept(store, capsys)
+    assert code == 1 and "does not show boxes placed on the centres" in out["error"]
+
+    # Rows not one per box.
+    fewer = mask_rows_record("swim_bladder", [0, 1], record["mask_rows"]["row_sha256"][:2])
+    _write_record(store, {**record, "mask_rows": fewer, "mask_rows_sha256": fewer["rows_sha256"]})
+    code, out = _accept(store, capsys)
+    assert code == 1 and "does not show boxes placed on the centres" in out["error"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"schema_version": 2},
+        {"anchor_source_kind": "reviewed_keypoint"},
+        {"centroid_rule": "another_rule_v9"},
+        {"mask_component": "eye_left", "anchor": "eye_left"},
+        {"anchor": "eye_left"},
+        {"mask_run": f"subject_mask_runs/{mask_fx.SEED_RUN}"},
+    ],
+    ids=lambda changes: "+".join(changes),
+)
+def test_a_record_that_is_not_the_mask_tools_record_is_refused(chain_store, capsys, changes) -> None:
+    store = _seeded(chain_store)
+    _write_record(store, {**_record(store), **changes})
+    code, out = _accept(store, capsys)
+    assert code == 1 and "does not show boxes placed on the centres" in out["error"]
+    assert _status(store) is None
+
+
+def test_a_mask_run_that_lost_rows_is_refused(chain_store, capsys) -> None:
+    store = _seeded(chain_store)
+    record = _record(store)
+    from fisheye.shared.reviewed_mask_rows import mask_rows_record
+
+    moved = mask_rows_record("swim_bladder", [0, 1, 7], record["mask_rows"]["row_sha256"])
+    _write_record(store, {**record, "mask_rows": moved, "mask_rows_sha256": moved["rows_sha256"]})
+    code, out = _accept(store, capsys)
+    assert code == 1 and "now has 3 rows; the record names row 7" in out["error"]
+
+
+# --------------------------------------------------------------------------
+# a run accepted on the masks: training set, export and crop gate
+
+def _accepted(chain_store, capsys) -> Path:
+    store = _seeded(chain_store)
+    code, out = _accept(store, capsys)
+    assert code == 0, out
+    return store
+
+
+def _crop_gate(store: Path):
+    from fisheye.shared.zarr.training_dataset_composition import (
+        validate_training_detection_review_base,
+    )
+
+    return validate_training_detection_review_base(
+        store, detect_run_id=chain_fx.DETECT_RUN, refined_run_id=NEW_RUN
+    )
+
+
+def test_a_run_accepted_on_the_masks_is_named_exported_and_recorded_with_its_rule(
+    chain_store, tmp_path, capsys
+) -> None:
+    from fisheye.shared.zarr.detect_training_box_source import (
+        BOX_SOURCE_KEY,
+        BOX_SOURCES_KEY,
+        BOXES_COMPARED_WITH_ACCEPTANCE,
+    )
+    from tests.unit.fisheye import test_prepare_detect_training_named_run as named_fx
+
+    store = _accepted(chain_store, capsys)
+    # The run has no detector row of its own; the review it was placed from has.
+    assert "source_detect_run" not in _open(store)[f"refined_detect_runs/{NEW_RUN}"].attrs
+    assert _crop_gate(store).refined_run_id == NEW_RUN
+
+    manifest_path = named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN)
+
+    record = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
+    assert record["refined_run"] == NEW_RUN
+    assert record["review"]["review_basis"] == REVIEW_BASIS_DERIVED_FROM_MASKS
+    assert record["review"]["method"] == "algorithmic"
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+    stored = _record(store)
+    rule = record["box_rule"]
+    assert rule["record"] == SOURCE_MASK_ANCHOR_ATTR
+    assert rule["schema_id"] == "palette.refined_detect_mask_anchor_boxes"
+    assert rule["anchor_source_kind"] == "reviewed_subject_mask_centroid"
+    assert rule["mask_run"] == f"refined_subject_masks_runs/{MASK_RUN}"
+    assert (rule["anchor"], rule["mask_component"]) == ("swim_bladder", "swim_bladder")
+    assert rule["centroid_rule"] == MASK_HEAD_POINT_METHOD
+    assert rule["mask_row_validity_rule"] == "supervised_where_seed_valid_or_edit_applied"
+    assert rule["mask_rows_sha256"] == stored["mask_rows"]["rows_sha256"]
+    assert (rule["size_rule"], rule["edge_rule"]) == (seed.SIZE_RULE, seed.EDGE_RULE)
+    assert rule["box_size_norm"] == stored["box_size_norm"]
+    assert rule["source_refined_run"] == f"refined_detect_runs/{chain_fx.REFINED_RUN}"
+    assert rule["crop_run"] == f"crop_runs/{chain_fx.CROP_RUN}"
+    assert "mask_rows" not in rule  # the per-row digests stay on the run
+
+    merged = named_fx._export(tmp_path, manifest_path)
+    exported = named_fx._exported_boxes(merged)
+    assert exported.tobytes() == named_fx._run_boxes(store, NEW_RUN).astype(exported.dtype).tobytes()
+    assert exported.tobytes() != (
+        named_fx._run_boxes(store, chain_fx.REFINED_RUN).astype(exported.dtype).tobytes()
+    )
+    source = merged.attrs["training_export"][BOX_SOURCES_KEY]["sources"][0]
+    assert source["refined_run"] == NEW_RUN
+    assert source["box_rule"] == rule
+
+
+def _pixel_changed(store: Path) -> None:
+    masks = _mask_group(store)["masks_roi"]
+    masks[2, SWIM, 62, 97] = 1 - int(masks[2, SWIM, 62, 97])
+
+
+def _needs_review(store: Path) -> None:
+    _set_review(store, "swim_bladder", "needs_review")
+
+
+def _box_moved(store: Path) -> None:
+    boxes = _open(store, "r+")["refined_detect_runs"][NEW_RUN]["instances"]["bbox_norm_coords"]
+    values = np.asarray(boxes[:])
+    values[1, 0] += 0.01
+    boxes[:] = values
+
+
+def _every_mask_replaced(store: Path) -> None:
+    masks = _mask_group(store)["masks_roi"]
+    for row in range(3):
+        masks[row, SWIM] = _blobs((40 + 10 * row, 50))
+
+
+AFTER_ACCEPTANCE = [
+    (_pixel_changed, "mask rows of .* were changed after the boxes were placed on them: rows .2."),
+    (_needs_review, "not approved by a person for training .state needs_review"),
+    # The box binding made at acceptance is checked before the basis.
+    (_box_moved, "its boxes are not the boxes bound to its approval: 1 of 3 rows differ"),
+    (_every_mask_replaced, "3 of 3 'swim_bladder' mask rows .* were changed after the boxes"),
+]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"), AFTER_ACCEPTANCE, ids=[case[0].__name__.strip("_") for case in AFTER_ACCEPTANCE]
+)
+def test_a_change_after_acceptance_is_refused_by_admission_export_and_the_crop_gate(
+    chain_store, tmp_path, capsys, change, message: str
+) -> None:
+    from fisheye.shared.zarr.detect_training_box_source import (
+        NamedRefinedRunError,
+        admit_named_refined_detect_run,
+    )
+    from fisheye.shared.zarr.training_dataset_composition import TrainingDatasetCompositionError
+    from fisheye.utils import export_detect_training_zarr as export
+    from tests.unit.fisheye import test_prepare_detect_training_named_run as named_fx
+
+    store = _accepted(chain_store, capsys)
+    manifest_path = named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN, out="before")
+    assert _crop_gate(store).refined_run_id == NEW_RUN
+
+    change(store)
+
+    # The named-run admission (the preflight reports it as a ValueError).
+    with pytest.raises(ValueError, match=message):
+        named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN, out="after")
+    with pytest.raises(NamedRefinedRunError, match=message):
+        admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store)
+    assert not (tmp_path / "after").exists()
+    # The export's re-admission of the manifest made before the change.
+    for extra in ((), ("--dry-run",)):
+        with pytest.raises(NamedRefinedRunError, match=message):
+            export.main([
+                "--manifest", str(manifest_path), "--merge",
+                "--out-dir", str(tmp_path / "export"), *extra,
+            ])
+    assert not (tmp_path / "export").exists()
+    # The crop gate's validator.
+    with pytest.raises(TrainingDatasetCompositionError, match=message):
+        _crop_gate(store)
+
+
+def test_a_mask_basis_run_with_its_basis_removed_from_the_status_is_not_an_ordinary_candidate(
+    chain_store, tmp_path, capsys
+) -> None:
+    from fisheye.shared.zarr.detect_training_box_source import (
+        NamedRefinedRunError,
+        admit_named_refined_detect_run,
+    )
+    from fisheye.shared.zarr.training_dataset_composition import TrainingDatasetCompositionError
+    from tests.unit.fisheye import test_prepare_detect_training_named_run as named_fx
+
+    store = _accepted(chain_store, capsys)
+    run = _open(store, "r+")["refined_detect_runs"][NEW_RUN]
+    status = dict(run.attrs["detect_review_status"])
+    for key in ("review_basis", "review_basis_evidence"):
+        status.pop(key)
+    run.attrs["detect_review_status"] = status
+
+    with pytest.raises(ValueError, match="box binding was made for another review"):
+        named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN)
+    assert not (tmp_path / "set").exists()
+    with pytest.raises(TrainingDatasetCompositionError, match="made for another review"):
+        _crop_gate(store)
+
+    # And with the binding removed as well: a session approval that says
+    # nothing of which boxes it is of.
+    from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR
+
+    del run.attrs[BOX_BINDING_ATTR]
+    with pytest.raises(ValueError, match="carries no box binding"):
+        named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN)
+    with pytest.raises(NamedRefinedRunError, match="carries no box binding"):
+        admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store)

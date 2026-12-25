@@ -46,7 +46,8 @@ place that checks them, and the record's ``boxes_bound_to_approval`` says
 which:
 
 - A run accepted on a review basis (``recovered_historical_review``,
-  ``derived_from_reviewed_keypoints``): acceptance compared the boxes with
+  ``derived_from_reviewed_keypoints``, ``derived_from_reviewed_masks``):
+  acceptance compared the boxes with
   what the run's tool wrote and recorded their digest in the status
   (``review_basis_evidence.boxes_at_acceptance``). Admission makes the
   comparison again and requires the recorded digest to equal the boxes now
@@ -97,6 +98,7 @@ import numpy as np
 from fisheye.shared.detect_review_basis import (
     REVIEW_BASIS_KEY,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
+    SOURCE_MASK_ANCHOR_ATTR,
     SOURCE_RECOVERED_BOXES_ATTR,
     recheck_accepted_review_basis,
     written_boxes_record,
@@ -168,12 +170,36 @@ _KEYPOINT_ANCHOR_RULE_FIELDS = (
     "box_count",
     "boxes_cut_at_frame_edge",
 )
+# What a mask-anchor record says about how its boxes were placed: the mask run
+# and component, the rule that decided which rows were reviewed, the centre
+# rule, and the digest over the mask rows used with their pixel digests.
+_MASK_ANCHOR_RULE_FIELDS = (
+    "schema_id",
+    "schema_version",
+    "anchor",
+    "anchor_source_kind",
+    "mask_run",
+    "mask_component",
+    "mask_row_validity_rule",
+    "centroid_rule",
+    "mask_rows_sha256",
+    "size_rule",
+    "box_size_norm",
+    "edge_rule",
+    "source_refined_run",
+    "row_correspondence",
+    "crop_run",
+    "crop_origin_array",
+    "box_count",
+    "boxes_cut_at_frame_edge",
+)
 # The records a box-placing tool leaves on its run, by the run attribute that
 # holds them, with the fields that say how the boxes were placed. Each record
 # names, in ``source_refined_run``, the accepted box review its boxes were
 # placed from. A new anchor tool adds one entry here; nothing else changes.
 _ANCHOR_RECORDS: dict[str, tuple[str, ...]] = {
     SOURCE_KEYPOINT_ANCHOR_ATTR: _KEYPOINT_ANCHOR_RULE_FIELDS,
+    SOURCE_MASK_ANCHOR_ATTR: _MASK_ANCHOR_RULE_FIELDS,
 }
 _RECOVERED_RULE_FIELDS = (
     "schema_id",

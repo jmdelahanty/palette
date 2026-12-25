@@ -32,6 +32,7 @@ from fisheye.shared.subject_shape_coordinate_publication import (
 )
 from fisheye.shared.detect_reason_codec import encode_reason_bytes
 from fisheye.shared.mask_geometry import mask_pixel_centroid
+from fisheye.shared.reviewed_mask_rows import MASK_CENTROID_POINT_RULE
 from fisheye.shared.keypoint_origin import (
     MANUAL,
     MASK_DERIVED,
@@ -87,7 +88,9 @@ HEAD_POINT_LABELS = ("swim_bladder", "eye_left", "eye_right")
 MASK_CENTROID_HEAD_ORIENTATION = (
     "approved_mask_head3_pixel_centroids_camera_y_down_axes_in_roi"
 )
-MASK_HEAD_POINT_METHOD = "mask_pixel_centroid_plus_half_pixel_continuous_edge_v1"
+# The id is defined in fisheye.shared.reviewed_mask_rows (imported above), so
+# that code below the training layer can check a record against it.
+MASK_HEAD_POINT_METHOD = MASK_CENTROID_POINT_RULE
 # ``mask_pixel_centroid`` reports raster indices (pixel_center: pixel i is
 # centred at i). Stored ``keypoints_roi`` are ``continuous`` ROI points
 # (shared/coordinate_surface_contract.py ROI_POINT_PIXEL_CONVENTION), which the

@@ -15,7 +15,6 @@ from fisheye.registry.db import Registry, RegistryPaths
 from fisheye.shared.detect_review_box_binding import write_box_binding_at_acceptance
 from fisheye.shared.detect_review_basis import (
     REVIEW_BASES,
-    REVIEW_BASIS_DERIVED_FROM_MASKS,
     REVIEW_BASIS_EVIDENCE_KEY,
     REVIEW_BASIS_KEY,
     REVIEW_BASIS_METHOD,
@@ -570,19 +569,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "--review-basis requires --notes saying who decided to accept "
                     "the run on this basis, and when."
                 )
-            if args.review_basis == REVIEW_BASIS_DERIVED_FROM_MASKS:
-                # Reads the mask pixels as they are now, which the shared
-                # reader cannot (fisheye.shared.detect_review_basis). Imported
-                # here so the other bases load nothing of the mask code.
-                from fisheye.training.mask_centroid_anchor import (
-                    mask_anchor_basis_evidence,
-                )
-
-                basis_evidence = mask_anchor_basis_evidence(refined_run, root=root)
-            else:
-                basis_evidence = review_basis_evidence(
-                    refined_run, args.review_basis, root=root
-                )
+            basis_evidence = review_basis_evidence(
+                refined_run, args.review_basis, root=root
+            )
             # The receipt below is an exact, validated document; what the basis
             # adds is recorded here and not in it.
             basis_evidence["frame_review_contract_declared_at_acceptance"] = (
