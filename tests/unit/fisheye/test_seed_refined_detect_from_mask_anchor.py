@@ -24,6 +24,7 @@ from fisheye.shared.detect_review_basis import (
     review_basis_evidence,
     written_boxes_record,
 )
+from fisheye.shared import subject_mask_seed_validity as seed_validity
 from fisheye.shared.detect_review_box_binding import (
     BOX_BINDING_ATTR,
     BOX_BINDING_SCHEMA_VERSION,
@@ -766,6 +767,105 @@ def test_a_runs_own_target_valid_channels_is_not_ignored(chain_store) -> None:
     assert record["mask_row_validity_rule"] == (
         "supervised_where_seed_valid_or_edit_applied+target_valid_channels"
     )
+
+
+def _mark_absent(store: Path, component: str, row: int) -> None:
+    """A person states that a part is out of view on one row: the real mark writer."""
+
+    edit = _mask_group(store)
+    channel = mask_fx.SEED_LABELS.index(component)
+    empty = np.asarray(edit["masks_roi"][row, channel])
+    assert not empty.any()
+    assert seed_validity.write_marked_absent(
+        edit, component_name=component, rows=[row], masks=empty[np.newaxis], flags=[True]
+    ) is True
+
+
+def test_the_record_names_the_rule_with_the_absent_mark_when_a_mark_made_a_row_reviewed(
+    chain_store,
+) -> None:
+    # Row 1's seed swim bladder was empty and nobody drew it: not a reviewed row.
+    store = _mask_store(chain_store, empty=[(1, "swim_bladder")], approve=False)
+    mask_fx.approve_all(store)
+    source = mask_centroid_anchor.read_mask_anchors(
+        _open(store), mask_run=MASK_RUN, component="swim_bladder"
+    )
+    assert source["validity_rule"] == seed_validity.EXPORT_RULE
+    assert source["no_anchor_reason"] == [None, "mask_row_not_reviewed", None]
+
+    # A person marks it absent. The row is now a reviewed row, by the rule
+    # with the mark, and an empty one: it has no centre.
+    _mark_absent(store, "swim_bladder", 1)
+    source = mask_centroid_anchor.read_mask_anchors(
+        _open(store), mask_run=MASK_RUN, component="swim_bladder"
+    )
+    assert source["validity_rule"] == seed_validity.MARKED_ABSENT_RULE
+    assert source["no_anchor_reason"] == [None, "mask_empty", None]
+
+    report = _seed(store, apply=True, leave_frames_without_anchor=True)
+
+    record = _record(store)
+    # The name the mask export records for the same run, never another string.
+    marked = seed_validity.marked_absent_matrix(
+        _mask_group(store), stage_group="refined_subject_masks_runs",
+        mask_labels=list(mask_fx.SEED_LABELS), rows=3, label="run",
+    )
+    assert record["mask_row_validity_rule"] == seed_validity.validity_export_rule(marked)
+    assert record["mask_row_validity_rule"] == (
+        "supervised_where_seed_valid_or_edit_applied_or_marked_absent"
+    )
+    assert report["frames_without_anchor"] == [
+        {"source_box_row": 1, "frame_index": 1, "mask_row": 1, "reason": "mask_empty"}
+    ]
+    assert record["mask_rows"]["rows"] == [0, 2]
+
+
+def test_a_mark_on_another_part_names_the_rule_and_the_run_is_accepted_on_the_masks(
+    chain_store, capsys
+) -> None:
+    # The rule is the run's, as the mask export names it: a mark on any part
+    # of the run changes its name, here a left eye out of view on row 1.
+    store = _mask_store(chain_store, empty=[(1, "eye_left")], approve=False)
+    _mark_absent(store, "eye_left", 1)
+    mask_fx.approve_all(store)
+
+    report = _seed(store, apply=True)
+
+    assert (report["status"], report["boxes"], report["frames_without_anchor"]) == ("written", 3, [])
+    assert _record(store)["mask_row_validity_rule"] == seed_validity.MARKED_ABSENT_RULE
+    code, out = _accept(store, capsys)
+    assert code == 0, out
+    evidence = _status(store)["review_basis_evidence"]
+    assert evidence["mask_row_validity_rule"] == seed_validity.MARKED_ABSENT_RULE
+    _crop_gate(store)
+
+    # A record that names the rule without the mark, as one written before
+    # the record took the name from subject_mask_seed_validity would on this
+    # run: the basis no longer holds for it.
+    record = _record(store)
+    _write_record(store, {**record, "mask_row_validity_rule": seed_validity.EXPORT_RULE})
+    with pytest.raises(ReviewBasisError, match=(
+        "is now decided by supervised_where_seed_valid_or_edit_applied_or_marked_absent, "
+        "not by supervised_where_seed_valid_or_edit_applied as when the boxes were placed"
+    )):
+        review_basis_evidence(
+            _open(store)["refined_detect_runs"][NEW_RUN], REVIEW_BASIS_DERIVED_FROM_MASKS,
+            root=_open(store),
+        )
+
+
+def test_a_mark_added_after_the_boxes_were_placed_changes_the_rule_and_is_refused(
+    chain_store, capsys
+) -> None:
+    store = _mask_store(chain_store, empty=[(1, "eye_left")])
+    _seed(store, apply=True)
+    assert _record(store)["mask_row_validity_rule"] == seed_validity.EXPORT_RULE
+
+    _mark_absent(store, "eye_left", 1)
+
+    code, out = _accept(store, capsys)
+    assert code == 1 and _status(store) is None
+    assert "is now decided by supervised_where_seed_valid_or_edit_applied_or_marked_absent" in out["error"]
 
 
 def test_target_valid_channels_of_another_shape_is_refused(chain_store) -> None:

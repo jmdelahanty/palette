@@ -16,10 +16,19 @@ export and the crop gate read the masks the same way the tool did.
 - **A reviewed row** is decided by
   ``fisheye.shared.subject_mask_seed_validity.refined_run_row_validity``, the
   mask training export's rule: in a run made from a mask seed a row counts
-  where ``seed_valid`` or ``edit_applied``; a run not made from a seed counts
+  where ``seed_valid`` or ``edit_applied``, or where a person marked the
+  component absent (``marked_absent``); a run not made from a seed counts
   every row. A run's own ``target_valid_channels`` restricts further.
   Maintainer, 2026-12-24, asked whether an approved, unedited seed mask
   counts as a reviewed row for the rig detector's boxes: "yes".
+- **The name of that rule**, recorded as ``mask_row_validity_rule``, is the
+  one ``subject_mask_seed_validity`` itself reports for the run
+  (``validity_export_rule`` of the run's marks, as the mask export records
+  it): ``supervised_where_seed_valid_or_edit_applied`` for a seeded run that
+  holds no absent mark, ``..._or_marked_absent`` for one that holds a mark on
+  any component. No rule name is written out here. A marked row is a reviewed
+  row with an empty mask, so it has no centre and gives no box; the name says
+  by which rule the rows were told apart.
 - **The rows used** are recorded with ``ROW_PIXEL_DIGEST_RULE`` digests of
   the component's pixels (``fisheye.shared.mask_row_pixel_digest``).
 - **The centre rule** id is ``MASK_CENTROID_POINT_RULE``; the rule itself is
@@ -36,9 +45,10 @@ import numpy as np
 
 from fisheye.shared.mask_row_pixel_digest import ROW_PIXEL_DIGEST_RULE
 from fisheye.shared.subject_mask_seed_validity import (
-    EXPORT_RULE,
     SeedValidityError,
+    marked_absent_matrix,
     refined_run_row_validity,
+    validity_export_rule,
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
 
@@ -113,6 +123,11 @@ def row_supervision(
 
     try:
         valid = refined_run_row_validity(mask, None, [component])
+        # The run's absent marks, as the mask export reads them: ``None``
+        # unless the run holds a true mark.
+        marked = None if valid is None else marked_absent_matrix(
+            mask, stage_group=MASK_FAMILY, mask_labels=list(labels), rows=rows, label=label
+        )
     except SeedValidityError as exc:
         raise error(
             f"{label} was made from a mask seed but its seed validity cannot be read, "
@@ -121,7 +136,8 @@ def row_supervision(
     if valid is None:
         supervised, rule = np.ones((rows,), dtype=bool), UNRESTRICTED_VALIDITY_RULE
     else:
-        supervised, rule = np.asarray(valid, dtype=bool).reshape(-1), EXPORT_RULE
+        # The name subject_mask_seed_validity reports for this run's rule.
+        supervised, rule = np.asarray(valid, dtype=bool).reshape(-1), validity_export_rule(marked)
     if supervised.shape != (rows,):
         raise error(f"{label} seed validity does not have one entry per mask row.")
     if "target_valid_channels" in mask:

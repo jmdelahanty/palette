@@ -832,12 +832,24 @@ swim bladder has its own mask channel. What the mask source needs:
   rows a mask seed left empty and nobody drew. A row counts only where the
   mask training export would train on it
   (`fisheye.shared.subject_mask_seed_validity`: in a run made from a seed,
-  `seed_valid` or `edit_applied`). So a seed mask the model drew, that nobody
-  edited, under a component a person approved, is a reviewed row. The
-  maintainer was asked whether such a row counts as reviewed for the rig
-  detector's boxes and answered (2026-12-24): "yes". Main has no per-row
-  "absent" mark for masks; a reviewed row whose swim-bladder mask is empty
-  simply has no centre.
+  `seed_valid` or `edit_applied`, or the part marked absent by a person,
+  `marked_absent`). So a seed mask the model drew, that nobody edited, under
+  a component a person approved, is a reviewed row. The maintainer was asked
+  whether such a row counts as reviewed for the rig detector's boxes and
+  answered (2026-12-24): "yes". A row whose swim bladder a person marked
+  absent is a reviewed row with an empty mask; like any reviewed row whose
+  swim-bladder mask is empty, it has no centre and gives no box.
+- **The rule's name in the record.** The record's `mask_row_validity_rule`
+  is the name `subject_mask_seed_validity` reports for the run, the one the
+  mask training export records: `supervised_where_seed_valid_or_edit_applied`
+  for a seeded run that holds no absent mark, and
+  `supervised_where_seed_valid_or_edit_applied_or_marked_absent` for a run
+  that holds a mark on any part (`+target_valid_channels` is added when the
+  run restricts rows itself). The basis check compares the name: a mark
+  added to the mask run after the boxes were placed, on any part, changes it
+  and the run is then seeded again. A record written before 2026-12-25 always
+  named the rule without the mark; on a mask run that holds no mark that is
+  still the name, and such a record is checked as before.
 - **The point** is the centre of that row's swim-bladder pixels by the rule
   `native_mask_tail_review --head-source masks` uses for the same point
   (`mask_pixel_centroid_plus_half_pixel_continuous_edge_v1`: the mean of the
