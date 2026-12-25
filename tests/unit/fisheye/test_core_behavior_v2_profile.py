@@ -47,7 +47,8 @@ from fisheye.utils.plan_analysis_workflow import main as plan_main
 CANARY = SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID
 COMPONENT = EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD
 KEYPOINT = "subject_eyes_union_keypoint_assignment_v1"
-RECIPE = "darkness_weighted_second_moments_in_refined_mask_v1"
+RECIPE = "darkness_weighted_second_moments_in_refined_mask_v2"
+RECIPE_V1 = "darkness_weighted_second_moments_in_refined_mask_v1"
 V7 = EYE_ANGLE_METHOD_VERSION_V7
 
 
@@ -658,14 +659,18 @@ def test_real_eye_geometry_and_v7_runs_resolve_and_are_reused(
         v7.eye_writer, "emit_eye_angle_stage_completion", lambda *a, **k: False
     )
     root = v7._materialize_v7(tmp_path, monkeypatch)
-    workflow = _ungated().with_run_selection(
-        {
-            "eye_geometry": v7.GEOMETRY_RUN,
-            "eye_angles": "eye_v7",
-            "subject_shape": "shape_1",
-            "refined_subject_masks": v7.REFINED_RUN,
-        }
-    )
+    selection = {
+        "eye_geometry": v7.GEOMETRY_RUN,
+        "eye_angles": "eye_v7",
+        "subject_shape": "shape_1",
+        "refined_subject_masks": v7.REFINED_RUN,
+    }
+    # The producer fixture writes recipe v1; the packaged profile declares v2.
+    raw = _raw()
+    del raw["stage_methods"]["eye_angles"]["mask_quality_gate"]
+    _drop_quality_stage(raw)
+    raw["stage_methods"]["eye_geometry"]["recipe_id"] = RECIPE_V1
+    workflow = AnalysisWorkflow.from_mapping(raw).with_run_selection(selection)
     masks = StageAvailability(
         stage_id="refined_subject_masks",
         available=True,
@@ -689,6 +694,16 @@ def test_real_eye_geometry_and_v7_runs_resolve_and_are_reused(
         status = statuses[stage_id]
         assert status.available, status.reason
         assert status.run_name == run_name
+
+    # The packaged profile declares recipe v2, so the same v1 run is not admitted.
+    packaged = build_availability(
+        _ungated().with_run_selection(selection),
+        root,
+        forced_available={"refined_subject_masks": masks, "subject_shape": shape},
+        execution_profile_id=CANARY,
+    )["eye_geometry"]
+    assert not packaged.available
+    assert RECIPE_V1 in packaged.reason and RECIPE in packaged.reason
 
 
 # ---------------------------------------------------------------------------
