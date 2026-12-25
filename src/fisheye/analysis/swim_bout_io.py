@@ -9,6 +9,7 @@ do not need to depend on that physical storage choice.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import numpy as np
@@ -26,6 +27,7 @@ from fisheye.shared.zarr_run_completion import (
     is_run_selector_eligible,
     resolve_latest_complete_run_name,
 )
+from fisheye.shared.zarr_io import open_zarr_root
 from fisheye.shared.zarr_helpers import (
     normalize_zarr_path as _normalize_path,
     zarr_group_keys,
@@ -245,10 +247,16 @@ class SwimBoutRunVersion:
     ``bout_segmentation_recipe_id`` and its digest come from the run's
     ``bout_segmentation_recipe`` attribute and are ``None`` for a run that does
     not carry one (speed-method runs written so far).  ``is_selected`` is true
-    for the one run ordinary readers hand out; ``selector_eligible`` says
-    whether ordinary readers may hand the run out at all.  A complete run that
-    is not selector-eligible is a named candidate, read with
-    ``load_exact_selector_ineligible_swim_bout_tables`` and its siblings.
+    for the one run ordinary readers hand out.  ``selector_eligible`` is false
+    only for a run stamped ineligible; it is true for a run that carries no
+    stamp, including an incomplete one, so read it together with ``complete``.
+    A complete run that is not selector-eligible is a named candidate, read
+    with ``load_exact_selector_ineligible_swim_bout_tables`` and its siblings.
+
+    A ``megabouts_trajectory`` run has no speed peak: in its bout table
+    ``peak_frame`` is -1 and ``peak_time_s`` is NaN on every row and it has no
+    peak events.  The frame of the Megabouts activity peak each bout was grown
+    from is in ``megabouts_segments/peak_frame``.
     """
 
     run_name: str
@@ -266,7 +274,7 @@ class SwimBoutRunVersion:
 
 
 def list_swim_bout_run_versions(
-    root: zarr.Group,
+    zarr_path: str | Path,
     *,
     legacy_compatibility: bool = False,
 ) -> list[SwimBoutRunVersion]:
@@ -276,8 +284,19 @@ def list_swim_bout_run_versions(
     runs and selector-ineligible candidates are listed and marked, so a
     consumer can see which segmentations exist before asking for one.  It
     reads run attributes only.  The selected run sorts first, then by name.
+
+    It takes the archive path, not an open group: listing candidates and
+    incomplete runs is inspecting a store that may still be changing, so the
+    store is opened here with ``use_consolidated=False``.  A consolidated view
+    opened by a caller can be a generation old and would miss runs.
     """
 
+    if isinstance(zarr_path, zarr.Group):
+        raise TypeError(
+            "list_swim_bout_run_versions takes the archive path; it opens the store "
+            "itself without consolidated metadata."
+        )
+    root = open_zarr_root(Path(zarr_path), mode="r", use_consolidated=False)
     parent = _get_child(root, "analysis/swim_bout_runs")
     if parent is None:
         return []
@@ -370,6 +389,11 @@ def load_exact_selector_ineligible_swim_bout_tables(
 
     This boundary accepts only the maintained compact schema and never accepts
     a selector alias, path, historical layout, or implicit compatibility mode.
+
+    A ``megabouts_trajectory`` run is read here like any other candidate.  It
+    has no speed peak: ``bouts.peak_frame`` is -1, ``bouts.peak_time_s`` is NaN
+    and ``peak_events`` is empty; the Megabouts activity peak of each bout is
+    in the run's ``megabouts_segments/peak_frame`` array.
     """
 
     requested, run_group, selected_candidate, selected_signal = (

@@ -322,7 +322,7 @@ def test_a_megabouts_run_is_listed_with_its_recipe_and_read_as_a_named_candidate
     runtime = _real_runtime()
     lowered = MEGABOUTS_TRAJECTORY_PROMINENCE_0P1_RECIPE_V1
     zarr_path = _archive(tmp_path, monkeypatch)
-    assert list_swim_bout_run_versions(zarr.open_group(str(zarr_path), mode="r")) == []
+    assert list_swim_bout_run_versions(zarr_path) == []
     _write(zarr_path, runtime)
     mod.detect_and_save_bouts(
         zarr_path, "megabouts_lowered", track_kinematics_run="tk_1", method="megabouts_trajectory",
@@ -333,7 +333,7 @@ def test_a_megabouts_run_is_listed_with_its_recipe_and_read_as_a_named_candidate
     mod.detect_and_save_bouts(zarr_path, "speed_bouts", track_kinematics_run="tk_1", method="peak_event")
     root = zarr.open_group(str(zarr_path), mode="r")
 
-    versions = list_swim_bout_run_versions(root)
+    versions = list_swim_bout_run_versions(zarr_path)
     assert [(v.run_name, v.detection_method, v.bout_segmentation_recipe_id) for v in versions] == [
         ("speed_bouts", "peak_event", None),
         ("megabouts_bouts", "megabouts_trajectory", RECIPE.recipe_id),
@@ -361,6 +361,55 @@ def test_a_megabouts_run_is_listed_with_its_recipe_and_read_as_a_named_candidate
     assert np.asarray(tables.peak_events).shape == (0,)
     with pytest.raises(SwimBoutIOError):
         load_exact_selector_ineligible_swim_bout_tables(root, run_name="speed_bouts")
+
+    # A consolidated view can be a generation old; the listing never uses one.
+    zarr.consolidate_metadata(str(zarr_path))
+    mod.detect_and_save_bouts(
+        zarr_path, "megabouts_after_consolidation", track_kinematics_run="tk_1",
+        method="megabouts_trajectory", min_gap_duration_s=None, megabouts_runtime=runtime,
+    )
+    stale = zarr.open_group(str(zarr_path), mode="r", use_consolidated=True)
+    assert "megabouts_after_consolidation" not in stale["analysis/swim_bout_runs"]
+    assert [v.run_name for v in list_swim_bout_run_versions(zarr_path)] == [
+        "speed_bouts", "megabouts_after_consolidation", "megabouts_bouts", "megabouts_lowered",
+    ]
+    with pytest.raises(TypeError, match="takes the archive path"):
+        list_swim_bout_run_versions(stale)  # type: ignore[arg-type]
+
+
+def test_megabouts_overwrite_never_replaces_a_selected_run_or_a_run_of_another_method(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _real_runtime()
+    zarr_path = _archive(tmp_path, monkeypatch)
+    mod.detect_and_save_bouts(zarr_path, "speed", track_kinematics_run="tk_1", method="peak_event")
+    before = zarr.open_group(str(zarr_path), mode="r")["analysis/swim_bout_runs"]
+    selectors = {name: before.attrs[name] for name in ("latest", "latest_complete")}
+    assert selectors == {"latest": "speed", "latest_complete": "speed"}
+
+    def _megabouts(run_name: str) -> None:
+        mod.detect_and_save_bouts(
+            zarr_path, run_name, track_kinematics_run="tk_1", method="megabouts_trajectory",
+            min_gap_duration_s=None, megabouts_runtime=runtime, overwrite=True,
+        )
+
+    with pytest.raises(ValueError, match="named by the parent selector"):
+        _megabouts("speed")
+    # Not selected any more, but still a run of another method.
+    parent = zarr.open_group(str(zarr_path), mode="a")["analysis/swim_bout_runs"]
+    parent.attrs.update({"latest": "other", "latest_complete": "other"})
+    with pytest.raises(ValueError, match="a 'peak_event' run"):
+        _megabouts("speed")
+    parent.attrs.update(selectors)
+    after = zarr.open_group(str(zarr_path), mode="r")
+    assert after["analysis/swim_bout_runs/speed"].attrs["method"] == "peak_event"
+    assert resolve_swim_bout_candidate(after).run_name == "speed"
+    # Its own earlier Megabouts run it may replace.
+    _megabouts("megabouts_bouts")
+    _megabouts("megabouts_bouts")
+    final = zarr.open_group(str(zarr_path), mode="r")["analysis/swim_bout_runs"]
+    assert {name: final.attrs[name] for name in selectors} == selectors
+    assert final["megabouts_bouts"].attrs["palette_run_completion_status"] == "complete"
 
 
 def test_cli_writes_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -489,7 +538,13 @@ def test_workflow_materializer_publishes_a_megabouts_run_beside_the_selected_one
 
 @pytest.mark.parametrize(
     "method_arguments",
-    [["--method", "megabouts_trajectory"], ["--method=megabouts_trajectory"]],
+    [
+        ["--method", "megabouts_trajectory"],
+        ["--method=megabouts_trajectory"],
+        # Abbreviations the writer's parser accepts.
+        ["--meth", "megabouts_trajectory"],
+        ["--met=megabouts_trajectory"],
+    ],
 )
 def test_workflow_materializer_never_promotes_a_megabouts_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method_arguments: list[str]
@@ -650,6 +705,36 @@ def test_stored_megabouts_run_validator_names_each_defect(
     assert "source digest is not the one recipe" in _errors_with(
         megabouts_execution={**execution, "megabouts_source_sha256": "0" * 64}
     )
+    assert "per-file hashes do not hash to its source digest" in _errors_with(
+        megabouts_execution={
+            **execution,
+            "megabouts_source_file_sha256": {
+                name: "junk" for name in execution["megabouts_source_file_sha256"]
+            },
+        }
+    )
+    # A frame rate with consistent windows of its own, on a run at another rate.
+    doubled = RECIPE.resolved_frames(2 * FPS)
+    run.attrs.update(
+        {
+            "megabouts_segmentation_summary": {
+                **sound["megabouts_segmentation_summary"], "fps": 2 * FPS, "resolved_frames": doubled,
+            },
+            "parameters": {**sound["parameters"], "megabouts_resolved_frames": doubled},
+        }
+    )
+    assert megabouts_mod.megabouts_stored_run_errors(run, frame_axis=axis) == []
+    assert "ran at 200 frames/s but the run's frame rate is 100.0" in " | ".join(
+        megabouts_mod.megabouts_stored_run_errors(
+            run, frame_axis=axis, authoritative_frame_rate=float(FPS)
+        )
+    )
+    run.attrs.update(
+        {name: sound[name] for name in ("megabouts_segmentation_summary", "parameters")}
+    )
+    assert megabouts_mod.megabouts_stored_run_errors(
+        run, frame_axis=axis, authoritative_frame_rate=float(FPS)
+    ) == []
     assert "parameters.megabouts_heading_source disagrees" in _errors_with(
         megabouts_trajectory_source={
             **sound["megabouts_trajectory_source"], "heading_source": "smoothed_heading_radians"

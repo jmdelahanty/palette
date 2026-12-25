@@ -28,6 +28,7 @@ from ...analysis.swim_bout_frame_axis import (
 )
 from ...analysis.swim_bout_schema import validate_swim_bout_array_manifest
 from ...shared.json_safety import json_attr_safe
+from ...shared.metadata import resolve_persisted_artifact_fps
 from ...shared.run_provenance import build_run_provenance_from_stage_record
 from ...shared.zarr_io import open_zarr_root
 from ...shared.zarr_run_completion import mark_run_complete, require_runs_parent
@@ -173,14 +174,16 @@ def _is_megabouts_run(attrs: Mapping[str, Any]) -> bool:
 
 def _requests_megabouts(writer_arguments: Sequence[str]) -> bool:
     arguments = [str(value) for value in writer_arguments]
-    return any(
-        argument == f"--method={MEGABOUTS_TRAJECTORY_METHOD}"
-        or (
-            argument == "--method"
-            and arguments[index + 1 : index + 2] == [MEGABOUTS_TRAJECTORY_METHOD]
-        )
-        for index, argument in enumerate(arguments)
-    )
+    for index, argument in enumerate(arguments):
+        flag, separator, value = argument.partition("=")
+        # The writer's parser accepts unambiguous abbreviations of --method.
+        if not (flag.startswith("--me") and "--method".startswith(flag)):
+            continue
+        if not separator:
+            value = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if value == MEGABOUTS_TRAJECTORY_METHOD:
+            return True
+    return False
 
 
 MEGABOUTS_PROMOTION_REFUSAL = (
@@ -300,7 +303,24 @@ def _validate_swim_bout_run(path: Path, *, source_zarr: Path) -> dict[str, Any]:
         # A Megabouts run must name a registered recipe, store exactly its
         # record, come from the Megabouts that recipe names, and agree with
         # the frame axis it was resolved against.
-        errors.extend(megabouts_stored_run_errors(group, frame_axis=axis))
+        authoritative_frame_rate = None
+        try:
+            authoritative_frame_rate = resolve_persisted_artifact_fps(
+                open_zarr_root(source_zarr, mode="r"),
+                attrs,
+                artifact_name="megabouts_trajectory swim-bout run",
+            )
+        except Exception as exc:
+            errors.append(
+                f"frame-rate validation failed: {type(exc).__name__}: {exc}"
+            )
+        errors.extend(
+            megabouts_stored_run_errors(
+                group,
+                frame_axis=axis,
+                authoritative_frame_rate=authoritative_frame_rate,
+            )
+        )
         identity = attrs.get("bout_segmentation_recipe")
         if isinstance(identity, dict):
             megabouts_recipe_id = identity.get("recipe_id")

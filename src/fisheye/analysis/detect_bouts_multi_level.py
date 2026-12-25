@@ -3525,6 +3525,28 @@ def detect_and_save_bouts(
                 f"Swim bout run '{run_name}' already exists. Use --overwrite, "
                 "a different name, or delete the existing run."
             )
+        if megabouts_recipe is not None:
+            # A Megabouts run is never the selected run, so it must not take
+            # the place of one, nor of a run made by another method.
+            selecting = sorted(
+                name
+                for name in ("latest", "latest_complete", "latest_pending", "authoritative_run")
+                if str(swim_bout_runs.attrs.get(name)) == str(run_name)
+            )
+            existing_method = swim_bout_runs[run_name].attrs.get(
+                "detection_method", swim_bout_runs[run_name].attrs.get("method")
+            )
+            if selecting or existing_method != MEGABOUTS_TRAJECTORY_METHOD:
+                raise ValueError(
+                    f"Refusing to overwrite swim-bout run {run_name!r} with a "
+                    f"{MEGABOUTS_TRAJECTORY_METHOD} run: it is "
+                    + (
+                        f"named by the parent selector(s) {', '.join(selecting)}"
+                        if selecting
+                        else f"a {existing_method!r} run"
+                    )
+                    + ". Write the Megabouts run under its own name."
+                )
         print(f"  Overwriting existing run: {run_name}")
         del swim_bout_runs[run_name]
 

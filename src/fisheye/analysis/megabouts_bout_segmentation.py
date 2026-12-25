@@ -78,19 +78,43 @@ class MegaboutsSegmentationRuntime:
         }
 
 
-def megabouts_source_file_sha256(package_parent: str | Path) -> dict[str, str]:
+def _module_name_for_source_file(relative: str) -> str:
+    parts = relative[: -len(".py")].split("/")
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def megabouts_source_file_sha256(
+    package_parent: str | Path,
+    *,
+    loaded_modules: Optional[Mapping[str, Any]] = None,
+) -> dict[str, str]:
     """sha256 of each Megabouts file the trajectory path imports.
 
     ``package_parent`` is the directory that holds the ``megabouts`` package.
     A file that is missing is reported as the empty string, which matches no
     recipe.
+
+    With ``loaded_modules`` (``sys.modules`` after the import), each listed
+    file must also be the file its module was actually loaded from; a module
+    that is missing or came from elsewhere (for example a package directory
+    placed beside the listed file, which Python imports in its place) is
+    reported as the empty string.
     """
 
-    parent = Path(package_parent)
+    parent = Path(package_parent).resolve()
     hashes: dict[str, str] = {}
     for relative in MEGABOUTS_TRAJECTORY_SOURCE_FILES:
+        expected = parent / relative
+        if loaded_modules is not None:
+            module = loaded_modules.get(_module_name_for_source_file(relative))
+            loaded_from = getattr(module, "__file__", None)
+            if loaded_from is None or Path(loaded_from).resolve() != expected:
+                hashes[relative] = ""
+                continue
         try:
-            hashes[relative] = hashlib.sha256((parent / relative).read_bytes()).hexdigest()
+            hashes[relative] = hashlib.sha256(expected.read_bytes()).hexdigest()
         except OSError:
             hashes[relative] = ""
     return hashes
@@ -147,7 +171,9 @@ def load_megabouts_segmentation_runtime(
     from_repo = repo_path is not None and (
         package_file.parent.parent == Path(repo_path).resolve()
     )
-    file_hashes = megabouts_source_file_sha256(package_file.parent.parent)
+    file_hashes = megabouts_source_file_sha256(
+        package_file.parent.parent, loaded_modules=sys.modules
+    )
     return MegaboutsSegmentationRuntime(
         traj_preprocessing_class=TrajPreprocessing,
         traj_preprocessing_config_class=TrajPreprocessingConfig,
@@ -622,7 +648,10 @@ def megabouts_arrays_without_method_errors(run_group: Any) -> list[str]:
 
 
 def megabouts_stored_run_errors(
-    run_group: Any, *, frame_axis: Optional[Any] = None
+    run_group: Any,
+    *,
+    frame_axis: Optional[Any] = None,
+    authoritative_frame_rate: Optional[float] = None,
 ) -> list[str]:
     """What is wrong with a stored ``megabouts_trajectory`` swim-bout run.
 
@@ -636,8 +665,11 @@ def megabouts_stored_run_errors(
     ``frame_axis`` is the acquisition frame of each track row (the run's frame
     axis).  With it the checks also tie each table interval to the first and
     last track row of its segment, the stored activity peak to the activity
-    signal, and the untracked-input flag to frames that have no row.  Returns
-    an empty list for a sound run.
+    signal, and the untracked-input flag to frames that have no row.
+    ``authoritative_frame_rate`` is the run's frame rate as the caller resolved
+    it through the recording's timing authority; with it the rate recorded in
+    the segmentation summary must be that rate.  Returns an empty list for a
+    sound run.
     """
 
     errors: list[str] = []
@@ -686,6 +718,15 @@ def megabouts_stored_run_errors(
                 "megabouts_execution source digest is not the one recipe "
                 f"{recipe.recipe_id!r} names"
             )
+        file_hashes = execution.get("megabouts_source_file_sha256")
+        if (
+            not isinstance(file_hashes, dict)
+            or sorted(file_hashes) != sorted(MEGABOUTS_TRAJECTORY_SOURCE_FILES)
+            or canonical_json_sha256(file_hashes) != execution.get("megabouts_source_sha256")
+        ):
+            errors.append(
+                "megabouts_execution per-file hashes do not hash to its source digest"
+            )
     source = attrs.get("megabouts_trajectory_source")
     if not isinstance(source, dict) or source.get("heading_source") not in MEGABOUTS_HEADING_SOURCES:
         errors.append("missing or unknown megabouts_trajectory_source.heading_source")
@@ -732,6 +773,13 @@ def megabouts_stored_run_errors(
         rate = _summary_rate(summary)
         if rate is None:
             errors.append("megabouts_segmentation_summary has no positive integer frame rate")
+        elif authoritative_frame_rate is not None and float(rate) != float(
+            authoritative_frame_rate
+        ):
+            errors.append(
+                f"the segmentation ran at {rate} frames/s but the run's frame rate is "
+                f"{authoritative_frame_rate}"
+            )
         elif not (
             summary.get("resolved_frames")
             == parameters.get("megabouts_resolved_frames")

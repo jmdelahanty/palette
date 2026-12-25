@@ -2104,6 +2104,32 @@ The first peak-event implementation supports
 `peak_event_boundary_mode="relative_prominence_width"` and
 `shape_split_policy="none"`. Valley-depth splitting remains future work.
 
+`detection_method="megabouts_trajectory"` runs hold bouts segmented by
+Megabouts' own trajectory preprocessing and segmentation under a named
+recipe (`fisheye.analysis.bout_segmentation_recipes`). They use the same
+compact tables, with these differences:
+
+- Each of the five speed levels holds the same Megabouts intervals; a level
+  supplies only its own speed metrics.
+- There is no speed peak: `bouts.peak_frame` is `-1` and `bouts.peak_time_s`
+  is NaN on every row, and `peak_events` is empty. Consumers that take an
+  event time from `peak_frame` must not be given such a run.
+- Additional arrays: `signals/megabouts_kinematic_activity` (Megabouts'
+  detection signal at every track row, arbitrary units) and
+  `megabouts_segments/{bout_id, onset_frame, peak_frame, offset_frame,
+  peak_kinematic_activity, touches_no_tracking, touches_untracked_input}`.
+  `megabouts_segments/peak_frame` is the acquisition frame of the activity
+  peak each bout was grown from.
+- Run attributes: `bout_segmentation_recipe` (`recipe_id`, `recipe_sha256`,
+  the whole recipe record, which names the Megabouts version and a digest of
+  its source files), `megabouts_execution` (the package that ran, with
+  per-file hashes), `megabouts_trajectory_source` and
+  `megabouts_segmentation_summary`.
+- Such a run is always `stage_selector_eligible=false` and is never named by
+  `latest` or `latest_complete`. List runs with
+  `swim_bout_io.list_swim_bout_run_versions`; read one by its exact name with
+  `swim_bout_io.load_exact_selector_ineligible_swim_bout_tables`.
+
 Frame boundary fields (`start_frame`, `end_frame`, `core_start_frame`,
 `core_end_frame`) are authoritative for row alignment and array slicing.
 Swim-bout schema v3 and newer stores optional sub-frame threshold timing

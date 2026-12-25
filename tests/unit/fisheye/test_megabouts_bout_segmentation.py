@@ -267,6 +267,41 @@ def test_source_digest_changes_with_any_listed_file_and_a_missing_file_matches_n
     assert mod.megabouts_source_file_sha256(tmp_path)["megabouts/segmentation/segmentation.py"] == ""
 
 
+def test_source_digest_follows_the_files_the_modules_were_loaded_from(tmp_path: Path) -> None:
+    for relative in MEGABOUTS_TRAJECTORY_SOURCE_FILES:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(relative.encode())
+
+    def _loaded(**replaced: str) -> dict[str, SimpleNamespace]:
+        modules = {}
+        for relative in MEGABOUTS_TRAJECTORY_SOURCE_FILES:
+            name = relative[:-3].replace("/", ".").removesuffix(".__init__")
+            modules[name] = SimpleNamespace(__file__=str(tmp_path / relative))
+        for name, path in replaced.items():
+            modules[name.replace("__", ".")] = SimpleNamespace(__file__=path)
+        return modules
+
+    on_disk = mod.megabouts_source_file_sha256(tmp_path)
+    assert mod.megabouts_source_file_sha256(tmp_path, loaded_modules=_loaded()) == on_disk
+    # A package directory beside an unchanged math_utils.py is imported in its
+    # place: the listed file still hashes the same, the loaded module does not.
+    shadow = tmp_path / "megabouts/utils/math_utils/__init__.py"
+    shadow.parent.mkdir()
+    shadow.write_bytes(b"other onset rule")
+    shadowed = mod.megabouts_source_file_sha256(
+        tmp_path, loaded_modules=_loaded(megabouts__utils__math_utils=str(shadow))
+    )
+    assert shadowed["megabouts/utils/math_utils.py"] == ""
+    assert canonical_json_sha256(shadowed) != canonical_json_sha256(on_disk)
+    # A listed module that was never loaded matches nothing either.
+    partial = _loaded()
+    del partial["megabouts.segmentation.segmentation"]
+    assert mod.megabouts_source_file_sha256(tmp_path, loaded_modules=partial)[
+        "megabouts/segmentation/segmentation.py"
+    ] == ""
+
+
 def test_track_rows_reach_megabouts_as_negated_yaw_on_the_dense_frame_grid() -> None:
     # Frames start at 1000 and skip 1010..1014; rows 20..22 are not valid.
     frames = np.concatenate([np.arange(1000, 1010), np.arange(1015, 1300)]).astype(np.int64)
