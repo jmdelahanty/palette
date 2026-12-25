@@ -119,11 +119,14 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
         "pixel_contract": fx.PIXEL_CONTRACT,
         "pixel_contract_source": "declared_roi_pixel_contract",
         "crop_source_compression": json.loads(fx.NOT_RECORDED_COMPRESSION_JSON),
+        "crop_source_compression_detail": fx.NOT_RECORDED_COMPRESSION_DETAIL,
         "model_trained_on_compression": "not_recorded_by_model_registration",
         "compression_note": ("the store's crop run records no compression for its crops; the model "
                              "registration records no compression for its training crops"),
         # A declared contract covers every row; the naming says it was declared.
         "row_naming": fx.row_naming(5),
+        # A declared-contract run is not of the acquisition-hybrid provider.
+        "crop_run_publication": fx.PUBLICATION_NOT_THIS_PROVIDER,
         "compared_to_sealed_task": False,
     }
     assert attrs["run_provenance"]["params"]["crop_source"] == attrs["seed_crop_source"]
@@ -551,6 +554,7 @@ def _json(record) -> str:
     (None, fx.PIXEL_CONTRACT, fx.cqp_compression(29), "source compression is now"),
     (29, fx.PIXEL_CONTRACT, fx.LOSSLESS_COMPRESSION, "source compression is now"),
     (29, fx.PIXEL_CONTRACT, fx.cqp_compression(30), "source compression is now"),
+    (27, fx.PIXEL_CONTRACT, fx.cqp_compression(29), "source compression is now"),
     (29, "decord_rgb_channel_mean_uint8", fx.cqp_compression(29), "pixel contract is now"),
 ])
 def test_a_crop_run_that_is_not_the_sealed_one_is_refused_before_anything_is_written(
@@ -581,6 +585,13 @@ def test_the_sealed_crop_source_must_be_complete_and_canonical(store, intermedia
           "crop_source_compression": json.dumps(fx.LOSSLESS_COMPRESSION)}, "canonical JSON"),
         ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_row_naming": naming,
           "crop_source_compression": _json({"kind": "lossless"})}, "canonical JSON"),
+        # The record PR #667 alone sealed (eight fields) is not this record.
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_row_naming": naming,
+          "crop_source_compression": _json({**fx.LOSSLESS_COMPRESSION, **fx.LOSSLESS_COMPRESSION_DETAIL})},
+         "canonical JSON"),
+        # qp belongs to a constant-QP record only.
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_row_naming": naming,
+          "crop_source_compression": _json({**fx.LOSSLESS_COMPRESSION, "qp": 0})}, "qp only for"),
         ({**complete, "crop_row_naming": "all"}, "row naming is not JSON"),
         ({**complete, "crop_row_naming": json.dumps(fx.row_naming(5))}, "row naming must be the canonical JSON"),
         ({**complete, "crop_row_naming": _json({"row_count": 5})}, "row naming must be the canonical JSON"),
@@ -599,7 +610,7 @@ def test_a_crop_run_without_a_pixel_contract_or_with_one_withheld_is_refused(sto
     with pytest.raises(seed_mod.SeedRefused, match="declares no pixel contract"):
         seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate))
     crop.attrs["source_pixels"] = SOURCE_PIXELS_ACQUISITION_CROP_VIDEO
-    with pytest.raises(seed_mod.SeedRefused, match="compression_not_recorded"):
+    with pytest.raises(seed_mod.SeedRefused, match="compression_not_recorded.*have the compression recorded"):
         seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate))
     assert "subject_mask_runs" not in zarr.open_group(str(store), mode="r", use_consolidated=False)
 
@@ -616,6 +627,11 @@ def test_a_new_seed_run_on_acquisition_crops_carries_the_record_and_validates(st
     assert recorded["pixel_contract"] == fx.PIXEL_CONTRACT
     assert recorded["pixel_contract_source"] == "authoritative"
     assert recorded["crop_source_compression"] == record
+    assert set(record) == {"status", "kind", "rule", "qp"} and record["qp"] == qp
+    # The encoder description is recorded beside it, outside the compared record.
+    assert recorded["crop_source_compression_detail"] == (
+        fx.LOSSLESS_COMPRESSION_DETAIL if qp is None else fx.cqp_compression_detail(qp))
+    assert recorded["crop_run_publication"] == fx.PUBLICATION_VALIDATED
     assert recorded["model_trained_on_compression"] == "not_recorded_by_model_registration"
     assert recorded["compared_to_sealed_task"] is True
     # Every row of a run the whole-run reader names is named.
@@ -659,10 +675,34 @@ def test_a_new_run_without_its_crop_source_record_or_with_another_one_is_refused
         {key: value for key, value in record.items() if key != "row_naming"},
         {**record, "row_naming": {**record["row_naming"], "named_by": "authoritative"}},
         {key: value for key, value in record.items() if key != "crop_source_compression"},
+        {key: value for key, value in record.items() if key != "crop_source_compression_detail"},
+        {**record, "crop_source_compression_detail": {"codec": None}},
+        {**record, "crop_run_publication": fx.PUBLICATION_VALIDATED},
+        {key: value for key, value in record.items() if key != "crop_run_publication"},
+        # The compared record with the encoder description inside it (the earlier shapes).
+        {**record, "crop_source_compression": {**record["crop_source_compression"],
+                                                **record["crop_source_compression_detail"]}},
     ):
         run.attrs["seed_crop_source"] = changed
         with pytest.raises(SubjectMaskSeedValidationError, match="seed_crop_source differs"):
             _validate(store)
+    # The record PR #667 alone wrote (schema v1): refused with every differing field named.
+    run.attrs["seed_crop_source"] = {
+        "schema": "palette.subject_mask_seed_crop_source.v1", "crop_run": record["crop_run"],
+        "pixel_contract": record["pixel_contract"],
+        "pixel_contract_source": record["pixel_contract_source"],
+        "crop_source_compression": {**record["crop_source_compression"],
+                                    **record["crop_source_compression_detail"]},
+        "model_trained_on_compression": record["model_trained_on_compression"],
+        "compression_note": record["compression_note"], "compared_to_sealed_task": False}
+    with pytest.raises(SubjectMaskSeedValidationError, match=(
+            r"seed_crop_source differs from crop_runs/crop_001 in \['crop_run_publication', "
+            r"'crop_source_compression', 'crop_source_compression_detail', 'row_naming', 'schema'\]")):
+        _validate(store)
+    # The descriptive detail's values are not compared: only that it is there.
+    run.attrs["seed_crop_source"] = {**record, "crop_source_compression_detail": {
+        **record["crop_source_compression_detail"], "codec": "hevc", "resolved_gop_length": 1}}
+    assert len(_validate(store)) == 64
     run.attrs["seed_crop_source"] = {**record, "compared_to_sealed_task": "yes"}
     with pytest.raises(SubjectMaskSeedValidationError, match="does not say whether"):
         _validate(store)

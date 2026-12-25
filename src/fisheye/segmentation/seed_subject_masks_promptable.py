@@ -29,13 +29,18 @@ command, under Palette's environment:
    fallback (no swim bladder seeded) seeds no eye
    (``heading_reference_fallback``); when a keypoint run is named, stores per
    row whether its eye keypoints agree, never acting on it;
-4. reads the crop run's pixel contract, the compression of its crops and
-   which of its rows have a named pixel format again
-   (``subject_mask_seed_crop_source.seed_crop_source``, the reader the sealing
-   command used), refuses unless they are the sealed ones (the crop run
-   changed between sealing and seeding), and records them on the run as
-   ``seed_crop_source`` together with what the model registration records
-   about compression (nothing) and a note when the crops are not lossless;
+4. reads the crop run again through
+   ``subject_mask_seed_crop_source.seed_crop_source``, the reader the sealing
+   command used: a crop run of the acquisition-hybrid provider must still
+   pass the training crop publication validator
+   (``bind_training_crop_materialization``) before any of its rows is taken
+   as named; then the pixel contract, the compression of the crops (the
+   normalised rule record: status, kind, rule, qp) and which rows have a
+   named pixel format must be the sealed ones (the crop run changed between
+   sealing and seeding otherwise). They are recorded on the run as
+   ``seed_crop_source``, with the encoder description as information, what
+   the model registration records about compression (nothing) and a note
+   when the crops are not lossless;
 5. writes ``subject_mask_runs/<run>`` in schema ``subject_v1_lr`` with dense
    ``masks_roi`` and ``mask_probs_roi``, per-row per-component ``seed_valid``
    and ``seed_reason_code``, metrics, per-component provenance, the model
@@ -417,8 +422,10 @@ def seed_subject_masks_promptable(
     record and row naming (counts, reasons and the digest of which rows are
     named). The crop run's contract, compression and row naming are read and
     recorded either way (``seed_crop_source``), and a crop run they cannot be
-    read from is refused. Rows without a named pixel format are written empty
-    and not valid on every component (``crop_pixels_not_named``).
+    read from is refused; so is a crop run of the acquisition-hybrid provider
+    that does not pass the crop publication validator, before anything is
+    written. Rows without a named pixel format are written empty and not
+    valid on every component (``crop_pixels_not_named``).
     """
 
     started = time.perf_counter()
@@ -501,9 +508,11 @@ def seed_subject_masks_promptable(
     rows = intermediate.row_count
     height, width = intermediate.roi_shape
 
-    # The crop run's pixel contract and compression, read as the sealer read them.
+    # The crop run's pixel contract, compression and named rows, read as the
+    # sealer read them: the crop publication validator runs again first (the
+    # crop run could have changed since sealing).
     try:
-        crop_source = seed_crop_source(crop, run_id=str(crop_run))
+        crop_source = seed_crop_source(crop, run_id=str(crop_run), store=store)
     except SeedCropSourceRefused as exc:
         raise SeedRefused(str(exc)) from exc
     if crop_source_compression is not None:
@@ -858,9 +867,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--crop-pixel-contract", required=True,
                         help="the crop run's pixel contract name, as the task sealed it")
     parser.add_argument("--crop-source-compression", required=True,
-                        help="the compression record of the crop run's source crops, as the "
-                             "task sealed it (canonical JSON); refused if the crop run now "
-                             "records another")
+                        help="the compression of the crop run's source crops, as the task "
+                             "sealed it (canonical JSON of status, kind, rule and qp); refused "
+                             "if the crop run now records another")
     parser.add_argument("--crop-row-naming", required=True,
                         help="which crop rows have a named pixel format, as the task sealed it "
                              "(canonical JSON: counts, reasons and the digest of the named "

@@ -199,8 +199,11 @@ def test_fallback_rows_do_not_excuse_a_compression_that_is_not_recorded(world) -
     contract.pop("crop_compression", None)
     contract["encoder"] = {**contract["encoder"], "tuning": "hq", "rate_control_strategy": "cqp", "qp": 40}
     crop.attrs["acquisition_encoder_contract"] = contract
+    fx.bind_crop_run(store)  # a run published with that encoder record
     assert crop_run_row_pixel_sources(_crop(store), run_id=fx.CROP_RUN)["named_row_count"] == 0
-    with pytest.raises(sealer.SealRefused, match="not an admitted rule"):
+    # No contract and an unadmitted record: the contract first, the record second.
+    with pytest.raises(sealer.SealRefused, match=(
+            "declares no pixel contract.*It also records a compression that is not an admitted rule")):
         _seal(world)
 
 
@@ -289,7 +292,8 @@ def test_the_keypoint_check_of_an_unnamed_row_is_not_applicable(tmp_path) -> Non
 def test_the_writer_refuses_a_crop_run_whose_row_naming_is_not_the_sealed_one(tmp_path, now_unnamed) -> None:
     store = _hybrid_store(tmp_path / "rec_training.zarr")
     fx.write_intermediate(store, tmp_path / "seed.npz")
-    # A fallback code changed after sealing (the counts, or only which rows).
+    # The crop run was published again with other fallback rows after sealing
+    # (the counts, or only which rows).
     fx.mark_fallback_rows(store, now_unnamed)
     with pytest.raises(seed_mod.SeedRefused, match="row naming is now .*changed between sealing and seeding"):
         _seed(store, tmp_path, **_sealed())
@@ -391,7 +395,7 @@ def test_a_record_whose_row_naming_is_not_the_crop_runs_is_refused(hybrid) -> No
             _validate(store)
     run.attrs["seed_crop_source"] = record
     _validate(store)
-    # The crop run changed after the write: a fallback row became a crop-video row.
+    # The crop run was published again after the write: a fallback row became a crop-video row.
     fx.mark_fallback_rows(store, [1])
     with pytest.raises(SubjectMaskSeedValidationError, match=r"seed_crop_source differs .*row_naming"):
         _validate(store)

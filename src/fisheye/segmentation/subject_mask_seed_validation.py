@@ -11,11 +11,14 @@ consistency with the masks, per-component provenance, the completion marker,
 the payload digest the writer sealed, and that the run was made by the model
 the task sealed. For a run of the current method it also checks the recorded
 crop source (``seed_crop_source``: pixel contract, the compression of the
-crops, and which crop rows have a named pixel format) against the crop run
-and, when given, against the sealed task, and that the rows without a named
-pixel format, and only they, are empty with the reason
-``crop_pixels_not_named`` on every component. It returns a 64-hex digest of
-what it checked.
+crops as the normalised rule record, and which crop rows have a named pixel
+format) against the crop run and, when given, against the sealed task, and
+that the rows without a named pixel format, and only they, are empty with
+the reason ``crop_pixels_not_named`` on every component. The crop run is read
+as the sealing command and the seed writer read it, so a crop run of the
+acquisition-hybrid provider must still pass the crop publication validator.
+The record's encoder description (``crop_source_compression_detail``) must be
+present and is not compared. It returns a 64-hex digest of what it checked.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from .promptable_mask_prompt_recipes import (
 from .subject_mask_seed_crop_source import (
     SEED_CROP_SOURCE_ATTR,
     SeedCropSourceRefused,
+    compared_seed_crop_source_record,
     compression_record_json,
     row_naming_json,
     seed_crop_source,
@@ -71,6 +75,9 @@ SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 # and not valid on all four components (``crop_pixels_not_named``), whatever
 # the model detected there; the record carries the row naming. Rows with a
 # named pixel format are seeded by the v3 rules, unchanged.
+# Still v4 (2026-12-25, still before any v4 run): the record's compression is
+# the normalised rule record, with the encoder description beside it, and it
+# says whether the crop publication validator ran on the crop run.
 SEED_METHOD = f"{SEED_METHOD_PREFIX}v4"
 SEED_METHODS_WITHOUT_CROP_SOURCE = (f"{SEED_METHOD_PREFIX}v3",)
 # Applied against the accepted body only, before the count rules.
@@ -201,6 +208,7 @@ def _checked_crop_source(
     recorded: Any,
     crop: Any,
     *,
+    store: Path,
     label: str,
     crop_run: str,
     crop_pixel_contract: str | None,
@@ -210,7 +218,10 @@ def _checked_crop_source(
     """The run's ``seed_crop_source`` record, equal to the crop run's and the sealed task's.
 
     Also returns the crop run's named rows (one bool per crop row), whose
-    digest the record was just compared with.
+    digest the record was just compared with. The crop run is read through
+    ``seed_crop_source``, so a crop run of the acquisition-hybrid provider
+    must still pass the crop publication validator. The record's
+    ``crop_source_compression_detail`` must be present and is not compared.
     """
 
     if not isinstance(recorded, Mapping):
@@ -218,13 +229,15 @@ def _checked_crop_source(
               "the compression of its crops)")
     recorded = dict(recorded)
     try:
-        source = seed_crop_source(crop, run_id=crop_run)
+        source = seed_crop_source(crop, run_id=crop_run, store=store)
     except SeedCropSourceRefused as exc:
         _fail(f"{label}: its crop run can no longer be read as a seed source: {exc}")
     compared = recorded.get("compared_to_sealed_task")
     if not isinstance(compared, bool):
         _fail(f"{label} {SEED_CROP_SOURCE_ATTR} does not say whether it was compared to a sealed task")
-    expected = seed_crop_source_record(source, crop_run=crop_run, compared_to_sealed_task=compared)
+    expected = compared_seed_crop_source_record(
+        seed_crop_source_record(source, crop_run=crop_run, compared_to_sealed_task=compared))
+    full_record, recorded = recorded, compared_seed_crop_source_record(recorded)
     if recorded != expected:
         differing = sorted(key for key in set(recorded) | set(expected)
                            if recorded.get(key) != expected.get(key))
@@ -248,7 +261,7 @@ def _checked_crop_source(
                   f"{crop_row_naming}")
         if not compared:
             _fail(f"{label} was written without the sealed crop source to compare against")
-    return recorded, np.asarray(source["named_rows"], dtype=bool)
+    return full_record, np.asarray(source["named_rows"], dtype=bool)
 
 
 def validate_subject_mask_seed_run(
@@ -287,7 +300,10 @@ def validate_subject_mask_seed_run(
 
     A run of the current method must record ``seed_crop_source`` equal to
     what the crop run gives now, the row naming (counts, reasons and the
-    digest of the named rows) included. ``crop_pixel_contract``,
+    digest of the named rows) included and the encoder description
+    (``crop_source_compression_detail``) left out of the comparison; its crop
+    run, when of the acquisition-hybrid provider, must pass the crop
+    publication validator. ``crop_pixel_contract``,
     ``crop_source_compression`` and ``crop_row_naming`` (canonical JSON), when
     given, are the sealed task's: the record must hold exactly those and say
     the writer compared them. Every row whose crop row has no named pixel
@@ -412,7 +428,7 @@ def validate_subject_mask_seed_run(
                     or crop_row_naming is not None)
     if method == SEED_METHOD:
         crop_source, crop_named_rows = _checked_crop_source(
-            attrs.get(SEED_CROP_SOURCE_ATTR), crop, label=label, crop_run=str(crop_run),
+            attrs.get(SEED_CROP_SOURCE_ATTR), crop, store=Path(store), label=label, crop_run=str(crop_run),
             crop_pixel_contract=crop_pixel_contract, crop_source_compression=crop_source_compression,
             crop_row_naming=crop_row_naming,
         )

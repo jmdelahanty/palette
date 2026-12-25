@@ -7,6 +7,12 @@ and the full-frame provider. The sealing command follows whatever the crop
 resolver returns: a named run seals, a run with a fallback row seals with
 its row naming, and a run with no named row is refused with the evidence
 verdict in the message.
+
+The acquisition crop runs here are published by the production writer, so
+they are also what the crop publication validator
+(``bind_training_crop_materialization``) accepts; the sealing command runs it
+before it trusts a row name, and a run whose row evidence was changed after
+publication is refused although the readers still name every row.
 """
 
 from __future__ import annotations
@@ -61,6 +67,7 @@ def test_a_lossless_acquisition_crop_store_seals_under_the_standard_contract(tmp
     assert facts["pixel_contract"] == STANDARD_CONTRACT
     assert facts["pixel_contract_source"] == "authoritative"
     assert facts["source_compression"] == "lossless"
+    assert facts["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
     result = _seal(tmp_path, built.store, built.crop_run, facts)
     sealed = result["sealed"][0]
     assert sealed["crop_rows"] == facts["rows"]
@@ -93,6 +100,7 @@ def test_a_constant_qp_acquisition_crop_store_seals_under_the_same_contract_with
     assert facts["source_compression"] == "constant_qp"
     record = dict(sfx.cqp_compression(29))
     assert facts["compression"] == record
+    assert facts["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
     sealed = _seal(tmp_path, built.store, built.crop_run, facts)["sealed"][0]
     task = json.loads(Path(sealed["task"]).read_text())
     assert json.loads(task["values"]["crop_source_compression"]) == record
@@ -123,6 +131,7 @@ def test_an_acquisition_crop_run_with_a_fallback_row_seals_with_its_row_naming(t
         "named_rows_sha256": _array_sha256(np.array([False, True, True])),
         "named_by": "authoritative",
     }
+    assert facts["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
     sealed = _seal(tmp_path, built.store, built.crop_run, facts)["sealed"][0]
     task = json.loads(Path(sealed["task"]).read_text())
     assert json.loads(task["values"]["crop_row_naming"]) == facts["row_naming"] == sealed["crop_row_naming"]
@@ -138,6 +147,47 @@ def test_an_acquisition_crop_run_of_only_fallback_rows_is_refused_with_its_verdi
 
     with pytest.raises(sealer.SealRefused, match="declares no pixel contract.*fallback_row.*none of its 3 rows"):
         sealer.crop_run_facts(built.store, built.crop_run)
+
+
+@pytest.mark.parametrize("array, row_value, refusal", [
+    # A crop-video row that records a fallback reason.
+    ("fallback_reason_codes", 2, "Acquisition rows require reason 0"),
+    # A crop-video row with no crop-video frame.
+    ("source_crop_video_frame_indices", -1, "Acquisition rows require exact nonnegative crop-video lineage"),
+])
+def test_a_published_run_whose_row_evidence_was_changed_is_refused_though_the_reader_names_every_row(
+    tmp_path, monkeypatch, array, row_value, refusal
+) -> None:
+    """Condition from the review of PR #669: the readers do not run the publication validator.
+
+    On a run with no fallback row every row is named on the run-level
+    evidence, so the reader does not notice either change.
+    """
+
+    import zarr
+
+    from fisheye.shared.zarr.crop_consumer import crop_run_row_pixel_sources
+
+    (tmp_path / "chain").mkdir()
+    built = build_acquisition_crop_training_store(tmp_path / "chain", monkeypatch, lossy_qp=29)
+    intact = sealer.crop_run_facts(built.store, built.crop_run)  # the intact run seals
+    assert intact["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
+    assert intact["row_naming"]["unnamed_row_count"] == 0
+
+    crop = zarr.open_group(str(built.store), mode="r+", use_consolidated=False)["crop_runs"][built.crop_run]
+    assert not crop["pixel_source_codes"][:].any()  # no fallback row
+    values = crop[array][:]
+    values[1] = row_value
+    crop[array][:] = values
+    by_row = crop_run_row_pixel_sources(crop, run_id=built.crop_run)
+    assert by_row["named_row_count"] == by_row["row_count"] == 3 and by_row["contract_name"] == STANDARD_CONTRACT
+
+    with pytest.raises(sealer.SealRefused, match=(
+            f"does not pass the training crop publication validator.*{refusal}")):
+        sealer.crop_run_facts(built.store, built.crop_run)
+    with pytest.raises(sealer.SealRefused, match="publication validator"):
+        _seal(tmp_path, built.store, built.crop_run, intact)
+    assert not (tmp_path / "campaign").exists()
 
 
 def test_the_full_frame_crop_provider_follows_the_resolver(tmp_path, monkeypatch) -> None:
@@ -161,3 +211,5 @@ def test_the_full_frame_crop_provider_follows_the_resolver(tmp_path, monkeypatch
     else:
         facts = sealer.crop_run_facts(store, chain_fixtures.CROP_RUN)
         assert facts["pixel_contract"] == ((resolved or {}).get("name") or declared)
+        # Not the acquisition-hybrid provider: the publication validator is not run on it.
+        assert facts["crop_run_publication"] == sfx.PUBLICATION_NOT_THIS_PROVIDER
