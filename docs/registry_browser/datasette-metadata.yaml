@@ -131,12 +131,15 @@ databases:
           Reads recording_discovery. Leave a field blank to ignore it. assay_family
           comes from protocol_assay_assignments ('unclassified' = protocol not yet
           assigned). Unified recordings have no single video file: use
-          full_clip_index_path, which lists the clip videos.
+          full_clip_index_path, which lists the clip videos. intake_class_label
+          names the intake route on every row ('not_recorded' = admitted before
+          the label existed); nothing is filtered by it.
         sql: |-
           SELECT recording_name, recording_date, species, dpf_at_acquisition,
                  line_strain, protocol_name, assay_family, assay_role, rig_id,
-                 subject_id, recording_path, full_video_path, full_clip_index_path,
-                 crop_video_path, analysis_zarr_path, training_zarr_path
+                 subject_id, intake_class_label, recording_path, full_video_path,
+                 full_clip_index_path, crop_video_path, analysis_zarr_path,
+                 training_zarr_path
           FROM recording_discovery
           WHERE source_available = 1
             AND (:species = '' OR species = :species)
@@ -153,10 +156,12 @@ databases:
           the selected run, "<run> (complete, not selected)" when the stage's only
           complete run is not named by a selector, "<n> complete runs, none
           selected", or "no complete run"; blank = no runs. inventory_scanned_utc
-          says when the recording's zarr was last scanned.
+          says when the recording's zarr was last scanned. intake_class_label
+          names the intake route on every row; nothing is filtered by it.
         sql: |-
           SELECT d.recording_name, d.recording_date, d.species, d.dpf_at_acquisition,
                  d.line_strain, d.protocol_name, d.assay_family, d.assay_role,
+                 d.intake_class_label,
                  p.stages_with_complete_run, p.detect, p.refined_detect, p.keypoints,
                  p.refined_keypoints, p.subject_masks, p.refined_subject_masks,
                  p.subject_shape, p.body_frame, p.tracks, p.track_kinematics,
@@ -195,8 +200,16 @@ databases:
           stimulus/chaser evidence from the latest stimulus run, and zarr, video
           or clip-index paths. genotype and line_strain hold the same line name
           today. Rows with source_available = 0 have no live source dataset.
+          intake_class is the route that admitted the recording
+          (sealed_transfer_v2 or external_unsealed_v1), NULL for a recording
+          admitted before the label existed; intake_class_label is never NULL
+          and reads 'not_recorded' for those, so filter on the label. An
+          external_unsealed_v1 row shows rig, arena, camera, canvas, dish and
+          protocol from its recordings row only, and subject fields only when
+          subject_identity_status is 'explicit' or 'partial': a blank there
+          means the producer did not record it.
         sort_desc: started_utc_iso
-        facets: [species, dpf_at_acquisition, assay_family, assay_role, protocol_name, rig_id, line_strain, source_available]
+        facets: [species, dpf_at_acquisition, assay_family, assay_role, protocol_name, rig_id, line_strain, source_available, intake_class_label]
         label_column: recording_name
 
       recording_processing:
@@ -226,7 +239,11 @@ databases:
 
       recordings:
         title: Recordings
-        facets: [recording_type, recording_subtype, behavior_mode, rig_id, arena_id, camera_id]
+        description: >-
+          intake_class is the route that admitted the recording
+          (sealed_transfer_v2 or external_unsealed_v1). It is written once and
+          cannot change; NULL = admitted before the label existed.
+        facets: [recording_type, recording_subtype, behavior_mode, rig_id, arena_id, camera_id, intake_class]
         label_column: recording_name
 
       recording_overview:
@@ -237,7 +254,12 @@ databases:
           dataset. full_* and crop_* settings are read from
           acquisition_video_stream_encoders; a field is NULL when its streams
           disagree (*_encoder_conflict = 1) or no summary was read.
-        facets: [rig_id, recording_intent, crop_compression_rule, full_encoder_codec]
+          intake_class is the recordings column (NULL = admitted before the
+          label existed) and intake_class_label its never-NULL form
+          ('not_recorded' for NULL). An external_unsealed_v1 row shows rig,
+          arena, camera, canvas, dish and protocol from its recordings row
+          only, with no fallback to provenance.
+        facets: [rig_id, recording_intent, crop_compression_rule, full_encoder_codec, intake_class_label]
 
       recording_runs:
         title: Recording runs (one row per session_uuid; cameras recorded together)
