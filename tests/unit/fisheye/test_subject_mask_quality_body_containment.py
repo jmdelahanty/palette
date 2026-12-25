@@ -811,3 +811,229 @@ def test_real_driver_plan_apply_validate_import_with_the_body_recipe(
     np.testing.assert_array_equal(
         np.asarray(run["proposed_component_usable"][:, BODY]), body_usable
     )
+
+
+# --- Hard-coded metric positions are the named metrics ----------------------
+
+
+def test_metric_positions_are_the_named_profile_metrics() -> None:
+    wrapped = eye_pair_connectivity_quality_profile_for_policy(
+        SubjectV1LrEyePairConnectivityQualityPolicy()
+    )
+    policy = SubjectV1LrBodyContainmentQualityPolicy()
+    profile = body_containment_quality_profile_for_policy(policy)
+    wrapped_ids = [metric.metric_id for metric in wrapped.observation_metrics]
+    source = policy.payload()["body_containment_source"]
+
+    assert len(wrapped_ids) == 8
+    assert wrapped_ids[1:4] == [
+        "eye_left_outside_subject_body_fraction",
+        "eye_right_outside_subject_body_fraction",
+        "swim_bladder_outside_subject_body_fraction",
+    ]
+    assert wrapped_ids[1:4] == source["organ_metrics"]
+    assert [f"{organ}_outside_subject_body_fraction" for organ in source["organs"]] == (
+        wrapped_ids[1:4]
+    )
+    assert [metric.metric_id for metric in profile.observation_metrics] == [
+        *wrapped_ids,
+        "max_present_organ_outside_subject_body_fraction",
+    ]
+    assert profile.observation_metrics[:8] == wrapped.observation_metrics
+
+
+# --- Other persisted paths that offer the recipe ----------------------------
+
+WALL_ROW_8X8 = 0
+_ORIGINAL_DEFECT_SURFACES_8X8 = rb._defect_surfaces_8x8  # noqa: SLF001
+
+
+def _defect_surfaces_8x8_with_a_wall_row() -> tuple[np.ndarray, np.ndarray]:
+    """The 8x8 draft rows (clean, cut, shaved, clean) with row 0's body a
+    wall line (row 4, columns 1..7) away from both eyes and the bladder."""
+
+    masks, probabilities = _ORIGINAL_DEFECT_SURFACES_8X8()
+    masks[WALL_ROW_8X8, BODY] = 0
+    masks[WALL_ROW_8X8, BODY, 4, 1:8] = 1
+    probabilities[WALL_ROW_8X8, 0] = masks[WALL_ROW_8X8, BODY] * np.uint8(255)
+    return masks, probabilities
+
+
+def test_recording_publisher_publishes_a_body_recipe_member_from_partitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.cluster.subject_masks import activate_recording_bundle as activation
+    from fisheye.cluster.subject_masks.publish_recording_bundle import (
+        publish_recording_subject_mask_bundle,
+    )
+    from fisheye.shared.zarr.subject_mask_bundle_publication import (
+        SUBJECT_MASK_BUNDLE_FAMILY,
+    )
+
+    monkeypatch.setattr(rb, "_defect_surfaces_8x8", _defect_surfaces_8x8_with_a_wall_row)
+    fixture = conn._recording_publisher_fixture(tmp_path)  # noqa: SLF001
+    common = fixture["common"]
+    body_partitions = conn._install_connectivity_partitions(  # noqa: SLF001
+        common["draft_zarr"], recipe=BODY_ID
+    )
+    # Partitions of another recipe are refused by a body-recipe publication.
+    with pytest.raises(ValueError, match="^Quality partition component or quality contract differs"):
+        publish_recording_subject_mask_bundle(
+            raw_run="raw_refused",
+            refined_run="refined_refused",
+            quality_run="quality_refused",
+            cache_run="cache_refused",
+            bundle_id="bundle_refused",
+            local_output_root=tmp_path / "refused_outputs",
+            quality_scratch_root=tmp_path / "refused_scratch",
+            quality_partition_roots=fixture["connectivity"],
+            quality_recipe=BODY_ID,
+            **common,
+        )
+    result = publish_recording_subject_mask_bundle(
+        raw_run="raw_body",
+        refined_run="refined_body",
+        quality_run="quality_body",
+        cache_run="cache_body",
+        bundle_id="bundle_body",
+        local_output_root=tmp_path / "outputs",
+        quality_scratch_root=tmp_path / "scratch",
+        quality_partition_roots=body_partitions,
+        quality_recipe=BODY_ID,
+        **common,
+    )
+    assert result["publication_execution"]["quality_source_mode"] == (
+        "receipt_bound_worker_partitions"
+    )
+    published = zarr.open_group(str(fixture["analysis"]), mode="r", use_consolidated=False)
+    quality = published["subject_mask_quality_runs/quality_body"]
+    manifest = quality.attrs["run_manifest"]
+    assert manifest["schema_version"] == 3
+    assert manifest["payload"]["policy"]["policy_id"] == BODY_ID
+    assert manifest["payload"]["policy"]["policy_digest"] == GOLDEN_BODY_POLICY_DIGEST
+    assert validate_subject_mask_quality_run_manifest(manifest) == ()
+    masks, _ = _defect_surfaces_8x8_with_a_wall_row()
+    expected = _compute(masks)
+    usable = np.asarray(quality["proposed_component_usable"][...], dtype=bool)
+    np.testing.assert_array_equal(usable, expected.proposed_component_usable)
+    assert usable[:, BODY].tolist() == [False, True, True, True]
+    flags = np.asarray(quality["observation_quality_flags"][...]).astype(np.uint16)
+    assert ((flags & np.uint16(FLAG)) != 0).tolist() == [True, False, False, False]
+    bundle = published[f"{SUBJECT_MASK_BUNDLE_FAMILY}/bundle_body"].attrs["run_manifest"]
+    assert bundle["schema_version"] == 4
+    activated = activation.activate_recording_bundle(
+        analysis_zarr=fixture["analysis"], bundle_id="bundle_body", apply=True
+    )
+    assert activated["status"] == "activated"
+
+
+def test_clip_package_evidence_builds_a_body_recipe_partition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fisheye.utils import finalize_subject_mask_clip_package as clip
+    from tests.unit.fisheye import test_subject_mask_recording_bundle_publication as rec
+
+    monkeypatch.setattr(rb, "_defect_surfaces_8x8", _defect_surfaces_8x8_with_a_wall_row)
+    draft = rec._draft(  # noqa: SLF001
+        tmp_path,
+        raw_parent="subject_mask_shard_runs",
+        raw_slices={"raw_clip_a": slice(0, 2), "raw_clip_b": slice(2, 4)},
+        refined_slices={"refined_clip_a": slice(0, 2), "refined_clip_b": slice(2, 4)},
+        split_eye_registry=True,
+    )
+    rb._rewrite_draft_surfaces(draft)  # noqa: SLF001
+    rec._install_crop_v2(draft)  # noqa: SLF001
+    rec._upgrade_workers_to_coordinate_science_v2(draft)  # noqa: SLF001
+    rec._install_worker_sampled_contours(  # noqa: SLF001
+        draft, refined_runs=("refined_clip_a", "refined_clip_b")
+    )
+    root = zarr.open_group(str(draft), mode="r", use_consolidated=False)
+    clip._build_publication_evidence(  # noqa: SLF001
+        root=root,
+        staged_zarr=draft,
+        raw_run=root["subject_mask_shard_runs/raw_clip_a"],
+        refined_run=root["refined_subject_masks_runs/refined_clip_a"],
+        crop_run=root["crop_runs/crop_001"],
+        producer_commit="c" * 40,
+        work_unit_id="unit_0",
+        work_unit_index=0,
+        source_clip_id="clip_0",
+        source_clip_index=0,
+        global_frame_start=0,
+        global_frame_stop=1,
+        quality_compute_workers=1,
+        destination=tmp_path / "evidence_body",
+        quality_recipe=BODY_ID,
+    )
+    partition = tmp_path / "evidence_body/quality_partition"
+    import json
+
+    receipt = json.loads((partition / "receipt.json").read_text())
+    assert receipt["schema_version"] == 2
+    assert receipt["payload"]["quality_profile"]["profile_id"] == BODY_ID
+    assert receipt["payload"]["quality_policy"]["policy_digest"] == GOLDEN_BODY_POLICY_DIGEST
+    binding = root["refined_subject_masks_runs/refined_clip_a"].attrs[
+        "subject_mask_worker_semantic_receipt_binding"
+    ]
+    refined_receipt = json.loads((draft / binding["relative_path"]).read_text())
+    validate_subject_mask_quality_partition(
+        partition, source_worker_receipt=refined_receipt, quality_recipe=BODY_RECIPE
+    )
+    arrays = load_subject_mask_quality_partition_arrays(partition)
+    usable = np.asarray(arrays["proposed_component_usable"], dtype=bool)
+    assert usable[:, BODY].tolist() == [False, True]
+    flags = np.asarray(arrays["observation_quality_flags"]).astype(np.uint16)
+    assert ((flags & np.uint16(FLAG)) != 0).tolist() == [True, False]
+
+
+def test_cli_parsers_offer_the_body_recipe_and_keep_the_default() -> None:
+    from fisheye.cluster.subject_masks import (
+        publish_receipt_composed_bundle as composed,
+    )
+    from fisheye.cluster.subject_masks import publish_recording_bundle as recording
+    from fisheye.utils import finalize_subject_mask_clip_package as clip
+
+    for parser in (
+        recording._build_parser(),  # noqa: SLF001
+        composed._parser(),  # noqa: SLF001
+        clip.build_arg_parser(),
+    ):
+        action = next(
+            item for item in parser._actions if item.dest == "quality_recipe"  # noqa: SLF001
+        )
+        assert action.default is None
+        assert BODY_ID in tuple(action.choices)
+
+
+@pytest.mark.parametrize("scope", ["full", "downstream"])
+def test_clipped_planner_renders_the_body_recipe_only_when_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    plan = rb._clipped_plan_with_recipe(  # noqa: SLF001
+        tmp_path / "body", monkeypatch, BODY_ID, workflow_scope=scope
+    )
+    assert plan.to_json()["subject_mask_quality_recipe"] == BODY_ID
+    workflow = plan.lsf_workflow.to_json()
+    packages = rb._commands(workflow, "fisheye.utils.finalize_subject_mask_clip_package")  # noqa: SLF001
+    publishers = rb._commands(  # noqa: SLF001
+        workflow, "fisheye.cluster.subject_masks.publish_receipt_composed_bundle"
+    )
+    assert packages and publishers
+    for command_line in (*packages, *publishers):
+        assert rb._recipe_args(command_line) == [BODY_ID]  # noqa: SLF001
+
+
+def test_whole_recording_planner_renders_the_body_recipe_only_when_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.fisheye.test_eye_assignment_method_planners import (
+        _whole_recording_plan,
+    )
+
+    plan = _whole_recording_plan(tmp_path / "body", monkeypatch, mask_quality_recipe=BODY_ID)
+    publishers = rb._commands(  # noqa: SLF001
+        plan.to_json(), "fisheye.cluster.subject_masks.publish_recording_bundle"
+    )
+    assert publishers
+    for command_line in publishers:
+        assert rb._recipe_args(command_line) == [BODY_ID]  # noqa: SLF001
