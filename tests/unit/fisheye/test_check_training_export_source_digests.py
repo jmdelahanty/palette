@@ -660,3 +660,144 @@ def test_the_command_imports_no_registry_or_labeling_module(export) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["status"] == "unchanged"
     assert json.loads(result.stderr.strip().splitlines()[-1]) == {"code": 0, "loaded": []}
+
+
+# --- a second (annotation) store ----------------------------------------------------
+
+
+ANNOTATED_RUN = "refined_keypoints_runs/reviewed"
+
+
+def _annotation_store(path: Path, seed: int) -> Path:
+    root = _open(path, "w")
+    run = root.create_group("refined_keypoints_runs").create_group("reviewed")
+    run.attrs["edit_revision"] = 4
+    rng = np.random.default_rng(seed)
+    run.create_array("keypoints_roi", data=rng.random((8, 3, 2)).astype(np.float32), chunks=(3, 3, 2))
+    run.create_array("usable_keypoints", data=np.asarray([True, False] * 4))
+    return path
+
+
+def _two_store_record(store: Path, annotation: Path, source_index: int, rows: list[int]) -> dict:
+    """Crops from ``store``; keypoints and the usable flags from ``annotation``."""
+
+    crop = _open(store)[CROP_PATH]
+    annotation_root = _open(annotation)
+    run = annotation_root[ANNOTATED_RUN]
+    labels = sd.SourceRowsHasher("labels")
+    labels.add(f"{ANNOTATED_RUN}/keypoints_roi", np.asarray(run["keypoints_roi"][:])[rows], rows="selected",
+               store="annotation")
+    labels.add(f"{ANNOTATED_RUN}/usable_keypoints", np.asarray(run["usable_keypoints"][:]), rows="all",
+               store="annotation")
+    images = sd.SourceRowsHasher("images")
+    images.add(f"{CROP_PATH}/roi_images", np.asarray(crop["roi_images"][:])[rows], rows="selected")
+    return sd.build_source_record(
+        source_index=source_index, dataset_id=f"rec_{source_index}", store_path=store,
+        label_runs=[sd.run_reference_for_arrays(annotation_root, ANNOTATED_RUN,
+                                                [f"{ANNOTATED_RUN}/keypoints_roi"], store="annotation")],
+        image_runs=[sd.run_reference(crop, CROP_PATH)],
+        labels=labels, images=images, labels_selected_rows=SELECTED, images_selected_rows=SELECTED,
+        annotation_store_path=annotation,
+    )
+
+
+@pytest.fixture
+def two_store_export(tmp_path: Path) -> tuple[Path, Path, Path]:
+    store = _keypoint_store(tmp_path / "kp_training.zarr", 5)
+    annotation = _annotation_store(tmp_path / "kp_annotations.zarr", 7)
+    rows = [6, 0, 2]
+    export = _write_export(
+        tmp_path / "merged_two_stores.zarr", [_two_store_record(store, annotation, 0, rows)],
+        source_dataset_idx=np.zeros(3, dtype=np.int32), source_roi_idx=np.asarray(rows, dtype=np.int64),
+    )
+    return export, store, annotation
+
+
+def test_annotation_store_entries_are_read_from_the_annotation_store(two_store_export, capsys) -> None:
+    export, store, annotation = two_store_export
+    before = _tree_digest(export, store, annotation)
+    assert check.main(["--export", str(export)]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"source 0  rec_0  unchanged  {store}  annotation store {annotation}",
+        "1 source: 1 unchanged",
+    ]
+    assert _tree_digest(export, store, annotation) == before  # nothing is written to any of the three
+    report = check.check_training_export_source_digests(export)
+    source = report["sources"][0]
+    assert source["annotation_store_path"] == str(annotation)
+    assert [(run["role"], run["path"], run.get("store"), run["edit_revision_now"]) for run in source["runs"]] == [
+        ("label", ANNOTATED_RUN, "annotation", 4), ("image", CROP_PATH, None, None)]
+
+    # The source store's own keypoint run is not what was exported.
+    _open(store, "r+")["keypoint_runs/kp_001/keypoints"][6, 0, 0] = 9.0
+    assert _statuses(export) == ["unchanged"]
+    _open(annotation, "r+")[f"{ANNOTATED_RUN}/keypoints_roi"][1, 0, 0] = 9.0  # not an exported row
+    assert _statuses(export) == ["unchanged"]
+    _open(annotation, "r+")[f"{ANNOTATED_RUN}/keypoints_roi"][2, 0, 0] = 9.0
+    source = check.check_training_export_source_digests(export)["sources"][0]
+    assert source["status"] == "labels_changed" and source["images"]["changed"] is False
+
+
+def test_a_changed_revision_in_the_annotation_store_is_reported(two_store_export, capsys) -> None:
+    export, _store, annotation = two_store_export
+    _open(annotation, "r+")[ANNOTATED_RUN].attrs["edit_revision"] = 5
+    assert check.main(["--export", str(export)]) == 0
+    assert f"[{ANNOTATED_RUN} edit_revision 4 -> 5]" in capsys.readouterr().out.splitlines()[0]
+
+
+def test_a_missing_annotation_store_run_or_array_is_named(two_store_export) -> None:
+    export, _store, annotation = two_store_export
+    run = _open(annotation, "r+")[ANNOTATED_RUN]
+    del run["usable_keypoints"]
+    source = check.check_training_export_source_digests(export)["sources"][0]
+    assert source["status"] == "labels_changed"
+    assert source["labels"]["differences"] == [
+        f"{ANNOTATED_RUN}/usable_keypoints (annotation store): array is absent"]
+    shutil.rmtree(annotation / ANNOTATED_RUN)
+    source = check.check_training_export_source_digests(export)["sources"][0]
+    assert source["status"] == "source_run_missing"
+    assert source["detail"] == [f"{ANNOTATED_RUN} is absent from the annotation store"]
+    annotation.rename(annotation.with_name("moved_annotations.zarr"))
+    report = check.check_training_export_source_digests(export)
+    assert report["exit_code"] == 1
+    assert report["sources"][0]["status"] == "source_store_missing"
+    assert report["sources"][0]["detail"] == [f"annotation store: {annotation} does not exist"]
+
+
+def test_a_missing_source_store_of_a_two_store_record_is_named(two_store_export) -> None:
+    export, store, _annotation = two_store_export
+    store.rename(store.with_name("moved_training.zarr"))
+    source = check.check_training_export_source_digests(export)["sources"][0]
+    assert source["status"] == "source_store_missing"
+    assert source["detail"] == [f"source store: {store} does not exist"]
+
+
+def test_a_one_store_report_carries_no_annotation_store(export) -> None:
+    report = check.check_training_export_source_digests(export)
+    assert all("annotation_store_path" not in source for source in report["sources"])
+    assert all("store" not in run for source in report["sources"] for run in source["runs"])
+
+
+def test_an_array_the_export_read_twice_with_other_values_is_said_whatever_the_status(tmp_path: Path, capsys) -> None:
+    store = _keypoint_store(tmp_path / "kp_training.zarr", 5)
+    annotation = _annotation_store(tmp_path / "kp_annotations.zarr", 7)
+    rows = [6, 0, 2]
+    record = _two_store_record(store, annotation, 0, rows)
+    record[sd.ARRAYS_REREAD_KEY] = [
+        {"path": f"{ANNOTATED_RUN}/usable_keypoints", "store": "annotation"},
+        {"path": "keypoint_runs/kp_001/detection_success"},
+    ]
+    export = _write_export(
+        tmp_path / "merged_reread.zarr", [record],
+        source_dataset_idx=np.zeros(3, dtype=np.int32), source_roi_idx=np.asarray(rows, dtype=np.int64),
+    )
+    report = check.check_training_export_source_digests(export)
+    assert (report["status"], report["exit_code"]) == ("unchanged", 0)
+    tail = "twice and the two reads differed, so the export itself may be internally inconsistent"
+    assert [entry["meaning"] for entry in report["sources"][0][sd.ARRAYS_REREAD_KEY]] == [
+        f"the export read {ANNOTATED_RUN}/usable_keypoints (annotation store) {tail}",
+        f"the export read keypoint_runs/kp_001/detection_success {tail}",
+    ]
+    assert check.main(["--export", str(export)]) == 0
+    line = capsys.readouterr().out.splitlines()[0]
+    assert "unchanged" in line and line.count(tail) == 2
