@@ -1079,6 +1079,174 @@ def load_clipped_acquisition_frame_clock_source(
     )
 
 
+EXTERNAL_FRAME_TABLE_SOURCE_KIND = "external_producer_frame_table_csv"
+
+
+def load_external_acquisition_frame_clock_source(
+    recording_dir: str | Path,
+    *,
+    camera_id: str,
+    frame_table_path: str | Path,
+    producer_profile_id: str,
+    expected_frame_count: int,
+) -> AcquisitionFrameClockSource:
+    """Load the frame table of a recording made with another Orange version.
+
+    The column meanings are those of the named producer profile
+    (``shared/external_producer_profiles.py``), never the lab Orange's fixed
+    statements in ``_clock_semantics`` and never a reading of the values:
+
+    - camera timestamps are published under the profile's camera statement.
+      No PTP or TAI inference is made for this class, whatever the numbers
+      look like;
+    - the profile's system column is not published: every row is marked not
+      valid and holds the missing sentinel, and the surface carries the
+      profile's statement of what the column is. The frame table stays the
+      source, named in the record with its size and checksum.
+
+    There is no default profile and none is chosen from the data. The caller
+    names one; an unknown name, or a table whose header is not that
+    profile's, is refused. The record grammar and its validator are the
+    sealed route's, unchanged.
+
+    This loader checks what the clock record itself requires (one row per
+    video frame, contiguous frame ids from 0, monotonic camera time). The
+    profile's other rules (camera step against the nominal frame period,
+    ``timestamp_sys`` behaving like a counter, every column an integer) are
+    measured by ``fisheye.intake.external.inspect_external``, which an import
+    must have passed first.
+    """
+
+    # Imported here so that an error in the profiles module cannot stop the
+    # sealed route, which loads this module and never needs a profile.
+    from fisheye.shared.external_producer_profiles import (
+        PROFILE_SELECTION,
+        producer_profile,
+    )
+
+    profile = producer_profile(producer_profile_id)
+    camera_clock, system_clock = profile.camera_timestamp_clock, profile.system_timestamp_clock
+    if (camera_clock.source_field, system_clock.source_field) != CLOCK_CSV_TIMESTAMP_FIELDS:
+        raise AcquisitionFrameClockError(
+            f"Producer profile {profile.profile_id} describes timestamp columns the "
+            "frame-clock parser does not read."
+        )
+    if not camera_clock.values_published or system_clock.values_published:
+        # The record's system surface can carry values only under the sealed
+        # route's wall-clock statement; another meaning needs a versioned
+        # change to the record.
+        raise AcquisitionFrameClockError(
+            f"Producer profile {profile.profile_id} must publish its camera timestamps "
+            "and must not publish its system timestamps."
+        )
+
+    root = Path(recording_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise AcquisitionFrameClockError("External recording directory is missing.")
+    if type(camera_id) is not str or not camera_id or camera_id != camera_id.strip():
+        raise AcquisitionFrameClockError("External clock requires an exact camera_id.")
+    if type(expected_frame_count) is not int or expected_frame_count <= 0:
+        raise AcquisitionFrameClockError(
+            "External clock requires a positive exact frame count."
+        )
+    if _orange_session_manifest_path(root) is not None or _clock_summary_path(root) is not None:
+        # The files the lab Orange declares its clocks in. A recording that
+        # carries them is the sealed route's, and its clock is not this one.
+        raise AcquisitionFrameClockError(
+            "The recording carries recording_session.json or ptp_sync_summary.json: "
+            "its frame clock belongs to the sealed route, not to a producer profile."
+        )
+    path = Path(frame_table_path).expanduser()
+    path = (path if path.is_absolute() else root / path).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise AcquisitionFrameClockError(
+            "External frame table must be an existing regular file inside the recording."
+        )
+
+    before = path.stat()
+    with path.open("rb") as handle:
+        header = handle.readline(4096).rstrip(b"\r\n").decode("utf-8", errors="replace")
+    expected_header = ",".join(profile.frame_table_header)
+    if header != expected_header:
+        raise AcquisitionFrameClockError(
+            f"Frame table {path.name} begins {header[:200]!r}; producer profile "
+            f"{profile.profile_id} writes {expected_header!r}."
+        )
+    digest = sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    parsed = parse_acquisition_frame_clock_csv(path)
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns, before.st_ino) != (
+        after.st_size, after.st_mtime_ns, after.st_ino,
+    ):
+        raise AcquisitionFrameClockError(
+            f"Frame table {path.name} changed while it was being read."
+        )
+    recording_ids = parsed.recording_frame_id
+    rows = int(recording_ids.shape[0])
+    if not rows:
+        raise AcquisitionFrameClockError(f"Frame table has no data rows: {path}")
+
+    locator = _recording_relative_locator(root, path)
+    published_columns = (parsed.frame_field, camera_clock.source_field)
+    clock_surfaces = {
+        "camera_timestamp_ns": {
+            **camera_clock.statement(),
+            "validity_array": "camera_timestamp_valid",
+        },
+        "system_timestamp_ns": {
+            **system_clock.statement(),
+            "validity_array": "system_timestamp_valid",
+        },
+    }
+    semantic_evidence: dict[str, Any] = {
+        "camera_ptp_semantics_inferred": False,
+        "camera_timescale_inference": "not_attempted_for_a_producer_profile",
+        "column_meanings": "external_producer_profile",
+        "producer_profile": {
+            "profile_id": profile.profile_id,
+            "source_repository": profile.source_repository,
+            "source_branch": profile.source_branch,
+            "source_commit": profile.source_commit,
+            "selection": PROFILE_SELECTION,
+        },
+        "frame_table": {
+            "locator": locator,
+            "size_bytes": int(after.st_size),
+            "sha256": digest.hexdigest(),
+            "header": list(profile.frame_table_header),
+        },
+        "system_timestamp_values": "not_published_every_row_marked_not_valid",
+        "columns_kept_in_the_frame_table_only": [
+            name for name in profile.frame_table_header if name not in published_columns
+        ],
+    }
+    return _validate_source(
+        AcquisitionFrameClockSource(
+            source_path=path,
+            source_kind=EXTERNAL_FRAME_TABLE_SOURCE_KIND,
+            source_locator=locator,
+            camera_id=camera_id,
+            recording_frame_id=recording_ids,
+            # The profile's frame_id counts the frames Orange received from 0:
+            # in a table without a gap it is the video frame index, and
+            # _validate_source refuses any other table.
+            parent_frame_index=recording_ids.copy(),
+            camera_timestamp_ns=parsed.camera_timestamp_ns,
+            system_timestamp_ns=np.full(rows, MISSING_TIMESTAMP_SENTINEL, dtype=np.int64),
+            camera_timestamp_valid=parsed.camera_timestamp_valid,
+            system_timestamp_valid=np.zeros(rows, dtype=np.bool_),
+            clock_surfaces=clock_surfaces,
+            clock_semantic_evidence=semantic_evidence,
+            # Checked absent above: no declaration and no PTP status readback.
+            orange_clock_declaration=_orange_clock_declaration(root, camera_id),
+        ),
+        expected_frame_count=expected_frame_count,
+    )
+
+
 def _array_digests(source: AcquisitionFrameClockSource) -> dict[str, str]:
     return {
         name: _array_values_sha256(np.asarray(getattr(source, name)))
@@ -1910,6 +2078,7 @@ __all__ = [
     "ACQUISITION_FRAME_CLOCK_RUNS_PATH",
     "ACQUISITION_FRAME_CLOCK_SCHEMA_ID",
     "ACQUISITION_FRAME_CLOCK_SHA256_ATTR",
+    "EXTERNAL_FRAME_TABLE_SOURCE_KIND",
     "AcquisitionFrameClockError",
     "AcquisitionFrameClockSource",
     "ResolvedAcquisitionFrameClock",
@@ -1918,6 +2087,7 @@ __all__ = [
     "import_acquisition_frame_clock",
     "load_acquisition_frame_clock_source",
     "load_clipped_acquisition_frame_clock_source",
+    "load_external_acquisition_frame_clock_source",
     "load_published_acquisition_frame_clock",
     "publish_acquisition_frame_clock",
     "publish_clipped_acquisition_frame_clock",
