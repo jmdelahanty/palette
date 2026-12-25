@@ -95,7 +95,13 @@ points were computed (`mask_derivation_status`, from
 point convention it stores (`stored_point_convention`). Nothing in a store
 marks such a row, so the catalogue is the only place a reader without
 Palette can learn it, and only for the catalogue's date. `--no-resolve`
-leaves these columns empty.
+leaves these columns empty, with one exception: `stored_point_convention` is
+also filled for `analysis/subject_shape_runs` rows, from the run's method
+(`subject_shape_point_convention`; v11 and v12 `raster_index`, v13
+`continuous_pixel_edge`, older methods blank), with or without `--no-resolve`.
+A cell starting `error:` there means the run's own `stored_point_convention`
+attr and its method disagree; report it to the owner of subject-shape runs and
+do not hand that run over.
 
 ## Step 2: verify
 
