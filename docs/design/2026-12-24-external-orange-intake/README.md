@@ -219,8 +219,22 @@ The system column's statement was read from `rob_minimal` `src/video_capture.cpp
 Three refusals keep the two routes apart:
 
 - The external loader refuses a recording that carries the lab Orange's `recording_session.json` or `ptp_sync_summary.json`, a table whose header is not the profile's, a table that does not start at frame 0, and a table outside the recording.
-- The sealed route's CSV loader refuses a table whose column names are exactly a producer profile's, whether a manifest declares it or it is the conventional sibling file. Only names are compared, as the parser reads them. This is a deliberate tightening: before it, such a table published with `timestamp_sys` stated as a wall clock. All 1,026 frame tables in the lab's recording store were read on 2026-12-25 (six distinct headers, none with a `ptp_offset` column); the six are pinned in a test and none is refused, and a test fails if a later profile's columns equal one of them.
+- The sealed route's CSV loader refuses a table whose column names are exactly a producer profile's, whether a manifest declares it or it is the conventional sibling file. This is a deliberate tightening: before it, such a table published as a lab clock, with `timestamp_sys` stated as a wall clock and, when a PTP summary sat beside it, the camera surface inferred as TAI.
+  - Only names are compared, as the parser reads them: stripped, in order, with their case. No value is read. A table of that producer with its columns reordered, renamed or added to still loads as a lab clock, exactly as before; that matters only for another Orange version, which gets its own profile.
+  - The clock module holds the refused columns as its own constant, checked by a test against the profiles' headers, so the sealed route never loads the profiles module and a fault there cannot stop a lab import.
+  - Frame-table headers were read on 2026-12-25 (header line only, nothing changed): all 1,026 tables in the lab's recording store, and 615 more in the folders beside it (staging 429, staging_hold 24, old_videos 3, scratch and smoke folders 153, and the two folders of other-Orange recordings 6). Seven distinct lab headers that carry the clock columns, none with a `ptp_offset` column; the only tables with the profile's four columns are the six made with the other Orange. The seven are pinned in a test and none is refused, and a test fails if a later profile's columns equal one of them.
+  - If the lab's own Orange ever wrote exactly `frame_id,timestamp,timestamp_sys,ptp_offset`, its recordings would be refused until the code changed.
 - The publisher refuses to replace a selected clock across the two routes, in either direction.
+
+What the external loader does not check (measured in review of step 2, pr-monitor, 2026-12-25). It checks only what the clock record requires: one row per video frame, frame ids contiguous from 0, camera time that never goes down. It does not apply the rules in the table above, and nothing in it checks that the inspection ran. Called on its own it accepts tables the inspection refuses:
+
+- a dropped camera frame (a doubled step), any other uneven step, a camera rate that differs from the video's, equal consecutive camera timestamps;
+- a `timestamp_sys` that is blank, negative, decreasing or date-like; a `ptp_offset` that is blank or not a number; extra values in a row; a trailing blank line;
+- a camera file that is a symbolic link staying inside the recording;
+- a folder that holds a sealed delivery's marker files (`_citrus_transfer_complete.json`, `_citrus_transfer/`); it refuses only `recording_session.json` and `ptp_sync_summary.json`;
+- a `camera_id` that is not the serial in the file name.
+
+Nothing calls the loader yet, so no recording can reach a store this way. **Condition on step 3:** the import either calls the inspection in the same code path and publishes only when the same files (by checksum) fit the profile, or the profile's rules move into one checker that the loader calls itself. Step 3's tests must show each case above refused at the import's entry point. A frame table that cannot be read or decoded is refused by the loader with its own error; a video or folder error at import must also end as a refusal with an exit code, not a traceback.
 
 Known and left as they are:
 
@@ -232,7 +246,7 @@ Known and left as they are:
 Callers that still use only the sealed loader, and what each needs before an external recording can pass it:
 
 - `utils/import_recording_analysis.py:674`, the sealed route's recording importer. Step 3's import calls the external loader and never this.
-- `utils/import_sampled_training_pynvvc.py:708`, the training-store base publisher. Its owner (palette-training-data) will make it call the external loader when the recording's manifest names the class and a profile; the field names are fixed in step 3.
+- `utils/import_sampled_training_pynvvc.py:708`, the training-store base publisher. Before step 2, a training import of a `rob_minimal` video with its `_meta.csv` beside it published a wrongly labelled clock. It now stops with the sealed route's refusal, which that tool does not catch. Its owner (palette-training-data) will make it call the external loader when the recording's manifest names the class and a profile; the field names are fixed in step 3. A training store built that way before step 2 would refuse on replay.
 - `registry/recording_identity_authority.py:907`, which rebuilds the clock source and compares its digest with the published clock. It will refuse an external recording until step 4 teaches it the class.
 
 ### 6. Dish geometry
@@ -364,7 +378,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 0. This document.
 1. The producer profile and a read-only `inspect-external` command that prints the fact table of section 3 for a folder and writes nothing in it. Run it on the sample. **Built: PR #684** (approved 2026-12-24). The sample fits.
 2. Clock publication takes its column meanings from the profile for the external class. **Built** (approved 2026-12-25), see "What step 2 built" in section 5. It also carries the small follow-ups from the review of step 1. Nothing calls the new loader yet; step 3 is its first caller.
-3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered.
+3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered. It carries the condition stated in section 5: the profile's rules are enforced in the import's own code path, not left to a separate inspection.
 4. The registry changes of section 8 (a migration, reviewed by the registry API agent against the live schema) and registration through the existing gateway. Live intake needs a re-pin before this path can run.
 5. The first real import: the sample, on Jeremy's word.
 6. Dish geometry for external recordings: its own design.

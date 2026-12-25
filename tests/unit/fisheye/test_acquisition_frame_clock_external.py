@@ -13,6 +13,7 @@ from dataclasses import replace
 from hashlib import sha256
 import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -436,6 +437,31 @@ def test_a_table_the_clock_record_cannot_describe_is_refused(
     recording, table = _recording(tmp_path, rows)
     with pytest.raises(AcquisitionFrameClockError, match=message):
         _load(recording, table, frames=len(rows))
+
+
+def test_a_table_that_changes_while_it_is_read_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording, table = _recording(tmp_path)
+    parse = clock.parse_acquisition_frame_clock_csv
+
+    def parse_then_touch(path):
+        parsed = parse(path)
+        stat = Path(path).stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        return parsed
+
+    monkeypatch.setattr(clock, "parse_acquisition_frame_clock_csv", parse_then_touch)
+    with pytest.raises(AcquisitionFrameClockError, match="changed while it was being read"):
+        _load(recording, table)
+
+
+def test_a_table_that_cannot_be_decoded_is_a_refusal_not_a_crash(tmp_path: Path) -> None:
+    recording, table = _recording(tmp_path)
+    table.write_bytes(table.read_bytes() + b"40,\xff\xfe,1,-480\n")
+
+    with pytest.raises(AcquisitionFrameClockError, match="could not be read: UnicodeDecodeError"):
+        _load(recording, table, frames=ROWS + 1)
 
 
 def test_an_empty_table_is_refused(tmp_path: Path) -> None:

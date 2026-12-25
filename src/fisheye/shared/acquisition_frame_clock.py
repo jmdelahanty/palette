@@ -804,6 +804,15 @@ def parse_acquisition_frame_clock_csv(path: str | Path) -> ParsedFrameClockCsv:
     )
 
 
+# The exact frame-table columns of each producer profile, and the profile's
+# id. Held here, not read from ``shared/external_producer_profiles.py``, so
+# that the sealed route never loads that module: a fault in it must not stop
+# a lab import. A test requires this to equal the profiles' own headers.
+EXTERNAL_PRODUCER_FRAME_TABLE_COLUMNS: Mapping[tuple[str, ...], str] = {
+    ("frame_id", "timestamp", "timestamp_sys", "ptp_offset"): "orange_rob_minimal_v1",
+}
+
+
 def _refuse_external_producer_frame_table(path: Path) -> None:
     """Refuse, on the sealed route, a table in another Orange version's form.
 
@@ -811,23 +820,22 @@ def _refuse_external_producer_frame_table(path: Path) -> None:
     columns are exactly those of a known producer profile was written by other
     code, and those statements are false for it (its ``timestamp_sys`` is not
     a wall clock). Only the column names are compared, as the parser reads
-    them; no value is read and nothing is inferred. A producer whose columns
-    equal one of the lab Orange's own forms cannot be told apart here.
+    them (stripped, in order, case kept); no value is read and nothing is
+    inferred. A producer whose columns equal one of the lab Orange's own forms
+    cannot be told apart here, and neither can a table of that producer with
+    its columns reordered, renamed or added to.
     """
-
-    # Imported at call time: loading this module never loads the profiles.
-    from fisheye.shared.external_producer_profiles import PRODUCER_PROFILES
 
     with path.open("r", encoding="utf-8", newline="") as handle:
         fields = tuple(str(value).strip() for value in next(csv.reader(handle), ()))
-    for profile in PRODUCER_PROFILES.values():
-        if fields == tuple(profile.frame_table_header):
-            raise AcquisitionFrameClockError(
-                f"Frame table {path.name} has the columns of producer profile "
-                f"{profile.profile_id}, another Orange version. The lab Orange's clock "
-                "statements do not describe it; its clock is loaded with "
-                "load_external_acquisition_frame_clock_source and that profile."
-            )
+    profile_id = EXTERNAL_PRODUCER_FRAME_TABLE_COLUMNS.get(fields)
+    if profile_id is not None:
+        raise AcquisitionFrameClockError(
+            f"Frame table {path.name} has the columns of producer profile "
+            f"{profile_id}, another Orange version. The lab Orange's clock "
+            "statements do not describe it; its clock is loaded with "
+            "load_external_acquisition_frame_clock_source and that profile."
+        )
 
 
 def _load_csv_source(
@@ -1138,12 +1146,27 @@ def load_external_acquisition_frame_clock_source(
     profile's, is refused. The record grammar and its validator are the
     sealed route's, unchanged.
 
-    This loader checks what the clock record itself requires (one row per
-    video frame, contiguous frame ids from 0, monotonic camera time). The
-    profile's other rules (camera step against the nominal frame period,
-    ``timestamp_sys`` behaving like a counter, every column an integer) are
-    measured by ``fisheye.intake.external.inspect_external``, which an import
-    must have passed first.
+    This loader checks only what the clock record itself requires: one row
+    per video frame, contiguous frame ids from 0, camera time that never goes
+    down. It does not apply the profile's other rules, which
+    ``fisheye.intake.external.inspect_external`` measures, and nothing here
+    checks that the inspection ran. Called on its own it accepts tables the
+    inspection refuses: a dropped camera frame or any other uneven camera
+    step, a camera rate that differs from the video's, equal consecutive
+    camera timestamps, a ``timestamp_sys`` or ``ptp_offset`` column that is
+    blank, negative, decreasing, date-like or not a number, extra values in a
+    row, a camera file that is a symbolic link inside the recording, a folder
+    that holds a sealed delivery's marker files, and a ``camera_id`` that is
+    not the serial in the file name.
+
+    So a caller must not publish from this loader unless, in the same code
+    path, ``inspect_external`` reported that the same files (by checksum) fit
+    the profile. The import of rollout step 3 is the first caller and must do
+    that in code, or the profile's rules move into one checker that this
+    loader calls itself (design section 5, "What step 2 built").
+
+    A table that cannot be read or decoded is refused with
+    ``AcquisitionFrameClockError``.
     """
 
     # Imported at call time: loading this module never loads the profiles.
@@ -1191,21 +1214,26 @@ def load_external_acquisition_frame_clock_source(
             "External frame table must be an existing regular file inside the recording."
         )
 
-    before = path.stat()
-    with path.open("rb") as handle:
-        header = handle.readline(4096).rstrip(b"\r\n").decode("utf-8", errors="replace")
-    expected_header = ",".join(profile.frame_table_header)
-    if header != expected_header:
+    try:
+        before = path.stat()
+        with path.open("rb") as handle:
+            header = handle.readline(4096).rstrip(b"\r\n").decode("utf-8", errors="replace")
+        expected_header = ",".join(profile.frame_table_header)
+        if header != expected_header:
+            raise AcquisitionFrameClockError(
+                f"Frame table {path.name} begins {header[:200]!r}; producer profile "
+                f"{profile.profile_id} writes {expected_header!r}."
+            )
+        digest = sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                digest.update(block)
+        parsed = parse_acquisition_frame_clock_csv(path)
+        after = path.stat()
+    except (OSError, UnicodeError, csv.Error) as exc:
         raise AcquisitionFrameClockError(
-            f"Frame table {path.name} begins {header[:200]!r}; producer profile "
-            f"{profile.profile_id} writes {expected_header!r}."
-        )
-    digest = sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    parsed = parse_acquisition_frame_clock_csv(path)
-    after = path.stat()
+            f"Frame table {path.name} could not be read: {type(exc).__name__}: {exc}"
+        ) from exc
     if (before.st_size, before.st_mtime_ns, before.st_ino) != (
         after.st_size, after.st_mtime_ns, after.st_ino,
     ):
