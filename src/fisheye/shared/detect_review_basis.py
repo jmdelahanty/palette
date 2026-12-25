@@ -10,7 +10,10 @@ and this module reads the evidence from the run's record or refuses.
   the recovery admitted them only from a set whose manifest required approved
   boxes. Recorded with method ``manual``, which is how they were reviewed.
 - ``derived_from_reviewed_keypoints``: each box is placed by a fixed rule on a
-  keypoint a person reviewed. Recorded with method ``algorithmic``.
+  keypoint a person reviewed. Recorded with method ``algorithmic``. Its check
+  reads the box run's own record and the box run's boxes; it does not read
+  the keypoint run again, so keypoints edited after the box run was accepted
+  are not seen by it.
 
 Neither claims that a person looked at the run's frames. The review method
 vocabulary (``manual``, ``algorithmic``, ``hybrid``, ``spotcheck``) is not
