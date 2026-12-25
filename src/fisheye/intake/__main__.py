@@ -7,7 +7,8 @@ probes exit 0 for a true verdict and 1 for a false one. A usage error exits
 2 (argparse), never 1, so a typo is never retried as transient.
 ``inspect-external`` is read-only and outside the runner's contract: it exits
 0 when the folder fits the chosen producer profile and 65 when it does not,
-with its report on stdout in both cases.
+with its report on stdout in both cases. Its 0 means "fits", not the runner's
+"done": a fit admits nothing.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ from fisheye.intake.outcomes import (
     IntakeRefused,
     exit_code_for,
 )
-from fisheye.shared.external_producer_profiles import PRODUCER_PROFILES
 
 HELD_SCHEMA = "palette.intake.held.v1"
 ERROR_SCHEMA = "palette.intake.error.v1"
@@ -163,8 +163,9 @@ def _parser() -> argparse.ArgumentParser:
              "Orange version. Reads only; writes nothing.",
     )
     sub.add_argument("source_dir", type=Path, help="The folder that holds the camera files.")
-    sub.add_argument("--producer-profile", required=True, choices=sorted(PRODUCER_PROFILES),
-                     help="Which Orange version wrote the folder. There is no default.")
+    sub.add_argument("--producer-profile", required=True,
+                     help="Which Orange version wrote the folder. There is no default; an "
+                          "unknown name is refused with the known ones listed.")
     sub.add_argument("--hash-video", action="store_true",
                      help="Also measure each video's checksum (reads every video once).")
     sub.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON.")
@@ -190,11 +191,17 @@ def _run(args: argparse.Namespace) -> tuple[int, dict]:
 
     if args.command == "inspect-external":
         # No destination: this command reads one folder and writes nothing.
+        # Loaded here, not at the top: an error in this read-only command's
+        # modules must not stop the sealed route's subcommands.
         from fisheye.intake.external import inspect_external
+        from fisheye.shared.external_producer_profiles import UnknownProducerProfile
 
-        inspection = inspect_external(
-            args.source_dir, args.producer_profile, hash_video=args.hash_video
-        )
+        try:
+            inspection = inspect_external(
+                args.source_dir, args.producer_profile, hash_video=args.hash_video
+            )
+        except UnknownProducerProfile as exc:
+            raise IntakeRefused(str(exc), code="unknown_producer_profile") from exc
         return (EXIT_DONE if inspection.fits_profile else EXIT_REFUSED), inspection.to_json()
     destination = require_live_destination_root(
         args.destination_root or default_destination_root()

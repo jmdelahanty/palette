@@ -40,7 +40,6 @@ deployment at the receipts' producer commit; the refusal JSON names it
 """
 
 from fisheye.intake.discovery import discover
-from fisheye.intake.external import ExternalInspection, inspect_external
 from fisheye.intake.importing import import_delivery
 from fisheye.intake.outcomes import (
     EXIT_DONE,
@@ -52,6 +51,17 @@ from fisheye.intake.outcomes import (
 )
 from fisheye.intake.probes import ProbeResult, probe_import, probe_register
 from fisheye.intake.registration import RegistryWriter, register_delivery
+
+
+def __getattr__(name: str):
+    # The read-only inspection is loaded on first use, so nothing in it can
+    # stop the sealed route's entry points from importing.
+    if name in {"ExternalInspection", "inspect_external"}:
+        from fisheye.intake import external
+
+        return getattr(external, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "EXIT_DONE",

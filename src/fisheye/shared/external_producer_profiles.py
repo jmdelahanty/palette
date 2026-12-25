@@ -32,6 +32,9 @@ class ProducerColumn:
     name: str
     meaning: str
     source: str
+    # What every row holds in this column. The producer writes each column of
+    # each row, so a blank or a value of another kind means another producer.
+    value: str = "integer"
 
 
 @dataclass(frozen=True)
@@ -49,13 +52,18 @@ class ExternalProducerProfile:
     keyframe_suffix: str
     frame_table_header: tuple[str, ...]
     columns: tuple[ProducerColumn, ...]
-    # ``timestamp_sys`` is a counter since start-up in this producer, so every
-    # value must lie below this bound; a value at or above it is a date and the
-    # folder was not written by this producer.
+    # ``timestamp_sys`` is a counter since start-up in this producer: present
+    # in every row, never negative, never decreasing, and every value below
+    # this bound. A value at or above it is a date and the folder was not
+    # written by this producer.
     system_timestamp_exclusive_max_ns: int
-    # A camera timestamp step outside median * (1 +/- this) is a dropped or
-    # repeated frame at the camera.
+    # The nominal frame period is 1 / the video's frame rate. A camera
+    # timestamp step outside nominal * (1 +/- this) is a dropped or repeated
+    # frame at the camera.
     camera_step_tolerance_fraction: float
+    # The median camera step must lie within nominal * (1 +/- this): the
+    # camera ran at the rate the video states.
+    camera_rate_tolerance_fraction: float
 
     @property
     def video_name_pattern(self) -> re.Pattern[str]:
@@ -81,9 +89,18 @@ class ExternalProducerProfile:
             "selection": "chosen_by_the_person_starting_the_import_not_proven",
             "frame_table_header": list(self.frame_table_header),
             "columns": [
-                {"name": column.name, "meaning": column.meaning, "source": column.source}
+                {
+                    "name": column.name, "value": column.value,
+                    "meaning": column.meaning, "source": column.source,
+                }
                 for column in self.columns
             ],
+            "rules": {
+                "camera_serial_pattern": "[0-9A-Za-z-]+",
+                "system_timestamp_exclusive_max_ns": self.system_timestamp_exclusive_max_ns,
+                "camera_step_tolerance_fraction": self.camera_step_tolerance_fraction,
+                "camera_rate_tolerance_fraction": self.camera_rate_tolerance_fraction,
+            },
         }
 
 
@@ -130,6 +147,7 @@ ORANGE_ROB_MINIMAL_V1 = ExternalProducerProfile(
     ),
     system_timestamp_exclusive_max_ns=EARLIEST_PLAUSIBLE_WALL_CLOCK_NS,
     camera_step_tolerance_fraction=0.5,
+    camera_rate_tolerance_fraction=0.01,
 )
 
 PRODUCER_PROFILES: Mapping[str, ExternalProducerProfile] = {
