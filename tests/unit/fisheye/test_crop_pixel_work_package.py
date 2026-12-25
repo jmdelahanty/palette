@@ -619,6 +619,16 @@ def test_payload_and_live_crop_changes_fail_closed(tmp_path: Path) -> None:
         open_crop_pixel_work_package(manifest_path, root=root)
 
 
+def test_legacy_refined_roi_overrides_are_refused(tmp_path: Path) -> None:
+    # The retired regenerate_interpolated_crops tool linked its crops through
+    # refined_roi_path; a package must not silently drop those overrides.
+    root, crop = _crop_root()
+    crop.attrs["refined_roi_path"] = "refined_detect_runs/run_001/interpolated_rois"
+    with pytest.raises(CropPixelWorkPackageError, match="legacy refined_roi_path"):
+        _build(root, tmp_path)
+    assert not (tmp_path / "delta-rois.json").exists()
+
+
 def test_selected_lineage_is_identical_for_keypoint_and_mask_fanout(
     tmp_path: Path,
 ) -> None:

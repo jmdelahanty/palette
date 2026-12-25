@@ -1,5 +1,5 @@
 {
-  "direct_read_count": 57,
+  "direct_read_count": 54,
   "entries": {
     "src/fisheye/analysis/chaser_epoch_behavior_summary.py::build_chaser_epoch_behavior_summary_result::72500c1082fc713ec396": 1,
     "src/fisheye/analysis/chaser_gaze_tracking.py::build_chaser_gaze_tracking_result::4fa701f35cc552a07348": 1,
@@ -28,9 +28,6 @@
     "src/fisheye/diagnostics/benchmark_tail_kinematics_candidate_reads.py::_stable_scientific_identity::72500c1082fc713ec396": 1,
     "src/fisheye/diagnostics/compare_realtime_offline_detections.py::_resolve_dimensions::12d57dd7c65a1e0ce23e": 1,
     "src/fisheye/diagnostics/compare_realtime_offline_detections.py::_resolve_dimensions::1644af780ff6fe023401": 1,
-    "src/fisheye/refinement/regenerate_interpolated_crops.py::_collect_expected_video_meta::c308462f293563b1589c": 1,
-    "src/fisheye/refinement/regenerate_interpolated_crops.py::_collect_expected_video_meta::df196dfca0378d2b71fc": 1,
-    "src/fisheye/refinement/regenerate_interpolated_crops.py::_collect_expected_video_meta::f49312d73b5898ca37e0": 1,
     "src/fisheye/registry/db.py::_extract_acquisition::56f27ab5af7b9aa8eecc": 1,
     "src/fisheye/registry/db.py::_extract_acquisition::f9e99c290d0f48a293f9": 1,
     "src/fisheye/registry/derived_analysis_status.py::emit_eye_angle_stage_completion::72500c1082fc713ec396": 1,
