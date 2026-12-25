@@ -1425,6 +1425,16 @@ def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
         group = _open(store, "r+")[REFINED].create_group("components").create_group("eye_left")
         group.create_group("provenance").attrs["source_method"] = "unet_subject_masks"
         return [store], REFINED_OPTIONS
+    if case == "crop_run_named_by_row":
+        # A crop run of the acquisition-hybrid provider with full-frame fallback rows: the rule for
+        # rows without named crop pixels reads its row evidence. It also holds an identity array
+        # (source_refined_row_ids) the mask run supplies itself, which must not be read.
+        from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _hybrid_seeded
+
+        store = _hybrid_seeded(tmp_path)
+        _editable(store)
+        _approve_all(store)
+        return [store], seeded_options
     if case == "selection":
         return list(rx.reviewed_stores(tmp_path).values()), selection_options
     if case == "selection_marked":
@@ -1438,7 +1448,7 @@ def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
 
 GUARD_CASES = ["raw_latest", "refined_dense", "refined_union", "refined_unapproved", "seeded_editable", "seed_run",
                "rle", "bitpacked", "export_as_source", "seeded_marked", "unseeded_marked", "provenance", "selection",
-               "selection_marked"]
+               "selection_marked", "crop_run_named_by_row"]
 # Paths the export looks for in a source run that decide nothing in that case, with why.
 # Anything else it looks for and does not find must be in the record's ``absent``.
 UNDECIDING_LOOKUPS = {

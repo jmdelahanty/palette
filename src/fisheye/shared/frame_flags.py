@@ -311,21 +311,27 @@ def load_row_identity_arrays(
     *,
     total_rois: int,
     reads: Optional["SourceReadView"] = None,
-    names_noted: Optional[Sequence[str]] = None,
+    names: Optional[Sequence[str]] = None,
 ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """``(source_refined_row_ids, source_detect_row_index)`` of a group, each ``None`` when unusable.
+
+    ``names`` limits the arrays loaded to those names: any other is neither
+    looked for nor read, and comes back ``None`` (for a caller that already
+    has it from elsewhere). ``None`` loads both.
 
     ``reads``, when given, is told, by array name relative to the group (hand
     it ``SourceReadLog.view(prefix=<the group's store-relative path>)``): each
     name the group does not hold, and each array read, as stored, whether or
     not its shape made it usable (an array set aside for its length is noted
-    too: its content decided that). ``names_noted`` limits the notes to those
-    names; every array is read either way.
+    too: its content decided that). Everything looked for or read is noted.
     """
 
     arrays: list[Optional[np.ndarray]] = []
     for name in ROW_IDENTITY_ARRAYS:
-        noted = reads is not None and (names_noted is None or name in names_noted)
+        if names is not None and name not in names:
+            arrays.append(None)
+            continue
+        noted = reads is not None
         raw = None
         getter = getattr(group, "get", None)
         if callable(getter):
@@ -366,8 +372,8 @@ def resolve_row_identity_arrays(
 
     ``reads`` and ``fallback_reads``, when given, are told what was read from
     the primary and the fallback group (see :func:`load_row_identity_arrays`).
-    The fallback group is noted only for the arrays the primary group did not
-    supply; what it holds for the others decides nothing.
+    The fallback group is asked only for the arrays the primary group did not
+    supply; what it holds for the others decides nothing and is not read.
     """
 
     primary_refined, primary_detect = load_row_identity_arrays(
@@ -380,7 +386,7 @@ def resolve_row_identity_arrays(
             fallback_group,
             total_rois=total_rois,
             reads=fallback_reads,
-            names_noted=[
+            names=[
                 name
                 for name, supplied in zip(ROW_IDENTITY_ARRAYS, (primary_refined, primary_detect))
                 if supplied is None

@@ -1023,6 +1023,37 @@ def test_row_identity_reads_are_noted_as_stored_for_what_decided_the_result(tmp_
     assert list(log.arrays("annotation")) == ["crop_run/source_refined_row_ids"]
 
 
+def test_the_fallback_group_is_not_asked_for_an_array_the_primary_group_supplied(tmp_path: Path, monkeypatch) -> None:
+    """It was read and not noted: a read behind the record's back (it decided nothing)."""
+
+    from fisheye.shared.frame_flags import load_row_identity_arrays, resolve_row_identity_arrays
+
+    root = _open(tmp_path / "identity.zarr", "w")
+    primary, fallback = root.create_group("primary"), root.create_group("fallback")
+    primary.create_array("source_refined_row_ids", data=np.asarray([7, 8, 9], dtype=np.int64))
+    fallback.create_array("source_refined_row_ids", data=np.asarray([0, 0, 0], dtype=np.int64))
+    fallback.create_array("source_detect_row_index", data=np.asarray([4, 5, 6], dtype=np.int32))
+    read: list[str] = []
+    looked_for: list[str] = []
+    getitem, get = zarr.Array.__getitem__, zarr.Group.get
+    monkeypatch.setattr(zarr.Array, "__getitem__",
+                        lambda self, selection: (read.append(self.path), getitem(self, selection))[1])
+    monkeypatch.setattr(zarr.Group, "get",
+                        lambda self, name, default=None: (looked_for.append(f"{self.path}/{name}"),
+                                                          get(self, name, default))[1])
+    refined, detect = resolve_row_identity_arrays(primary, fallback, total_rois=3)
+    assert refined.tolist() == [7, 8, 9] and detect.tolist() == [4, 5, 6]
+    assert read == ["primary/source_refined_row_ids", "fallback/source_detect_row_index"]
+    assert "fallback/source_refined_row_ids" not in looked_for
+    # Asked for one array, the loader gives the other as not supplied without looking.
+    read.clear(), looked_for.clear()
+    assert load_row_identity_arrays(fallback, total_rois=3, names=["source_detect_row_index"])[0] is None
+    assert read == ["fallback/source_detect_row_index"] and looked_for == ["fallback/source_detect_row_index"]
+    # Asked for both (the default), it reads both.
+    both = load_row_identity_arrays(fallback, total_rois=3)
+    assert both[0].tolist() == [0, 0, 0] and both[1].tolist() == [4, 5, 6]
+
+
 def test_a_source_edited_between_the_row_gate_and_the_copy_is_flagged(
     tmp_path: Path, raw: Path, monkeypatch, capsys,
 ) -> None:

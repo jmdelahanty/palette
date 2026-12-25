@@ -609,10 +609,6 @@ def _traced_export(tmp_path, monkeypatch, store, **options):
     read, missing = access.of(source["store_path"])
     run = source["label_runs"][0]["path"]
     undeciding = {f"{run}/mask_bitpacked", f"{run}/mask_rle"}  # dense masks were read (the guard's own rule)
-    # Not the exclusion's read: the export's row-identity loader (frame_flags.load_row_identity_arrays)
-    # reads every identity array of the crop run and notes only the ones it uses (``names_noted``).
-    # On this fixture the crop run holds source_refined_row_ids and it is not the one used.
-    read = read - {f"crop_runs/{fx.CROP_RUN}/source_refined_row_ids"}
     arrays = guard._unrecorded_access(source, read, missing - undeciding)
     attributes = guard._unrecorded_attribute_access(source, *access.attributes_of(source["store_path"]))
     return out, source, arrays, attributes
