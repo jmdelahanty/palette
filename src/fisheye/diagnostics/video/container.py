@@ -238,10 +238,24 @@ class VideoTrackSyncSamples:
 
     ``sync_sample_pts[n]`` is the presentation time of the n-th sync sample in
     ``timescale`` units, which is how ffmpeg timestamps that sample's frame.
+
+    ``video_track_sync_samples`` also fills the fields a reader needs to check
+    that frame number and presentation time agree, from the same ``stts`` walk:
+
+    * ``sync_sample_indices[n]``: the 0-based sample (frame) number of the n-th
+      sync sample.
+    * ``sample_count``: the number of samples the track's ``stts`` declares.
+    * ``uniform_sample_delta``: ``d`` when the presentation time of every
+      sample ``k`` is exactly ``k * d`` (constant frame duration from time 0,
+      so the k-th frame in decode order is the frame at time ``k * d``);
+      ``None`` when frame durations vary or the track has no samples.
     """
 
     timescale: int
     sync_sample_pts: Tuple[int, ...]
+    sync_sample_indices: Tuple[int, ...] = ()
+    sample_count: int = 0
+    uniform_sample_delta: Optional[int] = None
 
 
 def _payload(fh: Any, atom: _Atom) -> bytes:
@@ -353,10 +367,22 @@ def video_track_sync_samples(video_path: Path) -> VideoTrackSyncSamples:
     wanted = iter(sync) if sync is not None else None
     target = next(wanted, None) if wanted is not None else None
     first_sample, time = 1, 0
+    first_delta: Optional[int] = None
+    uniform = True
     for i in range(run_count):
         samples = int.from_bytes(runs[8 * i : 8 * i + 4], "big")
         delta = int.from_bytes(runs[8 * i + 4 : 8 * i + 8], "big")
         end = first_sample + samples
+        if samples:
+            if first_delta is None:
+                first_delta = delta
+            # Sample k of this run is at time + delta * k. That is its sample
+            # number times the first delta only when the run starts on that
+            # grid and, past its first sample, steps by the same delta.
+            if time != (first_sample - 1) * first_delta or (
+                samples > 1 and delta != first_delta
+            ):
+                uniform = False
         if wanted is None:
             pts.extend(time + delta * k for k in range(samples))
         else:
@@ -366,7 +392,20 @@ def video_track_sync_samples(video_path: Path) -> VideoTrackSyncSamples:
         first_sample, time = end, time + delta * samples
     if target is not None:
         raise ValueError(f"{video_path.name}: stss names sample {target}, beyond the track's samples")
-    return VideoTrackSyncSamples(timescale=timescale, sync_sample_pts=tuple(pts))
+    sample_count = first_sample - 1
+    return VideoTrackSyncSamples(
+        timescale=timescale,
+        sync_sample_pts=tuple(pts),
+        sync_sample_indices=(
+            tuple(number - 1 for number in sync)
+            if sync is not None
+            else tuple(range(sample_count))
+        ),
+        sample_count=sample_count,
+        uniform_sample_delta=(
+            first_delta if uniform and first_delta is not None and first_delta > 0 else None
+        ),
+    )
 
 
 def _discover_orange_crop_evidence(
