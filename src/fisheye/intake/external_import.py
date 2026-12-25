@@ -488,8 +488,10 @@ def measure_chroma_planes(video_path: Path, probed: Mapping[str, Any]) -> dict[s
     ``ffmpeg`` writes each frame as raw planes with no conversion (the output
     pixel format is the stream's own), and the U and V planes are read as they
     are. One frame is taken at each of ``CHROMA_SAMPLE_FRACTIONS`` of the
-    container's duration; the seek lands on the keyframe at or before it. Only
-    8-bit planar 4:2:0 is read. A video that cannot be decoded is refused;
+    container's duration: decoding starts at the keyframe at or before that
+    time and the frame at that time is the one read. A container that states
+    no duration gives one sample, the first frame. Only 8-bit planar 4:2:0
+    is read. A video that cannot be decoded is refused;
     a missing ``ffmpeg`` is a fault of this computer and is raised as one.
     """
 

@@ -1013,6 +1013,7 @@ def test_a_real_video_imports_with_the_default_probe_and_chroma_measurement(tmp_
     recording = _one(result)
     record = dict(_root(recording).attrs)[RECORD_ATTR]
     assert record["pixels"]["chroma"]["value"]["method"] == CHROMA_METHOD
+    assert record["pixels"]["chroma"]["value"]["frames_sampled"] == 3
     assert record["pixels"]["chroma"]["value"]["planes_neutral"] is True
     assert record["facts"]["video"]["value"]["frame_count"] == ROWS
     assert dict(_root(recording).attrs)["source_video_metadata"]["total_frames"] == ROWS
@@ -1409,6 +1410,18 @@ def test_only_the_external_import_calls_the_external_owner_functions() -> None:
             if name in used:
                 users[name].add(path.relative_to(package).as_posix())
     assert users == {name: {owner, importer} for name, owner in owners.items()}
+
+    # The receipt publisher has the two importers as its only callers.
+    publishers = {
+        path.relative_to(package).as_posix()
+        for path in package.rglob("*.py")
+        if "publish_recording_import_receipt" in _names_used(path)
+    }
+    assert publishers == {
+        "shared/recording_import_receipt.py",
+        "utils/import_recording_analysis.py",
+        importer,
+    }
 
 
 def test_only_the_intake_package_loads_the_external_import() -> None:
