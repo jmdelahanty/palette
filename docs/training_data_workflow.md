@@ -151,6 +151,22 @@ compression claim. Older runs keep the version 1 labels, whose
 `acquisition_crop_video_lossless` is historical. See
 `docs/training_crop_materialization_providers_20260805.md`.
 
+A fallback row is a row whose pixels were cut from the store's own full frames
+because the crop video could not supply it (for example a blank crop frame, or a
+reviewed box outside the recorded crop). It carries no pixel format name. The
+maintainer's decision (2026-12-24), on "Name by row: rows from the crop video
+carry the shared name with the compression record, fallback rows stay unnamed,
+and seeding takes only the named rows": "I agree with this". A run with fallback
+rows therefore still has no pixel contract name as a run, and
+`crop_run_row_pixel_sources` (in `fisheye.shared.zarr.crop_consumer`) says row by
+row which rows are named: the crop-video rows, under the same conditions as the
+run-level rule, with the compression record beside them. A row counts as a
+crop-video row only when its own record agrees: crop-video code, no fallback
+reason, and a crop-video frame it came from. He also agreed that
+unnamed rows stay out of merged training exports until their pixels have a named
+format. As of 2026-12-24 that reader exists but seeding and the exports do not
+call it yet.
+
 Operator steps, all on the workstation:
 
 ```bash
@@ -1480,6 +1496,60 @@ scripts/py -m fisheye.utils.plot_detection_training_data_card \
   --view \
   --force
 ```
+
+## How a Merged Detection Export Splits Its Frames
+
+`fisheye.utils.export_detect_training_zarr --merge` stores the train, val and
+test splits inside the merged Zarr (`splits/`), and
+`fisheye.training.train_detection` uses the stored train and val splits as
+they are. There are two ways to make them.
+
+By frame (the default, `--split 0.8/0.2 --seed 42`): every frame of every
+source is shuffled together and cut by the ratios. Frames of one recording
+(the same fish in the same dish, often seconds apart) end up in train and in
+val, so validation numbers are optimistic. Use it for a quick iteration, or
+when the set holds too few recordings to hold one out.
+
+By recording (`--split-strategy by_recording`): you name the recordings that
+go whole to val and, optionally, to test; every other recording goes to train.
+Use it whenever the validation number is meant to say how the detector does on
+a recording it has not seen, which is what a comparison between models needs.
+
+```bash
+scripts/py -m fisheye.utils.export_detect_training_zarr \
+  --manifest /path/to/<set_id>.manifest.json \
+  --merge --out-dir /path/to/<set_id> --out-zarr /path/to/<set_id>/zarr/<set_id>_merged.zarr \
+  --split-strategy by_recording \
+  --val-recording <recording_for_val> \
+  --test-recording <recording_for_test>
+```
+
+- A source's recording is the folder holding its `zarr` folder
+  (`<recording>/zarr/<recording>_training.zarr`), the rule the merged mask
+  export uses; the two exporters share one implementation. A source stored
+  anywhere else is refused under this option.
+- No ratio and no seed is involved, so `--split` is refused; `--seed` is only
+  written to the training config's `random_seed`. Add `--dry-run` to see the
+  frames each recording would give its split before choosing.
+- At least one `--val-recording` is required (the trainer validates on val);
+  `--test-recording` is optional and the trainer never reads test frames.
+- Reviewed-negative frames go with their recording.
+- The export refuses a request it cannot meet: no val recording, a name that
+  matches no source, a recording named for both val and test, or nothing left
+  for train.
+- Two recordings of the same fish (for example sibling cameras of one
+  session) are still two recordings here. Name them for the same split
+  yourself when that matters.
+- `fisheye.utils.run_detect_training_pipeline` does not pass these options
+  through yet; run the export step directly.
+
+What the export records about the split, inside the Zarr
+(`training_export.split`): the strategy and the recording rule; the recordings
+of train, val and test; each source's recording and split in source order; and
+`recording_frame_counts`, the frames each recording gives its split. The
+merged manifest and the summary JSON carry the same record. See "Splits" in
+`docs/detection_merged_export_contract.md` for the exact form and for what
+`fisheye.utils.validate_detect_training_zarr` checks.
 
 ## One-Command Build (Pose: Registry -> Preflight -> Optional Train)
 

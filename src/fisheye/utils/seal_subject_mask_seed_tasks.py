@@ -70,6 +70,7 @@ from fisheye.flow.config import FlowConfigError
 from fisheye.registry import promptable_mask_models as models
 from fisheye.segmentation.promptable_mask_prompt_recipes import effective_inference_parameters
 from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
+from fisheye.shared.subject_mask_seed_validity import SeedValidityError, marked_absent_matrix
 from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
 from fisheye.shared.zarr.training_crop_materialization import (
     EVIDENCE_VERDICT_NOT_THIS_PROVIDER,
@@ -166,18 +167,27 @@ def refined_component_inventory(store: Path, *, exclude_run: str | None = None) 
             if edits.ndim != 2 or edits.shape[1] != len(labels):
                 raise SealRefused(f"{store}: refined_subject_masks_runs/{run_name}/edit_applied has shape "
                                   f"{tuple(edits.shape)}, not (N, {len(labels)})")
+        try:
+            marks = marked_absent_matrix(group, stage_group="refined_subject_masks_runs", mask_labels=labels,
+                                         rows=None, label=f"{store}: refined_subject_masks_runs/{run_name}")
+        except SeedValidityError as exc:
+            raise SealRefused(str(exc)) from exc
         for index, component in enumerate(labels):
             payload = reviews.get(component)
             state = str(payload.get("state") or "").strip().lower() if isinstance(payload, Mapping) else ""
             edited_rows = int(edits[:, index].sum()) if edits is not None else 0
+            # A part marked absent is a person's work there too (the mark leaves edit_applied false).
+            marked_rows = int(marks[:, index].sum()) if marks is not None else 0
             if state == "approved":
                 status = "approved"
-            elif edited_rows:
+            elif edited_rows or marked_rows:
                 status = "pending_with_edits"
             else:
                 status = "pending_untouched"
             inventory.append({"refined_run": run_name, "component": component, "review_state": state or None,
-                              "status": status, "edited_rows": edited_rows})
+                              "status": status, "edited_rows": edited_rows,
+                              # Only for a run that holds a mark, so other sealed tasks are unchanged.
+                              **({"marked_absent_rows": marked_rows} if marks is not None else {})})
     return inventory
 
 
@@ -245,7 +255,9 @@ def seal_store(
     edited = [item for item in inventory if item["status"] == "pending_with_edits"]
     if edited:
         listed = "; ".join(f"refined_subject_masks_runs/{item['refined_run']} {item['component']} "
-                           f"({item['edited_rows']} edited rows)" for item in edited)
+                           f"({item['edited_rows']} edited rows"
+                           f"{', %d marked absent' % item['marked_absent_rows'] if item.get('marked_absent_rows') else ''})"
+                           for item in edited)
         raise SealRefused(f"{store}: pending components with human edits; a person has drawn there, so this "
                           f"store is not seeded without a decision: {listed}")
     task_path = campaign_dir / "tasks" / f"{task_id}.json"

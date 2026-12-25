@@ -170,10 +170,11 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
         {"path": f"{CROP}/roi_images", "dtype": "|u1", "shape": [4, 16, 16], "rows": "all", "read": "stored"},
     ]
     assert source["labels"]["selected_rows"] is None and source["images"]["selected_rows"] is None
-    # What was looked for and not there: seed validity, a seed in the provenance, the source's own
-    # target validity, and the run's own row-identity arrays (the crop run's were used).
+    # What was looked for and not there: absent marks, seed validity, a seed in the provenance, the
+    # source's own target validity, and the run's own row-identity arrays (the crop run's were used).
     assert source["labels"]["absent"] == [
         *(f"{REFINED}/components/{label}/provenance" for label in sorted(LABELS)),
+        f"{REFINED}/marked_absent",
         f"{REFINED}/seed_valid",
         f"{REFINED}/source_detect_row_index",
         f"{REFINED}/source_refined_row_ids",
@@ -1140,12 +1141,12 @@ def test_the_guard_sees_an_unrecorded_read_and_an_unrecorded_lookup(tmp_path: Pa
     """The guard itself: an array read, or looked for, behind the record's back is reported."""
 
     root = _open(refined, "r+")
-    root[REFINED].create_array("marked_absent", data=np.zeros((4, 4), dtype=np.bool_))
+    root[REFINED].create_array("not_yet_noted", data=np.zeros((4, 4), dtype=np.bool_))
     validity = mod.training_row_validity
 
     def also_reads_unrecorded_arrays(group, **kwargs):
-        if "marked_absent" in group:
-            np.asarray(group["marked_absent"][:])
+        if "not_yet_noted" in group:
+            np.asarray(group["not_yet_noted"][:])
         _ = "another_optional_array" in group
         return validity(group, **kwargs)
 
@@ -1156,11 +1157,11 @@ def test_the_guard_sees_an_unrecorded_read_and_an_unrecorded_lookup(tmp_path: Pa
         _export(refined, out, **REFINED_OPTIONS)
     (source,) = _record(out)["sources"]
     # The record does not show it: a test that pins the recorded arrays passes with or without such a read.
-    assert f"{REFINED}/marked_absent" not in _paths(source["labels"])
+    assert f"{REFINED}/not_yet_noted" not in _paths(source["labels"])
     assert f"{REFINED}/another_optional_array" not in source["labels"]["absent"]
     read, missing = access.of(source["store_path"])
     undeciding = {f"{REFINED}/mask_bitpacked", f"{REFINED}/mask_rle"}
     found = _unrecorded_access(source, read, missing - undeciding)
-    assert found["read_but_not_recorded"] == [f"{REFINED}/marked_absent"]
+    assert found["read_but_not_recorded"] == [f"{REFINED}/not_yet_noted"]
     assert found["looked_for_missing_and_not_recorded"] == [f"{REFINED}/another_optional_array"]
     assert found["recorded_but_not_seen_read"] == [] and found["recorded_absent_but_not_seen_looked_for"] == []
