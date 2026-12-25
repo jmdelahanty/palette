@@ -1,8 +1,8 @@
 # Intake of recordings made with other Orange versions
 
-- **Status:** draft. Nothing in this document is built or approved to build.
+- **Status:** the design for rollout steps 0 to 2. Step 1 is built (PR #684, read-only). Step 2 is approved and in progress. Steps 3 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4, 6 and 7 are open. Nothing has been imported or registered.
 - **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
-- **Last reviewed:** 2026-12-24.
+- **Last reviewed:** 2026-12-25.
 - **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md) (its Goal sentence, see "Standing decisions this amends"), [workflow runner](../2026-10-07-workflow-runner/README.md), [recording identity](../2026-09-23-recording-identity/README.md), [frame clock, declared TAI](../2026-10-12-frame-clock-declared-tai/README.md).
 - **Basis:** Palette `origin/main` @ `36004437a` (2026-12-24); Orange branch `rob_minimal` of `moments-behavior/orange` @ `34d00212` (2026-10-01); one real recording read without changing it (see "The sample"). File references are relative to `src/fisheye/` unless they name another repository.
 - **Tracking:** problem-tree node `pal-4g5n`.
@@ -318,8 +318,8 @@ Checks that go in with the code, extending the existing ratchets:
 Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also change shared state and need his word for that specifically.
 
 0. This document.
-1. The producer profile and a read-only `inspect-external` command that prints the fact table of section 3 for a folder and writes nothing. Run it on the sample.
-2. Clock publication takes its column meanings from the profile for the external class.
+1. The producer profile and a read-only `inspect-external` command that prints the fact table of section 3 for a folder and writes nothing in it. Run it on the sample. **Built: PR #684** (approved 2026-12-24). The sample fits.
+2. Clock publication takes its column meanings from the profile for the external class. **Approved 2026-12-25; in progress.** It also carries the small follow-ups from the review of step 1.
 3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered.
 4. The registry changes of section 8 (a migration, reviewed by the registry API agent against the live schema) and registration through the existing gateway. Live intake needs a re-pin before this path can run.
 5. The first real import: the sample, on Jeremy's word.
@@ -334,7 +334,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 4. **Which recordings.** Is there a list of the other-Orange recordings people want run, or does each one get asked for as it comes?
 5. **Settled 2026-12-24, for now:** the registry marks, and set builders refuse a mixed set unless a named option admits it (section 7).
 6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
-7. **Pixel contract.** What does a store made from this producer say about its pixels? Proposal: the producer profile names its own pixel contract (luma made by the encoder from a colour frame, range as measured, not converted), and nothing made from an external recording carries the lab Orange's full-range label. Whether values are rescaled before a model sees them is a separate, later choice. Raised by palette-training-data; not decided.
+7. **Pixel contract.** What does a store made from this producer say about its pixels? Proposal: the producer profile names its own pixel contract (luma made by the encoder from a colour frame, range as measured, not converted), and nothing made from an external recording carries the lab Orange's full-range label. Whether values are rescaled before a model sees them is a separate, later choice. Raised by palette-training-data; not decided. Put to Jeremy on 2026-12-25 with the measurement and the encoder's reported behaviour (public reports say its built-in conversion from a colour input gives limited-range output; no official statement was found). Not decided.
 8. **Training stores without a crop stream.** The chain cannot seal one today (section 10). Answered in the training chain owner's session (2026-12-24, relayed by palette-training-data): Jeremy, "yes, we should make it possible to make crops just from the full frame video". That change is palette-training-data's to build in its chain and is not started; it is not part of this design's rollout. Until it exists, boxes on the sample cannot be drawn through the canonical workflow.
 
 ## Decision log
@@ -345,3 +345,6 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 - 2026-12-24, Jeremy: the registry API agent must know about this. Its review is section 8; it also changed the identity proposal to one mint per camera and the pooling proposal to "registry marks, set builders refuse". These are proposals, not decisions.
 - 2026-12-24, Jeremy: move the video into the store, do not copy it. Later he wants intake and the registry able to reference raw video in places outside the store; recorded as future work in section 9.
 - 2026-12-24, Jeremy: agreed to all three remaining proposals. Identity is minted per camera. Their system-clock column is left out of the published clock (marked not valid, source file kept). Tools that build a set stop on a mix of sealed and external recordings unless told to allow it, "for now".
+- 2026-12-24, Jeremy: "You have go for step 1" (the producer profile and the read-only inspection, PR #684).
+- 2026-12-25, Jeremy: step 2 (clock handling) "can start with a new subagent".
+- 2026-12-25, Jeremy, in the merge queue's session (relayed by pr-monitor): this document and PR #684 merge together once this document's final version has a full green run.
