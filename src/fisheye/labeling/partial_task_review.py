@@ -16,6 +16,24 @@ status is left as it is.  Any other state (``needs_review``, ``rejected``,
 reviewed.
 
 Tasks whose scope names no rows cover the whole run and keep the old path.
+
+Rows that cannot be reviewed
+----------------------------
+
+A mask run made from a seed may hold rows whose crop pixels have no named
+format (``subject_mask_seed_validation.rows_without_named_crop_pixels``). The
+task builder leaves them out of every task and they cannot be exported, so no
+task will ever cover them. The review does not wait for them: approval reaches
+the run once every other row is covered, and the note written with the run's
+status names the rows that were not reviewed. The builder and this module use
+the same function, so a row cannot be left out of tasks and still be awaited.
+
+A row is exempt only while it holds nothing: not seed-valid, no applied edit
+and no absent mark on any part of the run. Consumers take a row as reviewed
+where its part is approved and the row is valid, so if such a row was written
+after all (a batch tool, a single-row writeback, an apply on behalf), every
+approval on the run is refused and names the row, until someone decides what
+to do with it.
 """
 
 from __future__ import annotations
@@ -28,6 +46,9 @@ import numpy as np
 SCOPED_REVIEW_EVENT = "scoped_review_status"
 APPROVED_STATE = "approved"
 _INACTIVE_TASK_STATES = frozenset({"superseded"})
+NOT_REVIEWED_REASON = "crop pixels have no named format"
+_NOT_REVIEWED_ROW_LIMIT = 50
+_NO_ROWS: frozenset[int] = frozenset()
 
 
 def _int_values(value: object) -> list[int]:
@@ -114,15 +135,20 @@ class ScopedReviewOutcome:
     write_run_status: bool
     approving_task_ids: tuple[str, ...] = ()
     event: Mapping[str, object] | None = None
+    # Rows of the run no task can cover; the review does not wait for them.
+    rows_not_reviewed: tuple[int, ...] = ()
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "state": self.state,
             "rows_in_task": self.task_rows,
             "rows_in_run": self.run_rows,
             "rows_awaiting_approval": self.rows_awaiting_approval,
             "run_status_written": self.write_run_status,
         }
+        if self.rows_not_reviewed:
+            payload["rows_not_reviewed"] = len(self.rows_not_reviewed)
+        return payload
 
 
 def latest_scoped_state(store, *, task_id: str, target: RunReviewTarget) -> str | None:
@@ -164,6 +190,72 @@ def approved_coverage(
     return frozenset(covered), tuple(sorted(task_ids))
 
 
+def _rows_awaiting(total_rows: int, covered: Iterable[int], unreviewable_rows: Iterable[int]) -> int:
+    """Rows of the run still waiting for an approved task; unreviewable rows never wait."""
+
+    reviewable = frozenset(range(int(total_rows))) - frozenset(int(row) for row in unreviewable_rows)
+    return len(reviewable - frozenset(covered))
+
+
+def unreviewable_rows_for(runtime, *, workflow_kind: str) -> frozenset[int]:
+    """Rows of the runtime's run that no task will cover (mask runs made from a seed).
+
+    The seed's reasons are sealed, so the answer is kept on the runtime for
+    each run it has asked about: editor state is built on every row change.
+    """
+
+    if workflow_kind != "subject_mask_component":
+        return _NO_ROWS
+    root = getattr(runtime, "root", None)
+    refined = getattr(runtime, "refined", None)
+    run_name = str(getattr(refined, "run_name", "") or "")
+    if root is None or not run_name:
+        return _NO_ROWS
+    cache = getattr(runtime, "_unreviewable_rows", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            runtime._unreviewable_rows = cache
+        except AttributeError:
+            pass
+    if run_name not in cache:
+        from fisheye.segmentation.subject_mask_seed_validation import rows_without_named_crop_pixels
+
+        cache[run_name] = frozenset(rows_without_named_crop_pixels(root, run_name))
+    return cache[run_name]
+
+
+class UnreviewedRowsHoldLabels(ValueError):
+    """Rows no task reviews hold a mask, an applied edit or an absent mark."""
+
+
+def require_unreviewable_rows_hold_nothing(runtime, rows: Iterable[int]) -> None:
+    """Refuse when a row exempt from review is valid on any part of the run.
+
+    Read from the stored run at the time of the request, never cached:
+    ``edit_applied`` and ``marked_absent`` change with every Apply.
+    """
+
+    exempt = sorted({int(row) for row in rows})
+    if not exempt:
+        return
+    from fisheye.shared.subject_mask_seed_validity import refined_run_row_validity_terms
+
+    terms = refined_run_row_validity_terms(runtime.refined.group, None)
+    if terms is None:
+        return
+    valid = np.asarray(terms.valid, dtype=bool)
+    holding = [row for row in exempt if row < valid.shape[0] and bool(valid[row].any())]
+    if holding:
+        listed = ", ".join(str(row) for row in holding[:_NOT_REVIEWED_ROW_LIMIT])
+        raise UnreviewedRowsHoldLabels(
+            f"Cannot approve: row(s) {listed} of refined_subject_masks_runs/{runtime.refined.run_name} "
+            f"are in no labeling task ({NOT_REVIEWED_REASON}) but hold a mask, an applied edit or an "
+            "absent mark on at least one part. Approving would pass them as reviewed. "
+            "Clear those rows or ask an administrator before approving."
+        )
+
+
 def task_review_scope_state(
     store,
     *,
@@ -173,6 +265,7 @@ def task_review_scope_state(
     target: RunReviewTarget,
     total_rows: int,
     frame_indices: Sequence[int] | np.ndarray | None = None,
+    unreviewable_rows: Iterable[int] = _NO_ROWS,
 ) -> dict[str, object] | None:
     """Editor state for a partial task; None for a task covering the whole run."""
 
@@ -186,12 +279,16 @@ def task_review_scope_state(
         total_rows=total_rows,
         frame_indices=frame_indices,
     )
-    return {
+    state: dict[str, object] = {
         "state": latest_scoped_state(store, task_id=task_id, target=target) or "pending",
         "rows_in_task": len(rows),
         "rows_in_run": int(total_rows),
-        "rows_awaiting_approval": int(total_rows) - len(covered & frozenset(range(int(total_rows)))),
+        "rows_awaiting_approval": _rows_awaiting(total_rows, covered, unreviewable_rows),
     }
+    not_reviewed = frozenset(int(row) for row in unreviewable_rows) & frozenset(range(int(total_rows)))
+    if not_reviewed:
+        state["rows_not_reviewed"] = len(not_reviewed)
+    return state
 
 
 def record_scoped_review(
@@ -205,6 +302,7 @@ def record_scoped_review(
     total_rows: int,
     state: str,
     frame_indices: Sequence[int] | np.ndarray | None = None,
+    unreviewable_rows: Iterable[int] = _NO_ROWS,
 ) -> ScopedReviewOutcome | None:
     """Record a partial task's review state and say whether the run gets it.
 
@@ -230,11 +328,12 @@ def record_scoped_review(
         total_rows=total_rows,
         frame_indices=frame_indices,
     )
-    awaiting = int(total_rows) - len(covered & frozenset(range(int(total_rows))))
+    awaiting = _rows_awaiting(total_rows, covered, unreviewable_rows)
     if str(state) == APPROVED_STATE:
         write = awaiting == 0
     else:
         write = True
+    not_reviewed = frozenset(int(row) for row in unreviewable_rows) & frozenset(range(int(total_rows)))
     return ScopedReviewOutcome(
         task_rows=len(rows),
         run_rows=int(total_rows),
@@ -243,6 +342,7 @@ def record_scoped_review(
         write_run_status=write,
         approving_task_ids=task_ids if str(state) == APPROVED_STATE else (),
         event=event,
+        rows_not_reviewed=tuple(sorted(not_reviewed)),
     )
 
 
@@ -303,6 +403,7 @@ def runtime_task_review_scope(store, runtime, *, workflow_kind: str) -> dict[str
         target=target,
         total_rows=total_rows,
         frame_indices=frame_indices,
+        unreviewable_rows=unreviewable_rows_for(runtime, workflow_kind=workflow_kind),
     )
 
 
@@ -327,6 +428,10 @@ def gate_review_request(
         return None, notes
     resolve = mask_run_review if workflow_kind == "subject_mask_component" else keypoint_run_review
     target, total_rows, frame_indices = resolve(runtime, scope)
+    unreviewable = unreviewable_rows_for(runtime, workflow_kind=workflow_kind)
+    if str(state) == APPROVED_STATE:
+        # Before anything is recorded: neither the task's own approval nor the run's.
+        require_unreviewable_rows_hold_nothing(runtime, unreviewable)
     outcome = record_scoped_review(
         store,
         task_id=str(runtime.task_id),
@@ -337,6 +442,7 @@ def gate_review_request(
         total_rows=total_rows,
         state=state,
         frame_indices=frame_indices,
+        unreviewable_rows=unreviewable,
     )
     if outcome is not None and outcome.write_run_status and outcome.state == APPROVED_STATE:
         notes = approval_note(outcome, notes)
@@ -388,15 +494,27 @@ def approval_note(outcome: ScopedReviewOutcome, notes: str | None) -> str:
     """Notes for a run approval completed across several tasks."""
 
     joined = ", ".join(outcome.approving_task_ids)
-    text = f"approved across {len(outcome.approving_task_ids)} tasks covering every row: {joined}"
+    if not outcome.rows_not_reviewed:
+        text = f"approved across {len(outcome.approving_task_ids)} tasks covering every row: {joined}"
+    else:
+        # The run's status must not claim rows no task could cover.
+        rows = outcome.rows_not_reviewed
+        listed = ", ".join(str(row) for row in rows[:_NOT_REVIEWED_ROW_LIMIT])
+        more = f" and {len(rows) - _NOT_REVIEWED_ROW_LIMIT} more" if len(rows) > _NOT_REVIEWED_ROW_LIMIT else ""
+        text = (
+            f"approved across {len(outcome.approving_task_ids)} tasks covering every reviewable row: {joined}; "
+            f"{len(rows)} row(s) not reviewed: {NOT_REVIEWED_REASON}: {listed}{more}"
+        )
     return f"{notes}; {text}" if notes else text
 
 
 __all__ = [
     "APPROVED_STATE",
+    "NOT_REVIEWED_REASON",
     "RunReviewTarget",
     "SCOPED_REVIEW_EVENT",
     "ScopedReviewOutcome",
+    "UnreviewedRowsHoldLabels",
     "approval_note",
     "apply_keypoint_review_status",
     "approved_coverage",
@@ -405,8 +523,10 @@ __all__ = [
     "latest_scoped_state",
     "mask_run_review",
     "record_scoped_review",
+    "require_unreviewable_rows_hold_nothing",
     "runtime_task_review_scope",
     "task_review_scope_state",
     "task_scope_for",
     "task_scope_rows",
+    "unreviewable_rows_for",
 ]
