@@ -832,6 +832,25 @@ the whole `detect_review_status` attribute; anything added inside the status
 of an accepted run would change that digest and orphan every crop run and
 mask-seed chain built on it. An attribute beside it changes none of them.
 
+The status says that its approval was made with a binding. An acceptance that
+writes the binding writes one field in the status it is writing,
+`box_binding_schema_version` (the binding's schema version, `1`). It is
+written with the status, by `accept_detect_review` only, so no status that
+already exists changes and no digest recorded of one changes. It is not the
+binding's digest: the binding holds the status digest, so the status cannot
+hold the binding's. What follows from it:
+
+- a run whose status has the field and which carries no binding had its
+  binding removed. The crop gate's validator, the named-run admission and the
+  crop-run backfill all refuse it; it is reviewed and accepted again;
+- a run whose status has the field and whose binding was added later on
+  crop-run evidence, or names another schema version, is refused the same way;
+- a status without the field is a run accepted before bindings existed, or
+  approved by a tool that binds nothing (the labeling app's own approval,
+  `set_detect_review_status`). A tool that rewrites a status and writes no
+  binding does not keep the field: `backfill_detect_review_status`, the one
+  tool that copies an existing status, drops it.
+
 What takes the run for training compares it:
 
 - the named-run admission (`prepare_detect_training --refined-run`, and the
@@ -839,9 +858,11 @@ What takes the run for training compares it:
   refused;
 - the crop gate's validator (`validate_training_detection_review_base`, so
   also the review gate and the crop step): it compares when a binding is
-  there. A run without one passes as before, because every store accepted
-  before 2026-12-24 is in that state; for such a session-reviewed run the
-  crop gate shows nothing about its boxes.
+  there. A run without one passes as before when its status does not say one
+  was written, because every store accepted before 2026-12-24 is in that
+  state; for such a session-reviewed run the crop gate shows nothing about
+  its boxes. A run without one whose status has `box_binding_schema_version`
+  is refused.
 
 A run accepted on a review basis is checked a second way, by both of them:
 the basis itself is checked again, through one function
@@ -856,6 +877,25 @@ reads: for `derived_from_reviewed_keypoints`, the run's record and the run's
 boxes. It does not read the keypoint run again, so keypoints edited, or a
 keypoint review withdrawn, after the box run was accepted are not seen by
 either consumer.
+
+Three kinds of run accepted on `derived_from_reviewed_keypoints` by earlier
+code pass the crop gate on main and are refused by it since this check, each
+with its own message. None of them carries what the check compares, so the
+refusals are kept:
+
+- the status evidence holds no `boxes_at_acceptance` (acceptance did not yet
+  record the boxes): "its review status records no boxes for its acceptance
+  (review_basis_evidence.boxes_at_acceptance is absent)". Nothing was
+  recorded, so the message does not say the boxes differ;
+- the anchor record holds no `written_boxes` (the anchor tool did not yet
+  record a digest of the boxes it wrote): "The run's record holds no digest
+  of the boxes its tool wrote (written_boxes)";
+- the status names a basis the code does not know: "Unknown review basis".
+
+Such a run is accepted again on its basis (the second kind is seeded again
+first). Accepting again writes a new review status, so crop runs cut from the
+earlier approval do not bind to it and are cut again. Whether any real store
+holds such a run has not been counted here.
 
 An acceptance and the store's root file. The status, the box binding and the
 frame decisions are written on the run and beside it. The one root attribute
@@ -873,19 +913,68 @@ for byte as it was.
 
 What the binding is not: it is not signed. A box changed by a tool that does
 not also accept the run again is caught; a box changed together with a
-recomputed binding is not. And a run whose binding was removed is, to the
-crop gate, a run accepted before bindings existed.
+recomputed binding is not. A run accepted with a binding whose binding was
+removed is refused, because its status says a binding was written. If the
+field is removed from the status as well, the run reads as accepted before
+bindings existed: that changes the status digest, so crop runs already cut
+from the review stop binding to it, but crops cut afterwards bind.
 
-**Runs accepted before 2026-12-24.** They have no binding. One is added to
-ONE named run of ONE store only when the store itself proves the boxes:
+**Runs accepted before 2026-12-24.** They have no binding, and their status
+says nothing of one. One is added to ONE named run of ONE store only when the
+store itself proves the boxes:
 
 ```bash
-# Dry run: reports the crop run found, the rows compared and the binding.
+# Dry run: reports the approval time, the run's last save, the rows marked as
+# edited, the crop run found and when it was completed, the rows compared and
+# the binding.
 scripts/py -m fisheye.utils.bind_detect_review_boxes_from_crop_run "$TRAINING_ZARR" \
   --refined-run refined_detect_review_YYYYMMDD
 # Add --apply to write. --crop-run NAME takes one crop run as the proof;
 # without it every crop run is tried in name order.
 ```
+
+The run must not have been saved after its approval. The crop gate takes a
+run that has no binding, so crops can be cut from a run whose box was moved
+after it was approved, and that crop run holds the moved box. Two things in
+the store record a save, and the command reads both:
+
+- `curation_updated_at_utc` on the run, the time of the last write through
+  the curated-surface writer (`write_curated_refined_detect_surfaces`, which
+  the box review web app, the video box review and the desktop review save
+  through, and which `refine_detect`, the seed tools, the box import, the
+  migrations and the merged export write runs through). One function sets
+  it, `_refresh_curated_refined_detect_metadata`.
+- `instances/manual_edit_flags`, one flag per row. A review save sets it on a
+  row it adds or changes. Nothing clears it and it holds no time.
+
+The time can be absent on a run the curated writer wrote: an attribute
+written later through a store handle opened before that write replaces the
+run's attributes with the older set. `refine_detect` does this to its own
+run, so a run seeded for review has no `curation_updated_at_utc` until
+someone saves a box. The flags are an array and are not lost that way.
+
+The rule:
+
+- the approval's `timestamp_utc` must be a time with a UTC offset;
+- a recorded last save must be such a time and not later than the approval.
+  A save after the approval is refused even if it changed nothing: the time
+  does not say what the save changed;
+- with no recorded last save, no row may be flagged, and the flags must be
+  there, one per row. Flagged rows without a save time are edits of unknown
+  date and are refused.
+
+The report (dry run and `--apply`, text and `--json`) prints the approval
+time, the run's last save, the count of flagged rows and when the crop run
+was completed; a refusal prints the first three.
+
+**What this cannot see.** A box changed by writing the array directly
+(anything but the writers above) leaves no save time and no flag. If the
+crops were cut after such a change, the crop run holds the changed box, every
+comparison passes and the binding is written. The binding made this way shows
+that the boxes are the ones the crops were cut from, for the review on the
+run now, and that the store records no save after the approval. It does not
+show that they are the boxes that were approved: the crop run shows the boxes
+at crop time, not at approval time. The command's report says so.
 
 The proof is a crop run of the store that is marked complete, names this
 refined run and the receipt's frame-decision digest as its source, binds to
@@ -901,8 +990,12 @@ The binding is then written with `bound_by: crop_run_evidence` and `evidence`
 (the crop run, its binding digest, the composition digest, the row count, when
 the crops were completed). Nothing else is written: not the review status, not
 the receipt, not a selector, not the crop run. If no crop run proves the
-boxes, or one row differs, the command refuses and the run must be accepted
-again with `accept_detect_review`.
+boxes, one row differs, or the run was saved after its approval, the command
+refuses and the run must be reviewed and accepted again with
+`accept_detect_review`. A new approval is a new review status: crop runs cut
+from the present one do not bind to it and are cut again. The command also
+refuses a run whose status says its approval was made with a binding: such a
+run was not accepted before bindings existed.
 
 ### Tail keypoints from reviewed masks: where the head points come from
 
@@ -1574,8 +1667,19 @@ the coordinates to the approval is one of three things, and the record's
   step.
 
 A run accepted after a review session that carries no binding is **refused**:
-its approval does not say which boxes it is an approval of. Accept it again,
-or add the binding from a crop run.
+its approval does not say which boxes it is an approval of. The refusal says
+what to do, from what the store holds:
+
+- the store holds crop runs cut from the run: add the binding from a crop run
+  (`bind_detect_review_boxes_from_crop_run`, below), which changes neither
+  the approval nor the crops. Do not accept the run again to get a binding. A
+  new approval is a new review status, and the crop runs cut from the present
+  one, with everything made from them, no longer bind to it;
+- the store holds no crop run cut from the run: accept it again.
+
+A run whose status says its approval was made with a binding
+(`box_binding_schema_version`) and which carries none is refused whatever its
+basis: the binding was removed.
 
 Decision: "record a fingerprint of the boxes at approval, backfill existing sets only where the crop version proves the boxes, and put a set back to 'needs review' when a box is edited." Maintainer, 2026-12-24: "I agree". The third part, a saved box
 edit putting the review back to `needs_review`, belongs to the box review

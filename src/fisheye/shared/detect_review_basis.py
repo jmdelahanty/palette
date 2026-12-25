@@ -338,8 +338,16 @@ def recheck_accepted_review_basis(
 
     Refuses (``ReviewBasisError``) a basis this module does not know, a basis
     recorded with another review method than its own, a run whose record or
-    boxes no longer support the basis, and a run whose boxes are not the ones
-    the status recorded at acceptance (``review_basis_evidence.boxes_at_acceptance``).
+    boxes no longer support the basis, a status that recorded no boxes at
+    acceptance, and a run whose boxes are not the ones the status recorded
+    (``review_basis_evidence.boxes_at_acceptance``).
+
+    Three kinds of run accepted on ``derived_from_reviewed_keypoints`` by
+    earlier code are refused here, each with its own message, and so by the
+    crop gate, which did not make this check before 2026-12-24: a status
+    whose evidence holds no ``boxes_at_acceptance``; an anchor record without
+    ``written_boxes``; and a status naming a basis this module does not know.
+    None of them carries what the check compares, so none can be passed.
     """
 
     if status is None:
@@ -357,7 +365,18 @@ def recheck_accepted_review_basis(
     if boxes_now is not None:
         recorded = status.get(REVIEW_BASIS_EVIDENCE_KEY)
         accepted = recorded.get("boxes_at_acceptance") if isinstance(recorded, Mapping) else None
-        if not isinstance(accepted, Mapping) or dict(accepted) != dict(boxes_now):
+        if not isinstance(accepted, Mapping):
+            # Nothing was recorded, so nothing can be said to differ.
+            raise ReviewBasisError(
+                "its review status records no boxes for its acceptance "
+                f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance is absent), as a "
+                "status written before acceptance recorded them does not, so nothing "
+                "shows that its boxes are the ones that were accepted. Accept the run "
+                f"again on this basis (accept_detect_review --review-basis {basis}), "
+                "which records them; crop runs cut from the present approval do not "
+                "bind to a new one and are cut again."
+            )
+        if dict(accepted) != dict(boxes_now):
             raise ReviewBasisError(
                 "its boxes are not the boxes recorded when it was accepted "
                 f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance)."

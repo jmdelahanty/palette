@@ -256,6 +256,15 @@ Primary tests:
     the named-run admission and the crop gate's validator both call; bases
     are entries of one table in that module, and an unknown basis is refused
     by name.
+  - 2026-12-25: an acceptance that writes the binding records it in the
+    status it writes (`box_binding_schema_version`; no existing status
+    changes). A run whose status has the field and which carries no binding
+    is refused by the crop gate's validator, the named-run admission and the
+    crop-run backfill. The backfill also refuses a run the store shows was
+    saved after its approval (`curation_updated_at_utc` later than the
+    approval's `timestamp_utc`, or rows flagged in `manual_edit_flags` with
+    no save time). It cannot see a box changed by writing the array directly;
+    its report says so.
 
 Primary tests:
 

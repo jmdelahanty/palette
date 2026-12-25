@@ -413,8 +413,10 @@ Behavior:
   it.
 - What the admission shows about the boxes is what `boxes_bound_to_approval`
   says, and no more: a binding added on crop-run evidence shows the boxes are
-  the ones the crops were cut from, not that no box changed between the
-  approval and the crop step; and no binding is signed (maintainer's decision
+  the ones the crops were cut from and that the store recorded no save of the
+  run after its approval, not that no box changed between the approval and
+  the crop step (a box changed by writing the array directly leaves no
+  record); and no binding is signed (maintainer's decision
   of 2026-12-24, "The box binding" in `docs/training_data_workflow.md`).
 
 ## Validation Checklist
