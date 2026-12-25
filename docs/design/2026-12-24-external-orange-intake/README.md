@@ -1,6 +1,6 @@
 # Intake of recordings made with other Orange versions
 
-- **Status:** the design for rollout steps 0 to 2. Step 1 is built (PR #684, read-only). Step 2 is approved and in progress. Steps 3 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4, 6 and 7 are open. Nothing has been imported or registered.
+- **Status:** the design for rollout steps 0 to 2. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built in the change that carries this revision. Steps 3 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4, 6, 7 and 9 are open. Nothing has been imported or registered.
 - **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
 - **Last reviewed:** 2026-12-25.
 - **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md) (its Goal sentence, see "Standing decisions this amends"), [workflow runner](../2026-10-07-workflow-runner/README.md), [recording identity](../2026-09-23-recording-identity/README.md), [frame clock, declared TAI](../2026-10-12-frame-clock-declared-tai/README.md).
@@ -92,6 +92,8 @@ When Palette publishes a frame clock it records the meaning of `timestamp_sys` i
 
 So the same column name carries different clocks in different Orange versions, and the recording does not say which version made it. Feeding the sample through the existing clock path would store a false statement about it. This is the main reason the external route needs producer profiles and cannot be "the sealed route with checks switched off".
 
+Since step 2 the existing path cannot fall into it for a known producer: the sealed route's loader refuses a frame table whose columns are exactly a producer profile's (section 5).
+
 ## Design
 
 ### 1. A second route in the same module
@@ -133,7 +135,7 @@ Every intake fact of an external recording is stored with one of three origins. 
 | Orange version and commit | missing; the chosen profile is recorded separately | |
 | Rig, arena | missing | |
 | Dish | missing | see section 6 |
-| Subject (species, genotype, age, count) | missing | |
+| Subject (species, genotype, age, count) | missing | No MetaZebrobot call is made at import and no usage link is sent (decided 2026-12-25). |
 | Experiment context | missing: `experiment_context_status=absent`, the status Palette already has | |
 
 "Missing" is a stored value with a reason, never an empty field that a reader could mistake for a default. Nothing fills a missing fact in later by a side door: a later declaration goes through the intake module, adds a new record with its author and date, and does not rewrite the first one.
@@ -185,11 +187,53 @@ The external recording therefore has identity v2 like any other. It is not a "le
   - The 1% rule compares the camera's median step with the frame rate the container states. `rob_minimal` stamps the container with the configured rate, so a camera whose true rate differs from the configured one by more than 1% is refused even with perfectly even steps, and so is a container whose duration reflects gaps. 30000/1001 against 30 per second fits. The real sample fits: median step 1.0000154 times the nominal period.
   - `timestamp_sys` may repeat a value; it may not go down.
   - A trailing blank line or a trailing comma in the frame table is refused.
-  - "Integer" is read leniently in step 1 (`+480`, digit-group underscores, padded and quoted values are accepted). The producer writes plain decimal digits with an optional minus sign; the follow-up to step 1 narrows the check to that.
+  - "Integer" is the producer's own form since step 2: decimal digits with an optional minus sign and no leading zero. Step 1 read it leniently (`+480`, digit-group underscores and padded values were accepted).
   - "Not followed" applies to the camera files. A folder that is itself a symbolic link, or sits below one, is entered; a hard link cannot be told apart from the file.
   - The inspection writes nothing in the inspected folder and nothing in any store. On an account where the GPU array library has never run, importing it creates its empty cache folder in the home directory, as other Palette commands do.
 
 The clock meaning comes from the producer profile. The fixed statements in `_clock_semantics` stay as they are for the sealed route.
+
+#### What step 2 built
+
+The profile carries one statement per timestamp column, and `load_external_acquisition_frame_clock_source` (`shared/acquisition_frame_clock.py`) builds a clock source from them. The caller names the profile; there is no default and none is chosen from the data. The record is published by the unchanged `publish_acquisition_frame_clock`, under the unchanged grammar and validator, with `source.kind = external_producer_frame_table_csv` and the profile id, the Orange commit the profile was read from, the frame table's locator, size, checksum and header in its evidence.
+
+What a published record states for `orange_rob_minimal_v1`, verbatim:
+
+| Field | `camera_timestamp_ns` | `system_timestamp_ns` |
+|---|---|---|
+| `source_field` | `timestamp` | `timestamp_sys` |
+| `source_api` | `Emergent::CEmergentFrame.timestamp` | `clock_gettime(CLOCK_MONOTONIC_RAW)` |
+| `producer` | `camera_firmware_via_emergent_esdk` | `orange_acquisition_thread` |
+| `capture_point` | (none) | `after_EVT_CameraGetFrame_returns_and_the_PtpOffset_read` |
+| `clock_role` | `camera_embedded_frame_time` | `host_monotonic_counter` |
+| `clock_domain` | `camera_hardware_clock` | `host_CLOCK_MONOTONIC_RAW` |
+| `unit` | `nanosecond` | `nanosecond` |
+| `time_reference_kind` | `device_defined_unknown_epoch` | `elapsed_time_since_host_start_up` |
+| `origin` | `unspecified` | `host_start_up_instant_not_recorded` |
+| `timescale` | `unspecified` | `none_not_a_calendar_time` |
+| `semantic_status` | `producer_passthrough_epoch_not_established` | `producer_profile_declared_values_not_published` |
+| values | published | every row not valid, holding the missing sentinel |
+
+The system column's statement was read from `rob_minimal` `src/video_capture.cpp:234-247`; the camera column's from `:280`. No PTP or TAI inference is made for this class, whatever the numbers look like.
+
+Three refusals keep the two routes apart:
+
+- The external loader refuses a recording that carries the lab Orange's `recording_session.json` or `ptp_sync_summary.json`, a table whose header is not the profile's, a table that does not start at frame 0, and a table outside the recording.
+- The sealed route's CSV loader refuses a table whose column names are exactly a producer profile's, whether a manifest declares it or it is the conventional sibling file. Only names are compared, as the parser reads them. This is a deliberate tightening: before it, such a table published with `timestamp_sys` stated as a wall clock. All 1,026 frame tables in the lab's recording store were read on 2026-12-25 (six distinct headers, none with a `ptp_offset` column); the six are pinned in a test and none is refused, and a test fails if a later profile's columns equal one of them.
+- The publisher refuses to replace a selected clock across the two routes, in either direction.
+
+Known and left as they are:
+
+- Under record version 2 the camera surface also carries `semantic_authority: palette_inferred` and `tai_minus_utc_seconds: null`. The grammar allows only `orange_declared` and `palette_inferred`; nothing was inferred here, and a third value needs a versioned change to the record.
+- The record's `frame_domain` text describes `recording_frame_id` in the lab Orange's words.
+- A producer whose columns equal one of the lab Orange's own forms (the oldest is `frame_id,timestamp,timestamp_sys`) cannot be told apart by columns. No such profile exists.
+- A recording with a profile's columns and the lab Orange's PTP summary is refused by both loaders and gets no clock.
+
+Callers that still use only the sealed loader, and what each needs before an external recording can pass it:
+
+- `utils/import_recording_analysis.py:674`, the sealed route's recording importer. Step 3's import calls the external loader and never this.
+- `utils/import_sampled_training_pynvvc.py:708`, the training-store base publisher. Its owner (palette-training-data) will make it call the external loader when the recording's manifest names the class and a profile; the field names are fixed in step 3.
+- `registry/recording_identity_authority.py:907`, which rebuilds the clock source and compares its digest with the published clock. It will refuse an external recording until step 4 teaches it the class.
 
 ### 6. Dish geometry
 
@@ -319,7 +363,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 
 0. This document.
 1. The producer profile and a read-only `inspect-external` command that prints the fact table of section 3 for a folder and writes nothing in it. Run it on the sample. **Built: PR #684** (approved 2026-12-24). The sample fits.
-2. Clock publication takes its column meanings from the profile for the external class. **Approved 2026-12-25; in progress.** It also carries the small follow-ups from the review of step 1.
+2. Clock publication takes its column meanings from the profile for the external class. **Built** (approved 2026-12-25), see "What step 2 built" in section 5. It also carries the small follow-ups from the review of step 1. Nothing calls the new loader yet; step 3 is its first caller.
 3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered.
 4. The registry changes of section 8 (a migration, reviewed by the registry API agent against the live schema) and registration through the existing gateway. Live intake needs a re-pin before this path can run.
 5. The first real import: the sample, on Jeremy's word.
@@ -336,6 +380,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
 7. **Pixel contract.** What does a store made from this producer say about its pixels? Proposal: the producer profile names its own pixel contract (luma made by the encoder from a colour frame, range as measured, not converted), and nothing made from an external recording carries the lab Orange's full-range label. Whether values are rescaled before a model sees them is a separate, later choice. Raised by palette-training-data; not decided. Put to Jeremy on 2026-12-25 with the measurement and the encoder's reported behaviour (public reports say its built-in conversion from a colour input gives limited-range output; no official statement was found). Not decided.
 8. **Training stores without a crop stream.** The chain cannot seal one today (section 10). Answered in the training chain owner's session (2026-12-24, relayed by palette-training-data): Jeremy, "yes, we should make it possible to make crops just from the full frame video". That change is palette-training-data's to build in its chain and is not started; it is not part of this design's rollout. Until it exists, boxes on the sample cannot be drawn through the canonical workflow.
+9. **Free or embedded.** The manifest check every later tool runs (`shared/recording_manifest_context.py`) requires a recording to say `behavior`, and `free` or `embedded`. The other Orange records neither. Proposal for step 3: the route fixes `behavior`, and the person starting the import states free or embedded, recorded as stated by that person. Not decided.
 
 ## Decision log
 
@@ -348,3 +393,5 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 - 2026-12-24, Jeremy: "You have go for step 1" (the producer profile and the read-only inspection, PR #684).
 - 2026-12-25, Jeremy: step 2 (clock handling) "can start with a new subagent".
 - 2026-12-25, Jeremy, in the merge queue's session (relayed by pr-monitor): this document and PR #684 merge together once this document's final version has a full green run.
+- 2026-12-25: this document and PR #684 merged (`e2fe70c7f`).
+- 2026-12-25, Jeremy: "For versions of orange that aren't mine, they won't be linked anywhere for the time being". An external recording gets no MetaZebrobot usage link and no MetaZebrobot call at import; its subject stays stored as missing (section 3).
