@@ -30,6 +30,7 @@ from fisheye.shared.subject_shape_storage import (
 from .availability import (
     PROVIDER_TRACK_KINEMATICS_RUN_PATTERN,
     PROVIDER_TRACK_KINEMATICS_SELECTOR_NAMES,
+    selected_refined_subject_mask_run,
 )
 from .contracts import AnalysisWorkflow
 from .dag import NodePlan, WorkflowPlan
@@ -504,14 +505,31 @@ def _declared_eye_angle_method_arguments(
     version = context.stage_method.get("method_version")
     if version is None:
         return ()
-    if context.stage_method.get("mask_quality_gate") is not None:
-        raise WorkflowExecutionError(EYE_MASK_QUALITY_GATE_UNAVAILABLE)
     from fisheye.analysis.eye_angle_analysis import EYE_ANGLE_METHOD_VERSION_V7
 
     arguments = ("--eye-angle-method-version", version)
     if version == EYE_ANGLE_METHOD_VERSION_V7:
         arguments += ("--eye-geometry-run", context.dependency_run("eye_geometry"))
+    if context.stage_method.get("mask_quality_gate") is not None:
+        arguments += ("--mask-quality-run", _gating_quality_run(context))
     return arguments
+
+
+def _gating_quality_run(context: StageCommandContext) -> str:
+    """The exact run this workflow's quality stage produced or was told to reuse."""
+
+    if "subject_mask_quality" not in context.dependency_runs:
+        raise WorkflowExecutionError(EYE_MASK_QUALITY_GATE_UNAVAILABLE)
+    from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+        exact_subject_mask_quality_run_name,
+    )
+
+    try:
+        return exact_subject_mask_quality_run_name(
+            context.dependency_run("subject_mask_quality")
+        )
+    except ValueError as exc:
+        raise WorkflowExecutionError(str(exc)) from exc
 
 
 def _eye_angle_admission_command(context: StageCommandContext) -> tuple[str, ...]:
@@ -541,6 +559,81 @@ def _eye_angle_command(context: StageCommandContext) -> tuple[str, ...]:
         )
     )
     return tuple(command)
+
+
+def _subject_mask_quality_base_command(context: StageCommandContext) -> list[str]:
+    """Render ``materialize`` for the exact refined run and the declared recipe."""
+
+    if context.scratch_root is None:
+        raise WorkflowExecutionError(
+            "subject-mask quality requires an explicit node-local scratch root"
+        )
+    mask_authority = context.dependency_run("refined_subject_masks")
+    refined_run = selected_refined_subject_mask_run(context.zarr_path, mask_authority)
+    if refined_run is None or not SAFE_RUN_NAME.fullmatch(refined_run):
+        raise WorkflowExecutionError(
+            f"subject-mask authority {mask_authority!r} names no exact refined run"
+        )
+    try:
+        recipe_id = context.stage_method["recipe_id"]
+        recipe_version = context.stage_method["recipe_version"]
+    except KeyError as exc:
+        raise WorkflowExecutionError(
+            "subject-mask quality requires stage_methods.subject_mask_quality"
+        ) from exc
+    return [
+        context.python_executable,
+        "-m",
+        "fisheye.cluster.subject_masks.publish_refined_member_quality",
+        "materialize",
+        "--analysis-zarr",
+        str(context.zarr_path),
+        "--refined-run",
+        refined_run,
+        "--quality-recipe",
+        recipe_id,
+        "--quality-recipe-version",
+        recipe_version,
+        "--output-run",
+        context.output_run,
+        # The materializer keeps its standalone store and refuses an existing
+        # one, so the root is as unique as the run name.
+        "--staging-root",
+        str(
+            context.scratch_root
+            / "subject_mask_quality_staging"
+            / context.output_run
+        ),
+        "--scratch-root",
+        str(context.scratch_root),
+        "--compute-workers",
+        str(context.num_workers),
+    ]
+
+
+def _subject_mask_quality_admission_command(
+    context: StageCommandContext,
+) -> tuple[str, ...]:
+    """Render the read-only plan that writes the admission receipt."""
+
+    return (
+        *_subject_mask_quality_base_command(context),
+        "--write-admission-receipt",
+        str(_required_admission_receipt_path(context)),
+        "--json",
+    )
+
+
+def _subject_mask_quality_command(context: StageCommandContext) -> tuple[str, ...]:
+    """Render compute, validate and import bound to that exact receipt."""
+
+    return (
+        *_subject_mask_quality_base_command(context),
+        "--admission-receipt",
+        str(_required_admission_receipt_path(context)),
+        "--apply",
+        "--json",
+    )
 
 
 def _subject_shape_command(context: StageCommandContext) -> tuple[str, ...]:
@@ -932,6 +1025,7 @@ STAGE_COMMAND_BUILDERS: Mapping[str, StageCommandBuilder] = MappingProxyType(
         "track_kinematics_visualization": _track_kinematics_visualization_command,
         "bout_kinematics": _bout_kinematics_command,
         "eye_angles": _eye_angle_command,
+        "subject_mask_quality": _subject_mask_quality_command,
         "subject_shape": _subject_shape_command,
         "tail_kinematics": _tail_kinematics_command,
         "tail_posture_view": _tail_posture_view_command,
@@ -946,6 +1040,7 @@ STAGE_COMMAND_BUILDERS: Mapping[str, StageCommandBuilder] = MappingProxyType(
 STAGE_ADMISSION_COMMAND_BUILDERS: Mapping[str, StageCommandBuilder] = MappingProxyType(
     {
         "eye_angles": _eye_angle_admission_command,
+        "subject_mask_quality": _subject_mask_quality_admission_command,
     }
 )
 
@@ -1138,6 +1233,17 @@ def build_workflow_execution_plan(
         if _path_is_within(resolved_export_root, resolved_scratch_root):
             raise WorkflowExecutionError(
                 "export_root must remain outside node-local scratch"
+            )
+
+    if "subject_mask_quality" in run_stage_ids:
+        if resolved_scratch_root is None:
+            raise WorkflowExecutionError(
+                "a runnable subject_mask_quality stage requires an explicit "
+                "scratch_root"
+            )
+        if _path_is_within(resolved_scratch_root, source_root):
+            raise WorkflowExecutionError(
+                "scratch_root must remain outside the analysis Zarr"
             )
 
     output_runs: dict[str, str] = {}

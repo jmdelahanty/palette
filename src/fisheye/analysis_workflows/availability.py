@@ -35,10 +35,12 @@ STAGE_RUN_PARENTS: Mapping[str, tuple[str, ...]] = {
     # clipped importer uses the latter for canonical passthrough).
     "refined_keypoints": ("refined_keypoints_runs", "keypoints_runs"),
     "refined_subject_masks": ("refined_subject_masks_runs",),
+    "subject_mask_quality": ("subject_mask_quality_runs",),
     "tracks": ("tracking_runs",),
     **DERIVED_ANALYSIS_AVAILABILITY_RUN_PARENTS,
 }
 EYE_GEOMETRY_PARENT = "analysis/eye_geometry_runs"
+SUBJECT_MASK_QUALITY_PARENT = "subject_mask_quality_runs"
 TRACK_KINEMATICS_VISUALIZATION_STAGE = "track_kinematics_visualization"
 TRACK_KINEMATICS_PARENT = "analysis/track_kinematics_runs/offline"
 PROVIDER_TRACK_KINEMATICS_PARENT = "analysis/track_kinematics_runs/provider"
@@ -1047,6 +1049,97 @@ def _eye_geometry_availability(
     )
 
 
+def _subject_mask_quality_availability(
+    root: Path,
+    *,
+    requested_run: str | None,
+    dependency_runs: Mapping[str, str] | None,
+) -> StageAvailability:
+    """Resolve one exact named mask-quality run, never a selection.
+
+    Every quality run is selector-ineligible and the family has no selection
+    contract, so the rule is the same under both execution profiles and
+    ``latest`` never resolves, whatever the parent's attributes say.  A named
+    run that cannot be used is a refusal: the planner must not replace the run
+    the operator named with a new computation.
+    """
+
+    def unavailable(
+        reason: str, run_name: str | None = None, *, refused: bool = False
+    ) -> StageAvailability:
+        return StageAvailability(
+            stage_id="subject_mask_quality",
+            available=False,
+            artifact_path=(
+                f"{SUBJECT_MASK_QUALITY_PARENT}/{run_name}"
+                if run_name
+                else SUBJECT_MASK_QUALITY_PARENT
+            ),
+            run_name=run_name,
+            reason=reason,
+            refusal=reason if refused else None,
+        )
+
+    from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+        exact_subject_mask_quality_run_name,
+    )
+
+    try:
+        exact_run = exact_subject_mask_quality_run_name(requested_run)
+    except ValueError:
+        return unavailable(
+            f"{SUBJECT_MASK_QUALITY_PARENT} has no selection contract: only one "
+            f"exact named run can be reused, not {requested_run!r}"
+        )
+    parent = root / SUBJECT_MASK_QUALITY_PARENT
+    run_name, selection_error = _resolve_metadata_run_name(
+        parent,
+        _attrs(parent),
+        exact_run,
+        parent_relative_path=SUBJECT_MASK_QUALITY_PARENT,
+        expected_selector_eligible=False,
+    )
+    if run_name is None or selection_error is not None:
+        return unavailable(
+            f"mask-quality run {exact_run!r}: {selection_error}",
+            exact_run,
+            refused=True,
+        )
+    run_attrs = _attrs(parent / run_name)
+    selected_masks = (dependency_runs or {}).get("refined_subject_masks")
+    if selected_masks:
+        refined_run = selected_refined_subject_mask_run(root, selected_masks)
+        source = subject_mask_quality_manifest_payload(run_attrs).get(
+            "source_refined_subject_mask_snapshot"
+        )
+        measured_run = source.get("run_name") if isinstance(source, Mapping) else None
+        if refined_run is None or measured_run != refined_run:
+            return unavailable(
+                f"mask-quality run {run_name!r} measured refined masks "
+                f"{measured_run!r}, not the selected {refined_run!r}",
+                run_name,
+                refused=True,
+            )
+    return StageAvailability(
+        stage_id="subject_mask_quality",
+        available=True,
+        artifact_path=f"{SUBJECT_MASK_QUALITY_PARENT}/{run_name}",
+        run_name=run_name,
+        reason="explicit complete selector-ineligible mask-quality run is available",
+        completion_status=_completion_status(run_attrs),
+    )
+
+
+def subject_mask_quality_manifest_payload(
+    run_attrs: Mapping[str, object],
+) -> Mapping[str, object]:
+    """Return a quality run's sealed manifest payload, or an empty mapping."""
+
+    manifest = run_attrs.get("run_manifest")
+    payload = manifest.get("payload") if isinstance(manifest, Mapping) else None
+    return payload if isinstance(payload, Mapping) else {}
+
+
 def _track_kinematics_visualization_availability(
     root: Path,
     *,
@@ -1289,6 +1382,12 @@ def discover_stage_availability(
             dependency_runs=dependency_runs,
             execution_profile_id=execution_profile.profile_id,
         )
+    if canonical == "subject_mask_quality":
+        return _subject_mask_quality_availability(
+            root,
+            requested_run=requested_run,
+            dependency_runs=dependency_runs,
+        )
     if canonical == TRACK_KINEMATICS_VISUALIZATION_STAGE:
         return _track_kinematics_visualization_availability(
             root,
@@ -1361,4 +1460,5 @@ __all__ = [
     "discover_stage_availability",
     "selected_refined_subject_mask_run",
     "stage_run_relative_path",
+    "subject_mask_quality_manifest_payload",
 ]

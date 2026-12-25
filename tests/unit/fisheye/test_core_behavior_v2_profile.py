@@ -2,8 +2,9 @@
 
 Metadata-only stores (``zarr.json`` groups) drive the real resolver, the real
 eye-assignment evidence reader and the real planner. ``_ungated`` drops the
-profile's mask-quality requirement in memory: it is how the rendering and
-admission behind that refusal are reached, not a supported profile.
+profile's mask-quality requirement and stage in memory, to test the method and
+eye-geometry rules on their own; it is not a supported profile. The quality
+stage itself is tested in ``test_core_behavior_v2_quality_stage``.
 """
 
 from __future__ import annotations
@@ -59,7 +60,16 @@ def _raw(path: Path | None = None) -> dict:
 def _ungated() -> AnalysisWorkflow:
     raw = _raw()
     del raw["stage_methods"]["eye_angles"]["mask_quality_gate"]
+    _drop_quality_stage(raw)
     return AnalysisWorkflow.from_mapping(raw)
+
+
+def _drop_quality_stage(raw: dict) -> None:
+    del raw["stage_methods"]["subject_mask_quality"]
+    del raw["run_selection"]["subject_mask_quality"]
+    raw["nodes"] = [n for n in raw["nodes"] if n["id"] != "subject_mask_quality"]
+    eye = next(n for n in raw["nodes"] if n["id"] == "eye_angles")
+    eye["depends_on"] = ["subject_shape", "eye_geometry"]
 
 
 # ---------------------------------------------------------------------------
@@ -67,15 +77,20 @@ def _ungated() -> AnalysisWorkflow:
 # ---------------------------------------------------------------------------
 
 
-def test_v2_is_v1_plus_the_eye_geometry_prerequisite_and_its_methods() -> None:
+def test_v2_is_v1_plus_the_eye_geometry_and_quality_nodes_and_their_methods() -> None:
     v1 = _raw(default_core_behavior_profile_path())
     v2 = _raw()
 
     assert v2.pop("stage_methods") == {
         "eye_angles": {"method_version": V7, "mask_quality_gate": "required"},
         "eye_geometry": {"recipe_id": RECIPE},
+        "subject_mask_quality": {
+            "recipe_id": "subject_v1_lr_eye_pair_connectivity_observation_local",
+            "recipe_version": "1",
+        },
     }
     assert v2["run_selection"].pop("eye_geometry") == "latest"
+    assert v2["run_selection"].pop("subject_mask_quality") == "latest"
     nodes_v1 = {node.pop("id"): node for node in v1.pop("nodes")}
     nodes_v2 = {node.pop("id"): node for node in v2.pop("nodes")}
     geometry = nodes_v2.pop("eye_geometry")
@@ -86,7 +101,19 @@ def test_v2_is_v1_plus_the_eye_geometry_prerequisite_and_its_methods() -> None:
         "runnable": False,
         "depends_on": ["refined_subject_masks"],
     }
-    assert nodes_v2["eye_angles"].pop("depends_on") == ["subject_shape", "eye_geometry"]
+    quality = nodes_v2.pop("subject_mask_quality")
+    quality.pop("description")
+    assert quality == {
+        "kind": "analysis",
+        "stage_id": "subject_mask_quality",
+        "depends_on": ["refined_subject_masks"],
+        "execution_policy": "node_local_compute_validate_import_first",
+    }
+    assert nodes_v2["eye_angles"].pop("depends_on") == [
+        "subject_shape",
+        "eye_geometry",
+        "subject_mask_quality",
+    ]
     assert nodes_v1["eye_angles"].pop("depends_on") == ["subject_shape"]
     for nodes in (nodes_v1, nodes_v2):
         nodes["eye_angles"].pop("description")
@@ -390,20 +417,26 @@ def test_only_a_profile_that_declares_the_method_renders_it(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# Mask-quality gate: an explicit refusal until the contract exists
+# Mask-quality gate: refused when no quality stage would produce the run
 # ---------------------------------------------------------------------------
 
 
-def test_shipped_v2_refuses_ungated_eye_angles_in_both_lifecycles(
+def _gated_without_quality_stage() -> AnalysisWorkflow:
+    raw = _raw()
+    _drop_quality_stage(raw)
+    return AnalysisWorkflow.from_mapping(raw)
+
+
+def test_a_required_gate_without_a_quality_stage_is_refused_in_both_lifecycles(
     tmp_path: Path,
 ) -> None:
-    shipped = load_analysis_workflow(core_behavior_v2_profile_path())
+    gated = _gated_without_quality_stage()
     for name, eligible, profile, force in (
         ("canary", False, CANARY, ("eye_angles",)),
         ("production", True, PRODUCTION_EXECUTION_PROFILE_ID, ()),
     ):
         root = _recording(tmp_path / name, eligible=eligible)
-        workflow, plan = _plan(root, shipped, profile=profile, force=force)
+        workflow, plan = _plan(root, gated, profile=profile, force=force)
         node = _node_plan(plan, "eye_angles")
         assert (node.action, node.reason) == (
             "blocked",
@@ -417,11 +450,12 @@ def test_command_builder_refuses_a_declared_gate_even_if_planning_let_it_through
     tmp_path: Path,
 ) -> None:
     root = _recording(tmp_path)
-    shipped = load_analysis_workflow(core_behavior_v2_profile_path())
     _, plan = _plan(root)
 
     with pytest.raises(WorkflowExecutionError, match="mask_quality_gate"):
-        _render(root, shipped.with_run_selection(CANARY_RUNS), plan)
+        _render(
+            root, _gated_without_quality_stage().with_run_selection(CANARY_RUNS), plan
+        )
 
 
 # ---------------------------------------------------------------------------
