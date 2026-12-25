@@ -22,6 +22,14 @@ channels). See "Tail keypoints from reviewed masks: where the head points come
 from" in `docs/training_data_workflow.md`. The rest of this page describes the
 default `--head-source keypoints`.
 
+`--pose-schema head_tail11_v1` creates a 15-point version instead: the same
+points in the same order without the four pectoral fin points, in keypoint
+runs `head_tail11_seed_<version>` and `head_tail11_edit_<version>`. Both head
+sources work with it. With `--head-source keypoints` the head and snout labels
+map by name and a fin label of the source run is not carried. The default
+stays `head_tail11_fins_v2` (19 points). See "The 15-point layout without the
+pectoral fins" in `docs/training/recovered_mask_tail_review.md`.
+
 This is an explicit scientific/identity extension:
 
 - The existing recovered v1 contract, digest grammar, coordinate labels, and
