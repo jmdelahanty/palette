@@ -424,9 +424,13 @@ def test_a_v3_run_cannot_hold_the_reason(tmp_path) -> None:
 # --- through the chain: sealed task, infer, seed, editable run --------------------------
 
 
-def test_a_sealed_task_with_unnamed_rows_drives_the_chain_and_the_editable_run_has_them_not_valid(
-    world,
-) -> None:
+def chain_store_with_unnamed_rows(world):
+    """Seal, infer, seed and make the editable run on a store whose rows ``UNNAMED`` have no named crop pixels.
+
+    Checks each step as it goes and returns the store path. Other test modules
+    (the labeling review coverage) build their store with this.
+    """
+
     from fisheye.shared.subject_mask_seed_validity import training_row_validity
 
     store = world["store_a"]
@@ -460,7 +464,14 @@ def test_a_sealed_task_with_unnamed_rows_drives_the_chain_and_the_editable_run_h
         refined, stage_group="refined_subject_masks_runs",
         mask_labels=list(refined.attrs["mask_labels"]), rows=ROWS, label="refined_seed_001")
     assert allowed is not None and not np.asarray(allowed)[UNNAMED].any()
-    _the_task_builder_leaves_the_unnamed_rows_out(store, world["tmp_path"] if "tmp_path" in world else None)
+    return store
+
+
+def test_a_sealed_task_with_unnamed_rows_drives_the_chain_and_the_editable_run_has_them_not_valid(
+    world, tmp_path,
+) -> None:
+    store = chain_store_with_unnamed_rows(world)
+    _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path / "tasks")
 
 
 def _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path) -> None:
@@ -468,12 +479,11 @@ def _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path) -> None:
 
     import contextlib
     import io
-    import tempfile
-    from pathlib import Path
 
     from fisheye.labeling.selection import __main__ as cli
 
-    out = Path(tmp_path) if tmp_path is not None else Path(tempfile.mkdtemp())
+    out = tmp_path
+    out.mkdir(parents=True, exist_ok=True)
     unnamed = sorted(int(row) for row in np.atleast_1d(UNNAMED))
     for component in ("eye_left", "subject_body"):
         record, tasks = out / f"{component}.selection.json", out / f"{component}.tasks.json"
