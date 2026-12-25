@@ -556,7 +556,12 @@ def test_registry_round_trip_and_default_unchanged() -> None:
     assert selected_subject_mask_quality_recipe_name(CONN_ID) == CONN_ID
     assert selected_subject_mask_quality_recipe_name(DEFAULT_ID) is None
     assert selected_subject_mask_quality_recipe_name(None) is None
-    assert subject_mask_quality_recipe_names() == (DEFAULT_ID, CONN_ID, RAW_ID)
+    assert subject_mask_quality_recipe_names() == (
+        DEFAULT_ID,
+        "subject_v1_lr_eye_pair_connectivity_body_containment_observation_local",
+        CONN_ID,
+        RAW_ID,
+    )
     assert SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY == (DEFAULT_ID, 1)
     assert default_subject_mask_quality_recipe().compute_block is (
         compute_subject_mask_quality_block
