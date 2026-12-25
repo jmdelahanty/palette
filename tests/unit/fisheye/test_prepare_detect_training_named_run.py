@@ -25,6 +25,7 @@ from fisheye.shared.detect_review_basis import (
 from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR
 from fisheye.shared.training_export_source_digest import SOURCE_RUN_DIGESTS_KEY
 from fisheye.shared.zarr.detect_frame_decisions import DETECT_FRAME_DECISION_FAMILY
+from fisheye.shared.zarr import detect_training_box_source as box_source
 from fisheye.shared.zarr.detect_training_box_source import (
     BOXES_COMPARED_WITH_ACCEPTANCE,
     BOX_SOURCES_KEY,
@@ -991,6 +992,46 @@ def test_the_selector_route_writes_no_box_source_and_no_new_invocation_fields(
         "refined_detect_runs/refined_detect_smoke_001/instances/bbox_norm_coords"
     )
     assert yaml.safe_load(out_config.read_text())["datasets"]["selected"]["zarr_path"] == str(store)
+
+
+class _Node:
+    def __init__(self, attrs: dict, members: dict | None = None) -> None:
+        self.attrs, self._members = attrs, members or {}
+
+    def __contains__(self, path: str) -> bool:
+        return path in self._members
+
+    def __getitem__(self, path: str) -> "_Node":
+        return self._members[path]
+
+
+def test_an_anchor_record_added_to_the_table_is_followed_like_the_keypoint_anchor(
+    monkeypatch,
+) -> None:
+    reviewed = _Node({"source_detect_run": "detect_v1"})
+    root = _Node({}, {"refined_detect_runs/reviewed_v1": reviewed})
+    record = {
+        "anchor": "swim_bladder", "size_rule": "median", "source_refined_run": "refined_detect_runs/reviewed_v1",
+        "not_a_rule_field": 1,
+    }
+    of_a_new_tool = _Node({"source_new_anchor": record})
+
+    # A record the table does not name is not followed.
+    assert box_source._box_rule(of_a_new_tool) is None
+    assert box_source._source_detect_run(root, of_a_new_tool) is None
+
+    monkeypatch.setitem(
+        box_source._ANCHOR_RECORDS, "source_new_anchor", ("anchor", "size_rule", "source_refined_run")
+    )
+
+    assert box_source._box_rule(of_a_new_tool) == {
+        "record": "source_new_anchor", "anchor": "swim_bladder", "size_rule": "median",
+        "source_refined_run": "refined_detect_runs/reviewed_v1",
+    }
+    assert box_source._source_detect_run(root, of_a_new_tool) == "detect_v1"
+    # The keypoint anchor is the table's one entry today, and a run's own detector run comes first.
+    assert list(box_source._ANCHOR_RECORDS)[0] == "source_keypoint_anchor"
+    assert box_source._source_detect_run(root, _Node({"source_detect_run": "own", **of_a_new_tool.attrs})) == "own"
 
 
 def test_admission_gives_equal_records_for_an_unchanged_run(tmp_path: Path, capsys) -> None:

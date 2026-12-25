@@ -10,6 +10,10 @@ from typing import Any, Mapping
 import numpy as np
 import zarr
 
+from fisheye.shared.detect_review_basis import (
+    ReviewBasisError,
+    recheck_accepted_review_basis,
+)
 from fisheye.shared.detect_review_box_binding import (
     BoxBindingError,
     check_box_binding,
@@ -429,6 +433,27 @@ def require_bound_boxes_if_bound(
         raise TrainingDatasetCompositionError(str(exc)) from exc
 
 
+def require_review_basis_still_holds(
+    root: Any, refined_run: Any, review_status: Mapping[str, Any], *, run_name: str
+) -> None:
+    """Check again the review basis an accepted run names, when it names one.
+
+    A run accepted without a review session rests on evidence its own record
+    and the store carry (``fisheye.shared.detect_review_basis``). That
+    evidence is checked at acceptance; it is checked again here, by the one
+    function every consumer uses, so a run whose evidence no longer holds is
+    not taken for crops or training. A run accepted after a review session
+    names no basis and is not affected.
+    """
+
+    try:
+        recheck_accepted_review_basis(root, refined_run, review_status)
+    except ReviewBasisError as exc:
+        raise TrainingDatasetCompositionError(
+            f"refined_detect_runs/{run_name}: its review basis no longer holds: {exc}"
+        ) from exc
+
+
 def validate_training_detection_review_base(
     archive: str | Path,
     *,
@@ -569,6 +594,7 @@ def validate_training_detection_review_base(
         frame_indices=refined_frames,
         bbox_norm_coords=refined_boxes,
     )
+    require_review_basis_still_holds(root, refined_parent[refined_id], review_status, run_name=refined_id)
     return TrainingDetectionReviewBase(
         archive_path=path,
         frame_count=frame_count,
@@ -789,6 +815,7 @@ __all__ = [
     "SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE",
     "read_reviewed_box_table",
     "require_bound_boxes_if_bound",
+    "require_review_basis_still_holds",
     "validate_selector_ineligible_candidate_receipt",
     "validate_training_detection_review_base",
     "validate_training_crop_source_join",

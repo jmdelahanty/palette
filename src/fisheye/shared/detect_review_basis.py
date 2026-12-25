@@ -16,6 +16,13 @@ Neither claims that a person looked at the run's frames. The review method
 vocabulary (``manual``, ``algorithmic``, ``hybrid``, ``spotcheck``) is not
 extended; the basis is a separate field of the review status.
 
+Every basis is one entry of ``_REVIEW_BASES`` at the end of this module: its
+name, the review method it is recorded with, and the function that checks its
+evidence against the run and the store as they are now. A new basis is added
+by adding an entry; ``recheck_accepted_review_basis`` is the one function
+everything that takes a run for training calls, and it runs whichever check
+the run's status names. An unknown basis is refused by name.
+
 A basis holds only for the boxes its tool wrote. A candidate run can be edited
 after it is seeded, for example in the box labeling app, and its record would
 still describe the boxes as they were. So the run's boxes are read at
@@ -30,7 +37,8 @@ Design: ``docs/design/2026-12-22-recovered-store-frame-base/README.md``.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
@@ -41,11 +49,8 @@ REVIEW_BASIS_KEY = "review_basis"
 REVIEW_BASIS_EVIDENCE_KEY = "review_basis_evidence"
 REVIEW_BASIS_RECOVERED_HISTORICAL = "recovered_historical_review"
 REVIEW_BASIS_DERIVED_FROM_KEYPOINTS = "derived_from_reviewed_keypoints"
-REVIEW_BASES = (REVIEW_BASIS_RECOVERED_HISTORICAL, REVIEW_BASIS_DERIVED_FROM_KEYPOINTS)
-REVIEW_BASIS_METHOD = {
-    REVIEW_BASIS_RECOVERED_HISTORICAL: "manual",
-    REVIEW_BASIS_DERIVED_FROM_KEYPOINTS: "algorithmic",
-}
+# REVIEW_BASES and REVIEW_BASIS_METHOD are read off the table of bases at the
+# end of this module.
 
 # Record of ``seed_refined_detect_from_recovered_boxes``.
 SOURCE_RECOVERED_BOXES_ATTR = "source_recovered_boxes"
@@ -223,7 +228,7 @@ def _recovered_historical(refined_run: Any, root: Any) -> dict[str, Any]:
     }
 
 
-def _derived_from_keypoints(refined_run: Any) -> dict[str, Any]:
+def _derived_from_keypoints(refined_run: Any, root: Any = None) -> dict[str, Any]:
     record = _record(refined_run, SOURCE_KEYPOINT_ANCHOR_ATTR, ANCHOR_BOXES_SCHEMA_ID)
     current = _require_written_boxes_unchanged(refined_run, record)
     evidence: dict[str, Any] = {
@@ -276,6 +281,36 @@ def _derived_from_keypoints(refined_run: Any) -> dict[str, Any]:
     return evidence
 
 
+@dataclass(frozen=True)
+class ReviewBasis:
+    """One ground on which a run may be accepted without a review session."""
+
+    # The review method an acceptance on this basis is recorded with.
+    method: str
+    # ``check(refined_run, root)``: the evidence for the basis, read from the
+    # run's own record and from the run and the store as they are now, or
+    # ``ReviewBasisError`` when they no longer support it.
+    check: Callable[[Any, Any], dict[str, Any]]
+
+
+# Every basis, by name. To add one, add an entry; no caller changes.
+_REVIEW_BASES: dict[str, ReviewBasis] = {
+    REVIEW_BASIS_RECOVERED_HISTORICAL: ReviewBasis(method="manual", check=_recovered_historical),
+    REVIEW_BASIS_DERIVED_FROM_KEYPOINTS: ReviewBasis(
+        method="algorithmic", check=_derived_from_keypoints
+    ),
+}
+REVIEW_BASES = tuple(_REVIEW_BASES)
+REVIEW_BASIS_METHOD = {name: basis.method for name, basis in _REVIEW_BASES.items()}
+
+
+def _basis(basis: Any) -> ReviewBasis:
+    entry = _REVIEW_BASES.get(str(basis))
+    if entry is None:
+        raise ReviewBasisError(f"Unknown review basis {basis!r}; expected one of {REVIEW_BASES}.")
+    return entry
+
+
 def review_basis_evidence(refined_run: Any, basis: str, *, root: Any) -> dict[str, Any]:
     """The evidence for this basis, or refuse.
 
@@ -284,11 +319,47 @@ def review_basis_evidence(refined_run: Any, basis: str, *, root: Any) -> dict[st
     the store the run lives in.
     """
 
-    if basis == REVIEW_BASIS_RECOVERED_HISTORICAL:
-        return _recovered_historical(refined_run, root)
-    if basis == REVIEW_BASIS_DERIVED_FROM_KEYPOINTS:
-        return _derived_from_keypoints(refined_run)
-    raise ReviewBasisError(f"Unknown review basis {basis!r}; expected one of {REVIEW_BASES}.")
+    return _basis(basis).check(refined_run, root)
+
+
+def recheck_accepted_review_basis(
+    root: Any, refined_run: Any, status: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Check again the basis an accepted run's review status names, or refuse.
+
+    The one entry for everything that takes an accepted run for training:
+    the named-run admission and the crop gate's validator call it. ``status``
+    is the run's ``detect_review_status`` (read from the run when omitted).
+    Returns ``None`` for a status that names no basis (a run accepted after a
+    review session), otherwise the evidence as it is now.
+
+    Refuses (``ReviewBasisError``) a basis this module does not know, a basis
+    recorded with another review method than its own, a run whose record or
+    boxes no longer support the basis, and a run whose boxes are not the ones
+    the status recorded at acceptance (``review_basis_evidence.boxes_at_acceptance``).
+    """
+
+    if status is None:
+        status = refined_run.attrs.get("detect_review_status")
+    if not isinstance(status, Mapping) or status.get(REVIEW_BASIS_KEY) is None:
+        return None
+    basis = status[REVIEW_BASIS_KEY]
+    entry = _basis(basis)
+    if status.get("method") != entry.method:
+        raise ReviewBasisError(
+            f"review basis {basis!r} is not recorded with method {status.get('method')!r}."
+        )
+    evidence = entry.check(refined_run, root)
+    boxes_now = evidence.get("boxes_at_acceptance")
+    if boxes_now is not None:
+        recorded = status.get(REVIEW_BASIS_EVIDENCE_KEY)
+        accepted = recorded.get("boxes_at_acceptance") if isinstance(recorded, Mapping) else None
+        if not isinstance(accepted, Mapping) or dict(accepted) != dict(boxes_now):
+            raise ReviewBasisError(
+                "its boxes are not the boxes recorded when it was accepted "
+                f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance)."
+            )
+    return evidence
 
 
 __all__ = [
@@ -303,11 +374,13 @@ __all__ = [
     "REVIEW_BASIS_KEY",
     "REVIEW_BASIS_METHOD",
     "REVIEW_BASIS_RECOVERED_HISTORICAL",
+    "ReviewBasis",
     "ReviewBasisError",
     "SOURCE_KEYPOINT_ANCHOR_ATTR",
     "SOURCE_RECOVERED_BOXES_ATTR",
     "WRITTEN_BOXES_DIGEST_RULE",
     "WRITTEN_BOXES_KEY",
+    "recheck_accepted_review_basis",
     "review_basis_evidence",
     "written_boxes_record",
 ]

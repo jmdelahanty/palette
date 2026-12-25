@@ -251,6 +251,11 @@ Primary tests:
     boxes. The binding is not inside the hashed status and is not an
     acceptance receipt. Open: the reset of the review on a saved box edit
     (labeling save path).
+  - 2026-12-24: an accepted review basis is checked again by one function,
+    `fisheye.shared.detect_review_basis.recheck_accepted_review_basis`, which
+    the named-run admission and the crop gate's validator both call; bases
+    are entries of one table in that module, and an unknown basis is refused
+    by name.
 
 Primary tests:
 

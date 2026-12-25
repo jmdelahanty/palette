@@ -835,8 +835,22 @@ What takes the run for training compares it:
 - the crop gate's validator (`validate_training_detection_review_base`, so
   also the review gate and the crop step): it compares when a binding is
   there. A run without one passes as before, because every store accepted
-  before 2026-12-24 is in that state; for such a run the crop gate shows
-  nothing about its boxes.
+  before 2026-12-24 is in that state; for such a session-reviewed run the
+  crop gate shows nothing about its boxes.
+
+A run accepted on a review basis is checked a second way, by both of them:
+the basis itself is checked again, through one function
+(`fisheye.shared.detect_review_basis.recheck_accepted_review_basis`). It runs
+the evidence check of whichever basis the run's status names, against the
+run and the store as they are now, and requires the boxes to be the ones the
+status recorded at acceptance. A basis the code does not know is refused by
+name. Before 2026-12-24 only the named-run admission made this check; a
+review-basis run without a box binding whose boxes had been changed still
+passed the crop gate. What the check covers is what the basis's own check
+reads: for `derived_from_reviewed_keypoints`, the run's record and the run's
+boxes. It does not read the keypoint run again, so keypoints edited, or a
+keypoint review withdrawn, after the box run was accepted are not seen by
+either consumer.
 
 What the binding is not: it is not signed. A box changed by a tool that does
 not also accept the run again is caught; a box changed together with a

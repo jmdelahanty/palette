@@ -253,7 +253,8 @@ def test_a_box_moved_after_acceptance_is_refused_by_the_admission_and_by_the_cro
     refused = "boxes are not the boxes bound to its approval: 1 of 3 rows differ, starting with rows \\[1\\]"
     with pytest.raises(NamedRefinedRunError, match=refused) as named:
         _admit(store)
-    assert str(named.value).startswith(RUN_PATH)
+    # The refusal names the run, once.
+    assert str(named.value).startswith(RUN_PATH) and str(named.value).count(RUN_PATH) == 1
     with pytest.raises(composition.TrainingDatasetCompositionError, match=refused):
         _gate(store)
     with pytest.raises(probes.ProbeNotSatisfied, match=refused):

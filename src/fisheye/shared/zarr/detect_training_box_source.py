@@ -49,8 +49,10 @@ which:
   ``derived_from_reviewed_keypoints``): acceptance compared the boxes with
   what the run's tool wrote and recorded their digest in the status
   (``review_basis_evidence.boxes_at_acceptance``). Admission makes the
-  comparison again and requires the recorded digest to equal the boxes now.
-  ``compared_with_boxes_at_acceptance``.
+  comparison again and requires the recorded digest to equal the boxes now
+  (``fisheye.shared.detect_review_basis.recheck_accepted_review_basis``,
+  the one function that checks an accepted basis again; the crop gate's
+  validator calls it too). ``compared_with_boxes_at_acceptance``.
 - A run that carries a box binding made at acceptance
   (``fisheye.shared.detect_review_box_binding``, written by
   ``accept_detect_review`` beside the status): the binding must be of the
@@ -93,17 +95,14 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from fisheye.shared.detect_review_basis import (
-    REVIEW_BASIS_EVIDENCE_KEY,
     REVIEW_BASIS_KEY,
-    REVIEW_BASIS_METHOD,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
     SOURCE_RECOVERED_BOXES_ATTR,
-    review_basis_evidence,
+    recheck_accepted_review_basis,
     written_boxes_record,
 )
 from fisheye.shared.detect_review_box_binding import (
     BOUND_BY_ACCEPTANCE,
-    BoxBindingError,
     check_box_binding,
     read_box_binding,
 )
@@ -151,7 +150,7 @@ _REVIEW_FIELDS = (
     "notes",
 )
 # What a keypoint-anchor record says about how its boxes were placed.
-_ANCHOR_RULE_FIELDS = (
+_KEYPOINT_ANCHOR_RULE_FIELDS = (
     "schema_id",
     "schema_version",
     "anchor",
@@ -169,6 +168,13 @@ _ANCHOR_RULE_FIELDS = (
     "box_count",
     "boxes_cut_at_frame_edge",
 )
+# The records a box-placing tool leaves on its run, by the run attribute that
+# holds them, with the fields that say how the boxes were placed. Each record
+# names, in ``source_refined_run``, the accepted box review its boxes were
+# placed from. A new anchor tool adds one entry here; nothing else changes.
+_ANCHOR_RECORDS: dict[str, tuple[str, ...]] = {
+    SOURCE_KEYPOINT_ANCHOR_ATTR: _KEYPOINT_ANCHOR_RULE_FIELDS,
+}
 _RECOVERED_RULE_FIELDS = (
     "schema_id",
     "schema_version",
@@ -201,14 +207,25 @@ def _run_component(run_name: Any) -> str:
     return name
 
 
+def _anchor_record(run: Any) -> tuple[str, Mapping[str, Any]] | None:
+    """The anchor record the run carries, with its name, from ``_ANCHOR_RECORDS``."""
+
+    for name in _ANCHOR_RECORDS:
+        record = run.attrs.get(name)
+        if isinstance(record, Mapping):
+            return name, record
+    return None
+
+
 def _box_rule(run: Any) -> dict[str, Any] | None:
     """How a tool placed the run's boxes, from the run's own record."""
 
-    anchor = run.attrs.get(SOURCE_KEYPOINT_ANCHOR_ATTR)
-    if isinstance(anchor, Mapping):
+    anchor = _anchor_record(run)
+    if anchor is not None:
+        name, record = anchor
         return {
-            "record": SOURCE_KEYPOINT_ANCHOR_ATTR,
-            **{key: anchor[key] for key in _ANCHOR_RULE_FIELDS if anchor.get(key) is not None},
+            "record": name,
+            **{key: record[key] for key in _ANCHOR_RECORDS[name] if record.get(key) is not None},
         }
     recovered = run.attrs.get(SOURCE_RECOVERED_BOXES_ATTR)
     if isinstance(recovered, Mapping):
@@ -232,15 +249,15 @@ def _box_rule(run: Any) -> dict[str, Any] | None:
 def _source_detect_run(root: Any, run: Any) -> str | None:
     """The detector run behind a box run on a store that has one.
 
-    A reviewed run names it. Boxes a tool placed on keypoints have no detector
-    row of their own; their record names the accepted box review they were
+    A reviewed run names it. Boxes a tool placed by rule have no detector row
+    of their own; their anchor record names the accepted box review they were
     placed from, and that review names the detector run.
     """
 
     detect_run = run.attrs.get("source_detect_run")
     if not detect_run:
-        anchor = run.attrs.get(SOURCE_KEYPOINT_ANCHOR_ATTR)
-        source = anchor.get("source_refined_run") if isinstance(anchor, Mapping) else None
+        anchor = _anchor_record(run)
+        source = anchor[1].get("source_refined_run") if anchor is not None else None
         if isinstance(source, str) and source.strip("/") in root:
             detect_run = root[source.strip("/")].attrs.get("source_detect_run")
     return str(detect_run) if detect_run else None
@@ -325,24 +342,10 @@ def _boxes_bound_to_approval(
             frame_indices=frame_indices,
             bbox_norm_coords=bbox_norm_coords,
         )
-    basis = status.get(REVIEW_BASIS_KEY)
-    if basis is not None:
-        if status.get("method") != REVIEW_BASIS_METHOD.get(str(basis)):
-            raise NamedRefinedRunError(
-                f"review basis {basis!r} is not recorded with method {status.get('method')!r}."
-            )
-        # The boxes are still the ones the run's tool wrote ...
-        review_basis_evidence(run, str(basis), root=root)
-        # ... and the ones acceptance recorded.
-        evidence = status.get(REVIEW_BASIS_EVIDENCE_KEY)
-        recorded = evidence.get("boxes_at_acceptance") if isinstance(evidence, Mapping) else None
-        if not isinstance(recorded, Mapping) or dict(recorded) != written_boxes_record(
-            frame_indices, bbox_norm_coords
-        ):
-            raise NamedRefinedRunError(
-                "its boxes are not the boxes recorded when it was accepted "
-                f"({REVIEW_BASIS_EVIDENCE_KEY}.boxes_at_acceptance)."
-            )
+    # A run accepted on a review basis: the basis is checked again, by the
+    # function every consumer uses (the boxes are still the ones the run's
+    # tool wrote, and the ones acceptance recorded in the status).
+    if recheck_accepted_review_basis(root, run, status) is not None:
         return BOXES_COMPARED_WITH_ACCEPTANCE, binding
     if binding is None:
         raise NamedRefinedRunError(
@@ -433,11 +436,12 @@ def admit_named_refined_detect_run(
             root, run, name, status,
             frame_indices=frame_indices, bbox_norm_coords=bbox_norm_coords,
         )
-    except BoxBindingError as exc:
-        # The message already names the run.
-        raise NamedRefinedRunError(str(exc)) from exc
     except (ValueError, KeyError) as exc:
-        raise NamedRefinedRunError(f"{path}: its approval does not hold: {exc}") from exc
+        # A check that already names the run is not given the name twice.
+        reason = str(exc)
+        if reason.startswith(f"{path}: "):
+            reason = reason[len(path) + 2:]
+        raise NamedRefinedRunError(f"{path}: its approval does not hold: {reason}") from exc
     receipt = status["selector_ineligible_candidate_receipt"]
     record: dict[str, Any] = {
         "schema_id": BOX_SOURCE_SCHEMA_ID,
