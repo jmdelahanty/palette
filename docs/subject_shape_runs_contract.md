@@ -165,8 +165,14 @@ the v12 derivation; the one difference is the ruler of the stored points.
 - v11 and v12 runs store the same points as raster-index values (centre of
   pixel `i` at `i`) under the same label, and never carry that attr. A v6
   point equals the v5 point plus 0.5 px per axis, to one float32 step. Boxes
-  (already half-open edge), lengths, angles, directions, validity and reasons
-  are identical.
+  (already half-open edge), lengths, arclengths, curvatures, tangents,
+  ellipse sizes and angles, validity and reasons are identical. The stored
+  body frame is the exception to "identical": `forward_axis_xy`,
+  `left_axis_xy` and `heading_deg` are derived from the stored (shifted)
+  float32 centroids, as the publication validator requires, so they agree
+  with a v5 run of the same masks only to float32 rounding (measured in
+  review of palette#688: axis components within 2.2e-5, heading within
+  0.0013 degrees, validity never different).
 - No stored run is rewritten. v12 runs stay readable by the maintained loader
   with their raster meaning; the producer writes only v13 for bundle sources.
 - `subject_shape_run_stored_point_convention(run)` returns the ruler from the

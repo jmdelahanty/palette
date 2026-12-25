@@ -1224,6 +1224,12 @@ _SUBJECT_SHAPE_POINT_ARRAYS = frozenset(
         "relations/eye_pair/midpoint_xy",
     }
 )
+# Absolute tolerances: unit-vector components, and degrees.
+_SUBJECT_SHAPE_BODY_FRAME_DIRECTION_ARRAYS = {
+    "body_frame/forward_axis_xy": 1e-4,
+    "body_frame/left_axis_xy": 1e-4,
+    "body_frame/heading_deg": 5e-3,
+}
 _SUBJECT_SHAPE_ELLIPSE_ARRAYS = frozenset(
     {
         "components/swim_bladder/ellipse_params",
@@ -1384,9 +1390,21 @@ def _assert_v12_run_still_loads_and_differs_by_the_half_pixel(
                 path, raster[:, :2], edge[:, :2]
             )
             np.testing.assert_array_equal(raster[:, 2:], edge[:, 2:], err_msg=path)
+        elif path in _SUBJECT_SHAPE_BODY_FRAME_DIRECTION_ARRAYS:
+            # Derived from the stored, already shifted float32 centroids, so
+            # equal to float32 rounding rather than bit for bit.
+            np.testing.assert_array_equal(np.isfinite(raster), np.isfinite(edge), err_msg=path)
+            np.testing.assert_allclose(
+                edge,
+                raster,
+                rtol=0.0,
+                atol=_SUBJECT_SHAPE_BODY_FRAME_DIRECTION_ARRAYS[path],
+                equal_nan=True,
+                err_msg=path,
+            )
         else:
-            # Boxes, lengths, angles, directions, validity and reasons do not
-            # move: the successor changes point positions only.
+            # Boxes, lengths, ellipse sizes and angles, tangents, validity and
+            # reasons do not move: the successor changes point positions only.
             np.testing.assert_array_equal(raster, edge, err_msg=path)
     # The comparison must not be empty for any array.  The fixture's masks are
     # too small for an ellipse fit, so ellipse centres are covered directly in
