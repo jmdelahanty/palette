@@ -23,7 +23,8 @@ listing each re-approved row, who re-approved it and when, with the digest of
 its derivation pixels in every compared editable run, as the reviewer was
 shown them. A differing row is
 accepted while its pixels still have those digests; a later edit makes it
-outdated again. ``ROW_PIXEL_DIGEST_RULE`` is defined here and nowhere else;
+outdated again. ``ROW_PIXEL_DIGEST_RULE`` is defined in
+``fisheye.shared.mask_row_pixel_digest`` and nowhere else;
 a record with an unknown schema or digest rule makes the version
 unverifiable. Any ordinary review-status write drops the record.
 
@@ -35,8 +36,6 @@ problem; ``require_current_mask_derivation`` refuses anything but
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,6 +50,13 @@ from fisheye.shared.keypoint_review_state import (
     MASK_REAPPROVAL_SCHEMA_VERSION,
     mask_reapproval_record_problems,
     write_keypoint_mask_reapproval,
+)
+from fisheye.shared.mask_row_pixel_digest import (
+    KNOWN_ROW_PIXEL_DIGEST_RULES,
+    ROW_PIXEL_DIGEST_RULE,
+    MaskRowPixelsError,
+    read_row_pixel_digests,
+    row_pixel_digest,
 )
 from fisheye.shared.recovered_training_review_contract import (
     NATIVE_HEAD_SOURCE_KEYPOINTS,
@@ -72,12 +78,9 @@ DERIVATION_CHANNELS = {
     NATIVE_HEAD_SOURCE_KEYPOINTS: ("subject_body", "swim_bladder"),
     NATIVE_HEAD_SOURCE_MASKS: ("subject_body", "swim_bladder", "eye_left", "eye_right"),
 }
-# The digest of one row's derivation pixels in one mask run: sha256 over a
-# canonical JSON header naming this rule, the channels (in DERIVATION_CHANNELS
-# order), the (channels, height, width) shape and dtype, then a newline, then
-# the pixels as C-ordered uint8 bytes. A new rule needs a new id.
-ROW_PIXEL_DIGEST_RULE = "palette.mask_derivation_row_pixels.v1"
-KNOWN_ROW_PIXEL_DIGEST_RULES = frozenset({ROW_PIXEL_DIGEST_RULE})
+# The digest of one row's derivation pixels in one mask run, channels in
+# DERIVATION_CHANNELS order: ROW_PIXEL_DIGEST_RULE, imported above from
+# fisheye.shared.mask_row_pixel_digest, where the rule is defined.
 _ROW_IDENTITY_ARRAYS = (
     "frame_indices",
     "source_crop_row_ids",
@@ -330,29 +333,10 @@ def _open_compared(root: Any, derivation: _Derivation, path: str):
 
 def _row_pixel_digest(pixels: Any, channels: tuple[str, ...]) -> str:
     """``ROW_PIXEL_DIGEST_RULE`` applied to one row's ``(channels, H, W)`` pixels."""
-    values = np.asarray(pixels)
-    if values.ndim != 3 or values.shape[0] != len(channels):
-        raise MaskReapprovalError(
-            f"row pixels of shape {values.shape} do not hold the channels {list(channels)}"
-        )
-    if values.dtype != np.uint8:
-        cast = values.astype(np.uint8)
-        if not np.array_equal(cast, values):
-            raise MaskReapprovalError(f"mask pixels of dtype {values.dtype} are not uint8 values")
-        values = cast
-    header = json.dumps(
-        {
-            "rule": ROW_PIXEL_DIGEST_RULE,
-            "channels": list(channels),
-            "shape": [int(n) for n in values.shape],
-            "dtype": "uint8",
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    digest = hashlib.sha256(header.encode("utf-8") + b"\n")
-    digest.update(np.ascontiguousarray(values).tobytes())
-    return digest.hexdigest()
+    try:
+        return row_pixel_digest(pixels, channels)
+    except MaskRowPixelsError as exc:
+        raise MaskReapprovalError(str(exc)) from None
 
 
 def _read_row_digests(masks: Any, labels: tuple[str, ...], channels, rows) -> dict[int, str]:
@@ -362,19 +346,10 @@ def _read_row_digests(masks: Any, labels: tuple[str, ...], channels, rows) -> di
     the first to the last requested row in that chunk, derivation channels
     only (orthogonal selection), so no chunk is decoded twice.
     """
-    indices = [labels.index(channel) for channel in channels]
-    chunk = max(1, int(masks.chunks[0]))
-    by_chunk: dict[int, list[int]] = {}
-    for row in sorted(set(rows)):
-        by_chunk.setdefault(row // chunk, []).append(row)
-    out = {}
-    for members in by_chunk.values():
-        start, stop = members[0], members[-1] + 1
-        block = np.asarray(masks.oindex[start:stop, indices])
-        for row in members:
-            out[row] = _row_pixel_digest(block[row - start], channels)
-        del block
-    return out
+    try:
+        return read_row_pixel_digests(masks, labels, channels, rows)
+    except MaskRowPixelsError as exc:
+        raise MaskReapprovalError(str(exc)) from None
 
 
 def mask_run_row_pixel_digests(

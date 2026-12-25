@@ -227,6 +227,35 @@ Primary tests:
       be proven.
 - [ ] Preserve selector-ineligible reviewed training candidates without
       mislabeling them production authority.
+  - 2026-12-24: detection training export can read such a candidate when it
+    is named (`prepare_detect_training --refined-run`); a selector-eligible
+    run cannot be named. The run is admitted only by the existing candidate
+    checks (`validate_training_detection_review_base`, and on a recovered
+    frame base its receipt part
+    `validate_selector_ineligible_candidate_receipt` and its box-table checks
+    without frame containment), no selector is written, and a store without
+    the named run never falls back to another run. The manifest and
+    merged-set record (`palette.detect_training_box_source`) says what was
+    read and on which existing review; it is not an acceptance receipt and
+    adds no acceptance schema.
+  - 2026-12-24, maintainer's decision ("record a fingerprint of the boxes at
+    approval, backfill existing sets only where the crop version proves the
+    boxes, and put a set back to 'needs review' when a box is edited." "I
+    agree"): `accept_detect_review` writes `detect_review_box_binding` beside
+    the status (`fisheye.shared.detect_review_box_binding`), bound to the
+    review status, receipt and frame-decision digests it was made for. The
+    named-run admission requires it for a session-reviewed run; the crop
+    gate's validator compares it when present and passes a run without one,
+    as every earlier store needs. Runs accepted earlier get it from
+    `bind_detect_review_boxes_from_crop_run` when a crop run proves the
+    boxes. The binding is not inside the hashed status and is not an
+    acceptance receipt. Open: the reset of the review on a saved box edit
+    (labeling save path).
+  - 2026-12-24: an accepted review basis is checked again by one function,
+    `fisheye.shared.detect_review_basis.recheck_accepted_review_basis`, which
+    the named-run admission and the crop gate's validator both call; bases
+    are entries of one table in that module, and an unknown basis is refused
+    by name.
 
 Primary tests:
 
