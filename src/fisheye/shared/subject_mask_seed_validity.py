@@ -66,8 +66,13 @@ EDITABLE_SEED_VALIDITY_SCHEMA = "palette.refined_subject_mask_seed_validity.v1"
 EXPORT_RULE = "supervised_where_seed_valid_or_edit_applied"
 # The explicit absent mark, on the editable run only.
 MARKED_ABSENT_ARRAY = "marked_absent"
-# v1: the parts that can truly be out of view. Never ``subject_body``.
-MARKED_ABSENT_COMPONENTS = ("eye_left", "eye_right", "swim_bladder")
+# The parts that can truly be out of view. Never ``subject_body``. The last three are the
+# parts of ``subject_v1_eyes_rostral_caudal``; a mark on ``eyes_both`` says both eyes are
+# absent (one visible eye is a drawn row).
+MARKED_ABSENT_COMPONENTS = (
+    "eye_left", "eye_right", "swim_bladder",
+    "eyes_both", "swim_bladder_rostral", "swim_bladder_caudal",
+)
 MARKED_ABSENT_CONTRACT_ATTR = "marked_absent_contract"
 MARKED_ABSENT_SCHEMA = "palette.refined_subject_mask_marked_absent.v1"
 # Recorded where a run holds at least one mark.
