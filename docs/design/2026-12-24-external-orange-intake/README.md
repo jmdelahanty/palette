@@ -167,6 +167,18 @@ The external recording therefore has identity v2 like any other. It is not a "le
 
   The first version refuses a recording that fails any of the three. Admitting recordings with gaps, with the gaps recorded, waits for a real example.
 
+  The stated values for `orange_rob_minimal_v1` (they live in the profile and are printed in every report):
+
+  | Rule | Value |
+  |---|---|
+  | Nominal frame period | 1 / the frame rate the video's container states. A video that states none does not fit. |
+  | Each camera timestamp step | within 50% of the nominal period |
+  | Median camera timestamp step | within 1% of the nominal period: the camera ran at the rate the video states |
+  | `timestamp_sys` | present in every row, never negative, never decreasing, and below 10^18 ns (2001-09-09 as a date): a counter since start-up |
+  | Every column | exactly the header's four values per row, none blank, each an integer |
+  | Camera serial in a file name | letters, digits and hyphens |
+  | Files | regular files in the folder itself; a symbolic link is reported and not followed |
+
 The clock meaning comes from the producer profile. The fixed statements in `_clock_semantics` stay as they are for the sealed route.
 
 ### 6. Dish geometry
