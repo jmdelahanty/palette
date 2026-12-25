@@ -13,8 +13,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from fisheye.shared import training_export_source_digest as sd
 from fisheye.shared.zarr.crop_consumer import (
     CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+    CROP_RUN_PROVIDER_ATTR,
+    crop_run_can_be_named_by_row,
     crop_run_row_pixel_sources,
     crop_run_rows_excluded_for_unnamed_pixels,
 )
@@ -149,3 +152,117 @@ def test_the_result_does_not_share_the_readers_array() -> None:
     first["excluded_rows"][:] = True
     second = _excluded(run)
     np.testing.assert_array_equal(second["excluded_rows"], [False, True, False])
+
+
+# --- what the decision reads, for a consumer that records its reads ------------------
+
+
+def _same_result(first: dict, second: dict) -> None:
+    assert set(first) == set(second)
+    for key, value in first.items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(value, second[key])
+            assert value.dtype == second[key].dtype
+        else:
+            assert value == second[key], key
+
+
+def _noted_runs() -> dict:
+    return {
+        "named by row": memory_hybrid_crop_run(real_crop_run_attributes(), codes=[0, 1, 0, 0]),
+        "named by row, constant qp": memory_hybrid_crop_run(_cqp_attrs(), codes=[0, 1, 0, 0]),
+        "every row named": memory_hybrid_crop_run(_v2_attrs(), codes=[0, 0, 0]),
+        "only fallback rows": memory_hybrid_crop_run(real_crop_run_attributes(), codes=[1, 1, 1]),
+        "row evidence missing": memory_hybrid_crop_run(
+            real_crop_run_attributes(), codes=[0, 1, 0], omit=(ROW_EVIDENCE_ARRAYS[0],)),
+        "row evidence malformed": memory_hybrid_crop_run(
+            real_crop_run_attributes(), codes=[0, 1, 0],
+            **{ROW_EVIDENCE_ARRAYS[0]: np.array([0, 2, 0], dtype=np.int64)}),
+        "no declared source": _geometry_run({}, rows=4),
+        "no codes": _no_codes_run(),
+    }
+
+
+def _noted(run) -> tuple[dict, "sd.SourceReadLog"]:
+    log = sd.SourceReadLog()
+    result = crop_run_rows_excluded_for_unnamed_pixels(
+        run, run_id="run", reads=log.view(prefix="crop_runs/run", parts=sd.PARTS))
+    return result, log
+
+
+@pytest.mark.parametrize("name", sorted(_noted_runs()))
+def test_the_result_is_the_same_with_and_without_reads(name: str) -> None:
+    run = _noted_runs()[name]
+    plain = crop_run_rows_excluded_for_unnamed_pixels(run, run_id="run")
+    noted, _log = _noted(run)
+    _same_result(plain, noted)
+    by_row = crop_run_row_pixel_sources(run, run_id="run")
+    by_row_noted = crop_run_row_pixel_sources(run, run_id="run", reads=sd.SourceReadLog().view())
+    _same_result(by_row, by_row_noted)
+
+
+def test_reads_is_told_the_row_arrays_and_every_attribute_the_decision_asked_for() -> None:
+    _result, log = _noted(_noted_runs()["named by row"])
+    arrays = log.arrays()
+    assert sorted(arrays) == sorted(
+        f"crop_runs/run/{name}" for name in ("pixel_source_codes", *ROW_EVIDENCE_ARRAYS))
+    np.testing.assert_array_equal(arrays["crop_runs/run/pixel_source_codes"], [0, 1, 0, 0])
+    assert arrays["crop_runs/run/pixel_source_codes"].dtype == np.uint8
+    # Looked for and not there (the fixture run stores pixels, not crop windows).
+    assert log.absent("labels") == log.absent("images") == ["crop_runs/run/roi_coordinates_full"]
+    names = {(entry["path"], entry["name"]): entry for entry in log.attributes("labels")}
+    assert log.attributes("images") == log.attributes("labels")
+    # The run's pixels are counted, not read.
+    assert names[("crop_runs/run/roi_images", "@row_count")]["value"] == 4
+    asked = {name for path, name in names if path == "crop_runs/run"}
+    assert {
+        "training_materialization_provider", "source_pixels", "run_manifest", "source_crop_compression",
+        "acquisition_encoder_contract", "pixel_source_code_map", "pixel_source_code_map_version",
+        "pixel_verification", "decode_backend", "decode_evidence", "roi_pixel_contract",
+        "roi_pixel_contract_name",
+    } <= asked
+    assert names[("crop_runs/run", "roi_pixel_contract")]["present"] is False
+    assert names[("crop_runs/run", "training_materialization_provider")]["value"] == (
+        "sampled_acquisition_crop_video_hybrid")
+
+
+def test_a_run_with_every_row_named_is_not_asked_for_its_row_evidence() -> None:
+    _result, log = _noted(_noted_runs()["every row named"])
+    assert list(log.arrays()) == ["crop_runs/run/pixel_source_codes"]
+
+
+def test_a_malformed_row_evidence_array_is_noted_although_the_decision_does_not_read_it() -> None:
+    """Its dtype decided that no row is named; once it is rewritten the digest differs."""
+
+    _result, log = _noted(_noted_runs()["row evidence malformed"])
+    assert log.arrays()[f"crop_runs/run/{ROW_EVIDENCE_ARRAYS[0]}"].dtype == np.int64
+    _result, log = _noted(_noted_runs()["row evidence missing"])
+    assert f"crop_runs/run/{ROW_EVIDENCE_ARRAYS[0]}" in log.absent("labels")
+
+
+def test_a_run_made_before_pixel_formats_were_named_notes_what_was_asked_of_it() -> None:
+    _result, log = _noted(_noted_runs()["no declared source"])
+    assert log.arrays() == {}
+    assert log.absent("labels") == ["crop_runs/run/pixel_source_codes", "crop_runs/run/roi_images"]
+    assert [(e["name"], e["present"]) for e in log.attributes("labels") if e["path"] == "crop_runs/run"] == [
+        ("acquisition_encoder_contract", False), ("roi_pixel_provider", False), ("run_manifest", False),
+        ("source_crop_compression", False), ("source_pixels", False),
+        ("training_materialization_provider", False),
+    ]
+
+
+def test_only_an_acquisition_hybrid_run_can_be_named_by_row() -> None:
+    """Every run the helper excludes a row of passes the question that is asked first."""
+
+    for name, run in _noted_runs().items():
+        excluded = crop_run_rows_excluded_for_unnamed_pixels(run, run_id="run")
+        log = sd.SourceReadLog()
+        can = crop_run_can_be_named_by_row(run, reads=log.view(prefix="crop_runs/run"))
+        assert can or not excluded["excluded_row_count"], name
+        assert can is (run.attrs.get(CROP_RUN_PROVIDER_ATTR) == "sampled_acquisition_crop_video_hybrid"), name
+        # One attribute is read and noted, nothing else.
+        assert [(e["path"], e["name"]) for e in log.attributes("labels")] == [
+            ("crop_runs/run", CROP_RUN_PROVIDER_ATTR)], name
+        assert log.arrays() == {} and log.absent("labels") == [], name
+    assert crop_run_can_be_named_by_row(_noted_runs()["named by row"]) is True
+    assert crop_run_can_be_named_by_row(_noted_runs()["no declared source"]) is False

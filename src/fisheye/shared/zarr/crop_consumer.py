@@ -9,7 +9,7 @@ they are never synthesized for strict runs.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 import numpy as np
 
@@ -36,11 +36,16 @@ from fisheye.shared.zarr.crop_pixel_authority import (
     CROP_SOURCE_VIDEO_DECODE_PROFILE,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_bytes
+from fisheye.shared.training_export_source_digest import ReadNotingGroup
 from fisheye.shared.zarr.training_crop_materialization import (
     ROW_EVIDENCE_CONFLICT,
+    SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
     sampled_acquisition_crop_named_rows,
     sampled_acquisition_crop_row_pixel_contract,
 )
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadView
 
 
 CROP_RUN_REFERENCE_SCHEMA_ID = "palette.crop_geometry.run_reference"
@@ -499,6 +504,7 @@ def crop_run_row_pixel_sources(
     crop_group: Any,
     *,
     run_id: str,
+    reads: "SourceReadView | None" = None,
 ) -> dict[str, Any]:
     """Which stored rows of a crop run have a named pixel format, and which do not.
 
@@ -554,8 +560,18 @@ def crop_run_row_pixel_sources(
     Whatever :func:`crop_run_pixel_source` refuses is refused here, and so is
     a run whose row-axis arrays (``roi_images``, ``roi_coordinates_full``,
     ``pixel_source_codes``) differ in length or have no row axis.
+
+    ``reads``, when given, is told everything this reader and the readers it
+    calls ask of the run, as they ask it (paths relative to the run): every
+    attribute asked for by name, present or not; every array looked for and
+    not there; the per-row arrays (``pixel_source_codes`` and the four
+    row-evidence arrays) as stored; and the shape of the arrays of which only
+    the shape is used (``fisheye.shared.training_export_source_digest.ReadNotingGroup``).
+    Nothing is read twice, and the result is the same with or without it.
     """
 
+    if reads is not None:
+        crop_group = ReadNotingGroup(crop_group, reads)
     # Counted first, so a run whose rows cannot be counted is refused by name.
     row_count = _stored_row_count(crop_group, run_id=run_id)
     run_source, by_row = _crop_run_pixel_source_and_rows(crop_group, run_id=run_id)
@@ -619,10 +635,48 @@ CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE = (
 )
 
 
+# The run attribute that says who wrote a training crop run's pixels.  Only a
+# run of the acquisition-hybrid provider is ever named row by row.
+CROP_RUN_PROVIDER_ATTR = "training_materialization_provider"
+
+
+def crop_run_can_be_named_by_row(
+    crop_group: Any,
+    *,
+    reads: "SourceReadView | None" = None,
+) -> bool:
+    """Whether :func:`crop_run_rows_excluded_for_unnamed_pixels` could exclude a row of this run.
+
+    Rows are named one by one only in a training crop run of the
+    acquisition-hybrid provider (:func:`crop_run_row_pixel_sources`); every
+    other run is named as a whole or not at all, and excludes nothing.  This
+    reads the one attribute that says so (``CROP_RUN_PROVIDER_ATTR``) and
+    nothing else.  ``True`` does not mean a row is excluded, only that the
+    run has to be asked.
+
+    For a consumer that records what it reads of its sources (a merged
+    training export): asking this first, it reads and records one attribute
+    of every other crop run instead of everything the row reader consults,
+    and a crop run that later becomes an acquisition-hybrid run shows as a
+    change of that attribute.  It also leaves what the row reader refuses of
+    such a run (per-row arrays of different lengths, an invalid manifest) to
+    the consumers that need the run named: an export that excludes nothing
+    is made as before.  ``reads``, when given, is told the attribute.
+    """
+
+    attrs = crop_group.attrs
+    present = CROP_RUN_PROVIDER_ATTR in attrs
+    provider = attrs.get(CROP_RUN_PROVIDER_ATTR) if present else None
+    if reads is not None:
+        reads.note_attribute("", CROP_RUN_PROVIDER_ATTR, present, provider)
+    return provider == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
+
+
 def crop_run_rows_excluded_for_unnamed_pixels(
     crop_group: Any,
     *,
     run_id: str,
+    reads: "SourceReadView | None" = None,
 ) -> dict[str, Any]:
     """The stored rows of a crop run that label consumers leave out for their pixels.
 
@@ -652,9 +706,13 @@ def crop_run_rows_excluded_for_unnamed_pixels(
     (a run whose rows cannot be counted, a stamped record that disagrees, a
     whole-run declaration on a mixed run) is refused here with the same
     error.
+
+    ``reads``, when given, is told everything the decision reads of the run
+    (see :func:`crop_run_row_pixel_sources`); the result is the same with or
+    without it.
     """
 
-    sources = crop_run_row_pixel_sources(crop_group, run_id=run_id)
+    sources = crop_run_row_pixel_sources(crop_group, run_id=run_id, reads=reads)
     named_rows = np.asarray(sources["named_rows"], dtype=bool)
     if int(sources["named_row_count"]) == 0:
         excluded_rows = np.zeros(int(sources["row_count"]), dtype=bool)
@@ -679,6 +737,8 @@ def crop_run_rows_excluded_for_unnamed_pixels(
 __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
     "CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE",
+    "CROP_RUN_PROVIDER_ATTR",
+    "crop_run_can_be_named_by_row",
     "crop_run_pixel_source",
     "crop_run_row_pixel_sources",
     "crop_run_rows_excluded_for_unnamed_pixels",

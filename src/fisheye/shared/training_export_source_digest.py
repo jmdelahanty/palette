@@ -92,6 +92,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections import abc
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -327,15 +328,19 @@ class SourceReadLog:
             entry[STORE_KEY] = store
         self._attributes[self._part(part)][(key, str(name), store)] = entry
 
-    def view(self, *, prefix: Any = "", store: str | None = None) -> "SourceReadView":
+    def view(self, *, prefix: Any = "", store: str | None = None,
+             parts: Sequence[str] | None = None) -> "SourceReadView":
         """This log seen from a group: paths are taken relative to ``prefix``, in ``store``.
 
         For a helper that notes ``<group.path>/<name>`` when the group was
         opened on its own (its ``path`` is then empty), or that does not know
-        which store the group is in.
+        which store the group is in. ``parts``, when given, are the parts
+        every absence and attribute noted through the view belongs to,
+        whatever part the helper names: for a helper that does not know which
+        parts of the export its reads decide.
         """
 
-        return SourceReadView(self, prefix=prefix, store=store)
+        return SourceReadView(self, prefix=prefix, store=store, parts=parts)
 
     def arrays(self, store: str | None = None) -> dict[str, np.ndarray]:
         """The label arrays noted in one store (the source store by default), by store-relative path."""
@@ -362,10 +367,12 @@ class SourceReadLog:
 class SourceReadView:
     """A :class:`SourceReadLog` seen from one group of one store (:meth:`SourceReadLog.view`)."""
 
-    def __init__(self, log: Any, *, prefix: Any = "", store: str | None = None) -> None:
+    def __init__(self, log: Any, *, prefix: Any = "", store: str | None = None,
+                 parts: Sequence[str] | None = None) -> None:
         self._log = log
         self._prefix = _store_path(prefix)
         self._store = _check_store(store, where="view")
+        self._parts = None if parts is None else tuple(SourceReadLog._part(part) for part in parts)
 
     def _path(self, path: Any) -> str:
         return "/".join(item for item in (self._prefix, _store_path(path)) if item)
@@ -374,10 +381,186 @@ class SourceReadView:
         self._log.note_array(self._path(path), stored, store=self._store)
 
     def note_absent(self, path: Any, *, part: str = "labels") -> None:
-        self._log.note_absent(self._path(path), part=part, store=self._store)
+        for item in self._parts or (part,):
+            self._log.note_absent(self._path(path), part=item, store=self._store)
 
     def note_attribute(self, path: Any, name: str, present: bool, value: Any, *, part: str = "labels") -> None:
-        self._log.note_attribute(self._path(path), name, present, value, part=part, store=self._store)
+        for item in self._parts or (part,):
+            self._log.note_attribute(self._path(path), name, present, value, part=item, store=self._store)
+
+
+class _NotedAttributes(abc.Mapping):
+    """A node's attributes; each one asked for by name is noted, present or not."""
+
+    def __init__(self, attrs: Any, note: Callable[[str, bool, Any], None]) -> None:
+        self._attrs = attrs
+        self._note = note
+
+    def __getitem__(self, name: Any) -> Any:
+        try:
+            value = self._attrs[name]
+        except KeyError:
+            self._note(str(name), False, None)
+            raise
+        self._note(str(name), True, value)
+        return value
+
+    def __iter__(self) -> Any:
+        # Listed, or read all at once: every attribute is noted.
+        names = list(self._attrs)
+        for name in names:
+            self._note(str(name), True, self._attrs[name])
+        return iter(names)
+
+    def __len__(self) -> int:
+        return len(self._attrs)
+
+
+# What a reader may ask of a wrapped node besides its attributes, children and values.
+_NOTED_NODE_METADATA = ("path", "name", "basename")
+_NOTED_ARRAY_METADATA = (*_NOTED_NODE_METADATA, "chunks", "size", "fill_value")
+
+
+def _whole(selection: Any) -> bool:
+    items = selection if isinstance(selection, tuple) else (selection,)
+    return all(item is Ellipsis or (isinstance(item, slice) and item == slice(None)) for item in items)
+
+
+class _NotedArray:
+    """A child array of a :class:`ReadNotingGroup` (see there)."""
+
+    def __init__(self, array: Any, path: str, reads: Any) -> None:
+        self._array = array
+        self._path = path
+        self._reads = reads
+        self._values: np.ndarray | None = None
+        self.shape = tuple(int(extent) for extent in array.shape)
+        self.dtype = np.dtype(array.dtype)
+        self.ndim = len(self.shape)
+        self.attrs = _NotedAttributes(
+            array.attrs, lambda name, present, value: reads.note_attribute(path, name, present, value)
+        )
+        if self.ndim == 1:
+            self._read_whole()
+        else:
+            reads.note_attribute(path, NODE_ROW_COUNT, bool(self.shape), self.shape[0] if self.shape else None)
+            reads.note_attribute(path, NODE_ROW_SHAPE, True, list(self.shape[1:]))
+
+    def _read_whole(self) -> np.ndarray:
+        if self._values is None:
+            self._values = np.asarray(self._array[...])
+            self._reads.note_array(self._path, self._values)
+        return self._values
+
+    def __getitem__(self, selection: Any) -> Any:
+        if self._values is None and not _whole(selection):
+            raise SourceDigestError(
+                f"{self._path}: a read of part of an array with more than one axis cannot be noted"
+            )
+        selected = self._read_whole()[selection]
+        # Never the noted array itself: what the reader does with its read stays its own.
+        return selected.copy() if isinstance(selected, np.ndarray) else selected
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+        values = self._read_whole()
+        return values.copy() if dtype is None else values.astype(dtype)
+
+    def __len__(self) -> int:
+        if not self.shape:
+            raise TypeError(f"{self._path} has no row axis")
+        return self.shape[0]
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _NOTED_ARRAY_METADATA:
+            return getattr(self._array, name)
+        raise AttributeError(
+            f"{name!r} of {self._path} is not available through a read-noting group: "
+            "what it reads could not be noted"
+        )
+
+
+class ReadNotingGroup:
+    """A source group handed to a reader that cannot be told what to note.
+
+    Some readers that decide what is exported take a group and nothing else
+    (the crop pixel readers of ``fisheye.shared.zarr.crop_consumer`` and what
+    they call). Wrapped in this, the group answers as before, and ``reads``
+    (a :class:`SourceReadLog`, or a :class:`SourceReadView` of one; paths are
+    relative to the group) is told what the reader asked of it, as it asks:
+
+    - an attribute asked for by name (``attrs[name]``, ``attrs.get(name)``,
+      ``name in attrs``): ``note_attribute``, present or not. Attributes
+      listed or read all at once are each noted;
+    - a child looked for and not there (``in``, ``get``, ``[]``):
+      ``note_absent``;
+    - a child array with one axis that is there: it is read whole at that
+      moment, once, and noted (``note_array``), and the reader's own reads of
+      it are served from that read. Its dtype, length and values are then in
+      the digest even when the reader only looks at its dtype or shape (a
+      reader that finds either wrong does not read the values);
+    - a child array with more axes that is there: its shape (``@row_count``,
+      ``@row_shape``), and the array itself when the reader reads it whole.
+      A read of part of one is refused: it could not be recorded;
+    - a child group that is there: its ``@members``; it is handed out wrapped
+      in the same way.
+
+    Only what a reader can ask without reading behind the record is
+    available: ``attrs``, ``in``, ``get``, ``[]``, a node's ``path``,
+    ``name`` and ``basename``, and an array's shape, dtype, chunks and
+    values. Anything else (listing the children, another read method) raises
+    ``AttributeError``.
+    """
+
+    def __init__(self, group: Any, reads: Any, *, prefix: str = "") -> None:
+        self._group = group
+        self._reads = reads
+        self._prefix = _store_path(prefix)
+        self._children: dict[str, Any] = {}
+        self.attrs = _NotedAttributes(
+            group.attrs,
+            lambda name, present, value: reads.note_attribute(self._prefix, name, present, value),
+        )
+
+    def _child_path(self, name: Any) -> str:
+        return "/".join(item for item in (self._prefix, _store_path(name)) if item)
+
+    def _child(self, name: Any) -> Any | None:
+        key = _store_path(name)
+        if key in self._children:
+            return self._children[key]
+        path = self._child_path(key)
+        try:
+            node = self._group[key]
+        except KeyError:
+            self._reads.note_absent(path)
+            return None
+        if _is_array(node):
+            child: Any = _NotedArray(node, path, self._reads)
+        else:
+            self._reads.note_attribute(path, NODE_MEMBERS, True, sorted(str(item) for item in node.group_keys()))
+            child = ReadNotingGroup(node, self._reads, prefix=path)
+        self._children[key] = child
+        return child
+
+    def __contains__(self, name: Any) -> bool:
+        return self._child(name) is not None
+
+    def __getitem__(self, name: Any) -> Any:
+        child = self._child(name)
+        if child is None:
+            raise KeyError(name)
+        return child
+
+    def get(self, name: Any, default: Any = None) -> Any:
+        child = self._child(name)
+        return default if child is None else child
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _NOTED_NODE_METADATA:
+            return getattr(self._group, name)
+        raise AttributeError(
+            f"{name!r} is not available through a read-noting group: what it reads could not be noted"
+        )
 
 
 class SourceRowsHasher:
@@ -1112,6 +1295,7 @@ __all__ = [
     "ARRAYS_REREAD_KEY",
     "COMPONENT_REVIEW_STATES_KEY",
     "PARTS",
+    "ReadNotingGroup",
     "READ_MASK_STORE_DENSE",
     "READ_STORED",
     "READ_STRINGS",

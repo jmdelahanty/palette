@@ -1342,3 +1342,150 @@ def test_a_record_with_only_an_absent_path_in_the_annotation_store_needs_its_pat
     labels, images = _hashers()
     record = _record(labels=labels, images=images, reads=log, annotation_store_path="/data/annotations.zarr")
     sd.build_source_run_digests([record], export_tool="tests.exporter")
+
+
+# --- a group handed to a reader that cannot be told what to note ------------------------
+
+
+def _noted_store(tmp_path: Path) -> zarr.Group:
+    root = _open(tmp_path / "noted.zarr", "w")
+    run = root.create_group("crop_runs").create_group("crop_a")
+    run.attrs.update({"provider": "writer_a", "contract": {"name": "gray"}})
+    run.create_array("codes", data=np.array([0, 1, 0], dtype=np.uint8))
+    run.create_array("images", data=np.arange(24, dtype=np.uint8).reshape(3, 2, 4))
+    run.create_group("parts").create_group("left").attrs["kind"] = "eye"
+    return _open(tmp_path / "noted.zarr")["crop_runs/crop_a"]
+
+
+def _noting(tmp_path: Path, **view):
+    log = sd.SourceReadLog()
+    return sd.ReadNotingGroup(_noted_store(tmp_path), log.view(prefix="crop_runs/crop_a", **view)), log
+
+
+def _noted_attributes(log: sd.SourceReadLog, part: str = "labels") -> list[tuple]:
+    return [(e["path"], e["name"], e["present"], e["value"]) for e in log.attributes(part)]
+
+
+def test_a_read_noting_group_notes_each_attribute_asked_for_by_name(tmp_path: Path) -> None:
+    group, log = _noting(tmp_path)
+    assert group.attrs.get("provider") == "writer_a"
+    assert group.attrs.get("absent_one") is None and group.attrs.get("absent_two", 7) == 7
+    assert "contract" in group.attrs and "absent_three" not in group.attrs
+    with pytest.raises(KeyError):
+        group.attrs["absent_four"]
+    assert _noted_attributes(log) == [
+        ("crop_runs/crop_a", "absent_four", False, None),
+        ("crop_runs/crop_a", "absent_one", False, None),
+        ("crop_runs/crop_a", "absent_three", False, None),
+        ("crop_runs/crop_a", "absent_two", False, None),
+        ("crop_runs/crop_a", "contract", True, {"name": "gray"}),
+        ("crop_runs/crop_a", "provider", True, "writer_a"),
+    ]
+    # Nothing was read but attributes; the images part was not told (no parts were given).
+    assert log.arrays() == {} and log.absent("labels") == [] and log.attributes("images") == []
+
+
+def test_attributes_read_all_at_once_are_each_noted(tmp_path: Path) -> None:
+    group, log = _noting(tmp_path)
+    assert dict(group.attrs) == {"provider": "writer_a", "contract": {"name": "gray"}}
+    assert [entry[1] for entry in _noted_attributes(log)] == ["contract", "provider"]
+
+
+def test_a_child_looked_for_and_not_there_is_noted_absent_in_every_part_of_the_view(tmp_path: Path) -> None:
+    group, log = _noting(tmp_path, parts=("labels", "images"))
+    assert "not_there" not in group and group.get("nor_this") is None
+    with pytest.raises(KeyError):
+        group["nor_that"]
+    expected = [f"crop_runs/crop_a/{name}" for name in ("nor_that", "nor_this", "not_there")]
+    assert log.absent("labels") == expected and log.absent("images") == expected
+    group.attrs.get("provider")
+    assert _noted_attributes(log, "labels") == _noted_attributes(log, "images") != []
+
+
+def test_a_one_axis_array_is_read_once_and_noted_even_when_only_its_dtype_is_looked_at(
+    tmp_path: Path, monkeypatch
+) -> None:
+    group, log = _noting(tmp_path)
+    reads: list[str] = []
+    getitem = zarr.Array.__getitem__
+    monkeypatch.setattr(zarr.Array, "__getitem__",
+                        lambda self, selection: (reads.append(self.path), getitem(self, selection))[1])
+    assert "codes" in group
+    codes = group["codes"]
+    assert (codes.dtype, codes.shape, codes.ndim, len(codes)) == (np.dtype(np.uint8), (3,), 1, 3)
+    # Noted as stored, before the reader has read a value.
+    assert list(log.arrays()) == ["crop_runs/crop_a/codes"]
+    first, second = codes[:], np.asarray(group["codes"])
+    np.testing.assert_array_equal(first, [0, 1, 0])
+    np.testing.assert_array_equal(second, [0, 1, 0])
+    assert reads == ["crop_runs/crop_a/codes"]  # one read of the store, however often the reader asks
+    # What the reader does to its read does not reach the noted array.
+    first[:] = 9
+    np.testing.assert_array_equal(log.arrays()["crop_runs/crop_a/codes"], [0, 1, 0])
+    assert log.attributes("labels") == []
+
+
+def test_an_array_with_more_axes_is_noted_by_its_shape_and_only_read_when_read_whole(tmp_path: Path) -> None:
+    group, log = _noting(tmp_path)
+    images = group["images"]
+    assert images.shape == (3, 2, 4)
+    assert log.arrays() == {}
+    assert _noted_attributes(log) == [
+        ("crop_runs/crop_a/images", "@row_count", True, 3),
+        ("crop_runs/crop_a/images", "@row_shape", True, [2, 4]),
+    ]
+    with pytest.raises(sd.SourceDigestError, match="part of an array"):
+        images[0]
+    np.testing.assert_array_equal(images[...], np.arange(24, dtype=np.uint8).reshape(3, 2, 4))
+    assert list(log.arrays()) == ["crop_runs/crop_a/images"]
+
+
+def test_a_child_group_is_noted_by_its_members_and_wrapped(tmp_path: Path) -> None:
+    group, log = _noting(tmp_path)
+    assert group["parts"]["left"].attrs["kind"] == "eye"
+    assert "right" not in group["parts"]
+    assert _noted_attributes(log) == [
+        ("crop_runs/crop_a/parts", "@members", True, ["left"]),
+        ("crop_runs/crop_a/parts/left", "@members", True, []),
+        ("crop_runs/crop_a/parts/left", "kind", True, "eye"),
+    ]
+    assert log.absent("labels") == ["crop_runs/crop_a/parts/right"]
+
+
+def test_a_read_noting_group_offers_nothing_that_reads_behind_the_record(tmp_path: Path) -> None:
+    group, _log = _noting(tmp_path)
+    assert group.path == "crop_runs/crop_a" and group.basename == "crop_a"
+    for name in ("keys", "group_keys", "array_keys", "members", "store"):
+        with pytest.raises(AttributeError, match="read-noting group"):
+            getattr(group, name)
+    with pytest.raises(AttributeError, match="read-noting group"):
+        group["images"].get_orthogonal_selection
+    assert group["images"].chunks is not None
+
+
+def test_what_a_read_noting_group_noted_is_what_the_check_compares(tmp_path: Path) -> None:
+    """The notes are a valid part, unchanged against the store, and each kind of change shows."""
+
+    group, log = _noting(tmp_path)
+    group.attrs.get("provider"), group.attrs.get("stamped_later")
+    _ = "evidence" in group, group["codes"][:], group["images"].shape
+    labels = sd.SourceRowsHasher("labels")
+    for path, values in sorted(log.arrays().items()):
+        labels.add(path, values, rows="all")
+    part = {**labels.result(), "selected_rows": None, "absent": log.absent("labels"),
+            "attributes": log.attributes("labels")}
+    store = tmp_path / "noted.zarr"
+    assert sd.recompute_source_part(_open(store), part, part="labels")["unchanged"] is True
+
+    def differences(edit) -> list[str]:
+        edit(_open(store, "r+")["crop_runs/crop_a"])
+        return sd.recompute_source_part(_open(store), part, part="labels")["differences"]
+
+    assert any("digest taken at export" in line for line in differences(
+        lambda run: run["codes"].__setitem__(1, 0)))
+    assert any("stamped_later" in line for line in differences(
+        lambda run: run.attrs.__setitem__("stamped_later", True)))
+    assert any("evidence is now present" in line for line in differences(
+        lambda run: run.create_array("evidence", data=np.zeros(3, dtype=np.uint8))))
+    assert any("@row_count" in line for line in differences(
+        lambda run: run["images"].resize((2, 2, 4))))
