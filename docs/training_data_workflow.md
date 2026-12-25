@@ -341,9 +341,16 @@ seals only a recording like this; each refusal names what is missing:
     `analysis/acquisition_camera_frames/<camera>@acquisition_frame_count_proof`
     with its `_sha256` (`fisheye.shared.acquisition_frame_count_proof`): the
     container's frame count equals the row count of the recording's frame
-    table, whose frame ids are contiguous from 0. The record is bound to the
-    frame domain record, to the video's locator and fingerprint and to the
-    frame table by SHA-256; the sealing command re-hashes the frame table.
+    table (data rows; the header is not a row), whose frame ids are contiguous
+    from 0. The container count is read by a named method from a closed set
+    (today `ffprobe_stream_nb_frames`). The record is bound to the frame
+    domain record, to the video's locator and fingerprint, to the video file's
+    own SHA-256 (required: the fingerprint does not survive a move of the
+    file, the checksum does) and to the frame table by SHA-256. The sealing
+    command re-hashes the frame table; it does not hash the video. The intake
+    that admits the recording is the one writer of this record
+    (maintainer, 2026-12-25, on whether such a declared count is enough to
+    seal without a full decode: "Yes").
 
 The declared proof is not a decoded count. It says the container and the frame
 table agree; it does not show that the decoder returns that many frames. The

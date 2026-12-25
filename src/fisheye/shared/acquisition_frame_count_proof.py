@@ -18,7 +18,11 @@ in one digest-stamped record beside the frame domain record:
 
 One method is known, ``container_frame_count_equals_contiguous_frame_table_rows_v1``:
 the video container's own frame count equals the row count of the recording's
-frame table, whose frame ids are contiguous from 0.
+frame table, whose frame ids are contiguous from 0. ``frame_table.row_count``
+counts data rows; the header is not a row. The container count is read by a
+named method from a closed set (``CONTAINER_FRAME_COUNT_METHODS``); today
+``ffprobe_stream_nb_frames``, the video stream's ``nb_frames`` as ffprobe
+reports it.
 
 What this is not: a decoded count. It says two independent descriptions of
 the video agree. It does not show that a decoder returns exactly that many
@@ -26,9 +30,16 @@ frames; only a full decode does. A consumer that needs a decoded count must
 keep requiring the detection run's proof.
 
 The record is bound to the frame domain record, to the video's locator and
-fingerprint and to the frame table by SHA-256, so it stops verifying when any
-of them is replaced. The reader re-hashes the frame table. It does not parse
-it: the row count and contiguity are the intake's declaration.
+fingerprint, to the video file's own SHA-256 and to the frame table by SHA-256,
+so it stops verifying when any of them is replaced. The video's SHA-256 is
+required: the fingerprint is not stable when the file is moved, and an intake
+moves the video into the store, so the checksum is the binding that survives.
+The reader re-hashes the frame table. It does not parse it: the row count and
+contiguity are the intake's declaration. It does not hash the video either; it
+requires the checksum to be recorded and well formed.
+
+One writer: the intake that admits the recording builds and stamps this record
+(``acquisition_frame_count_proof_record``). Nothing else outside tests should.
 """
 
 from __future__ import annotations
@@ -53,6 +64,10 @@ PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS = (
 SUPPORTED_DECLARED_FRAME_COUNT_PROOFS = frozenset(
     {PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS}
 )
+# How the container's frame count was read. A closed set: a new way of
+# counting is a new entry here, decided with the intake that writes the record.
+CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES = "ffprobe_stream_nb_frames"
+CONTAINER_FRAME_COUNT_METHODS = frozenset({CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES})
 
 _REQUIRED = frozenset(
     {
@@ -64,14 +79,14 @@ _REQUIRED = frozenset(
         "acquisition_camera_frame",
         "source_video_locator",
         "source_video_fingerprint",
+        "source_video_sha256",
         "container_frame_count",
         "frame_table",
     }
 )
-# ``source_video_sha256``: the video file's own SHA-256, when the intake
-# computed one. ``method_details``: whatever else the intake records about
-# how it counted (tool, version, command); not interpreted here.
-_OPTIONAL = frozenset({"source_video_sha256", "method_details"})
+# ``method_details``: whatever else the intake records about how it counted
+# (tool, version, command); not interpreted here.
+_OPTIONAL = frozenset({"method_details"})
 _FRAME_TABLE_FIELDS = frozenset(
     {"locator", "sha256", "row_count", "first_frame_id", "frame_ids_contiguous"}
 )
@@ -90,10 +105,10 @@ def acquisition_frame_count_proof_record(
     frame_record_sha256: str,
     source_video_locator: Mapping[str, Any],
     source_video_fingerprint: Mapping[str, Any],
+    source_video_sha256: str,
     container_frame_count_method: str,
     frame_table_relative_path: str,
     frame_table_sha256: str,
-    source_video_sha256: str | None = None,
     method_details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The record an intake stamps once it has compared the two counts itself.
@@ -116,6 +131,7 @@ def acquisition_frame_count_proof_record(
         },
         "source_video_locator": dict(source_video_locator),
         "source_video_fingerprint": dict(source_video_fingerprint),
+        "source_video_sha256": str(source_video_sha256),
         "container_frame_count": {
             "value": total,
             "method": str(container_frame_count_method),
@@ -131,8 +147,6 @@ def acquisition_frame_count_proof_record(
             "frame_ids_contiguous": True,
         },
     }
-    if source_video_sha256 is not None:
-        record["source_video_sha256"] = str(source_video_sha256)
     if method_details is not None:
         record["method_details"] = dict(method_details)
     return record
@@ -222,11 +236,15 @@ def require_declared_frame_count_proof(
         or set(container) != _CONTAINER_FIELDS
         or not _whole(container["value"])
         or not isinstance(container["method"], str)
-        or not container["method"].strip()
     ):
         raise AcquisitionFrameCountProofError(
             f"{where}.container_frame_count must hold a whole-number value and "
             "the method that read it."
+        )
+    if container["method"] not in CONTAINER_FRAME_COUNT_METHODS:
+        raise AcquisitionFrameCountProofError(
+            f"{where}.container_frame_count.method {container['method']!r} is not a "
+            f"known method ({sorted(CONTAINER_FRAME_COUNT_METHODS)})."
         )
     if container["value"] != int(total_frames):
         raise AcquisitionFrameCountProofError(
@@ -277,10 +295,8 @@ def require_declared_frame_count_proof(
             f"{where}: the frame table {relative} has sha256 {actual}, "
             f"not the declared {declared}."
         )
-    video_sha256 = record.get("source_video_sha256")
-    if video_sha256 is not None and (
-        not isinstance(video_sha256, str) or not _SHA256.fullmatch(video_sha256)
-    ):
+    video_sha256 = record["source_video_sha256"]
+    if not isinstance(video_sha256, str) or not _SHA256.fullmatch(video_sha256):
         raise AcquisitionFrameCountProofError(
             f"{where}.source_video_sha256 is not 64 lowercase hex characters."
         )
@@ -295,6 +311,8 @@ __all__ = [
     "ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_ID",
     "ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_VERSION",
     "AcquisitionFrameCountProofError",
+    "CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES",
+    "CONTAINER_FRAME_COUNT_METHODS",
     "PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS",
     "SUPPORTED_DECLARED_FRAME_COUNT_PROOFS",
     "acquisition_frame_count_proof_record",

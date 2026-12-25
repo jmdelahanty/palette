@@ -634,6 +634,10 @@ def _remove_the_frame_table(analysis: Path) -> None:
      "source_video_fingerprint is"),
     (lambda analysis: _restamp_proof(analysis, source_video_sha256="not-a-digest"),
      "source_video_sha256 is not 64 lowercase hex"),
+    (lambda analysis: _restamp_proof(analysis, source_video_sha256=None),
+     r"missing \['source_video_sha256'\]"),
+    (lambda analysis: _restamp_proof(analysis, container_frame_count={"method": "counted_by_eye"}),
+     "container_frame_count.method 'counted_by_eye' is not a known method"),
     (lambda analysis: _restamp_proof(analysis, counted_by="hand"), r"unknown \['counted_by'\]"),
     (lambda analysis: _restamp_proof(analysis, frame_table=None), r"missing \['frame_table'\]"),
     (_change_the_frame_table, "not the declared"),
@@ -655,9 +659,9 @@ def test_a_frame_count_with_nothing_behind_it_is_refused(tmp_path: Path) -> None
     assert not (tmp_path / "campaign").exists()
 
 
-def test_the_optional_fields_of_the_declared_proof_may_be_left_out(tmp_path: Path) -> None:
+def test_the_optional_field_of_the_declared_proof_may_be_left_out(tmp_path: Path) -> None:
     analysis = _recording(tmp_path)
-    _restamp_proof(analysis, source_video_sha256=None, method_details=None)
+    _restamp_proof(analysis, method_details=None)
     assert _seal(analysis, tmp_path)["frame_count_proof"] == PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS
 
 
@@ -685,6 +689,7 @@ def test_a_recording_with_detection_runs_is_held_to_the_full_decode_proof(tmp_pa
         frame_record_sha256=node.attrs["acquisition_camera_frame_sha256"],
         source_video_locator=metadata["locator"],
         source_video_fingerprint=metadata["file_fingerprint"],
+        source_video_sha256=hashlib.sha256(b"full-frame video").hexdigest(),
         container_frame_count_method="ffprobe_stream_nb_frames",
         frame_table_relative_path=FRAME_TABLE,
         frame_table_sha256=hashlib.sha256(table).hexdigest(),
