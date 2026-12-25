@@ -55,15 +55,29 @@ named row excludes nothing, and then every result here is exactly what it was
 before this rule. ``refined_run_row_validity_terms`` stays the written terms
 without the exclusion; ``rows_excluded_for_unnamed_crop_pixels`` and
 ``training_row_validity_detail`` show the exclusion.
+
+``training_row_validity``, ``marked_absent_matrix`` and
+``refuse_marked_nonempty_masks`` take ``reads`` (a
+``fisheye.shared.training_export_source_digest.SourceReadLog.view`` of the
+run): the merged export's record of what it read. It is told, as each is
+read, the arrays read (``seed_valid``, ``edit_applied``, ``marked_absent``),
+the paths looked for and not found, and the attributes that decided the
+result. Nothing is read twice for it and no result changes.
+``rows_excluded_for_unnamed_crop_pixels`` and ``training_row_validity_detail``
+take it too and note what the exclusion reads: the run's ``source_crop_run``
+and ``source_crop_row_ids``, and what the crop helper reads of the crop run.
 """
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadView
 
 SEED_VALID_ARRAY = "seed_valid"
 # On the seed run (subject_mask_runs/<run>).
@@ -110,7 +124,20 @@ class MarkedAbsentError(SeedValidityError):
     """An absent mark is refused, or a stored mark contradicts its mask or its contract."""
 
 
-def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label: str) -> np.ndarray:
+def _note_attrs(reads: Optional["SourceReadView"], path: str, attrs: Any, names: Sequence[str]) -> None:
+    """Tell ``reads`` whether each of ``names`` is in ``attrs`` (already in memory), and its value."""
+
+    if reads is None:
+        return
+    for name in names:
+        present = name in attrs
+        reads.note_attribute(path, name, present, attrs.get(name) if present else None)
+
+
+def _bool_matrix(
+    group: Any, name: str, *, rows: int | None, columns: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+) -> np.ndarray:
     if name not in group:
         raise SeedValidityError(f"{label}/{name} is missing")
     array = group[name]
@@ -120,7 +147,10 @@ def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label
         )
     if rows is not None and int(array.shape[0]) != int(rows):
         raise SeedValidityError(f"{label}/{name} has {array.shape[0]} rows, not {rows}")
-    return np.asarray(array[:], dtype=bool)
+    stored = np.asarray(array[:])
+    if reads is not None:
+        reads.note_array(name, stored)
+    return np.asarray(stored, dtype=bool)
 
 
 def _array_sha256(array: np.ndarray) -> str:
@@ -141,14 +171,23 @@ def is_seed_run(group: Any) -> bool:
     )
 
 
-def seed_run_validity(group: Any, mask_labels: Sequence[str], *, label: str) -> np.ndarray | None:
+def seed_run_validity(
+    group: Any, mask_labels: Sequence[str], *, label: str, reads: Optional["SourceReadView"] = None
+) -> np.ndarray | None:
     """A seed run's ``seed_valid`` ``(N, C)``, or ``None`` for a run that is not a seed."""
 
+    if reads is not None:
+        # What is_seed_run decides on: three attributes, and whether seed_valid is there.
+        _note_attrs(reads, "", group.attrs, ("run_semantics", "method", SEED_VALIDITY_CONTRACT_ATTR))
+        if SEED_VALID_ARRAY not in group:
+            reads.note_absent(SEED_VALID_ARRAY)
     if not is_seed_run(group):
         return None
     if not isinstance(group.attrs.get(SEED_VALIDITY_CONTRACT_ATTR), Mapping):
         raise SeedValidityError(f"{label} is a seed run without {SEED_VALIDITY_CONTRACT_ATTR}")
-    return _bool_matrix(group, SEED_VALID_ARRAY, rows=None, columns=len(mask_labels), label=label)
+    return _bool_matrix(
+        group, SEED_VALID_ARRAY, rows=None, columns=len(mask_labels), label=label, reads=reads
+    )
 
 
 def editable_run_seed_validity(
@@ -243,7 +282,10 @@ def _provenance_names_a_seed(payload: Any, *, depth: int = 0) -> bool:
     return _provenance_names_a_seed(payload.get("upstream_component_provenance"), depth=depth + 1)
 
 
-def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str]:
+def _seed_derived_components(
+    group: Any, mask_labels: Sequence[str], reads: Optional["SourceReadView"] = None
+) -> list[str]:
+    _note_attrs(reads, "", group.attrs, ("source_subject_mask_method",))
     if str(group.attrs.get("source_subject_mask_method") or "").startswith(SEED_METHOD_PREFIX):
         return [str(name) for name in mask_labels]
     components = group.get("components")
@@ -253,7 +295,15 @@ def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str
             provenance = components[str(name)]["provenance"] if components is not None else None
         except KeyError:
             provenance = None
-        if provenance is not None and _provenance_names_a_seed(dict(provenance.attrs)):
+        attrs = dict(provenance.attrs) if provenance is not None else None
+        if reads is not None:
+            if attrs is None:
+                reads.note_absent(f"components/{name}/provenance")
+            else:
+                # What _provenance_names_a_seed reads of a component's provenance.
+                _note_attrs(reads, f"components/{name}/provenance", attrs,
+                            ("source_method", "upstream_component_provenance"))
+        if attrs is not None and _provenance_names_a_seed(attrs):
             derived.append(str(name))
     return derived
 
@@ -383,16 +433,20 @@ class RowValidityTerms:
 
 
 def _editable_run_validity_terms(
-    group: Any, *, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> RowValidityTerms:
-    """The terms of a run that carries a checked ``seed_validity`` record (the caller checked it)."""
+    """The terms of a run that carries a checked ``seed_validity`` record (the caller checked it).
+
+    ``reads``, when given, is told the three arrays as read, or that ``marked_absent`` is absent.
+    """
 
     attr = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
-    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label, reads=reads)
     if attr.get("seed_valid_sha256") != _array_sha256(valid):
         raise SeedValidityError(f"{label}/{SEED_VALID_ARRAY} changed after the editable run was made")
-    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label)
-    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label)
+    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label, reads=reads)
+    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     if marked is None:
         # No array: exactly the rule and the result before the mark existed.
         return RowValidityTerms(valid, edited, np.zeros_like(valid), valid | edited)
@@ -417,19 +471,22 @@ def _validity_without_marks(
 
 
 def _written_row_validity(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> Optional[np.ndarray]:
     """What was written per row and component (``seed_valid | edit_applied | marked_absent``).
 
     ``None`` when the run restricts no row. This is the whole of
     ``training_row_validity`` as it was before rows without named crop pixels
     were excluded; nothing in it reads the crop run.
+
+    ``reads``, when given, is told what was read to decide it (see the module).
     """
 
     if stage_group == "subject_mask_runs":
-        valid = seed_run_validity(group, mask_labels, label=label)
+        valid = seed_run_validity(group, mask_labels, label=label, reads=reads)
         if valid is None:
-            derived = _seed_derived_components(group, mask_labels)
+            derived = _seed_derived_components(group, mask_labels, reads)
             if derived:
                 raise SeedValidityError(
                     f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
@@ -442,8 +499,12 @@ def _written_row_validity(
     if stage_group != "refined_subject_masks_runs":
         return None
     attr = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
-    if attr is None and SEED_VALID_ARRAY not in group:
-        derived = _seed_derived_components(group, mask_labels)
+    _note_attrs(reads, "", group.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+    no_seed_array = (attr is None or reads is not None) and SEED_VALID_ARRAY not in group
+    if reads is not None and no_seed_array:
+        reads.note_absent(SEED_VALID_ARRAY)
+    if attr is None and no_seed_array:
+        derived = _seed_derived_components(group, mask_labels, reads)
         if derived:
             raise SeedValidityError(
                 f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
@@ -454,7 +515,7 @@ def _written_row_validity(
         raise SeedValidityError(f"{label} has {SEED_VALID_ARRAY} without a valid {EDITABLE_SEED_VALIDITY_ATTR} record")
     if list(attr.get("components") or []) != [str(name) for name in mask_labels]:
         raise SeedValidityError(f"{label} seed validity components differ from its mask_labels")
-    terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label)
+    terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     return terms.valid
 
 
@@ -522,20 +583,26 @@ def _nothing_excluded(rows: int, *, crop_run: Optional[str] = None, reason: Opti
     )
 
 
-def _made_from_a_seed_named_by_row(group: Any, mask_labels: Sequence[str]) -> bool:
+def _made_from_a_seed_named_by_row(
+    group: Any, mask_labels: Sequence[str], reads: Optional["SourceReadView"] = None
+) -> bool:
     """Whether the run is a ``SEED_METHOD_NAMED_BY_ROW`` seed, or was made from one.
 
     Reads the run's ``method`` (a seed run), its ``seed_validity`` record's
     ``source_method`` and its ``source_subject_mask_method`` (an editable run
     of a seed), and the component provenance chain (an assembled run).
+    ``reads``, when given, is told each as far as the reading goes.
     """
 
     attrs = group.attrs
+    _note_attrs(reads, "", attrs, ("method",))
     if str(attrs.get("method") or "") == SEED_METHOD_NAMED_BY_ROW:
         return True
     record = attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
+    _note_attrs(reads, "", attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
     if isinstance(record, Mapping) and str(record.get("source_method") or "") == SEED_METHOD_NAMED_BY_ROW:
         return True
+    _note_attrs(reads, "", attrs, ("source_subject_mask_method",))
     if str(attrs.get("source_subject_mask_method") or "") == SEED_METHOD_NAMED_BY_ROW:
         return True
     components = group.get("components") if hasattr(group, "get") else None
@@ -544,6 +611,12 @@ def _made_from_a_seed_named_by_row(group: Any, mask_labels: Sequence[str]) -> bo
             payload: Any = dict(components[str(name)]["provenance"].attrs) if components is not None else None
         except (KeyError, TypeError):
             payload = None
+        if reads is not None:
+            if payload is None:
+                reads.note_absent(f"components/{name}/provenance")
+            else:
+                _note_attrs(reads, f"components/{name}/provenance", payload,
+                            ("source_method", "upstream_component_provenance"))
         for _depth in range(17):
             if not isinstance(payload, Mapping):
                 break
@@ -553,17 +626,23 @@ def _made_from_a_seed_named_by_row(group: Any, mask_labels: Sequence[str]) -> bo
     return False
 
 
-def _crop_run_group_of(group: Any, *, stage_group: str) -> tuple[Any, Optional[str], Optional[str]]:
+def _crop_run_group_of(
+    group: Any, *, stage_group: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> tuple[Any, Optional[str], Optional[str]]:
     """``(crop group, crop run name, None)`` for a mask run's group, or ``(None, name, why not)``.
 
     The run group must be ``<stage_group>/<run>`` of a Zarr store: the store
     root is the group's own store at the empty path, opened read-only with
     unconsolidated metadata (the reopening leaves the caller's store object
     as it was), and the crop run is ``crop_runs/<source_crop_run>`` under it.
-    Reads only.
+    Reads only. ``reads`` (the run) is told ``source_crop_run``; ``store_reads``
+    (the store root) a ``crop_runs`` or ``crop_runs/<name>`` that is not there.
     """
 
     name = group.attrs.get(SOURCE_CROP_RUN_ATTR)
+    _note_attrs(reads, "", group.attrs, (SOURCE_CROP_RUN_ATTR,))
     if not isinstance(name, str) or not name.strip():
         return None, None, f"it has no {SOURCE_CROP_RUN_ATTR} attribute"
     name = name.strip()
@@ -585,6 +664,8 @@ def _crop_run_group_of(group: Any, *, stage_group: str) -> tuple[Any, Optional[s
         return None, name, "its store has no root group"
     crop_parent = root.get("crop_runs")
     if not isinstance(crop_parent, zarr.Group) or name not in crop_parent:
+        if store_reads is not None:
+            store_reads.note_absent(f"crop_runs/{name}")
         return None, name, f"crop_runs/{name} is absent from its store"
     crop_group = crop_parent[name]
     if not isinstance(crop_group, zarr.Group):
@@ -592,17 +673,142 @@ def _crop_run_group_of(group: Any, *, stage_group: str) -> tuple[Any, Optional[s
     return crop_group, name, None
 
 
-def _mask_rows_excluded(group: Any, crop_excluded: np.ndarray, *, rows: int) -> Optional[np.ndarray]:
+class _NotedAttrs:
+    """A node's attributes, telling ``reads`` each one asked for by name (see ``_noted_crop_group``)."""
+
+    def __init__(self, attrs: Any, path: str, reads: Any) -> None:
+        self._attrs, self._path, self._reads = attrs, path, reads
+
+    def _note(self, name: Any) -> bool:
+        present = name in self._attrs
+        self._reads.note_attribute(self._path, str(name), present, self._attrs.get(name) if present else None)
+        return present
+
+    def __contains__(self, name: Any) -> bool:
+        return self._note(name)
+
+    def __getitem__(self, name: Any) -> Any:
+        self._note(name)
+        return self._attrs[name]
+
+    def get(self, name: Any, default: Any = None) -> Any:
+        return self._attrs.get(name, default) if self._note(name) else default
+
+    def __getattr__(self, name: str) -> Any:  # anything else is the attributes' own
+        return getattr(self._attrs, name)
+
+    def __iter__(self) -> Any:
+        return iter(self._attrs)
+
+    def __len__(self) -> int:
+        return len(self._attrs)
+
+
+class _NotedArray:
+    """An array, telling ``reads`` its values when they are read whole (see ``_noted_crop_group``)."""
+
+    def __init__(self, array: Any, path: str, reads: Any) -> None:
+        self._array, self._path, self._reads = array, path, reads
+
+    @property
+    def attrs(self) -> Any:
+        return _NotedAttrs(self._array.attrs, self._path, self._reads)
+
+    def __getitem__(self, selection: Any) -> Any:
+        values = self._array[selection]
+        if (
+            selection is Ellipsis or selection == slice(None) or selection == ()
+            if not isinstance(selection, (np.ndarray, list)) else False
+        ):
+            self._reads.note_array(self._path, values)
+        return values
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+        values = np.asarray(self._array[:])
+        self._reads.note_array(self._path, values)
+        return values if dtype is None else values.astype(dtype)
+
+    def __len__(self) -> int:
+        return len(self._array)
+
+    def __getattr__(self, name: str) -> Any:  # shape, dtype, ndim, ...
+        return getattr(self._array, name)
+
+
+class _NotedGroup:
+    """A group, telling ``reads`` what a reader given it asks of it (see ``_noted_crop_group``)."""
+
+    def __init__(self, group: Any, path: str, reads: Any) -> None:
+        self._group, self._path, self._reads = group, path, reads
+
+    def _child(self, name: Any, node: Any) -> Any:
+        path = f"{self._path}/{str(name).strip('/')}"
+        if hasattr(node, "shape") and hasattr(node, "dtype"):
+            return _NotedArray(node, path, self._reads)
+        return _NotedGroup(node, path, self._reads) if hasattr(node, "attrs") else node
+
+    @property
+    def attrs(self) -> Any:
+        return _NotedAttrs(self._group.attrs, self._path, self._reads)
+
+    def __contains__(self, name: Any) -> bool:
+        found = name in self._group
+        if not found:
+            self._reads.note_absent(f"{self._path}/{str(name).strip('/')}")
+        return found
+
+    def __getitem__(self, name: Any) -> Any:
+        try:
+            node = self._group[name]
+        except KeyError:
+            self._reads.note_absent(f"{self._path}/{str(name).strip('/')}")
+            raise
+        return self._child(name, node)
+
+    def get(self, name: Any, default: Any = None) -> Any:
+        node = self._group.get(name)
+        if node is None:
+            self._reads.note_absent(f"{self._path}/{str(name).strip('/')}")
+            return default
+        return self._child(name, node)
+
+    def __getattr__(self, name: str) -> Any:  # path, name, store_path, ...
+        return getattr(self._group, name)
+
+
+def _noted_crop_group(crop_group: Any, path: str, store_reads: Optional["SourceReadView"]) -> Any:
+    """``crop_group`` itself, or with ``store_reads`` a stand-in that notes what is asked of it.
+
+    For the crop helper, which takes no read log yet: an attribute asked for
+    by name is noted with its value, a member looked for and not there is
+    noted absent, and an array read whole is noted as read, each under
+    ``path`` at the moment the helper asks. Nothing is read twice and the
+    helper gets the same values. Shapes and dtypes are not noted. Without
+    ``store_reads`` the helper is handed the group itself.
+    """
+
+    return crop_group if store_reads is None else _NotedGroup(crop_group, path, store_reads)
+
+
+def _mask_rows_excluded(
+    group: Any, crop_excluded: np.ndarray, *, rows: int, reads: Optional["SourceReadView"] = None
+) -> Optional[np.ndarray]:
     """The crop run's excluded rows in the mask run's row order; ``None`` when the rows cannot be matched.
 
     Through the run's ``source_crop_row_ids`` (one crop row per mask row) when
     it holds them for every row and they are rows of the crop run; otherwise
-    row for row when the two runs have the same number of rows.
+    row for row when the two runs have the same number of rows. ``reads``,
+    when given, is told ``source_crop_row_ids`` as read, or that it is absent.
     """
 
     total = int(crop_excluded.shape[0])
-    if hasattr(group, "__contains__") and "source_crop_row_ids" in group:
+    has_ids = hasattr(group, "__contains__") and "source_crop_row_ids" in group
+    if reads is not None and not has_ids:
+        reads.note_absent("source_crop_row_ids")
+    if has_ids:
         ids = np.asarray(group["source_crop_row_ids"][:])
+        if reads is not None:
+            reads.note_array("source_crop_row_ids", ids)
         if (
             ids.ndim == 1 and int(ids.shape[0]) == int(rows) and np.issubdtype(ids.dtype, np.integer)
             and (ids.size == 0 or (int(ids.min()) >= 0 and int(ids.max()) < total))
@@ -614,7 +820,11 @@ def _mask_rows_excluded(group: Any, crop_excluded: np.ndarray, *, rows: int) -> 
 
 
 def rows_excluded_for_unnamed_crop_pixels(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+    crop_group: Any = None,
+    crop_run: Optional[str] = None,
 ) -> UnnamedCropRowExclusion:
     """The rows of a mask run whose crop pixels have no named format, from its crop run only.
 
@@ -632,19 +842,38 @@ def rows_excluded_for_unnamed_crop_pixels(
     ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused
     (``SeedValidityError``); any other run excludes nothing and says why in
     ``not_resolved_reason``.
+
+    ``reads`` (a view of the run, as for :func:`training_row_validity`) is
+    told what is read of the mask run: ``source_crop_run``, and
+    ``source_crop_row_ids`` when rows are excluded and have to be matched.
+    ``store_reads`` (a view of the same log at the store root) is told what is
+    read of the crop run. Both default to ``None`` and change no result.
+
+    ``crop_group`` with ``crop_run`` (its name under ``crop_runs``) gives the
+    crop run to read in place of the one ``source_crop_run`` names: for a
+    reader that has already resolved the crop run whose pixels it takes (the
+    merged export, which may be told another crop run than the mask run's
+    own). ``source_crop_run`` is then not read and nothing is reopened.
     """
 
     if stage_group not in ("subject_mask_runs", "refined_subject_masks_runs"):
         return _nothing_excluded(rows, reason=f"{stage_group} is not a mask run stage")
-    crop_group, crop_run, reason = _crop_run_group_of(group, stage_group=str(stage_group))
+    reason: Optional[str] = None
+    if crop_group is None or crop_run is None:
+        crop_group, crop_run, reason = _crop_run_group_of(
+            group, stage_group=str(stage_group), reads=reads, store_reads=store_reads)
     if crop_group is not None:
         from fisheye.shared.zarr.crop_consumer import crop_run_rows_excluded_for_unnamed_pixels
 
-        # The one read of the crop run (a ``reads=`` argument is added here).
-        found = crop_run_rows_excluded_for_unnamed_pixels(crop_group, run_id=str(crop_run))
+        # The one read of the crop run. The helper takes no ``reads`` yet, so what it
+        # reads is noted here for it, as it reads it (``_noted_crop_group``). When the
+        # helper takes ``reads`` itself, pass ``store_reads`` on and the plain group.
+        found = crop_run_rows_excluded_for_unnamed_pixels(
+            _noted_crop_group(crop_group, f"crop_runs/{crop_run}", store_reads), run_id=str(crop_run))
         if not int(found["excluded_row_count"]):
             return _nothing_excluded(rows, crop_run=crop_run, crop_rule=str(found["rule"]))
-        excluded = _mask_rows_excluded(group, np.asarray(found["excluded_rows"], dtype=bool), rows=int(rows))
+        excluded = _mask_rows_excluded(
+            group, np.asarray(found["excluded_rows"], dtype=bool), rows=int(rows), reads=reads)
         if excluded is not None:
             # Counted over the mask run's rows; the reasons are the crop run's own.
             return UnnamedCropRowExclusion(
@@ -656,7 +885,7 @@ def rows_excluded_for_unnamed_crop_pixels(
             f"crop_runs/{crop_run} excludes {int(found['excluded_row_count'])} of its "
             f"{int(found['row_count'])} rows and they cannot be matched to the run's {int(rows)} rows"
         )
-    if _made_from_a_seed_named_by_row(group, mask_labels):
+    if _made_from_a_seed_named_by_row(group, mask_labels, reads):
         raise SeedValidityError(
             f"{label} comes from a {SEED_METHOD_NAMED_BY_ROW} mask seed but its crop run cannot be "
             f"resolved ({reason}), so its rows without named crop pixels cannot be told from the others"
@@ -664,16 +893,26 @@ def rows_excluded_for_unnamed_crop_pixels(
     return _nothing_excluded(rows, crop_run=crop_run, reason=reason)
 
 
-def training_row_validity_detail(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+def exclude_rows_without_named_crop_pixels(
+    written: Optional[np.ndarray],
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+    crop_group: Any = None,
+    crop_run: Optional[str] = None,
 ) -> TrainingRowValidity:
-    """:func:`training_row_validity` with the written validity and the exclusion it was made of."""
+    """Apply the exclusion to a written validity (``training_row_validity(..., exclude_unnamed_crop_rows=False)``).
 
-    written = _written_row_validity(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
+    For a caller that needs the written validity, the exclusion and the
+    result (the merged export). ``reads``, ``store_reads``, ``crop_group``
+    and ``crop_run`` are as in :func:`rows_excluded_for_unnamed_crop_pixels`.
+    """
+
     if stage_group not in ("subject_mask_runs", "refined_subject_masks_runs"):
         return TrainingRowValidity(written, written, _nothing_excluded(rows, reason=f"{stage_group} is not a mask run stage"))
     exclusion = rows_excluded_for_unnamed_crop_pixels(
         group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label,
+        reads=reads, store_reads=store_reads, crop_group=crop_group, crop_run=crop_run,
     )
     if not exclusion.excluded_row_count:
         # Nothing excluded: the very object the written rule gave, ``None`` included.
@@ -686,8 +925,26 @@ def training_row_validity_detail(
     return TrainingRowValidity(valid, written, exclusion)
 
 
+def training_row_validity_detail(
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> TrainingRowValidity:
+    """:func:`training_row_validity` with the written validity and the exclusion it was made of."""
+
+    written = _written_row_validity(
+        group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
+    return exclude_rows_without_named_crop_pixels(
+        written, group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label,
+        reads=reads, store_reads=store_reads,
+    )
+
+
 def training_row_validity(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+    exclude_unnamed_crop_rows: bool = True,
 ) -> Optional[np.ndarray]:
     """Per row and component, whether the export may supervise it; ``None`` when unrestricted.
 
@@ -699,10 +956,20 @@ def training_row_validity(
     When it excludes rows, a run that restricted nothing returns all true
     with the excluded rows false, and a restricted run its matrix with the
     excluded rows false on every component.
+
+    ``reads``, when given, is told what was read to decide it (see the
+    module); ``store_reads`` what the exclusion reads of the crop run.
+    ``exclude_unnamed_crop_rows=False`` returns the written validity alone,
+    for a caller that applies the exclusion itself
+    (:func:`exclude_rows_without_named_crop_pixels`) and must not skip it.
     """
 
+    if not exclude_unnamed_crop_rows:
+        return _written_row_validity(
+            group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     return training_row_validity_detail(
         group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label,
+        reads=reads, store_reads=store_reads,
     ).valid
 
 
@@ -830,18 +1097,30 @@ def _refined_run_group(store_or_root: Any, refined_run: str | None) -> tuple[Any
 
 
 def _marked_absent_matrix(
-    group: Any, *, mask_labels: Sequence[str], rows: int | None, label: str
+    group: Any, *, mask_labels: Sequence[str], rows: int | None, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> np.ndarray | None:
     """The run's ``marked_absent`` ``(N, C)``, or ``None`` when the run has no such array.
 
     A mark on a component that cannot be marked is refused: nothing in
     Palette writes one, and it would supervise an empty body.
+
+    ``reads``, when given, is told the array as read, or that it is absent,
+    and the run's ``marked_absent_contract`` as it stands. No reader decides
+    anything on that attribute (which components can be marked is this
+    module's ``MARKED_ABSENT_COMPONENTS``); it is noted because it is the
+    run's own statement of how the array is to be read.
     """
 
+    _note_attrs(reads, "", group.attrs, (MARKED_ABSENT_CONTRACT_ATTR,))
     if MARKED_ABSENT_ARRAY not in group:
+        if reads is not None:
+            reads.note_absent(MARKED_ABSENT_ARRAY)
         return None
     try:
-        marked = _bool_matrix(group, MARKED_ABSENT_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+        marked = _bool_matrix(
+            group, MARKED_ABSENT_ARRAY, rows=rows, columns=len(mask_labels), label=label, reads=reads
+        )
     except SeedValidityError as exc:
         raise MarkedAbsentError(str(exc)) from exc
     forbidden = [
@@ -1052,13 +1331,17 @@ def carried_marked_absent_flags(group: Any, component_name: str, rows: Sequence[
 
 
 def marked_absent_matrix(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int | None, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int | None, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> np.ndarray | None:
-    """A run's marks ``(N, C)``, or ``None`` when it holds no true mark (only editable runs can)."""
+    """A run's marks ``(N, C)``, or ``None`` when it holds no true mark (only editable runs can).
+
+    ``reads``, when given, is told what was read (see :func:`_marked_absent_matrix`).
+    """
 
     if stage_group != "refined_subject_masks_runs":
         return None
-    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label)
+    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     return marked if marked is not None and bool(marked.any()) else None
 
 
@@ -1070,6 +1353,7 @@ def refuse_marked_nonempty_masks(
     rows: int,
     label: str,
     read_masks: Callable[[list[int], int], Any],
+    reads: Optional["SourceReadView"] = None,
 ) -> np.ndarray | None:
     """Refuse a run with a marked cell whose mask has pixels; return its marks, ``None`` without any.
 
@@ -1077,9 +1361,15 @@ def refuse_marked_nonempty_masks(
     channel)`` returns the masks of those rows of that channel. Such a cell
     says two things at once, so the reader must not train it either way. It
     applies whether or not the run carries seed validity.
+
+    ``reads``, when given, is told the marks as read, or that the run has
+    none (see :func:`_marked_absent_matrix`). The masks ``read_masks`` reads
+    are the caller's to note.
     """
 
-    marked = marked_absent_matrix(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
+    marked = marked_absent_matrix(
+        group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label, reads=reads
+    )
     if marked is None:
         return None
     for channel, name in enumerate(mask_labels):
@@ -1186,6 +1476,7 @@ __all__ = [
     "TrainingRowValidity",
     "UNNAMED_CROP_ROWS_EXCLUDED_RULE",
     "UnnamedCropRowExclusion",
+    "exclude_rows_without_named_crop_pixels",
     "refined_run_rows_excluded_for_unnamed_crop_pixels",
     "rows_excluded_for_unnamed_crop_pixels",
     "training_row_validity_detail",

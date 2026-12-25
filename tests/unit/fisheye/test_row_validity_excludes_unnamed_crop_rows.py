@@ -589,3 +589,117 @@ def test_a_copy_of_rows_carries_the_exclusion_as_not_valid(tmp_path) -> None:
         _open(plain)["refined_subject_masks_runs/refined_older"], source_stage="refined_subject_masks_runs",
         source_labels=LABELS, rows=[0, 1], components=LABELS, dest_group=dest, label="older") is None
     assert "seed_valid" not in dest and "seed_validity_contract" not in dest.attrs
+
+
+# --- the read log (PR #671): what the exclusion reads is in the export's source record --
+
+
+def _traced_export(tmp_path, monkeypatch, store, **options):
+    """Export ``store`` under PR #671's guard tracer; return its source record and the guard's two reports."""
+
+    from fisheye.shared import training_export_source_digest as sd
+    from tests.unit.fisheye import test_export_subject_mask_source_run_digests as guard
+
+    out = tmp_path / "traced_out.zarr"
+    with monkeypatch.context() as patched:
+        access = guard._SourceAccess(patched)
+        _export(store, out, source_stage_group="refined_subject_masks_runs", subject_label_schema="subject_v1_lr",
+                **options)
+    (source,) = _open(out).attrs["training_export"][sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    read, missing = access.of(source["store_path"])
+    run = source["label_runs"][0]["path"]
+    undeciding = {f"{run}/mask_bitpacked", f"{run}/mask_rle"}  # dense masks were read (the guard's own rule)
+    # Not the exclusion's read: the export's row-identity loader (frame_flags.load_row_identity_arrays)
+    # reads every identity array of the crop run and notes only the ones it uses (``names_noted``).
+    # On this fixture the crop run holds source_refined_row_ids and it is not the one used.
+    read = read - {f"crop_runs/{fx.CROP_RUN}/source_refined_row_ids"}
+    arrays = guard._unrecorded_access(source, read, missing - undeciding)
+    attributes = guard._unrecorded_attribute_access(source, *access.attributes_of(source["store_path"]))
+    return out, source, arrays, attributes
+
+
+def test_the_exports_source_record_holds_what_the_exclusion_read_of_a_crop_run_named_by_row(
+    tmp_path, monkeypatch,
+) -> None:
+    from tests.unit.fisheye import test_export_subject_mask_source_run_digests as guard
+
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)
+    _approve_all(store)
+    _draw(store, UNNAMED[0])
+    out, source, arrays, attributes = _traced_export(tmp_path, monkeypatch, store, subject_run=RUN)
+    # PR #671's guard, on a store whose crop run excludes rows: nothing read behind the record's back.
+    assert arrays == {"read_but_not_recorded": [], "recorded_but_not_seen_read": [],
+                      "looked_for_missing_and_not_recorded": [], "recorded_absent_but_not_seen_looked_for": []}
+    assert attributes == {"asked_for_but_not_recorded": [], "recorded_but_not_seen_asked_for": [],
+                          "read_whole_and_not_expected": []}
+    crop = f"crop_runs/{fx.CROP_RUN}"
+    run = f"refined_subject_masks_runs/{RUN}"
+    paths = [entry["path"] for entry in source["labels"]["arrays"]]
+    # The crop run's per-row arrays the helper read to name rows, and the mask run's row ids.
+    assert f"{crop}/pixel_source_codes" in paths and f"{run}/source_crop_row_ids" in paths
+    noted = {(entry["path"], entry["name"]) for entry in source["labels"]["attributes"]}
+    assert (crop, "source_pixels") in noted or (crop, "roi_pixel_provider") in noted
+    assert guard._statuses(out) == ["unchanged"]
+    # The crop run's row evidence changes: the check says the source changed.
+    codes = _open(store, "r+")[crop]["pixel_source_codes"]
+    assert int(codes[NAMED[0]]) == 0
+    codes[NAMED[0]] = 1  # one more fallback row
+    assert guard._statuses(out) != ["unchanged"]
+
+
+def test_the_export_takes_the_exclusion_from_the_crop_run_whose_pixels_it_exports(tmp_path, monkeypatch) -> None:
+    """Named or not, the export's crop run is the one read; ``source_crop_run`` is not read again for it."""
+
+    from tests.unit.fisheye import test_export_subject_mask_source_run_digests as guard
+
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)
+    _approve_all(store)
+    _, source, arrays, attributes = _traced_export(
+        tmp_path, monkeypatch, store, subject_run=RUN, crop_run=fx.CROP_RUN)
+    assert not any(arrays.values()) and not any(attributes.values())
+    assert guard._attribute(source["labels"], f"refined_subject_masks_runs/{RUN}", "source_crop_run") is None
+    (record,) = _open(tmp_path / "traced_out.zarr").attrs["training_export"]["seed_validity"]
+    assert record["rows_excluded_for_unnamed_crop_pixels"]["excluded_row_count"] == len(UNNAMED)
+
+
+def test_a_given_crop_group_is_read_in_place_of_source_crop_run(tmp_path) -> None:
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)
+    _strip_crop_run(store, "refined_subject_masks_runs", RUN)
+    root = _open(store)
+    group = root[f"refined_subject_masks_runs/{RUN}"]
+    kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=LABELS, rows=ROWS, label=RUN)
+    with pytest.raises(sv.SeedValidityError, match="no source_crop_run attribute"):
+        sv.rows_excluded_for_unnamed_crop_pixels(group, **kwargs)
+    exclusion = sv.rows_excluded_for_unnamed_crop_pixels(
+        group, crop_group=root["crop_runs"][fx.CROP_RUN], crop_run=fx.CROP_RUN, **kwargs)
+    assert [int(row) for row in np.flatnonzero(exclusion.excluded_rows)] == UNNAMED
+
+
+def test_reads_change_no_result_and_note_the_runs_own_reads(tmp_path) -> None:
+    from fisheye.shared.training_export_source_digest import SourceReadLog
+
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)
+    group = _open(store)[f"refined_subject_masks_runs/{RUN}"]
+    kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=LABELS, rows=ROWS, label=RUN)
+    plain = sv.training_row_validity_detail(group, **kwargs)
+    log = SourceReadLog()
+    run_path = f"refined_subject_masks_runs/{RUN}"
+    noted = sv.training_row_validity_detail(
+        group, reads=log.view(prefix=run_path), store_reads=log.view(), **kwargs)
+    _same(noted.valid, plain.valid)
+    _same(noted.written, plain.written)
+    _same(noted.exclusion.excluded_rows, plain.exclusion.excluded_rows)
+    assert noted.exclusion.record() == plain.exclusion.record()
+    arrays = log.arrays()
+    assert {f"{run_path}/seed_valid", f"{run_path}/edit_applied", f"{run_path}/source_crop_row_ids",
+            f"crop_runs/{fx.CROP_RUN}/pixel_source_codes"} <= set(arrays)
+    names = {(entry["path"], entry["name"]) for entry in log.attributes("labels")}
+    assert (run_path, "source_crop_run") in names
+    assert any(path == f"crop_runs/{fx.CROP_RUN}" for path, _name in names)
+    # The written validity alone, for a caller that applies the exclusion itself.
+    _same(sv.training_row_validity(group, exclude_unnamed_crop_rows=False, **kwargs), plain.written)
+    _same(sv.training_row_validity(group, **kwargs), plain.valid)
