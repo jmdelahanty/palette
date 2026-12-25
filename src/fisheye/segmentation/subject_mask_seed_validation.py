@@ -14,7 +14,14 @@ crop source (``seed_crop_source``: pixel contract, the compression of the
 crops as the normalised rule record, and which crop rows have a named pixel
 format) against the crop run and, when given, against the sealed task, and
 that the rows without a named pixel format, and only they, are empty with
-the reason ``crop_pixels_not_named`` on every component. The crop run is read
+the reason ``crop_pixels_not_named`` on every component. The schema, labels
+and rules a run is held to are those of the recipe that made it: the model's
+prompt recipe, or the seed recipe the run's model binding names beside it
+(``seed_recipe_id``; design:
+docs/design/2026-12-25-mask-seed-recipe-eyes-rostral-caudal/README.md). A run
+sealed with the recorded trained-on override carries that record
+(``seed_trained_on_override``), checked against the crop run and, when given,
+the sealed task. The crop run is read
 as the sealing command and the seed writer read it, so a crop run of the
 acquisition-hybrid provider must still pass the crop publication validator.
 The record's encoder description (``crop_source_compression_detail``) must be
@@ -31,6 +38,8 @@ from typing import Any, Mapping
 import numpy as np
 
 from .promptable_mask_prompt_recipes import (
+    LAYOUT_LEFT_RIGHT,
+    PART_OUTSIDE_BODY_RULE,
     UnknownPromptRecipe,
     effective_inference_parameters,
     prompt_recipe,
@@ -80,8 +89,20 @@ SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 # says whether the crop publication validator ran on the crop run.
 SEED_METHOD = f"{SEED_METHOD_PREFIX}v4"
 SEED_METHODS_WITHOUT_CROP_SOURCE = (f"{SEED_METHOD_PREFIX}v3",)
-# Applied against the accepted body only, before the count rules.
-PART_OUTSIDE_BODY_RULE = "drop_eye_and_swim_bladder_instances_with_outside_body_fraction_above_max"
+# PART_OUTSIDE_BODY_RULE (defined with the recipes, re-exported here) is
+# applied against the accepted body only, before the count rules.
+# Still v4 (2026-12-25, still before any v4 run): a run may be made with a
+# seed recipe other than the model's prompt recipe (same prompts, other
+# rules, possibly another schema). The method stays v4: it names the writer
+# and what a run must record; the rules are those of the recipe the model
+# binding names (``seed_recipe_id`` when present, else ``prompt_recipe_id``),
+# so a run says unambiguously which recipe made it. A v3 run names no seed
+# recipe and is always of the left/right layout.
+SEED_TRAINED_ON_OVERRIDE_ATTR = "seed_trained_on_override"
+TRAINED_ON_OVERRIDE_NOT_USED_JSON = '{"used":false}'
+TRAINED_ON_OVERRIDE_FIELDS = ("used", "reason", "model_trained_on_crops", "store_crop")
+TRAINED_ON_OVERRIDE_STORE_CROP_FIELDS = (
+    "roi_height", "roi_width", "pixel_contract", "compression_status")
 SEED_MODEL_BINDING_ATTR = "seed_model_binding"
 SEED_PAYLOAD_DIGEST_ATTR = "seed_payload_sha256"
 SEED_INTERMEDIATE_ATTR = "seed_intermediate"
@@ -114,8 +135,24 @@ SEED_REASON_LABELS: dict[int, str] = {
     # the row, whatever the model detected. Only in runs that record
     # ``seed_crop_source``.
     13: "crop_pixels_not_named",
+    # 14-17: only in runs of the rostral/caudal layout
+    # (``sam3_text_prompts_eyes_rostral_caudal_v1``), on the two chamber
+    # components. Two swim bladder instances overlap more than the recipe allows.
+    14: "swim_bladders_overlap",
+    # Two instances whose distances from the eyes differ by less than the
+    # recipe's minimum gap: which is rostral is not decided.
+    15: "chambers_too_close",
+    # One instance was found and named as the other chamber; this chamber is
+    # an empty seed the labeler draws or marks absent.
+    16: "chamber_not_detected",
+    # Swim bladder instances were found, but the row has no valid ``eyes_both``
+    # to measure their distance from (the body centroid is never used instead).
+    17: "eye_reference_unavailable",
 }
 SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
+# The codes a run of the left/right layout may hold and lists in its
+# ``seed_validity_contract.reason_labels``: what such runs always had.
+LEFT_RIGHT_REASON_CODES = tuple(range(14))
 CROP_PIXELS_NOT_NAMED_REASON = "crop_pixels_not_named"
 # Arrays covered by the sealed payload digest, in this order.
 SEED_PAYLOAD_ARRAYS = ("masks_roi", "mask_probs_roi", SEED_VALID_ARRAY, SEED_REASON_ARRAY)
@@ -296,6 +333,85 @@ def _checked_crop_source(
     return full_record, np.asarray(source["named_rows"], dtype=bool)
 
 
+def trained_on_override_json(record: Mapping[str, Any]) -> str:
+    """Canonical JSON of a trained-on override record (the sealed task value)."""
+
+    return json.dumps(dict(record), sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def parse_trained_on_override_json(text: str) -> dict[str, Any] | None:
+    """The sealed override record, or None for the fixed "not used" value. ``ValueError`` if malformed."""
+
+    if str(text) == TRAINED_ON_OVERRIDE_NOT_USED_JSON:
+        return None
+    try:
+        record = json.loads(str(text))
+    except ValueError as exc:
+        raise ValueError(f"trained-on override is not JSON: {exc}") from exc
+    check_trained_on_override_record(record)
+    if trained_on_override_json(record) != str(text):
+        raise ValueError("trained-on override is not canonical JSON (sorted keys, no whitespace)")
+    return record
+
+
+def check_trained_on_override_record(record: Any) -> None:
+    """``ValueError`` unless ``record`` is a used override with exactly its fields."""
+
+    if not isinstance(record, Mapping) or set(record) != set(TRAINED_ON_OVERRIDE_FIELDS):
+        raise ValueError(f"trained-on override must hold exactly {list(TRAINED_ON_OVERRIDE_FIELDS)}")
+    if record["used"] is not True:
+        raise ValueError(f"a trained-on override that was not used is written {TRAINED_ON_OVERRIDE_NOT_USED_JSON}")
+    if not isinstance(record["reason"], str) or not record["reason"].strip():
+        raise ValueError("trained-on override carries no reason")
+    trained = record["model_trained_on_crops"]
+    if not isinstance(trained, list) or not all(isinstance(item, Mapping) for item in trained):
+        raise ValueError("trained-on override must list the model's trained_on_crops")
+    crop = record["store_crop"]
+    if not isinstance(crop, Mapping) or set(crop) != set(TRAINED_ON_OVERRIDE_STORE_CROP_FIELDS):
+        raise ValueError(
+            f"trained-on override store_crop must hold exactly {list(TRAINED_ON_OVERRIDE_STORE_CROP_FIELDS)}")
+    wanted = {key: crop[key] for key in ("roi_height", "roi_width", "pixel_contract")}
+    if wanted in [dict(item) for item in trained]:
+        raise ValueError("trained-on override names a crop the model was trained on: no override is needed")
+
+
+def trained_on_override_store_crop(*, roi_height: int, roi_width: int, crop_source: Mapping[str, Any]) -> dict[str, Any]:
+    """The store's crop as an override records it, from a ``seed_crop_source`` record."""
+
+    return {"roi_height": int(roi_height), "roi_width": int(roi_width),
+            "pixel_contract": str(crop_source["pixel_contract"]),
+            "compression_status": str(crop_source["crop_source_compression"]["status"])}
+
+
+def seed_recipe_of_binding(binding: Mapping[str, Any], *, method: Any, label: str):
+    """(model's prompt recipe, the recipe whose rules made the run) from a run's model binding.
+
+    The binding names ``seed_recipe_id`` only when the seed recipe is not the
+    model's prompt recipe; it must then be a known recipe with the same
+    prompts, in a run of the current method.
+    """
+
+    try:
+        model_recipe = prompt_recipe(str(binding.get("prompt_recipe_id")))
+    except UnknownPromptRecipe as exc:
+        _fail(f"{label} model binding: {exc}")
+    if "seed_recipe_id" not in binding:
+        return model_recipe, model_recipe
+    try:
+        seed_recipe = prompt_recipe(str(binding["seed_recipe_id"]))
+    except UnknownPromptRecipe as exc:
+        _fail(f"{label} model binding seed recipe: {exc}")
+    if seed_recipe.recipe_id == model_recipe.recipe_id:
+        _fail(f"{label} model binding names seed recipe {seed_recipe.recipe_id!r}, which is its prompt "
+              "recipe: a run made with the model's own recipe names no seed recipe")
+    if seed_recipe.prompts != model_recipe.prompts:
+        _fail(f"{label} seed recipe {seed_recipe.recipe_id!r} has other prompts than the model's "
+              f"recipe {model_recipe.recipe_id!r}")
+    if method != SEED_METHOD:
+        _fail(f"{label} was written by {method!r}, which names no seed recipe")
+    return model_recipe, seed_recipe
+
+
 def validate_subject_mask_seed_run(
     store: Path | str,
     *,
@@ -313,8 +429,20 @@ def validate_subject_mask_seed_run(
     crop_pixel_contract: str | None = None,
     crop_source_compression: str | None = None,
     crop_row_naming: str | None = None,
+    seed_recipe_id: str | None = None,
+    trained_on_override: str | None = None,
 ) -> str:
     """Return the evidence digest of a valid seed run, or raise why not.
+
+    The run is held to the schema, labels and rules of its seed recipe: the
+    recipe its model binding names as ``seed_recipe_id``, or, when it names
+    none, its prompt recipe. ``seed_recipe_id``, when given, is the sealed
+    task's and must be that recipe. ``trained_on_override`` (canonical JSON),
+    when given, is the sealed task's: the fixed "not used" value requires a
+    run with no ``seed_trained_on_override``; a used override must be the
+    run's record exactly. A recorded override must describe the crop run as
+    it is (size, contract name, compression status) and a crop the model's
+    listed ``trained_on_crops`` do not include.
 
     ``base_weights_sha256``, ``environment_identity_sha256`` and
     ``prompt_recipe_id``, when given, are the sealed task's and must be the
@@ -372,9 +500,20 @@ def validate_subject_mask_seed_run(
     if (method != SEED_METHOD and method not in SEED_METHODS_WITHOUT_CROP_SOURCE) or (
             attrs.get("run_semantics") != SEED_RUN_SEMANTICS):
         _fail(f"{label} is not a promptable seed run (method {method!r})")
-    if attrs.get("label_schema_id") != SEED_LABEL_SCHEMA_ID:
-        _fail(f"{label} label_schema_id is {attrs.get('label_schema_id')!r}, not {SEED_LABEL_SCHEMA_ID!r}")
-    if [str(v) for v in attrs.get("mask_labels") or []] != list(SEED_MASK_LABELS):
+    # The schema and labels of the recipe that made the run (left/right unless
+    # the model binding names a recipe of another layout; a binding that
+    # cannot be read is refused below, after the left/right check).
+    schema_id, mask_labels = SEED_LABEL_SCHEMA_ID, SEED_MASK_LABELS
+    peeked = attrs.get(SEED_MODEL_BINDING_ATTR)
+    if isinstance(peeked, Mapping):
+        try:
+            layout_recipe = prompt_recipe(str(peeked.get("seed_recipe_id", peeked.get("prompt_recipe_id"))))
+            schema_id, mask_labels = layout_recipe.label_schema_id, layout_recipe.mask_labels
+        except UnknownPromptRecipe:
+            pass
+    if attrs.get("label_schema_id") != schema_id:
+        _fail(f"{label} label_schema_id is {attrs.get('label_schema_id')!r}, not {schema_id!r}")
+    if [str(v) for v in attrs.get("mask_labels") or []] != list(mask_labels):
         _fail(f"{label} mask_labels are {attrs.get('mask_labels')!r}")
     # The seed's own crop binding, which prepare_refined_subject_run follows.
     seeded_from = attrs.get("source_crop_run")
@@ -392,14 +531,21 @@ def validate_subject_mask_seed_run(
     ):
         if str(binding.get(key)) != expected:
             _fail(f"{label} model binding {key} is {binding.get(key)!r}; the task sealed {expected!r}")
-    try:
-        recipe = prompt_recipe(str(binding.get("prompt_recipe_id")))
-    except UnknownPromptRecipe as exc:
-        _fail(f"{label} model binding: {exc}")
+    # ``recipe`` is the model's (its prompts); ``seed_recipe`` holds the rules.
+    recipe, seed_recipe = seed_recipe_of_binding(binding, method=method, label=label)
+    left_right = seed_recipe.layout == LAYOUT_LEFT_RIGHT
     if binding.get("prompts") != [list(item) for item in recipe.prompts]:
         _fail(f"{label} model binding prompts differ from recipe {recipe.recipe_id!r}")
+    if seed_recipe_id is not None and seed_recipe.recipe_id != str(seed_recipe_id):
+        _fail(f"{label} was made with seed recipe {seed_recipe.recipe_id!r}; the task sealed "
+              f"{str(seed_recipe_id)!r}")
+    if not left_right and method != SEED_METHOD:
+        _fail(f"{label} was written by {method!r}, which cannot make a {seed_recipe.label_schema_id!r} run")
+    if binding.get("seed_rules") != seed_recipe.seed_rules() or ("seed_rules" in binding) == left_right:
+        _fail(f"{label} records seed rules {binding.get('seed_rules')!r}, not recipe "
+              f"{seed_recipe.recipe_id!r}'s {seed_recipe.seed_rules()!r}")
     effective = effective_inference_parameters(
-        recipe.recipe_id,
+        seed_recipe.recipe_id,
         score_threshold=score_threshold,
         part_outside_body_max_fraction=part_outside_body_max_fraction,
     )
@@ -415,9 +561,9 @@ def validate_subject_mask_seed_run(
             recorded_number = None
         if recorded_number is None or recorded_number != float(expected_number):
             _fail(f"{label} recipe {key} is {binding.get(key)!r}; the task sealed {expected_number!r}")
-    if binding.get("eye_rule_limits") != recipe.eye_rule_limits():
+    if binding.get("eye_rule_limits") != seed_recipe.eye_rule_limits():
         _fail(f"{label} records eye-rule limits {binding.get('eye_rule_limits')!r}, not recipe "
-              f"{recipe.recipe_id!r}'s {recipe.eye_rule_limits()!r}")
+              f"{seed_recipe.recipe_id!r}'s {seed_recipe.eye_rule_limits()!r}")
     if binding.get("seed_method") != method or binding.get("part_outside_body_rule") != PART_OUTSIDE_BODY_RULE:
         _fail(f"{label} records seed method {binding.get('seed_method')!r} and part rule "
               f"{binding.get('part_outside_body_rule')!r}, not this validator's")
@@ -474,7 +620,7 @@ def validate_subject_mask_seed_run(
     if "masks_roi" not in group:
         _fail(f"{label}/masks_roi (dense masks) is missing")
     rows = int(group["masks_roi"].shape[0])
-    components = len(SEED_MASK_LABELS)
+    components = len(mask_labels)
     masks = _exact(group, "masks_roi", dtype=np.uint8, shape=(rows, components, height, width), label=label)
     probs = _exact(group, "mask_probs_roi", dtype=np.float16, shape=(rows, components, height, width), label=label)
     valid = np.asarray(_exact(group, SEED_VALID_ARRAY, dtype=bool, shape=(rows, components), label=label)[:])
@@ -493,8 +639,31 @@ def validate_subject_mask_seed_run(
         _fail(f"{label} row identity differs from crop_runs/{crop_run} "
               "(crop.frame_indices[source_crop_row_ids] != frame_indices)")
 
+    # The recorded trained-on override: the crop run as it is, and the sealed one.
+    override = attrs.get(SEED_TRAINED_ON_OVERRIDE_ATTR)
+    if override is not None:
+        if crop_source is None:
+            _fail(f"{label} was written by {method!r}, which records no trained-on override")
+        try:
+            check_trained_on_override_record(override)
+        except ValueError as exc:
+            _fail(f"{label} {SEED_TRAINED_ON_OVERRIDE_ATTR}: {exc}")
+        store_crop = trained_on_override_store_crop(roi_height=height, roi_width=width, crop_source=crop_source)
+        if dict(override["store_crop"]) != store_crop:
+            _fail(f"{label} {SEED_TRAINED_ON_OVERRIDE_ATTR} describes crops {dict(override['store_crop'])!r}; "
+                  f"crop_runs/{crop_run} gives {store_crop!r}")
+    if trained_on_override is not None:
+        try:
+            sealed_override = parse_trained_on_override_json(trained_on_override)
+        except ValueError as exc:
+            _fail(f"the sealed {exc}")
+        if (dict(override) if isinstance(override, Mapping) else None) != sealed_override:
+            _fail(f"{label} records trained-on override {override!r}; the task sealed {trained_on_override}")
+
     # Validity: codes known, valid iff seeded, consistent with the masks.
-    if not set(np.unique(reasons).tolist()) <= set(SEED_REASON_LABELS):
+    # A left/right run holds the codes such runs always could.
+    known_codes = set(LEFT_RIGHT_REASON_CODES) if left_right else set(SEED_REASON_LABELS)
+    if not set(np.unique(reasons).tolist()) <= known_codes:
         _fail(f"{label}/{SEED_REASON_ARRAY} holds unknown codes")
     # Rows whose crop pixels have no named pixel format: all four components
     # carry the reason (so, by the checks below, no pixels, no probabilities,
@@ -532,7 +701,14 @@ def validate_subject_mask_seed_run(
         flat = block.reshape(block.shape[0], components, -1).astype(bool)
         outside = (flat[:, 1:] & ~flat[:, :1]).sum(axis=2)
         area = flat[:, 1:].sum(axis=2)
-        if np.any(outside > max_outside * area):
+        outside_limit = max_outside * area
+        if not left_right:
+            # ``eyes_both`` is the union of two instances that each passed the
+            # rule and overlap by at most the eye IoU limit, so the union can
+            # exceed the fraction by at most that factor.
+            outside_limit[:, 0] = (max_outside * (1.0 + seed_recipe.eyes_overlap_max_iou) * area[:, 0]
+                                   + 1.0e-6)
+        if np.any(outside > outside_limit):
             _fail(f"{label} has an eye or swim bladder seed with more than "
                   f"{max_outside} of its pixels outside the body")
         empty_rows = ~valid[start:start + block.shape[0]]
@@ -545,11 +721,19 @@ def validate_subject_mask_seed_run(
     metrics = group.get("metrics")
     if metrics is None or "mask_present" not in metrics:
         _fail(f"{label}/metrics/mask_present is missing")
-    if "eye_assignment_body_fallback" not in metrics:
-        _fail(f"{label}/metrics/eye_assignment_body_fallback is missing")
-    fallback = np.asarray(metrics["eye_assignment_body_fallback"][:], dtype=bool)
-    if fallback.shape != (rows,) or np.any(fallback & valid[:, 1:3].any(axis=1)):
-        _fail(f"{label} seeds an eye on a row whose sides came from the body-centroid fallback")
+    if not left_right:
+        from .seed_eyes_rostral_caudal import check_eyes_rostral_caudal_run
+
+        problem = check_eyes_rostral_caudal_run(
+            masks, valid=valid, reasons=reasons, metrics=metrics, recipe=seed_recipe)
+        if problem:
+            _fail(f"{label} {problem}")
+    else:
+        if "eye_assignment_body_fallback" not in metrics:
+            _fail(f"{label}/metrics/eye_assignment_body_fallback is missing")
+        fallback = np.asarray(metrics["eye_assignment_body_fallback"][:], dtype=bool)
+        if fallback.shape != (rows,) or np.any(fallback & valid[:, 1:3].any(axis=1)):
+            _fail(f"{label} seeds an eye on a row whose sides came from the body-centroid fallback")
     if not np.array_equal(np.asarray(metrics["mask_present"][:], dtype=bool), present):
         _fail(f"{label}/metrics/mask_present disagrees with masks_roi")
 
@@ -561,7 +745,7 @@ def validate_subject_mask_seed_run(
 
     # Per-component provenance.
     provenance: dict[str, dict[str, Any]] = {}
-    for component in SEED_MASK_LABELS:
+    for component in mask_labels:
         try:
             node = group["components"][component]["provenance"]
         except KeyError:
@@ -578,6 +762,8 @@ def validate_subject_mask_seed_run(
     return _digest({
         # Present only for runs that record it, so a v3 run's digest is unchanged.
         **({"crop_source": crop_source} if crop_source is not None else {}),
+        # Only for a run sealed with the override, so every other digest is unchanged.
+        **({"trained_on_override": dict(override)} if override is not None else {}),
         "run": str(run),
         "crop_run": str(crop_run),
         "rows": rows,
@@ -594,6 +780,7 @@ def validate_subject_mask_seed_run(
 
 __all__ = [
     "CROP_PIXELS_NOT_NAMED_REASON",
+    "LEFT_RIGHT_REASON_CODES",
     "MODEL_STATUSES_AT_SEAL",
     "PART_OUTSIDE_BODY_RULE",
     "SEED_LABEL_SCHEMA_ID",
@@ -605,11 +792,18 @@ __all__ = [
     "SEED_REASON_CODES",
     "SEED_REASON_LABELS",
     "SEED_RUN_SEMANTICS",
+    "SEED_TRAINED_ON_OVERRIDE_ATTR",
     "SEED_VALID_ARRAY",
     "SEED_VALIDITY_CONTRACT_ATTR",
     "SubjectMaskSeedValidationError",
+    "TRAINED_ON_OVERRIDE_NOT_USED_JSON",
+    "check_trained_on_override_record",
+    "parse_trained_on_override_json",
     "require_published_run_view",
     "seed_payload_sha256",
     "rows_without_named_crop_pixels",
+    "seed_recipe_of_binding",
+    "trained_on_override_json",
+    "trained_on_override_store_crop",
     "validate_subject_mask_seed_run",
 ]

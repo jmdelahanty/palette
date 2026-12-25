@@ -48,6 +48,18 @@ command, under Palette's environment:
    is a candidate, never mask authority) and an existing destination is
    refused.
 
+A seed recipe other than the model's prompt recipe (``--seed-recipe-id``;
+design: docs/design/2026-12-25-mask-seed-recipe-eyes-rostral-caudal/README.md)
+must call the model with the same prompts. The intermediate is still the
+model's recipe's; the rules, the schema and the labels are the seed recipe's.
+``sam3_text_prompts_eyes_rostral_caudal_v1`` replaces steps 2, 3 and the
+schema of step 5 with the rules of ``seed_eyes_rostral_caudal`` (schema
+``subject_v1_eyes_rostral_caudal``; no eye side, no keypoint cross-check, no
+contours). The run's model binding then names both recipes. A task sealed
+with the recorded trained-on override (``--trained-on-override``) has it
+checked against the crop run and written on the run
+(``seed_trained_on_override``).
+
 The store is opened with unconsolidated metadata for the write. Writes are
 single-process and row blocks are aligned to the arrays' physical row chunks.
 If the store root carries consolidated metadata, it is re-consolidated as the
@@ -97,7 +109,12 @@ from ..shared.zarr_run_completion import (
     mark_run_started,
     require_runs_parent,
 )
-from .promptable_mask_prompt_recipes import effective_inference_parameters, prompt_recipe
+from .promptable_mask_prompt_recipes import (
+    LAYOUT_LEFT_RIGHT,
+    PromptRecipe,
+    effective_inference_parameters,
+    prompt_recipe,
+)
 from .subject_mask_seed_crop_source import (
     SEED_CROP_SOURCE_ATTR,
     SeedCropSourceRefused,
@@ -115,11 +132,10 @@ from .promptable_mask_seed_intermediate import (
 )
 from .subject_mask_seed_validation import (
     CROP_PIXELS_NOT_NAMED_REASON,
+    LEFT_RIGHT_REASON_CODES,
     MODEL_STATUSES_AT_SEAL,
     PART_OUTSIDE_BODY_RULE,
     SEED_INTERMEDIATE_ATTR,
-    SEED_LABEL_SCHEMA_ID,
-    SEED_MASK_LABELS,
     SEED_METHOD,
     SEED_MODEL_BINDING_ATTR,
     SEED_PAYLOAD_DIGEST_ATTR,
@@ -127,9 +143,12 @@ from .subject_mask_seed_validation import (
     SEED_REASON_CODES,
     SEED_REASON_LABELS,
     SEED_RUN_SEMANTICS,
+    SEED_TRAINED_ON_OVERRIDE_ATTR,
     SEED_VALID_ARRAY,
     SEED_VALIDITY_CONTRACT_ATTR,
+    parse_trained_on_override_json,
     seed_payload_sha256,
+    trained_on_override_store_crop,
 )
 
 EXIT_DONE = 0
@@ -409,8 +428,18 @@ def seed_subject_masks_promptable(
     crop_pixel_contract: str | None = None,
     crop_source_compression: str | None = None,
     crop_row_naming: str | None = None,
+    seed_recipe_id: str | None = None,
+    trained_on_override: str | None = None,
 ) -> dict[str, Any]:
     """Write ``subject_mask_runs/<run_name>``; return a summary. Raises ``SeedRefused``.
+
+    ``prompt_recipe_id`` is the recipe the model was called with (the
+    intermediate's). ``seed_recipe_id``, when given and different, is the
+    recipe whose rules, schema and labels the run is written with; it must
+    have the same prompts. ``trained_on_override`` (canonical JSON, the
+    sealed task's) is the fixed "not used" value or the record of a store
+    sealed although its crops are not ones the model was trained on: the
+    crop it describes must be the crop run's, and it is written on the run.
 
     ``score_threshold`` and ``part_outside_body_max_fraction`` default to the
     prompt recipe's values; the effective values are recorded in the run's
@@ -441,9 +470,27 @@ def seed_subject_masks_promptable(
         raise SeedRefused("model run id is empty")
     if prompt_recipe_id not in PROMPT_RECIPES:
         raise SeedRefused(f"unknown prompt recipe {prompt_recipe_id!r}")
-    eye_rule_limits = prompt_recipe(prompt_recipe_id).eye_rule_limits()
+    seed_recipe = prompt_recipe(prompt_recipe_id)
+    if seed_recipe_id is not None and str(seed_recipe_id) != str(prompt_recipe_id):
+        if seed_recipe_id not in PROMPT_RECIPES:
+            raise SeedRefused(f"unknown seed recipe {seed_recipe_id!r}")
+        if PROMPT_RECIPES[seed_recipe_id] != PROMPT_RECIPES[prompt_recipe_id]:
+            raise SeedRefused(
+                f"seed recipe {seed_recipe_id!r} has other prompts than the model's recipe "
+                f"{prompt_recipe_id!r}: it cannot be applied to that model's detections"
+            )
+        seed_recipe = prompt_recipe(seed_recipe_id)
+    left_right = seed_recipe.layout == LAYOUT_LEFT_RIGHT
+    if not left_right and keypoint_group is not None:
+        raise SeedRefused(f"seed recipe {seed_recipe.recipe_id!r} names no eye side: it takes no keypoint run")
+    try:
+        override_record = (
+            None if trained_on_override is None else parse_trained_on_override_json(trained_on_override))
+    except ValueError as exc:
+        raise SeedRefused(f"the sealed {exc}") from exc
+    eye_rule_limits = seed_recipe.eye_rule_limits()
     effective = effective_inference_parameters(
-        prompt_recipe_id,
+        seed_recipe.recipe_id,
         score_threshold=score_threshold,
         part_outside_body_max_fraction=part_outside_body_max_fraction,
     )
@@ -535,6 +582,15 @@ def seed_subject_masks_promptable(
         crop_source, crop_run=str(crop_run),
         compared_to_sealed_task=crop_source_compression is not None,
     )
+    if override_record is not None:
+        store_crop = trained_on_override_store_crop(
+            roi_height=height, roi_width=width, crop_source=crop_source_record)
+        if dict(override_record["store_crop"]) != store_crop:
+            raise SeedRefused(
+                f"the sealed trained-on override describes crops {dict(override_record['store_crop'])}; "
+                f"crop_runs/{crop_run} now gives {store_crop} (the crop run changed between sealing "
+                "and seeding)"
+            )
 
     eye_keypoints = None
     keypoint_summary: dict[str, Any] | None = None
@@ -557,6 +613,8 @@ def seed_subject_masks_promptable(
             keypoint_summary=keypoint_summary,
             crop_source_record=crop_source_record,
             named_rows=named_rows,
+            seed_recipe=seed_recipe,
+            override_record=override_record,
             binding={
                 "registered_run_id": str(model_run_id),
                 "weights_sha256": weights_sha256,
@@ -573,6 +631,12 @@ def seed_subject_masks_promptable(
                 "eye_rule_limits": dict(eye_rule_limits),
                 "weights_path": model_record.get("finetuned_state_path"),
                 "base_weights_path": model_record.get("base_weights_path"),
+                # Only when the rules are not the model's own recipe's, and
+                # only for a layout other than left/right: a run made with
+                # the model's recipe records what it always did.
+                **({"seed_recipe_id": seed_recipe.recipe_id}
+                   if seed_recipe.recipe_id != str(prompt_recipe_id) else {}),
+                **({} if left_right else {"seed_rules": seed_recipe.seed_rules()}),
             },
             started=started,
             command=command,
@@ -606,7 +670,13 @@ def _write_run(
     binding: Mapping[str, Any],
     started: float,
     command: str | None,
+    seed_recipe: PromptRecipe,
+    override_record: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
+    from . import seed_eyes_rostral_caudal as rostral_caudal
+
+    left_right = seed_recipe.layout == LAYOUT_LEFT_RIGHT
+    mask_labels = seed_recipe.mask_labels
     created_at = _utc_now()
     copy_row_lineage_arrays(run, crop, total_rois=rows)
     write_direct_source_crop_row_ids(run, total_rois=rows)
@@ -630,6 +700,10 @@ def _write_run(
     reference = np.zeros((rows,), dtype=np.uint8)
     fallback = np.zeros((rows,), dtype=bool)
     keypoint_check = np.zeros((rows,), dtype=np.uint8)
+    # The rostral/caudal layout's chamber measurements (float64, NaN where not measured).
+    eye_midpoint = np.full((rows, 2), np.nan, dtype=np.float64)
+    eye_separation = np.full((rows,), np.nan, dtype=np.float64)
+    instance_distance = np.full((rows, 2), np.nan, dtype=np.float64)
     spatial = {
         "area_px": np.zeros((rows, 4), dtype=np.float32),
         "mask_present": np.zeros((rows, 4), dtype=bool),
@@ -641,21 +715,32 @@ def _write_run(
     block_rows = int(storage_chunks[0])
     for start in range(0, rows, block_rows):
         stop = min(rows, start + block_rows)
-        decided = _decide_rows(
-            intermediate, start, stop, eye_keypoints=eye_keypoints,
-            part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
-            eye_rule_limits=binding["eye_rule_limits"],
-            named_rows=named_rows,
-        )
+        if left_right:
+            decided = _decide_rows(
+                intermediate, start, stop, eye_keypoints=eye_keypoints,
+                part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
+                eye_rule_limits=binding["eye_rule_limits"],
+                named_rows=named_rows,
+            )
+        else:
+            decided = rostral_caudal.decide_rows(
+                intermediate, start, stop,
+                part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
+                recipe=seed_recipe, named_rows=named_rows,
+            )
+            eye_midpoint[start:stop] = decided["eye_midpoint"]
+            eye_separation[start:stop] = decided["eye_separation"]
+            instance_distance[start:stop] = decided["instance_distance"]
         masks_arr[start:stop] = decided["masks"]
         probs_arr[start:stop] = decided["probs"]
         reasons[start:stop] = decided["reasons"]
         scores[start:stop] = decided["scores"]
         detection_count[start:stop] = decided["detection_count"]
         outside_dropped[start:stop] = decided["outside_dropped"]
-        reference[start:stop] = decided["reference"]
-        fallback[start:stop] = decided["fallback"]
-        keypoint_check[start:stop] = decided["keypoint_check"]
+        if left_right:
+            reference[start:stop] = decided["reference"]
+            fallback[start:stop] = decided["fallback"]
+            keypoint_check[start:stop] = decided["keypoint_check"]
         block_metrics = batch_mask_spatial_metrics(decided["masks"])
         for name in spatial:
             spatial[name][start:stop] = block_metrics[name]
@@ -681,9 +766,12 @@ def _write_run(
         ("model_score", scores),
         ("detection_count", detection_count),
         ("part_outside_body_dropped", outside_dropped),
-        ("eye_assignment_reference", reference),
-        ("eye_assignment_body_fallback", fallback),
-        ("eye_keypoint_check", keypoint_check),
+        *((("eye_assignment_reference", reference),
+           ("eye_assignment_body_fallback", fallback),
+           ("eye_keypoint_check", keypoint_check)) if left_right else (
+            (rostral_caudal.EYE_MIDPOINT_METRIC, eye_midpoint),
+            (rostral_caudal.EYE_SEPARATION_METRIC, eye_separation),
+            (rostral_caudal.INSTANCE_DISTANCE_METRIC, instance_distance))),
     ):
         metrics.create_array(name, data=data, chunks=(metric_rows, *data.shape[1:]), overwrite=False)
 
@@ -693,6 +781,7 @@ def _write_run(
     )
     crop_binding = crop_attrs.get(TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE)
     crop_binding_digest = crop_binding.get("payload_digest") if isinstance(crop_binding, Mapping) else None
+    layout_records = None if left_right else rostral_caudal.run_records(seed_recipe, valid=valid, reasons=reasons)
     eye_counts = {
         "eyes_assigned_rows": int(valid[:, EYE_LEFT].sum()),
         # Rows where the body centroid was the reference: never seeded (v3).
@@ -707,7 +796,7 @@ def _write_run(
             SEED_REASON_LABELS[int(code)]: int(count)
             for code, count in zip(*np.unique(reasons[:, index], return_counts=True))
         }
-        for index, component in enumerate(SEED_MASK_LABELS)
+        for index, component in enumerate(mask_labels)
     }
     intermediate_record = {
         "path": str(intermediate.path),
@@ -721,15 +810,15 @@ def _write_run(
     run.attrs.update({
         "method": SEED_METHOD,
         "run_semantics": SEED_RUN_SEMANTICS,
-        "label_schema_id": SEED_LABEL_SCHEMA_ID,
-        "mask_labels": list(SEED_MASK_LABELS),
+        "label_schema_id": seed_recipe.label_schema_id,
+        "mask_labels": list(mask_labels),
         "output_semantics": "multilabel",
         "overlap_policy": "independent_sigmoid",
         "probabilities_dtype": "float16",
         "probabilities_encoding": "unit_float",
         "probability_semantics": "sigmoid_selected_instance_mask_logits",
         "mask_probability_threshold": 0.5,
-        "thresholds_by_label": {label: 0.5 for label in SEED_MASK_LABELS},
+        "thresholds_by_label": {label: 0.5 for label in mask_labels},
         "masks_roi_semantics": "model_instance_mask_probability_greater_than_0.5",
         "source_crop_run": crop_run,
         **crop_snapshot,
@@ -742,24 +831,30 @@ def _write_run(
         SEED_VALIDITY_CONTRACT_ATTR: {
             "array": SEED_VALID_ARRAY,
             "reason_array": SEED_REASON_ARRAY,
-            "reason_labels": {str(code): label for code, label in SEED_REASON_LABELS.items()},
+            # A left/right run lists the codes such runs always listed.
+            "reason_labels": {str(code): label for code, label in SEED_REASON_LABELS.items()
+                              if not left_right or code in LEFT_RIGHT_REASON_CODES},
             "count_rules": {"subject_body": "exactly_one_fish", "eye_left": "exactly_two_eyes",
-                            "eye_right": "exactly_two_eyes", "swim_bladder": "at_most_one_and_present"},
+                            "eye_right": "exactly_two_eyes", "swim_bladder": "at_most_one_and_present"}
+            if left_right else layout_records["count_rules"],
             "part_outside_body_rule": PART_OUTSIDE_BODY_RULE,
             "part_outside_body_max_fraction": float(binding["part_outside_body_max_fraction"]),
             "part_outside_body_dropped": "metrics/part_outside_body_dropped",
             "part_outside_body_dropped_prompts": ["eye", "swim_bladder"],
-            "without_valid_body": "no_eye_or_swim_bladder_seeded",
+            "without_valid_body": ("no_eye_or_swim_bladder_seeded" if left_right
+                                   else layout_records["without_valid_body"]),
             "without_named_crop_pixels": f"no_component_seeded_reason_{CROP_PIXELS_NOT_NAMED_REASON}",
             "empty_seed": "seed_valid_false_never_a_trained_absent",
         },
-        "eye_assignment": {
+        **({"eye_assignment": {
             **eye_instance_assignment_parameters(**binding["eye_rule_limits"]),
             "reference_codes": {str(code): ref for ref, code in EYE_REFERENCE_CODES.items()},
             "keypoint_check_codes": {str(code): label for label, code in KEYPOINT_CHECK_CODES.items()},
             "keypoint_source": dict(keypoint_summary) if keypoint_summary else None,
             **eye_counts,
-        },
+        }} if left_right else {"chamber_assignment": layout_records["chamber_assignment"]}),
+        # Only on a run sealed with the override.
+        **({SEED_TRAINED_ON_OVERRIDE_ATTR: dict(override_record)} if override_record is not None else {}),
         "detection_count_prompts": list(PROMPT_ORDER),
         "part_outside_body_dropped_counts": {
             "eye": int(outside_dropped[:, 0].sum()),
@@ -770,23 +865,28 @@ def _write_run(
         "stage_selector_eligible": False,
         "created_at_utc": created_at,
     })
-    for index, component in enumerate(SEED_MASK_LABELS):
-        is_eye = index in (EYE_LEFT, EYE_RIGHT)
+    for index, component in enumerate(mask_labels):
+        is_eye = left_right and index in (EYE_LEFT, EYE_RIGHT)
         node = write_subject_mask_component_provenance(
             run,
             component_name=component,
             source_stage=STAGE,
             source_run=run_name,
             source_method=SEED_METHOD,
-            source_channels=(["eye", "swim_bladder", "subject_body"] if is_eye
+            source_channels=(rostral_caudal.SOURCE_CHANNELS[index] if not left_right
+                             else ["eye", "swim_bladder", "subject_body"] if is_eye
                              else ["fish"] if index == BODY else ["swim_bladder"]),
-            source_label_schema_id=SEED_LABEL_SCHEMA_ID,
+            source_label_schema_id=seed_recipe.label_schema_id,
             source_created_at_utc=created_at,
             source_crop_run=crop_run,
             source_crop_snapshot=crop_snapshot,
         )
-        node.attrs["prompt_key"] = "eye" if is_eye else ("fish" if index == BODY else "swim_bladder")
+        node.attrs["prompt_key"] = (rostral_caudal.PROMPT_KEYS[index] if not left_right
+                                    else "eye" if is_eye else ("fish" if index == BODY else "swim_bladder"))
         node.attrs["model_registered_run_id"] = str(binding["registered_run_id"])
+        if not left_right and index in rostral_caudal.CHAMBERS:
+            node.attrs["assignment_method"] = rostral_caudal.CHAMBER_ASSIGNMENT_METHOD
+            node.attrs["assignment_distance_per_row"] = f"metrics/{rostral_caudal.INSTANCE_DISTANCE_METRIC}"
         if is_eye:
             node.attrs["assignment_method"] = EYE_INSTANCES_MASK_HEADING_ASSIGNMENT_METHOD
             node.attrs["assignment_reference_order"] = list(
@@ -804,6 +904,7 @@ def _write_run(
             "model_binding": dict(binding),
             "crop_source": dict(crop_source_record),
             "keypoint_source": dict(keypoint_summary) if keypoint_summary else None,
+            **({"trained_on_override": dict(override_record)} if override_record is not None else {}),
         },
         input_run_ids={"crop_runs": crop_run, **(
             {str(keypoint_summary["keypoint_group"]): str(keypoint_summary["keypoint_run"])}
@@ -823,12 +924,16 @@ def _write_run(
         "crop_run": crop_run,
         "rows": rows,
         "seed_valid_counts": {
-            component: int(valid[:, index].sum()) for index, component in enumerate(SEED_MASK_LABELS)
+            component: int(valid[:, index].sum()) for index, component in enumerate(mask_labels)
         },
         "seed_reason_counts": reason_counts,
         "payload_sha256": run.attrs[SEED_PAYLOAD_DIGEST_ATTR],
         "crop_source": dict(crop_source_record),
         "crop_rows_without_named_pixels": int(np.count_nonzero(~named_rows)),
+        # Only when they say something a left/right run of the model's own recipe does not.
+        **({} if left_right else {"label_schema_id": seed_recipe.label_schema_id,
+                                  "seed_recipe_id": seed_recipe.recipe_id}),
+        **({"trained_on_override": dict(override_record)} if override_record is not None else {}),
     }
 
 
@@ -882,7 +987,17 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-weights-sha256", required=True)
     parser.add_argument("--environment-identity-sha256", required=True)
     parser.add_argument("--model-status-at-seal", required=True, choices=MODEL_STATUSES_AT_SEAL)
-    parser.add_argument("--prompt-recipe-id", required=True)
+    parser.add_argument("--prompt-recipe-id", required=True,
+                        help="the recipe the model was called with (the intermediate's)")
+    parser.add_argument("--seed-recipe-id", default=None,
+                        help="the recipe whose rules, schema and labels the run is written with, as "
+                             "the task sealed it; it must have the prompt recipe's prompts. "
+                             "default: the prompt recipe")
+    parser.add_argument("--trained-on-override", default=None,
+                        help="the task's sealed trained-on override (canonical JSON): "
+                             '{"used":false}, or the record of a store sealed although its crops '
+                             "are not ones the model was trained on; refused if the crop run no "
+                             "longer has the crops it describes")
     parser.add_argument("--score-threshold", type=float, default=None,
                         help="keep detections scoring above this; default: the prompt recipe's")
     parser.add_argument("--part-outside-body-max-fraction", type=float, default=None,
@@ -917,6 +1032,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             crop_pixel_contract=args.crop_pixel_contract,
             crop_source_compression=args.crop_source_compression,
             crop_row_naming=args.crop_row_naming,
+            seed_recipe_id=args.seed_recipe_id,
+            trained_on_override=args.trained_on_override,
             command=" ".join(["python -m fisheye.segmentation.seed_subject_masks_promptable", *arguments]),
         )
     except SeedRefused as exc:

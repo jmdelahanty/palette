@@ -153,7 +153,7 @@ def test_a_run_with_fallback_rows_seals_with_the_contract_the_compression_and_th
     captured = capsys.readouterr()
     report = json.loads(captured.out)["sealed"][0]
     values = _task(world)["values"]
-    assert set(values) == set(DEFINITION.task_keys) and len(values) == 23
+    assert set(values) == set(DEFINITION.task_keys) and len(values) == 25
     assert values["crop_pixel_contract"] == mfx.CONTRACT == by_row["contract_name"]
     assert json.loads(values["crop_source_compression"]) == fx.cqp_compression(29)
     naming = fx.row_naming(ROWS, unnamed_rows=UNNAMED, named_by="authoritative")
