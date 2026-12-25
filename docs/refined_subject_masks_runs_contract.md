@@ -1010,8 +1010,10 @@ component, whatever was drawn, applied or marked on it later. This holds for
 runs without `seed_valid` too: such a run then exports every row but those.
 A crop run with no named row excludes nothing, so runs on older crop runs
 export exactly as before. `refined_run_row_validity_terms` reports what was
-written and does not apply this; `refined_run_row_validity` and the export
-do. A run made from a `promptable_subject_mask_seed_v4` seed whose crop run
+written and does not apply this; `refined_run_row_validity` does, and the
+merged export leaves those rows out altogether (no crop, mask, validity or
+index entry; `training_export.rows_left_out_for_unnamed_pixels` names them).
+A run made from a `promptable_subject_mask_seed_v4` seed whose crop run
 cannot be resolved (no `source_crop_run`, or the crop run is absent) is
 refused. Design: `docs/design/2026-12-24-seed-crop-compression/README.md`,
 "Row validity excludes rows without named crop pixels".
