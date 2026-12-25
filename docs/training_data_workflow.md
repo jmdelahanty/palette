@@ -252,6 +252,201 @@ this today. Do not delete the failed folder by hand; it needs the maintainer.
 `detect_from_realtime_ledger` below has the same failure and, because its run
 names are given on the command line, a recovery.
 
+### A recording with only a full-frame video
+
+The `training_store` chain needs the recording's acquisition crop video: it
+chooses frames from the crop metadata and cuts the crops from the crop video.
+A recording that has only a full-frame video (for example one taken in from
+another rig, with no crop video, no H5 and no rig config) is built by its
+sibling, `full_frame_training_store`
+(`workflows/chains/full_frame_training_store.json`). The maintainer's
+decisions:
+
+- 2026-12-24, on whether a store can be built without a crop video: "yes, we
+  should make it possible to make crops just from the full frame video".
+- 2026-12-25, for the first recording of this kind (400 frames sampled at
+  random over the whole recording, boxes drawn from scratch with no detector
+  run, crops of 896 x 896 pixels at native scale): "Lets do 400 frames randomly
+  through the recording, I agree drawing from scratch to start, and that crop
+  size should be fine".
+
+`workflows/chains/training_store.json` and its sealing command are unchanged,
+and a recording that has a crop stream is still sealed and built by them. The
+full-frame sealing command refuses such a recording and says so.
+
+| Step | What runs | Done when |
+|---|---|---|
+| `publish_base` | `publish_sampled_training_base` with the sealed frame list (the same command and options as the other chain) | the store is a valid published base holding exactly those frames |
+| `box_start` | `start_refined_detect_from_scratch` | the box run exists, is valid, and is a from-scratch run started for the sealed reason |
+| (a person) | draws every box in the labeling app, then `accept_detect_review --selector-ineligible-candidate` | |
+| `publish_crops` | `publish_training_crop_materialization --sampled-images-full --roi-size <sealed size>` into the store | the crops bind to the accepted review, were cut from the store's full frames and are the sealed size |
+
+What a store built this way lacks, compared with one from the other chain:
+
+- **No crop video.** Its crops are windows of the store's own
+  `raw_video/images_full`, at camera resolution.
+- **No detector run.** It has no `detect_runs`. Every box was drawn by a
+  person, and the box run and the store's composition record both say so.
+- **Crops without a pixel format name, for now.** The crop run declares what a
+  crop run cut from `images_full` has always declared (`source_pixels =
+  sampled_embedded_full_frame_uint8`, `padding_mode =
+  zero_outside_source_frame`) and no `pixel_contract_name` or compression
+  record. Whether these pixels get a name is not decided. Until they do, mask
+  seeding from a registered model does not take these crops: its sealing
+  command (`seal_subject_mask_seed_tasks`) refuses a crop run that declares no
+  pixel contract.
+- **The base's pixel labels are the lab camera's.** `publish_sampled_training_base`
+  writes the lab camera's pixel labels on `raw_video` whatever the video is
+  (`source_pixel_contract = orange.camera.mono8.full_frame.v1`,
+  `pixel_contract_name = orange_mono_pynvvc_luma_uint8_v1`, full-range mono).
+  For a video from another camera those labels are not established. That is
+  an open decision with the owner of the importer; do not build a store from
+  such a video until it is settled.
+- **A frame clock only if the recording has one where the publisher looks**
+  (a manifest-declared one, `<video stem>_meta.csv` beside the video, or
+  `recording_frame_index.parquet`). The publisher reads such a file with the
+  lab recorder's meanings. A recording from another producer needs its own
+  loader, which is not on main yet.
+
+#### Sealing
+
+```bash
+scripts/py -m fisheye.utils.seal_full_frame_training_store_tasks \
+  --campaign-dir "$CAMPAIGN" \
+  --analysis-zarr /path/to/<recording>/zarr/<recording>_analysis.zarr \
+  --import-config configs/fisheye/import_batman_training_canary.yaml \
+  --run-tag <tag> \
+  --random-frames 400 --seed <seed> \
+  --crop-size 896 \
+  --box-start-reason "<who decided to draw the boxes from scratch, and when>"
+```
+
+One recording per call. The command reads the analysis Zarr read-only and
+seals only a recording like this; each refusal names what is missing:
+
+- `source_video_metadata` is `palette.source_video_metadata.v2`, layout
+  `single_video`, with a recording-relative locator.
+- The recording has no acquisition crop stream
+  (`analysis/acquisition_video_streams/streams/crop`).
+- The acquisition frame domain
+  (`analysis/acquisition_camera_frames/<camera>@acquisition_camera_frame`,
+  verified by `load_persisted_acquisition_camera_authority`) is
+  `external_video_sequential_frame_index_v1` from frame 0 with
+  `source_video_metadata.total_frames` frames.
+- Something stands behind that frame count:
+  - if the analysis Zarr has `detect_runs`, the selected detection run's full
+    decode, exactly as the other sealing command requires it. Such a recording
+    is never sealed on the weaker proof below;
+  - if it has none, the intake's declared proof,
+    `analysis/acquisition_camera_frames/<camera>@acquisition_frame_count_proof`
+    with its `_sha256` (`fisheye.shared.acquisition_frame_count_proof`): the
+    container's frame count equals the row count of the recording's frame
+    table, whose frame ids are contiguous from 0. The record is bound to the
+    frame domain record, to the video's locator and fingerprint and to the
+    frame table by SHA-256; the sealing command re-hashes the frame table.
+
+The declared proof is not a decoded count. It says the container and the frame
+table agree; it does not show that the decoder returns that many frames. The
+sealed task records which proof it was sealed on (`frame_count_proof`,
+`frame_count_proof_sha256`). The base step then decodes the video in order
+from frame 0 to the last chosen frame and fails if the video ends first. So
+for the frames the store holds, the frame number is the decode order by
+construction; the count beyond the last chosen frame stays a declaration.
+
+The frames are chosen one of two ways, written as the same
+`palette.sampled_training_frame_list` document:
+
+- `--random-frames N --seed S`: N frames uniformly at random over the whole
+  video, none twice (`fisheye.training.uniform_random_frame_selection`). The
+  list's `selection` block (`method_id = "palette.uniform_random_frames"`)
+  records N and S, and the module spells out the draw, so the same list can be
+  made again from them. The base's publication record keeps the block.
+- `--frame-list` (repeatable), exactly as in the other sealing command.
+
+`--crop-size` is the side of the square crops in camera pixels, and
+`--box-start-reason` is recorded on the box run. Both are sealed.
+
+The campaign config names the chain `full_frame_training_store` and gives its
+three steps their cluster resources; `scripts/palette_flow.sh` is run as for
+the other chain. `publish_base` needs a GPU; `box_start` and `publish_crops`
+do not.
+
+#### The from-scratch box run
+
+`start_refined_detect_from_scratch` writes a complete `refined_detect_runs`
+entry with no boxes, through the curation writer every other entry uses. It
+is what the box review app needs in order to open the store. The run carries
+`source_from_scratch_start` (`palette.refined_detect_from_scratch_start`): no
+boxes at the start, no detector run, and the sealed reason. It is an
+unreviewed, selector-ineligible candidate.
+
+The run is written in place, as the box runs of the recovered-store chain
+are, and a start that fails removes what it wrote. If the job is killed while
+it writes, a partial run folder can stay; the runner then refuses the step
+("destination exists but does not validate") and it needs the maintainer, as
+under "Known limit" above.
+
+In the labeling app every frame starts undecided. The person draws one or
+more boxes on a frame, or marks it negative; saving an empty frame decides
+nothing. `accept_detect_review --selector-ineligible-candidate` refuses while
+any frame is undecided. A frame with several boxes gives one crop per box.
+
+Draw each box inside the frame. A box that overhangs the frame edge is stored
+as drawn and accepted, and is then refused by the crop gate ("must remain
+finite, positive, and contained"); the review has to be reopened to fix it.
+This is the same for the other chain.
+
+#### The crop gate for a from-scratch run
+
+The gate (`validate_training_detection_review_base`) requires a detector run
+for every other store, unchanged. For a from-scratch run it requires instead
+that the run is named by the caller with no detector run, that it is a
+selector-ineligible candidate accepted with `--selector-ineligible-candidate`,
+and that the run holds nothing from a detector: no source detector run named,
+no rows in its `source_detections` table, and every box drawn by a person
+(source kind `manual`, no detector row behind it, key minted when drawn). A
+run made from a detector run fails those checks, so the record cannot be used
+to take such a run past the gate without its detector run. Everything else
+(approved for training, the acceptance receipt, every frame decided, boxes
+inside the frame, unique keys, rows in frame order) is the same.
+
+One rule differs. The reviewed table of a detector-run store must be ordered
+by frame and then by `instance_key`. A from-scratch table is read in the order
+the review writer stores it, by frame and then by row id, because a drawn
+box's key is minted from its content and two boxes on one frame are in key
+order only by chance. The crops follow the stored row order.
+
+A from-scratch run takes crops one way only: from the store's own full
+frames, into the store. The crop-video provider and the separate-copy mode
+(`--create-artifact`) refuse it.
+
+The store's composition record (`training_dataset_composition`) is version 2
+for a from-scratch store: `detect_run` and `detect_row_count` are null and
+`box_start` names the run's from-scratch record and its digest. Stores with a
+detector run keep the version 1 record unchanged.
+
+#### The crops
+
+Each crop is the `N x N` window whose top-left corner is the box centre,
+rounded to the nearest pixel (halves to even), minus `N / 2`:
+
+- The window is always `N x N`. Where it reaches outside the frame the crop is
+  zero (`padding_mode = zero_outside_source_frame`), and
+  `summary_statistics.padded_rows` counts such crops. Nothing is shifted to
+  keep the window inside the frame.
+- A box larger than `N` is not refused and not scaled: the crop is still the
+  `N x N` window on the box centre, so it holds only the middle of the box.
+  `bbox_roi_xyxy` (the box in crop coordinates) then reaches below 0 and above
+  `N`. Nothing counts these rows.
+- Every stored crop is read back and compared with its source window before
+  the run is published.
+
+The crop step copies the whole store to node scratch before it cuts. The base
+stores `images_full` uncompressed, 41 MB for a 6400 x 6400 frame, so a
+400-frame store is about 16 GB. The base step decodes the video in order from
+frame 0 to the last chosen frame; for frames spread over a long video that is
+nearly the whole file.
+
 ### Starting a store from the rig's realtime boxes
 
 A store's detector run does not have to come from running a detector on the

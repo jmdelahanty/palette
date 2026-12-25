@@ -19,6 +19,7 @@ from fisheye.shared.atomic_run_publisher import (
 )
 from fisheye.shared.run_provenance import build_writer_run_provenance
 from fisheye.shared.zarr.training_crop_materialization import (
+    SAMPLED_TRAINING_IMAGES_FULL_MATERIALIZATION_PROVIDER,
     TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE,
     bind_training_crop_materialization,
     build_training_crop_materialization_binding,
@@ -30,6 +31,7 @@ from fisheye.training.sampled_training_acquisition_crop_materialization import (
     resolve_acquisition_crop_source,
     write_sampled_acquisition_crop_hybrid,
 )
+from fisheye.shared.refined_detect_from_scratch import declares_from_scratch_start
 from fisheye.shared.zarr.training_dataset_composition import (
     TRAINING_DATASET_COMPOSITION_ATTRIBUTE,
     bind_training_dataset_composition,
@@ -546,8 +548,15 @@ def create_training_crop_artifact(
     }
 
 
-def _validated_review_base(base_archive: Path, source_refined: str) -> Any:
-    """The approved detection review a reviewed-row crop provider cuts from."""
+def _validated_review_base(
+    base_archive: Path, source_refined: str, *, from_scratch_allowed: bool = False
+) -> Any:
+    """The approved detection review a reviewed-row crop provider cuts from.
+
+    ``from_scratch_allowed`` is set only where crops are cut from the store's
+    own full frames into the store: the one provider a box run drawn from
+    scratch (``fisheye.shared.refined_detect_from_scratch``) is built for.
+    """
 
     base_root = open_zarr_group_direct(base_archive, mode="r")
     if str(base_root.attrs.get("zarr_purpose") or "").strip().lower() != "training":
@@ -556,6 +565,20 @@ def _validated_review_base(base_archive: Path, source_refined: str) -> Any:
     if refined_parent is None or source_refined not in refined_parent:
         raise ValueError(
             f"Base sampled artifact lacks refined detection run {source_refined!r}."
+        )
+    if declares_from_scratch_start(refined_parent[source_refined]):
+        if not from_scratch_allowed:
+            raise ValueError(
+                f"Refined detection run {source_refined!r} was drawn from scratch. "
+                "Its crops are cut from the store's own full frames, into the "
+                "store (--sampled-images-full without --create-artifact)."
+            )
+        # Drawn from scratch: there is no detector run to bind. The gate
+        # verifies the run's from-scratch record against its rows.
+        return validate_training_detection_review_base(
+            base_archive,
+            detect_run_id=None,
+            refined_run_id=source_refined,
         )
     source_detect = str(
         refined_parent[source_refined].attrs.get("source_detect_run") or ""
@@ -609,7 +632,12 @@ def _add_reviewed_crops_to_training_store(
         raise FileExistsError(
             f"Training crop run already exists: {archive / 'crop_runs' / candidate}"
         )
-    base = _validated_review_base(archive, source_refined)
+    from_scratch_allowed = (
+        materialization_provider == SAMPLED_TRAINING_IMAGES_FULL_MATERIALIZATION_PROVIDER
+    )
+    base = _validated_review_base(
+        archive, source_refined, from_scratch_allowed=from_scratch_allowed
+    )
 
     with tempfile.TemporaryDirectory(
         prefix=f"palette-training-store-crops-{candidate}-",
@@ -622,7 +650,9 @@ def _add_reviewed_crops_to_training_store(
         materialization = materialize(local_archive, archive)
         # The crops were cut from the review as it was when the copy was made.
         # If the store's review moved meanwhile, they are not its crops.
-        current = _validated_review_base(archive, source_refined)
+        current = _validated_review_base(
+            archive, source_refined, from_scratch_allowed=from_scratch_allowed
+        )
         if (
             current.detect_run_id != base.detect_run_id
             or current.refined_review_status_digest != base.refined_review_status_digest

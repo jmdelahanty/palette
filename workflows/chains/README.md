@@ -16,6 +16,23 @@ else. Design: `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generi
   accepted). Tasks are sealed by `fisheye.utils.seal_training_store_tasks`.
   See "Building a recording's training store on the cluster" in
   `docs/training_data_workflow.md`.
+- `full_frame_training_store.json`: builds the same store for a recording
+  that has only a full-frame video: no crop video, no detector run. Steps:
+  `publish_base` (the same command as `training_store`), `box_start`
+  (`fisheye.utils.start_refined_detect_from_scratch`: a complete box run with
+  no boxes, for a person to draw every box), and `publish_crops` after the box
+  review is accepted (`publish_training_crop_materialization
+  --sampled-images-full --roi-size <sealed size>`: crops cut from the store's
+  own full frames). The maintainer's decisions: 2026-12-24, "yes, we should
+  make it possible to make crops just from the full frame video"; 2026-12-25,
+  "Lets do 400 frames randomly through the recording, I agree drawing from
+  scratch to start, and that crop size should be fine" (896 x 896 pixels).
+  Tasks are sealed by `fisheye.utils.seal_full_frame_training_store_tasks`,
+  which chooses frames uniformly at random from a seed (or takes supplied
+  frame lists) and refuses a recording that has a crop stream: that one
+  belongs to `training_store`. A store built this way has no `detect_runs`,
+  and its crops carry no pixel format name for now. See "A recording with only
+  a full-frame video" in `docs/training_data_workflow.md`.
 - `subject_mask_seed.json`: mask seeds from a registered promptable model
   (design `docs/design/2026-12-20-sam3-mask-seeds/README.md`). `infer` runs
   `scripts/sam3_mask_seed_infer.py` under the pinned SAM 3 environment

@@ -1,0 +1,86 @@
+{
+  "schema": "palette.flow.chain_definition.v1",
+  "chain_id": "full_frame_training_store",
+  "task_keys": [
+    "recording_dir",
+    "camera_id",
+    "training_zarr",
+    "video_path",
+    "source_frame_count",
+    "frame_count_proof",
+    "frame_count_proof_sha256",
+    "import_config",
+    "frame_list",
+    "frame_list_sha256",
+    "refined_run",
+    "refined_run_path",
+    "box_start_reason",
+    "crop_run",
+    "crop_run_path",
+    "crop_roi_size"
+  ],
+  "steps": [
+    {
+      "name": "publish_base",
+      "needs": [],
+      "where": "lsf",
+      "destination": "training_zarr",
+      "argv": [
+        "-m", "fisheye.utils.publish_sampled_training_base",
+        "--destination", "{task.training_zarr}",
+        "--scratch-root", "{node_scratch}",
+        "--video-path", "{task.video_path}",
+        "--source-frame-count", "{task.source_frame_count}",
+        "--frame-list", "{task.frame_list}",
+        "--config", "{task.import_config}",
+        "--camera-id", "{task.camera_id}",
+        "--recording-dir", "{task.recording_dir}",
+        "--gpu-id", "0"
+      ],
+      "validator": {
+        "name": "sampled_training_base",
+        "task_keys": ["training_zarr", "frame_list", "frame_list_sha256", "source_frame_count"]
+      }
+    },
+    {
+      "name": "box_start",
+      "needs": ["publish_base"],
+      "where": "lsf",
+      "destination": "refined_run_path",
+      "argv": [
+        "-m", "fisheye.utils.start_refined_detect_from_scratch",
+        "{task.training_zarr}",
+        "--run-name", "{task.refined_run}",
+        "--reason", "{task.box_start_reason}",
+        "--apply"
+      ],
+      "validator": {
+        "name": "from_scratch_refined_detect_run",
+        "task_keys": ["training_zarr", "refined_run", "box_start_reason"]
+      }
+    },
+    {
+      "name": "publish_crops",
+      "needs": ["box_start"],
+      "where": "lsf",
+      "destination": "crop_run_path",
+      "argv": [
+        "-m", "fisheye.utils.publish_training_crop_materialization",
+        "{task.training_zarr}",
+        "--sampled-images-full",
+        "--roi-size", "{task.crop_roi_size}",
+        "--refined-detect-run", "{task.refined_run}",
+        "--run-id", "{task.crop_run}",
+        "--scratch-root", "{node_scratch}"
+      ],
+      "validator": {
+        "name": "full_frame_training_store_crop_run",
+        "task_keys": ["training_zarr", "crop_run", "refined_run", "crop_roi_size"]
+      },
+      "gate": {
+        "name": "from_scratch_detection_review_approved",
+        "task_keys": ["training_zarr", "refined_run"]
+      }
+    }
+  ]
+}
